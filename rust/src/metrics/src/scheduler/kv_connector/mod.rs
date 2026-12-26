@@ -321,6 +321,8 @@ mod tests {
             num_kv_expired_reqs: vec![1],
             num_notifications_after_expiry: vec![2],
             num_declined_expired_reads: vec![1, 1],
+            dropped_pushes: ["unmatched", "released", "unmatched"].map(str::to_owned).to_vec(),
+            num_partial_pushes: vec![1],
         }
     }
 
@@ -368,10 +370,14 @@ mod tests {
             vllm:nixl_num_declined_expired_reads_total{model_name="model",engine="0"} 2
             vllm:nixl_num_descriptors_count{model_name="model",engine="0"} 2
             vllm:nixl_num_descriptors_sum{model_name="model",engine="0"} 6.0
+            vllm:nixl_num_dropped_pushes_total{model_name="model",engine="0",reason="handshake_failed"} 0
+            vllm:nixl_num_dropped_pushes_total{model_name="model",engine="0",reason="released"} 1
+            vllm:nixl_num_dropped_pushes_total{model_name="model",engine="0",reason="unmatched"} 2
             vllm:nixl_num_failed_notifications_total{model_name="model",engine="0"} 1
             vllm:nixl_num_failed_transfers_total{model_name="model",engine="0"} 2
             vllm:nixl_num_kv_expired_reqs_total{model_name="model",engine="0"} 1
             vllm:nixl_num_notifications_after_expiry_total{model_name="model",engine="0"} 2
+            vllm:nixl_num_partial_pushes_total{model_name="model",engine="0"} 1
             vllm:nixl_post_time_seconds_count{model_name="model",engine="0"} 2
             vllm:nixl_post_time_seconds_sum{model_name="model",engine="0"} 0.003
             vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 2
@@ -437,10 +443,14 @@ mod tests {
             vllm:nixl_num_declined_expired_reads_total{model_name="model",engine="0"} 0
             vllm:nixl_num_descriptors_count{model_name="model",engine="0"} 0
             vllm:nixl_num_descriptors_sum{model_name="model",engine="0"} 0.0
+            vllm:nixl_num_dropped_pushes_total{model_name="model",engine="0",reason="handshake_failed"} 0
+            vllm:nixl_num_dropped_pushes_total{model_name="model",engine="0",reason="released"} 0
+            vllm:nixl_num_dropped_pushes_total{model_name="model",engine="0",reason="unmatched"} 0
             vllm:nixl_num_failed_notifications_total{model_name="model",engine="0"} 0
             vllm:nixl_num_failed_transfers_total{model_name="model",engine="0"} 0
             vllm:nixl_num_kv_expired_reqs_total{model_name="model",engine="0"} 0
             vllm:nixl_num_notifications_after_expiry_total{model_name="model",engine="0"} 0
+            vllm:nixl_num_partial_pushes_total{model_name="model",engine="0"} 0
             vllm:nixl_post_time_seconds_count{model_name="model",engine="0"} 0
             vllm:nixl_post_time_seconds_sum{model_name="model",engine="0"} 0.0
             vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 0

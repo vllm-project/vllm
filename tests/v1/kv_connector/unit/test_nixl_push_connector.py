@@ -439,6 +439,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
 
         w._sending_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         w._send_failures = set()
+        w._landed_pushes = set()
         w._sending_transfers_lock = threading.Lock()
         w._push_finished_blocks = {}
         w._push_kv_checksums = {}
@@ -446,6 +447,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._pending_d_registrations = {}
         w._armed_pushes = {}
         w._kv_ready_events = {}
+        w._aborted_pushes = set()
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
@@ -954,6 +956,7 @@ def test_do_start_push_kv_drops_request_on_handshake_failure(
     # callback (stubbed out here); the push side must not double-record it.
     assert w.xfer_stats.data["num_failed_handshakes"] == []
     assert w.xfer_stats.data["num_failed_transfers"] == []
+    assert w.xfer_stats.data["dropped_pushes"] == ["handshake_failed"]
 
 
 def test_writer_loop_drains_deferred_push_inbox():
@@ -987,6 +990,71 @@ def test_writer_loop_drains_deferred_push_inbox():
 
     assert len(w.start_push_calls) == 1
     assert w.start_push_calls[0][0] == "req-retry"
+
+
+def _writer_pass(w: _StubWriterWorker) -> None:
+    """Run the writer loop once."""
+
+    def stop_after_this_pass():
+        w._push_writer_stop.set()
+        return {}
+
+    w.nixl_wrapper.get_new_notifs.side_effect = stop_after_this_pass
+    w._push_writer_stop.clear()
+    w._push_writer_wake.set()
+    w._push_writer_loop()
+
+
+def test_unmatched_push_is_counted_when_evicted():
+    """Of two finished requests, only the one no D registered for counts as
+    dropped, and only once its lease ends."""
+    w = _StubWriterWorker.fresh()
+    w.nixl_wrapper = MagicMock()
+
+    w._pending_d_registrations["xfer-2"] = _registration_data(
+        "d-req", transfer_id="xfer-2"
+    )
+    w._reqs_to_process = {"p-unmatched", "p-pushed"}
+    w._finished_blocks_inbox.put(("p-unmatched", ([1],), "xfer-1", None))
+    w._finished_blocks_inbox.put(("p-pushed", ([2],), "xfer-2", None))
+    _writer_pass(w)
+    assert [rid for rid, *_ in w.start_push_calls] == ["p-pushed"]
+    assert w.get_kv_connector_stats() is None
+
+    w._evict_finished_inbox.put("p-unmatched")
+    w._evict_finished_inbox.put("p-pushed")
+    _writer_pass(w)
+    stats = w.get_kv_connector_stats()
+    assert stats is not None
+    assert stats.data["dropped_pushes"] == ["unmatched"]
+
+
+def test_aborted_armed_push_is_not_counted_as_unmatched(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P hands an armed request to the writer before it finishes. If P then
+    aborts the request, there is no KV to push, so no push was dropped."""
+    w = TestPushWriterNotifs._pollable_worker()
+    w.xfer_stats = NixlKVConnectorStats()
+    monkeypatch.setattr(w, "_send_heartbeats", lambda metadata: None)
+    monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: MagicMock())
+    arm = NixlConnectorMetadata()
+    arm.reqs_in_batch = {"p-aborted"}
+    arm.push_armed_blocks = {"p-aborted": (([1],), "xfer-1")}
+    w.start_load_kv(arm)
+    w.wait_for_save(arm)
+    _writer_pass(w)
+    assert "p-aborted" in w._push_finished_blocks
+
+    abort = NixlConnectorMetadata()
+    abort.reqs_not_processed = {"p-aborted"}
+    w.start_load_kv(abort)
+    assert w.get_transfer_results().finished_sending == {"p-aborted"}
+    _writer_pass(w)
+
+    assert w._push_finished_blocks == {}
+    assert w._aborted_pushes == set()
+    assert w.xfer_stats.data["dropped_pushes"] == []
 
 
 def _eviction_worker(
@@ -1310,6 +1378,30 @@ class TestPushWriterNotifs:
         assert request_id not in w._send_failures
         assert w._evict_finished_inbox.get_nowait() == request_id
 
+    @pytest.mark.parametrize(
+        ("states", "num_partial"),
+        [
+            (["DONE", "PROC", "ERR"], 1),
+            (["ERR", "PROC", "DONE"], 1),
+            (["DONE", "DONE"], 0),
+            (["ERR", "ERR"], 0),
+        ],
+    )
+    def test_partial_push_is_counted_when_its_writes_end(self, states, num_partial):
+        """A push is partial if one of its WRITEs landed and another failed."""
+        w = self._pollable_worker()
+        w.xfer_stats = NixlKVConnectorStats()
+        w.nixl_wrapper.get_xfer_telemetry.return_value = None
+        request_id = self._make_sending_req(w)
+        w.nixl_wrapper.check_xfer_state.side_effect = states
+
+        while request_id in w._sending_transfers:
+            assert w.xfer_stats.data["num_partial_pushes"] == []
+            w.get_transfer_results()
+
+        assert len(w.xfer_stats.data["num_partial_pushes"]) == num_partial
+        assert not w._landed_pushes
+
     @pytest.mark.parametrize("release_fails", [False, True])
     def test_push_submission_failure_is_remembered_after_sibling_success(
         self, release_fails, monkeypatch: pytest.MonkeyPatch
@@ -1354,6 +1446,8 @@ class TestPushWriterNotifs:
         assert request_id in w._reqs_to_send
         assert request_id not in w._sending_transfers
         assert w._evict_finished_inbox.empty()
+        assert isinstance(w.xfer_stats, MagicMock)
+        w.xfer_stats.record_partial_push.assert_called_once_with()
 
     @pytest.mark.parametrize("first_state", ["ERR", "DONE"])
     def test_push_completion_after_expiry_is_not_reported_twice(self, first_state):
@@ -1428,6 +1522,8 @@ class TestPushWriterNotifs:
 
         start_push_kv.assert_not_called()
         assert not w._inflight_pushes
+        assert isinstance(w.xfer_stats, MagicMock)
+        w.xfer_stats.record_dropped_push.assert_called_once_with("released")
 
     def test_push_dst_engine_tracked_until_writes_finish(
         self, monkeypatch: pytest.MonkeyPatch

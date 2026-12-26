@@ -1780,6 +1780,8 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "dropped_pushes": [],
+                "num_partial_pushes": [],
             }
         }
 
@@ -1808,6 +1810,8 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "dropped_pushes": [],
+                "num_partial_pushes": [],
             },
             "MockConnector": {"mock_field": [1, 2, 3]},
         }
@@ -1841,6 +1845,8 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "dropped_pushes": [],
+                "num_partial_pushes": [],
             },
         }
 
@@ -1864,6 +1870,8 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "dropped_pushes": [],
+                "num_partial_pushes": [],
             }
         )
         mock_stats = MockConnectorStats(data={"mock_field": [1, 2, 3]})
@@ -1897,6 +1905,8 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "dropped_pushes": [],
+                "num_partial_pushes": [],
             }
         )
 
@@ -1932,6 +1942,8 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "dropped_pushes": [],
+                "num_partial_pushes": [],
             },
             "ExampleConnector": {"some_field": [1, 2, 3]},
         }
@@ -1990,6 +2002,8 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "dropped_pushes": [],
+                        "num_partial_pushes": [],
                     }
                 )
             }
@@ -2009,6 +2023,8 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "dropped_pushes": [],
+                        "num_partial_pushes": [],
                     }
                 )
             }
@@ -2044,6 +2060,8 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "dropped_pushes": [],
+                        "num_partial_pushes": [],
                     }
                 )
             }
@@ -2074,6 +2092,8 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "dropped_pushes": [],
+                        "num_partial_pushes": [],
                     }
                 )
             }
@@ -2104,6 +2124,8 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "dropped_pushes": [],
+                        "num_partial_pushes": [],
                     }
                 )
             }
@@ -2137,6 +2159,8 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "dropped_pushes": [],
+                        "num_partial_pushes": [],
                     }
                 )
             }

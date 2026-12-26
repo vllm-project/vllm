@@ -117,6 +117,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # ``_sending_transfers_lock``.
         self._sending_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         self._send_failures: set[ReqId] = set()
+        # Requests with a completed WRITE whose siblings are still in flight.
+        self._landed_pushes: set[ReqId] = set()
         self._sending_transfers_lock = threading.Lock()
 
         # Writer-thread owned matching state.
@@ -138,6 +140,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # Forward-anchored pushes: req_id -> write completed before commit.
         self._armed_pushes: dict[ReqId, bool] = {}
         self._kv_ready_events: dict[ReqId, torch.cuda.Event] = {}
+        # Forward-anchored pushes cancelled on P, until the writer evicts them.
+        self._aborted_pushes: set[ReqId] = set()
 
         # Cross-thread channels.
         self._reg_send_inbox: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
@@ -194,9 +198,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     self.nixl_wrapper.release_xfer_handle(handle)
             self._sending_transfers.clear()
             self._send_failures.clear()
+            self._landed_pushes.clear()
             self._inflight_pushes.clear()
             self._armed_pushes.clear()
             self._kv_ready_events.clear()
+            self._aborted_pushes.clear()
         super().shutdown()
 
     # --- Engine-main-thread entry point -------------------------------- #
@@ -341,7 +347,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         rid = self._evict_finished_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    self._push_finished_blocks.pop(rid, None)
+                    finished = self._push_finished_blocks.pop(rid, None)
+                    if rid in self._aborted_pushes:
+                        # P's own request was aborted: no KV to push.
+                        self._aborted_pushes.discard(rid)
+                    elif finished is not None:
+                        self.xfer_stats.record_dropped_push("unmatched")
                     self._push_kv_checksums.pop(rid, None)
                     self._kv_ready_events.pop(rid, None)
 
@@ -544,6 +555,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 and request_id not in self._reqs_to_process
             ):
                 logger.warning("Not pushing KV for %s: already released.", request_id)
+                self.xfer_stats.record_dropped_push("released")
                 return
             self._inflight_pushes[request_id] = registration_data["decode_engine_id"]
         try:
@@ -599,6 +611,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     self._log_failure(
                         failure_type="push_handshake_failed", req_id=rid, error=e
                     )
+                    self.xfer_stats.record_dropped_push("handshake_failed")
                     return
                 self._deferred_push_inbox.put((rid, blocks, rd))
                 self._push_writer_wake.set()
@@ -876,12 +889,15 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # writer thread also appends to it, so guard the pop.
         with self._sending_transfers_lock:
             done_pushing, failed_pushing = self._pop_done_transfers(
-                self._sending_transfers
+                self._sending_transfers, self._landed_pushes
             )
             for req_id in done_pushing:
                 self._inflight_pushes.pop(req_id, None)
             # Remember failures until the final sibling WRITE completes.
             self._send_failures.update(failed_pushing)
+            for _ in done_pushing & self._send_failures & self._landed_pushes:
+                self.xfer_stats.record_partial_push()
+            self._landed_pushes -= done_pushing
             armed_done = (
                 done_pushing - self._send_failures
             ) & self._armed_pushes.keys()
@@ -905,6 +921,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 and req_id not in self._inflight_pushes
             }
             done_sending |= released
+            self._aborted_pushes |= released
             for req_id in committed_armed | done_sending:
                 self._armed_pushes.pop(req_id, None)
             self._send_failures.difference_update(done_pushing | done_sending)
