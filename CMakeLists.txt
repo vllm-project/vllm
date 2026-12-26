@@ -612,6 +612,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     DEFINES ENABLE_SCALED_MM_SM90=1
   )
 
+  optional_cuda_sources(sm90_fp8_gate_up
+    ARCHS 12.9: 9.0a
+    SRCS "csrc/quantization/w8a8/fp8/sm90_fp8_gate_up.cu"
+    COMPILE_OPTIONS --expt-relaxed-constexpr
+  )
+
   optional_cuda_sources(scaled_mm_c3x_sm120
     ARCHS ${SM120_ARCHS}
     SRCS
