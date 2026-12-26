@@ -8,6 +8,8 @@ from tests.models.registry import HF_EXAMPLE_MODELS
 from vllm import SamplingParams
 from vllm.assets.audio import AudioAsset
 
+from ...utils import check_logprobs_close
+
 MODELS = {
     "Gemma3nForConditionalGeneration": "google/gemma-3n-E2B-it",
     "Gemma4ForConditionalGeneration": "google/gemma-4-E2B-it",
@@ -138,3 +140,29 @@ def test_single_frame_audio_keeps_engine_usable(vllm_runner) -> None:
             assert len(outputs) == 1
             assert outputs[0].finished
             assert outputs[0].outputs[0].token_ids, "Expected generated tokens"
+
+
+@pytest.mark.core_model
+def test_audio_dtype_differs_from_checkpoint(vllm_runner) -> None:
+    """Audio works when `dtype` is not the BF16 of the checkpoint's config."""
+    prompt = "<bos><|turn>user\n<|audio|>Transcribe this audio.<turn|>\n<|turn>model\n"
+    audio = AudioAsset("mary_had_lamb").audio_and_sample_rate
+
+    outputs = {}
+    for dtype in ("bfloat16", "float16"):
+        with vllm_runner(
+            MODELS["Gemma4ForConditionalGeneration"],
+            dtype=dtype,
+            enforce_eager=True,
+            limit_mm_per_prompt={"image": 0, "video": 0, "audio": 1},
+        ) as vllm_model:
+            outputs[dtype] = vllm_model.generate_greedy_logprobs(
+                [prompt], max_tokens=32, num_logprobs=5, audios=[[audio]]
+            )
+
+    check_logprobs_close(
+        outputs_0_lst=outputs["bfloat16"],
+        outputs_1_lst=outputs["float16"],
+        name_0="bfloat16",
+        name_1="float16",
+    )

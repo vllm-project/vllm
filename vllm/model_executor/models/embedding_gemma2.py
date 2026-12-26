@@ -1223,7 +1223,9 @@ class EmbeddingGemma2Model(nn.Module, SupportsMultiModal, VllmModelForPooling):
         self.embed_audio: Gemma4MultimodalEmbedder | None
         if getattr(config, "audio_config", None) is not None:
             with self._mark_tower_model(vllm_config, "audio"):
-                self.audio_tower = AutoModel.from_config(config=config.audio_config)
+                self.audio_tower = AutoModel.from_config(
+                    config=config.audio_config, dtype=self.model_dtype
+                )
                 self.audio_tower.post_init()
                 self.embed_audio = Gemma4MultimodalEmbedder(
                     config.audio_config,

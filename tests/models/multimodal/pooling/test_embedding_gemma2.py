@@ -10,9 +10,12 @@ import pytest
 import torch
 
 from vllm import PoolingParams
+from vllm.assets.audio import AudioAsset
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.video import EmbeddingGemma2VideoBackend
+
+from ...utils import check_embeddings_close
 
 MODEL = os.environ.get("EG2_MODEL_PATH")
 needs_model = pytest.mark.skipif(not MODEL, reason="EG2_MODEL_PATH not set")
@@ -199,6 +202,26 @@ def test_audio_parity(vllm_runner, st_model):
         )
     sim = _cos(out, ref).min().item()
     assert sim >= MM_COS, f"Audio cosine {sim} < {MM_COS}"
+
+
+@pytest.mark.core_model
+def test_audio_dtype_differs_from_checkpoint(vllm_runner):
+    """Audio works when `dtype` is not the BF16 of the checkpoint's config."""
+    audio = AudioAsset("mary_had_lamb").audio_and_sample_rate
+
+    embeddings = {}
+    for dtype in ("bfloat16", "float32"):
+        with vllm_runner(
+            MODEL, runner="pooling", dtype=dtype, max_model_len=2048
+        ) as vm:
+            embeddings[dtype] = vm.embed(["<|audio|>"], audios=[[audio]])
+
+    check_embeddings_close(
+        embeddings_0_lst=embeddings["bfloat16"],
+        embeddings_1_lst=embeddings["float32"],
+        name_0="bfloat16",
+        name_1="float32",
+    )
 
 
 @needs_model
