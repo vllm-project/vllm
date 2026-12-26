@@ -3230,9 +3230,12 @@ class LookupKeyClient:
                 # store; cancel() is True only if the lookup never started.
                 if isinstance(e, self._LookupExpired) or state.future.cancel():
                     logger.debug("Mooncake lookup expired for %s", req_id)
-                else:
-                    self.circuit_breaker.record_failure()
-                    logger.error("Mooncake lookup failed for %s: %s", req_id, e)
+                    # Drop queued expiries instead of caching a synthetic 0
+                    # miss so waiting requests retry once the queue drains.
+                    self.discard(req_id)
+                    return MooncakeLookupResult(0)
+                self.circuit_breaker.record_failure()
+                logger.error("Mooncake lookup failed for %s: %s", req_id, e)
                 state.result = MooncakeLookupResult(0)
         result = state.result
         if not non_block:

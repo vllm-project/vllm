@@ -246,3 +246,88 @@ def test_cached_hit_does_not_reset_newer_failures(
     finally:
         server.join(10)
     assert not server.is_alive()
+
+
+@pytest.mark.parametrize("mode", ["async", "prefetch", "started_late"])
+def test_expired_async_lookup_does_not_cache_miss(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket], mode: str
+) -> None:
+    client, peer = lookup_service
+    release_executor = threading.Event()
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            peer.recv_multipart()
+            peer.send(encode_lookup_response(MooncakeLookupResult(32)))
+        except Exception as exc:
+            errors.append(exc)
+
+    client.executor.submit(release_executor.wait)
+    server = threading.Thread(target=serve)
+    server.start()
+    with ThreadPoolExecutor(max_workers=1) as requests:
+        try:
+            if mode == "started_late":
+                assert client.lookup("queued", 128, [], non_block=True) is None
+                threading.Event().wait(LOOKUP_TIMEOUT_S + 0.1)
+                release_executor.set()
+                client.executor.submit(lambda: None).result(timeout=5)
+                result = client.lookup("queued", 128, [], non_block=True)
+                assert result is not None
+            else:
+                result = requests.submit(
+                    _resolve_lookup, client, "queued", mode
+                ).result(5)
+            assert result.hit_length == 0
+            assert not client.circuit_breaker.is_open
+
+            # Retrying the same waiting request within lookup_prefetch_ttl_s
+            # must query the store rather than return a cached synthetic miss.
+            release_executor.set()
+            result = requests.submit(_resolve_lookup, client, "queued", "async").result(
+                5
+            )
+            assert result.hit_length == 32
+        finally:
+            release_executor.set()
+            server.join(10)
+    assert not server.is_alive()
+    assert not errors
+
+
+@pytest.mark.parametrize("lookup_service", [3], indirect=True)
+def test_failed_async_lookup_caches_miss_and_does_not_open_breaker(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    client, peer = lookup_service
+    stop = threading.Event()
+    rpc_count = 0
+
+    def serve() -> None:
+        nonlocal rpc_count
+        while not stop.is_set():
+            if peer.poll(20):
+                peer.recv_multipart()
+                rpc_count += 1
+                peer.send(worker.RESP_ERR)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    try:
+        first = _resolve_lookup(client, "waiting", "async")
+        assert first.hit_length == 0
+        assert not client.circuit_breaker.is_open
+
+        # Subsequent polls within lookup_prefetch_ttl_s reuse the cached miss
+        # so one waiting request cannot trip the 3-failure breaker on its own.
+        for _ in range(10):
+            result = client.lookup("waiting", 128, [], non_block=True)
+            assert result is not None
+            assert result.hit_length == 0
+            assert not client.circuit_breaker.is_open
+    finally:
+        stop.set()
+        server.join(10)
+    assert not server.is_alive()
+    assert rpc_count == 1
