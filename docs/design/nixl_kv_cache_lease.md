@@ -60,15 +60,17 @@ the safety margin of now: 5s, or the heartbeat interval
 (`kv_lease_duration / 6`) for leases shorter than 30s, so that heartbeats can
 keep a short lease alive.
 
-The heartbeats D itself sent for the request are taken into account with an
-exact model of P's renewal rule: D's scheduler ships the exported deadline and
-renewal amount along with each heartbeat batch (`HeartbeatInfo.leases`), and
+The heartbeats D itself sent for the request are taken into account with a
+conservative model of P's renewal rule: D's scheduler ships the exported
+deadline and renewal amount along with each heartbeat batch
+(`HeartbeatInfo.leases`), and
 the worker applies every heartbeat it sends to a per-request lease deadline
-the way P's `_handle_heartbeat` would. A heartbeat that goes out while the
-modelled lease is still alive renews it to `send time + extension`; one that
-goes out after the lease ran out renews nothing, and neither does anything after
-it. The send time plus the safety margin stands in for the arrival time on P, so
-the model can only lag the real lease, never run ahead of it (a pause between
+the way P's `_handle_heartbeat` would. Once the sends to a peer have returned, a
+modelled lease with at least the safety margin left is renewed to
+`round start + extension`. Otherwise the heartbeat renews nothing, and neither
+does any later one. The time the sends returned plus the safety margin stands in
+for the arrival time on P, so once P has handled the heartbeat, the model is not
+ahead of the real lease (a pause between
 heartbeats is harmless as long as the current lease, initial or renewed, covers
 it). A heartbeat round that failed to reach one of the remote ranks is not
 counted: this avoids relying on the scheduler-side aggregation that keeps the
@@ -95,13 +97,15 @@ What this does not cover:
 - Peers that export no deadline or no renewal amount (older versions, fixed-TTL
   blocks, or a router that drops the fields), or for which no clock offset is
   known, are read as before.
-- A single heartbeat stall longer than `extension - margin` (15s with the
+- A single heartbeat stall, including time spent sending, longer than
+  `extension - margin` (15s with the
   defaults) marks the modelled lease as lapsed for good, even though P may have
   renewed it if the late heartbeat still arrived in time; the request is then
   declined however long it is heartbeated afterwards. The shared margin
   trades this (rare, conservative) case for simplicity.
 - A heartbeat notification that takes longer than the safety margin to reach P.
-  The model credits the renewal at send time; if P only processes the heartbeat
+  The model credits the renewal once the sends have returned; if P only
+  processes the heartbeat
   after the lease ran out, the blocks are gone and the model does not know.
   This is the assumption the heartbeat protocol itself rests on (a heartbeat
   delayed past the lease already lets P free the blocks); a confirmation

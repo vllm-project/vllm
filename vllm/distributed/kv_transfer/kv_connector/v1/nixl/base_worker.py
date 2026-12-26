@@ -2896,11 +2896,12 @@ class NixlBaseConnectorWorker:
     def _record_heartbeat_sent(
         self, key: tuple[EngineId, str], now: float, deadline: float, extension: int
     ) -> None:
-        """Mirror the remote's `_handle_heartbeat` for a heartbeat sent at `now`:
+        """Mirror the remote's `_handle_heartbeat` for a heartbeat sent after `now`:
         a live lease (initial `deadline`, our clock) renews to `now + extension`;
-        a lapsed one stays lapsed, as its deadline no longer moves."""
+        a lapsed one stays lapsed, as its deadline no longer moves. Sending may
+        have stalled, so whether the lease is live is checked afterwards."""
         lease = self._remote_leases.setdefault(key, deadline)
-        if now + self._lease_safety_margin <= lease:
+        if time.perf_counter() + self._lease_safety_margin <= lease:
             self._remote_leases[key] = max(lease, now + extension)
 
     def _pair_blocks(
