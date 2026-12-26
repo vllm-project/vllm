@@ -254,7 +254,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         num_target_tokens = input_batch.num_tokens
         num_context = self._num_graph_context_tokens(num_graph_reqs)
         self._store_hidden_states(
-            num_target_tokens, last_hidden_states, aux_hidden_states, num_context
+            input_batch, last_hidden_states, aux_hidden_states, num_context
         )
         if self._num_rejected is not None:
             self._num_rejected[:num_reqs].copy_(num_rejected[:num_reqs])
@@ -276,6 +276,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         target_attn_layer_names: set[str],
     ) -> nn.Module:
         model = load_dflash_model(target_model, self.vllm_config)
+        if self._replicated_pcp_draft and self.pcp_manager is not None:
+            self.pcp_manager.defer_aux_gather = getattr(
+                model, "supports_local_aux_projection", False
+            )
         speculative_config = self.vllm_config.speculative_config
         assert speculative_config is not None
         draft_dtype = speculative_config.draft_model_config.dtype
@@ -471,13 +475,14 @@ class DFlashSpeculator(DraftModelSpeculator):
 
     def _store_hidden_states(
         self,
-        num_tokens: int,
+        input_batch: InputBatch,
         last_hidden_states: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None,
         num_graph_tokens: int = 0,
     ) -> None:
         # A FULL graph combines its first num_graph_tokens rows from the staged
         # aux hidden states; the remaining rows are combined here.
+        num_tokens = input_batch.num_tokens
         start = 0
         if num_graph_tokens and self._aux_staging is not None:
             assert aux_hidden_states
@@ -490,11 +495,17 @@ class DFlashSpeculator(DraftModelSpeculator):
         if start == num_tokens:
             return
         if aux_hidden_states:
+            pcp = self.pcp_manager
+            local = pcp is not None and pcp.use_local_aux_hidden_states(input_batch)
+            # Keep all padded rows until PCP restores the projected states.
+            if not local:
+                aux_hidden_states = [h[start:num_tokens] for h in aux_hidden_states]
             hidden_states = self.model.combine_hidden_states(
-                _concat_columns([h[start:num_tokens] for h in aux_hidden_states]).to(
-                    self.dtype
-                )
+                _concat_columns(aux_hidden_states).to(self.dtype)
             )
+            if local:
+                assert pcp is not None
+                hidden_states = pcp.restore_hidden_states(hidden_states)
         else:
             hidden_states = last_hidden_states[start:num_tokens]
         self.hidden_states[start:num_tokens].copy_(hidden_states)
@@ -583,7 +594,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             # Since DFlash needs to build its own attention metadata, we must skip the
             # preparation in this path and run a minimal forward pass.
             self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+                input_batch, last_hidden_states, aux_hidden_states
             )
             self.prepare_context_anchor(
                 num_reqs, input_batch.query_start_loc, num_rejected
@@ -672,7 +683,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
             self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+                input_batch, last_hidden_states, aux_hidden_states
             )
             self._precompute_context_kv(0, num_target_tokens, dummy_run)
             return self.draft_tokens[:num_reqs]
@@ -715,7 +726,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
         else:
             self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+                input_batch, last_hidden_states, aux_hidden_states
             )
             self.prepare_context_anchor(
                 num_reqs, input_batch.query_start_loc, num_rejected
