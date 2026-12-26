@@ -298,7 +298,7 @@ class ErgoGlobalAttnKernel:
         elif warp == Int32(MMA_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
             cute.arch.griddepcontrol_wait()
-            tcgen05.alloc(s_tmem_base.iterator)
+            tcgen05.alloc(s_tmem_base.iterator, 512)
             cute.arch.relinquish_tmem_alloc_permit()
             tcgen05.fence_before_thread_sync()
             cute.arch.barrier_arrive(
@@ -319,7 +319,7 @@ class ErgoGlobalAttnKernel:
             # The warp that allocated TMEM frees it, once softmax has loaded O.
             cute.arch.mbarrier_wait(o_read_mbar, 0)
             tcgen05.fence_after_thread_sync()
-            tcgen05.dealloc()
+            tcgen05.dealloc(tbase, 512)
         elif warp == Int32(IDLE_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
         elif warp >= Int32(SOFTMAX_WARPS + DEQUANT_WARPS):

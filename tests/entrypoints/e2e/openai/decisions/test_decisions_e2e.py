@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
-import os
-import subprocess
 
 import pytest
 import requests
@@ -33,6 +31,13 @@ def server():
     ]
     with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
         yield remote_server
+
+
+def run_benchmark(server, *argv):
+    parser = FlexibleArgumentParser()
+    add_cli_args(parser)
+    common = ["--model", MODEL_NAME, "--base-url", server.url_root]
+    return benchmark(parser.parse_args([*common, *argv]))
 
 
 def test_openai_decisions_text_questions(server):
@@ -188,38 +193,13 @@ def test_openai_decisions_score_matches_systemone_score(server):
 def test_decisions_benchmark_rejects_invalid_requests(
     server, backend, endpoint, use_endpoint, batch_size, error
 ):
-    command = [
-        "vllm",
-        "bench",
-        "serve",
-        "--model",
-        MODEL_NAME,
-        "--base-url",
-        server.url_root,
-        "--backend",
-        backend,
-        "--dataset-name",
-        "random",
-        "--random-input-len",
-        "32",
-        "--random-batch-size",
-        str(batch_size),
-        "--num-prompts",
-        "2",
-        "--ready-check-timeout-sec",
-        "0",
-    ]
+    argv = ["--backend", backend]
     if use_endpoint:
-        command.extend(["--endpoint", endpoint])
-    result = subprocess.run(
-        command,
-        env={**os.environ, "VLLM_USE_RUST_BENCH": "0"},
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert result.returncode != 0, result.stdout
-    assert error in result.stderr, result.stderr
+        argv += ["--endpoint", endpoint]
+    argv += ["--dataset-name", "random", "--random-input-len", "32"]
+    argv += ["--random-batch-size", str(batch_size), "--num-prompts", "2"]
+    with pytest.raises(ValueError, match=error):
+        run_benchmark(server, *argv)
 
 
 @pytest.mark.parametrize(
@@ -242,13 +222,10 @@ def test_decisions_custom_benchmark_does_not_wrap_prompt(
     )
     assert response.status_code == 200, response.text
 
-    parser = FlexibleArgumentParser()
-    add_cli_args(parser)
-    argv = ["--model", MODEL_NAME, "--base-url", server.url_root]
-    argv += ["--backend", backend, "--endpoint", endpoint]
+    argv = ["--backend", backend, "--endpoint", endpoint]
     argv += ["--dataset-name", "custom", "--dataset-path", str(dataset)]
     argv += ["--num-prompts", "1", "--disable-tqdm"]
-    result = benchmark(parser.parse_args(argv))
+    result = run_benchmark(server, *argv)
 
     assert result["completed"] == 1
     assert result["total_input_tokens"] == response.json()["usage"]["input_tokens"]

@@ -38,6 +38,8 @@ ENGINE_CONFIG = {
     "tokenizer_mode": "mistral",
     "enforce_eager": True,
     "gpu_memory_utilization": 0.9,
+    # Pin block_size since the platform default is 64 on XPU
+    "block_size": 16,
     **ROCM_ENGINE_KWARGS,
 }
 

@@ -76,20 +76,12 @@ def _run(path, monkeypatch, **offload) -> tuple[list[float], list]:
     return scores, paths
 
 
-def test_weight_prefetch_runs_the_layer_loop(tmp_path, monkeypatch) -> None:
-    """The CPU weight prefetch wraps each layer's forward() to wait for that
-    layer's weights and start the next layer's load. The fused backbones call
-    the blocks without forward(), so with prefetch on they are off and the
-    layer loop runs: two MLP layers whose up_proj weights take turns in one
-    GPU slot score a prompt as the model with every weight on the GPU does
-    (which takes the fused backbone; the eager layer loop rounds a little
-    differently, about 1e-3 here). Without the check, the second layer
-    computes with the first one's matrix."""
+def _save_checkpoint(tmp_path, monkeypatch, layer_types: list[str], **kwargs) -> None:
     # In process, so the test's dummy weights reach the worker.
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     text = make_config(
-        layer_types=["mlp", "full_attention", "mlp"],
+        layer_types=layer_types,
         vocab_size=VOCAB,
         hidden_size=1024,
         intermediate_size=2048,
@@ -99,9 +91,17 @@ def test_weight_prefetch_runs_the_layer_loop(tmp_path, monkeypatch) -> None:
         tie_word_embeddings=False,
         wide_residual_num_streams=3,
         residual_in_fp32=True,
+        **kwargs,
     )
     save_checkpoint_config(tmp_path, text, image_token_id=VOCAB - 1)
 
+
+def test_weight_prefetch_runs_the_layer_loop(tmp_path, monkeypatch) -> None:
+    """The two MLP layers share one slot. Their forward wrappers must run
+    so the second layer gets its own matrix. The eager layer loop rounds a
+    little differently from the fused resident path (about 1e-3 here).
+    """
+    _save_checkpoint(tmp_path, monkeypatch, ["mlp", "full_attention", "mlp"])
     resident, paths = _run(tmp_path, monkeypatch)
     assert paths == [(True, True)]
     # Every layer is offloaded alone, its up_proj only, and one slot holds the
@@ -117,3 +117,28 @@ def test_weight_prefetch_runs_the_layer_loop(tmp_path, monkeypatch) -> None:
         torch.tensor(offloaded), torch.tensor(resident), atol=1e-2, rtol=0
     )
     assert paths == [(False, False)]
+
+
+def test_fused_backbone_prefetches_routed_experts(tmp_path, monkeypatch) -> None:
+    """Three expert groups share two slots. The third needs the first
+    slot refilled even though the fused loop skips each layer's forward.
+    """
+    _save_checkpoint(
+        tmp_path,
+        monkeypatch,
+        ["shortcut_moe_attn"] * 3,
+        moe_latent_size=128,
+        moe_intermediate_size=128,
+        moe_shared_expert_intermediate_size=128,
+    )
+    resident, resident_paths = _run(tmp_path, monkeypatch)
+    offloaded, paths = _run(
+        tmp_path,
+        monkeypatch,
+        offload_group_size=1,
+        offload_num_in_group=1,
+        offload_prefetch_step=2,
+        offload_params={"w13_weight", "w2_weight"},
+    )
+    assert paths == resident_paths == [(True, True)]
+    torch.testing.assert_close(offloaded, resident, atol=0, rtol=0)

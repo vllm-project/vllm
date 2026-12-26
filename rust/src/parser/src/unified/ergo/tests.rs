@@ -138,7 +138,7 @@ fn render(output: &UnifiedParserOutput) -> String {
         .iter()
         .map(|event| match event {
             UnifiedParserEvent::Reasoning(reasoning) => format!("reasoning {:?}\n", reasoning.text),
-            UnifiedParserEvent::Text(piece) => format!("text {:?}\n", piece.text),
+            UnifiedParserEvent::Text { text: piece, .. } => format!("text {:?}\n", piece.text),
             UnifiedParserEvent::ToolCall(call) => {
                 let mut line = format!("call[{}]", call.tool_index);
                 if let Some(name) = &call.name {
@@ -237,15 +237,15 @@ fn ergo_prompt_tail_sets_the_initial_channel() {
         reasoning "a"
         text "b"
         thinking off:
-        text "a<ctrl2>b"
+        text "ab"
         continued text:
-        text "a<ctrl2>b"
+        text "ab"
         continued after a call:
-        text "a<ctrl2>b"
+        text "ab"
         no generation prompt:
-        text "a<ctrl2>b"
+        text "ab"
         continued text spelling <ctrl1>:
-        text "a<ctrl2>b"
+        text "ab"
     "#]]
     .assert_eq(&rendered);
 }
@@ -322,12 +322,27 @@ fn ergo_ordinary_marker_spellings_are_text() {
 fn ergo_unexpected_framing_tokens_stay_channel_text() {
     expect![[r#"
         reasoning "a<ctrl0><ctrl1><ctrl3>x<ctrl4>b"
-        text "c<ctrl0><ctrl2><ctrl4>d"
+        text "c<ctrl0><ctrl4>d"
     "#]]
     .assert_eq(&parse(
         &mut thinking(),
-        whole("a<ctrl0><ctrl1><ctrl3>x<ctrl4>b<ctrl2>c<ctrl0><ctrl2><ctrl4>d"),
+        whole("a<ctrl0><ctrl1><ctrl3>x<ctrl4>b<ctrl2>c<ctrl0><ctrl4>d"),
     ));
+}
+
+#[test]
+fn ergo_reasoning_end_in_content_is_dropped() {
+    let ids = [
+        structural("a<ctrl2>b<ctrl2>c"),
+        ordinary("<ctrl2>"),
+        structural("d"),
+    ]
+    .concat();
+    expect![[r#"
+        reasoning "a"
+        text "bc<ctrl2>d"
+    "#]]
+    .assert_eq(&parse(&mut thinking(), token_deltas(&ids, 1)));
 }
 
 #[test]
@@ -356,7 +371,7 @@ fn ergo_reasoning_start_in_content_reopens_reasoning() {
     ]
     .concat();
     expect![[r#"
-        text "a<ctrl1>b<ctrl2>c"
+        text "a<ctrl1>bc"
     "#]]
     .assert_eq(&parse(&mut not_thinking(), token_deltas(&ids, 1)));
 }
@@ -591,6 +606,7 @@ fn check_grammar(
             tool_strict_level,
             parallel_tool_calls,
             answer,
+            commentary: None,
         })
         .unwrap();
     let rendered = match grammar {
@@ -629,7 +645,7 @@ fn ergo_grammar_follows_tool_choice() {
         expect![[r#"
             sequence
               tag `` tokens excluding [256, 257, 259, 260, 263] token 258
-              token_triggered_tags [259] excluding [256, 257, 258, 260, 263]
+              token_triggered_tags [259] excluding [256, 257, 260, 263]
                 tag token 259 .. token 260
                   sequence
                     `{"name":"get_weather","arguments":`
@@ -692,7 +708,7 @@ fn ergo_grammar_follows_tool_choice() {
         false,
         None,
         expect![[r#"
-            token_triggered_tags [259] excluding [256, 257, 258, 260, 263] stop_after_first
+            token_triggered_tags [259] excluding [256, 257, 260, 263] stop_after_first
               tag token 259 .. token 260
                 sequence
                   `{"name":"get_weather","arguments":`
@@ -737,7 +753,7 @@ fn ergo_grammar_follows_tool_choice() {
         true,
         None,
         expect![[r#"
-            tokens excluding [256, 257, 258, 259, 260, 263]
+            tokens excluding [256, 257, 259, 260, 263]
         "#]],
     );
 }

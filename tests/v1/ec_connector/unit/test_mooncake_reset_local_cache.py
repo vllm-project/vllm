@@ -18,6 +18,9 @@ import torch
 import zmq
 
 from vllm.distributed.ec_transfer.ec_connector.mooncake import control
+from vllm.distributed.ec_transfer.ec_connector.mooncake.connector import (
+    ECMooncakeConnector,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.memory import (
     ConsumerMemoryPool,
     MemoryAllocation,
@@ -38,9 +41,6 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferTable,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import ECMooncakeWorker
-from vllm.distributed.ec_transfer.ec_connector.mooncake_ec_connector import (
-    ECMooncakeConnector,
-)
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.worker.gpu.ec_connector import ActiveECConnector, ECConnector
@@ -97,6 +97,8 @@ def _consumer_scheduler() -> ECMooncakeScheduler:
     conn._needed_by = {}
     conn._needs = {}
     conn._dropped = []
+    conn._released = {}
+    conn._request_users = {}
     conn._store_candidates = []
     conn._cross_encoder_cache = False
     conn._pushes_to_prepare = {}

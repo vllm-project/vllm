@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import threading
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,6 +15,7 @@ from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.config import KVTransferConfig
 from vllm.distributed.aux_output_connector import connector as connector_module
 from vllm.distributed.aux_output_connector import store as store_module
+from vllm.distributed.aux_output_connector import worker as worker_module
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
     AuxRequestOutput,
@@ -36,7 +37,9 @@ from vllm.distributed.aux_output_connector.store import (
 )
 from vllm.distributed.aux_output_connector.worker import (
     InlineAuxOutputWorkerConnector,
+    PendingAuxOutput,
 )
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu import async_utils
@@ -262,6 +265,42 @@ def test_worker_skips_aux_outputs_for_internal_warmup_step():
     assert worker.prepare_output(_input_batch([], np.array([]), np.array([]))) is None
     worker._capturer.snapshot_routing_data.assert_not_called()
     worker.close()
+
+
+@pytest.mark.parametrize("pin_available", [True, False])
+def test_aux_output_copy_reuses_slot_across_devices(monkeypatch, pin_available):
+    """Upgrade a pageable slot when needed and reuse it on the next copy."""
+    if not pin_available:
+        monkeypatch.setattr(worker_module, "is_pin_memory_available", lambda: False)
+    rows = torch.arange(6, dtype=torch.int32).reshape(1, *_SHAPE)
+    device = (
+        torch.accelerator.current_accelerator()
+        if torch.accelerator.is_available()
+        else torch.device("cpu")
+    )
+    outputs = []
+    with closing(_make_worker(1, max_concurrent_batches=1)) as worker:
+        for src in (rows, (rows + 1).to(device), rows + 2):
+            pending = PendingAuxOutput(
+                connector=worker,
+                request_ids=["request"],
+                token_starts=np.array([0]),
+                query_start_loc=np.array([0, 1]),
+                routed_experts_gpu=src,
+            )
+            pending.enqueue_cpu_copy(np.array([1]), np.array([0]))
+            if src.device.type != "cpu":
+                torch.accelerator.synchronize()
+            out = pending.routed_experts
+            assert out is not None
+            np.testing.assert_array_equal(out, src.cpu().numpy())
+            outputs.append(out)
+
+    first, second, third = outputs
+    expect_pinned = pin_available and device.type != "cpu" and is_pin_memory_available()
+    assert not first.base.is_pinned()
+    assert second.base.is_pinned() == expect_pinned
+    assert np.shares_memory(second, third)
 
 
 def test_next_step_does_not_consume_pending_output(monkeypatch):

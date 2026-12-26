@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-mod abort_requests;
 mod anthropic;
 mod cache;
 mod checkpoint;
@@ -16,16 +15,13 @@ mod lora;
 mod metrics;
 pub(crate) mod openai;
 mod output_log;
-mod pause;
 mod profile;
 pub(super) mod render;
+mod rl;
 mod server_info;
 mod sleep;
 mod tokenize;
 mod version;
-mod weight_checker;
-mod weight_transfer;
-mod world_size;
 
 use std::sync::Arc;
 
@@ -40,6 +36,7 @@ use tracing::{info, warn};
 
 use crate::middleware;
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
+use crate::routes::rl::{abort_requests, pause, weight_checker, weight_transfer, world_size};
 use crate::state::AppState;
 use crate::utils::Json;
 
@@ -127,6 +124,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     gates.dev_mode &= has_engine_core;
     gates.runtime_lora_updating &= has_engine_core;
 
+    let orca_layer = from_fn_with_state(state.clone(), middleware::report_orca_load);
     let mut router = Router::new()
         // Health & monitoring
         .route("/health", get(health::health))
@@ -136,8 +134,14 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/version", get(version::version))
         // OpenAI-compatible endpoints
         .route("/v1/models", get(openai::list_models))
-        .route("/v1/completions", post(openai::completions))
-        .route("/v1/chat/completions", post(openai::chat_completions))
+        .route(
+            "/v1/completions",
+            post(openai::completions).layer(orca_layer.clone()),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(openai::chat_completions).layer(orca_layer),
+        )
         // TODO: implement batched chat completions.
         .route("/v1/chat/completions/batch", post(not_supported))
         // TODO: implement elastic EP scaling.
@@ -260,6 +264,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
                 "/shutdown_weight_transfer_engine",
                 post(weight_transfer::shutdown_weight_transfer_engine),
             )
+            .route("/stage_weights", post(weight_transfer::stage_weights))
             .route(
                 "/start_weight_update",
                 post(weight_transfer::start_weight_update),

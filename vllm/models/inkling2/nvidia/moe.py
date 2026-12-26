@@ -7,6 +7,7 @@ rank returns the full all-reduced bf16 output. Checkpoint names under
 `model.llm.layers.N.mlp` map 1:1 to parameters.
 """
 
+import functools
 from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 
@@ -35,6 +36,7 @@ from .ops.block_scales import shuffle_rows, swizzle_block_scales
 from .ops.moe import NUM_COUNTERS, combine, combine_push, route
 from .ops.moe_humming import HummingNVFP4Experts
 from .ops.moe_sm90 import HummingExperts, select_experts
+from .ops.moe_sm90_mega import Inkling2MegaMoEExperts, mega_rank_group
 from .ops.moe_sm120 import bmm as bmm_sm120
 from .ops.seq_parallel import SeqParallel
 from .ops.trtllm_bmm import bmm, expert_plan, load_kernels
@@ -75,6 +77,7 @@ class Inkling2Gate(nn.Module):
         super().__init__()
         assert config.use_gate_bias
         num_experts, hidden = config.n_routed_experts, config.hidden_size
+        self.input_size, self.output_size = hidden, num_experts
         self.topk = config.num_experts_per_tok
         self.route_scale = config.route_scale
         self.weight = nn.Parameter(
@@ -97,7 +100,7 @@ class Inkling2Experts(nn.Module):
     # support it (e.g. BF16 ones plugged in by a model) need not define this.
     supports_lora = False
 
-    def __init__(self, config, quant_format: QuantFormat) -> None:
+    def __init__(self, config, quant_format: QuantFormat, prefix: str = "") -> None:
         super().__init__()
         self.ep_rank = get_tensor_model_parallel_rank()
         self.ep_size = get_tensor_model_parallel_world_size()
@@ -154,6 +157,19 @@ class Inkling2Experts(nn.Module):
         self.sm100 = use_sm100_kernels()
         self.sm120 = current_platform.is_device_capability_family(120)
         vllm_config = get_current_vllm_config_or_none()
+        self.make_mega: Callable[..., Inkling2MegaMoEExperts] | None = None
+        if (
+            current_platform.is_device_capability(90)
+            and self.nvfp4
+            and vllm_config is not None
+            and vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        ):
+            mega_rank_group()
+            self.make_mega = functools.partial(
+                Inkling2MegaMoEExperts, vllm_config, config, prefix=f"{prefix}.mega"
+            )
+        self.mega: Inkling2MegaMoEExperts | None = None
+        self.token_rows: torch.Tensor | None = None
         self.humming_nvfp4 = (
             self.sm120
             and self.nvfp4
@@ -223,6 +239,26 @@ class Inkling2Experts(nn.Module):
                 getattr(self, f"{name}_weight_scale").data,
                 global_scale,
             )
+        if self.make_mega is not None:
+            l1, l2 = weights["w13"], weights["w2"]
+            assert l1[2] is not None and l2[2] is not None
+            if self.mega is None:
+                self.mega = self.make_mega(l1, l2)
+                if self.ep_size > 1:
+                    # The launch writes 0 to the rows of tokens with no local expert.
+                    self.token_rows = torch.arange(
+                        self.mega.max_num_tokens,
+                        dtype=torch.int32,
+                        device=self.ones.device,
+                    )
+            else:
+                self.mega.update_weights(l1, l2)
+            for name in ("w13", "w2"):
+                for suffix in ("weight", "weight_scale"):
+                    attr = f"{name}_{suffix}"
+                    replace_parameter(self, attr, getattr(self.mega, attr))
+                    setattr(self.mega, attr, getattr(self, attr).data)
+            return
         humming = (
             HummingNVFP4Experts(weights, self.shapes)
             if self.humming_nvfp4
@@ -284,9 +320,11 @@ class Inkling2Experts(nn.Module):
         `ops.moe.route` (on Hopper, `routing` is from
         `ops.moe_sm90.select_experts` and `quantized` is None). The routing
         weight is applied inside the SwiGLU, before the down projection.
+        MegaMoE experts at TP 1 return the combined output.
         Without `reduce`, returns the local expert rows and `src2dst` for
         the consumer to combine and reduce, or pushes their combine to the
         token shard owners."""
+        topk = self.topk
         if self.sm100 or self.sm120:
             src2dst, gammas, rows, tiles = routing
             gate_up = self._gemm(quantized, "w13", tiles, plan, 0)
@@ -303,25 +341,31 @@ class Inkling2Experts(nn.Module):
             del gate_up
             down = self._gemm(activated, "w2", tiles, plan, 1)
         else:
-            assert self.humming is not None, "process_weights_after_loading"
             ids, gammas, src2dst = routing
-            down = self.humming(
-                x,
-                ids,
-                gammas,
-                src2dst,
-                self.num_experts * self.ep_size,
-                self.gate_cap,
-                self.up_cap,
-            )
+            if self.mega is not None:
+                down = self.mega(x, gammas.view(ids.shape), ids)
+                if self.token_rows is None:
+                    return down
+                topk, src2dst = 1, self.token_rows[: ids.shape[0]]
+            else:
+                assert self.humming is not None, "process_weights_after_loading"
+                down = self.humming(
+                    x,
+                    ids,
+                    gammas,
+                    src2dst,
+                    self.num_experts * self.ep_size,
+                    self.gate_cap,
+                    self.up_cap,
+                )
         if push is not None:
             # Each rank's fp32 combine is rounded once to bf16.
-            combine_push(down, src2dst, self.topk, push)
+            combine_push(down, src2dst, topk, push)
             return None
         if not reduce:
             return down, src2dst
         # Each rank's fp32 combine is rounded once to bf16 before the all-reduce.
-        out = combine(down, src2dst, self.topk, x.dtype)
+        out = combine(down, src2dst, topk, x.dtype)
         return out if self.ep_size == 1 else tensor_model_parallel_all_reduce(out)
 
 
@@ -338,14 +382,20 @@ class Inkling2RoutingCapture(nn.Module):
 
 class Inkling2MoE(nn.Module):
     def __init__(
-        self, config, quant_format: QuantFormat, visit_ids: Sequence[int] = (0,)
+        self,
+        config,
+        quant_format: QuantFormat,
+        visit_ids: Sequence[int] = (0,),
+        prefix: str = "",
     ) -> None:
         """`visit_ids`: the routed-experts capture row of each pass of the
         layer (`Inkling2ModelConfig.layer_visit_ids`)."""
         super().__init__()
         assert config.n_shared_experts == 0
         self.gate = Inkling2Gate(config)
-        self.experts = Inkling2Experts(config, quant_format)
+        self.experts = Inkling2Experts(config, quant_format, f"{prefix}.experts")
+        # Read by the DeepGEMM MegaMoE warmup: the experts see every token.
+        self.use_sequence_parallel = False
         self.routing_captures = nn.ModuleList(
             Inkling2RoutingCapture(visit) for visit in visit_ids
         )
@@ -354,6 +404,10 @@ class Inkling2MoE(nn.Module):
             torch.tensor([0, config.n_routed_experts], dtype=torch.int32),
             persistent=False,
         )
+
+    @property
+    def use_mega_moe(self) -> bool:
+        return getattr(self.experts, "mega", None) is not None
 
     def routed_expert_ids(self, x: torch.Tensor) -> torch.Tensor:
         """Each token's top-k expert ids `[T, topk]` over all experts: the

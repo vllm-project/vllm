@@ -48,6 +48,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     bind_routed_experts_capturer,
 )
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.platform_utils import is_pin_memory_available
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -360,7 +361,7 @@ class AuxOutputWorkerConnector(ABC):
         self._lock = Lock()
         self._max_concurrent_batches = vllm_config.max_concurrent_batches
         self._max_num_batched_tokens = max_num_batched_tokens
-        # Ring buffer of pinned host slabs for true async CUDA DMA D2H copies.
+        # Ring buffer of pinned host slabs for asynchronous device-to-host copies.
         self._d2h_slot_cursor = 0
         self._pinned_slabs = {}
 
@@ -375,6 +376,7 @@ class AuxOutputWorkerConnector(ABC):
         slabs = self._pinned_slabs
         if slabs is None:
             slabs = self._pinned_slabs = {}
+        pin_memory = src.device.type != "cpu" and is_pin_memory_available()
         key = (field_name, slot)
         slab = slabs.get(key)
         need_rows = src.shape[0]
@@ -384,6 +386,7 @@ class AuxOutputWorkerConnector(ABC):
             or slab.dtype != src.dtype
             or slab.shape[1:] != trailing
             or slab.shape[0] < need_rows
+            or (pin_memory and not slab.is_pinned())
         ):
             alloc_rows = max(need_rows, slab.shape[0] * 2 if slab is not None else 0)
             if self._max_num_batched_tokens > 0:
@@ -394,13 +397,13 @@ class AuxOutputWorkerConnector(ABC):
                 (alloc_rows, *trailing),
                 dtype=src.dtype,
                 device="cpu",
-                pin_memory=src.is_cuda,
+                pin_memory=pin_memory,
             )
             slabs[key] = slab
         dst = slab[:need_rows]
-        dst.copy_(src, non_blocking=src.is_cuda)
-        if src.is_cuda:
-            src.record_stream(torch.cuda.current_stream())
+        dst.copy_(src, non_blocking=pin_memory)
+        if pin_memory:
+            src.record_stream(torch.accelerator.current_stream(src.device))
         return dst.numpy()
 
     @abstractmethod
@@ -482,6 +485,9 @@ class AuxOutputWorkerConnector(ABC):
     def take_dropped_objects(self) -> list[str] | None:
         """Keys of the objects the writer dropped since the last call."""
         return None
+
+    def flush(self, timeout_s: float | None = None) -> None:  # noqa: B027
+        """Wait for all queued auxiliary-output writes to finish."""
 
     def begin_step(self, metadata: AuxOutputConnectorMetadata | None) -> None:
         """Apply one scheduler step's request and block-hash updates.
@@ -879,6 +885,12 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         """Keys of the objects the writer dropped since the last call."""
         writer = self._writer
         return (writer.take_dropped() or None) if writer is not None else None
+
+    def flush(self, timeout_s: float | None = None) -> None:
+        """Wait for all queued asynchronous object-store writes to complete."""
+        writer = self._writer
+        if writer is not None:
+            writer.flush(timeout_s=timeout_s)
 
     def _flush_deferred_put(
         self, deferred: tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]
