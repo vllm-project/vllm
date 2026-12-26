@@ -280,6 +280,12 @@ class EngineCoreRequest(
     # PrefixHashConfig, including any extra keys (LoRA, multimodal, cache salt).
     block_hashes: list[bytes] | None = None
 
+    # Multi-step request group (e.g. online beam search): later steps
+    # (`is_continuation=True`) are allowed to finish during a `mode="wait"`
+    # pause/sleep drain. Appended last for `array_like` compatibility.
+    continuation_group_id: str | None = None
+    is_continuation: bool = False
+
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""

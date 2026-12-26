@@ -461,6 +461,8 @@ class AsyncLLM(EngineClient):
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         kv_hints: KvHintsEnvelope | None = None,
+        continuation_group_id: str | None = None,
+        is_continuation: bool = False,
     ) -> RequestOutputCollector:
         """Add new request to the AsyncLLM."""
         if self.errored:
@@ -565,6 +567,9 @@ class AsyncLLM(EngineClient):
             request.reasoning_ended = reasoning_ended
         if reasoning_parser_kwargs is not None:
             request.reasoning_parser_kwargs = reasoning_parser_kwargs
+        if continuation_group_id is not None:
+            request.continuation_group_id = continuation_group_id
+            request.is_continuation = is_continuation
 
         await self._dp_lora_manager.ensure_loaded(request.lora_request)
         self.input_processor.assign_request_id(request)
@@ -792,6 +797,8 @@ class AsyncLLM(EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        continuation_group_id: str | None = None,
+        is_continuation: bool = False,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Main function called by the API server to kick off a request
             * 1) Making an AsyncStream corresponding to the Request.
@@ -834,6 +841,8 @@ class AsyncLLM(EngineClient):
                 prompt_text=prompt_text,
                 reasoning_ended=reasoning_ended,
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
+                continuation_group_id=continuation_group_id,
+                is_continuation=is_continuation,
             )
 
             # The output_handler task pushes items into the queue.
@@ -1089,6 +1098,10 @@ class AsyncLLM(EngineClient):
     async def resume_generation(self) -> None:
         """Resume generation after `pause_generation`."""
         await self.engine_core.resume_scheduler_async()
+
+    async def end_continuation_group(self, group_id: str) -> None:
+        """Release engine-side tracking for a finished multi-step request."""
+        await self.engine_core.end_continuation_group_async(group_id)
 
     async def is_paused(self) -> bool:
         """Return whether the engine is currently paused."""

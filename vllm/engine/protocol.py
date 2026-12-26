@@ -115,6 +115,8 @@ class EngineClient(ABC):
         kv_hints: KvHintsEnvelope | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        continuation_group_id: str | None = None,
+        is_continuation: bool = False,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Generate outputs for a request."""
         ...
@@ -144,6 +146,9 @@ class EngineClient(ABC):
 
         """
         ...
+
+    async def end_continuation_group(self, group_id: str) -> None:  # noqa: B027
+        """Release engine-side tracking for a finished multi-step request."""
 
     @abstractmethod
     async def notify_kv_transfer_request_rejected(

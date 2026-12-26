@@ -367,6 +367,9 @@ class EngineCoreClient(ABC):
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         raise NotImplementedError
 
+    async def end_continuation_group_async(self, group_id: str) -> None:
+        raise NotImplementedError
+
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
         raise NotImplementedError
 
@@ -1415,6 +1418,10 @@ class AsyncMPClient(MPClient):
         if request_ids and not self.resources.engine_dead:
             await self._send_input(EngineCoreRequestType.ABORT, request_ids)
 
+    async def end_continuation_group_async(self, group_id: str) -> None:
+        if not self.resources.engine_dead:
+            await self.call_utility_async("end_continuation_group", group_id)
+
     async def pause_scheduler_async(
         self, mode: PauseMode = "abort", clear_cache: bool = True
     ) -> None:
@@ -1871,6 +1878,8 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         self.reqs_in_flight: dict[str, EngineIdentity] = {}
         # Open streaming-input sessions, whose aborts go to all engines.
         self.streaming_reqs: set[str] = set()
+        # DP rank affinity for multi-step request groups (e.g. beam search).
+        self.continuation_group_engines: dict[str, EngineIdentity] = {}
 
         # Exact per-engine count of this client's unfinished requests.
         self.engine_inflight: Counter[EngineIdentity] = Counter()
@@ -1901,6 +1910,20 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
         if (engine := self.reqs_in_flight.get(request.request_id)) is not None:
             # This is for streaming-input session affinity.
+            return engine
+
+        if (
+            request.continuation_group_id is not None
+            and (
+                engine := self.continuation_group_engines.get(
+                    request.continuation_group_id
+                )
+            )
+            is not None
+            and engine in self.core_engines
+        ):
+            self.reqs_in_flight[request.request_id] = engine
+            self.engine_inflight[engine] += 1
             return engine
 
         # Engines are in rank order.
@@ -1953,6 +1976,10 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # Record which engine is chosen for this request, to handle aborts.
         self.reqs_in_flight[request.request_id] = chosen_engine
         self.engine_inflight[chosen_engine] += 1
+        if request.continuation_group_id is not None:
+            self.continuation_group_engines[request.continuation_group_id] = (
+                chosen_engine
+            )
         return chosen_engine
 
     async def call_utility_async(self, method: str, *args) -> Any:
@@ -2060,6 +2087,17 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         self, request_ids: list[str], engine: EngineIdentity
     ) -> None:
         await self._send_input(EngineCoreRequestType.ABORT, request_ids, engine)
+
+    async def end_continuation_group_async(self, group_id: str) -> None:
+        engine = self.continuation_group_engines.pop(group_id, None)
+        if (
+            engine is not None
+            and not self.resources.engine_dead
+            and engine in self.core_engines
+        ):
+            await self._call_utility_async(
+                "end_continuation_group", group_id, engine=engine
+            )
 
     async def commit_elastic_ep(self) -> None:
         """Commit prepared elastic EP scaling."""

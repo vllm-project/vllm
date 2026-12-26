@@ -5,12 +5,14 @@ import asyncio
 import math
 from abc import ABC
 from collections.abc import AsyncGenerator, Mapping
+from typing import Any
 
 import numpy as np
 
 from vllm import CompletionOutput, RequestOutput
 from vllm.engine.protocol import EngineClient
 from vllm.inputs import EngineInput
+from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer
 from vllm.sampling_params import BeamSearchParams, SamplingParams
@@ -22,6 +24,8 @@ from .utils import (
     create_sort_beams_key_function,
     get_beam_search_eos_token_ids,
 )
+
+logger = init_logger(__name__)
 
 
 class BeamSearchOnlineMixin(ABC):
@@ -90,151 +94,191 @@ class BeamSearchOnlineMixin(ABC):
             )
         ]
         completed = []
+        continuation_group_id = (
+            f"{request_id}-{random_uuid()}" if max_tokens > 1 else None
+        )
+        end_continuation = getattr(self.engine_client, "end_continuation_group", None)
+        started_continuation = False
+        error_output: RequestOutput | None = None
 
-        for _ in range(max_tokens):
-            tasks = []
-            request_id_batch = f"{request_id}-{random_uuid()}"
+        try:
+            for step in range(max_tokens):
+                tasks = []
+                request_id_batch = f"{request_id}-{random_uuid()}"
+                is_continuation = continuation_group_id is not None and step > 0
+                if continuation_group_id is not None:
+                    started_continuation = True
 
-            for i, beam in enumerate(all_beams):
-                prompt_item = beam.get_prompt()
-                lora_request_item = beam.lora_request
-                request_id_item = f"{request_id_batch}-beam-{i}"
-                task = asyncio.create_task(
-                    collect_from_async_generator(
-                        self.engine_client.generate(
-                            prompt_item,
-                            sampling_params,
-                            request_id_item,
-                            lora_request=lora_request_item,
-                            trace_headers=trace_headers,
-                            session_id=session_id,
-                            priority=priority,
-                            data_parallel_rank=data_parallel_rank,
+                for i, beam in enumerate(all_beams):
+                    prompt_item = beam.get_prompt()
+                    lora_request_item = beam.lora_request
+                    request_id_item = f"{request_id_batch}-beam-{i}"
+                    gen_kwargs: dict[str, Any] = {
+                        "lora_request": lora_request_item,
+                        "trace_headers": trace_headers,
+                        "session_id": session_id,
+                        "priority": priority,
+                        "data_parallel_rank": data_parallel_rank,
+                    }
+                    if continuation_group_id is not None:
+                        gen_kwargs["continuation_group_id"] = continuation_group_id
+                        gen_kwargs["is_continuation"] = is_continuation
+                    task = asyncio.create_task(
+                        collect_from_async_generator(
+                            self.engine_client.generate(
+                                prompt_item,
+                                sampling_params,
+                                request_id_item,
+                                **gen_kwargs,
+                            )
                         )
                     )
-                )
-                tasks.append(task)
+                    tasks.append(task)
 
-            try:
-                output = [x[0] for x in await asyncio.gather(*tasks)]
-            except BaseException:
-                # gather does not cancel siblings when one candidate fails.
-                # Wait for their cleanup so engine requests are aborted too.
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
+                try:
+                    output = [x[0] for x in await asyncio.gather(*tasks)]
+                except BaseException:
+                    # gather does not cancel siblings when one candidate fails.
+                    # Wait for their cleanup so engine requests are aborted too.
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
 
-            for result in output:
-                # check for error finish reason and abort beam search
-                if result.outputs[0].finish_reason == "error":
-                    # yield error output and terminate beam search
-                    yield RequestOutput(
-                        request_id=request_id,
-                        prompt=prompt_text,
-                        outputs=[
-                            CompletionOutput(
-                                index=0,
-                                text="",
-                                token_ids=[],
-                                cumulative_logprob=None,
-                                logprobs=None,
-                                finish_reason="error",
-                            )
-                        ],
-                        finished=True,
-                        prompt_token_ids=prompt_token_ids,
-                        prompt_logprobs=None,
-                    )
-                    return
-
-            if any(result.outputs[0].finish_reason == "abort" for result in output):
-                for beam in all_beams:
-                    beam.finish_reason = "abort"
-                break
-
-            candidates = []
-            for i, result in enumerate(output):
-                current_beam = all_beams[i]
-
-                if result.outputs[0].logprobs is not None:
-                    logprobs = result.outputs[0].logprobs[0]
-                    if allowed is not None:
-                        logprobs = {
-                            token: score
-                            for token, score in sorted(
-                                logprobs.items(),
-                                key=lambda item: item[1].logprob,
-                                reverse=True,
-                            )
-                            if token in allowed and math.isfinite(score.logprob)
-                        }
-                        for score in logprobs.values():
-                            score.rank = None
-                    for token_id, logprob_obj in logprobs.items():
-                        candidate_logprob = (
-                            current_beam.cum_logprob + logprob_obj.logprob
+                for result in output:
+                    # check for error finish reason and abort beam search
+                    if result.outputs[0].finish_reason == "error":
+                        # yield error output and terminate beam search
+                        error_output = RequestOutput(
+                            request_id=request_id,
+                            prompt=prompt_text,
+                            outputs=[
+                                CompletionOutput(
+                                    index=0,
+                                    text="",
+                                    token_ids=[],
+                                    cumulative_logprob=None,
+                                    logprobs=None,
+                                    finish_reason="error",
+                                )
+                            ],
+                            finished=True,
+                            prompt_token_ids=prompt_token_ids,
+                            prompt_logprobs=None,
                         )
-                        if token_id in eos_token_ids and not ignore_eos:
-                            completed.append(
-                                BeamSearchSequence(
-                                    orig_prompt=prompt,
-                                    tokens=current_beam.tokens + [token_id]
-                                    if include_stop_str_in_output
-                                    else current_beam.tokens,
-                                    logprobs=current_beam.logprobs + [logprobs],
-                                    cum_logprob=candidate_logprob,
-                                    finish_reason="stop",
-                                    stop_reason=token_id,
-                                )
-                            )
-                        else:
-                            candidates.append(
-                                (
-                                    candidate_logprob,
-                                    int(token_id),
-                                    current_beam,
-                                    logprobs,
-                                )
-                            )
+                        break
+                if error_output is not None:
+                    break
 
-            # Processing non-EOS tokens
-            candidate_logprobs = np.fromiter(
-                (candidate[0] for candidate in candidates),
-                dtype=np.float64,
-                count=len(candidates),
-            )
-            if len(candidates) <= beam_width:
-                topn_idx = np.argsort(-candidate_logprobs)
-            else:
-                topn_idx = np.argpartition(
-                    -candidate_logprobs,
-                    beam_width - 1,
-                )[:beam_width]
-                topn_idx = topn_idx[np.argsort(-candidate_logprobs[topn_idx])]
+                if any(result.outputs[0].finish_reason == "abort" for result in output):
+                    for beam in all_beams:
+                        beam.finish_reason = "abort"
+                    break
 
-            new_beams = []
-            for idx in topn_idx:
-                cum_logprob, token_id, current_beam, logprobs = candidates[int(idx)]
-                new_beams.append(
-                    BeamSearchSequence(
-                        orig_prompt=prompt,
-                        tokens=current_beam.tokens + [token_id],
-                        logprobs=current_beam.logprobs + [logprobs],
-                        lora_request=current_beam.lora_request,
-                        cum_logprob=cum_logprob,
-                    )
+                candidates = []
+                for i, result in enumerate(output):
+                    current_beam = all_beams[i]
+
+                    if result.outputs[0].logprobs is not None:
+                        logprobs = result.outputs[0].logprobs[0]
+                        if allowed is not None:
+                            logprobs = {
+                                token: score
+                                for token, score in sorted(
+                                    logprobs.items(),
+                                    key=lambda item: item[1].logprob,
+                                    reverse=True,
+                                )
+                                if token in allowed and math.isfinite(score.logprob)
+                            }
+                            for score in logprobs.values():
+                                score.rank = None
+                        for token_id, logprob_obj in logprobs.items():
+                            candidate_logprob = (
+                                current_beam.cum_logprob + logprob_obj.logprob
+                            )
+                            if token_id in eos_token_ids and not ignore_eos:
+                                completed.append(
+                                    BeamSearchSequence(
+                                        orig_prompt=prompt,
+                                        tokens=current_beam.tokens + [token_id]
+                                        if include_stop_str_in_output
+                                        else current_beam.tokens,
+                                        logprobs=current_beam.logprobs + [logprobs],
+                                        cum_logprob=candidate_logprob,
+                                        finish_reason="stop",
+                                        stop_reason=token_id,
+                                    )
+                                )
+                            else:
+                                candidates.append(
+                                    (
+                                        candidate_logprob,
+                                        int(token_id),
+                                        current_beam,
+                                        logprobs,
+                                    )
+                                )
+
+                # Processing non-EOS tokens
+                candidate_logprobs = np.fromiter(
+                    (candidate[0] for candidate in candidates),
+                    dtype=np.float64,
+                    count=len(candidates),
                 )
+                if len(candidates) <= beam_width:
+                    topn_idx = np.argsort(-candidate_logprobs)
+                else:
+                    topn_idx = np.argpartition(
+                        -candidate_logprobs,
+                        beam_width - 1,
+                    )[:beam_width]
+                    topn_idx = topn_idx[np.argsort(-candidate_logprobs[topn_idx])]
 
-            # Finished hypotheses never change score. Keep only the ones that
-            # could still be returned, preserving insertion order on ties.
-            if len(completed) > beam_width:
-                completed = sorted(completed, key=sort_beams_key, reverse=True)[
-                    :beam_width
-                ]
-            all_beams = new_beams
-            if not all_beams:
-                break
+                new_beams = []
+                for idx in topn_idx:
+                    cum_logprob, token_id, current_beam, logprobs = candidates[int(idx)]
+                    new_beams.append(
+                        BeamSearchSequence(
+                            orig_prompt=prompt,
+                            tokens=current_beam.tokens + [token_id],
+                            logprobs=current_beam.logprobs + [logprobs],
+                            lora_request=current_beam.lora_request,
+                            cum_logprob=cum_logprob,
+                        )
+                    )
+
+                # Finished hypotheses never change score. Keep only the ones that
+                # could still be returned, preserving insertion order on ties.
+                if len(completed) > beam_width:
+                    completed = sorted(completed, key=sort_beams_key, reverse=True)[
+                        :beam_width
+                    ]
+                all_beams = new_beams
+                if not all_beams:
+                    break
+        finally:
+            if (
+                started_continuation
+                and continuation_group_id is not None
+                and end_continuation is not None
+            ):
+
+                async def _end_continuation() -> None:
+                    try:
+                        await end_continuation(continuation_group_id)
+                    except Exception:
+                        logger.debug(
+                            "Failed to end continuation group %s",
+                            continuation_group_id,
+                            exc_info=True,
+                        )
+
+                await asyncio.shield(_end_continuation())
+
+        if error_output is not None:
+            yield error_output
+            return
 
         completed.extend(all_beams)
         sorted_completed = sorted(completed, key=sort_beams_key, reverse=True)
