@@ -62,6 +62,28 @@ DEFAULT_LANGUAGE_WRAPPER_KEY = "language_model"
 class SupportsLoRAModel(nn.Module, SupportsLoRA): ...
 
 
+def _set_lora_slice_mask(
+    module: BaseLayerWithLoRA, index: int, lora: LoRALayerWeights | None
+) -> None:
+    """Mark the slices of slot `index` that `lora` has weights for (none if the
+    adapter does not target the module); the LoRA kernels skip the rest."""
+    mask = getattr(module, "lora_slice_mask", None)
+    if mask is None:
+        return
+    if lora is None or not isinstance(lora.lora_a, list):
+        mask[index] = int(lora is not None)
+        return
+    pairs = zip(lora.lora_a, lora.lora_b)
+    row = [int(a is not None and b is not None) for a, b in pairs]
+    if len(row) != mask.size(1):
+        row = [1]  # Groups that don't line up with the slices run every slice.
+    if min(row) == max(row):
+        mask[index] = row[0]
+    else:
+        for i, v in enumerate(row):
+            mask[index, i] = v
+
+
 class AdapterLRUCache(LRUCache[int, T]):
     def __init__(self, capacity: int, deactivate_fn: Callable[[int], object]):
         super().__init__(capacity)
@@ -388,6 +410,7 @@ class LoRAModelManager:
             module_lora = self._get_lora_layer_weights(lora_model, module_name)
             if not module_lora:
                 module.reset_lora(index)
+                _set_lora_slice_mask(module, index, None)
                 logger.debug(
                     "No LoRA weights found for module %s, skipping.", module_name
                 )
@@ -398,6 +421,7 @@ class LoRAModelManager:
                 module_lora.lora_a,
                 module_lora.lora_b,
             )
+            _set_lora_slice_mask(module, index, module_lora)
             num_lora_weights_applied += 1
             logger.debug("Successfully loaded LoRA weights for module %s.", module_name)
         if num_lora_weights_applied == 0:

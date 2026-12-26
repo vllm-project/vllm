@@ -101,6 +101,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         x: torch.Tensor,
         lora_a_stacked: tuple[torch.Tensor, ...],
         scale: float,
+        *,
+        slice_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ):
         """Performs GEMM  for multiple slices of lora_a.
@@ -114,6 +116,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             x (torch.Tensor): Input tensor
             lora_a_stacked (tuple[torch.Tensor, ...]): lora_a's weights
             scale (float): Scaling factor for the operation
+            slice_mask (torch.Tensor | None): [max_loras, num_slices] int32;
+                0 skips that (slot, slice) pair.
             **kwargs: Unused; accepted for compatibility with the base class signature.
 
         """
@@ -127,6 +131,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             ),
             scale,
             split_k_reduction=self.lora_config.split_k_reduction,
+            slice_mask=slice_mask,
         )
 
     def add_expand(
@@ -137,6 +142,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         output_slices: tuple[int, ...],
         offset_start: int = 0,
         add_inputs=True,
+        *,
+        slice_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> None:
         """Performs GEMM for multiple slices of lora_b.
@@ -156,6 +163,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             add_inputs (bool): If True, add LoRA output to y; if False, write
                 LoRA-only output to y (used for dual-stream when base and LoRA
                 run on different CUDA streams). Defaults to True.
+            slice_mask (torch.Tensor | None): [max_loras, num_slices] int32;
+                0 skips that (slot, slice) pair.
             **kwargs: Unused; accepted for compatibility with the base class signature.
 
         """
@@ -175,6 +184,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             ),
             offset_start=offset_start,
             add_inputs=add_inputs,
+            slice_mask=slice_mask,
         )
 
         y = y.view_as(y_org)
@@ -242,8 +252,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             scale (float): Scaling factor.
             output_slices (tuple[int, ...]): Every slice's size.
             buffer (Optional[torch.Tensor]): Defaults to None.
-            **kwargs: Accepts `add_inputs` (bool, defaults to True); any other
-                keys are ignored.
+            **kwargs: Accepts `add_inputs` (bool, defaults to True) and
+                `slice_mask` (see `add_shrink`); any other keys are ignored.
 
         """
         assert len(lora_a_stacked) == len(lora_b_stacked) == len(output_slices)
