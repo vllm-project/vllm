@@ -1745,17 +1745,35 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         )
         assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
 
-        workspace = current_workspace_manager().get_simultaneous(
-            *self._prefill_workspace_shapes(M, num_prefill_tokens, q)
-        )
-        kv_rows = workspace[0].view(-1, q.shape[-1])
-        if mxfp8_out is not None:
-            output = workspace[1]
+        workspace_manager = current_workspace_manager()
+        use_retained_kv = not swa_only and mxfp8_out is None
+        kv_rows = None
+        if not use_retained_kv:
+            workspace = workspace_manager.get_simultaneous(
+                *self._prefill_workspace_shapes(M, num_prefill_tokens, q)
+            )
+            kv_rows = workspace[0].view(-1, q.shape[-1])
+            if mxfp8_out is not None:
+                output = workspace[1]
         assert output is not None
-        for chunk_start, chunk_end, chunk_N, chunk_M in chunk_plan:
+        for chunk in chunk_plan:
+            chunk_start, chunk_end, chunk_N, chunk_M = chunk
             chunk_size = chunk_end - chunk_start
-            kv = kv_rows[: chunk_size * chunk_M].view(chunk_size, chunk_M, -1)
-            if not swa_only:
+            if use_retained_kv:
+                # As in nvidia/flash_mla_mega_attn.py: consumers reuse the retained
+                # compressed KV and rewrite only their SWA columns.
+                kv, intact = workspace_manager.get_retained(
+                    (self.compressed_cache_prefix, chunk),
+                    (chunk_size, chunk_M, q.shape[-1]),
+                    torch.bfloat16,
+                )
+                need_compressed_gather = self.always_gathers_compressed_kv or not intact
+            else:
+                assert kv_rows is not None
+                kv = kv_rows[: chunk_size * chunk_M].view(chunk_size, chunk_M, -1)
+                need_compressed_gather = not swa_only
+
+            if need_compressed_gather:
                 assert attn_metadata is not None
                 assert compressed_k_cache is not None
                 block_table = attn_metadata.block_table[num_decodes:]
