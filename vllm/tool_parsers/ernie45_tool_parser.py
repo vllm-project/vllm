@@ -44,8 +44,12 @@ class Ernie45ToolParser(ToolParser):
         self.tool_calls_start_token = self.tool_call_start_token
         self.newline_token: str = "<0x0A>"
 
+        # Consume JSON strings whole, so that a tag inside one is not a delimiter.
         self.tool_call_regex = re.compile(
-            r"<tool_call>\s*(?P<json>\{.*?\})\s*</tool_call>", re.DOTALL
+            r"<tool_call>\s*"
+            r'(?P<json>\{(?:[^"}]++|"(?:[^"\\]|\\.)*+"|\})*?\})'
+            r"\s*</tool_call>",
+            re.DOTALL,
         )
 
         if not self.model_tokenizer:
@@ -82,6 +86,10 @@ class Ernie45ToolParser(ToolParser):
         else:
             try:
                 tool_call_json_list = self.tool_call_regex.findall(model_output)
+                if not tool_call_json_list:
+                    return ExtractedToolCallInformation(
+                        tools_called=False, tool_calls=[], content=model_output
+                    )
 
                 tool_calls = []
                 for tool_call_json in tool_call_json_list:
@@ -162,8 +170,9 @@ class Ernie45ToolParser(ToolParser):
 
             return DeltaMessage(content=content if content else None)
         logger.debug("cur_text = %s", cur_text)
-        end_idx = cur_text.find(self.tool_call_end_token)
-        if end_idx != -1:
+        if self.tool_call_end_token in cur_text and (
+            match := self.tool_call_regex.search(cur_text)
+        ):
             if self.current_tool_id == -1:
                 self.current_tool_id = 0
                 self.prev_tool_call_arr = []
@@ -174,7 +183,7 @@ class Ernie45ToolParser(ToolParser):
                 self.streamed_args_for_tool.append("")
 
             extracted_tool_calls = self.extract_tool_calls(
-                cur_text[: end_idx + len(self.tool_call_end_token)], request
+                cur_text[: match.end()], request
             )
 
             if len(extracted_tool_calls.tool_calls) == 0:
@@ -203,7 +212,7 @@ class Ernie45ToolParser(ToolParser):
                 ],
             )
             self.current_tool_id += 1
-            self._buffer = cur_text[end_idx + len(self.tool_call_end_token) :]
+            self._buffer = cur_text[match.end() :]
             return delta
 
         self._buffer = cur_text[start_idx:]
