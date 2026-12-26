@@ -180,6 +180,32 @@ def test_fused_topk_softplus_sqrt(
     not current_platform.is_cuda_alike(),
     reason="This test is skipped on non-CUDA platform.",
 )
+@pytest.mark.parametrize("case", ["weight_cancellation", "repeated_expert"])
+def test_fused_topk_softplus_sqrt_extreme_bias(case: str):
+    # Alternating raw weights 5 and 11 sum to 64 for the last eight experts.
+    logits = torch.tensor([[25.0, 121.0]], device="cuda").repeat(1, 64)
+    bias = torch.arange(128, device="cuda", dtype=torch.float32)
+    if case == "weight_cancellation":
+        bias *= 2**28
+    else:
+        bias = bias * 16 - 20000
+
+    expected = _torch_topk_softplus_sqrt(logits, 8, True, 1.0, bias)
+    actual = fused_topk_bias(
+        hidden_states=torch.empty_like(logits),
+        gating_output=logits,
+        scoring_func="sqrtsoftplus",
+        e_score_correction_bias=bias,
+        topk=8,
+        renormalize=True,
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="This test is skipped on non-CUDA platform.",
+)
 @pytest.mark.parametrize("num_tokens", [1, 33, 128])
 @pytest.mark.parametrize("hidden_size", [1024, 2048])
 @pytest.mark.parametrize("num_experts", [256, 384, 512])
