@@ -120,6 +120,7 @@ def check_implementation(
     kwargs_ref: dict[str, Any] | None = None,
     kwargs_test: dict[str, Any] | None = None,
     num_fused: dict[str, int] | None = None,
+    always_check_logprobs: bool = False,
     **kwargs,
 ):
     if num_fused is None:
@@ -162,6 +163,7 @@ def check_implementation(
         outputs_1_lst=outputs_test,
         name_0="ref",
         name_1="test",
+        always_check_logprobs=always_check_logprobs,
     )
 
 
@@ -211,6 +213,7 @@ def test_output_head_transform(
         kwargs_test={"dtype": "float32"},
         # `Wi` already holds the input and gate projections
         num_fused={"GLUFuser": 0, "QKVFuser": 1},
+        always_check_logprobs=True,
         model_impl="transformers",
     )
 
@@ -246,19 +249,9 @@ def test_output_head_lora(
     base_model = AutoModelForCausalLM.from_pretrained(model)
     get_peft_model(base_model, config).save_pretrained(tmp_path)
     args = (example_prompts, 8, 5)  # prompts, max tokens, logprobs
-    # The head's logits, as `HfRunner`'s logprobs skip what it applies before `decoder`
-    greedy = dict(do_sample=False, output_logits=True, return_dict_in_generate=True)
-    hf_outputs = []
     with hf_runner(model) as hf_model:
-        peft_model = PeftModel.from_pretrained(hf_model.model, tmp_path)
-        tokenizer = hf_model.tokenizer
-        for prompt in example_prompts:
-            inputs = hf_model.wrap_device(tokenizer(prompt, return_tensors="pt"))
-            output = peft_model.generate(**inputs, **greedy, max_new_tokens=8)
-            token_ids = output.sequences[0, inputs["input_ids"].shape[1] :].tolist()
-            steps = [x[0].float().log_softmax(-1).topk(5) for x in output.logits]
-            top5 = [dict(zip(i.tolist(), v.tolist())) for v, i in steps]
-            hf_outputs.append((token_ids, tokenizer.decode(token_ids), top5))
+        hf_model.model = PeftModel.from_pretrained(hf_model.model, tmp_path)
+        hf_outputs = hf_model.generate_greedy_logprobs_limit(*args)
     # LoRA's kernels need half precision
     kwargs = dict(
         model_impl="transformers",
