@@ -914,7 +914,7 @@ class VllmConfig:
 
     @property
     def use_cumem_cudagraph_pool(self) -> bool:
-        """Whether CUDA graphs go to the sleep-mode pool that sleep offloads."""
+        """Whether CUDA graphs go to the cuMem pool that sleep offloads."""
         model_config = self.model_config
         return (
             model_config is not None
