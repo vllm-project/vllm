@@ -965,6 +965,7 @@ class CoreEngineActorManager:
         cur_vllm_config: VllmConfig,
         new_data_parallel_size: int,
         num_redundant_experts: int,
+        draft_redundant: int | None,
     ) -> None:
         import copy
 
@@ -1008,9 +1009,9 @@ class CoreEngineActorManager:
             if new_data_parallel_size > 1:
                 _apply_dp_identity_suffix(dp_vllm_config, rank)
             dp_vllm_config.parallel_config.data_parallel_size = new_data_parallel_size
-            dp_vllm_config.parallel_config.eplb_config.num_redundant_experts = (
-                num_redundant_experts
-            )
+            eplb_config = dp_vllm_config.parallel_config.eplb_config
+            eplb_config.num_redundant_experts = num_redundant_experts
+            eplb_config.draft_num_redundant_experts = draft_redundant
             dp_vllm_config.parallel_config.placement_group = pg
 
             # Check if this placement group is on the head node

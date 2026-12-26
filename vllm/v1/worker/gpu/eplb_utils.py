@@ -105,22 +105,24 @@ class EPLBController:
         # if speculator is a moe model, add it to eplb
         if (
             speculator is None
+            or speculative_config is None
             or not hasattr(speculator, "model")
             or not self.parallel_config.enable_eplb
-            or load_dummy_weights
+            or (load_dummy_weights and not self.parallel_config.enable_elastic_ep)
         ):
             return False
 
         draft_model = speculator.model
         draft_moe_model = get_mixture_of_experts_model(draft_model)
-        if not draft_model_supports_eplb(speculative_config, draft_moe_model):
+        if self.parallel_config.enable_elastic_ep:
+            if speculative_config.resolved_draft_num_redundant_experts is None:
+                return False
+            if draft_moe_model is None:
+                raise ValueError("Elastic EP requires a MoE draft implementing EPLB.")
+        elif not draft_model_supports_eplb(speculative_config, draft_moe_model):
             return False
         assert draft_moe_model is not None
 
-        assert not self.parallel_config.enable_elastic_ep, (
-            "Elastic EP is not supported with draft model."
-        )
-        assert speculative_config is not None
         draft_model_config = speculative_config.draft_model_config
         assert draft_model_config is not None
         logger.info_once(

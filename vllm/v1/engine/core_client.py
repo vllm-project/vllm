@@ -1886,7 +1886,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         )
 
         assert len(self.core_engines) > 1
-        self._prepared_elastic_ep: tuple[int, int] | None = None
+        self._prepared_elastic_ep: tuple[int, int, int | None] | None = None
 
         self.eng_start_index = (
             len(self.core_engines) * self.client_index
@@ -2066,16 +2066,58 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         prepared = self._prepared_elastic_ep
         if prepared is None:
             raise RuntimeError("Elastic EP scaling has not been prepared")
-        new_data_parallel_size, num_redundant_experts = prepared
+        new_data_parallel_size, num_redundant_experts, draft_redundant = prepared
         cur_data_parallel_size = len(self.core_engines)
         if new_data_parallel_size > cur_data_parallel_size:
             await self._commit_scale_up_elastic_ep(new_data_parallel_size)
         else:
             await self._commit_scale_down_elastic_ep(new_data_parallel_size)
-        self.vllm_config.parallel_config.eplb_config.num_redundant_experts = (
-            num_redundant_experts
-        )
+        eplb_config = self.vllm_config.parallel_config.eplb_config
+        eplb_config.num_redundant_experts = num_redundant_experts
+        eplb_config.draft_num_redundant_experts = draft_redundant
         self._prepared_elastic_ep = None
+
+    @staticmethod
+    def _calculate_num_redundant_experts(
+        vllm_config: VllmConfig, old_dp_size: int, new_dp_size: int
+    ) -> tuple[int, int | None]:
+        """Keep each model's physical expert count per DP rank fixed."""
+
+        def scale(num_experts: int, redundant: int, *, draft: bool = False) -> int:
+            physical = num_experts + redundant
+            scaled = physical * new_dp_size // old_dp_size - num_experts
+            if scaled >= 0:
+                return scaled
+            if draft:
+                raise ValueError(
+                    f"Cannot scale to DP size {new_dp_size}: not enough slots "
+                    "to retain all draft experts."
+                )
+            raise ValueError(
+                f"Cannot scale to data_parallel_size {new_dp_size}, "
+                f"minimum is {-(-num_experts * old_dp_size // physical)}"
+            )
+
+        eplb = vllm_config.parallel_config.eplb_config
+        target = scale(
+            vllm_config.model_config.get_num_experts(), eplb.num_redundant_experts
+        )
+        spec = vllm_config.speculative_config
+        if (
+            spec is None
+            or spec.resolved_draft_num_redundant_experts is None
+            or spec.prefill_context_kv_only
+        ):
+            return target, None
+
+        redundant = eplb.draft_num_redundant_experts
+        if redundant is None:
+            redundant = spec.resolved_draft_num_redundant_experts
+        count = type(spec.speculator_config).verify_draft_eplb(spec)
+        if count is None:
+            assert spec.draft_model_config is not None
+            count = spec.draft_model_config.get_num_experts()
+        return target, scale(count, redundant, draft=True)
 
     async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
         """Prepare elastic EP scaling without routing requests to new engines."""
@@ -2094,29 +2136,20 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                 "--elastic-ep-max-dp-size is "
                 f"{parallel_config.elastic_ep_max_dp_size}."
             )
-        num_experts = self.vllm_config.model_config.get_num_experts()
-        num_physical_experts = (
-            num_experts + parallel_config.eplb_config.num_redundant_experts
+        num_redundant_experts, draft_redundant = self._calculate_num_redundant_experts(
+            self.vllm_config, cur_data_parallel_size, new_data_parallel_size
         )
-        num_redundant_experts = (
-            num_physical_experts * new_data_parallel_size // cur_data_parallel_size
-            - num_experts
-        )
-        if num_redundant_experts < 0:
-            # Scaling keeps physical experts per engine fixed, so below this
-            # size the logical experts no longer fit.
-            raise ValueError(
-                f"Cannot scale to data_parallel_size {new_data_parallel_size}, "
-                f"minimum is "
-                f"{-(-num_experts * cur_data_parallel_size // num_physical_experts)}"
-            )
         if new_data_parallel_size < cur_data_parallel_size:
             await self._prepare_scale_down_elastic_ep(new_data_parallel_size)
         else:
             await self._prepare_scale_up_elastic_ep(
-                new_data_parallel_size, num_redundant_experts
+                new_data_parallel_size, num_redundant_experts, draft_redundant
             )
-        self._prepared_elastic_ep = new_data_parallel_size, num_redundant_experts
+        self._prepared_elastic_ep = (
+            new_data_parallel_size,
+            num_redundant_experts,
+            draft_redundant,
+        )
 
     def _eep_wait_for_setup_switch_complete(self) -> asyncio.Future:
         """Wait for core engines to switch to the new setup.
@@ -2168,6 +2201,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         self,
         new_data_parallel_size: int,
         num_redundant_experts: int,
+        draft_redundant: int | None,
     ) -> None:
         """Prepare scale up by creating new engine cores and reconfiguring
         existing ones."""
@@ -2189,6 +2223,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             self.vllm_config,
             new_data_parallel_size,
             num_redundant_experts,
+            draft_redundant,
         )
 
         # Phase 3: Wait for new engines to be created

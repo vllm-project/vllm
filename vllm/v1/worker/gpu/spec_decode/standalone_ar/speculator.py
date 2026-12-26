@@ -110,12 +110,20 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
     ) -> nn.Module:
         spec = self.speculative_config
         assert spec is not None
+        draft_vllm_config = spec.apply_draft_overrides(self.vllm_config)
+        parallel_config = spec.draft_parallel_config
+        if (
+            self.vllm_config.parallel_config.enable_elastic_ep
+            and self.draft_model_config.is_moe
+        ):
+            parallel_config = draft_vllm_config.parallel_config
         draft_vllm_config = replace(
-            spec.apply_draft_overrides(self.vllm_config),
+            draft_vllm_config,
             model_config=self.draft_model_config,
             quant_config=None,
             parallel_config=replace(
-                spec.draft_parallel_config,
+                parallel_config,
+                tensor_parallel_size=spec.draft_parallel_config.tensor_parallel_size,
                 rank=self.vllm_config.parallel_config.rank,
             ),
         )
@@ -215,6 +223,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         skip_attn: bool,
         batch_desc: BatchExecutionDescriptor,
     ) -> None:
+        self._prepare_eplb_forward(num_reqs)
         num_reqs_padded = batch_desc.num_reqs or num_reqs
         if skip_attn:
             last_positions = input_batch.positions[
@@ -343,6 +352,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
 
         if skip_attn:
             src_tokens = input_batch.num_tokens
+            self._prepare_eplb_forward(src_tokens)
             self.last_token_indices[:num_reqs] = self._accepted_last_indices(
                 input_batch, num_rejected, num_reqs
             )
@@ -366,6 +376,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 max_num_reqs=self.max_num_reqs,
                 max_model_len=self.max_model_len,
             )
+            self._prepare_eplb_forward(total_expanded)
             max_query_len = int(input_batch.num_scheduled_tokens.max())
             uniform_token_count = get_uniform_decode_token_count(
                 num_reqs,

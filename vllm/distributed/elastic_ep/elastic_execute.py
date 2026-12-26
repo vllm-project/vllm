@@ -6,6 +6,7 @@ from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from itertools import chain
 from typing import TYPE_CHECKING
 
 import torch
@@ -15,7 +16,7 @@ from torch.distributed import P2POp
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.wrapper import reset_compile_wrapper
-from vllm.config import ParallelConfig, set_current_vllm_config
+from vllm.config import ModelConfig, ParallelConfig, set_current_vllm_config
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import (
     get_dp_group,
@@ -110,7 +111,9 @@ class ElasticEPScalingExecutor:
         self.worker_ref = weakref.ref(worker)
         self.reconfig_request = None
         self._staged_moe_quant_methods: dict[nn.Module, FusedMoEMethodBase] = {}
-        self._prepared_eplb_communicator: EplbCommunicator | None = None
+        self._prepared_eplb_communicators: list[
+            tuple[ModelConfig, EplbCommunicator]
+        ] = []
         self._async_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="ElasticEPAsync"
         )
@@ -128,6 +131,24 @@ class ElasticEPScalingExecutor:
         return can_reuse_fused_moe_kernel(
             self.worker.vllm_config.parallel_config,
         )
+
+    def _eplb_model_configs(self) -> tuple[ModelConfig, ...]:
+        runner = self.worker.model_runner
+        # Match the communicator creation order on joining workers.
+        if (
+            runner.get_draft_model() is not None
+            and runner.speculator.eplb_state is not None
+        ):
+            return (runner.speculative_config.draft_model_config, runner.model_config)
+        return (runner.model_config,)
+
+    def _moe_modules(self) -> list[nn.Module]:
+        return [
+            module
+            for state in self.worker.model_runner.eplb_state.model_states.values()
+            for module in state.model.modules()
+            if is_moe_layer(module)
+        ]
 
     def _transfer_non_expert_weights(
         self,
@@ -153,23 +174,17 @@ class ElasticEPScalingExecutor:
                 expert_weights_set.add(weight.data_ptr())
 
         state_dict = model.state_dict()
+        draft = self.worker.model_runner.get_draft_model()
+        draft_state = draft.state_dict() if draft is not None else {}
         all_params = []
 
-        for name, param in state_dict.items():
+        for name, param in chain(state_dict.items(), draft_state.items()):
             if name.endswith("expert_map") or name.find("._shared_experts") != -1:
                 continue
             if param.data_ptr() not in expert_weights_set:
                 all_params.append(param.data)
-
-        draft = self.worker.model_runner.get_draft_model()
-        if draft is not None:
-            target_ptrs = {param.data_ptr() for param in state_dict.values()}
-            # The dense draft is separate from the target except for shared weights.
-            all_params.extend(
-                param.data
-                for param in draft.state_dict().values()
-                if param.data_ptr() not in target_ptrs
-            )
+                # The draft may share embeddings or the output head with the target.
+                expert_weights_set.add(param.data_ptr())
 
         assert len(all_params) > 0
         p2p_ops = []
@@ -333,9 +348,10 @@ class ElasticEPScalingExecutor:
         model_runner = self.worker.model_runner
         eplb_state = model_runner.eplb_state
         assert eplb_state is not None
-        self._prepared_eplb_communicator = eplb_state.create_communicator(
-            model_runner.model_config, eplb_group
-        )
+        self._prepared_eplb_communicators = [
+            (config, eplb_state.create_communicator(config, eplb_group))
+            for config in self._eplb_model_configs()
+        ]
 
     def transfer_weights(self, old_dp_size: int, new_dp_size: int) -> None:
         standby_dp_group = get_standby_dp_group()
@@ -372,14 +388,11 @@ class ElasticEPScalingExecutor:
 
         ranks_to_send = list(range(old_dp_size + recv_begin, old_dp_size + recv_end))
 
-        # EPLB may register only the language model of a multimodal target.
-        # Use its expert_weights to filter the full target's state_dict.
-        model_runner = self.worker.model_runner
-        model = model_runner.get_model()
-        eplb_state = model_runner.eplb_state
-        assert eplb_state is not None
-        model_state = eplb_state.model_states[
-            hash_config_cached(model_runner.model_config)
+        model = self.worker.model_runner.get_model()
+        expert_weights = [
+            layer
+            for state in self.worker.model_runner.eplb_state.model_states.values()
+            for layer in state.model.expert_weights
         ]
         for new_worker_rank in sorted(ranks_to_send):
             self._transfer_non_expert_weights(
@@ -387,7 +400,7 @@ class ElasticEPScalingExecutor:
                 is_sender=True,
                 peer_rank=new_worker_rank,
                 dp_group=standby_dp_group,
-                expert_weights=model_state.model.expert_weights,
+                expert_weights=expert_weights,
             )
         torch.accelerator.synchronize()
 
@@ -403,18 +416,18 @@ class ElasticEPScalingExecutor:
     def broadcast_expert_mapping(self) -> None:
         standby_dp_group = get_standby_dp_group()
         assert standby_dp_group is not None
-        model_config = self.worker.model_runner.model_config
         eplb_state = self.worker.model_runner.eplb_state
         assert eplb_state is not None
         eplb_state.drain_async()
-        eplb_model_state = eplb_state.model_states[hash_config_cached(model_config)]
-        physical_to_logical = eplb_model_state.physical_to_logical_map_buffer
-        broadcast_expert_mapping(
-            physical_to_logical=physical_to_logical,
-            dp_group=standby_dp_group,
-            src_rank=0,
-            device=self.worker.device,
-        )
+        for model_config in self._eplb_model_configs():
+            eplb_model_state = eplb_state.model_states[hash_config_cached(model_config)]
+            physical_to_logical = eplb_model_state.physical_to_logical_map_buffer
+            broadcast_expert_mapping(
+                physical_to_logical=physical_to_logical,
+                dp_group=standby_dp_group,
+                src_rank=0,
+                device=self.worker.device,
+            )
 
     def _make_eep_moe_config(self, module, dp_group, ep_group):
         parallel_config = self.worker.vllm_config.parallel_config
@@ -436,8 +449,7 @@ class ElasticEPScalingExecutor:
     def stage_standby_moe_quant_methods(self, all2all_manager) -> None:
         standby_dp_group = get_standby_dp_group()
         standby_ep_group = get_standby_ep_group()
-        model = self.worker.model_runner.get_model()
-        moe_modules = [module for module in model.modules() if is_moe_layer(module)]
+        moe_modules = self._moe_modules()
         self._staged_moe_quant_methods.clear()
         with set_current_vllm_config(self.worker.vllm_config):
             for module in moe_modules:
@@ -454,8 +466,7 @@ class ElasticEPScalingExecutor:
                     self._staged_moe_quant_methods[module] = staged_quant_method
 
     def _commit_staged_moe_quant_methods(self) -> None:
-        model = self.worker.model_runner.get_model()
-        moe_modules = [module for module in model.modules() if is_moe_layer(module)]
+        moe_modules = self._moe_modules()
         for module in moe_modules:
             staged_quant_method = self._staged_moe_quant_methods.pop(module, None)
             if staged_quant_method is None:
@@ -556,17 +567,13 @@ class ElasticEPScalingExecutor:
             reconfig_request.new_data_parallel_master_port
         )
 
+        runner = self.worker.model_runner
+        if runner.get_draft_model() is not None:
+            runner.speculator.dp_size = new_dp_size
+            runner.speculator.dp_rank = parallel_config.data_parallel_rank
+
         # Reconfigure MoE modules with new EP size
-        moe_modules = [
-            module
-            for module in self.worker.model_runner.model.modules()
-            if is_moe_layer(module)
-        ]
-        num_local_experts = moe_modules[0].moe_config.num_local_experts
-        assert all(
-            module.moe_config.num_local_experts == num_local_experts
-            for module in moe_modules
-        ), "All MoE modules must have the same number of experts"
+        moe_modules = self._moe_modules()
         dp_group = get_dp_group()
         ep_group = get_ep_group()
         for module in moe_modules:
@@ -574,32 +581,40 @@ class ElasticEPScalingExecutor:
             module._set_moe_config(new_moe_config)
 
         # Update EPLB state
-        eplb_state = self.worker.model_runner.eplb_state
+        eplb_state = runner.eplb_state
         assert eplb_state is not None
-        model_config = self.worker.model_runner.model_config
-        eplb_model_state = eplb_state.model_states[hash_config_cached(model_config)]
+        for model_config in self._eplb_model_configs():
+            eplb_model_state = eplb_state.model_states[hash_config_cached(model_config)]
+            model = eplb_model_state.model
+            num_local_experts = model.num_local_physical_experts
+            assert all(
+                module.moe_config.num_local_experts == num_local_experts
+                for module in model.moe_layers
+            ), "All MoE modules in a model must have the same number of experts"
 
-        num_physical_experts = num_local_experts * new_ep_size
-        num_logical_experts = eplb_model_state.logical_replica_count.shape[1]
-        parallel_config.eplb_config.num_redundant_experts = (
-            num_physical_experts - num_logical_experts
-        )
-        eplb_state.reconfigure_physical_expert_slots(model_config, num_physical_experts)
+            num_physical_experts = num_local_experts * new_ep_size
+            redundant = num_physical_experts - model.num_logical_experts
+            if model_config is runner.model_config:
+                parallel_config.eplb_config.num_redundant_experts = redundant
+            else:
+                parallel_config.eplb_config.draft_num_redundant_experts = redundant
+            eplb_state.reconfigure_physical_expert_slots(
+                model_config, num_physical_experts
+            )
+            with set_current_vllm_config(self.worker.vllm_config):
+                model.set_eplb_state(
+                    eplb_model_state.expert_load_pass_buffer,
+                    eplb_model_state.logical_to_physical_map,
+                    eplb_model_state.logical_replica_count,
+                )
+                eplb_state._propagate_shared_tensors(
+                    model, eplb_model_state.num_unpadded_tokens_tensors
+                )
+                model.update_physical_experts_metadata(
+                    num_physical_experts, num_local_experts
+                )
 
-        model = eplb_model_state.model
         with set_current_vllm_config(self.worker.vllm_config):
-            model.set_eplb_state(
-                eplb_model_state.expert_load_pass_buffer,
-                eplb_model_state.logical_to_physical_map,
-                eplb_model_state.logical_replica_count,
-            )
-            eplb_state._propagate_shared_tensors(
-                model, eplb_model_state.num_unpadded_tokens_tensors
-            )
-            model.update_physical_experts_metadata(
-                num_physical_experts=num_physical_experts,
-                num_local_physical_experts=num_local_experts,
-            )
             self._commit_staged_moe_quant_methods()
             get_ep_all2all_manager().commit_ep_size()
             # Legacy modular methods need to be recreated for the new EP size.
@@ -607,9 +622,10 @@ class ElasticEPScalingExecutor:
                 if getattr(module._quant_method, "wraps_legacy_quant_method", False):
                     module._replace_quant_method(module._quant_method.old_quant_method)
 
-        assert self._prepared_eplb_communicator is not None
-        eplb_state.update_communicator(model_config, self._prepared_eplb_communicator)
-        self._prepared_eplb_communicator = None
+        assert self._prepared_eplb_communicators
+        for model_config, communicator in self._prepared_eplb_communicators:
+            eplb_state.update_communicator(model_config, communicator)
+        self._prepared_eplb_communicators.clear()
 
         return retired_groups
 
@@ -651,8 +667,10 @@ class ElasticEPScalingExecutor:
             self.broadcast_expert_mapping()
             retired_groups = self.switch_and_prepare()
         else:
-            mapping = self.receive_expert_mapping()
-            self.worker.model_runner.setup_eplb_from_mapping(mapping)
+            runner = self.worker.model_runner
+            for model_config in self._eplb_model_configs():
+                mapping = self.receive_expert_mapping()
+                runner.eplb.setup_from_mapping(model_config, mapping)
         if not self._can_reuse_fused_moe_kernel():
             # warm_and_capture's dummy run warms the deferred dp/ep groups.
             self.warm_and_capture()
@@ -717,11 +735,7 @@ class ElasticEPScalingExecutor:
             )
 
         model = self.worker.model_runner.get_model()
-        expert_weights = [
-            module.get_expert_weights()
-            for module in model.modules()
-            if is_moe_layer(module)
-        ]
+        expert_weights = [module.get_expert_weights() for module in self._moe_modules()]
         self._transfer_non_expert_weights(
             model=model,
             is_sender=False,
