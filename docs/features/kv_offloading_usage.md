@@ -793,6 +793,7 @@ A tier's `lookup()` receives an ordered batch of keys and returns one `LookupRes
 
 ## Tuning Tips
 
+- For a custom [tiering benchmark](https://github.com/vllm-project/vllm/blob/main/benchmarks/kv_offload/benchmark_tiering.py) scenario, pass `run` one CPU capacity (`--cpu-gib` or `--cpu-requests`) and one GPU capacity (`--gpu-gib` or `--gpu-requests`). You can mix units across tiers, for example `--cpu-gib 16 --gpu-requests 8`.
 - `cpu_bytes_to_use`: a bigger CPU tier means fewer trips to slower secondary tiers and a higher hit rate. The value is total across all workers, not per-worker. Leave headroom for the rest of the host workload.
 - For single-tier (CPU-only) setups, set `cpu_bytes_to_use` larger than the aggregate GPU KV cache. Because offloading is immediate, a smaller CPU tier just mirrors what the GPU already holds and adds no hit rate.
 - `block_size` / `blocks_per_chunk`: larger offloaded chunks reduce per-block bookkeeping overhead but increase the granularity of lookups.
