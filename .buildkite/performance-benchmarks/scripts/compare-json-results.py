@@ -212,10 +212,9 @@ def compare_data_columns(
             base = metric_series_aligned[0]
             current = metric_series_aligned[-1]
             if "P99" in str(data_column) or "Median" in str(data_column):
-                ratio = base / current
+                ratio = (base / current).mask(current == 0)
             else:
-                ratio = current / base
-            ratio = ratio.mask(base == 0)
+                ratio = (current / base).mask(base == 0)
             ratio.name = f"Ratio 1 vs {len(metric_series_aligned)}"
             frames.append(ratio)
 
@@ -362,7 +361,7 @@ def _apply_two_decimals(
 # Export helpers (Excel + CSV)
 # -----------------------------
 def _sanitize_sheet_name(name: str) -> str:
-    """Excel sheet constraints:
+    r"""Excel sheet constraints:
       - max 31 chars
       - cannot contain: : \ / ? * [ ]
       - cannot be empty
@@ -968,8 +967,13 @@ def prepare_input_files(args, info_cols: list[str]) -> tuple[list[str], list[str
 
 
 def get_y_axis_col(info_cols: list[str], xaxis: str) -> str:
-    y_axis_index = info_cols.index(xaxis) if xaxis in info_cols else 6
-    return info_cols[y_axis_index]
+    if xaxis in info_cols:
+        return xaxis
+    if "# of max concurrency." in info_cols:
+        return "# of max concurrency."
+    if not info_cols:
+        raise ValueError("info_cols must not be empty.")
+    return info_cols[-1]
 
 
 def get_group_cols(output_df: pd.DataFrame, info_cols: list[str]) -> list[str]:
@@ -1113,7 +1117,7 @@ def write_report_group_first(
             group_cols_canonical = [c for c in group_cols_canonical if c in group_cols]
 
         metric_cache[metric_label] = (
-            output_df.sort_values(by=args.xaxis),
+            output_df.sort_values(by=y_axis_col),
             raw_data_cols,
         )
 
@@ -1123,7 +1127,7 @@ def write_report_group_first(
     first_metric = plan.data_cols[0]
     first_df_sorted, _ = metric_cache[first_metric]
     group_keys = build_group_keys(
-        first_df_sorted, group_cols_canonical, sort_cols=[args.xaxis]
+        first_df_sorted, group_cols_canonical, sort_cols=[y_axis_col]
     )
 
     metric_groupbys = {
@@ -1198,11 +1202,11 @@ def write_report_group_first(
                     dedup_i = 1
                     while sheet in used_sheets:
                         dedup_i += 1
-                        suffix = f"_{dedup_i}"
+                        dedup_suffix = f"_{dedup_i}"
                         # Ensure uniqueness even when sheet names are truncated.
                         base = str(sheet_base)
-                        keep = max(1, 31 - len(suffix))
-                        sheet = _sanitize_sheet_name(base[:keep] + suffix)
+                        keep = max(1, 31 - len(dedup_suffix))
+                        sheet = _sanitize_sheet_name(base[:keep] + dedup_suffix)
                     used_sheets.add(sheet)
 
                 excel_blocks: list[tuple[str, pd.DataFrame]] = []
@@ -1213,7 +1217,7 @@ def write_report_group_first(
                     tput_group_df = None
                     ttft_group_df = None
                     tpot_group_df = None
-                    conc_col = args.xaxis
+                    conc_col = y_axis_col
 
                     for metric_label in plan.data_cols:
                         gb = metric_groupbys[metric_label]
