@@ -26,6 +26,7 @@ def _uninitialized_comm() -> pcie_ipc.FlashInferPcieIpcAllReduce:
     comm.rank = 0
     comm.workspace = None
     comm.hidden_dim = 0
+    comm.hidden_dims = ()
     comm.dtype = None
     return comm
 
@@ -77,6 +78,7 @@ def test_setup_uses_exact_graph_capacity(monkeypatch, tmp_path):
 def test_should_use_only_prepared_hidden_shape(shape, dtype, contiguous, expected):
     comm = _uninitialized_comm()
     comm.hidden_dim = 4096
+    comm.hidden_dims = (4096,)
     comm.dtype = torch.bfloat16
     comm.workspace = Mock()
     comm.workspace.supports.return_value = True
@@ -89,6 +91,54 @@ def test_should_use_only_prepared_hidden_shape(shape, dtype, contiguous, expecte
     )
 
     assert comm.should_use(inp) is expected
+
+
+def test_setup_prepares_extra_hidden_dims(monkeypatch, tmp_path):
+    workspace = Mock()
+    workspace.supports.return_value = True
+    factory = Mock(return_value=workspace)
+    monkeypatch.setattr(
+        pcie_ipc,
+        "flashinfer_comm",
+        SimpleNamespace(PcieIpcAllReduceWorkspace=factory),
+    )
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+
+    comm = _uninitialized_comm()
+    comm.setup(
+        hidden_dim=3072,
+        dtype=torch.bfloat16,
+        capture_sizes=[8, 16],
+        tune_cache=tmp_path / "tp4.json",
+        extra_hidden_dims=[768, 3072, 4096],
+    )
+
+    assert factory.call_args.kwargs["max_numel"] == 16 * 3072
+    workspace.tune.assert_called_once_with(
+        [3072, 768], dtype=torch.bfloat16, tune_group=comm.tune_group
+    )
+    workspace.prepare.assert_called_once_with(
+        [(8, 3072), (16, 3072), (8, 768), (16, 768)], dtype=torch.bfloat16
+    )
+    for width, expected in ((3072, True), (768, True), (4096, False)):
+        inp = SimpleNamespace(
+            is_cuda=True,
+            is_contiguous=lambda: True,
+            dim=lambda: 2,
+            shape=(16, width),
+            dtype=torch.bfloat16,
+        )
+        assert comm.should_use(inp) is expected
+
+
+def test_extra_widths_from_moe_latent_size():
+    def model_config(**fields):
+        return SimpleNamespace(hf_text_config=SimpleNamespace(**fields))
+
+    assert pcie_ipc._extra_all_reduce_widths(model_config(moe_latent_size=768)) == (
+        768,
+    )
+    assert pcie_ipc._extra_all_reduce_widths(model_config()) == ()
 
 
 def test_capture_rebinds_workspace_even_on_error(monkeypatch):
