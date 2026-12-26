@@ -413,6 +413,35 @@ def test_load_audio_pyav_deinterleaves_packed_stereo():
     np.testing.assert_allclose(channels[1], -0.25, atol=1e-4)
 
 
+@pytest.mark.parametrize("channels", [2, 8], ids=["stereo", "8ch"])
+def test_load_audio_pyav_resample_preserves_channels_when_mono_false(channels):
+    """Resampling with `mono=False` must preserve multi-channel layout (including
+    8-channel audio) instead of forcing `layout='mono'`."""
+    t = np.linspace(0, 0.25, 11025, endpoint=False, dtype=np.float32)
+    sig = np.stack(
+        [
+            np.full_like(t, 0.2 * (i + 1) / channels) * (1.0 if i % 2 == 0 else -1.0)
+            for i in range(channels)
+        ],
+        axis=-1,
+    )
+    buf = BytesIO()
+    sf.write(buf, sig, 44100, format="WAV", subtype="FLOAT")
+
+    audio, sr = load_audio_pyav(BytesIO(buf.getvalue()), sr=16000, mono=False)
+    assert sr == 16000
+    assert audio.dtype == np.float32
+    assert audio.ndim == 2
+    assert audio.shape[0] == channels
+    assert audio.shape[1] > 0
+    # Verify channels were not collapsed or interleaved: interior samples match
+    # each channel's distinct constant amplitude.
+    interior = audio[:, 64:-64]
+    for i in range(channels):
+        expected_amp = 0.2 * (i + 1) / channels * (1.0 if i % 2 == 0 else -1.0)
+        np.testing.assert_allclose(interior[i], expected_amp, atol=1e-3)
+
+
 def test_load_audio_default_preserves_vorbis_length(dummy_audio_bytes):
     """Default decoding must not append Vorbis padding to the speech waveform."""
     expected, expected_sr = load_audio_soundfile(BytesIO(dummy_audio_bytes), sr=None)
