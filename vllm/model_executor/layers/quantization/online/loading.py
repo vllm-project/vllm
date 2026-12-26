@@ -64,7 +64,7 @@ def _nvfp4_on_load(layer: torch.nn.Module, method: Any) -> None:
     pending: dict[int, tuple[str, torch.Tensor, torch.Event]] = {}
 
     def loader(load, param, loaded_weight, weight_name, shard_id, expert_id, **kw):
-        if layer._map_global_expert_id_to_local_expert_id(expert_id) == -1:
+        if not layer._has_local_slot(expert_id):
             return False
         weight = loaded_weight.to(param.device, layer.params_dtype, copy=True)
         shards = [(shard_id, weight)]

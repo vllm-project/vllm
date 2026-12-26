@@ -1131,3 +1131,4 @@ class MoERunner(MoERunnerInterface):
                 logical_to_physical_map,
                 logical_replica_count,
             )
+            self.routed_experts.eplb_state = self.router.eplb_state
