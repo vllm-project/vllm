@@ -968,6 +968,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_blocks=self.kv_cache_config.num_blocks,
         )
 
+    def _max_num_dummy_reqs(self) -> int:
+        """Most dummy requests whose draft inputs fit in max_num_batched_tokens."""
+        if self.speculator is None:
+            return self.max_num_reqs
+        assert self.speculative_config is not None
+        draft_slots = self.speculative_config.max_num_new_slots_for_drafting
+        # Every request needs its query tokens plus its draft slots.
+        tokens_per_req = self.speculator.num_query_per_req + draft_slots
+        return min(self.max_num_reqs, self.max_num_tokens // tokens_per_req)
+
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
@@ -1004,9 +1014,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         elif self.speculator is not None:
             assert self.speculative_config is not None
             draft_slots = self.speculative_config.max_num_new_slots_for_drafting
-            # Every request needs its query tokens plus its draft slots.
-            tokens_per_req = self.speculator.num_query_per_req + draft_slots
-            num_reqs = min(num_reqs, self.max_num_tokens // tokens_per_req)
+            num_reqs = min(num_reqs, self._max_num_dummy_reqs())
             num_tokens = min(num_tokens, self.max_num_tokens - num_reqs * draft_slots)
         # The block tables only fit max_model_len tokens per request, but
         # max_num_batched_tokens can exceed num_reqs * max_model_len (e.g.
@@ -2102,9 +2110,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # DP padding can exceed max_model_len; split so each dummy request
             # fits a block-table row (bounded by max_num_reqs).
             # A graph's request count is its worst case; callers that time a
-            # batch shape ask for fewer requests and the rest stay padding.
+            # batch shape ask for fewer requests and the rest stay padding, as do
+            # graph rows past what the drafter fits.
             needed_num_reqs = max(
-                num_dummy_reqs or batch_desc.num_reqs or num_reqs,
+                min(
+                    num_dummy_reqs or batch_desc.num_reqs or num_reqs,
+                    self._max_num_dummy_reqs(),
+                ),
                 cdiv(batch_desc.num_tokens, self.max_model_len),
                 # Padding must still fit the graph's per-request query bound.
                 cdiv(

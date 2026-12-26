@@ -100,6 +100,7 @@ def _build_dummy_batch(
     runner.gather_batch_req_state = partial(
         GPUModelRunner.gather_batch_req_state, runner
     )
+    runner._max_num_dummy_reqs.return_value = max_num_reqs
     dummy_batches = []
 
     def stop(input_batch, *args):
