@@ -523,16 +523,22 @@ def test_tool_images_follow_rendered_order(render_with_media):
     ]
 
 
-def test_dropped_developer_only_image_leaves_no_image(render_with_media):
+@pytest.mark.parametrize(
+    "history",
+    [[], [{"role": "user", "content": "first question"}]],
+    ids=["leading", "mid-conversation"],
+)
+def test_developer_instruction_image_is_preserved(render_with_media, history):
     prompt, text = render_with_media(
         [
+            *history,
             {"role": "developer", "content": [_image("red")]},
             {"role": "user", "content": "question"},
         ]
     )
-    assert "<｜deepseek_image｜>" not in text
-    assert "multi_modal_data" not in prompt
-    assert "multi_modal_uuids" not in prompt
+    assert IMAGE_PLACEHOLDER in text
+    assert prompt["multi_modal_uuids"]["image"] == ["red"]
+    assert prompt["multi_modal_data"]["image"][0].getpixel((0, 0)) == (255, 0, 0)
 
 
 @pytest.mark.parametrize("thinking", [False, True])
@@ -743,7 +749,6 @@ def _tool_reference_case(value):
 # Every place a client text enters a request: value -> (messages, tools).
 _FIELDS = {
     "system": lambda v: ([{"role": "system", "content": v}, _USER], None),
-    # A developer message before the last user message is dropped.
     "developer": lambda v: ([_USER, {"role": "developer", "content": v}], None),
     "user": lambda v: ([{"role": "user", "content": v}], None),
     "user_part": lambda v: (
