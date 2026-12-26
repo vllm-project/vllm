@@ -345,6 +345,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "float variance_eps, "
       "bool round_before_norm, bool fp8_out=False) -> "
       "(Tensor, Tensor, Tensor, Tensor, Tensor)");
+
+  #ifdef VLLM_ENABLE_DSV41_WO_A_SM120
+  ops.def(
+      "dsv41_fused_inv_rope_wo_a_sm120(Tensor o, Tensor positions, "
+      "Tensor cos_sin_cache, Tensor values_grd, Tensor scale_rows, "
+      "int heads_per_group, int nope_dim, int rope_dim) -> Tensor");
+  #endif
 #endif
 
   // Merge attn states
