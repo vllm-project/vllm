@@ -302,7 +302,31 @@ def merge_ubatch_outputs(outputs: list[Any]) -> Any:
         return [merge_ubatch_outputs(list(parts)) for parts in zip(*outputs)]
     if first is None:
         return None
-    return torch.cat(outputs, dim=0)
+    merged = adjacent_rows(outputs)
+    return torch.cat(outputs, dim=0) if merged is None else merged
+
+
+def adjacent_rows(parts: list[torch.Tensor]) -> torch.Tensor | None:
+    """The view spanning `parts` when they are consecutive row ranges of one
+    buffer (models that write each microbatch's rows in place), else None."""
+    first = parts[0]
+    if first.dim() == 0:
+        return None
+    end = first.data_ptr()
+    for part in parts:
+        if (
+            part.data_ptr() != end
+            or part.stride() != first.stride()
+            or part.shape[1:] != first.shape[1:]
+            or part.dtype != first.dtype
+            or part.untyped_storage().data_ptr() != first.untyped_storage().data_ptr()
+        ):
+            return None
+        end += part.shape[0] * part.stride(0) * part.element_size()
+    rows = sum(part.shape[0] for part in parts)
+    return first.as_strided(
+        (rows, *first.shape[1:]), first.stride(), first.storage_offset()
+    )
 
 
 class UBatchRunner:
@@ -420,18 +444,20 @@ class UBatchRunner:
             ubatch_block_tables = tuple(
                 block_table[ubatch_slice.request_slice] for block_table in block_tables
             )
-            attn_metadata.append(
-                self.model_state.prepare_attn(
-                    ubatch,
-                    cg_mode,
-                    ubatch_block_tables,
-                    ubatch_slot_mappings,
-                    self.attn_groups,
-                    self.kv_cache_config,
-                    ubatch_idx=i,
-                    for_capture=for_capture,
+            # Builders that plan DeepGEMM work must see the microbatch's SM count.
+            with self.sm_control:
+                attn_metadata.append(
+                    self.model_state.prepare_attn(
+                        ubatch,
+                        cg_mode,
+                        ubatch_block_tables,
+                        ubatch_slot_mappings,
+                        self.attn_groups,
+                        self.kv_cache_config,
+                        ubatch_idx=i,
+                        for_capture=for_capture,
+                    )
                 )
-            )
             slot_mappings_by_layer.append(
                 build_slot_mappings_by_layer(ubatch_slot_mappings, self.kv_cache_config)
             )
@@ -520,6 +546,7 @@ class UBatchRunner:
             ready_barrier=self.ready_barrier,
             schedule=self.parallel_config.dbo_schedule,
             token_offsets=[s.token_slice.start for s in ubatch_slices],
+            request_offsets=[s.request_slice.start for s in ubatch_slices],
         )
 
         outputs: dict[int, Any] = {}

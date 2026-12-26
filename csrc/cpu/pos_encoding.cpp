@@ -15,6 +15,7 @@ void rotary_embedding_impl(
     const scalar_t* __restrict__ cos_sin_cache,  // [max_position, 2, rot_dim //
                                                  // 2]
     const int rot_dim, const int64_t query_stride, const int64_t key_stride,
+    const int64_t query_head_stride, const int64_t key_head_stride,
     const int num_heads, const int num_kv_heads, const int head_size,
     const int num_tokens) {
   using scalar_vec_t = vec_op::vec_t<scalar_t>;
@@ -81,7 +82,7 @@ void rotary_embedding_impl(
     for (int i = 0; i < num_heads; ++i) {
       const int head_idx = i;
       const int64_t token_head =
-          token_idx * query_stride + head_idx * head_size;
+          token_idx * query_stride + head_idx * query_head_stride;
       compute_loop(token_head, cache_ptr, query);
     }
 
@@ -89,7 +90,7 @@ void rotary_embedding_impl(
       for (int i = 0; i < num_kv_heads; ++i) {
         const int head_idx = i;
         const int64_t token_head =
-            token_idx * key_stride + head_idx * head_size;
+            token_idx * key_stride + head_idx * key_head_stride;
         compute_loop(token_head, cache_ptr, key);
       }
     }
@@ -101,6 +102,7 @@ void rotary_embedding_impl<c10::Half>(
     const int64_t* __restrict__ positions, c10::Half* __restrict__ query,
     c10::Half* __restrict__ key, const c10::Half* __restrict__ cos_sin_cache,
     const int rot_dim, const int64_t query_stride, const int64_t key_stride,
+    const int64_t query_head_stride, const int64_t key_head_stride,
     const int num_heads, const int num_kv_heads, const int head_size,
     const int num_tokens) {
   using scalar_vec_t = vec_op::FP16Vec8;
@@ -166,7 +168,7 @@ void rotary_embedding_impl<c10::Half>(
     for (int i = 0; i < num_heads; ++i) {
       const int head_idx = i;
       const int64_t token_head =
-          token_idx * query_stride + head_idx * head_size;
+          token_idx * query_stride + head_idx * query_head_stride;
       compute_loop(token_head, cache_ptr, query);
     }
 
@@ -174,7 +176,7 @@ void rotary_embedding_impl<c10::Half>(
       for (int i = 0; i < num_kv_heads; ++i) {
         const int head_idx = i;
         const int64_t token_head =
-            token_idx * key_stride + head_idx * head_size;
+            token_idx * key_stride + head_idx * key_head_stride;
         compute_loop(token_head, cache_ptr, key);
       }
     }
@@ -195,6 +197,7 @@ void rotary_embedding_gptj_impl(
     const scalar_t* __restrict__ cos_sin_cache,  // [max_position, 2, rot_dim //
                                                  // 2]
     const int rot_dim, const int64_t query_stride, const int64_t key_stride,
+    const int64_t query_head_stride, const int64_t key_head_stride,
     const int num_heads, const int num_kv_heads, const int head_size,
     const int num_tokens) {
   const int embed_dim = rot_dim / 2;
@@ -208,7 +211,7 @@ void rotary_embedding_gptj_impl(
       const scalar_t* sin_cache_ptr = cache_ptr + embed_dim;
       const int head_idx = i;
       const int64_t token_head =
-          token_idx * query_stride + head_idx * head_size;
+          token_idx * query_stride + head_idx * query_head_stride;
       scalar_t* head_query = token_head + query;
       for (int j = 0; j < embed_dim; j += 1) {
         const int rot_offset = j;
@@ -239,7 +242,8 @@ void rotary_embedding_gptj_impl(
       const scalar_t* cos_cache_ptr = cache_ptr;
       const scalar_t* sin_cache_ptr = cache_ptr + embed_dim;
       const int head_idx = i;
-      const int64_t token_head = token_idx * key_stride + head_idx * head_size;
+      const int64_t token_head =
+          token_idx * key_stride + head_idx * key_head_stride;
       scalar_t* head_key = key + token_head;
       for (int j = 0; j < embed_dim; j += 1) {
         const int rot_offset = j;
@@ -264,6 +268,7 @@ void rotary_embedding_gptj_impl<c10::Half>(
     const int64_t* __restrict__ positions, c10::Half* __restrict__ query,
     c10::Half* __restrict__ key, const c10::Half* __restrict__ cos_sin_cache,
     const int rot_dim, const int64_t query_stride, const int64_t key_stride,
+    const int64_t query_head_stride, const int64_t key_head_stride,
     const int num_heads, const int num_kv_heads, const int head_size,
     const int num_tokens) {
   const int embed_dim = rot_dim / 2;
@@ -277,7 +282,7 @@ void rotary_embedding_gptj_impl<c10::Half>(
       const c10::Half* sin_cache_ptr = cache_ptr + embed_dim;
       const int head_idx = i;
       const int64_t token_head =
-          token_idx * query_stride + head_idx * head_size;
+          token_idx * query_stride + head_idx * query_head_stride;
       c10::Half* head_query = token_head + query;
       for (int j = 0; j < embed_dim; j += 1) {
         const int rot_offset = j;
@@ -308,7 +313,8 @@ void rotary_embedding_gptj_impl<c10::Half>(
       const c10::Half* cos_cache_ptr = cache_ptr;
       const c10::Half* sin_cache_ptr = cache_ptr + embed_dim;
       const int head_idx = i;
-      const int64_t token_head = token_idx * key_stride + head_idx * head_size;
+      const int64_t token_head =
+          token_idx * key_stride + head_idx * key_head_stride;
       c10::Half* head_key = key + token_head;
       for (int j = 0; j < embed_dim; j += 1) {
         const int rot_offset = j;
@@ -337,12 +343,44 @@ void rotary_embedding(torch::Tensor& positions, torch::Tensor& query,
               "rope_dim_offset != 0 is not supported on CPU");
   TORCH_CHECK(!inverse, "inverse rotary embedding is not supported on CPU");
 
+  // query: [num_tokens, num_heads * head_size] or
+  //        [num_tokens, num_heads, head_size], or the same with
+  //        [batch_size, seq_len] in place of num_tokens when positions is 2D;
+  //        likewise key with num_kv_heads. As in the CUDA kernel.
   int num_tokens = positions.numel();
+  int positions_ndim = positions.dim();
+  TORCH_CHECK(
+      positions_ndim == 1 || positions_ndim == 2,
+      "positions must have shape [num_tokens] or [batch_size, seq_len]");
+  for (int d = 0; d < positions_ndim; ++d) {
+    TORCH_CHECK(query.size(d) == positions.size(d) &&
+                    (!key.has_value() || key->size(d) == positions.size(d)),
+                "query, key and positions must have the same number of tokens");
+  }
+  int query_hidden_size = query.numel() / num_tokens;
+  int key_hidden_size = key.has_value() ? key->numel() / num_tokens : 0;
+  TORCH_CHECK(query_hidden_size % head_size == 0,
+              "query hidden size must be a multiple of head_size");
+  TORCH_CHECK(key_hidden_size % head_size == 0,
+              "key hidden size must be a multiple of head_size");
+  TORCH_CHECK(
+      query.stride(-1) == 1 && (!key.has_value() || key->stride(-1) == 1),
+      "query and key must be contiguous in the last dim");
+  int num_heads = query_hidden_size / head_size;
+  int num_kv_heads = key.has_value() ? key_hidden_size / head_size : num_heads;
   int rot_dim = cos_sin_cache.size(1);
-  int num_heads = query.size(-1) / head_size;
-  int num_kv_heads = key.has_value() ? key->size(-1) / head_size : num_heads;
-  int64_t key_stride = key.has_value() ? key->stride(-2) : 0;
-  int64_t query_stride = query.stride(-2);
+  int seq_dim_idx = positions_ndim - 1;
+  int64_t query_stride = query.stride(seq_dim_idx);
+  int64_t key_stride = key.has_value() ? key->stride(seq_dim_idx) : 0;
+  // Stride between heads: the head dim of a [..., heads, head_size] tensor,
+  // else head_size. Query and key may differ, e.g. in MLA the query is a
+  // slice of [num_tokens, num_heads, qk_head_dim] and the key is
+  // [num_tokens, 1, rope_dim].
+  int64_t query_head_stride =
+      (query.dim() == positions_ndim + 2) ? query.stride(-2) : head_size;
+  int64_t key_head_stride =
+      (key.has_value() && key->dim() == positions_ndim + 2) ? key->stride(-2)
+                                                            : head_size;
 
   VLLM_DISPATCH_FLOATING_TYPES(
       query.scalar_type(), "rotary_embedding_impl", [&] {
@@ -352,13 +390,15 @@ void rotary_embedding(torch::Tensor& positions, torch::Tensor& query,
               positions.data_ptr<int64_t>(), query.data_ptr<scalar_t>(),
               key.has_value() ? key->data_ptr<scalar_t>() : nullptr,
               cos_sin_cache.data_ptr<scalar_t>(), rot_dim, query_stride,
-              key_stride, num_heads, num_kv_heads, head_size, num_tokens);
+              key_stride, query_head_stride, key_head_stride, num_heads,
+              num_kv_heads, head_size, num_tokens);
         } else {
           rotary_embedding_gptj_impl(
               positions.data_ptr<int64_t>(), query.data_ptr<scalar_t>(),
               key.has_value() ? key->data_ptr<scalar_t>() : nullptr,
               cos_sin_cache.data_ptr<scalar_t>(), rot_dim, query_stride,
-              key_stride, num_heads, num_kv_heads, head_size, num_tokens);
+              key_stride, query_head_stride, key_head_stride, num_heads,
+              num_kv_heads, head_size, num_tokens);
         }
 
         CPU_KERNEL_GUARD_OUT(rotary_embedding_impl)

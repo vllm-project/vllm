@@ -219,7 +219,7 @@ class Step3ToolParser(ToolParser):
 
                     final_args = self._cast_arguments(
                         function_name,
-                        tool_call_arr.get("parameters", {}),  # type: ignore
+                        tool_call_arr.get("parameters", {}),
                     )
                     if final_args:
                         final_args_json = json.dumps(final_args, ensure_ascii=False)

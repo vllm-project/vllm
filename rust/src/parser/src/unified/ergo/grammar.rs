@@ -6,7 +6,7 @@
 //! The grammar covers the whole output: the rest of the reasoning block the
 //! prompt left open, if any, then text and calls, or the answer constraint
 //! when the request asks for no tool grammar. Free text excludes every special
-//! token but its channel's boundary and the stop tokens.
+//! token but its channel's boundary, `<ctrl2>` and the stop tokens.
 
 use serde_json::Value;
 use xgrammar_structural_tag::NormalizedToolChoice;
@@ -132,7 +132,7 @@ impl Builder<'_> {
         Format::Tag(TagFormat::new(
             "",
             Format::AnyTokens(AnyTokensFormat {
-                exclude_tokens: self.special_tokens_except(&[&self.markers.reasoning_end]),
+                exclude_tokens: self.special_tokens_except(&[]),
                 ..Default::default()
             }),
             TokenBoundary::new(token(&self.markers.reasoning_end)),
@@ -140,9 +140,13 @@ impl Builder<'_> {
     }
 
     /// The special tokens that free text excludes: all but the channel's
-    /// `boundaries` and the stop tokens.
+    /// `boundaries`, `<ctrl2>` and the stop tokens.
     fn special_tokens_except(&self, boundaries: &[&Marker]) -> Vec<TokenValue> {
-        let allowed = [&self.markers.interaction_end, &self.markers.eos];
+        let allowed = [
+            &self.markers.reasoning_end,
+            &self.markers.interaction_end,
+            &self.markers.eos,
+        ];
         self.special_ids
             .iter()
             .copied()

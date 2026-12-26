@@ -176,6 +176,9 @@ them by benchmarking. vLLM runs that pass during kernel warmup and persists the
 result per rank in the on-disk FlashInfer autotune cache (under
 `VLLM_CACHE_ROOT`, or `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR`), so a later engine
 with the same configuration loads the tuned configs instead of profiling again.
+The cache key leaves out launch settings that don't change what FlashInfer
+tunes, such as `--enable-sleep-mode` and `--language-model-only`, and includes
+FlashInfer's own environment metadata (library versions and GPU name).
 Normally the first serving engine pays for the pass, and on a large MoE model it
 dominates what is left of the startup time once the weights come from the
 daemon.
@@ -232,19 +235,22 @@ source, the per-node `--weight-cache-seed` addresses below also provide
 per-node warmup cache sources. The Store options in these examples enable
 compiled-cache reuse; autotune-only D2D seeding does not require them.
 
-Compiled-cache reuse requires a live D2D source and the same Store
-configuration on source and target. After warmup, the source publishes a
-content-addressed compiled bundle as
-`vllm-warmup-cache/compile_cache/<bundle-sha256>/bundle.tar`. Its authenticated
-D2D response carries the bundle key, byte length and SHA256 digest, not the
-bundle itself. The target fetches the bundle from the Store, verifies its length and digest, and installs it before model loading. A Store
-miss or error, an invalid or incompatible bundle, or a D2D failure falls back
-to local compilation. A Store without a source cannot provide a compiled-cache
-cold start.
+Compiled-cache reuse requires the same Store configuration on source and
+target. After warmup, a daemon that did not adopt a bundle publishes its own as
+`vllm-warmup-cache/compile_cache/<config-hash>/bundle.tar`. A target first
+looks up its own key in the Store, which needs no live source (see
+[Sharing warmup caches through Mooncake](#sharing-warmup-caches-through-mooncake-optional)).
+On a miss it asks the D2D source, whose authenticated response carries the
+bundle key, byte length and SHA256 digest, not the bundle itself; the target
+fetches that bundle from the Store and verifies its length and digest. Either
+way the bundle is installed before model loading. A Store miss or error, an
+invalid or incompatible bundle, or a D2D failure falls back to local
+compilation.
 
-The source scans compiled caches only when a shared Store is configured. If
+A daemon bundles compiled caches only when a shared Store is configured and a
+cache root variable is set. If
 collecting or publishing the bundle fails, for example because the cache exceeds
-the 8 GiB limit, the source logs a warning and continues serving model weights.
+the 8 GiB limit, the daemon logs a warning and continues serving model weights.
 It advertises no compiled bundle, so targets use local compilation. Invalid
 Store configuration and Store initialization errors remain startup errors.
 
@@ -258,10 +264,10 @@ into re-tuning on every start. Tables are shareable across vLLM versions as
 long as the configuration hash matches.
 
 The channel is a generic seeding point: warmup caches are the first kind, and
-further daemon state (e.g. Triton warmup caches or weight manifests) plugs in
-as additional kinds. Small JSON payloads and bundle descriptors travel over
-the authenticated control plane; compiled bundles are fetched separately from
-the configured shared Store.
+further daemon state (e.g. weight manifests) plugs in as additional kinds.
+Small JSON payloads and bundle descriptors travel over the authenticated
+control plane; compiled bundles are fetched separately from the configured
+shared Store.
 
 ## Seeding a replica from another
 
@@ -271,10 +277,10 @@ an ordinary weight cache daemon: it forms its own world group and rendezvous
 like any preload (the multi-node `--weight-cache-master-port` requirements
 apply unchanged) and builds the model itself, so the model's config files
 must be present locally — only the safetensors are never read. What changes
-is where the weights come from: the daemon's loader pulls the
-post-processed, TP-sharded weights directly from its rank-matched source
-daemon. The FlashInfer autotune table does not travel with the weights;
-instead each mirror daemon adopts it from the same source through the
+is where the weights come from: the daemon pulls the post-processed,
+TP-sharded weights directly from its rank-matched source daemon via
+`ModelShareEngine.load_model`. Each mirror daemon fetches the FlashInfer autotune table
+separately from the same source through the
 ordinary [warmup-cache seeding](#seeding-warmup-caches-between-daemons-d2d)
 path — with `--weight-cache-seed` set and no explicit `--seed-source-*`,
 each daemon automatically seeds its warmup caches from its weights source,
@@ -359,10 +365,36 @@ Mooncake RDMA and requires `--seed-token`.
     use it only on a trusted network and keep the token secret. Exporting IPC
     handles remains a local operation over the owner-verified Unix socket.
 
+## Copying weights from a running engine (`model_share`)
+
+`--load-format model_share` copies a running `vllm serve` engine's weights
+over Mooncake RDMA without a daemon. Setting `--model-share-config.peers`
+auto-selects `model_share` when `--load-format` is `auto`; engines export
+after warmup (`export=true`) on `port + device_index` by default (or
+`port + (rank % ranks_per_node)` when `ranks_per_node` is set).
+
+```bash
+# Source engine
+vllm serve <model> --tensor-parallel-size 8 --model-share-config.token_file /run/secrets/token
+# Target engine (pulls over RDMA, then exports to subsequent replicas)
+vllm serve <model> --tensor-parallel-size 8 --model-share-config.peers <source-host>:29700 --model-share-config.token_file /run/secrets/token
+```
+
+Options: `peers`, `ranks_per_node`, `export` (`true`), `port` (`29700`),
+`token_file` (`0600`) or `token` (mutually exclusive; required when
+`export=true` or `peers` is set), `fallback` (`true`), `warmup_cache_stores`
+(shared stores such as `mooncake` via `MOONCAKE_CONFIG_PATH`; see
+[Sharing warmup caches through Mooncake](#sharing-warmup-caches-through-mooncake-optional)
+for store requirements and trust boundaries — caches pull before load/warmup
+and push after warmup).
+EPLB / elastic EP / sleep mode (export) unsupported; drafts load from disk.
+Control-plane TCP is unencrypted JSON with a shared token; use on trusted networks only.
+
 ## Sharing warmup caches through Mooncake (optional)
 
-For autotune tables, pluggable shared stores are an alternative to D2D seeding
-and let a new node fetch them even when no source replica is online.
+Pluggable shared stores are an alternative to D2D seeding for autotune tables
+and compiled caches, and let a new node fetch them even when no source replica
+is online.
 `--warmup-cache-stores` takes a comma-separated list of store backends; the
 `mooncake` backend uses a
 [Mooncake](https://github.com/kvcache-ai/Mooncake) distributed store. Point
@@ -393,11 +425,58 @@ usual. A misspelled store name or a store that cannot be configured fails
 daemon startup immediately; at runtime, store operations are best-effort and
 never block warmup.
 
+Compiled caches travel the same way. After warmup a daemon bundles the cache
+roots the deployment sets through `FLASHINFER_CUBIN_DIR` and
+`FLASHINFER_WORKSPACE_BASE`, plus `TRITON_CACHE_DIR` on ROCm, and publishes the
+bundle under a key derived from its configuration, cache roots, rank, device
+and PyTorch version, plus the Triton and AITER versions when the Triton root
+is set. A later daemon with the same key installs the bundle before model
+loading, with no source daemon online. A root whose variable is unset is not
+shared. The first bundle published under a key stays until the store drops it.
+Two daemons that publish the same key at once can both advertise their own
+bundle; a D2D target of the one that lost fails the checksum and compiles
+locally.
+
+On ROCm, the daemon also runs the AITER GEMM warmup before bundling when
+`enable_rocm_aiter_gemm_warmup` (off by default) and `TRITON_CACHE_DIR` are
+set, so the Triton kernels AITER compiles are shared. Over an adopted bundle
+the warmup finds them already compiled. Point `TRITON_CACHE_DIR` at the same
+directory for the daemon and its engines:
+
+```bash
+MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json \
+TRITON_CACHE_DIR=/path/to/triton_cache VLLM_ROCM_USE_AITER=1 \
+vllm preload --model /path/to/model \
+    --kernel-config '{"enable_rocm_aiter_gemm_warmup": true}' \
+    --warmup-cache-stores mooncake
+```
+
+The bundle is a snapshot of the cache roots, so it holds whatever is in
+`TRITON_CACHE_DIR` when the daemon bundles: its own warmup's kernels, and any
+an engine sharing the directory compiled earlier. The daemon never compiles
+the kernels only an engine runs, such as attention (it has no KV cache) and
+sampling, so a first bundle does not hold those. AITER's own JIT modules
+(`AITER_JIT_DIR`) are not shared either: an image that prebuilds them ships
+them with the installation, and a source install rebuilds them on each node.
+
+Only dense models have been measured. The daemon sweeps the GEMM shapes as a
+profile pass, so its dummy tokens reach the experts, which an engine's own
+warmup does not do; the two can compile different kernels on a MoE model.
+
 Prefer the `standalone-store` topology for this use case. In `embedded` mode
 every daemon contributes `global_segment_size` of host memory to the pool,
-which is hard to justify for kilobyte-sized JSON artifacts. Note that the
-store is a trust boundary: any writer in the Mooncake cluster can influence
-the autotune tables and compiled bundles other nodes load, so only point
+which is hard to justify for kilobyte-sized JSON artifacts. Compiled bundles
+are far larger (tens of MiB for a Triton cache), so size the store for them
+when a cache root is set.
+
+Note that the store is a trust boundary: any writer in the Mooncake cluster
+can influence the autotune tables and compiled bundles other nodes load. A
+bundle keyed on the configuration cannot be checked against a digest the way
+a source's descriptor is, so a daemon installs whatever the store holds under
+its key, and every bundled root can carry host code: Triton's `hip_utils`
+extension module in `TRITON_CACHE_DIR` and FlashInfer's JIT-compiled libraries
+in `FLASHINFER_WORKSPACE_BASE` load into the daemon and engine processes, so a
+store writer reaches those processes, not only their GPU kernels. Only point
 daemons at a trusted deployment.
 
 ## How it works
@@ -408,11 +487,11 @@ daemons at a trusted deployment.
    their storage records through the selected sharing backend (CUDA IPC by
    default). It drops the model and startup runtime resources before accepting
    engine connections.
-2. An engine started with `--load-format ipc_cache` builds its model on the
-   meta device (no storage) and requests the storage entries and state metadata
-   from the daemon on its GPU. It rebuilds each entry into a `StorageRecord`,
-   constructs `WeightCacheState`, then uses the manifest to recreate all tensor
-   views.
+2. With `--load-format ipc_cache`, the engine uses `IpcWeightCacheLoader` to
+   build its model on the meta device (no storage) and request the storage
+   entries and state metadata from the daemon on its GPU. It rebuilds each
+   entry into a `StorageRecord`, constructs `WeightCacheState`, then uses the
+   manifest to recreate all tensor views.
 3. Before serving anything, the engine and daemon compare a fingerprint of the
    cached weights: checkpoint content (hashed from safetensors metadata, so
    identical weights in different directories still match), model
@@ -536,11 +615,11 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   tunes and fills the cache instead.
 - **Cache seeding**: autotune seeding supports only the v1 per-rank FlashInfer
   cache; single-rank daemons use FlashInfer's managed v2 store and always tune
-  in place. Compiled-cache seeding additionally requires a live D2D source and
-  matching Store configuration on source and target; a Store alone cannot
-  cold-start compiled caches. Seeding requires a trusted network — the TCP
-  channel is authenticated by a shared token but unencrypted. Shared stores
-  can serve autotune tables without a live source. Cache misses and errors
+  in place. Compiled-cache seeding additionally requires matching Store
+  configuration on source and target. Seeding requires a trusted network — the
+  TCP channel is authenticated by a shared token but unencrypted. Shared stores
+  can serve autotune tables and compiled caches without a live source. Cache
+  misses and errors
   fall back to local tuning or compilation.
 - **Weight seeding**: `peer_ipc` cannot cross hosts, because local sharing
   handles are node-local; `rdma` requires Mooncake on both sides. A mirror
@@ -600,6 +679,11 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   Serialized `compressed-tensors` WNA16 linear layers can reuse Marlin-packed
   weights with FP16/BF16 activations. Humming, other WNA16 backends and MoE
   are not enabled by this support.
+  Serialized `compressed-tensors` MXFP8 dense linear layers support CUDA IPC
+  with the FlashInfer CUTLASS and CuTe-DSL MXFP8 backends. Use the same
+  linear backend on the daemon and engine to reuse processed weights and
+  swizzled scales. MXFP8 MoE and the FlashInfer TRT-LLM MXFP8 backend are
+  not enabled by this support.
   ModelOpt NVFP4 MoE supports the TRT-LLM and vLLM CUTLASS backends. With
   CUTLASS, the daemon fuses activation scales once; engines reuse the fused
   scales without modifying the daemon's shared tensors.
@@ -632,8 +716,9 @@ bind it to a trusted network.
 
 The optional shared stores (`--warmup-cache-stores`) trust the store
 they are pointed at: a writer in the store's cluster can influence the
-autotune tables and compiled bundles a daemon installs, so use them only with
-a trusted deployment.
+autotune tables and compiled bundles a daemon installs, and every bundled root
+can carry host code the daemon and engine processes load, so use them only
+with a trusted deployment.
 
 See the [security documentation](../usage/security.md) for vLLM's general
 threat model.

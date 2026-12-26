@@ -37,12 +37,19 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
-from vllm.config import MultiModalConfig, VllmConfig
+import vllm.envs as envs
+from vllm.config import (
+    CUDAGraphMode,
+    MultiModalConfig,
+    VllmConfig,
+)
 from vllm.distributed import (
     get_pp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm as Qwen3_5RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -101,6 +108,14 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
     sequence_parallel_chunk,
 )
+from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
+    sp_all_gather,
+    sp_reduce_scatter,
+    sp_shard,
+)
+from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
+from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
@@ -114,24 +129,129 @@ if TYPE_CHECKING:
     from .specialized_decode.moe import FusedMoeDecode
 
 
+def _residual_sp_min_tokens(vllm_config: VllmConfig) -> int:
+    # SP stays off up to the largest graph capture size so captured graphs
+    # never see a sharded stream.
+    compilation_config = vllm_config.compilation_config
+    max_graph_tokens = (
+        compilation_config.max_cudagraph_capture_size or 0
+        if compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        else 0
+    )
+    return max(envs.VLLM_RESIDUAL_SP_MIN_TOKENS, max_graph_tokens + 1)
+
+
+def _residual_sp_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether the residual stream may be sharded across TP ranks."""
+    parallel_config = vllm_config.parallel_config
+    speculative_config = vllm_config.speculative_config
+    return (
+        envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
+        and parallel_config.tensor_parallel_size > 1
+        and parallel_config.pipeline_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and parallel_config.decode_context_parallel_size == 1
+        # LoRA wrappers bypass the projections the SP flow calls directly.
+        and vllm_config.lora_config is None
+        and vllm_config.attention_config.hisparse_config is None
+        and (
+            speculative_config is None or not speculative_config.uses_aux_hidden_states
+        )
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
 class Qwen3_5SparseMoeBlock(Qwen3NextSparseMoeBlock):
     _decode: "FusedMoeDecode | None" = None
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if self.replicate_shared_expert and not self.is_sequence_parallel:
+            # Reduce routed outputs before adding the replicated shared output.
+            self.experts.moe_config.skip_final_all_reduce = False
 
     @property
     def _xpu_moe_shared_fused_plan(self) -> "XpuFusedMoeWithSharedExpert | None":
         return self._decode.plan if self._decode is not None else None
+
+    def _routed(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        output = self._decode.run(hidden_states) if self._decode is not None else None
+        return super().forward(hidden_states) if output is None else output
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
-        if already_sequence_parallel or self._decode is None:
-            return super().forward(hidden_states, already_sequence_parallel)
-        output = self._decode.run(hidden_states)
-        if output is None:
-            return super().forward(hidden_states, already_sequence_parallel)
-        return output
+        if already_sequence_parallel:
+            return super().forward(hidden_states, True)
+        return self._routed(hidden_states)
+
+
+def get_full_num_tokens() -> int:
+    return get_forward_context().additional_kwargs["full_num_tokens"]
+
+
+def is_residual_sp_active() -> bool:
+    return get_forward_context().additional_kwargs.get("residual_sp_active", False)
+
+
+class Qwen3_5NextAttention(Qwen3NextAttention):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.ag_gemm = get_ag_gemm(self.qkv_proj)
+        self.gemm_rs = get_gemm_rs(self.o_proj)
+
+    def forward(  # type: ignore[override]
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        if is_residual_sp_active():
+            full_num_tokens = get_full_num_tokens()
+            qkv = self.ag_gemm(hidden_states, full_num_tokens)
+            q, k, v, gate = self._project_qkv_gate(qkv, positions)
+            attn_output = self.attn(q, k, v)
+            if gate is not None:
+                attn_output = attn_output * torch.sigmoid(gate)
+            return self.gemm_rs(attn_output)
+        return super().forward(positions, hidden_states)
+
+
+class Qwen3_5GatedDeltaNetAttention(QwenGatedDeltaNetAttention):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.gemm_rs = get_gemm_rs(self.out_proj)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
+        if is_residual_sp_active():
+            full_num_tokens = get_full_num_tokens()
+            # Gathered once: both in_proj_qkvz and in_proj_ba read the input.
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+        return super().forward(hidden_states)
+
+    def _output_projection(
+        self, core_attn_out: torch.Tensor, z: torch.Tensor
+    ) -> torch.Tensor:
+        if is_residual_sp_active():
+            core_attn_out = self.norm(core_attn_out, z)
+            return self.gemm_rs(core_attn_out.flatten(-2))
+        return super()._output_projection(core_attn_out, z)
+
+
+class Qwen3_5NextMLP(Qwen3NextMLP):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.ag_gemm = get_ag_gemm(self.gate_up_proj)
+        self.gemm_rs = get_gemm_rs(self.down_proj)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
+        if is_residual_sp_active():
+            full_num_tokens = get_full_num_tokens()
+            gate_up = self.ag_gemm(x, full_num_tokens)
+            out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
+            return self.gemm_rs(out)
+        return super().forward(x)
 
 
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
@@ -164,7 +284,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         )
 
         if self.layer_type == "linear_attention":
-            self.linear_attn = QwenGatedDeltaNetAttention(
+            self.linear_attn = Qwen3_5GatedDeltaNetAttention(
                 config=config,
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
@@ -173,7 +293,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             )
             self.linear_attn._fused_gdn_gated_rms_norm = None
         elif self.layer_type == "full_attention":
-            self.self_attn = Qwen3NextAttention(
+            self.self_attn = Qwen3_5NextAttention(
                 config,
                 model_config=model_config,
                 cache_config=cache_config,
@@ -187,13 +307,14 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             raise ValueError(f"Invalid layer_type {self.layer_type}")
 
         if config.model_type == "qwen3_5_moe_text":
+            residual_sp = _residual_sp_enabled(vllm_config)
             self.mlp = Qwen3_5SparseMoeBlock(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.mlp",
-                reduce_results=not self.use_fused_allreduce_norm,
+                reduce_results=not (self.use_fused_allreduce_norm or residual_sp),
             )
         elif config.model_type == "qwen3_5_text":
-            self.mlp = Qwen3NextMLP(
+            self.mlp = Qwen3_5NextMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
@@ -227,6 +348,64 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                     config.hidden_size,
                 ),
             )
+
+    def _moe(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.use_attn_reduce_scatter_for_moe and is_residual_sp_active():
+            return self.mlp(hidden_states, already_sequence_parallel=True)
+        # Without a final all-reduce, `experts` leaves a TP partial.
+        partial = self.mlp.experts.moe_config.skip_final_all_reduce
+        if is_residual_sp_active():
+            hidden_states = sp_all_gather(hidden_states)[: get_full_num_tokens()]
+            output = self.mlp(hidden_states)
+            return sp_reduce_scatter(output) if partial else sp_shard(output)
+        output = self.mlp(hidden_states)
+        return tensor_model_parallel_all_reduce(output) if partial else output
+
+    def forward(  # type: ignore[override]
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        positions: torch.Tensor,
+        **kwargs: object,
+    ):
+        # SP-MoE with the residual-SP guards (LoRA, graph capture, ...) off:
+        # use the parent's all-gather / reduce-scatter around attention.
+        if self.use_attn_reduce_scatter_for_moe and not is_residual_sp_active():
+            return super().forward(hidden_states, residual, positions, **kwargs)
+
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+
+        # The attention modules own the SP all-gather / reduce-scatter.
+        if self.layer_type == "linear_attention":
+            hidden_states = self.linear_attn(hidden_states=hidden_states)
+        else:
+            hidden_states = self.self_attn(
+                hidden_states=hidden_states, positions=positions
+            )
+        if self.layer_scale:
+            hidden_states = hidden_states * (
+                self.attn_layer_scale.to(hidden_states.dtype)[0] + 1
+                if hidden_states.ndim == 2
+                else self.attn_layer_scale.to(hidden_states.dtype) + 1
+            )
+
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        if isinstance(self.mlp, Qwen3_5SparseMoeBlock):
+            hidden_states = self._moe(hidden_states)
+        else:
+            hidden_states = self.mlp(hidden_states)
+        if self.layer_scale:
+            hidden_states = hidden_states * (
+                self.ffn_layer_scale.to(hidden_states.dtype)[0] + 1
+                if hidden_states.ndim == 2
+                else self.ffn_layer_scale.to(hidden_states.dtype) + 1
+            )
+
+        return hidden_states, residual
 
 
 class Qwen3_5Model(nn.Module, EagleModelMixin):
@@ -272,6 +451,12 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
+        parallel_config = vllm_config.parallel_config
+        self.residual_sp_min_tokens = _residual_sp_min_tokens(vllm_config)
+        self.use_sequence_parallel_moe = getattr(
+            self.layers[self.start_layer], "use_attn_reduce_scatter_for_moe", False
+        )
+        self.use_residual_sequence_parallel = _residual_sp_enabled(vllm_config)
         # Mirror of the decoder layers' flag (uniform across layers): when
         # True, every layer returns its MLP/MoE output as an un-reduced TP
         # partial, so the final norm and eagle aux captures must all-reduce.
@@ -279,7 +464,9 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             self.layers[self.start_layer], "mlp_output_is_partial", False
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"],
+            config.hidden_size,
+            sequence_parallel=self.use_sequence_parallel_moe,
         )
 
         if get_pp_group().is_last_rank:
@@ -291,10 +478,6 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
-
-    @property
-    def use_sequence_parallel(self) -> bool:
-        return self.layers[self.start_layer].use_attn_reduce_scatter_for_moe
 
     def _maybe_add_hidden_state(
         self,
@@ -327,6 +510,20 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        full_num_tokens = positions.shape[-1]
+        residual_sp_active = is_sequence_parallel_active(
+            self.use_residual_sequence_parallel,
+            full_num_tokens,
+            self.residual_sp_min_tokens,
+        )
+        use_sequence_parallel = self.use_sequence_parallel_moe or residual_sp_active
+        # `residual_sp_active` stays the guarded flag the attention and MLP
+        # modules fuse their AG-GEMM/GEMM-RS on; it must not fold in
+        # `use_sequence_parallel_moe`, which carries none of those guards.
+        get_forward_context().additional_kwargs.update(
+            residual_sp_active=residual_sp_active, full_num_tokens=full_num_tokens
+        )
+
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -338,11 +535,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
-        full_num_tokens = positions.shape[-1]
-        if self.use_sequence_parallel:
+        if use_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sequence_parallel_chunk(hidden_states)
-            if residual is not None:
-                residual = sequence_parallel_chunk(residual)
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
         for layer_idx, layer in enumerate(
@@ -359,16 +553,11 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             )
 
         if not get_pp_group().is_last_rank:
-            if self.use_sequence_parallel:
-                # PP transport expects full-token tensors replicated across TP ranks.
-                packed = torch.cat([hidden_states, residual], dim=-1)
-                packed = tensor_model_parallel_all_gather(packed, 0)[:full_num_tokens]
-                hidden_states, residual = packed.chunk(2, dim=-1)
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
         hidden_states, _ = self.norm(hidden_states, residual)
-        if self.use_sequence_parallel:
+        if use_sequence_parallel:
             if aux_hidden_states:
                 hidden_size = hidden_states.shape[-1]
                 hidden_states = torch.cat([hidden_states, *aux_hidden_states], dim=-1)
@@ -432,8 +621,16 @@ class Qwen3_5ForCausalLMBase(
     # Some community text-only checkpoints keep the extraneous
     # `model.language_model.` prefix inherited from the VL training stack.
     # Strip it so both prefixed and clean checkpoints load correctly.
+    # Pooling checkpoints saved from the VL classes also carry the vision tower,
+    # and the bare `Qwen3_5Model` layout has no leading `model.`.
     hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_prefix={"model.language_model.": "model.", "mtp.": None},
+        orig_to_new_prefix={
+            "model.language_model.": "model.",
+            "model.visual.": None,
+            "language_model.": "model.",
+            "visual.": None,
+            "mtp.": None,
+        },
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -477,10 +674,6 @@ class Qwen3_5ForCausalLMBase(
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.aux_hidden_state_layers = layers
-
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
 
     def forward(
         self,
@@ -640,6 +833,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
             self.language_model = Qwen3_5ForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
             )
+        self._init_marker_embed_tokens(vllm_config, prefix, use_quant_config=False)
 
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
@@ -843,6 +1037,7 @@ class Qwen3_5MoeForConditionalGeneration(
             self.language_model = Qwen3_5MoeForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
             )
+        self._init_marker_embed_tokens(vllm_config, prefix, use_quant_config=False)
 
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors

@@ -52,7 +52,7 @@ def _positive_float(name: str, value: object) -> float:
 class MooncakeECConfig:
     """Validated settings shared by the Scheduler and Worker roles.
 
-    `control_port` is the first TP-shard port after the DP offset;
+    `control_port` is the first PCP/TP-shard port after the DP offset.
     `control_addr` targets that shard, which advertises the full topology.
     `control_host` is the address this instance both advertises and binds,
     so reaching a Consumer means being routed to it rather than finding it on
@@ -114,10 +114,13 @@ class MooncakeECConfig:
                     "cross_encoder_cache requires mm_processor_cache_gb > 0 "
                     "to preserve content identifiers across Encoders and restarts"
                 )
+        shards_per_replica = parallel_config.tensor_parallel_size
+        if ec_config.is_ec_consumer:
+            shards_per_replica *= parallel_config.prefill_context_parallel_size
         control_port = int(ec_config.ec_port) + (
-            parallel_config.data_parallel_index * parallel_config.tensor_parallel_size
+            parallel_config.data_parallel_index * shards_per_replica
         )
-        highest_port = control_port + parallel_config.tensor_parallel_size - 1
+        highest_port = control_port + shards_per_replica - 1
         if not 1 <= control_port <= highest_port <= 65535:
             raise ValueError("ECMooncakeConnector ec_port must be in 1..65535.")
 

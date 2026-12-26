@@ -321,7 +321,6 @@ def test_qwen35_text_lora(
     vllm_runner,
     qwen35_text_lora_files,
     qwen35_vl_lora_files,
-    maybe_enable_lora_dual_stream,
 ):
     with vllm_runner(
         MODEL_PATH,
@@ -348,7 +347,6 @@ def test_qwen35_text_lora_tp4(
     vllm_runner,
     qwen35_text_lora_files,
     qwen35_vl_lora_files,
-    maybe_enable_lora_dual_stream,
 ):
     with vllm_runner(
         MODEL_PATH,

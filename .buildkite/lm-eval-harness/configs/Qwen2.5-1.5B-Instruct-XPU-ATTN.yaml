@@ -1,0 +1,12 @@
+# Same ground truth as Qwen2.5-1.5B-Instruct.yaml, run with the XPU_ATTN backend.
+model_name: "Qwen/Qwen2.5-1.5B-Instruct"
+tasks:
+- name: "gsm8k"
+  metrics:
+  - name: "exact_match,strict-match"
+    value: 0.54
+  - name: "exact_match,flexible-extract"
+    value: 0.59
+limit: 1319
+num_fewshot: 5
+attention_backend: XPU_ATTN

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
+use vllm_tokenizer::DecodedText;
 use winnow::ascii::{multispace0 as ws0, multispace1 as ws1};
 use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
 use winnow::prelude::*;
@@ -11,7 +11,10 @@ use xgrammar_structural_tag::format::Format;
 
 use super::parameters::ToolSchemas;
 use super::utils::{MarkerScanState, parse_buffered_event, safe_text_len_mul, take_until_marker};
-use super::{JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
+use super::{
+    JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError,
+    ToolParserOutput,
+};
 use crate::output_grammar::{self, OutputGrammarContext, OutputGrammarError};
 use crate::tool::{StructuralTagBuilder, Tool};
 
@@ -58,7 +61,7 @@ enum MinimaxM2Event {
 ///
 /// Arguments are emitted only after a full `<invoke>` block is parsed.
 pub struct MinimaxM2ToolParser {
-    buffer: String,
+    buffer: DecodedText,
     mode: MinimaxM2Mode,
     emitted_tool_count: usize,
     tool_parameters: ToolSchemas,
@@ -68,7 +71,7 @@ impl MinimaxM2ToolParser {
     /// Create a MiniMax M2 tool parser.
     fn new(tools: &[Tool]) -> Self {
         Self {
-            buffer: String::new(),
+            buffer: DecodedText::default(),
             mode: MinimaxM2Mode::Text,
             emitted_tool_count: 0,
             tool_parameters: ToolSchemas::from_tools(tools),
@@ -79,7 +82,7 @@ impl MinimaxM2ToolParser {
     fn apply_event(&mut self, event: MinimaxM2Event, output: &mut ToolParserOutput) -> Result<()> {
         match event {
             MinimaxM2Event::Text { len: consumed_len } => {
-                output.push_text(&self.buffer[..consumed_len]);
+                output.push_text_prefix(&self.buffer, consumed_len);
             }
             MinimaxM2Event::ToolBlockStart => {
                 self.mode = MinimaxM2Mode::ToolBlock {
@@ -106,21 +109,18 @@ impl MinimaxM2ToolParser {
         Ok(())
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = MinimaxM2Mode::Text;
         self.emitted_tool_count = 0;
         std::mem::take(&mut self.buffer)
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools)))
+    }
 }
 
 impl ToolParser for MinimaxM2ToolParser {
-    fn create(tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools)))
-    }
-
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
         Some(xgrammar_structural_tag::Model::Minimax.builder())
     }
@@ -158,13 +158,13 @@ impl ToolParser for MinimaxM2ToolParser {
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
-        self.buffer.push_str(&chunk.text);
+        self.buffer.append(chunk);
 
-        while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer, |input| {
+        while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer.text, |input| {
             parse_next_minimax_m2_event(input, &mut self.mode)
         })? {
             self.apply_event(event, output)?;
-            self.buffer.drain(..consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -174,7 +174,7 @@ impl ToolParser for MinimaxM2ToolParser {
         let mut output = ToolParserOutput::default();
         match self.mode {
             MinimaxM2Mode::Text => {
-                output.push_text(&self.buffer);
+                output.push_text(self.buffer.take());
             }
             MinimaxM2Mode::ToolBlock { .. } => {
                 return Err(ToolParserError::IncompleteToolCall {
@@ -187,7 +187,7 @@ impl ToolParser for MinimaxM2ToolParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         MinimaxM2ToolParser::reset(self)
     }
 }
@@ -646,7 +646,8 @@ mod tests {
 
     #[test]
     fn tool_framing_preserves_body_whitespace_across_chunk_boundaries() {
-        assert_tool_framing_preserves_body_whitespace::<MinimaxM2ToolParser>(
+        assert_tool_framing_preserves_body_whitespace(
+            MinimaxM2ToolParser::create,
             "\n",
             "<minimax:tool_call><invoke name=\"get_weather\"></invoke></minimax:tool_call>",
         );

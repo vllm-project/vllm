@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
+use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::{multispace0 as ws0, multispace1 as ws1};
 use winnow::combinator::{alt, delimited, opt, peek, seq};
 use winnow::error::{ContextError, ErrMode};
@@ -14,7 +14,10 @@ use super::utils::{
     Attributed, AttributedExt, Marker, MarkerScanState, MarkerStream, MarkerToken, Scan,
     incomplete, parse_buffered_event_attributed, safe_text_len, scan_markers, take_until_marker,
 };
-use super::{JsonStyle, OpenToolCall, Result, ToolParser, ToolParserError, ToolParserOutput};
+use super::{
+    JsonStyle, OpenToolCall, Result, ToolParser, ToolParserContext, ToolParserError,
+    ToolParserOutput,
+};
 use crate::tool::Tool;
 use crate::utils::recursion::ParserRecursionGuard;
 
@@ -240,7 +243,7 @@ impl MinimaxM3ToolParser {
     fn apply_event(&mut self, event: MinimaxM3Event, output: &mut ToolParserOutput) -> Result<()> {
         match event {
             MinimaxM3Event::Text { len: consumed_len } => {
-                output.push_text(&self.buffer.text[..consumed_len]);
+                output.push_text_prefix(&self.buffer, consumed_len);
             }
             MinimaxM3Event::ToolBlockStart => self.mode = MinimaxM3Mode::ToolBlock,
             MinimaxM3Event::InvokeStart { name } => {
@@ -313,16 +316,13 @@ impl MinimaxM3ToolParser {
         }
         Ok(())
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer.as_ref())))
+    }
 }
 
 impl ToolParser for MinimaxM3ToolParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools, tokenizer.as_ref())))
-    }
-
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
         self.buffer.append(chunk);
 
@@ -332,7 +332,7 @@ impl ToolParser for MinimaxM3ToolParser {
             })?
         {
             self.apply_event(event, output)?;
-            let _ = self.buffer.drain_prefix(consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -342,7 +342,7 @@ impl ToolParser for MinimaxM3ToolParser {
         let mut output = ToolParserOutput::default();
         match self.mode {
             MinimaxM3Mode::Text => {
-                output.push_text(&self.buffer.text);
+                output.push_text(self.buffer.take());
             }
             MinimaxM3Mode::ToolBlock => {
                 if !self.buffer.text.trim_start().is_empty() {
@@ -362,10 +362,10 @@ impl ToolParser for MinimaxM3ToolParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = MinimaxM3Mode::Text;
         self.emitted_tool_count = 0;
-        std::mem::take(&mut self.buffer).text
+        std::mem::take(&mut self.buffer)
     }
 }
 
@@ -1087,10 +1087,8 @@ mod tests {
         );
 
         assert_eq!(output.events.len(), 2);
-        assert_eq!(
-            output.events[0],
-            ToolParserEvent::Text("Let me check. ".to_string())
-        );
+        assert_eq!(output.normal_text(), "Let me check. ");
+        assert!(matches!(output.events[0], ToolParserEvent::Text(_)));
         let ToolParserEvent::ToolCall(call) = &output.events[1] else {
             panic!("expected tool-call event");
         };

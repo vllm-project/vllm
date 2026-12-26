@@ -23,6 +23,7 @@ from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.utils import (
     EncoderTimingStats,
+    clone_shared_storage_outputs,
     reserve_encoder_cache_residency,
     sanity_check_mm_encoder_outputs,
 )
@@ -206,7 +207,9 @@ class EncoderRunner:
                 else self.model.embed_multimodal(**mm_kwargs_batch)
             )
             sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
-            encoder_outputs.extend(batch_outputs)
+            encoder_outputs.extend(clone_shared_storage_outputs(batch_outputs))
+            # The originals may still pin the whole batch's storage.
+            del batch_outputs, cudagraph_output
         return [encoder_outputs[i] for i in np.argsort(order)]
 
     @contextmanager

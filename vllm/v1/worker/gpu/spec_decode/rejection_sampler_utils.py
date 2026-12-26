@@ -19,10 +19,17 @@ from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
 @triton.jit
 def _compute_max_and_sumexp(logits):
     max = tl.max(logits, axis=0)
+    # Propagate NaN even when tl.max picks a finite/-inf lane (e.g. an all-NaN
+    # tail tile with -inf padding) so global LSE flags invalid distributions.
+    has_nan = tl.sum((logits != logits).to(tl.int32), axis=0) > 0
     sumexp = tl.where(
-        max > float("-inf"),
-        tl.sum(tl.exp(logits - max)),
-        0.0,
+        has_nan,
+        float("nan"),
+        tl.where(
+            max > float("-inf"),
+            tl.sum(tl.exp(logits - max)),
+            0.0,
+        ),
     )
     return max, sumexp
 
@@ -132,7 +139,7 @@ def _compute_global_logprobs_and_logsumexp(
     logit_idx,
     req_state_idx,
     draft_step,
-    temp,
+    draft_temp,
     # [num_logits, V]
     target_logits_ptr,
     target_logits_stride,
@@ -185,7 +192,7 @@ def _compute_global_logprobs_and_logsumexp(
                 mask=mask & (token < draft_vocab_size),
                 other=float("-inf"),
             ).to(tl.float32)
-            / temp
+            / draft_temp
         )
         draft_lse = _compute_global_logsumexp(
             draft_local_max_ptr,
@@ -251,6 +258,7 @@ def _compute_local_logits_stats_kernel(
     num_logits,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    draft_temp_ptr,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
 
@@ -261,6 +269,7 @@ def _compute_local_logits_stats_kernel(
     draft_step_idx = tl.load(expanded_local_pos_ptr + logit_idx)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + logit_idx).to(tl.int64)
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
 
     block_idx = tl.program_id(1)
     block_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -319,7 +328,7 @@ def _compute_local_logits_stats_kernel(
                     mask=draft_mask,
                     other=float("-inf"),
                 ).to(tl.float32)
-                / temp
+                / draft_temp
             )
             draft_max, draft_sumexp = _compute_max_and_sumexp(draft_logits)
             tl.store(
@@ -370,6 +379,7 @@ def _compute_cumulative_log_p_kernel(
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    draft_temp_ptr,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -377,6 +387,7 @@ def _compute_cumulative_log_p_kernel(
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
     num_draft_tokens = end_idx - start_idx - 1
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
     if temp == 0.0:
         return
 
@@ -394,7 +405,7 @@ def _compute_cumulative_log_p_kernel(
                     logit_idx,
                     req_state_idx,
                     step,
-                    temp,
+                    draft_temp,
                     target_logits_ptr,
                     target_logits_stride,
                     target_local_max_ptr,
@@ -415,7 +426,13 @@ def _compute_cumulative_log_p_kernel(
                     HAS_DRAFT_LOGITS,
                 )
             )
-            log_p = tl.minimum(log_p + (target_logprob - draft_logprob), 0.0)
+            log_ratio = log_p + (target_logprob - draft_logprob)
+            # IEEE minNum maps tl.minimum(NaN, 0.0) to 0.0; reject NaN steps.
+            log_p = tl.where(
+                log_ratio == log_ratio,
+                tl.minimum(log_ratio, 0.0),
+                float("-inf"),
+            )
         tl.store(cumulative_log_p_ptr + logit_idx, log_p)
 
 
@@ -460,6 +477,7 @@ def _compute_local_residual_mass_kernel(
     vocab_num_blocks,
     BLOCK_SIZE: tl.constexpr,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+    draft_temp_ptr,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
     # Adaptive verification can end before num_speculative_steps.
@@ -481,6 +499,7 @@ def _compute_local_residual_mass_kernel(
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     if temp == 0.0:
         return
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
 
     block_idx = tl.program_id(1)
     block_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -491,7 +510,7 @@ def _compute_local_residual_mass_kernel(
         logit_idx,
         req_state_idx,
         draft_step_idx,
-        temp,
+        draft_temp,
         target_logits_ptr,
         target_logits_stride,
         target_local_max_ptr,
@@ -515,7 +534,11 @@ def _compute_local_residual_mass_kernel(
     # Compute the residual mass: max(p_i * M_b(x|x_{<i}) - M_s(x|x_{<i}), 0)
     p = tl.exp(tl.load(cumulative_log_p_ptr + logit_idx - 1).to(tl.float32))
     m_b = tl.exp(target_log_probs)
-    m_s = tl.exp(draft_log_probs)
+    m_s = tl.where(
+        draft_log_probs == draft_log_probs,
+        tl.exp(draft_log_probs),
+        0.0,
+    )
     partial = tl.sum(tl.maximum(p * m_b - m_s, 0.0), axis=0)
     tl.store(
         local_residual_mass_ptr + logit_idx * local_residual_mass_stride + block_idx,
@@ -586,6 +609,7 @@ def _rejection_kernel(
     SYNTHETIC_MODE: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
     FLY_WINDOW_SIZE: tl.constexpr,
+    draft_temp_ptr,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -594,6 +618,7 @@ def _rejection_kernel(
     num_draft_tokens = end_idx - start_idx - 1
     seed = tl.load(seed_ptr + req_state_idx)
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
     is_greedy = temp == 0.0
 
     accepted_length = tl.zeros((), tl.int64)
@@ -678,7 +703,14 @@ def _rejection_kernel(
                         HAS_DRAFT_LOGITS,
                     )
                     denom = residual_mass + 1.0 - prefix_joint_ratio
-                    h = tl.where(denom > 0.0, residual_mass / denom, 1.0)
+                    is_nan = (residual_mass != residual_mass) | (
+                        prefix_joint_ratio != prefix_joint_ratio
+                    )
+                    h = tl.where(
+                        is_nan,
+                        0.0,
+                        tl.where(denom > 0.0, residual_mass / denom, 1.0),
+                    )
                 else:
                     h = prefix_joint_ratio
                 accepted_length = tl.where(u <= h, i + 1, accepted_length)
@@ -692,7 +724,7 @@ def _rejection_kernel(
                         logit_idx,
                         req_state_idx,
                         i,
-                        temp,
+                        draft_temp,
                         target_logits_ptr,
                         target_logits_stride,
                         target_local_max_ptr,
@@ -886,6 +918,7 @@ def _resample_kernel(
     WATERMARK: tl.constexpr,
     DEDUPLICATE_CONTEXTS: tl.constexpr,
     SKIP_MASKED_BLOCKS: tl.constexpr,
+    draft_temp_ptr,
 ):
     req_idx = tl.program_id(0)
     resample_idx = tl.load(rejected_step_ptr + req_idx)
@@ -895,6 +928,7 @@ def _resample_kernel(
     req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx).to(tl.int64)
 
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
     is_bonus = resample_token_idx == end_idx - 1
     if temp == 0.0 and not is_bonus:
         # Greedy + non-bonus token. No resampling needed because
@@ -945,7 +979,7 @@ def _resample_kernel(
             != 0
         )
 
-    skip_watermarking = False
+    skip_watermarking = tl.full((), False, tl.int1)
     if DEDUPLICATE_CONTEXTS:
         skip_watermarking = (
             (tl.load(watermarking_skip_mask_ptr + resample_token_idx) != 0)
@@ -958,48 +992,52 @@ def _resample_kernel(
         # directly use the target logits.
         residual_logits = target_logits
     elif HAS_DRAFT_LOGITS:
-        # draft_logits is stored pre-temperature, so apply scale first.
-        draft_logits = (
-            tl.load(
-                draft_logits_ptr
-                + tl.maximum(
-                    draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
-                )
-                * draft_logits_stride_0
-                + resample_idx * draft_logits_stride_1
-                + block,
-                mask=draft_mask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            / temp
-        )
-        target_lse = tl.load(target_rejected_logsumexp_ptr + req_idx)
         draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx)
-        target_log_probs = target_logits - target_lse
-        if USE_BLOCK_VERIFICATION:
-            # Block residual is:
-            #   max(p_tau * M_b(x) - M_s(x), 0) / Z.
-            # Scale the target logprobs by log(p_tau). p_0 = 1, so skip
-            # shifting when nothing was accepted (tau == 0).
-            log_p_tau = 0.0
-            if resample_idx > 0:
-                log_p_tau = tl.load(cumulative_log_p_ptr + resample_token_idx - 1).to(
-                    tl.float32
-                )
-            target_log_probs += log_p_tau
-        draft_log_probs = draft_logits - draft_lse
-        # Compute the residual:
-        #   r(x) = max(p(x) - q(x), 0)
-        # Gumbel sampling needs logits, so we compute it in log space:
-        #   log(r(x)) = log(max(exp(log_p(x)) - exp(log_q(x)), 0))
-        # The more numerically stable form is:
-        #   log(max(exp(a) - exp(b), 0)) = a + log(max(1 - exp(b - a), 0))
-        ratio = tl.exp(draft_log_probs - target_log_probs)
-        residual_logits = tl.where(
-            ratio < 1.0,
-            target_log_probs + tldevice.log1p(-ratio),
-            float("-inf"),
-        ).to(tl.float32)
+        if draft_lse != draft_lse:
+            # Distribution-level fallback when draft logits are NaN/invalid.
+            residual_logits = target_logits
+        else:
+            # draft_logits is stored pre-temperature, so apply scale first.
+            draft_logits = (
+                tl.load(
+                    draft_logits_ptr
+                    + tl.maximum(
+                        draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
+                    )
+                    * draft_logits_stride_0
+                    + resample_idx * draft_logits_stride_1
+                    + block,
+                    mask=draft_mask,
+                    other=float("-inf"),
+                ).to(tl.float32)
+                / draft_temp
+            )
+            target_lse = tl.load(target_rejected_logsumexp_ptr + req_idx)
+            target_log_probs = target_logits - target_lse
+            if USE_BLOCK_VERIFICATION:
+                # Block residual is:
+                #   max(p_tau * M_b(x) - M_s(x), 0) / Z.
+                # Scale the target logprobs by log(p_tau). p_0 = 1, so skip
+                # shifting when nothing was accepted (tau == 0).
+                log_p_tau = 0.0
+                if resample_idx > 0:
+                    log_p_tau = tl.load(
+                        cumulative_log_p_ptr + resample_token_idx - 1
+                    ).to(tl.float32)
+                target_log_probs += log_p_tau
+            draft_log_probs = draft_logits - draft_lse
+            # Compute the residual:
+            #   r(x) = max(p(x) - q(x), 0)
+            # Gumbel sampling needs logits, so we compute it in log space:
+            #   log(r(x)) = log(max(exp(log_p(x)) - exp(log_q(x)), 0))
+            # The more numerically stable form is:
+            #   log(max(exp(a) - exp(b), 0)) = a + log(max(1 - exp(b - a), 0))
+            ratio = tl.exp(draft_log_probs - target_log_probs)
+            residual_logits = tl.where(
+                ratio < 1.0,
+                target_log_probs + tldevice.log1p(-ratio),
+                float("-inf"),
+            ).to(tl.float32)
     else:
         # One-hot draft. The residual is just the target distribution with
         # the rejected draft token probability zeroed out.
@@ -1169,8 +1207,12 @@ def rejection_sample(
     fly_entropy_threshold: float = 0.3,
     fly_entropy_top_k: int = 3,
     skip_masked_vocab_blocks: bool = False,
+    draft_temperature: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
+    if draft_temperature is None:
+        draft_temperature = temperature
+    assert draft_temperature.shape == temperature.shape
     draft_logits = None
     draft_logits_row_mapping = None
     if draft_logits_cache is not None:
@@ -1277,6 +1319,7 @@ def rejection_sample(
         num_logits,
         BLOCK_SIZE=VOCAB_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        draft_temp_ptr=draft_temperature,
     )
 
     # Precompute the running joint ratio and residual mass for block
@@ -1314,6 +1357,7 @@ def rejection_sample(
             vocab_num_blocks,
             PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
             HAS_DRAFT_LOGITS=has_draft_logits,
+            draft_temp_ptr=draft_temperature,
             num_warps=1,
         )
 
@@ -1353,6 +1397,7 @@ def rejection_sample(
                 vocab_num_blocks,
                 BLOCK_SIZE=VOCAB_BLOCK_SIZE,
                 PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+                draft_temp_ptr=draft_temperature,
             )
         else:
             local_residual_mass = None
@@ -1410,6 +1455,7 @@ def rejection_sample(
         USE_BLOCK_VERIFICATION=use_block_verification,
         FLY_WINDOW_SIZE=fly_window_size,
         num_warps=1,
+        draft_temp_ptr=draft_temperature,
     )
 
     # Resample the rejected/bonus tokens.
@@ -1461,6 +1507,7 @@ def rejection_sample(
         WATERMARK=watermark,
         DEDUPLICATE_CONTEXTS=watermarking_skip_mask is not None,
         SKIP_MASKED_BLOCKS=skip_masked_vocab_blocks,
+        draft_temp_ptr=draft_temperature,
     )
 
     # Insert the resampled tokens into the output sampled.

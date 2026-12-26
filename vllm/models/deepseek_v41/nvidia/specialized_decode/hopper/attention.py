@@ -11,10 +11,7 @@ as 584-byte V4 records, which the kernel reads in place
 FlashMLA does, because the stock FP8 output projection applies the inverse
 RoPE.
 
-FlashMLA's decode kernel was the only reason to pad the queries to 64 heads:
-its sparse prefill takes 8, 16 or 32 heads on SM90 as they are. For those
-head counts the queries are no longer padded; otherwise the decode kernel
-reads the padded queries' first `n_local_heads` heads. The SWA metadata
+The decode kernel reads the queries' first `n_local_heads` heads. The SWA metadata
 builder skips FlashMLA's decode tile scheduler, which nothing here reads.
 The layer's indexer is `indexer.py`'s, whose candidate consumers score only
 their candidate keys on decode steps. Prefill context parallelism keeps the
@@ -43,9 +40,6 @@ from .indexer import HopperIndexer, HopperIndexerCache
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
-# Query heads per rank that FlashMLA's SM90 sparse prefill takes unpadded.
-UNPADDED_PREFILL_HEADS = (8, 16, 32)
-
 
 class HopperSWAMetadataBuilder(DeepseekSparseSWAFlashMLAMetadataBuilder):
     """SWA metadata without FlashMLA's decode tile-scheduler plans."""
@@ -71,14 +65,6 @@ class DeepseekV41HopperAttention(DeepseekV4FlashMLAAttention):
     """DeepSeek-V4.1 attention on SM90 with CuTe DSL decode attention."""
 
     swa_backend_cls = HopperSWABackend
-
-    @classmethod
-    def get_padded_num_q_heads(cls, num_heads: int) -> int:
-        """No padding where FlashMLA's sparse prefill takes the heads as they
-        are; otherwise FlashMLA's padding, which the prefill still needs."""
-        if num_heads in UNPADDED_PREFILL_HEADS:
-            return num_heads
-        return super().get_padded_num_q_heads(num_heads)
 
     def _indexer_cls(
         self, k_cache: DeepseekV4IndexerCache | None

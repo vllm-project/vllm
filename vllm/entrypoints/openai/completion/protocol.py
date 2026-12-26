@@ -6,7 +6,7 @@
 import time
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 import vllm.envs as envs
 from vllm.config import ModelConfig
@@ -22,6 +22,7 @@ from vllm.entrypoints.generate.base.protocol import (
     StreamOptions,
     resolve_return_mm_kwargs_alias,
     structured_outputs_from_response_format,
+    validate_beam_search_request,
     validate_cache_salt,
     validate_structural_tag_response_format,
     validate_structured_outputs_structural_tag,
@@ -91,9 +92,11 @@ class CompletionRequest(OpenAIBaseModel):
     truncation_side: Literal["left", "right"] | None = Field(
         default=None,
         description=(
-            "Which side to truncate from when truncate_prompt_tokens is active. "
-            "'right' keeps the first N tokens. "
-            "'left' keeps the last N tokens."
+            "'left' truncates from the start. 'right' truncates from the end. "
+            "Special tokens that the tokenizer adds to a text prompt (such as BOS) "
+            "are kept and take slots within the truncate_prompt_tokens limit, "
+            "unless there are more of them than the limit. Token-ID and multimodal "
+            "prompts are sliced without this exception."
         ),
     )
     allowed_token_ids: list[int] | None = None
@@ -300,6 +303,9 @@ class CompletionRequest(OpenAIBaseModel):
 
     # --8<-- [end:completion-extra-params]
 
+    # Only generation consumes internal source spans for echoed logprobs.
+    _retain_echo_offsets: bool = PrivateAttr(default=False)
+
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
@@ -311,6 +317,7 @@ class CompletionRequest(OpenAIBaseModel):
             max_total_tokens_param="max_model_len",
             max_output_tokens_param="max_tokens",
             return_token_offsets=bool(self.return_token_offsets),
+            retain_token_offsets=self._retain_echo_offsets,
         )
 
     # Default sampling parameters for completion requests
@@ -528,11 +535,7 @@ class CompletionRequest(OpenAIBaseModel):
     def check_logprobs(cls, data):
         if not isinstance(data, dict):
             return data
-        if data.get("logprob_token_ids") and data.get("use_beam_search"):
-            raise VLLMValidationError(
-                "`logprob_token_ids` is not supported with beam search.",
-                parameter="logprob_token_ids",
-            )
+        validate_beam_search_request(data)
 
         if (
             data.get("use_beam_search")

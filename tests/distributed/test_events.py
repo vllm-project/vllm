@@ -20,7 +20,7 @@ DP_RANK = 0
 class EventSample(
     msgspec.Struct,
     tag=True,
-    array_like=True,  # type: ignore
+    array_like=True,
 ):
     """Test event for publisher testing."""
 

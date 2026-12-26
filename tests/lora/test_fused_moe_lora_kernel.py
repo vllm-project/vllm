@@ -8,7 +8,6 @@ import torch
 
 from tests.utils import ensure_current_vllm_config, multi_gpu_test
 from vllm import _custom_ops as ops
-from vllm import envs
 from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
@@ -19,8 +18,11 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.lora.ops.triton_ops import fused_moe_lora
+from vllm.lora.ops.triton_ops.fused_moe_lora_op import _can_use_aligned_lora_a
 from vllm.lora.ops.triton_ops.utils import FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS
 from vllm.platforms import current_platform
+from vllm.triton_utils import triton
+from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.torch_utils import set_random_seed
 
@@ -281,7 +283,6 @@ def test_fused_moe_lora_batch_invariant_residual(
 ):
     """Appending a token must not change existing rows across the fused threshold."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     torch.set_default_device(device)
     set_random_seed(0)
 
@@ -811,6 +812,134 @@ def test_fused_moe_lora_kernel_row_map(
     torch.testing.assert_close(grouped_out, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    "max_lora_rank,block_size,shared",
+    [(32, 64, False), (32, 64, True), (128, 256, False)],
+    ids=["aligned", "shared", "clamp"],
+)
+@pytest.mark.parametrize("device", DEVICES)
+def test_fused_moe_lora_one_shot_lora_a_alignment(
+    max_lora_rank: int, block_size: int, shared: bool, device: str, monkeypatch
+) -> None:
+    """Aligned one-shot output matches the generic path exactly."""
+    if block_size == 256:
+        if not current_platform.is_cuda_alike():
+            pytest.skip("The shared-memory clamp applies to CUDA-like platforms.")
+        if (
+            current_platform.is_cuda()
+            and get_max_shared_memory_bytes() < (block_size + max_lora_rank) * 128 * 2
+        ):
+            pytest.skip("One aligned pipeline stage does not fit on this GPU.")
+
+    fast_calls = _record_fast_paths(monkeypatch)
+    torch.set_default_device(device)
+    set_random_seed(0)
+    num_tokens = FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS + 1
+    top_k_num = 2
+    num_experts = 8
+    max_loras = 2
+    k = 256
+    # Keep the clamp case at one N program. Its shared-memory use then
+    # depends on the pipeline stages rather than the warp count.
+    n = 128 if block_size == 256 else 256
+    dtype = torch.bfloat16
+
+    topk_ids, topk_weights, token_lora_mapping, lora_ids = sample_data(
+        num_tokens, 4, max_loras, num_experts, top_k_num
+    )
+    shape = (max_loras, 1 if shared else num_experts, max_lora_rank, k)
+    base_lora_a = torch.rand(shape, dtype=dtype)
+    # The same values one element past an aligned allocation select the
+    # generic path without changing any other input.
+    storage = torch.empty(base_lora_a.numel() + 1, dtype=dtype)
+    reference_base = storage[1:].view_as(base_lora_a)
+    reference_base.copy_(base_lora_a)
+    lora_a = base_lora_a.expand(-1, num_experts, -1, -1)
+    reference_lora_a = reference_base.expand(-1, num_experts, -1, -1)
+
+    lora_b_stacked = [
+        torch.rand((max_loras, num_experts, n, max_lora_rank), dtype=dtype)
+    ]
+    hidden_states = torch.rand((num_tokens, k), dtype=dtype)
+
+    def run(weight: torch.Tensor) -> torch.Tensor:
+        output = torch.zeros((num_tokens, top_k_num, n), dtype=dtype)
+        use_fused_moe_lora_kernel(
+            topk_ids,
+            topk_weights,
+            token_lora_mapping,
+            max_lora_rank,
+            top_k_num,
+            lora_ids,
+            [weight],
+            lora_b_stacked,
+            hidden_states,
+            output,
+            max_loras,
+            num_experts,
+            block_size,
+        )
+        return output
+
+    output = run(lora_a)
+    assert fast_calls == ["_run_fused_moe_lora_one_shot"]
+    assert _can_use_aligned_lora_a([lora_a], output)
+    assert not _can_use_aligned_lora_a([reference_lora_a], output)
+
+    # The clamped aligned launch can fit where the generic control cannot.
+    try:
+        reference_output = run(reference_lora_a)
+    except triton.runtime.errors.OutOfResources as exc:
+        if block_size != 256 or exc.name != "shared memory":
+            raise
+    else:
+        torch.testing.assert_close(output, reference_output, atol=0, rtol=0)
+
+    output_ref = use_torch(
+        hidden_states,
+        token_lora_mapping,
+        topk_ids,
+        [lora_a],
+        lora_b_stacked,
+        top_k_num,
+    )
+    torch.testing.assert_close(output, output_ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_fused_moe_lora_one_shot_lora_a_alignment_strides(device: str) -> None:
+    """The aligned path accepts aligned strides and rejects the rest."""
+    torch.set_default_device(device)
+    shape = (2, 8, 32, 256)
+    output = torch.empty((64, 2, 256), dtype=torch.bfloat16)
+    aligned_lora_a = torch.empty(shape, dtype=output.dtype)
+    assert aligned_lora_a.data_ptr() % 16 == 0
+    assert _can_use_aligned_lora_a([aligned_lora_a], output)
+
+    # Shared LoRA weights use a stride-0 expert view.
+    shared_lora_a = torch.empty((2, 1, 32, 256), dtype=output.dtype)
+    expanded_lora_a = shared_lora_a.expand(-1, 8, -1, -1)
+    assert expanded_lora_a.stride(1) == 0
+    assert _can_use_aligned_lora_a([expanded_lora_a], output)
+
+    # The rank stride is 4 elements here, or 8 bytes.
+    bad_rank_stride = torch.empty((2, 8, 4, 4), dtype=output.dtype)
+    assert bad_rank_stride.data_ptr() % 16 == 0
+    assert not _can_use_aligned_lora_a([bad_rank_stride], output)
+
+    # A later slice must use the same strides and stay aligned.
+    padded_lora_a = torch.empty((2, 8, 32, 260), dtype=output.dtype)
+    different_stride = padded_lora_a[..., :256]
+    assert different_stride.shape == aligned_lora_a.shape
+    assert different_stride.stride() != aligned_lora_a.stride()
+    assert not _can_use_aligned_lora_a([aligned_lora_a, different_stride], output)
+
+    storage = torch.empty(aligned_lora_a.numel() + 1, dtype=output.dtype)
+    misaligned_slice = storage[1:].view_as(aligned_lora_a)
+    assert misaligned_slice.data_ptr() % 16 != 0
+    assert not _can_use_aligned_lora_a([aligned_lora_a, misaligned_slice], output)
+
+
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.parametrize("num_tokens", [100])
 @pytest.mark.parametrize("top_k_num", [6])
@@ -1018,7 +1147,7 @@ def use_fused_moe_lora_kernel_tensor_parallel(
 # ensures the one-shot logic is correct against the pytorch reference.
 
 
-@pytest.mark.parametrize("num_tokens", [16, 100])
+@pytest.mark.parametrize("num_tokens", [16, 300])
 @pytest.mark.parametrize("top_k_num", [2])
 @pytest.mark.parametrize("num_experts", [8, 64])
 @pytest.mark.parametrize("max_loras", [4])
@@ -2027,3 +2156,198 @@ def test_xpu_moe_lora_support_boundaries():
     assert XPUExpertsMxFp4.supports_lora()
     # MXFP8 is not supported.
     assert not XPUExpertsMxFp8.supports_lora()
+
+
+@pytest.mark.parametrize(
+    "op_type,num_tokens,top_k,num_experts,max_loras,num_slices,k,n,rank,smem,expected",
+    [
+        (
+            "fused_moe_lora_w13_shrink",
+            1,
+            4,
+            128,
+            1,
+            2,
+            6144,
+            768,
+            32,
+            232448,
+            {"BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 256, "SPLIT_K": 16},
+        ),
+        (
+            "fused_moe_lora_w2_shrink",
+            1,
+            8,
+            128,
+            1,
+            1,
+            768,
+            2048,
+            32,
+            232448,
+            {"BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 64, "SPLIT_K": 8},
+        ),
+        (
+            "fused_moe_lora_w13_shrink",
+            256,
+            4,
+            128,
+            1,
+            2,
+            6144,
+            768,
+            32,
+            232448,
+            {"BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 256, "SPLIT_K": 2},
+        ),
+        (
+            "fused_moe_lora_w13_shrink",
+            64,
+            8,
+            64,
+            4,
+            2,
+            2048,
+            1024,
+            8,
+            232448,
+            {"BLOCK_SIZE_N": 16, "BLOCK_SIZE_K": 256, "SPLIT_K": 1},
+        ),
+        (
+            "fused_moe_lora_w13_shrink",
+            1,
+            8,
+            256,
+            1,
+            2,
+            7168,
+            256,
+            64,
+            65536,
+            {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "SPLIT_K": 16},
+        ),
+        (
+            "fused_moe_lora_w13_shrink",
+            4,
+            8,
+            128,
+            1,
+            2,
+            2048,
+            768,
+            256,
+            232448,
+            {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 256, "SPLIT_K": 1},
+        ),
+        (
+            "fused_moe_lora_w13_expand",
+            1,
+            4,
+            128,
+            1,
+            2,
+            6144,
+            768,
+            32,
+            232448,
+            {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "SPLIT_K": 1},
+        ),
+        (
+            "fused_moe_lora_w2_expand",
+            64,
+            4,
+            128,
+            1,
+            1,
+            768,
+            6144,
+            8,
+            232448,
+            {"BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 16, "SPLIT_K": 1},
+        ),
+    ],
+    ids=[
+        "w13-shrink-m1-split-to-fill-sms",
+        "w2-shrink-m1-small-k-shrinks-block-k",
+        "w13-shrink-m256-caps-k-loop",
+        "w13-shrink-saturated-grid-no-split",
+        "w13-shrink-small-smem-halves-block-k",
+        "w13-shrink-rank256-tiles-rank",
+        "w13-expand-m1-narrow-n-tiles",
+        "w2-expand-m64-wide-n-tiles",
+    ],
+)
+def test_fused_moe_lora_two_kernel_config(
+    op_type,
+    num_tokens,
+    top_k,
+    num_experts,
+    max_loras,
+    num_slices,
+    k,
+    n,
+    rank,
+    smem,
+    expected,
+    monkeypatch,
+):
+    from vllm.lora.ops.triton_ops import utils
+
+    config = utils._fused_moe_lora_two_kernel_config(
+        op_type,
+        num_tokens,
+        top_k,
+        num_experts,
+        max_loras,
+        num_slices,
+        k,
+        n,
+        rank,
+        132,
+        smem,
+    )
+    assert config["BLOCK_SIZE_M"] == 16
+    assert {key: config[key] for key in expected} == expected
+
+    monkeypatch.setattr(utils, "is_batch_invariant", True)
+    utils._fused_moe_lora_two_kernel_config.cache_clear()
+    invariant = utils._fused_moe_lora_two_kernel_config(
+        op_type,
+        num_tokens,
+        top_k,
+        num_experts,
+        max_loras,
+        num_slices,
+        k,
+        n,
+        rank,
+        132,
+        smem,
+    )
+    utils._fused_moe_lora_two_kernel_config.cache_clear()
+    assert invariant["SPLIT_K"] == 1
+
+
+@pytest.mark.parametrize("num_tokens", [1, 64, 256, 257, 1024, 8192])
+def test_moe_lora_default_config_block_size_m_matches(num_tokens):
+    from vllm.lora.layers.utils import try_get_optimal_moe_lora_config
+
+    configs = [
+        try_get_optimal_moe_lora_config(
+            f"fused_moe_lora_{kind}",
+            num_experts=128,
+            hidden_size=6144,
+            moe_intermediate_size=768,
+            rank=32,
+            top_k=4,
+            dtype=None,
+            M=num_tokens,
+            num_slices=2,
+            max_loras=4,
+        )
+        for kind in ("w13_shrink", "w13_expand", "w2_shrink", "w2_expand")
+    ]
+    block_size_m = {config["BLOCK_SIZE_M"] for config in configs}
+    # Above the two-kernel threshold, BLOCK_SIZE_M follows the tokens per
+    # (lora, expert) bucket: 2 * 8192 * 4 // (128 * 4) = 128, capped at 64.
+    assert block_size_m == {64 if num_tokens == 8192 else 16}

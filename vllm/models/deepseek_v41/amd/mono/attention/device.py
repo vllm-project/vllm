@@ -385,6 +385,34 @@ def spin_until(load, pending):
     return _spin(load, pending)
 
 
+class DualBase:
+    """A region kept as per-IOD dual copies (`layer.DUAL`, `common.sync.Mailbox
+    .enable_dual`): logical byte x of the region (at x0 of the zone's logical
+    space) lives at zone + (x >> 13) * 16 KiB + copy * 8 KiB + x % 8 KiB. A put
+    writes both copies, a poll reads copy `local` (its CTA's die)."""
+
+    def __init__(self, zone, local, x0):
+        self.zone, self.local, self.x0 = zone, local, x0
+
+    def idx(self, w, copy):
+        x = fx.Int32(self.x0) + fx.Int32(w) * fx.Int32(4)
+        return (
+            ((x >> fx.Int32(13)) << fx.Int32(12))
+            + (fx.Int32(copy) << fx.Int32(11))
+            + ((x & fx.Int32(8191)) >> fx.Int32(2))
+        )
+
+
+def _mb_store(vec, base, w):
+    if isinstance(base, DualBase):
+        for cp in range_constexpr(2):
+            bo.buffer_store(
+                vec, rsrc(base.zone), base.idx(w, cp), cache_modifier=CM_DEV
+            )
+    else:
+        bo.buffer_store(vec, rsrc(base), w, cache_modifier=CM_DEV)
+
+
 class Mailbox:
     """Tagged-pair hand-off between the CTAs of one launch (device scope).
 
@@ -399,36 +427,21 @@ class Mailbox:
 
     def put(self, base, i, v):
         bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
-        bo.buffer_store(
-            fx.Vector.from_elements([bits, self.tag], fx.Int32),
-            rsrc(base),
-            i * 2,
-            cache_modifier=CM_DEV,
-        )
+        _mb_store(fx.Vector.from_elements([bits, self.tag], fx.Int32), base, i * 2)
 
     def put_bf(self, base, i, vs):
         """Elements i .. i + len(vs) (2 or 4, i aligned) as bf16 pairs, one store."""
         words = []
         for j in range_constexpr(len(vs) // 2):
             words += [bf16_pair(vs[2 * j], vs[2 * j + 1]).bitcast(fx.Int32), self.tag]
-        bo.buffer_store(
-            fx.Vector.from_elements(words, fx.Int32),
-            rsrc(base),
-            i,
-            cache_modifier=CM_DEV,
-        )
+        _mb_store(fx.Vector.from_elements(words, fx.Int32), base, i)
 
     def put_words(self, base, i, words):
         """Raw 32-bit words (1 or 2) at pairs i.. (fp8 words must come this way)."""
         vals = []
         for w in words:
             vals += [fx.Int32(w), self.tag]
-        bo.buffer_store(
-            fx.Vector.from_elements(vals, fx.Int32),
-            rsrc(base),
-            i * 2,
-            cache_modifier=CM_DEV,
-        )
+        _mb_store(fx.Vector.from_elements(vals, fx.Int32), base, i * 2)
 
     def poll(self, specs, batch=POLL_MAX):
         """Batched poll of `specs` = [(base, pair index, npairs in {1, 2})]: all
@@ -442,10 +455,14 @@ class Mailbox:
         def load_all():
             words = []
             for b, i, n in specs:
+                if isinstance(b, DualBase):
+                    rs_, at_ = rsrc(b.zone), b.idx(fx.Int32(i) * 2, b.local)
+                else:
+                    rs_, at_ = rsrc(b), fx.Int32(i) * 2
                 w = fx.Vector(
                     bo.buffer_load(
-                        rsrc(b),
-                        fx.Int32(i) * 2,
+                        rs_,
+                        at_,
                         vec_width=2 * n,
                         dtype=T.i32,
                         cache_modifier=CM_DEV,

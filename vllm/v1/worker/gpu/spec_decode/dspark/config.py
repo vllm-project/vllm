@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 from typing import TYPE_CHECKING, Any
 
 from vllm.config.speculative import (
@@ -9,9 +10,6 @@ from vllm.config.speculative import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-from vllm.v1.worker.gpu.spec_decode.eagle.config import (
-    check_draft_lm_head_quantization,
-)
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
@@ -19,8 +17,6 @@ if TYPE_CHECKING:
 
 def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
     """Return whether a DSpark draft should register with EPLB here."""
-    if current_platform.is_rocm():
-        return False
     return getattr(draft_model_config.hf_config, "model_type", None) in (
         "deepseek_v4",
         "deepseek_v41",
@@ -32,7 +28,12 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     speculator_class = (
         "vllm.v1.worker.gpu.spec_decode.dspark.speculator.DSparkSpeculator"
     )
-    supported_options = frozenset({"dspark_draft_topk", "draft_lm_head_quantization"})
+    supported_options = DFlashSpeculatorConfig.supported_options | {
+        "dspark_draft_topk",
+        "use_confidence_head",
+        "draft_lm_head_quantization",
+        "target_lm_head_quantization",
+    }
     uses_separate_workspace_lane = True
     # DSpark predicts acceptance with its own confidence head.
     adaptive_verification_uses_draft_logits = False
@@ -102,6 +103,20 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         return target.model
 
     @classmethod
+    def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
+        # DeepSeek-V4(.1) DSpark experts ship in the target checkpoint: with the
+        # target's quantization they also take its --quantization-config overrides.
+        target = spec.target_model_config
+        if (
+            target is None
+            or target.hf_config.model_type not in ("deepseek_v4", "deepseek_v41")
+            or spec.model != target.model
+            or spec.quantization != target.quantization
+        ):
+            return super().draft_quantization_config(spec)
+        return copy.deepcopy(target.quantization_config)
+
+    @classmethod
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
         draft = spec.draft_model_config
         target = spec.target_model_config
@@ -159,6 +174,9 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                 )
             hf_config.dspark_draft_topk = dspark_draft_topk
 
+        if spec.use_confidence_head is False:
+            hf_config.enable_confidence_head = False
+
         if spec.quantization and "MuseSparkDSparkModel" in draft.architectures:
             # Only the ROCm Muse Spark drafter reads its quantized weights
             # through the layers' methods. On ROCm, per-tensor FP8 GEMMs fail
@@ -179,7 +197,8 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             # Other drafters may read lm_head.weight directly. The ROCm Muse
             # Spark drafter builds its own vocabulary heads quantized instead.
             supported = {"DSparkDraftModel", "DSparkV41DraftModel"}
-            if current_platform.is_rocm() and spec.draft_lm_head_quantization == "fp8":
+            is_fp8 = str(spec.draft_lm_head_quantization) == "fp8_per_channel_static"
+            if current_platform.is_rocm() and is_fp8:
                 supported.add("MuseSparkDSparkModel")
             if not supported & set(draft.architectures):
                 raise ValueError(
@@ -187,9 +206,23 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                     "DeepSeek-V4/V4.1 DSpark drafters, and as 'fp8' by the Muse "
                     "Spark DSpark drafter on ROCm"
                 )
-            check_draft_lm_head_quantization(spec)
 
         assert spec.target_model_config is not None
+        if spec.target_lm_head_quantization is not None and (
+            not current_platform.is_rocm()
+            or not current_platform.is_device_capability((9, 5))
+            or "DSparkV41DraftModel" not in draft.architectures
+            or str(spec.draft_lm_head_quantization) != "fp8_per_channel_static"
+            or spec.target_model_config.head_dtype != spec.target_model_config.dtype
+            or spec.target_parallel_config.tensor_parallel_size != 2
+            or spec.target_parallel_config.enable_elastic_ep
+        ):
+            raise ValueError(
+                "target_lm_head_quantization needs the DeepSeek-V4.1 DSpark "
+                "drafter on ROCm gfx950, draft_lm_head_quantization 'fp8' (the "
+                "target shares that lm_head copy), an lm_head that runs in the "
+                "model dtype, a target tensor_parallel_size of 2 and no Elastic EP"
+            )
         _validate_qwen3_omni_dspark(
             spec.target_model_config, draft, spec.num_speculative_tokens
         )

@@ -3,48 +3,26 @@ sequence
   sequence
     tokens excluding [`</think:opensource>`]
     token `</think:opensource>`
-  triggered_tags [`<tool_calls:opensource>`]
+  triggered_tags [`<tool_calls:opensource>`] stop_after_first
     tag `<tool_calls:opensource>\n` .. `\n</tool_calls:opensource>`
       tags_with_separator `\n` at_least_one
-        tag `<tool_call:opensource>get_weather<tool_sep:opensource>\n` .. `</tool_call:opensource>`
+        tag `<tool_call:opensource>get_weather<tool_sep:opensource>` .. `</tool_call:opensource>`
           sequence
+            `\n`
             sequence
-              `<arg_key:opensource>`
-              `location`
-              `</arg_key:opensource>`
+              tag `<arg_key:opensource>location</arg_key:opensource>\n<arg_value:opensource>` text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
               `\n`
-              `<arg_value:opensource>`
-              text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-              `</arg_value:opensource>`
-              `\n`
-        tag `<tool_call:opensource>add<tool_sep:opensource>\n` .. `</tool_call:opensource>`
+        tag `<tool_call:opensource>add<tool_sep:opensource>` .. `</tool_call:opensource>`
           sequence
+            `\n`
             sequence
-              `<arg_key:opensource>`
-              `y`
-              `</arg_key:opensource>`
-              `\n`
-              `<arg_value:opensource>`
-              text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-              `</arg_value:opensource>`
+              tag `<arg_key:opensource>y</arg_key:opensource>\n<arg_value:opensource>` json(number) excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
               `\n`
             sequence
-              `<arg_key:opensource>`
-              `x`
-              `</arg_key:opensource>`
-              `\n`
-              `<arg_value:opensource>`
-              text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-              `</arg_value:opensource>`
+              tag `<arg_key:opensource>x</arg_key:opensource>\n<arg_value:opensource>` json(number) excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
               `\n`
             sequence
-              `<arg_key:opensource>`
-              `items`
-              `</arg_key:opensource>`
-              `\n`
-              `<arg_value:opensource>`
-              text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-              `</arg_value:opensource>`
+              tag `<arg_key:opensource>items</arg_key:opensource>\n<arg_value:opensource>` json(string[]) excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
               `\n`
 
 # required (from_token_zero)
@@ -55,45 +33,23 @@ sequence
   sequence
     `<tool_calls:opensource>\n`
     tags_with_separator `\n` at_least_one
-      tag `<tool_call:opensource>get_weather<tool_sep:opensource>\n` .. `</tool_call:opensource>`
+      tag `<tool_call:opensource>get_weather<tool_sep:opensource>` .. `</tool_call:opensource>`
         sequence
+          `\n`
           sequence
-            `<arg_key:opensource>`
-            `location`
-            `</arg_key:opensource>`
+            tag `<arg_key:opensource>location</arg_key:opensource>\n<arg_value:opensource>` text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
             `\n`
-            `<arg_value:opensource>`
-            text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-            `</arg_value:opensource>`
-            `\n`
-      tag `<tool_call:opensource>add<tool_sep:opensource>\n` .. `</tool_call:opensource>`
+      tag `<tool_call:opensource>add<tool_sep:opensource>` .. `</tool_call:opensource>`
         sequence
+          `\n`
           sequence
-            `<arg_key:opensource>`
-            `y`
-            `</arg_key:opensource>`
-            `\n`
-            `<arg_value:opensource>`
-            text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-            `</arg_value:opensource>`
+            tag `<arg_key:opensource>y</arg_key:opensource>\n<arg_value:opensource>` json(number) excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
             `\n`
           sequence
-            `<arg_key:opensource>`
-            `x`
-            `</arg_key:opensource>`
-            `\n`
-            `<arg_value:opensource>`
-            text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-            `</arg_value:opensource>`
+            tag `<arg_key:opensource>x</arg_key:opensource>\n<arg_value:opensource>` json(number) excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
             `\n`
           sequence
-            `<arg_key:opensource>`
-            `items`
-            `</arg_key:opensource>`
-            `\n`
-            `<arg_value:opensource>`
-            text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-            `</arg_value:opensource>`
+            tag `<arg_key:opensource>items</arg_key:opensource>\n<arg_value:opensource>` json(string[]) excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
             `\n`
     `\n</tool_calls:opensource>`
 
@@ -104,17 +60,13 @@ sequence
     token `</think:opensource>`
   sequence
     `<tool_calls:opensource>\n`
-    tag `<tool_call:opensource>get_weather<tool_sep:opensource>\n` .. `</tool_call:opensource>`
-      sequence
+    tags_with_separator `\n` at_least_one stop_after_first
+      tag `<tool_call:opensource>get_weather<tool_sep:opensource>` .. `</tool_call:opensource>`
         sequence
-          `<arg_key:opensource>`
-          `location`
-          `</arg_key:opensource>`
           `\n`
-          `<arg_value:opensource>`
-          text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-          `</arg_value:opensource>`
-          `\n`
+          sequence
+            tag `<arg_key:opensource>location</arg_key:opensource>\n<arg_value:opensource>` text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
+            `\n`
     `\n</tool_calls:opensource>`
 
 # auto_schema_calls (from_token_zero)
@@ -126,45 +78,23 @@ sequence
     sequence
       `<tool_calls:opensource>\n`
       tags_with_separator `\n` at_least_one
-        tag `<tool_call:opensource>get_weather<tool_sep:opensource>\n` .. `</tool_call:opensource>`
+        tag `<tool_call:opensource>get_weather<tool_sep:opensource>` .. `</tool_call:opensource>`
           sequence
+            `\n`
             sequence
-              `<arg_key:opensource>`
-              `location`
-              `</arg_key:opensource>`
+              tag `<arg_key:opensource>location</arg_key:opensource>\n<arg_value:opensource>` text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
               `\n`
-              `<arg_value:opensource>`
-              text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-              `</arg_value:opensource>`
-              `\n`
-        tag `<tool_call:opensource>add<tool_sep:opensource>\n` .. `</tool_call:opensource>`
+        tag `<tool_call:opensource>add<tool_sep:opensource>` .. `</tool_call:opensource>`
           sequence
+            `\n`
             sequence
-              `<arg_key:opensource>`
-              `y`
-              `</arg_key:opensource>`
-              `\n`
-              `<arg_value:opensource>`
-              text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-              `</arg_value:opensource>`
+              tag `<arg_key:opensource>y</arg_key:opensource>\n<arg_value:opensource>` json(number) excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
               `\n`
             sequence
-              `<arg_key:opensource>`
-              `x`
-              `</arg_key:opensource>`
-              `\n`
-              `<arg_value:opensource>`
-              text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-              `</arg_value:opensource>`
+              tag `<arg_key:opensource>x</arg_key:opensource>\n<arg_value:opensource>` json(number) excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
               `\n`
             sequence
-              `<arg_key:opensource>`
-              `items`
-              `</arg_key:opensource>`
-              `\n`
-              `<arg_value:opensource>`
-              text excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`]
-              `</arg_value:opensource>`
+              tag `<arg_key:opensource>items</arg_key:opensource>\n<arg_value:opensource>` json(string[]) excluding [`<tool_calls:opensource>`, `</tool_calls:opensource>`, `<tool_call:opensource>`, `</tool_call:opensource>`, `<tool_sep:opensource>`, `<arg_key:opensource>`, `</arg_key:opensource>`, `<arg_value:opensource>`, `</arg_value:opensource>`] `</arg_value:opensource>`
               `\n`
       `\n</tool_calls:opensource>`
     json({ answer: string })

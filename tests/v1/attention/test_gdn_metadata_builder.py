@@ -16,6 +16,7 @@ from tests.v1.attention.utils import (
     create_vllm_config,
     register_mamba_layers,
 )
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
@@ -46,6 +47,7 @@ class GDNBuildTestCase:
     expected_num_prefills: int
     expected_num_prefill_tokens: int
     expected_num_spec_decodes: int
+    expected_is_spec_prefix_contiguous: bool = False
 
 
 GDN_BUILD_TEST_CASES = {
@@ -148,6 +150,18 @@ GDN_BUILD_TEST_CASES = {
         expected_num_prefill_tokens=1,
         expected_num_spec_decodes=1,
     ),
+    # Decode-first (spec-prefix) mixed batch hits the contiguous slice path
+    "spec_prefix_with_reclassified_decode_and_padding": GDNBuildTestCase(
+        seq_lens=[68, 68, 65, 50, 16],
+        query_lens=[3, 3, 1, 50, 0],
+        num_decode_draft_tokens=[2, 2, -1, -1, -1],
+        num_speculative_tokens=2,
+        expected_num_decodes=0,
+        expected_num_prefills=2,
+        expected_num_prefill_tokens=51,
+        expected_num_spec_decodes=2,
+        expected_is_spec_prefix_contiguous=True,
+    ),
 }
 
 
@@ -235,6 +249,9 @@ def test_gdn_build_classification(test_case: GDNBuildTestCase):
     assert meta.num_prefills == test_case.expected_num_prefills
     assert meta.num_prefill_tokens == test_case.expected_num_prefill_tokens
     assert meta.num_spec_decodes == test_case.expected_num_spec_decodes
+    assert (
+        meta.is_spec_prefix_contiguous is test_case.expected_is_spec_prefix_contiguous
+    )
     if meta.spec_state_indices_tensor is not None:
         assert len(meta.spec_state_indices_tensor) == meta.num_spec_decodes
 
@@ -289,6 +306,9 @@ def test_update_block_table_matches_build(
         # FULL graph state indices land in this group's own buffers.
         if full_cuda_graph and meta.num_prefills == 0 and actual is not None:
             assert actual.data_ptr() == getattr(dst, field).data_ptr()
+    if meta.is_spec_prefix_contiguous:
+        assert meta.spec_state_indices_tensor is not None
+        assert meta.spec_state_indices_tensor.is_contiguous()
 
 
 def test_has_initial_state_after_reclassification():
@@ -547,6 +567,25 @@ def test_checkpoint_metadata_preserves_non_spec_order(
     torch.testing.assert_close(
         actual.checkpoint.state_indices, torch.tensor(slots, dtype=torch.int32)
     )
+
+
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_checkpoint_chunk_indices_for_aiter_flydsl(num_spec, monkeypatch):
+    """Each checkpoint row carries the 64-token chunk its checkpoint starts."""
+    monkeypatch.setattr(
+        rocm_aiter_ops, "build_gdn_flydsl_prefill_metadata", lambda *_, **__: None
+    )
+    builder, common, kwargs = _create_checkpoint_builder_and_batch(
+        num_spec, prefix_match_unit=None, checkpoint_offset=64
+    )
+    builder.gdn_prefill_backend = "triton"
+    assert builder.build(0, common, **kwargs).aiter_checkpoint_chunk_indices is None
+    builder.gdn_prefill_backend = "aiter_flydsl"
+
+    actual = builder.build(0, common, **kwargs).aiter_checkpoint_chunk_indices
+
+    assert actual is not None and actual.dtype == torch.int32
+    assert actual.tolist() == ([1, -1] if num_spec else [-1, 1, -1])
 
 
 def _create_replayssm_gdn_builder(

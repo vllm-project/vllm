@@ -7,6 +7,7 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use axum::response::sse::Event;
 use futures::{Stream, StreamExt as _};
 use serde::Serialize;
+use tracing::error;
 use vllm_chat::{AssistantBlockKind, ChatEvent, ChatEventStream};
 use vllm_llm::TokenUsage;
 
@@ -30,6 +31,10 @@ pub(super) fn messages_stream(
         Ok(match event {
             Ok(event) => event.into_sse(),
             Err(error) => {
+                error!(
+                    error = %error.to_unsanitized_error_response().error.message,
+                    "Error in Messages stream"
+                );
                 Event::default().event("error").json(&AnthropicError::from(error).into_body())
             }
         })
@@ -85,7 +90,7 @@ async fn stream_events(
             }
             ChatEvent::BlockStart { kind, .. } => {
                 let content_block = match kind {
-                    AssistantBlockKind::Text => OutputContentBlock::Text {
+                    AssistantBlockKind::Text { .. } => OutputContentBlock::Text {
                         text: String::new(),
                     },
                     AssistantBlockKind::Reasoning => OutputContentBlock::Thinking {
@@ -109,7 +114,7 @@ async fn stream_events(
                     delta_log.current.push_block_delta(kind, &delta);
                 }
                 let delta = match kind {
-                    AssistantBlockKind::Text => ContentDelta::TextDelta { text: delta },
+                    AssistantBlockKind::Text { .. } => ContentDelta::TextDelta { text: delta },
                     AssistantBlockKind::Reasoning => {
                         ContentDelta::ThinkingDelta { thinking: delta }
                     }

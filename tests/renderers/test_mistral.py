@@ -21,8 +21,10 @@ from vllm.entrypoints.generate.base.protocol import (
 )
 from vllm.multimodal.image import normalize_image
 from vllm.multimodal.utils import encode_image_url
-from vllm.renderers import ChatParams
+from vllm.renderers import ChatParams, TokenizeParams
+from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.renderers.mistral import MistralRenderer, safe_apply_chat_template
+from vllm.renderers.registry import renderer_from_config
 from vllm.tokenizers.mistral import MistralTokenizer
 
 MODEL_NAME = "mistralai/Mistral-7B-Instruct-v0.3"
@@ -49,6 +51,7 @@ class MockModelConfig:
     is_encoder_decoder: bool = False
     is_multimodal_model: bool = False
     supports_multimodal_inputs: bool = False
+    multimodal_config: Any = None
     renderer_num_workers: int = 1
 
 
@@ -151,6 +154,57 @@ def test_renderer_passes_response_format_to_tokenizer(
 
     kwargs = mock_tokenizer.apply_chat_template.call_args.kwargs
     assert kwargs.get("response_format") == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_args", "expected_conv_args"),
+    [
+        ('{"city": "Paris"}', {"city": "Paris"}),
+        ('{"broken":', {}),
+        ("[1, 2]", {}),
+    ],
+)
+def test_mistral_renderer_preserves_caller_tool_call_arguments(
+    raw_args: str,
+    expected_conv_args: dict[str, Any],
+) -> None:
+    mock_tokenizer = Mock(spec=MistralTokenizer)
+    mock_tokenizer.apply_chat_template = Mock(return_value=[1, 2, 3])
+    renderer = MistralRenderer(
+        MockVllmConfig(
+            MockModelConfig(skip_tokenizer_init=True),
+            parallel_config=MockParallelConfig(),
+        ),
+        tokenizer=mock_tokenizer,
+    )
+    messages: list[Any] = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "wd7bVISaP",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": raw_args},
+                }
+            ],
+        }
+    ]
+
+    conversation, _ = renderer.render_messages(messages, ChatParams())
+
+    caller_arg = messages[0]["tool_calls"][0]["function"]["arguments"]
+    assert caller_arg == raw_args
+    assert isinstance(caller_arg, str)
+
+    forwarded_messages = mock_tokenizer.apply_chat_template.call_args.args[0]
+    forwarded_arg = forwarded_messages[0]["tool_calls"][0]["function"]["arguments"]
+    assert forwarded_arg == raw_args
+    assert isinstance(forwarded_arg, str)
+
+    conv_tool_calls = conversation[0]["tool_calls"]
+    assert conv_tool_calls is not None
+    assert conv_tool_calls[0]["function"]["arguments"] == expected_conv_args
 
 
 def test_apply_mistral_chat_template_thinking_chunk():
@@ -257,3 +311,85 @@ def test_render_chat_image_pil_matches_image_url(
 
     assert pil_prompt["prompt_token_ids"] == url_prompt["prompt_token_ids"]
     assert pil_prompt["mm_placeholders"] == url_prompt["mm_placeholders"]
+
+
+@pytest.mark.parametrize("truncation_side", ["left", "right"])
+def test_explicit_truncation_side_keeps_bos(truncation_side):
+    """Truncating from an explicit side must keep BOS, as the tokenizer's own
+    truncation does."""
+    renderer = MistralRenderer(
+        MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
+        tokenizer=MistralTokenizer.from_pretrained(MODEL_NAME),
+    )
+    text = "The quick brown fox jumps over the lazy dog."
+
+    prompts = renderer.render_prompts([parse_model_prompt(renderer.model_config, text)])
+    (result,) = renderer.tokenize_prompts(
+        prompts,
+        TokenizeParams(
+            max_total_tokens=100,
+            truncate_prompt_tokens=4,
+            truncation_side=truncation_side,
+        ),
+    )
+
+    expected = MistralTokenizer.from_pretrained(
+        MODEL_NAME, truncation_side=truncation_side
+    )(text, truncation=True, max_length=4)
+    # `.get`, as the result is typed as any `TokPrompt` and not every member of
+    # that union has this key.
+    assert result.get("prompt_token_ids") == expected["input_ids"]
+
+
+@pytest.mark.asyncio
+async def test_renderer_treats_developer_role_as_system():
+    """The OpenAI `developer` role must render like `system` for mistral-common."""
+    model_config = ModelConfig(MODEL_NAME, tokenizer_mode="mistral")
+    renderer = renderer_from_config(VllmConfig(model_config=model_config))
+    assert isinstance(renderer, MistralRenderer)
+
+    def make_messages(role: str) -> list[dict[str, Any]]:
+        return [
+            {"role": role, "content": "Answer in one word."},
+            {"role": "user", "content": "What colour is the sky?"},
+        ]
+
+    developer_messages = make_messages("developer")
+    _, developer_prompt = await renderer.render_messages_async(
+        developer_messages, ChatParams()
+    )
+    _, system_prompt = await renderer.render_messages_async(
+        make_messages("system"), ChatParams()
+    )
+
+    assert developer_prompt.get("prompt_token_ids")
+    assert developer_prompt == system_prompt
+    assert developer_messages == make_messages("developer")
+
+
+def test_mid_chat_developer_preserves_native_system_message_grouping():
+    """Role normalization must preserve Mistral's native mid-chat grouping."""
+    tokenizer = MistralTokenizer.from_pretrained(MODEL_NAME)
+    messages = [
+        {"role": "user", "content": "First question."},
+        {"role": "developer", "content": "Answer briefly."},
+        {"role": "user", "content": "Second question."},
+    ]
+    system_messages = [
+        messages[0].copy(),
+        {"role": "system", "content": "Answer briefly."},
+        messages[2].copy(),
+    ]
+    expected = tokenizer.apply_chat_template(system_messages)
+    actual = safe_apply_chat_template(tokenizer, messages)
+
+    assert actual == expected
+    rendered = tokenizer.mistral.decode(
+        actual, special_token_policy=SpecialTokenPolicy.KEEP
+    )
+    assert rendered.count("[INST]") == 2
+    assert messages == [
+        {"role": "user", "content": "First question."},
+        {"role": "developer", "content": "Answer briefly."},
+        {"role": "user", "content": "Second question."},
+    ]

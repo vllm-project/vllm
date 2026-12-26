@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import cast
 
-import torch
 import torch.nn as nn
 
 from vllm.config import SpeculativeConfig
@@ -32,7 +31,6 @@ def set_eagle3_aux_hidden_state_layers(
         aux_layers = eagle3_model.get_eagle3_default_aux_hidden_state_layers()
         logger.info("Using Eagle3 auxiliary layers from model: %s", aux_layers)
     eagle3_model.set_aux_hidden_state_layers(aux_layers)
-    reserve_aux_intermediate_tensor_slots(model)
 
     if use_pp:
         assert spec_config.method is not None
@@ -46,32 +44,6 @@ def verify_supports_aux_hidden_states_over_pp(model: nn.Module, method: str) -> 
             f"{type(model).__name__} does not support {method} with "
             "pipeline parallelism"
         )
-
-
-def reserve_aux_intermediate_tensor_slots(model: nn.Module) -> None:
-    from vllm.distributed.parallel_state import model_parallel_is_initialized
-
-    if not model_parallel_is_initialized():
-        return
-    decoder = get_eagle_decoder(model)
-    if decoder is None or not decoder.supports_aux_hidden_states_over_pp:
-        return
-    upstream_keys, _ = decoder.aux_hidden_state_slot_keys()
-    if not upstream_keys:
-        return
-
-    hidden_size = cast(nn.Module, decoder).config.hidden_size
-    make_empty = model.make_empty_intermediate_tensors
-
-    def make_empty_with_aux(batch_size, dtype, device):
-        tensors = make_empty(batch_size, dtype, device)
-        for key in upstream_keys:
-            tensors[key] = torch.zeros(
-                (batch_size, hidden_size), dtype=dtype, device=device
-            )
-        return tensors
-
-    model.make_empty_intermediate_tensors = make_empty_with_aux
 
 
 def get_eagle3_aux_layers_from_config(

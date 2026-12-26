@@ -584,9 +584,6 @@ def test_deepseek_v41_decoder_mixes_match_torch(
     decoder.fuse_mhc_all_reduce = False
     decoder.hc_attn_boundary_weight = decoder.hc_ffn_boundary_weight = None
     decoder.mhc_stream = None
-    # The stock mHC boundaries, not the SM80/SM90 CuTe DSL ones.
-    decoder.ampere_mhc = False
-    decoder.mhc_overlap_max_tokens = MHC_OVERLAP_MAX_TOKENS
     if mhc_mode != "disabled":
         from vllm.utils.deep_gemm import is_deep_gemm_supported
 
@@ -720,8 +717,6 @@ def test_deepseek_v41_capture_previous_aux(entry, monkeypatch, default_vllm_conf
     inputs -- and Engram must not be folded into it, since the injection
     happens after the aux consumers read the stream.
     """
-    from vllm.models.deepseek_v41.nvidia.ops.mhc import MHC_OVERLAP_MAX_TOKENS
-
     set_random_seed(0)
     decoder = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
     nn.Module.__init__(decoder)
@@ -734,9 +729,6 @@ def test_deepseek_v41_capture_previous_aux(entry, monkeypatch, default_vllm_conf
     decoder.fuse_mhc_all_reduce = False
     decoder.hc_attn_boundary_weight = decoder.hc_ffn_boundary_weight = None
     decoder.mhc_stream = None
-    # The stock mHC boundaries, not the SM80/SM90 CuTe DSL ones.
-    decoder.ampere_mhc = False
-    decoder.mhc_overlap_max_tokens = MHC_OVERLAP_MAX_TOKENS
     decoder.engram = None
     from vllm.model_executor.layers.layernorm import RMSNorm
 
@@ -902,13 +894,16 @@ def test_deep_gemm_mega_mhc_correctness(num_tokens, hidden_size):
 @pytest.mark.parametrize("num_tokens", [1, 17, 98, 128, 196, 197, 252, 336])
 def test_mhc_boundary_correctness(num_tokens):
     if mhc_boundary_weight(5120, 4, torch.device(DEVICE)) is None:
-        pytest.skip("The CuTe DSL mHC boundary needs SM100 and CuTe DSL")
+        pytest.skip("The CuTe DSL mHC boundary needs SM90 or SM100 and CuTe DSL")
     set_random_seed(0)
     from vllm.models.deepseek_v41.nvidia.ops.mhc_boundary import (
+        boundary_layout,
         mhc_shifted_post_pre_boundary,
         prepare_boundary_weight,
     )
 
+    if num_tokens > boundary_layout(5120).max_tokens:
+        pytest.skip("More tokens than one wave of this device's clusters takes")
     args, expected = _shifted_post_pre_case(num_tokens, 5120)
     boundary_args = list(args)
     boundary_args[5] = prepare_boundary_weight(args[5])
@@ -917,6 +912,128 @@ def test_mhc_boundary_correctness(num_tokens):
     for i, (result, ref) in enumerate(zip(actual, expected, strict=True)):
         atol, rtol = (1.6e-2, 1e-2) if i in (0, 3) else (1e-6, 1e-3)
         torch.testing.assert_close(result, ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(not HAS_TILELANG_MHC, reason="TileLang MHC support required")
+def test_mhc_boundary_warmup_enables_capture():
+    hidden, num_tokens = 5120, 29
+    if mhc_boundary_weight(hidden, 4, torch.device(DEVICE)) is None:
+        pytest.skip("The CuTe DSL mHC boundary needs SM90 or SM100 and CuTe DSL")
+    from vllm.models.deepseek_v41.nvidia.ops.mhc_boundary import (
+        mhc_shifted_post_pre_boundary,
+        prepare_boundary_weight,
+        warmup_mhc_boundary,
+    )
+
+    set_random_seed(0)
+    args, _ = _shifted_post_pre_case(num_tokens, hidden)
+    boundary_args = list(args)
+    boundary_args[5] = prepare_boundary_weight(args[5])
+    warmup_mhc_boundary(hidden, args[12], [1, num_tokens, 512])
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = mhc_shifted_post_pre_boundary(*boundary_args)
+    assert captured is not None
+    graph.replay()
+
+    eager = mhc_shifted_post_pre_boundary(*boundary_args)
+    assert eager is not None
+    for actual, expected in zip(captured, eager, strict=True):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "sm90,sixteen,expected",
+    [
+        # SM100 keeps its GB300 layout.
+        (False, 0, (16, 24, 14)),
+        # H100 launches 16-CTA clusters of this CTA.
+        (True, 10, (16, 24, 10)),
+        # An H20 launches clusters of at most 12 CTAs and takes 8-CTA ones.
+        (True, 0, (8, 12, 15)),
+    ],
+)
+def test_mhc_boundary_layout(monkeypatch, sm90, sixteen, expected):
+    """The cluster shape per device, with two CTAs' shared memory fitting an SM."""
+    pytest.importorskip("cutlass")
+    from vllm.models.deepseek_v41.nvidia.ops import mhc_boundary
+
+    queried = []
+
+    def clusters(cluster, smem_bytes):
+        queried.append(smem_bytes)
+        return sixteen if cluster == 16 else 15
+
+    monkeypatch.setattr(
+        mhc_boundary,
+        "current_platform",
+        SimpleNamespace(is_device_capability=lambda capability: sm90),
+    )
+    monkeypatch.setattr(mhc_boundary, "_co_resident_clusters", clusters)
+    mhc_boundary.boundary_layout.cache_clear()
+    try:
+        layout = mhc_boundary.boundary_layout(5120)
+    finally:
+        mhc_boundary.boundary_layout.cache_clear()
+    assert layout is not None
+    assert (layout.cluster, layout.tile, layout.clusters) == expected
+    assert layout.max_tokens == expected[1] * expected[2]
+    # Two CTAs and their 1 KB reservations fit an SM's 228 KB.
+    assert all(smem <= 113 * 1024 for smem in queried)
+
+
+@pytest.mark.skipif(
+    not HAS_TILELANG_MHC or not current_platform.is_device_capability(90),
+    reason="SM90 TileLang mHC required",
+)
+def test_mhc_shifted_post_pre_takes_the_boundary_on_sm90(monkeypatch):
+    """SM90 has no DeepGEMM Mega mHC: decode-size boundaries take the CuTe DSL kernel
+    and larger ones the TileLang kernels, with the same outputs."""
+    if mhc_boundary_weight(5120, 4, torch.device(DEVICE)) is None:
+        pytest.skip("The CuTe DSL mHC boundary needs CuTe DSL")
+    from vllm.models.deepseek_v41.nvidia.ops import mhc
+    from vllm.models.deepseek_v41.nvidia.ops.mhc_boundary import (
+        boundary_layout,
+        prepare_boundary_weight,
+    )
+
+    boundary = mhc._mhc_shifted_post_pre_boundary()
+    ran = []
+
+    def spy(*args):
+        outputs = boundary(*args)
+        ran.append(outputs is not None)
+        return outputs
+
+    monkeypatch.setattr(mhc, "_mhc_shifted_post_pre_boundary", lambda: spy)
+    set_random_seed(0)
+    for num_tokens in (1, boundary_layout(5120).max_tokens + 1):
+        args, expected = _shifted_post_pre_case(num_tokens, 5120)
+        x, residual, pre, post, comb, fn, scale, base = args[:8]
+        rms_eps, pre_eps, post_mult, sinkhorn_eps, iters, norm_w, norm_eps = args[8:]
+        actual = mhc.mhc_shifted_post_pre(
+            x,
+            residual,
+            post,
+            comb,
+            fn,
+            scale,
+            base,
+            rms_eps,
+            pre_eps,
+            sinkhorn_eps,
+            post_mult,
+            iters,
+            pre_mix=pre,
+            norm_weight=norm_w,
+            norm_eps=norm_eps,
+            boundary_weight=prepare_boundary_weight(fn),
+        )
+        for i, (result, ref) in enumerate(zip(actual[:5], expected, strict=True)):
+            atol, rtol = (1.6e-2, 1e-2) if i in (0, 3) else (1e-6, 1e-3)
+            torch.testing.assert_close(result, ref, atol=atol, rtol=rtol)
+    assert ran == [True, False]
 
 
 def sinkhorn_normalize_ref(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:

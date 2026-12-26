@@ -21,6 +21,11 @@ flowchart LR
 The recipe is the baseline. Hardware and workload information can optionally
 refine the initial configuration. Sweep tuning is optional.
 
+The converter and sweep orchestration are shared across hardware platforms.
+Hardware detection and tuning policies are selected from the recipe hardware
+ID through `hardware/registry.py`. The registry supports Xeon 6, Intel Arc Pro B70, and NVIDIA B200 serving.
+See [RUNTIME_TUNING.md](docs/RUNTIME_TUNING.md#implementation) for the layout.
+
 ## Getting Started
 
 Use `serve_with_recipe.sh` to fetch the selected deployment from
@@ -50,9 +55,9 @@ hardware, and strategy discovery:
 python3 tools/recipes/recipe_json_to_vllm_config.py
 ```
 
-For `xeon6`, the script enables hardware detection automatically. Generated
-`config.yml` and `env.sh` files remain in the directory where the script was
-invoked.
+For `xeon6`, `arc_pro_b70`, and `b200`, passing `--hardware` enables
+hardware detection automatically. Generated `config.yml` and `env.sh` files
+remain in the directory where the script was invoked.
 
 ## Detailed Deployment Workflow
 
@@ -108,13 +113,14 @@ python3 tools/recipes/recipe_json_to_vllm_config.py \
   --hardware xeon6
 ```
 
-See [REFERENCE.md](REFERENCE.md) for recipe discovery, strategy selection,
+See [REFERENCE.md](docs/REFERENCE.md) for recipe discovery, strategy selection,
 custom output files, and deployment scope.
 
-### 2. Hardware Information (Optional)
+<details>
+<summary>2. Hardware Information (Optional)</summary>
 
-Add `--detect-hardware` when using the converter directly and the target host's
-effective CPU/NUMA/memory resources should refine deployment-sensitive values:
+Add `--detect-hardware` when using the converter directly so CPU/NUMA/memory
+or process-visible Intel XPU resources can refine deployment-sensitive values:
 
 ```bash
 python3 tools/recipes/recipe_json_to_vllm_config.py \
@@ -123,10 +129,39 @@ python3 tools/recipes/recipe_json_to_vllm_config.py \
   --detect-hardware
 ```
 
-`serve_with_recipe.sh` enables this automatically for `xeon6`. See
-[RUNTIME_TUNING.md](RUNTIME_TUNING.md#hardware-information) for details.
+For Intel Arc Pro B70, use `--hardware arc_pro_b70 --detect-hardware`.
+Detection queries XPU-enabled PyTorch for device count, names and free/total VRAM.
+The B70 policy validates that enough devices are visible for the recipe's
+TP/PP/DP layout and conservatively reduces `gpu-memory-utilization` if needed.
+It does not prove that the model and KV cache fit.
 
-### 3. Workload Information (Optional)
+On a B70 system with fewer cards than the recipe requests, opt into conservative
+TP/DP fallback with `--auto-fit-xpu-parallelism` (requires `--detect-hardware`).
+`--auto-fit-parallelism` is an equivalent, backend-neutral spelling; B70 is
+currently the only backend with automatic TP/DP fallback.
+The selector reduces DP first, then supported power-of-two TP layouts after
+model-head, actual safetensors size and KV/VRAM estimates. Unsupported or
+unverifiable candidates are skipped; estimates are never a startup guarantee.
+`RECIPE_AUTO_FIT_XPU_PARALLELISM=true` enables this option through
+`serve_with_recipe.sh`. A READY validation JSON contains `parallelism_adjustment`
+with original and effective TP/DP, evidence and `fit_status`. A successful
+startup and inference benchmark are required before calling the layout validated.
+
+```bash
+python3 tools/recipes/recipe_json_to_vllm_config.py \
+  --model meta-llama/Llama-3.1-8B-Instruct \
+  --hardware arc_pro_b70 \
+  --detect-hardware
+```
+
+`serve_with_recipe.sh` enables detection automatically for both `xeon6` and
+`arc_pro_b70`. See [RUNTIME_TUNING.md](docs/RUNTIME_TUNING.md#hardware-information)
+for details.
+
+</details>
+
+<details>
+<summary>3. Workload Information (Optional)</summary>
 
 Add workload hints when token lengths, concurrency, or latency objectives should
 seed optional benchmark tuning:
@@ -135,6 +170,7 @@ seed optional benchmark tuning:
 python3 tools/recipes/recipe_json_to_vllm_config.py \
   --model meta-llama/Llama-3.1-8B-Instruct \
   --hardware xeon6 \
+  --detect-hardware \
   --input-tokens 128 \
   --output-tokens 128 \
   --concurrency 32 \
@@ -142,10 +178,13 @@ python3 tools/recipes/recipe_json_to_vllm_config.py \
   --tpot-sla-ms 100
 ```
 
-See [RUNTIME_TUNING.md](RUNTIME_TUNING.md#workload-information) for supported
+See [RUNTIME_TUNING.md](docs/RUNTIME_TUNING.md#workload-information) for supported
 inputs and runtime calculations.
 
-### 4. Sweep Tuning (Optional)
+</details>
+
+<details>
+<summary>4. Sweep Tuning (Optional)</summary>
 
 Use `--generate-full-sweep` for benchmark-backed tuning of TP/DP, concurrency,
 and scheduler settings:
@@ -161,8 +200,12 @@ python3 tools/recipes/recipe_json_to_vllm_config.py \
   --generate-full-sweep
 ```
 
-See [SWEEP_TUNING.md](SWEEP_TUNING.md) for targeted sweep modes, NUMA binding,
+See [SWEEP_TUNING.md](docs/SWEEP_TUNING.md) for targeted sweep modes, NUMA binding,
 failure handling, recommendations, reporting, and visualization.
+For Arc Pro B70, see the [XPU hardware-validation workflow](docs/SWEEP_TUNING.md#b70-hardware-validation-workflow),
+including the sweep validation helper under `sweep/`.
+
+</details>
 
 ### 5. Start vLLM
 

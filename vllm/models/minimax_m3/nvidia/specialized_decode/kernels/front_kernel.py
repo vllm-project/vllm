@@ -378,19 +378,6 @@ def ldg_nc_b32(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def ldv_v4(addr, *, loc=None, ip=None):
-    out = _asm(
-        _struct(4),
-        [I64(addr)],
-        "ld.volatile.global.v4.s32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        loc=loc,
-        ip=ip,
-    )
-    return _outs(out, 4, I32, loc, ip)
-
-
-@dsl_user_op
 def ldv_v4_pred(addr, pred, *, loc=None, ip=None):
     """ld.volatile.global.v4 when pred, else four EMPTY words is not wanted: zeros (the caller masks the poll)."""
     out = _asm(
@@ -802,18 +789,6 @@ def poll_x(pend, g0, g1, g2, g3, gw, s0, s1, s2, s3, sw, *, loc=None, ip=None):
         ],
         text,
         "r,l,l,l,l,l,r,r,r,r,r",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def trap_if(cond, *, loc=None, ip=None):
-    _asm(
-        None,
-        [I32(cond)],
-        "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $0, 0;\n\t@p trap;\n\t}",
-        "r",
         loc=loc,
         ip=ip,
     )
