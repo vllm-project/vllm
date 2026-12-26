@@ -134,6 +134,7 @@ def test_platform_graph_pool_offload(monkeypatch):
     from vllm.config import CUDAGraphMode, VllmConfig
     from vllm.device_allocator.cumem import CuMemAllocator
     from vllm.platforms import current_platform
+    from vllm.platforms.interface import Platform
 
     allocator = CuMemAllocator()
     monkeypatch.setattr(
@@ -141,15 +142,18 @@ def test_platform_graph_pool_offload(monkeypatch):
     )
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: False)
     monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
-    assert not current_platform.is_sleep_mode_graph_offload_available()
+    assert not Platform.is_sleep_mode_graph_offload_available(current_platform)
     with pytest.raises(RuntimeError, match="Sleep mode allocator is not available"):
-        current_platform.get_mem_allocator_instance()
+        Platform.get_mem_allocator_instance(current_platform)
 
     monkeypatch.setattr(
         current_platform, "is_sleep_mode_graph_offload_available", lambda: True
     )
     monkeypatch.setattr(
         current_platform, "get_mem_allocator_instance", lambda: allocator
+    )
+    monkeypatch.setattr(
+        "vllm.compilation.cudagraph_pool.set_graph_pool_id", lambda _: None
     )
 
     config = object.__new__(VllmConfig)
