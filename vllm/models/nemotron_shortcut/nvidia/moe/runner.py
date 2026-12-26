@@ -167,6 +167,18 @@ class NemotronShortcutMoERunner(MoERunner):
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
+        self._read_rows: torch.Tensor | None = None
+
+    def set_read_rows(self, rows: torch.Tensor | None) -> None:
+        """Output rows that are read, padding included (None: all). If at most
+        half of the rows are read, the routed experts run only on them and the
+        other rows get zeros. An MTP draft prefill reads one row per request.
+        The routing and the finish still see every row. Only in TP-only
+        layouts, where each rank holds the same rows; others ignore it."""
+        cfg = self.moe_config
+        if self.enable_dbo or cfg.dp_size > 1 or cfg.ep_size > 1 or cfg.pcp_size > 1:
+            return
+        self._read_rows = rows
 
     def _op_layer_name(self) -> _LayerNameType:
         # Always the real name: the shared "from_forward_context" counter
@@ -430,15 +442,22 @@ class NemotronShortcutMoERunner(MoERunner):
         return torch.empty_like(dependency)
 
     def _run_experts(self, routed: _Routed) -> _Combined:
+        x, weights, ids = routed.hidden_states, routed.topk_weights, routed.topk_ids
+        num_tokens, rows = x.shape[0], self._read_rows
+        # Above half the rows, the gathers and the scatter cost more than they save.
+        if rows is not None and 2 * rows.numel() <= num_tokens:
+            x, weights, ids = (t.index_select(0, rows) for t in (x, weights, ids))
+        else:
+            rows = None
         output = self.routed_experts.forward_modular(
-            x=routed.hidden_states,
-            topk_weights=routed.topk_weights,
-            topk_ids=routed.topk_ids,
+            x=x, topk_weights=weights, topk_ids=ids
         )
         if isinstance(output, UnfinalizedMoEOutput):
             raise NotImplementedError("staged MoE needs a finalized output")
         output = self._maybe_combine(None, output)
         assert isinstance(output, torch.Tensor)
+        if rows is not None:
+            output = _scatter_rows(output, rows, num_tokens)
         return _Combined(
             output, routed.pre_transform_trunc_size, routed.post_transform_trunc_size
         )
@@ -522,6 +541,20 @@ class NemotronShortcutMoERunner(MoERunner):
         return self._maybe_reduce_final_output(
             output, combined.post_transform_trunc_size, reduced
         )
+
+
+def _scatter_rows(
+    compact: torch.Tensor, rows: torch.Tensor, num_tokens: int
+) -> torch.Tensor:
+    """Row `rows[i]` of a zeroed `num_tokens`-row tensor gets `compact[i]`.
+
+    Rows are distinct but for padding, which is 0 and may follow a real 0 in
+    the first entry. Each later 0 writes a scratch row instead, so no row is
+    written twice (no host sync to find the padding)."""
+    lane = torch.arange(rows.numel(), device=rows.device, dtype=rows.dtype)
+    dst = torch.where((rows == 0) & (lane > 0), num_tokens + lane, rows)
+    output = compact.new_zeros((num_tokens + rows.numel(), *compact.shape[1:]))
+    return output.index_copy_(0, dst, compact)[:num_tokens]
 
 
 def _runner(layer_name: _LayerNameType) -> NemotronShortcutMoERunner:
