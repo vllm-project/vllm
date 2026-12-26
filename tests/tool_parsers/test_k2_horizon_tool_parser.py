@@ -425,3 +425,57 @@ def test_json_format_ignores_stray_arg_value_tags(tokenizer, streaming, call_bod
         assert len(result.tool_calls) == 1
         assert result.tool_calls[0].function.name == "lookup"
         assert json.loads(result.tool_calls[0].function.arguments) == expected
+
+
+@pytest.mark.parametrize("tool_format", ["xml", "xml_typed"])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "malformed_call",
+    [
+        (
+            "<ifm|tool_call>lookup\n"
+            "<ifm|arg_key>limit</ifm|arg_key>\n"
+            "<ifm|arg_type>integer\n"
+            "<ifm|arg_value>1</ifm|arg_value>\n"
+            "<ifm|arg_key>query</ifm|arg_key>\n"
+            "<ifm|arg_value>hello</ifm|arg_value>\n"
+            "</ifm|tool_call>"
+        ),
+        (
+            "<ifm|tool_call>lookup\n"
+            "<ifm|arg_key>limit</ifm|arg_key>\n"
+            "<ifm|arg_type>integer\n"
+            "<ifm|arg_value>1</ifm|arg_value>\n"
+            "<ifm|arg_key>query</ifm|arg_key>\n"
+            "<ifm|arg_type>string</ifm|arg_type>\n"
+            "<ifm|arg_value>hello</ifm|arg_value>\n"
+            "</ifm|tool_call>"
+        ),
+        (
+            "<ifm|tool_call>lookup\n"
+            "<ifm|arg_key>limit\n"
+            "<ifm|arg_value>1</ifm|arg_value>\n"
+            "<ifm|arg_key>query</ifm|arg_key>\n"
+            "<ifm|arg_value>hello</ifm|arg_value>\n"
+            "</ifm|tool_call>"
+        ),
+    ],
+)
+def test_unclosed_arg_key_or_type_tag_fails_closed(
+    tokenizer,
+    tool_format,
+    streaming,
+    malformed_call,
+):
+    request = _request(tool_format)
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+    output = _group(malformed_call)
+
+    if streaming:
+        content, calls = _collect_stream(parser, request, output)
+        assert content == output
+        assert calls == []
+    else:
+        result = parser.extract_tool_calls(output, request)
+        assert not result.tools_called
+        assert result.content == output

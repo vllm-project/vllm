@@ -56,24 +56,6 @@ class K2HorizonToolParser(ToolParser):
     _ARG_VALUE_START = "<ifm|arg_value>"
     _ARG_VALUE_END = "</ifm|arg_value>"
 
-    _TOOL_CALL_RE = re.compile(
-        re.escape(_TOOL_CALL_START) + r"(.*?)" + re.escape(_TOOL_CALL_END),
-        re.DOTALL,
-    )
-    _ARG_RE = re.compile(
-        re.escape(_ARG_KEY_START)
-        + r"(.*?)"
-        + re.escape(_ARG_KEY_END)
-        + r"\s*(?:"
-        + re.escape(_ARG_TYPE_START)
-        + r"(.*?)"
-        + re.escape(_ARG_TYPE_END)
-        + r"\s*)?"
-        + re.escape(_ARG_VALUE_START)
-        + r"(.*?)"
-        + re.escape(_ARG_VALUE_END),
-        re.DOTALL,
-    )
     _ARG_MARKERS = (
         _ARG_KEY_START,
         _ARG_KEY_END,
@@ -81,6 +63,43 @@ class K2HorizonToolParser(ToolParser):
         _ARG_TYPE_END,
         _ARG_VALUE_START,
         _ARG_VALUE_END,
+    )
+    _ARG_METADATA_TEXT = (
+        r"(?:(?!"
+        + "|".join(
+            (
+                re.escape(_ARG_KEY_START),
+                re.escape(_ARG_KEY_END),
+                re.escape(_ARG_TYPE_START),
+                re.escape(_ARG_TYPE_END),
+                re.escape(_ARG_VALUE_START),
+                re.escape(_ARG_VALUE_END),
+            )
+        )
+        + r").)*?"
+    )
+
+    _TOOL_CALL_RE = re.compile(
+        re.escape(_TOOL_CALL_START) + r"(.*?)" + re.escape(_TOOL_CALL_END),
+        re.DOTALL,
+    )
+    _ARG_RE = re.compile(
+        re.escape(_ARG_KEY_START)
+        + r"("
+        + _ARG_METADATA_TEXT
+        + r")"
+        + re.escape(_ARG_KEY_END)
+        + r"\s*(?:"
+        + re.escape(_ARG_TYPE_START)
+        + r"("
+        + _ARG_METADATA_TEXT
+        + r")"
+        + re.escape(_ARG_TYPE_END)
+        + r"\s*)?"
+        + re.escape(_ARG_VALUE_START)
+        + r"(.*?)"
+        + re.escape(_ARG_VALUE_END),
+        re.DOTALL,
     )
 
     def __init__(
