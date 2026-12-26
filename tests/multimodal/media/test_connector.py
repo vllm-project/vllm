@@ -646,6 +646,23 @@ async def test_ssrf_bypass_backslash_disallowed_domain():
         await connector.fetch_image_async(bypass_url)
 
 
+@pytest.mark.asyncio
+async def test_allowed_media_domains_ignore_case(local_asset_server):
+    """Host names are case-insensitive, so a mixed-case allowlist entry
+    (with stray spaces) still admits its host."""
+    asset = TEST_IMAGE_ASSETS[0]
+    expected_size = local_asset_server.get_image_asset(asset).size
+    url = f"http://localhost:{local_asset_server.port}/{asset}"
+    connector = MediaConnector(allowed_media_domains=[" LocalHost "])
+
+    assert connector.fetch_image(url).size == expected_size
+    assert (await connector.fetch_image_async(url)).size == expected_size
+
+    # Other hosts stay blocked.
+    with pytest.raises(ValueError, match="allowed domains"):
+        connector.fetch_image(f"http://127.0.0.1:{local_asset_server.port}/x.png")
+
+
 def _make_cached_connector(cache_dir, *, max_mb=10, ttl_hours=24):
     """Create a MediaConnector with caching enabled via monkeypatched internals.
 
