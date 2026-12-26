@@ -224,19 +224,16 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         if thinking
         else {}
     )
+    # Think delimiters are structural only in the envelope position
+    # (initial_state is REASONING; only a THINK_END from REASONING closes
+    # it). CONTENT defines no think transitions, so quoted delimiters
+    # stay as content; a CONTENT->REASONING transition here would
+    # truncate every quoted reply.
     reasoning_transitions = (
         {
-            (ParserState.CONTENT, "THINK_START"): Transition(
-                ParserState.REASONING,
-                (EventType.REASONING_START,),
-            ),
             (ParserState.REASONING, "THINK_END"): Transition(
                 ParserState.CONTENT,
                 (EventType.REASONING_END,),
-            ),
-            (ParserState.CONTENT, "THINK_END"): Transition(
-                ParserState.CONTENT,
-                (),
             ),
         }
         if thinking
@@ -295,6 +292,18 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         stream_arg_deltas=True,
         tool_args_json=False,
         validate_tool_names=True,
+        # THINK_START quoted in content does not reopen the reasoning gate.
+        reasoning_start_reopens=False,
+        # GLM-5.3 emits the call marker as one ordinary-vocab token even when
+        # quoting the wire format inside code fences and spans; only prose
+        # positions are calls.
+        tool_start_requires_prose=True,
+        # Same hazard in plain prose: the marker is byte-identical between an
+        # invocation and a mid-sentence quotation. The lookahead defers
+        # the open until the next grammar token disambiguates. Cost: a
+        # real zero-argument call cancels as if quoted — accepted because
+        # GLM invocations carry arguments in practice.
+        tool_start_lookahead=True,
     )
 
 
