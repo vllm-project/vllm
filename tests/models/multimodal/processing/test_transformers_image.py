@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -8,11 +9,17 @@ import transformers
 from packaging.version import Version
 
 from vllm.assets.image import ImageAsset
-from vllm.config import ModelConfig
+from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.model_loader import get_model_architecture
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.renderers.chat_utils import MultiModalItemTracker
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.request import Request
+from vllm.v1.worker.gpu.model_states import init_model_state
 
 
 @pytest.mark.parametrize("model_id", ["llava-hf/llava-onevision-qwen2-0.5b-ov-hf"])
@@ -178,24 +185,29 @@ def test_tokens_structuring_an_image_are_masked_not_dropped():
     assert 0 < int(placeholder.is_embed.sum()) < placeholder.length
 
 
+@pytest.mark.usefixtures("dist_init")
 def test_prefix_lm_image_attends_bidirectionally_over_its_block():
     """Molmo2 attends bidirectionally over each image's whole block, the tokens
-    structuring its crops and rows included. vLLM attends bidirectionally over runs
-    of embeddings, so the whole block must hold them."""
-    mm_processor = MULTIMODAL_REGISTRY.create_processor(
-        ModelConfig(model="allenai/Molmo2-8B", model_impl="transformers")
-    )
+    structuring its crops and rows included."""
+    model_config = ModelConfig(model="allenai/Molmo2-8B", model_impl="transformers")
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(model_config)
+    image = ImageAsset("cherry_blossom").pil_image
     result = mm_processor(
         prompt="<|image|>",
-        mm_items=mm_processor.info.parse_mm_data(
-            {"image": ImageAsset("cherry_blossom").pil_image}
-        ),
+        mm_items=mm_processor.info.parse_mm_data({"image": image}),
         hf_processor_mm_kwargs={},
     )
+    ids = result["prompt_token_ids"]
+    (position,) = result["mm_placeholders"]["image"]
+    mm_features = [MultiModalFeatureSpec(None, "image", "", position)]
+    request = Request("", ids, SamplingParams(), None, mm_features=mm_features)
 
-    (placeholder,) = result["mm_placeholders"]["image"]
-    end = placeholder.offset + placeholder.length - 1
-    assert placeholder.extract_embeds_range() == [(placeholder.offset, end)]
+    vllm_config = VllmConfig(model_config=model_config)
+    with set_current_vllm_config(vllm_config), torch.device("meta"):
+        model = get_model_architecture(model_config)[0](vllm_config=vllm_config)
+    state: Any = init_model_state(vllm_config, model, None, torch.device("cpu"))
+    ranges = state.get_mm_prefix_ranges(NewRequestData.from_request(request, (), ids))
+    assert ranges == [(position.offset, position.offset + position.length - 1)]
 
 
 def test_missing_replacement_offsets_names_the_processor():

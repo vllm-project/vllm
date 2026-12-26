@@ -21,6 +21,7 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -61,6 +62,7 @@ from vllm.multimodal.processing.processor import (
     PlaceholderFeaturesInfo,
 )
 from vllm.multimodal.utils import get_load_audio_from_video
+from vllm.platforms import current_platform
 from vllm.renderers.hf import resolve_chat_template
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
@@ -75,6 +77,12 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.config.multimodal import MultiModalDummyOptions
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+elif current_platform.uses_standalone_cpu_model_runner():
+    from vllm.v1.worker.cpu.model_states.default import DefaultModelState
+else:
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 logger = init_logger(__name__)
 
@@ -97,7 +105,7 @@ _MIN_DUMMY_SIDE = 224
 def _get_embed_token_id(
     replacement_ids: torch.Tensor, placeholder_id: int | None = None
 ) -> int:
-    """The token an expansion repeats is the one holding the encoder's embeddings."""
+    """The token an expansion repeats is the one holding the embeddings."""
     if placeholder_id is not None and (replacement_ids == placeholder_id).sum() > 1:
         return placeholder_id
     return int(replacement_ids.mode().values)
@@ -106,7 +114,7 @@ def _get_embed_token_id(
 def _count_embed_tokens(
     seqs: list[list[int]], placeholder_id: int | None = None
 ) -> torch.Tensor:
-    """Number of the encoder's embeddings in each item's replacement."""
+    """Number of embedding tokens in each item's replacement."""
     counts = []
     for seq in seqs:
         ids = torch.tensor(seq)
@@ -220,23 +228,6 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         """The placeholder token id, if the placeholder is a single token."""
         ids = self._get_placeholder_ids(modality)
         return ids[0] if len(ids) == 1 else None
-
-    def _get_embed_token_ids(
-        self, modality: str, replacement_ids: torch.Tensor
-    ) -> list[int]:
-        """The tokens of an item's replacement that hold embeddings, the encoder's
-        first. A PrefixLM attends bidirectionally within runs of embeddings, so its
-        images and videos take every token the HF processor types as image or video."""
-        token_ids = [
-            _get_embed_token_id(replacement_ids, self._get_placeholder_id(modality))
-        ]
-        if modality in ("image", "video") and self.ctx.model_config.is_mm_prefix_lm:
-            processor = self.get_hf_processor()
-            types = processor.create_mm_token_type_ids([replacement_ids.tolist()])[0]
-            vision = [_MODALITY_TO_TOKEN_TYPE_ID[m] for m in ("image", "video")]
-            is_vision = torch.isin(torch.tensor(types), torch.tensor(vision))
-            token_ids += replacement_ids[is_vision].unique().tolist()
-        return token_ids
 
     @cached_property
     def _template_placeholders(self) -> dict[str, _TemplatePlaceholder | None]:
@@ -764,9 +755,9 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             "num_image_tokens",
             "num_video_tokens",
         } | {
-            f"{modality}_{suffix}"
+            f"{modality}_replacement_{suffix}"
             for modality in modalities
-            for suffix in ("replacement_ids", "replacement_sizes", "embed_ids")
+            for suffix in ("ids", "sizes")
         }
         # Registered by name below, so no sub-processor has to claim them
         own_keys |= {
@@ -803,10 +794,6 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
                     MultiModalFieldConfig.flat_from_sizes(
                         modality, replacement_sizes, keep_on_cpu=True
                     )
-                )
-            if f"{modality}_embed_ids" in hf_inputs:
-                mm_fields[f"{modality}_embed_ids"] = MultiModalFieldConfig.batched(
-                    modality
                 )
 
         if "audio" in modalities:
@@ -983,6 +970,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             # Tried after the template's, for prompts without its wrapper
             if (bare := self.info._get_placeholder_ids(modality)) != targets[0]:
                 targets.append(bare)
+            placeholder_id = self.info._get_placeholder_id(modality)
             # Popped so they are neither cached nor sent to the model; the updates
             # they produce are cached alongside the item instead
             replacements = []
@@ -990,8 +978,8 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
                 ids = item.pop(f"{modality}_replacement_ids").data
                 assert isinstance(ids, torch.Tensor)
                 replacements.append(
-                    PromptUpdateDetails.select_token_ids(
-                        ids.tolist(), self.info._get_embed_token_ids(modality, ids)
+                    PromptUpdateDetails.select_token_id(
+                        ids.tolist(), _get_embed_token_id(ids, placeholder_id)
                     )
                 )
             updates.extend(
@@ -1259,15 +1247,6 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
                 hf_inputs["num_video_tokens"] = _count_embed_tokens(
                     seqs, self.info._get_placeholder_id("video")
                 )
-            # The tokens at each item's embed positions, -1 where the encoder's go
-            embed_ids = []
-            for ids in map(torch.tensor, seqs):
-                token_ids = self.info._get_embed_token_ids(modality, ids)
-                ids = ids[torch.isin(ids, torch.tensor(token_ids))]
-                embed_ids.append(ids.masked_fill(ids == token_ids[0], -1))
-            # Only needed where text tokens hold embeddings too
-            if any((ids >= 0).any() for ids in embed_ids):
-                hf_inputs[f"{modality}_embed_ids"] = embed_ids
 
         hf_inputs.pop("input_ids")
 
@@ -1276,10 +1255,35 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         )
 
 
+class PrefixLMModelState(DefaultModelState):
+    def get_mm_prefix_ranges(
+        self, new_req_data: "NewRequestData"
+    ) -> list[tuple[int, int]]:
+        """Cover every token the HF processor types as image or video, which can be
+        more than those holding embeddings."""
+        info = MULTIMODAL_REGISTRY.get_processing_info(self.model_config)
+        processor = info.get_hf_processor()
+        vision = [_MODALITY_TO_TOKEN_TYPE_ID[m] for m in ("image", "video")]
+        mm_features = []
+        for feature in new_req_data.mm_features:
+            pos = feature.mm_position
+            ids = new_req_data.prefill_token_ids[pos.offset : pos.offset + pos.length]
+            types = torch.tensor(processor.create_mm_token_type_ids([ids])[0])
+            pos = replace(pos, is_embed=torch.isin(types, torch.tensor(vision)))
+            mm_features.append(replace(feature, mm_position=pos))
+        return super().get_mm_prefix_ranges(
+            replace(new_req_data, mm_features=mm_features)
+        )
+
+
 class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         # Skip SupportsMRoPE.__init__ and call the next class in MRO
         super(SupportsMRoPE, self).__init__(vllm_config=vllm_config, prefix=prefix)
+        # Encoder-only attention has its own model state
+        is_causal = getattr(self.text_config, "is_causal", True) is not False
+        if self.model_config.is_mm_prefix_lm and is_causal:
+            self.get_model_state_cls = lambda: PrefixLMModelState
         self._init_deepstack(vllm_config)
         self._init_per_layer_inputs(vllm_config)
 
@@ -1640,11 +1644,9 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         crops = kwargs.get("pixel_values_local")
         if crops is not None and len(crops) == 0:
             del kwargs["pixel_values_local"]
-        embed_ids = kwargs.pop("image_embed_ids", None)
-        embeddings = self._process_vision_input(
+        return self._process_vision_input(
             "image", pixel_values, kwargs.pop("num_image_tokens"), **kwargs
         )
-        return self._spread_over_text_embeddings(embeddings, embed_ids)
 
     def _process_video_input(self, **kwargs) -> list[torch.Tensor] | None:
         pixel_values_videos: torch.Tensor | None = kwargs.pop(
@@ -1656,25 +1658,9 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         kwargs.pop("second_per_grid_ts", None)
         kwargs.pop("use_audio_in_video", None)
         kwargs.pop("num_video_patches")
-        embed_ids = kwargs.pop("video_embed_ids", None)
-        embeddings = self._process_vision_input(
+        return self._process_vision_input(
             "video", pixel_values_videos, kwargs.pop("num_video_tokens"), **kwargs
         )
-        return self._spread_over_text_embeddings(embeddings, embed_ids)
-
-    def _spread_over_text_embeddings(
-        self, embeddings: list[torch.Tensor], embed_ids: Iterable[torch.Tensor] | None
-    ) -> list[torch.Tensor]:
-        """Spread each item's encoder embeddings over the -1s of its `embed_ids`, with
-        the text embeddings of the other tokens around them."""
-        if embed_ids is None:
-            return embeddings
-        spread = []
-        for item, ids in zip(embeddings, embed_ids):
-            text = self.model.get_input_embeddings()(ids.clamp(min=0))
-            is_encoder = (ids < 0).unsqueeze(-1)
-            spread.append(text.masked_scatter_(is_encoder, item.to(text.dtype)))
-        return spread
 
     def _process_vision_input(
         self,
