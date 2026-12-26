@@ -3128,6 +3128,27 @@ class rocm_aiter_ops:
             and cls._kda_gluon_decode_importable()
         )
 
+    @staticmethod
+    def _kda_gluon_decode_kernel_args() -> frozenset[str]:
+        from aiter.ops.triton.attention import kda
+
+        kernel = kda.fused_recurrent_kda_packed_decode_kernel
+        return frozenset(getattr(kernel, "arg_names", ()))
+
+    @classmethod
+    @if_aiter_supported
+    def is_kda_gluon_decode_fused_conv1d_available(cls) -> bool:
+        """Whether AITER's Gluon KDA decode can run here and read a fused
+        `[3 * H * K, 1, W]` conv1d weight, viewed as `[3 * H * K, W]`.
+
+        Added in https://github.com/ROCm/aiter/pull/7225 (>=0.1.31), which
+        reads the weight through its strides. Older AITER asserts a
+        contiguous `[3, W, H * K]` weight, so a caller needs a copy.
+        """
+        return cls.is_kda_gluon_decode_available() and (
+            "stride_cw_group" in cls._kda_gluon_decode_kernel_args()
+        )
+
     @classmethod
     @if_aiter_supported
     def is_mega_mhc_available(cls) -> bool:
