@@ -5,6 +5,8 @@ import pytest
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from tests.reasoning.utils import run_reasoning_extraction
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParser, ReasoningParserManager
 
 parser_name = "ernie45"
@@ -122,3 +124,87 @@ def test_reasoning(
 
     assert reasoning == param_dict["reasoning"]
     assert content == param_dict["content"]
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param(
+            (
+                "step",
+                "</think>",
+                "\n\n",
+                "<response>",
+                "\nanswer\n",
+                "</response>",
+                "\n",
+            ),
+            id="separate-markers",
+        ),
+        pytest.param(
+            ("step</think>\n\n<response>", "\nanswer\n</response>\n"),
+            id="shared-boundary-chunk",
+        ),
+        pytest.param(
+            ("step</think>\n\n<res", "ponse>answer</res", "ponse>\n"),
+            id="split-wrapper",
+        ),
+        pytest.param(
+            ("step", "</think>\n", "answer", "</response>"),
+            id="missing-response-opener",
+        ),
+    ],
+)
+def test_serving_stream_matches_complete_response(ernie45_tokenizer, chunks):
+    parser_cls = ParserManager.get_parser(reasoning_parser_name=parser_name)
+    assert parser_cls is not None
+    request = ChatCompletionRequest(model=REASONING_MODEL_NAME, messages=[])
+    expected_reasoning, expected_content, _ = parser_cls(ernie45_tokenizer).parse(
+        "".join(chunks), request
+    )
+    parser = parser_cls(ernie45_tokenizer)
+    reasoning, content = [], []
+    for index, chunk in enumerate(chunks):
+        delta = parser.parse_delta(
+            chunk,
+            ernie45_tokenizer.encode(chunk, add_special_tokens=False),
+            request,
+            finished=index == len(chunks) - 1,
+        )
+        if delta is not None:
+            reasoning.append(delta.reasoning or "")
+            content.append(delta.content or "")
+        if chunk == "\nanswer\n":
+            assert "".join(content) == expected_content
+
+    assert "".join(reasoning) == expected_reasoning
+    assert "".join(content) == expected_content
+
+
+@pytest.mark.parametrize("current_turn_closed", [False, True])
+def test_serving_stream_uses_current_turn_reasoning_end(
+    ernie45_tokenizer, current_turn_closed
+):
+    parser_cls = ParserManager.get_parser(reasoning_parser_name=parser_name)
+    assert parser_cls is not None
+    parser = parser_cls(ernie45_tokenizer)
+    request = ChatCompletionRequest(model=REASONING_MODEL_NAME, messages=[])
+    prompt = (
+        "<|im_start|>assistant\n<think>previous step</think>\n<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+    if current_turn_closed:
+        prompt += "<think>current step</think>"
+    prompt_ids = ernie45_tokenizer.encode(prompt, add_special_tokens=False)
+    assert parser.is_reasoning_end(prompt_ids) is current_turn_closed
+    delta = parser.parse_delta(
+        "next text",
+        ernie45_tokenizer.encode("next text", add_special_tokens=False),
+        request,
+        prompt_token_ids=prompt_ids,
+        finished=False,
+    )
+
+    assert delta is not None
+    assert delta.reasoning == (None if current_turn_closed else "next text")
+    assert delta.content == ("next text" if current_turn_closed else None)
