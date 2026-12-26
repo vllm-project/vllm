@@ -67,6 +67,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.offloader import get_offloader
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
@@ -1224,6 +1225,11 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                 total_ple_dim,
                 quant_config=quant_config,
                 prefix=f"{prefix}.embed_tokens_per_layer",
+            )
+            # Only a few rows are gathered per token, so this large table is a
+            # cheap target for weight offloading (e.g. --cpu-offload-params).
+            (self.embed_tokens_per_layer,) = get_offloader().wrap_modules(
+                [self.embed_tokens_per_layer], prefix=f"{prefix}.embed_tokens_per_layer"
             )
             # Scaled embedding factor (from config, not hardcoded)
             # Register as buffer so it moves to GPU with the model
