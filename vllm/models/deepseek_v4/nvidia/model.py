@@ -10,7 +10,11 @@ import torch.nn as nn
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
-from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
+from vllm.config.kernel import (
+    FLASHINFER_MOE_EP_BACKENDS,
+    MEGA_MOE_BACKENDS,
+    NATIVE_MEGA_MOE_BACKENDS,
+)
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -81,6 +85,9 @@ from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
     DeepseekV4FlashInferSM120Attention,
 )
 from vllm.models.deepseek_v4.nvidia.flashmla import DeepseekV4FlashMLAAttention
+from vllm.models.deepseek_v4.nvidia.shared_expert_fusion import (
+    SharedExpertFusionMoERunner,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.deep_gemm import bf16_mega_gate
@@ -428,6 +435,15 @@ class DeepseekV4MoE(nn.Module):
         self.physical_expert_start = self.experts_start_idx
         self.physical_expert_end = self.experts_end_idx
 
+        # The FlashInfer megakernel on SM107 can run the shared MLP too. As in
+        # _init_mega_moe_experts, each EP rank must own all of it.
+        fuse_shared_experts = bool(
+            vllm_config.kernel_config.moe_backend in FLASHINFER_MOE_EP_BACKENDS
+            and self.shared_experts is not None
+            and not envs.VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION
+            and self.tp_size == 1
+        )
+
         self.experts = FusedMoEFactory(
             reduce_results=self.reduce_results,
             shared_experts=self.shared_experts,
@@ -451,7 +467,10 @@ class DeepseekV4MoE(nn.Module):
             enable_eplb=parallel_config.enable_eplb,
             num_redundant_experts=eplb_config.num_redundant_experts,
             is_sequence_parallel=self.use_sequence_parallel,
+            runner_cls=SharedExpertFusionMoERunner if fuse_shared_experts else None,
         )
+        if getattr(self.experts, "has_fused_shared_experts", False):
+            self.shared_experts = None
 
     def forward(
         self,

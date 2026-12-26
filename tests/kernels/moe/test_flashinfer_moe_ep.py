@@ -1221,6 +1221,45 @@ def test_sm90_mxfp4_adapter_hands_packed_weights_to_flashinfer(
     assert workspace_capacities == [64]
 
 
+def test_sm107_mxfp4_adapter_hands_the_shared_expert_to_flashinfer(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The shared expert reaches FlashInfer as the megakernel's shared-expert
+    config and as a prequantized pack inside the routed one, so the checkpoint's
+    MXFP8 weights are not requantized."""
+    moe_ep = pytest.importorskip("flashinfer.moe_ep")
+    layer_args = _fake_mega_layer(monkeypatch, moe_ep)
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))
+    moe = _adapter_moe(FLASHINFER_MOE_EP_CUTEDSL, TINY_SM90)
+    hidden, intermediate = TINY_SM90.hidden_size, TINY_SM90.intermediate_size
+    packed = torch.zeros(1, dtype=torch.uint8)
+    e4m3, e8m0 = torch.float8_e4m3fn, torch.float8_e8m0fnu
+    shared = FlashInferMoeEpWeights(
+        w13=torch.zeros(1, 2 * intermediate, hidden, dtype=e4m3),
+        w2=torch.zeros(1, hidden, intermediate, dtype=e4m3),
+        w13_scale=torch.zeros(1, 2 * intermediate, hidden // 32, dtype=e8m0),
+        w2_scale=torch.zeros(1, hidden, intermediate // 32, dtype=e8m0),
+    )
+    FlashInferMoeEp(
+        moe,
+        FlashInferMoeEpWeights(packed, packed, packed, packed),
+        apply_topk_in_fc1=apply_topk_in_fc1(moe),
+        weight_format="mxfp4",
+        shared_weights=shared,
+    )
+
+    ((_, _, weight_pack, mega_config),) = layer_args
+    assert mega_config.megakernel.shared_expert == moe_ep.Sm107SharedExpertConfig(
+        intermediate_size=intermediate
+    )
+    pack = weight_pack.shared_expert
+    assert isinstance(pack, moe_ep.PrequantizedMoEWeights)
+    assert all(
+        getattr(pack, name) is getattr(shared, name)
+        for name in ("w13", "w2", "w13_scale", "w2_scale")
+    )
+
+
 @pytest.mark.parametrize(
     "backend, capability, weight_format, expected",
     [

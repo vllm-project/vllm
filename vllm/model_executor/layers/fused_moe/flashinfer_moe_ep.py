@@ -414,7 +414,15 @@ class FlashInferMoeEp:
         *,
         apply_topk_in_fc1: bool,
         weight_format: FlashInferMoeEpWeightFormat,
+        shared_weights: FlashInferMoeEpWeights | None = None,
     ) -> None:
+        """Build the megakernel layer of one MoE layer.
+
+        `shared_weights` is the layer's shared expert for the SM107 MXFP4
+        megakernel to run in the same launch: `(1, 2 * I, H)` and `(1, H, I)`
+        E4M3 weights, gate rows before up rows, with E8M0 scales per row and
+        32 columns.
+        """
         spec = flashinfer_moe_ep_backend_spec(moe.moe_backend)
         if spec.kernel == "deep_gemm":
             _expose_deep_gemm_to_flashinfer()
@@ -452,6 +460,7 @@ class FlashInferMoeEp:
             )
         )
         sm107_mxfp4 = sm107 and weight_format == "mxfp4"
+        assert shared_weights is None or sm107_mxfp4
         if sm107 and moe.routing_method is RoutingMethodType.DeepseekV4:
             # The DeepSeek-V4 router can return non-finite scores on valid routes,
             # which FlashInfer 0.7.3's SM107 route check turns into a device assert.
@@ -470,17 +479,23 @@ class FlashInferMoeEp:
                 gate_up_clamp=moe.swiglu_limit,
             )
         elif spec.kernel == "cutedsl":
-            scale_kwargs: dict[str, Any] = {}
+            config_kwargs: dict[str, Any] = {}
             if sm107_mxfp4:
                 # MXFP4 weights with MXFP8 activations, which have no global scales.
                 config_cls = api.Sm107Mxfp4MegaMoeConfig
+                if shared_weights is not None:
+                    from flashinfer.moe_ep import Sm107SharedExpertConfig
+
+                    config_kwargs["shared_expert"] = Sm107SharedExpertConfig(
+                        intermediate_size=shared_weights.w2.shape[-1]
+                    )
             else:
                 config_cls = (
                     api.Sm107Nvfp4MegaMoeConfig
                     if sm107
                     else api.Nvfp4CutedslMegaMoeConfig
                 )
-                scale_kwargs = {
+                config_kwargs = {
                     "input_norm_const": epilogue.input_norm_const,
                     "fc1_alpha": None,
                     "fc2_alpha": None,
@@ -495,7 +510,7 @@ class FlashInferMoeEp:
                 apply_routing_weights_before_fc2=apply_topk_in_fc1,
                 combine_dtype="bf16",
                 knobs=None,
-                **scale_kwargs,
+                **config_kwargs,
             )
         else:
             megakernel = api.DeepGemmMegaMoeConfig(
@@ -533,11 +548,20 @@ class FlashInferMoeEp:
                 if sm90_format == "mxfp4"
                 else api.MoEWeightPack
             )
+            pack_kwargs: dict[str, Any] = {}
+            if shared_weights is not None:
+                pack_kwargs["shared_expert"] = api.MoEWeightPack(
+                    w13=shared_weights.w13,
+                    w2=shared_weights.w2,
+                    w13_scale=shared_weights.w13_scale,
+                    w2_scale=shared_weights.w2_scale,
+                )
             weight_pack = weight_pack_cls(
                 w13=weights.w13,
                 w2=weights.w2,
                 w13_scale=w13_scale,
                 w2_scale=w2_scale,
+                **pack_kwargs,
             )
             backend = api.MegaConfig(
                 megakernel=megakernel,
@@ -571,7 +595,11 @@ class FlashInferMoeEp:
             moe.routing_method is RoutingMethodType.DeepseekV4 and not sm107
         )
         self._sm90_format = sm90_format
-        logger.info_once("FlashInfer MoE-EP megakernel: %s", type(megakernel).__name__)
+        logger.info_once(
+            "FlashInfer MoE-EP megakernel: %s%s",
+            type(megakernel).__name__,
+            "" if shared_weights is None else " with the shared expert",
+        )
 
     @property
     def can_overlap_shared_experts(self) -> bool:
@@ -676,11 +704,14 @@ class FlashInferMoeEp:
 
     def kernel_weights(
         self,
+        shared: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Kernel-resident fc1 weight, fc1 scales, fc2 weight, fc2 scales.
+        """Kernel-resident fc1 weight, fc1 scales, fc2 weight, fc2 scales of the
+        routed experts, or of the shared expert if `shared`.
 
         Contiguous per-expert views alias the memory read by the megakernel.
-        FP4 data and scales use uint8. Block-FP8 weights keep FP8.
+        FP4 data and scales use uint8. Block-FP8 and shared-expert weights
+        keep their dtypes.
         """
         layer = self._mega_layer
         if layer is None:
@@ -688,12 +719,14 @@ class FlashInferMoeEp:
         get_weights = getattr(layer, "get_transformed_weights", None)
         # FlashInfer 0.7.3–0.7.5 predate the public accessor.
         weights = get_weights() if get_weights is not None else layer._transformed
+        if shared:
+            weights = weights.shared
         # The SM90 legs end in two scale slots: unused by blockwise FP8, while
         # MXFP4 keeps a per-expert scale there (hence no EPLB).
         (fc1_weight, fc1_sf, *_), (fc2_weight, fc2_sf, *_) = weights
         # Block-FP8 weights keep their dtype, so the layer holds the kernel's
         # FP8 runtime layout that preprocessed-weight loading rebuilds from.
-        as_bytes = self._sm90_format != "fp8_block"
+        as_bytes = self._sm90_format != "fp8_block" and not shared
         return (
             _expert_major_bytes(fc1_weight, as_bytes),
             _expert_major_bytes(fc1_sf, as_bytes),
