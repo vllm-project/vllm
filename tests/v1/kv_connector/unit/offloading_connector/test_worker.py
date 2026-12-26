@@ -366,8 +366,28 @@ def test_bind_submits_loads_and_start_load_kv_does_not():
     worker.submit_deferred_stores.assert_called_once_with()
 
 
+def test_shutdown_closes_worker_if_background_submit_fails():
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    started = threading.Event()
+
+    def _fail_submit(*_args, **_kwargs):
+        started.set()
+        raise RuntimeError("submit failed")
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = _fail_submit
+    worker.submit_loads_in_background(_load_metadata(11))
+    assert started.wait(timeout=5)
+
+    with pytest.raises(RuntimeError, match="submit failed"):
+        worker.shutdown()
+    worker.worker.shutdown.assert_called_once()
+
+
 def test_async_load_submit_get_finished_does_not_join():
-    """Async bind must not wait for submit_load to finish."""
+    """get_finished must return while a background submit_load is still running."""
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     )
@@ -385,6 +405,10 @@ def test_async_load_submit_get_finished_does_not_join():
     worker.submit_loads_in_background(_load_metadata(11))
     assert started.wait(timeout=5)
     worker.worker.submit_load.assert_called_once()
+    worker.worker.get_finished.assert_not_called()
+
+    assert worker.get_finished(set()) == (set(), set())
+    assert worker.take_failed_recving() == set()
     worker.worker.get_finished.assert_not_called()
 
     release.set()
