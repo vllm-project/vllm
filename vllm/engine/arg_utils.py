@@ -640,6 +640,12 @@ class EngineArgs:
     allow_deprecated_quantization: bool = ModelConfig.allow_deprecated_quantization
     enforce_eager: bool = ModelConfig.enforce_eager
     disable_custom_all_reduce: bool = ParallelConfig.disable_custom_all_reduce
+    hier_custom_all_reduce_min_bytes: int = (
+        ParallelConfig.hier_custom_all_reduce_min_bytes
+    )
+    hier_custom_all_reduce_max_bytes: int = (
+        ParallelConfig.hier_custom_all_reduce_max_bytes
+    )
     enable_shm_tensor_arena: bool = ParallelConfig.enable_shm_tensor_arena
     language_model_only: bool = MultiModalConfig.language_model_only
     limit_mm_per_prompt: dict[str, int | dict[str, int | bool]] = get_field(
@@ -1420,6 +1426,14 @@ class EngineArgs:
         parallel_group.add_argument(
             "--disable-custom-all-reduce",
             **parallel_kwargs["disable_custom_all_reduce"],
+        )
+        parallel_group.add_argument(
+            "--hier-custom-all-reduce-min-bytes",
+            **parallel_kwargs["hier_custom_all_reduce_min_bytes"],
+        )
+        parallel_group.add_argument(
+            "--hier-custom-all-reduce-max-bytes",
+            **parallel_kwargs["hier_custom_all_reduce_max_bytes"],
         )
         parallel_group.add_argument("--worker-cls", **parallel_kwargs["worker_cls"])
         parallel_group.add_argument(
@@ -2772,6 +2786,8 @@ class EngineArgs:
             expert_placement_strategy=self.expert_placement_strategy,
             max_parallel_loading_workers=self.max_parallel_loading_workers,
             disable_custom_all_reduce=self.disable_custom_all_reduce,
+            hier_custom_all_reduce_min_bytes=self.hier_custom_all_reduce_min_bytes,
+            hier_custom_all_reduce_max_bytes=self.hier_custom_all_reduce_max_bytes,
             ray_workers_use_nsight=self.ray_workers_use_nsight,
             ray_runtime_env=ray_runtime_env,
             placement_group=placement_group,

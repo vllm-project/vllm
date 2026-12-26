@@ -422,6 +422,15 @@ class ParallelConfig:
     disable_custom_all_reduce: bool = False
     """Disable the custom all-reduce kernel and fall back to NCCL."""
 
+    hier_custom_all_reduce_min_bytes: int = Field(default=65536, ge=0)
+    """Smallest message (bytes, inclusive) served by the two-lap hierarchical
+    custom all-reduce (4-rank intra-socket + 2-rank cross-socket AITER one-shot).
+    Only active for ROCm gfx950 TP8 on two PCIe-only sockets (MI350P). Ignored
+    unless `hier_custom_all_reduce_max_bytes` is greater than this value."""
+    hier_custom_all_reduce_max_bytes: int = Field(default=573440, ge=0)
+    """Exclusive upper bound (bytes) of the hierarchical custom all-reduce
+    window. Set to 0, or to a value not above the minimum, to disable it."""
+
     enable_shm_tensor_arena: bool = False
     """Route large CPU tensors (e.g. multimodal `pixel_values`) in the
     engine→worker broadcast through a zero-copy shared-memory arena instead of
@@ -1266,6 +1275,8 @@ class ParallelConfig:
             "cpu_distributed_timeout_seconds",
             "all2all_timeout_seconds",
             "disable_custom_all_reduce",
+            "hier_custom_all_reduce_min_bytes",
+            "hier_custom_all_reduce_max_bytes",
             "enable_shm_tensor_arena",
             "ray_workers_use_nsight",
             "ray_runtime_env",

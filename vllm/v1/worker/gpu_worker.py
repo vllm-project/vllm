@@ -32,6 +32,7 @@ from vllm.distributed import (
     ensure_model_parallel_initialized,
     init_distributed_environment,
     set_custom_all_reduce,
+    set_hier_custom_all_reduce_bytes,
 )
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
@@ -2147,6 +2148,10 @@ def init_worker_distributed_environment(
         moe_backend=getattr(vllm_config.kernel_config, "moe_backend", None),
     )
     set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
+    set_hier_custom_all_reduce_bytes(
+        parallel_config.hier_custom_all_reduce_min_bytes,
+        parallel_config.hier_custom_all_reduce_max_bytes,
+    )
     if (
         parallel_config.dcp_comm_backend == "flashinfer_a2a_fused"
         and parallel_config.decode_context_parallel_size > 1
