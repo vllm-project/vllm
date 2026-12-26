@@ -191,7 +191,9 @@ Time 1:
   Cache Blocks: 0, 1, 3
 ```
 
-As can be seen, block 3 is a new full block and is cached. However, it is redundant as block 1, meaning that we cached the same block twice. In v0, when detecting block 3 is duplicated, we free block 3 and let Request 2 use block 1 instead, so its block table becomes `[0, 1]` in Time 1. However, the block table in vLLM v1 is append-only, meaning that changing the block table from `[0, 3]` to `[0, 1]` is not allowed. As a result, we will have duplicated blocks for the hash key E-H. This duplication will be eliminated when the request is freed.
+Blocks 1 and 3 both cache EFGH. In v0, Request 2 could replace block 3 with block 1 and free block 3. In v1, the block table is append-only, so Request 2 keeps `[0, 3]`.
+
+When Request 1 finishes, block 1 can return to the free queue and stay cached until eviction. If block 3 is ready and still in use, a new request with the prefix ABCDEFGH followed by more tokens shares block 3. This leaves block 1 available for allocation.
 
 ### Free
 

@@ -2733,6 +2733,34 @@ def test_prefill(hash_fn):
     )
 
 
+def test_prefix_hit_reuses_in_use_duplicate_for_admission():
+    # Four usable blocks plus the null block.
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size=16, num_blocks=5),
+        max_model_len=64,
+        enable_caching=True,
+        hash_block_size=16,
+    )
+    prefix = list(range(16))
+    first = make_request("first", prefix + [1], 16, sha256)
+    active = make_request("active", prefix + [2], 16, sha256, prompt_logprobs=1)
+    reader = make_request("reader", prefix + [3] * 17, 16, sha256)
+    assert manager.allocate_slots(first, 17)
+    manager.new_step_starts()
+    assert manager.allocate_slots(active, 17)
+    manager.free(first)
+
+    # Until the duplicate is materialized, keep using the warm copy.
+    blocks, _, _ = manager.get_computed_blocks(reader)
+    assert blocks.blocks[0][0].ref_cnt == 0
+
+    manager.new_step_starts()
+    blocks, hit, _ = manager.get_computed_blocks(reader)
+    assert hit == 16
+    # Pinning the free copy would leave only one block for the two-block suffix.
+    assert manager.allocate_slots(reader, 17, hit, blocks) is not None
+
+
 def test_extend_cached_prefix():
     """Probes only the blocks after the given prefix, and stops before the last
     token, which is always recomputed."""
