@@ -323,6 +323,41 @@ def test_mega_moe_matches_deep_gemm_experts(
     _assert_close(outputs["deep_gemm"], outputs["deep_gemm_mega_moe"], max_gap)
 
 
+def _expert_bytes(model) -> bytes:
+    """Routed weights, scales and post-expert norms in physical slot order."""
+    layer = model.moe_layers[0]
+    return b"".join(
+        t.view(torch.uint8).cpu().numpy().tobytes() for t in layer.get_expert_weights()
+    )
+
+
+def _swap_expert_owners(model) -> None:
+    layer = model.moe_layers[0]
+    mapping = layer.eplb_state.logical_to_physical_map
+    mapping.copy_(mapping.roll(layer.num_local_experts, dims=0))
+
+
+@_spawned_multi_gpu_test(num_gpus=2)
+def test_mega_moe_reload_after_eplb(vllm_runner, tmp_path: Path, monkeypatch):
+    """Reloading the same checkpoint must follow a cross-rank placement change."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    _write_checkpoint(tmp_path)
+    with vllm_runner(
+        str(tmp_path),
+        tensor_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config={"num_redundant_experts": 0, "communicator": "torch_gloo"},
+        moe_backend="deep_gemm_mega_moe",
+        **ENGINE_ARGS,
+    ) as llm:
+        before = llm.llm.apply_model(_expert_bytes)
+        assert before[0] != before[1]
+        llm.llm.apply_model(_swap_expert_owners)
+        llm.collective_rpc("reload_weights")
+        assert llm.llm.apply_model(_expert_bytes) == before[::-1]
+
+
 @_spawned_multi_gpu_test(num_gpus=2)
 def test_gemm_rs_fuses_wo(vllm_runner, tmp_path: Path, monkeypatch):
     """Under TP with `VLLM_ENABLE_GEMM_RS=1`, attention's `wo` runs fused with

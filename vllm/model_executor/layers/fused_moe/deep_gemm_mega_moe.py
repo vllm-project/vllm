@@ -438,6 +438,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self._kernel_kwargs = activation.kernel_kwargs()
         self._block_m_from_mean_tokens = self._kernel_takes_block_m_hint()
         self.eplb_state = EplbLayerState()
+        self._load_expert_slots: dict[int, list[int]] | None = None
         # Routed weights split over the GPU's locality domains (`localize_weights`)
         self.localized = False
         # Max of w2_input_scale, set after loading.
@@ -705,13 +706,26 @@ class DeepGemmMegaMoEExperts(nn.Module):
     def l2_weights(self) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self._kernel_weights("w2")
 
+    def _local_expert_slots(self) -> dict[int, list[int]]:
+        """Snapshot this layer's placement once per load, not once per shard."""
+        if self._load_expert_slots is None:
+            start, end = self.experts_start_idx, self.experts_end_idx
+            mapping = self.eplb_state.logical_to_physical_map
+            slots: dict[int, list[int]] = {}
+            if mapping is None:
+                for p in range(start, end):
+                    slots.setdefault(p % self.num_logical_experts, []).append(p - start)
+            else:
+                for logical, replicas in enumerate(mapping.tolist()):
+                    local = [p - start for p in replicas if start <= p < end]
+                    if local:
+                        slots[logical] = local
+            self._load_expert_slots = slots
+        return self._load_expert_slots
+
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
         """Local slots that logical expert `expert_id` occupies on this rank."""
-        physical_ids: list[int] = []
-        for p in range(self.experts_start_idx, self.experts_end_idx):
-            if p % self.num_logical_experts == expert_id:
-                physical_ids.append(p - self.experts_start_idx)
-        return physical_ids
+        return self._local_expert_slots().get(expert_id, [])
 
     def weight_loader(
         self,
@@ -770,8 +784,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 f"{self.prefix}: post-expert norm scale shape "
                 f"{tuple(loaded_weight.shape)} is not {expected}"
             )
-        for expert_id in range(self.num_logical_experts):
-            for local_expert_id in self._map_global_expert_id(expert_id):
+        for expert_id, slots in self._local_expert_slots().items():
+            for local_expert_id in slots:
                 param.data[local_expert_id].copy_(loaded_weight[expert_id])
 
     def _post_expert_norm_kwargs(self) -> dict[str, Any]:
@@ -802,6 +816,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 expert.
 
         """
+        # EPLB can update the same mapping tensor in place between reloads.
+        self._load_expert_slots = None
         self._requantize_sm90_shared_experts()
         scales = getattr(self, "w13_weight_scale_2", None)
         if scales is None or scales.is_meta:
@@ -1130,6 +1146,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         logical_to_physical_map: torch.Tensor,
         logical_replica_count: torch.Tensor,
     ) -> None:
+        self._load_expert_slots = None
         self.eplb_state.set_layer_state(
             moe_layer_idx,
             expert_load_view,

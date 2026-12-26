@@ -411,7 +411,13 @@ def check_plannable(model: torch.nn.Module) -> None:
     for name, module in model.named_modules():
         moe_config = getattr(module, "moe_config", None)
         parallel = getattr(moe_config, "moe_parallel_config", None)
-        if getattr(parallel, "enable_eplb", False):
+        # Native MegaMoE has no moe_config. Its slot assignments can also
+        # change between updates, invalidating a plan's cached destinations.
+        state = getattr(module, "eplb_state", None)
+        if (
+            getattr(parallel, "enable_eplb", False)
+            or getattr(state, "logical_to_physical_map", None) is not None
+        ):
             raise RuntimeError(f"load plan: EPLB is not supported ({name})")
         if getattr(module, "quantizes_on_load", False):
             raise RuntimeError(f"load plan: online quantization ({name})")
