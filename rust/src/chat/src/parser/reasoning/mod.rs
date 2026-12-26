@@ -11,8 +11,9 @@ pub use vllm_parser::reasoning::{
     DeepSeekV4ReasoningParser, DeepSeekV41ReasoningParser, Glm45ReasoningParser,
     Glm47ReasoningParser, KimiK2ReasoningParser, KimiReasoningParser, MiMoReasoningParser,
     MiniMaxM2ReasoningParser, MiniMaxM3ReasoningParser, MistralReasoningParser,
-    NemotronV3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta, ReasoningError,
-    ReasoningParser, SeedOssReasoningParser, Step3ReasoningParser, Step3p5ReasoningParser,
+    NemotronV3ReasoningParser, Qwen3ReasoningParser, Qwen4ReasoningParser, ReasoningDelta,
+    ReasoningError, ReasoningParser, SeedOssReasoningParser, Step3ReasoningParser,
+    Step3p5ReasoningParser,
 };
 use vllm_tokenizer::DynTokenizer;
 
@@ -72,7 +73,7 @@ pub(crate) fn register_builtin(registry: &mut ReasoningParserRegistry) {
         .register(names::MISTRAL, MistralReasoningParser::create)
         .register(names::NEMOTRON_V3, NemotronV3ReasoningParser::create)
         .register(names::QWEN3, Qwen3ReasoningParser::create)
-        .register(names::QWEN4, DeepSeekV3ReasoningParser::create)
+        .register(names::QWEN4, Qwen4ReasoningParser::create)
         .register(names::SEED_OSS, SeedOssReasoningParser::create)
         .register(names::STEP3, Step3ReasoningParser::create)
         .register(names::STEP3P5, Step3p5ReasoningParser::create)

@@ -12,8 +12,8 @@ use super::{
     CohereCmdReasoningParser, DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser,
     DeepSeekV4ReasoningParser, DelimitedReasoningParser, DelimitedReasoningParserBuilder,
     Glm45ReasoningParser, Glm47ReasoningParser, KimiK2ReasoningParser, KimiReasoningParser,
-    MiniMaxM2ReasoningParser, MiniMaxM3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta,
-    ReasoningParser, ReasoningParserContext, Result, SeedOssReasoningParser,
+    MiniMaxM2ReasoningParser, MiniMaxM3ReasoningParser, Qwen3ReasoningParser, Qwen4ReasoningParser,
+    ReasoningDelta, ReasoningParser, ReasoningParserContext, Result, SeedOssReasoningParser,
     Step3p5ReasoningParser,
 };
 use crate::output_grammar::OutputGrammarContext;
@@ -215,6 +215,12 @@ fn delimited_families() -> Vec<FamilyCase> {
             "</think>",
         ),
         (
+            "qwen4",
+            Qwen4ReasoningParser::create,
+            THINK_START_ID,
+            "</think>",
+        ),
+        (
             "deepseek_r1",
             DeepSeekR1ReasoningParser::create,
             THINK_START_ID,
@@ -377,6 +383,12 @@ fn implicit_end_families() -> Vec<ImplicitEndCase> {
         (
             "qwen3",
             Qwen3ReasoningParser::create,
+            "<tool_call>",
+            Some("<tool_call>"),
+        ),
+        (
+            "qwen4",
+            Qwen4ReasoningParser::create,
             "<tool_call>",
             Some("<tool_call>"),
         ),
