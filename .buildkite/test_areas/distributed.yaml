@@ -960,6 +960,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Distributed"
   key: distributed-tests-2xb200
+  gpu_memory_gib: 45
   automatic_shard: true
   device: b200-k8s
   optional: true
