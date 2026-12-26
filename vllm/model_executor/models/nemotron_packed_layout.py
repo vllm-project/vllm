@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 SEGMENT_LENGTHS = "segment_lengths"
 #: Most key rows one attention call gathers, and one packed read in all.
 MAX_KEY_ROWS = 1 << 20
+#: Key rows per shared page when packed reads use paged attention.
+SHARED_PAGE_SIZE = 128
 #: `read_kwargs` and HF config key of the layout: `OWN_QUESTION` when absent.
 ATTENTION_LAYOUT = "decision_attention_layout"
 #: One read per question: the state and the question attend to each other.
@@ -248,3 +250,48 @@ def sequence_groups(k_lens: Sequence[int], max_key_rows: int) -> list[tuple[int,
         rows += k_len
     groups.append((first, len(k_lens)))
     return groups
+
+
+def shared_kv_pages(
+    q_lens: Sequence[int],
+    k_lens: Sequence[int],
+    kv_rows: np.ndarray,
+    max_key_rows: int = MAX_KEY_ROWS,
+    page_size: int = SHARED_PAGE_SIZE,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Paged `(kv_rows, block_table)` sharing each packed request's full state
+    pages across its questions, or `None` when sharing does not at least halve
+    the staged rows within `max_key_rows`."""
+    if not k_lens or page_size <= 0:
+        return None
+    dense_rows = int(kv_rows.size)
+    row_limit = min(max_key_rows, dense_rows // 2)
+    if sum(q_lens) > row_limit:
+        return None
+    width = (max(k_lens) + page_size - 1) // page_size
+    if width * len(k_lens) > dense_rows:
+        return None
+
+    rows: list[np.ndarray] = []
+    table = np.zeros((len(k_lens), width), dtype=np.int32)
+    pad_fill = kv_rows[:1]
+    state_page = next_page = start = 0
+    for i, (q_len, k_len) in enumerate(zip(q_lens, k_lens)):
+        shared = k_len - q_len
+        if shared == 0:
+            state_page = next_page
+        reuse = shared // page_size
+        count = (k_len + page_size - 1) // page_size
+        end_page = next_page + count - reuse
+        if end_page * page_size > row_limit:
+            return None
+        if reuse:
+            table[i, :reuse] = np.arange(state_page, state_page + reuse, dtype=np.int32)
+        table[i, reuse:count] = np.arange(next_page, end_page, dtype=np.int32)
+        next_page = end_page
+        rows.append(kv_rows[start + reuse * page_size : start + k_len])
+        if padding := -k_len % page_size:
+            # seqused_k masks padding; keep every gather index in bounds.
+            rows.append(np.broadcast_to(pad_fill, (padding,)))
+        start += k_len
+    return np.concatenate(rows), table
