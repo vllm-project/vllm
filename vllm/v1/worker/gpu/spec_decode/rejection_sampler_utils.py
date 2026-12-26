@@ -1269,8 +1269,17 @@ def rejection_sample(
     fly_entropy = None
     if fly_window_size > 0:
         assert not use_block_verification
+        # At maximum width every request has K drafts and one bonus row.
+        width = num_speculative_steps + 1
+        # Slicing before the FP32 cast shrinks its allocation. For FP32 inputs,
+        # topk would instead make an extra contiguous copy of the strided view.
+        trim = num_logits == num_reqs * width and target_logits.dtype != torch.float32
         fly_entropy = compute_fly_entropy(
-            target_logits[:, :vocab_size], fly_entropy_top_k, from_logits=True
+            target_logits,
+            fly_entropy_top_k,
+            from_logits=True,
+            uniform_width=width if trim else None,
+            window_size=fly_window_size,
         )
 
     # Compute the per-vocab-block logits stats, such as target argmax

@@ -212,6 +212,29 @@ def test_fly_requires_entropy_and_native_lookahead(
     assert sampled[1:6, 0].min().item() >= 8
 
 
+@pytest.mark.parametrize("top_k", [1, 2])
+def test_fly_last_eligible_position_per_request(top_k: int):
+    """Only the second request can defer at the last full window."""
+    logits = torch.tensor([10.0, 0.0], dtype=torch.bfloat16, device=DEVICE)
+    inputs = _build_rejection_sample_inputs(
+        logits,
+        logits,
+        num_speculative_steps=4,
+        temperature=0.0,
+        num_trials=2,
+        draft_temperature=0.0,
+    )
+    # Both requests reject draft 1 at position 1 and accept the next two.
+    inputs["draft_sampled"].view(2, 5)[:, 2] = 1
+    inputs["target_logits"].view(2, 5, 2)[1, 1, 0] = 0.1
+
+    sampled, counts = _rejection_sample(
+        **inputs, num_speculative_steps=4, fly_window_size=2, fly_entropy_top_k=top_k
+    )
+    assert counts.tolist() == [2, 5 if top_k == 2 else 2]
+    assert sampled[:, 1].tolist() == [0, 1 if top_k == 2 else 0]
+
+
 @pytest.mark.parametrize("temperature", [0.0, 0.7])
 @pytest.mark.parametrize("failing_step", [None, 2, 5])
 def test_fly_pending_window_preserves_recovery_position(
@@ -266,6 +289,17 @@ def test_fly_pending_window_preserves_recovery_position(
     assert torch.equal(
         sampled[:, : rejected_step + 1], expected[:, : rejected_step + 1]
     )
+
+
+def test_fly_uniform_entropy_matches_full_rows():
+    """Rounding at the entropy threshold can change the acceptance decision."""
+    torch.manual_seed(7)
+    logits = torch.randn(7 * 9, 260, device=DEVICE).bfloat16()[:, :257]
+    expected = compute_fly_entropy(logits, 101, from_logits=True)
+    actual = compute_fly_entropy(
+        logits, 101, from_logits=True, uniform_width=9, window_size=6
+    )
+    assert torch.equal(actual.view(7, 9)[:, :2], expected.view(7, 9)[:, :2])
 
 
 @pytest.mark.parametrize("top_k", [1, 3, 100])
