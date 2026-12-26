@@ -881,6 +881,7 @@ steps:
   timeout_in_minutes: 35
   source_file_dependencies: &cpu-async-engine-deps
   - vllm/assets/
+  - vllm/collect_env.py
   - vllm/config/
   - vllm/device_allocator/
   - vllm/connections.py
@@ -926,6 +927,7 @@ steps:
   - tests/test_attention_backend_registry.py
   - tests/test_audio_media_size_precheck.py
   - tests/test_cmake_utils.py
+  - tests/test_collect_env.py
   - tests/test_connections.py
   - tests/test_embedded_commit.py
   - tests/test_envs.py
@@ -983,6 +985,7 @@ steps:
   device: cpu-small
   working_dir: "/vllm-workspace/"
   commands:
+  - pytest -v -s tests/test_collect_env.py
   - pytest -v -s -m 'cpu_test' tests/multimodal
   - pytest -v -s tests/config
   - >-
