@@ -13,7 +13,7 @@ import torch
 
 from vllm import envs
 from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
@@ -736,6 +736,30 @@ def _adaptive_varlen_verify_enabled(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _gluon_fp8_decode_max_batch(
+    vllm_config: VllmConfig, num_heads: int, kv_lora_rank: int, qk_rope_head_dim: int
+) -> int:
+    """Largest single-token decode batch that runs mla_gluon instead of the asm
+    kernel on an fp8 KV cache, 0 for none.
+    """
+    if (
+        vllm_config.cache_config.cache_dtype not in ("fp8", "fp8_e4m3")
+        or vllm_config.model_config.dtype != torch.bfloat16
+        or vllm_config.parallel_config.decode_context_parallel_size > 1
+        or vllm_config.speculative_config is not None
+        or kv_lora_rank != 512
+        or qk_rope_head_dim != 64
+        or not _gluon_mla_decode_supported()
+        or (num_heads < 16 and _aiter_mla_small_head_mode() == "asm")
+    ):
+        return 0
+    if num_heads in (1, 2, 4, 8, 16):
+        return 64
+    if num_heads == 32:
+        return 8
+    return 0
+
+
 class AiterMLABackend(MLACommonBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -912,6 +936,9 @@ class AiterMLADecodeMetadata(MLACommonDecodeMetadata):
     mla_num_kv_splits: int = 0
     # Small-head decode uses Gluon (avoids padding to 16).
     use_gluon_decode: bool = False
+    # Gluon decode's split rebalance (work_info, split_meta) for this batch's KV
+    # lengths; None keeps the same split count for every request.
+    gluon_kv_split_info: tuple[torch.Tensor, torch.Tensor] | None = None
     # Small-head non-DCP multi-token verify uses Gluon's native MTP entry.
     use_gluon_verify: bool = False
     # Nonzero when this batch takes the Triton verify kernel: its KV split cap.
@@ -1264,6 +1291,40 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         self._supports_fused_gather = (
             self._kv_cache_dtype_str != "fp8_ds_mla" and on_gfx950()
         )
+        layer = vllm_config.compilation_config.static_forward_context.get(
+            layer_names[0]
+        )
+        self._gluon_fp8_decode_max_batch = getattr(
+            getattr(layer, "impl", None), "_gluon_fp8_decode_max_batch", 0
+        )
+        # Gluon decode reads fp8 KV only through the fp8 batch limit above, and
+        # bf16 KV only below 16 heads.
+        self._gluon_kv_dtype = (
+            torch.float8_e4m3fn
+            if self._gluon_fp8_decode_max_batch
+            else kv_cache_spec.dtype
+        )
+        # Split rebalance buffers, sized for the largest batch and refilled for
+        # each decode step.
+        self._gluon_kv_split_buffers: tuple[torch.Tensor, torch.Tensor] | None = None
+        if _gluon_mla_decode_supported() and (
+            self._gluon_fp8_decode_max_batch
+            or (
+                self._gluon_kv_dtype == torch.bfloat16
+                and self._decode_num_heads < AiterMLAHelper._AITER_MIN_MLA_HEADS
+            )
+        ):
+            from aiter.ops.triton.gluon.mla_gluon import mla_gluon_split_metadata_info
+
+            buffer_specs = mla_gluon_split_metadata_info(
+                max_num_reqs, self._decode_num_heads, self._gluon_kv_dtype
+            )
+            if buffer_specs is not None:
+                (work_shape, work_dtype), (meta_shape, meta_dtype) = buffer_specs
+                self._gluon_kv_split_buffers = (
+                    torch.empty(work_shape, dtype=work_dtype, device=device),
+                    torch.empty(meta_shape, dtype=meta_dtype, device=device),
+                )
         # MLAAttention quantizes decode Q to FP8 before calling this backend
         # whenever the KV cache is FP8 and supports_quant_query_input is true.
         q_dtype = (
@@ -2011,7 +2072,22 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             int(max_qo_len),
             self._kv_cache_dtype_str,
             self._kv_cache_bytes,
+            num_reqs=num_reqs,
+            max_batch=self._gluon_fp8_decode_max_batch,
         )
+        gluon_kv_split_info = None
+        if use_gluon_decode and self._gluon_kv_split_buffers is not None:
+            from aiter.ops.triton.gluon.mla_gluon import mla_gluon_split_metadata
+
+            work_info, split_meta = self._gluon_kv_split_buffers
+            # None when the batch has as many requests as work items.
+            gluon_kv_split_info = mla_gluon_split_metadata(
+                paged_kv_indptr,
+                self._decode_num_heads,
+                self._gluon_kv_dtype,
+                use_2d_view=False,
+                out=(work_info, split_meta),
+            )
         use_gluon_verify = AiterMLAHelper.use_gluon_verify(
             self._decode_num_heads,
             int(max_qo_len),
@@ -2296,6 +2372,7 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
                 else 0
             ),
             use_gluon_decode=use_gluon_decode,
+            gluon_kv_split_info=gluon_kv_split_info,
             use_gluon_verify=use_gluon_verify,
             triton_verify_num_kv_splits=triton_verify_num_kv_splits,
             triton_verify_qlens=self._triton_verify_qlens,
@@ -2825,18 +2902,19 @@ class AiterMLAHelper:
         max_qo_len: int,
         kv_cache_dtype: str,
         kv_cache_bytes: int | None = None,
+        num_reqs: int = 1,
+        max_batch: int = 0,
     ) -> bool:
+        # fp8 KV takes Gluon only for single-token batches
+        if is_quantized_kv_cache(kv_cache_dtype):
+            if max_qo_len != 1:
+                return False
+            return num_reqs <= max_batch
         # Small-head (<16) single-token decode takes either the Gluon kernel or
         # the padded asm persistent decode, selected by
         # VLLM_ROCM_AITER_MLA_ASM_PADDING and the arch (Gluon is gfx950 only).
         m = AiterMLAHelper._AITER_MIN_MLA_HEADS
         if num_heads >= m or max_qo_len != 1:
-            return False
-        # Gluon's only fp8-KV regime, bh16bn128, is a bf16-query kernel with a
-        # hardcoded scale that asserts batch_size == 1, so it cannot serve a
-        # decode batch. Checked before the mode knob: an explicit "gluon"
-        # request under fp8 would assert immediately.
-        if is_quantized_kv_cache(kv_cache_dtype):
             return False
         mode = _aiter_mla_small_head_mode()
         if mode == "asm":
@@ -3008,22 +3086,28 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             and self.qk_rope_head_dim == 64
         )
 
-    def decode_query_padded_num_heads(
-        self, attn_metadata: AiterMLAMetadata
-    ) -> int | None:
-        """The asm decode's head count when this step pads the query with
-        get_mla_padded_q's head repeat: the count _forward_mqa pads to. Gluon
-        decode/verify and the DCP routes read the unpadded query; non-divisor
-        counts are tiled, not repeated."""
+        self._gluon_fp8_decode_max_batch = _gluon_fp8_decode_max_batch(
+            get_current_vllm_config(),
+            self._decode_num_heads,
+            self.kv_lora_rank,
+            self.qk_rope_head_dim,
+        )
+
+    def decode_query_num_heads(self, attn_metadata: AiterMLAMetadata) -> int | None:
+        """The head count this step's decode reads: the count _forward_mqa pads
+        the asm decode's query to with get_mla_padded_q's head repeat, or the
+        real one for Gluon decode. Gluon verify and the DCP routes take the query
+        as is; non-divisor counts are tiled, not repeated."""
         decode = attn_metadata.decode
         if (
             decode is None
-            or decode.use_gluon_decode
             or decode.use_gluon_verify
             or decode.dcp_route is not _DCPDecodeRoute.PLAIN
             or self.dcp_world_size > 1
         ):
             return None
+        if decode.use_gluon_decode:
+            return self._decode_num_heads
         num_heads = decode.padded_num_heads or AiterMLAHelper.get_actual_mla_num_heads(
             self._decode_num_heads
         )
@@ -3764,8 +3848,18 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
                 k_pe=None,
                 kv_pe_offset=self.kv_lora_rank,
                 use_2d_view=False,
-                kv_scale=1.0,
+                kv_scale=(
+                    layer._k_scale_float
+                    if is_quantized_kv_cache(self.kv_cache_dtype)
+                    else 1.0
+                ),
                 min_kv_seq_len=decode.min_kv_seq_len,
+                kv_split_info=decode.gluon_kv_split_info,
+                q_scale=(
+                    layer._q_scale_float
+                    if q_nope.dtype == current_platform.fp8_dtype()
+                    else 1.0
+                ),
             )
             return o, None
 
@@ -3886,7 +3980,12 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             )
 
         if type(q) is tuple:
-            q = torch.cat(q, dim=-1)
+            if is_quantized_kv_cache(self.kv_cache_dtype):
+                q = layer._decode_concat_quant_fp8_op(  # ty: ignore[missing-attribute]
+                    *q, layer._q_scale
+                )
+            else:
+                q = torch.cat(q, dim=-1)
 
         assert isinstance(q, torch.Tensor)
         assert decode.paged_kv_indptr is not None
@@ -3895,7 +3994,7 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
 
         assert q.shape[1] in (
             self._decode_num_heads,
-            self.decode_query_padded_num_heads(attn_metadata),
+            self.decode_query_num_heads(attn_metadata),
         ), (
             "ROCM_AITER_MLA decode expected the DCP-gathered query head count "
             f"{self._decode_num_heads} or its padded count, got {q.shape[1]}"
