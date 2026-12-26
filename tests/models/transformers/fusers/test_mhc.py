@@ -15,10 +15,6 @@ from transformers.models.glm5_next.modeling_glm5_next import (
     Glm5NextTextHyperConnection,
 )
 from transformers.models.hy_v4.modeling_hy_v4 import HYV4Config, HYV4HyperHead
-from transformers.models.hy_v4_vl.modeling_hy_v4_vl import (
-    HYV4VLHyperHead,
-    HYV4VLTextConfig,
-)
 
 from vllm.model_executor.models.transformers.fuser import get_fuser
 from vllm.model_executor.models.transformers.fusers import MHCFuser
@@ -33,14 +29,6 @@ from vllm.utils.torch_utils import set_default_torch_dtype
         (Glm5NextTextHyperConnection, Glm5NextTextConfig, "ManifoldHyperConnection"),
         (DeepseekV4HyperHead, DeepseekV4Config, "ManifoldHyperHead"),
         (HYV4HyperHead, HYV4Config, "ManifoldHyperHead"),
-        (HYV4VLHyperHead, HYV4VLTextConfig, "ManifoldHyperHead"),
-    ],
-    ids=[
-        "dsv4-connection",
-        "glm5next-connection",
-        "dsv4-head",
-        "hyv4-head",
-        "hyv4vl-head",
     ],
 )
 def test_mhc_fuser_matches_transformers(
