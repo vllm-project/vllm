@@ -68,6 +68,8 @@ from .vision import (
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
     VisionFeatureSelectStrategyStr,
+    can_use_fused_linear_gelu_tanh,
+    fused_linear_gelu_tanh,
     get_num_selected_vision_tokens,
     is_vit_use_data_parallel,
     resolve_visual_encoder_outputs,
@@ -442,8 +444,16 @@ class SiglipMLP(nn.Module):
             prefix=f"{prefix}.fc2",
             disable_tp=use_data_parallel,
         )
+        self._use_fused_fc1_gelu = can_use_fused_linear_gelu_tanh(
+            self.fc1, self.activation_fn
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self._use_fused_fc1_gelu:
+            fused = fused_linear_gelu_tanh(hidden_states, self.fc1, self.activation_fn)
+            if fused is not None:
+                hidden_states, _ = self.fc2(fused)
+                return hidden_states
         hidden_states, _ = self.fc1(hidden_states)
         hidden_states = self.activation_fn(hidden_states)
         hidden_states, _ = self.fc2(hidden_states)

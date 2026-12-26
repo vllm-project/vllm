@@ -565,3 +565,378 @@ def test_humming_activation_matches_framework(
         atol=get_default_atol(expected),
         rtol=get_default_rtol(expected),
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="cuBLASLt gelubias epilogue requires NVIDIA CUDA",
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    ("shape", "out_features", "non_contiguous"),
+    [
+        ((1024, 1152), 4304, False),
+        ((64, 4, 1152), 4304, False),
+        ((256, 768), 3072, True),
+    ],
+)
+@torch.inference_mode()
+def test_fused_linear_gelu_tanh_accuracy_and_cudagraph(
+    dtype: torch.dtype,
+    shape: tuple[int, ...],
+    out_features: int,
+    non_contiguous: bool,
+) -> None:
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.models.vision import (
+        can_use_fused_linear_gelu_tanh,
+        fused_linear_gelu_tanh,
+    )
+
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    in_features = shape[-1]
+    linear = torch.nn.Linear(in_features, out_features, bias=True).to(
+        device=device, dtype=dtype
+    )
+    linear.quant_method = UnquantizedLinearMethod()
+    act_fn = torch.nn.GELU(approximate="tanh")
+    assert can_use_fused_linear_gelu_tanh(linear, act_fn)
+
+    if non_contiguous:
+        x = torch.randn(*shape[:-1], in_features * 2, device=device, dtype=dtype)[
+            ..., ::2
+        ]
+        assert not x.is_contiguous()
+    else:
+        x = torch.randn(*shape, device=device, dtype=dtype)
+
+    expected = act_fn(torch.nn.functional.linear(x, linear.weight, linear.bias))
+    actual = fused_linear_gelu_tanh(x, linear)
+    assert actual is not None
+    assert actual.shape == expected.shape
+    torch.testing.assert_close(
+        actual,
+        expected,
+        atol=get_default_atol(expected),
+        rtol=get_default_rtol(expected),
+    )
+
+    # Verify CUDA graph capture & replay safety on the 2D Qwen3-VL shape.
+    if len(shape) == 2 and not non_contiguous:
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device=device))
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                _ = fused_linear_gelu_tanh(x, linear)
+        torch.cuda.current_stream(device=device).wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            cg_out = fused_linear_gelu_tanh(x, linear)
+        graph.replay()
+        assert cg_out is not None
+        torch.testing.assert_close(
+            cg_out,
+            expected,
+            atol=get_default_atol(expected),
+            rtol=get_default_rtol(expected),
+        )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="cuBLASLt gelubias epilogue requires NVIDIA CUDA",
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "gelu_none",
+        "silu",
+        "no_bias",
+        "non_unquantized",
+        "gather_output",
+        "skip_bias_add",
+        "base_layer",
+        "lora_a_stacked",
+        "batch_invariant",
+        "explicit_linear_backend",
+    ],
+)
+def test_can_use_fused_linear_gelu_tanh_guards(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import vllm.envs as envs
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.kernel import KernelConfig
+    from vllm.model_executor.layers.linear import (
+        LinearMethodBase,
+        UnquantizedLinearMethod,
+    )
+    from vllm.model_executor.models.vision import can_use_fused_linear_gelu_tanh
+
+    class _DummyQuantMethod(LinearMethodBase):
+        def create_weights(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def apply(self, *args, **kwargs):
+            raise NotImplementedError
+
+    # Positive control: default unquantized CUDA linear + GELU(approximate='tanh').
+    linear = torch.nn.Linear(64, 128, bias=True)
+    linear.quant_method = UnquantizedLinearMethod()
+    act_fn: torch.nn.Module = torch.nn.GELU(approximate="tanh")
+    assert can_use_fused_linear_gelu_tanh(linear, act_fn)
+
+    # Single-factor negative cases (each changes exactly one condition).
+    if case == "gelu_none":
+        act_fn = torch.nn.GELU(approximate="none")
+    elif case == "silu":
+        act_fn = torch.nn.SiLU()
+    elif case == "no_bias":
+        linear = torch.nn.Linear(64, 128, bias=False)
+        linear.quant_method = UnquantizedLinearMethod()
+    elif case == "non_unquantized":
+        linear.quant_method = _DummyQuantMethod()
+    elif case == "gather_output":
+        linear.gather_output = True
+    elif case == "skip_bias_add":
+        linear.skip_bias_add = True
+    elif case == "base_layer":
+        linear.base_layer = torch.nn.Identity()
+    elif case == "lora_a_stacked":
+        linear.lora_a_stacked = ()
+    elif case == "batch_invariant":
+        envs.disable_envs_cache()
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+        assert "VLLM_BATCH_INVARIANT" not in envs.__dict__
+    elif case == "explicit_linear_backend":
+        cfg = VllmConfig(kernel_config=KernelConfig(linear_backend="flashinfer_cudnn"))
+        with set_current_vllm_config(cfg):
+            assert not can_use_fused_linear_gelu_tanh(linear, act_fn)
+        return
+
+    assert not can_use_fused_linear_gelu_tanh(linear, act_fn)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="cuBLASLt gelubias epilogue requires NVIDIA CUDA",
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "cpu_input",
+        "cpu_weight",
+        "fp32_all",
+        "dtype_mismatch_weight",
+        "dtype_mismatch_bias",
+        "empty_input",
+        "grad_enabled",
+        "post_init_base_layer",
+        "post_init_lora_a_stacked",
+        "forward_pre_hook",
+        "forward_hook",
+        "act_forward_pre_hook",
+        "act_forward_hook",
+    ],
+)
+@torch.no_grad()
+def test_fused_linear_gelu_tanh_runtime_guards(case: str) -> None:
+    from vllm.model_executor.models.vision import fused_linear_gelu_tanh
+
+    device = CUDA_DEVICES[0]
+    linear = torch.nn.Linear(64, 128, bias=True).to(device=device, dtype=torch.bfloat16)
+    act_fn = torch.nn.GELU(approximate="tanh")
+    x = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
+
+    # Positive control under @torch.no_grad(): fusion must succeed.
+    assert fused_linear_gelu_tanh(x, linear, act_fn) is not None
+
+    if case == "cpu_input":
+        x = x.cpu()
+    elif case == "cpu_weight":
+        linear = linear.cpu()
+    elif case == "fp32_all":
+        linear = linear.float()
+        x = x.float()
+    elif case == "dtype_mismatch_weight":
+        linear.weight = torch.nn.Parameter(linear.weight.half())
+    elif case == "dtype_mismatch_bias":
+        linear.bias = torch.nn.Parameter(linear.bias.half())
+    elif case == "empty_input":
+        x = torch.empty(0, 64, device=device, dtype=torch.bfloat16)
+    elif case == "grad_enabled":
+        with torch.enable_grad():
+            assert fused_linear_gelu_tanh(x, linear, act_fn) is None
+        return
+    elif case == "post_init_base_layer":
+        linear.base_layer = torch.nn.Identity()
+    elif case == "post_init_lora_a_stacked":
+        linear.lora_a_stacked = ()
+    elif case == "forward_pre_hook":
+        linear.register_forward_pre_hook(lambda mod, inp: None)
+    elif case == "forward_hook":
+        linear.register_forward_hook(lambda mod, inp, out: None)
+    elif case == "act_forward_pre_hook":
+        act_fn.register_forward_pre_hook(lambda mod, inp: None)
+    elif case == "act_forward_hook":
+        act_fn.register_forward_hook(lambda mod, inp, out: out * 0.5)
+
+    assert fused_linear_gelu_tanh(x, linear, act_fn) is None
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="cuBLASLt gelubias epilogue requires NVIDIA CUDA",
+)
+@torch.inference_mode()
+def test_vit_mlp_fused_linear_gelu_integration(
+    default_vllm_config, dist_init, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Integration test with real Qwen3_VisionMLP and SiglipMLP modules."""
+    from transformers import SiglipVisionConfig
+
+    import vllm.envs as envs
+    import vllm.model_executor.models.qwen3_vl as qwen3_vl_mod
+    import vllm.model_executor.models.siglip as siglip_mod
+    from vllm.model_executor.models.vision import fused_linear_gelu_tanh
+
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    dtype = torch.bfloat16
+
+    def _spy_fused(mod):
+        hits: list[bool] = []
+
+        def _wrapped(*args, **kwargs):
+            res = fused_linear_gelu_tanh(*args, **kwargs)
+            hits.append(res is not None)
+            return res
+
+        monkeypatch.setattr(mod, "fused_linear_gelu_tanh", _wrapped)
+        return hits
+
+    # 1. Qwen3_VisionMLP (return_bias=False on ColumnParallelLinear)
+    qwen_hits = _spy_fused(qwen3_vl_mod)
+    qwen_mlp = qwen3_vl_mod.Qwen3_VisionMLP(
+        in_features=128,
+        hidden_features=256,
+        bias=True,
+        act_fn=torch.nn.GELU(approximate="tanh"),
+    ).to(device=device, dtype=dtype)
+    for param in qwen_mlp.parameters():
+        torch.nn.init.normal_(param, std=0.02)
+    assert qwen_mlp._use_fused_fc1_gelu
+
+    fc1_calls = {"n": 0}
+    orig_fc1_fwd = qwen_mlp.linear_fc1.forward
+
+    def _counted_fc1_fwd(*args, **kwargs):
+        fc1_calls["n"] += 1
+        return orig_fc1_fwd(*args, **kwargs)
+
+    monkeypatch.setattr(qwen_mlp.linear_fc1, "forward", _counted_fc1_fwd)
+
+    x = torch.randn(32, 1, 128, device=device, dtype=dtype)
+    fused_out = qwen_mlp(x)
+    assert qwen_hits == [True]
+    assert fc1_calls["n"] == 0
+
+    qwen_mlp._use_fused_fc1_gelu = False
+    ref_out = qwen_mlp(x)
+    assert fc1_calls["n"] == 1
+    torch.testing.assert_close(
+        fused_out,
+        ref_out,
+        atol=get_default_atol(ref_out),
+        rtol=get_default_rtol(ref_out),
+    )
+
+    # Post-init activation hook modifying output must trigger fallback.
+    qwen_mlp._use_fused_fc1_gelu = True
+    handle = qwen_mlp.act_fn.register_forward_hook(lambda _m, _i, out: out * 0.5)
+    hooked_out = qwen_mlp(x)
+    assert qwen_hits[-1] is False
+    assert fc1_calls["n"] == 2
+    qwen_mlp._use_fused_fc1_gelu = False
+    hooked_ref = qwen_mlp(x)
+    torch.testing.assert_close(hooked_out, hooked_ref)
+    handle.remove()
+
+    # Post-init LoRA replacement must fall back to the wrapper's forward().
+    qwen_mlp._use_fused_fc1_gelu = True
+    called = {"wrapped": False}
+
+    class _FakeLoRAWrapper(torch.nn.Module):
+        def __init__(self, base: torch.nn.Module) -> None:
+            super().__init__()
+            self.base_layer = base
+
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            called["wrapped"] = True
+            return self.base_layer(inp)
+
+    qwen_mlp.linear_fc1 = _FakeLoRAWrapper(qwen_mlp.linear_fc1)
+    _ = qwen_mlp(x)
+    assert called["wrapped"]
+
+    # 2. SiglipMLP (return_bias=True on ColumnParallelLinear)
+    siglip_hits = _spy_fused(siglip_mod)
+    siglip_cfg = SiglipVisionConfig(
+        hidden_size=128,
+        intermediate_size=256,
+        hidden_act="gelu_pytorch_tanh",
+    )
+    siglip_mlp = siglip_mod.SiglipMLP(siglip_cfg).to(device=device, dtype=dtype)
+    for param in siglip_mlp.parameters():
+        torch.nn.init.normal_(param, std=0.02)
+    assert siglip_mlp._use_fused_fc1_gelu
+
+    sig_fc1_calls = {"n": 0}
+    orig_sig_fc1 = siglip_mlp.fc1.forward
+
+    def _counted_sig_fc1(*args, **kwargs):
+        sig_fc1_calls["n"] += 1
+        return orig_sig_fc1(*args, **kwargs)
+
+    monkeypatch.setattr(siglip_mlp.fc1, "forward", _counted_sig_fc1)
+
+    x_sig = torch.randn(32, 128, device=device, dtype=dtype)
+    sig_fused = siglip_mlp(x_sig)
+    assert siglip_hits == [True]
+    assert sig_fc1_calls["n"] == 0
+
+    siglip_mlp._use_fused_fc1_gelu = False
+    sig_ref = siglip_mlp(x_sig)
+    assert sig_fc1_calls["n"] == 1
+    torch.testing.assert_close(
+        sig_fused,
+        sig_ref,
+        atol=get_default_atol(sig_ref),
+        rtol=get_default_rtol(sig_ref),
+    )
+
+    # Activation hook on SiglipMLP must also trigger fallback and preserve output.
+    siglip_mlp._use_fused_fc1_gelu = True
+    sig_handle = siglip_mlp.activation_fn.register_forward_hook(
+        lambda _m, _i, out: out * 0.5
+    )
+    sig_hooked = siglip_mlp(x_sig)
+    assert siglip_hits[-1] is False
+    assert sig_fc1_calls["n"] == 2
+    siglip_mlp._use_fused_fc1_gelu = False
+    sig_hooked_ref = siglip_mlp(x_sig)
+    torch.testing.assert_close(sig_hooked, sig_hooked_ref)
+    sig_handle.remove()
+
+    # 3. VLLM_BATCH_INVARIANT disables fusion without polluting vllm.envs.
+    envs.disable_envs_cache()
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    assert "VLLM_BATCH_INVARIANT" not in envs.__dict__
+    qwen_bi = qwen3_vl_mod.Qwen3_VisionMLP(
+        in_features=128,
+        hidden_features=256,
+        bias=True,
+        act_fn=torch.nn.GELU(approximate="tanh"),
+    )
+    assert not qwen_bi._use_fused_fc1_gelu

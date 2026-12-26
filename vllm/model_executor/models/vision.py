@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.config import MultiModalConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -877,3 +878,77 @@ def interpolate_cls_abs_pos(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tenso
     )
     vision_pos_embed = torch.cat([cls_token, new_pos_embed], dim=0)
     return vision_pos_embed.view(1, tgt_grid * tgt_grid + 1, dim)
+
+
+def can_use_fused_linear_gelu_tanh(
+    linear: torch.nn.Module,
+    act_fn: object,
+) -> bool:
+    """Return True if `linear` + `act_fn` can fuse via cuBLASLt gelubias."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
+
+    vllm_config = get_current_vllm_config_or_none()
+    if (
+        vllm_config is not None
+        and getattr(vllm_config, "kernel_config", None) is not None
+        and vllm_config.kernel_config.linear_backend != "auto"
+    ):
+        return False
+
+    return (
+        current_platform.is_cuda()
+        and hasattr(torch.ops.aten, "_addmm_activation")
+        and isinstance(getattr(linear, "quant_method", None), UnquantizedLinearMethod)
+        and getattr(linear, "bias", None) is not None
+        and not getattr(linear, "gather_output", False)
+        and not getattr(linear, "skip_bias_add", False)
+        and getattr(linear, "base_layer", None) is None
+        and not hasattr(linear, "lora_a_stacked")
+        and isinstance(act_fn, torch.nn.GELU)
+        and act_fn.approximate == "tanh"
+    )
+
+
+def fused_linear_gelu_tanh(
+    x: torch.Tensor,
+    linear: torch.nn.Module,
+    act_fn: object | None = None,
+) -> torch.Tensor | None:
+    """Fused Linear + Bias + GELU(approximate='tanh') via cuBLASLt epilogue.
+
+    Returns None when runtime preconditions are not met so callers can fall
+    back cleanly to the unfused linear + activation path.
+    """
+    bias = getattr(linear, "bias", None)
+    weight = getattr(linear, "weight", None)
+    if (
+        bias is None
+        or weight is None
+        or getattr(linear, "base_layer", None) is not None
+        or hasattr(linear, "lora_a_stacked")
+        or linear._forward_pre_hooks
+        or linear._forward_hooks
+        or (
+            act_fn is not None
+            and (
+                getattr(act_fn, "_forward_pre_hooks", None)
+                or getattr(act_fn, "_forward_hooks", None)
+            )
+        )
+        or not x.is_cuda
+        or not weight.is_cuda
+        or not bias.is_cuda
+        or x.numel() == 0
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or x.dtype != weight.dtype
+        or x.dtype != bias.dtype
+        or torch.is_grad_enabled()
+    ):
+        return None
+    orig_shape = x.shape[:-1]
+    x_2d = x.reshape(-1, x.shape[-1])
+    out = torch.ops.aten._addmm_activation(bias, x_2d, weight.t(), use_gelu=True)
+    return out.view(*orig_shape, -1)

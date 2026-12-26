@@ -170,6 +170,8 @@ from .utils import (
     maybe_prefix,
 )
 from .vision import (
+    can_use_fused_linear_gelu_tanh,
+    fused_linear_gelu_tanh,
     get_fp8_padded_hidden_size,
     get_vit_attn_backend,
     is_vit_use_data_parallel,
@@ -247,8 +249,15 @@ class Qwen3_VisionMLP(nn.Module):
             disable_tp=use_data_parallel,
         )
         self.act_fn = act_fn
+        self._use_fused_fc1_gelu = can_use_fused_linear_gelu_tanh(
+            self.linear_fc1, self.act_fn
+        )
 
     def forward(self, x: torch.Tensor):
+        if self._use_fused_fc1_gelu:
+            fused = fused_linear_gelu_tanh(x, self.linear_fc1, self.act_fn)
+            if fused is not None:
+                return self.linear_fc2(fused)
         mlp_output = self.linear_fc2(self.act_fn(self.linear_fc1(x)))
         return mlp_output
 
