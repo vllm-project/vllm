@@ -1009,6 +1009,27 @@ def test_mamba_prefill_split_declarative_matrix(
             )
 
 
+@pytest.mark.parametrize(
+    "budget, length, expected",
+    [
+        (1940, 2013, [1920, 93]),
+        (93, 220, [64, 64, 92]),
+        (48, 80, [48, 32]),
+        (93, 180, [93, 87]),
+    ],
+)
+def test_hybrid_ssm_prefill_chunk_alignment(budget, length, expected):
+    """Soft alignment applies to intermediate chunks, without starving short budgets."""
+    spec = MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,))
+    scheduler = create_scheduler(
+        max_num_batched_tokens=budget,
+        mamba_layer_config=mamba_layer(spec),
+        enable_prefix_caching=False,
+    )
+    (chunks,) = _prefill_chunks(scheduler, *create_requests(1, num_tokens=length))
+    assert [end - start for start, end in chunks] == expected
+
+
 def _aligned_scheduler(block_size=64, prefix_caching=False, **kwargs):
     spec = MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,))
     return create_scheduler(
