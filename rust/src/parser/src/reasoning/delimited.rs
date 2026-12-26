@@ -23,6 +23,7 @@ pub(crate) struct DelimitedReasoningParserBuilder {
     before_end: &'static str,
     after_end: &'static str,
     implicit_ends: Vec<Marker>,
+    initial_reasoning_only: bool,
 }
 
 impl DelimitedReasoningParserBuilder {
@@ -41,6 +42,7 @@ impl DelimitedReasoningParserBuilder {
             before_end: "",
             after_end: "",
             implicit_ends: Vec::new(),
+            initial_reasoning_only: false,
         }
     }
 
@@ -75,6 +77,12 @@ impl DelimitedReasoningParserBuilder {
     /// The output grammar excludes from reasoning the token a marker begins with.
     pub(crate) fn with_implicit_ends(mut self, markers: impl IntoIterator<Item = Marker>) -> Self {
         self.implicit_ends.extend(markers);
+        self
+    }
+
+    /// Allow an initial start marker before non-whitespace content, never after generated reasoning ends.
+    pub(crate) fn with_initial_reasoning_only(mut self) -> Self {
+        self.initial_reasoning_only = true;
         self
     }
 
@@ -116,6 +124,8 @@ impl DelimitedReasoningParserBuilder {
             after_end: self.after_end,
             preserve_special_tokens,
             implicit_ends: self.implicit_ends,
+            initial_reasoning_only: self.initial_reasoning_only,
+            start_allowed: true,
             current_in_reasoning: false,
             prompt_closed_reasoning: false,
             buffer: DecodedText::default(),
@@ -158,7 +168,10 @@ pub(crate) struct DelimitedReasoningParser {
     /// [`DelimitedReasoningParserBuilder::with_implicit_ends`].
     implicit_ends: Vec<Marker>,
 
+    initial_reasoning_only: bool,
+
     // Mutable state.
+    start_allowed: bool,
     current_in_reasoning: bool,
     /// The prompt's last reasoning boundary is an end marker.
     prompt_closed_reasoning: bool,
@@ -178,6 +191,7 @@ impl DelimitedReasoningParser {
         self.current_in_reasoning = false;
         self.prompt_closed_reasoning = false;
         self.pending_after = "";
+        self.start_allowed = true;
         if let Some((index, in_reasoning)) = last_reasoning_boundary_position(
             prompt_token_ids,
             self.start_token_id,
@@ -291,6 +305,12 @@ impl DelimitedReasoningParser {
                 self.pending_after = "";
             }
 
+            // After non-whitespace content or generated reasoning, keep start tokens as content.
+            if !self.current_in_reasoning && !self.start_allowed {
+                delta.push_content(std::mem::take(&mut self.buffer));
+                break;
+            }
+
             let (marker, framed_marker) = if self.current_in_reasoning {
                 (&self.end, &self.framed_end)
             } else {
@@ -320,6 +340,9 @@ impl DelimitedReasoningParser {
                     let body = self.buffer.drain_prefix(0);
                     self.push_body(&mut delta, body);
                     self.current_in_reasoning = !self.current_in_reasoning;
+                    if self.initial_reasoning_only && !self.current_in_reasoning {
+                        self.start_allowed = false;
+                    }
                     self.pending_after = match boundary {
                         Boundary::Delimiter(len) => {
                             self.buffer.discard_prefix(len);
@@ -354,10 +377,13 @@ impl DelimitedReasoningParser {
         delta
     }
 
-    fn push_body(&self, delta: &mut ReasoningDelta, body: DecodedText) {
+    fn push_body(&mut self, delta: &mut ReasoningDelta, body: DecodedText) {
         if self.current_in_reasoning {
             delta.push_reasoning(body);
         } else {
+            if self.initial_reasoning_only && body.text.chars().any(|c| !c.is_whitespace()) {
+                self.start_allowed = false;
+            }
             delta.push_content(body);
         }
     }
