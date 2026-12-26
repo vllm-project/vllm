@@ -327,13 +327,15 @@ def is_shared_expert_quant_fse_compatible(
 
         global_quant_config = quant_config.quant_config["global_quant_config"]
 
+        quark_config = quant_config
+
         def get_projection_quant_configs(layer_name: str) -> list[object]:
             module_prefix, _, projection_name = layer_name.rpartition(".")
-            packed_projection_names = quant_config.packed_modules_mapping.get(
+            packed_projection_names = quark_config.packed_modules_mapping.get(
                 projection_name, [projection_name]
             )
             return [
-                quant_config.get_layer_quant_config_from_name(
+                quark_config.get_layer_quant_config_from_name(
                     f"{module_prefix}.{packed_projection_name}"
                 )
                 or global_quant_config

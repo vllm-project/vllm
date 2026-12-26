@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from itertools import accumulate
 
 import torch
@@ -82,7 +82,7 @@ class CompressedTensorsLinearTransformMethod(LinearMethodBase):
         layer.requires_unquantized_input = bool(self.input_tfms)
 
         # get weight loader for transforms
-        weight_loader: Callable = extra_weight_attrs.get("weight_loader")  # type: ignore[assignment]
+        weight_loader = extra_weight_attrs["weight_loader"]
 
         # HACK: UnquantizedLinearMethod does not support weight loader v2, but
         # transforms (specifically SharedWeightParameter) requires

@@ -727,7 +727,7 @@ class HummingMoEMethod(FusedMoEMethodBase):
         # (e.g., weight, weight_scale, etc.).
         # The weight names of sublayer start with the prefix "{sublayer_name}_"
         w13_output_size = intermediate_size_per_partition * self.moe.w13_num_shards
-        layer.sublayer_configs = {
+        sublayer_configs: dict[str, dict[str, Any]] = {
             "w13": {
                 "shape_n": w13_output_size,
                 "shape_k": hidden_size,
@@ -752,7 +752,9 @@ class HummingMoEMethod(FusedMoEMethodBase):
             },
         }
 
-        for sublayer_name, configs in layer.sublayer_configs.items():
+        layer.sublayer_configs = sublayer_configs
+
+        for sublayer_name, configs in sublayer_configs.items():
             for name, attrs in configs["tensors_attrs"].items():
                 tensor = torch.empty(attrs["shape"], dtype=attrs["dtype"])
                 param = torch.nn.Parameter(tensor, requires_grad=False)

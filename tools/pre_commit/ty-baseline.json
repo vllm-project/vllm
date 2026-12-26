@@ -6647,46 +6647,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py": [
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 16,
-        "endColumn": 61,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 24,
-        "endColumn": 57,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 27,
-        "endColumn": 63,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 51,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 42,
-        "endColumn": 78,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_wna16.py": [
-      {
-        "rule": "invalid-explicit-return",
-        "startColumn": 15,
-        "endColumn": 20,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a8_fp8.py": [
       {
         "rule": "incompatible-property-override",
@@ -6709,26 +6669,6 @@
         "startColumn": 8,
         "endColumn": 38,
         "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 20,
-        "endColumn": 32,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 20,
-        "endColumn": 32,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/layers/quantization/compressed_tensors/transform/linear.py": [
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 34,
-        "endColumn": 73,
-        "lineCount": 1
       }
     ],
     "vllm/model_executor/layers/quantization/humming.py": [
@@ -6736,12 +6676,6 @@
         "rule": "invalid-assignment",
         "startColumn": 37,
         "endColumn": 60,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 31,
-        "endColumn": 61,
         "lineCount": 1
       }
     ],
@@ -6810,22 +6744,6 @@
         "rule": "possibly-missing-submodule",
         "startColumn": 29,
         "endColumn": 47,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/layers/quantization/utils/config_utils.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 16,
-        "endColumn": 61,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/layers/quantization/utils/w8a8_utils.py": [
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 44,
-        "endColumn": 61,
         "lineCount": 1
       }
     ],
