@@ -25,6 +25,7 @@ from vllm.distributed.ec_transfer.ec_connector.metrics import (
 class _MetricType:
     """Type tags embedded in the serialized stats payload."""
 
+    GAUGE = "gauge"
     COUNTER = "counter"
     HISTOGRAM = "histogram"
 
@@ -42,7 +43,7 @@ class _StatsKey:
 @dataclass
 class ECCPUConnectorStats(ECConnectorStats):
     """Counter values are aggregated by summing; histogram values are lists of
-    observed samples.
+    observed samples. Gauges retain the latest scheduler snapshot.
     """
 
     def __post_init__(self):
@@ -66,6 +67,10 @@ class ECCPUConnectorStats(ECConnectorStats):
     def is_empty(self) -> bool:
         return not self._values
 
+    def set_gauge(self, name: str, value: int | float) -> None:
+        self._types[name] = _MetricType.GAUGE
+        self._values[name] = value
+
     def increase_counter(
         self, counter_name: str, increase_value: int | float = 1
     ) -> None:
@@ -86,6 +91,8 @@ class ECCPUConnectorStats(ECConnectorStats):
             if type_str == _MetricType.HISTOGRAM:
                 assert isinstance(other_value, list)
                 self._values.setdefault(key, []).extend(other_value)
+            elif type_str == _MetricType.GAUGE:
+                self._values[key] = other_value
             elif type_str == _MetricType.COUNTER:
                 assert isinstance(other_value, int | float)
                 self._values[key] = self._values.get(key, 0) + other_value
@@ -104,6 +111,9 @@ class ECCPUConnectorStats(ECConnectorStats):
             elif type_str == _MetricType.COUNTER:
                 assert isinstance(value, int | float)
                 return_dict[key] = value
+            elif type_str == _MetricType.GAUGE:
+                # Gauges are per-engine Prometheus snapshots; omit from DP logs.
+                continue
             else:
                 raise AssertionError(f"Unknown metric type '{type_str}' for key: {key}")
         return return_dict
@@ -247,6 +257,8 @@ class ECCPUConnectorProm(ECConnectorPromMetrics):
                 assert isinstance(value, list)
                 for sample in value:
                     metric.observe(sample)
+            elif metric_types[key] == _MetricType.GAUGE:
+                metric.set(value)
             else:
                 assert isinstance(value, int | float)
                 metric.inc(value)

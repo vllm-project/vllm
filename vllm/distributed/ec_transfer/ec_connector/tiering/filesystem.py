@@ -290,6 +290,8 @@ class ECFileSystemTierManager:
         self._pending_delete_bytes = 0
         self._fsync = fsync
         self._executor = executor
+        self._io_failures: Counter[str] = Counter()
+        self._reported_pending = False
         self._temporary_owner = owner
         self._temporary_cleanup = dict(owner.orphaned)
         self._temporary_cleanup_bytes = sum(self._temporary_cleanup.values())
@@ -345,6 +347,31 @@ class ECFileSystemTierManager:
         """Return the executor's current non-blocking pressure snapshot."""
         return self._executor.stats()
 
+    def has_pending_io(self) -> bool:
+        """Return whether any filesystem I/O job is still in flight."""
+        return bool(
+            self._pending_reads
+            or self._pending_writes
+            or self._pending_deletes
+            or self._pending_temporary_deletes
+        )
+
+    def has_pending_metrics(self) -> bool:
+        """Return whether in-flight I/O or unreported metrics need a stats poll."""
+        return (
+            self.has_pending_io() or self._reported_pending or bool(self._io_failures)
+        )
+
+    def take_io_metrics(self) -> tuple[ECFileIOStats | None, Counter[str]]:
+        pending = self.has_pending_io()
+        # Report a final zero snapshot when the queues drain.
+        snapshot = self.io_stats() if pending or self._reported_pending else None
+        self._reported_pending = pending
+        failures = self._io_failures
+        if failures:
+            self._io_failures = Counter()
+        return snapshot, failures
+
     def contains(self, cache_key: str) -> bool:
         """Return an in-memory membership decision without filesystem I/O."""
         if cache_key in self._invalid_keys or cache_key not in self._entries:
@@ -371,7 +398,7 @@ class ECFileSystemTierManager:
             self._evict_to_capacity()
             return False
         key = self._lookup.key(cache_key, file_size_bytes)
-        result = self._lookup.lookup(key, ReqContext(req_id=request_id))
+        result = self._lookup.lookup([key], ReqContext(req_id=request_id))[0]
         if entry is not None:
             # Register the owner so a failed indexed read can be marked MISS.
             # Supersede the pending probe before flush; no file check is queued.
@@ -571,6 +598,8 @@ class ECFileSystemTierManager:
 
     def _collect_executor_completions(self) -> None:
         for completion in self._executor.poll_completed():
+            if not completion.success:
+                self._io_failures[completion.operation] += 1
             if completion.operation == "read":
                 self._complete_read(completion)
             elif completion.operation == "write":
