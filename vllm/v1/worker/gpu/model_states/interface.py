@@ -305,6 +305,10 @@ class ModelState(ABC):
         self, hidden_states: torch.Tensor, input_batch: InputBatch
     ) -> torch.Tensor:
         """The rows of `hidden_states` that are projected to logits."""
+        # A request's logits rows are its last tokens and at most all of them, so
+        # equal totals make logits_indices 0..n-1.
+        if input_batch.logits_indices.shape[0] == input_batch.num_tokens:
+            return hidden_states[: input_batch.num_tokens]
         return hidden_states[input_batch.logits_indices]
 
     def take_draft_counts(
