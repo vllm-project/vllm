@@ -4482,6 +4482,94 @@ def _far_mc_worker(remote_tp_size: int = 1):
 
 
 @pytest.mark.asyncio
+@pytest.mark.cpu_test
+async def test_repeated_abort_does_not_delay_other_transfer_expiry():
+    with _far_mc_worker() as h, patch.object(mooncake_connector, "time") as clock:
+        cancel = MooncakeConnectorMetadata()
+        for step, transfer_id in enumerate(("first", "second", "first")):
+            clock.perf_counter.return_value = step
+            cancel.reqs_not_processed = {transfer_id}
+            await h.w.record_send_reqs(cancel)
+
+        clock.perf_counter.return_value = h.w.worker_config.abort_request_timeout + 1.5
+        h.w._expire_sends()
+        assert set(h.w._expired_transfer_ids) == {"first"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("sibling", ["none", "same_step", "already_waiting"])
+async def test_cancelled_pull_does_not_wait_for_a_write_slot(sibling):
+    with _far_mc_worker() as h:
+        meta = h.pull()
+        cancel = MooncakeConnectorMetadata()
+        cancel.reqs_not_processed = {"xfer-1"}
+        expected_errors = {"d-req-1"}
+        live = MooncakeConnectorMetadata()
+        if sibling != "none":
+            meta.req_blocks["d-live"] = ("xfer-live", [[22]])
+            live.reqs_to_send = {"p-live": ("xfer-live", [[12]])}
+        if sibling == "same_step":
+            cancel.reqs_to_send = live.reqs_to_send
+            meta.req_blocks["d-other"] = ("xfer-other", [[23]])
+            cancel.reqs_not_processed.add("xfer-other")
+            expected_errors.add("d-other")
+        replied = asyncio.Event()
+        h.sock.send_multipart.side_effect = lambda _: replied.set()
+        pull = await h.wait_pull(meta)
+
+        # Keep every write slot busy until D gets the cancellation.
+        slots = h.w._sender_transfer_semaphore
+        try:
+            async with contextlib.AsyncExitStack() as stack:
+                while not slots.locked():
+                    await stack.enter_async_context(slots)
+                if sibling == "already_waiting":
+                    await h.w.record_send_reqs(live)
+                    async with asyncio.timeout(3):
+                        while not slots._waiters:
+                            await asyncio.sleep(0)
+                await h.w.record_send_reqs(cancel)
+                await asyncio.wait_for(replied.wait(), timeout=3)
+                assert set(h.resp().err_reqs) == expected_errors
+                assert not h.resp().ok_reqs
+                if sibling != "none":
+                    assert h.resp().status == MooncakeXferResponseStatus.CONTINUE
+        finally:
+            await asyncio.wait_for(pull, timeout=3)
+
+        assert h.resp().status == MooncakeXferResponseStatus.FINISH
+        if sibling != "none":
+            assert h.resp().ok_reqs == ["d-live"]
+            assert not h.resp().err_reqs
+            assert h.w.get_finished()[0] == {"p-live"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("release_only", [False, True])
+async def test_pull_after_completed_send_fails_without_waiting(release_only):
+    with _far_mc_worker() as h:
+        ready = MooncakeConnectorMetadata()
+        ready.reqs_to_send = {"p": ("xfer-1", [[10, 11]])}
+        await h.w.record_send_reqs(ready)
+        first = h.pull()
+        if release_only:
+            first.req_blocks["d-req-1"] = ("xfer-1", [[]])
+        await h.w.send_kv_to_decode(b"first", h.sock, first)
+        assert h.resp().ok_reqs == ["d-req-1"]
+        assert h.w.get_finished()[0] == {"p"}
+
+        await asyncio.wait_for(
+            h.w.send_kv_to_decode(b"late", h.sock, h.pull("d-late")), timeout=3
+        )
+        assert h.resp().status == MooncakeXferResponseStatus.FINISH
+        assert h.resp().err_reqs == ["d-late"]
+        assert "xfer-1" not in h.w.reqs_need_send
+        assert h.w.get_finished()[0] is None
+
+
+@pytest.mark.asyncio
 async def test_far_worker_send_dedup_and_commit():
     order: list[str] = []
     reqs = {"p-req-1": ("xfer-1", [[10, 11]])}
@@ -4532,6 +4620,11 @@ async def test_far_worker_send_dedup_and_commit():
             assert h.resp().err_msg == "Transfer already satisfied on P side."
         await h.w.record_send_reqs(commit)
         assert h.w.get_finished()[0] == {"p-req-1"}
+
+        await asyncio.wait_for(
+            h.w.send_kv_to_decode(b"r0-late", h.sock, pull_r0), timeout=3
+        )
+        assert h.resp().err_reqs == ["d-r0"] and h.w.get_finished()[0] is None
 
 
 @pytest.mark.asyncio

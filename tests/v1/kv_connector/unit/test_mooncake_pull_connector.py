@@ -891,6 +891,29 @@ async def test_abort_before_pull_fails_at_once_without_a_placeholder(pair):
     assert "xfer-gone" not in producer.reqs_need_send
 
 
+@pytest.mark.parametrize("pair", [30], indirect=True)
+@pytest.mark.parametrize("prefix_hit", [False, True])
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+async def test_pull_after_last_reader_fails_without_waiting(pair, prefix_hit):
+    pair.ready("xfer", "p-first", [[2]])
+    pair.read({"d-first": ("xfer", [] if prefix_hit else [[10]])})
+    assert await wait_for(lambda: finished_sent(pair.producer)) == {"p-first"}
+    if not prefix_hit:
+        assert await wait_for(lambda: finished_recved(pair.decoder)) == {"d-first"}
+        assert not pair.decoder.get_block_ids_with_load_errors()
+    reads = len(pair.engine.reads)
+
+    pair.read({"d-late": ("xfer", [[11]])})
+    assert await wait_for(lambda: finished_recved(pair.decoder), timeout=3) == {
+        "d-late"
+    }
+    assert pair.decoder.get_block_ids_with_load_errors() == {11}
+    assert len(pair.engine.reads) == reads
+    assert not finished_sent(pair.producer)
+    assert "xfer" not in pair.producer.reqs_need_send
+
+
 async def has_read_done(producer: MooncakePullConnectorWorker, transfer_id: str):
     return producer._leases.reported(transfer_id) > 0
 
