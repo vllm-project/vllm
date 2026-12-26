@@ -8,12 +8,15 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
+from vllm.model_executor.model_loader.utils import offload_module_list_items
+from vllm.model_executor.models.utils import no_init_weights
 from vllm.model_executor.offloader import (
     PrefetchOffloader,
     UVAOffloader,
     get_offloader,
     set_offloader,
 )
+from vllm.model_executor.offloader.uva import defer_module_list_offload
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from ...models.utils import check_logprobs_close
@@ -63,6 +66,60 @@ def test_uva_offloader_skips_meta_weights():
     layer = nn.Linear(8, 8, device="meta")
     offloader.wrap_modules(iter([layer]))
     assert layer.weight.is_meta and offloader.cpu_offload_bytes == 0
+
+
+def _blocks() -> nn.ModuleList:
+    return nn.ModuleList(nn.Sequential(nn.Linear(64, 64)) for _ in range(2))
+
+
+def _build_with_list_offload(build):
+    """Build under `offload_module_list_items` with a budget of one `_blocks()`."""
+    budget = sum(p.numel() * p.element_size() for p in _blocks().parameters())
+    offloader = UVAOffloader(cpu_offload_max_bytes=budget, cpu_offload_params={"0"})
+    original_offloader = get_offloader()
+    set_offloader(offloader)
+    try:
+        with torch.device("cuda"), offload_module_list_items():
+            built = build()
+    finally:
+        set_offloader(original_offloader)
+    assert offloader.cpu_offload_bytes == budget
+    return built
+
+
+def test_discarded_tower_returns_offload_budget():
+    """List items offloaded inside a tower that `no_init_weights` drops must
+    not use up the budget of the layers built after it."""
+
+    class Tower(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = _blocks()
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            with no_init_weights(self, nn.Identity, targets=Tower):
+                self.tower = Tower()
+            self.mlp = _blocks()
+
+    model = _build_with_list_offload(Model)
+    assert isinstance(model.tower, nn.Identity)
+    assert all(_is_offloaded(p) for p in model.mlp.parameters())
+
+
+def test_deferred_lists_leave_offload_budget():
+    """Lists whose builder offloads them itself (towers, `make_layers`) must not
+    take the budget of the lists built after them."""
+
+    def build():
+        with defer_module_list_offload():
+            tower = _blocks()
+        return tower, _blocks()
+
+    tower, mlp = _build_with_list_offload(build)
+    assert not any(_is_offloaded(p) for p in tower.parameters())
+    assert all(_is_offloaded(p) for p in mlp.parameters())
 
 
 @pytest.mark.parametrize(
@@ -179,6 +236,52 @@ def test_tower_weight_offloading(
                 if not n.startswith(towers)
             }
             assert offloaded == {False}
+    finally:
+        set_offloader(original_offloader)
+        envs.disable_envs_cache()
+
+
+def test_module_list_weight_offloading(vllm_runner, monkeypatch):
+    """`cpu_offload_params` must reach layers a model builds in its own
+    `nn.ModuleList` instead of `make_layers`.
+    """
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    original_offloader = get_offloader()
+    model = "sapientinc/HRM-Text-1B"
+    prompts = ["The capital of France is"]
+    kwargs = dict(
+        enforce_eager=True,
+        gpu_memory_utilization=0.3,
+        max_model_len=128,
+        max_num_seqs=1,
+        enable_prefix_caching=False,
+    )
+
+    try:
+        with vllm_runner(model, **kwargs) as vllm_model:
+            expected = vllm_model.generate_greedy_logprobs(
+                prompts, max_tokens=8, num_logprobs=5
+            )
+
+        with vllm_runner(
+            model, cpu_offload_gb=4, cpu_offload_params={"mlp"}, **kwargs
+        ) as vllm_model:
+            engine_core = vllm_model.llm.llm_engine.engine_core.engine_core
+            model_runner = engine_core.model_executor.driver_worker.worker.model_runner
+            params = dict(model_runner.get_model().named_parameters())
+            mlp = {n for n in params if ".mlp." in n}
+            assert mlp
+            assert {n for n, p in params.items() if _is_offloaded(p)} == mlp
+
+            check_logprobs_close(
+                outputs_0_lst=expected,
+                outputs_1_lst=vllm_model.generate_greedy_logprobs(
+                    prompts, max_tokens=8, num_logprobs=5
+                ),
+                name_0="resident",
+                name_1="offloaded",
+            )
     finally:
         set_offloader(original_offloader)
         envs.disable_envs_cache()

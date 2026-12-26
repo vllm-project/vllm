@@ -3,7 +3,8 @@
 """UVA-based CPU offloading using Unified Virtual Addressing."""
 
 from collections.abc import Generator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 
 import torch
 import torch.nn as nn
@@ -18,6 +19,25 @@ from vllm.utils.mem_utils import format_gib
 from vllm.utils.platform_utils import is_uva_available
 
 logger = init_logger(__name__)
+
+_module_list_offload_deferred = ContextVar(
+    "module_list_offload_deferred", default=False
+)
+
+
+@contextmanager
+def defer_module_list_offload() -> Generator[None, None, None]:
+    """Keep `offload_module_list_items` off lists built in this context, whose
+    builder offloads them itself."""
+    token = _module_list_offload_deferred.set(True)
+    try:
+        yield
+    finally:
+        _module_list_offload_deferred.reset(token)
+
+
+def module_list_offload_deferred() -> bool:
+    return _module_list_offload_deferred.get()
 
 
 class UVAOffloader(BaseOffloader):
@@ -78,6 +98,11 @@ class UVAOffloader(BaseOffloader):
         return not self.cpu_offload_params or any(
             f".{param}." in f".{param_name}." for param in self.cpu_offload_params
         )
+
+    def discard(self, module: nn.Module) -> None:
+        for p in module.parameters():
+            if getattr(p, "_vllm_is_uva_offloaded", False) and not p.is_meta:
+                self.cpu_offload_bytes -= p.data.numel() * p.data.element_size()
 
     def _maybe_offload_to_cpu(self, module: nn.Module, prefix: str = "") -> nn.Module:
         """Offload module parameters to CPU using UVA if budget allows."""

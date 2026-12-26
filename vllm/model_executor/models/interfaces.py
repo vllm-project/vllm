@@ -415,6 +415,7 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
         """
         from vllm.distributed import get_pp_group
         from vllm.model_executor.offloader import get_offloader
+        from vllm.model_executor.offloader.uva import defer_module_list_offload
 
         from .utils import StageMissingLayer, collect_children, no_init_weights
 
@@ -428,18 +429,19 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
 
         mm_config = vllm_config.model_config.get_multimodal_config()
 
-        with collect_children(self, targets=targets) as children_names:  # noqa: SIM117
-            with (
-                no_init_weights(
-                    self,
-                    lambda mod: StageMissingLayer(stage_name, mod),
-                    targets=targets,
-                )
-                if all(mm_config.get_limit_per_prompt(m) == 0 for m in modalities)
-                or not get_pp_group().is_first_rank
-                else nullcontext()
-            ):
-                yield
+        with (
+            collect_children(self, targets=targets) as children_names,
+            defer_module_list_offload(),
+            no_init_weights(
+                self,
+                lambda mod: StageMissingLayer(stage_name, mod),
+                targets=targets,
+            )
+            if all(mm_config.get_limit_per_prompt(m) == 0 for m in modalities)
+            or not get_pp_group().is_first_rank
+            else nullcontext(),
+        ):
+            yield
 
         self._tower_model_names += tuple(children_names)
 

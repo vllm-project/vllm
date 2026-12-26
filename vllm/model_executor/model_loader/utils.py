@@ -11,6 +11,7 @@ from typing import Any, assert_never
 
 import torch
 from torch import nn
+from torch.nn.modules.module import register_module_module_registration_hook
 
 import vllm.envs as envs
 from vllm.config import (
@@ -106,7 +107,10 @@ def initialize_model(
     all_params = [param.name for param in signatures.parameters.values()]
     if "vllm_config" in all_params and "prefix" in all_params:
         # new-style model class
-        with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
+        with (
+            set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix),
+            offload_module_list_items(),
+        ):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
             build_target_embed_for_drafter(model, vllm_config, prefix)
             maybe_offload_embeddings(model, prefix)
@@ -140,12 +144,60 @@ def initialize_model(
         kwargs["lora_config"] = vllm_config.lora_config
     if "scheduler_config" in all_params:
         kwargs["scheduler_config"] = vllm_config.scheduler_config
-    with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
+    with (
+        set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix),
+        offload_module_list_items(),
+    ):
         model = model_class(**kwargs)
         maybe_offload_embeddings(model, prefix)
         record_metadata_for_reloading(model)
 
     return model
+
+
+@contextmanager
+def offload_module_list_items():
+    """Offload `nn.ModuleList` items through UVA as they are added.
+
+    Models that build their layers directly never route them through
+    `make_layers`; without this, all their weights are allocated on the device.
+    """
+    from vllm.model_executor.offloader import UVAOffloader, get_offloader
+    from vllm.model_executor.offloader.uva import module_list_offload_deferred
+
+    offloader = get_offloader()
+    # Such models may call layer submodules directly, which only UVA serves.
+    # Without `cpu_offload_params`, unselected lists would take the budget.
+    if not (
+        isinstance(offloader, UVAOffloader)
+        and offloader.uva_offloading
+        and offloader.cpu_offload_params
+    ):
+        yield
+        return
+
+    hooked = 0
+
+    def hook(module: nn.Module, name: str, submodule: nn.Module) -> None:
+        nonlocal hooked
+        # All-meta modules are materialised (and offloaded) later, or never.
+        if (
+            isinstance(module, nn.ModuleList)
+            and submodule is not None
+            and not module_list_offload_deferred()
+            and not all(p.is_meta for p in submodule.parameters())
+        ):
+            before = offloader.cpu_offload_bytes
+            offloader._maybe_offload_to_cpu(submodule)
+            hooked += offloader.cpu_offload_bytes - before
+
+    with register_module_module_registration_hook(hook):
+        yield
+    if hooked:
+        logger.info(
+            "Total CPU offloaded parameters: %s",
+            format_gib(offloader.cpu_offload_bytes),
+        )
 
 
 def maybe_offload_embeddings(model: nn.Module, prefix: str) -> None:
