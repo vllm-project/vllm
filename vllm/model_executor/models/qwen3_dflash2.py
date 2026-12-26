@@ -154,18 +154,25 @@ def _grouped_conv(
     if hidden_states.is_cuda:
         return dflash2_grouped_conv(hidden_states, delta, base, block_size, group_size)
 
-    blocks = hidden_states.unflatten(-1, (num_groups, group_size))
-    coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
+    num_rows = hidden_states.shape[0]
+    if num_rows == 0:
+        return torch.empty_like(hidden_states)
+
+    blocks = hidden_states.float().unflatten(-1, (num_groups, group_size))
+    coefficients = base.float().view(
+        1, taps, num_groups, group_size
+    ) + delta.float().unsqueeze(-1)
     output = coefficients[:, 0] * blocks
-    position = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+    position = torch.arange(num_rows, device=hidden_states.device)
     if block_size & (block_size - 1) == 0:
         position = position & (block_size - 1)
     else:
         position = position % block_size
-    for tap in range(1, taps):
+    for tap in range(1, min(taps, num_rows)):
         shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
-        output += coefficients[:, tap] * shifted * (position >= tap).view(-1, 1, 1)
-    return output.flatten(-2)
+        tap_mask = (position >= tap).view(-1, 1, 1)
+        output += torch.where(tap_mask, coefficients[:, tap] * shifted, 0.0)
+    return output.flatten(-2).to(hidden_states.dtype)
 
 
 class DFlashGroupedConv(nn.Module):
@@ -446,6 +453,9 @@ def _score_edges_reference(
     anchor_token_ids: torch.Tensor,
     top_k: int,
 ) -> torch.Tensor:
+    if candidate_ids.shape[0] * candidate_ids.shape[1] == 0:
+        return _score_edges_output(candidate_ids)
+
     # A request still in chunked prefill anchors on its next prompt token, which
     # can lie past the draft vocabulary (an audio placeholder, say). Its draft is
     # discarded, so only keep the codebook lookup in range.
@@ -459,9 +469,9 @@ def _score_edges_reference(
         dim=1,
     )
     predecessors = predecessor_table[predecessor_ids]
-    return unary_logits.float()[:, :, None] + torch.einsum(
-        "blpr,blcr->blpc", predecessors * hidden[:, :, None], successors
-    )
+    weighted = (predecessors.float() * hidden.float()[:, :, None]).to(successors.dtype)
+    edges = torch.einsum("blpr,blcr->blpc", weighted.float(), successors.float())
+    return unary_logits.float()[:, :, None] + edges
 
 
 @support_torch_compile

@@ -48,6 +48,65 @@ def test_grouped_conv_matches_reference(block_size: int):
     torch.testing.assert_close(actual, expected.flatten(0, 1).flatten(-2))
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("block_size", [5, 8])
+def test_grouped_conv_fallback_fp32_accumulation_and_boundary_inf(
+    dtype: torch.dtype, block_size: int
+):
+    torch.manual_seed(0)
+    batch, taps, num_groups, group_size = 3, 3, 8, 4
+    rows = batch * block_size
+    hidden = torch.randn(rows, num_groups * group_size, dtype=dtype) * 5.0
+    delta = torch.randn(rows, taps, num_groups, dtype=dtype) * 5.0
+    base = torch.randn(taps, num_groups * group_size, dtype=dtype) * 5.0
+
+    actual = _grouped_conv(
+        hidden, delta, base, block_size, num_groups, group_size, taps
+    )
+    assert actual.dtype == dtype
+
+    hidden_blocks = hidden.float().view(batch, block_size, num_groups, group_size)
+    expected = torch.zeros_like(hidden_blocks)
+    base_blocks = base.float().view(taps, num_groups, group_size)
+    delta_blocks = delta.float().view(batch, block_size, taps, num_groups)
+    for position in range(block_size):
+        for tap in range(min(taps, position + 1)):
+            expected[:, position] += (
+                base_blocks[tap] + delta_blocks[:, position, tap, :, None]
+            ) * hidden_blocks[:, position - tap]
+
+    torch.testing.assert_close(
+        actual, expected.flatten(0, 1).flatten(-2).to(dtype), rtol=0, atol=0
+    )
+
+    # An inf in the final row of one block must not produce NaN at row 0 of
+    # the next block when masked out by (position >= tap).
+    hidden_with_inf = hidden.clone()
+    hidden_with_inf[block_size - 1] = float("inf")
+    actual_with_inf = _grouped_conv(
+        hidden_with_inf, delta, base, block_size, num_groups, group_size, taps
+    )
+    assert torch.isfinite(actual_with_inf[block_size]).all()
+    torch.testing.assert_close(
+        actual_with_inf[block_size], actual[block_size], rtol=0, atol=0
+    )
+
+    # Empty and short inputs (fewer rows than taps) must succeed.
+    for short_rows in (0, 1, taps - 1):
+        out = _grouped_conv(
+            hidden[:short_rows],
+            delta[:short_rows],
+            base,
+            block_size,
+            num_groups,
+            group_size,
+            taps,
+        )
+        assert out.shape == (short_rows, num_groups * group_size)
+        assert out.dtype == dtype
+        torch.testing.assert_close(out, actual[:short_rows], rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
 @pytest.mark.parametrize(
     "rows,width,query,group,taps",
@@ -290,6 +349,61 @@ def test_selector_edges_match_sequential_reference():
         )
 
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_score_edges_reference_fp32_accumulation(dtype: torch.dtype):
+    torch.manual_seed(1)
+    batch, steps, top_k, rank, vocab = 2, 4, 8, 128, 64
+    predecessors = torch.randn(vocab, rank, dtype=dtype)
+    successors = torch.randn(vocab, rank, dtype=dtype)
+    candidate_ids = torch.randint(vocab, (batch, steps, top_k))
+    unary = torch.randn(batch, steps, top_k, dtype=dtype)
+    hidden = torch.randn(batch, steps, rank, dtype=dtype)
+    anchors = torch.randint(vocab, (batch,))
+
+    actual = _score_edges_reference(
+        predecessors,
+        successors,
+        candidate_ids,
+        unary,
+        hidden,
+        anchors,
+        top_k,
+    )
+    assert actual.dtype == torch.float32
+
+    expected = torch.empty_like(actual)
+    for step in range(steps):
+        pred = (
+            anchors[:, None].expand(-1, top_k)
+            if step == 0
+            else candidate_ids[:, step - 1]
+        )
+        weighted = (predecessors[pred].float() * hidden[:, step, None].float()).to(
+            dtype
+        )
+        expected[:, step] = unary[:, step, None].float() + torch.einsum(
+            "bpr,bcr->bpc",
+            weighted.float(),
+            successors[candidate_ids[:, step]].float(),
+        )
+
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+    # Empty steps should return an empty FP32 score tensor.
+    empty_cands = candidate_ids[:, :0]
+    empty_out = _score_edges_reference(
+        predecessors,
+        successors,
+        empty_cands,
+        unary[:, :0],
+        hidden[:, :0],
+        anchors,
+        top_k,
+    )
+    assert empty_out.shape == (batch, 0, top_k, top_k)
+    assert empty_out.dtype == torch.float32
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
