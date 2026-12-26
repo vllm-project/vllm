@@ -55,6 +55,56 @@ def test_bench_throughput():
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
 
 
+@pytest.mark.benchmark
+def test_mlperf_chat_applies_template_once(tmp_path, vllm_runner):
+    row = {
+        "system_prompt": "Answer in French.",
+        "question": "What is the capital of France?",
+        "output": "La capitale est Paris.",
+    }
+    (tmp_path / "data.jsonl").write_text(json.dumps(row) + "\n")
+    parser = FlexibleArgumentParser()
+    add_cli_args(parser)
+    args = parser.parse_args(
+        [
+            "--backend",
+            "vllm-chat",
+            "--dataset-name",
+            "hf",
+            "--dataset-path",
+            str(tmp_path),
+            "--hf-name",
+            "mgoin/mlperf-inference-llama2-data",
+            "--num-prompts",
+            "1",
+            "--output-len",
+            "4",
+        ]
+    )
+    with vllm_runner(
+        "HuggingFaceTB/SmolLM2-135M-Instruct", enforce_eager=True
+    ) as runner:
+        tokenizer = runner.llm.get_tokenizer()
+        requests = get_requests(args, tokenizer)
+        _, (output,) = _run_vllm_chat_requests(
+            runner.llm,
+            requests,
+            n=1,
+            disable_detokenize=False,
+            do_profile=False,
+            prequeue_requests=False,
+        )
+        assert output.prompt_token_ids == tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": row["system_prompt"]},
+                {"role": "user", "content": row["question"]},
+            ],
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=False,
+        )
+
+
 def test_bench_throughput_accepts_custom_audio_args():
     parser = FlexibleArgumentParser()
     add_cli_args(parser)
