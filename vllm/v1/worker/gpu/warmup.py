@@ -113,11 +113,13 @@ def _warmup_block_counter(
     model_runner: GPUModelRunner,
 ) -> Callable[[int, KVCacheGroup], int]:
     """Bind `_reserved_block_count` to `model_runner`'s reservation policy."""
+    from vllm.v1.worker.gpu.generic_kvp import get_kv_cache_dcp_size
+
     vllm_config = model_runner.vllm_config
     num_lookahead_tokens = vllm_config.num_lookahead_tokens
     max_model_len = model_runner.max_model_len
     max_encoder_len = getattr(model_runner.model_state, "max_encoder_len", 0)
-    dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+    dcp_world_size = get_kv_cache_dcp_size(vllm_config.parallel_config)
 
     def block_count(num_tokens: int, group: KVCacheGroup) -> int:
         return _reserved_block_count(

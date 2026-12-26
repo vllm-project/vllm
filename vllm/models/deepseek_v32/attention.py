@@ -51,6 +51,7 @@ from vllm.v1.attention.ops.pcp import (
 )
 from vllm.v1.attention.ops.shardq import shard_q, unshard_out
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
@@ -245,6 +246,7 @@ class DeepseekV32Attention(MLAAttention):
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
+        self.dcp_gather = vllm_config.parallel_config.dcp_gather
 
         self.skip_topk = False
         enable_short_prefill_scoring_skip = (
@@ -454,6 +456,8 @@ class DeepseekV32Attention(MLAAttention):
 
         kv_c_out = torch.empty_like(kv_c)
         k_pe_out = torch.empty_like(k_pe)
+        if self.dcp_gather:
+            self._acquire_kv_cache()
         q_c = fused_norm_rope(
             cache_positions,
             q_c,
@@ -555,6 +559,13 @@ class DeepseekV32Attention(MLAAttention):
         return self.o_proj(output)[0]
 
     @eager_break_during_capture
+    def _acquire_kv_cache(self) -> None:
+        """Wait for the gathered KV cache before the fused cache writes. An eager
+        break, so that it also runs on CUDA graph replay."""
+        if (generic_kvp := get_generic_kvp()) is not None:
+            generic_kvp.acquire(self.layer_name)
+
+    @eager_break_during_capture
     @maybe_transfer_kv_layer
     def _sparse_indexer_and_attn(
         self,
@@ -572,6 +583,7 @@ class DeepseekV32Attention(MLAAttention):
         output: torch.Tensor,
         layer_name: str,
     ) -> None:
+        generic_kvp = get_generic_kvp()
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
             self.layer_name
         )
@@ -653,6 +665,8 @@ class DeepseekV32Attention(MLAAttention):
 
         num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
         if num_actual == 0:
+            if generic_kvp is not None:
+                generic_kvp.release(self.layer_name)
             output.zero_()
             return
 
@@ -675,6 +689,8 @@ class DeepseekV32Attention(MLAAttention):
                 attn_metadata,
                 output,
             )
+            if generic_kvp is not None:
+                generic_kvp.release(self.layer_name)
             return
 
         if self._fp8_kv_needs_view:
@@ -708,6 +724,8 @@ class DeepseekV32Attention(MLAAttention):
                 self._k_scale,
             )
         attn_out = self._forward_sparse_mqa(mqa_q_arg, kv_cache, attn_metadata)
+        if generic_kvp is not None:
+            generic_kvp.release(self.layer_name)
 
         # NOTE(woosuk): While the below does not need to be in the eager region,
         # we put it here to avoid copying the attention output. Move this back to the

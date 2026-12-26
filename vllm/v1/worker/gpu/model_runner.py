@@ -144,6 +144,11 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
+from vllm.v1.worker.gpu.generic_kvp import (
+    GenericKVP,
+    get_generic_kvp_size,
+    maybe_build_generic_kvp,
+)
 from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -313,6 +318,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 
         self.num_speculative_steps = vllm_config.num_speculative_tokens
+        self.generic_kvp: GenericKVP | None = None
         num_prefill_lookahead = max(1, vllm_config.num_prefill_lookahead_tokens)
         use_dense_all_token_ids = (
             self.speculative_config is not None
@@ -783,6 +789,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             g.block_table_width(self.vllm_config, block_table_max_model_len)
             for g in kv_cache_groups
         ]
+        kvp_size = get_generic_kvp_size()
+        if kvp_size > 1:
+            # The width counts kernel blocks (worker DCP is 1); BlockTables
+            # expands each scheduler block into kvp_size of them.
+            max_num_blocks_per_group = [
+                cdiv(w, kvp_size) if g.dcp_sharded else w
+                for w, g in zip(max_num_blocks_per_group, kv_cache_groups)
+            ]
 
         target_attn_layer_names = None
         if isinstance(self.speculator, DraftModelSpeculator):
@@ -833,7 +847,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.adaptive_verification.enable_draft_early_exit(self.draft_early_exit)
 
         self.block_tables = BlockTables(
-            block_sizes=[g.block_size for g in kv_cache_groups],
+            block_sizes=[
+                g.block_size * (kvp_size if g.dcp_sharded else 1)
+                for g in kv_cache_groups
+            ],
             max_num_reqs=self.max_num_reqs,
             max_num_batched_tokens=self.max_num_tokens,
             max_num_blocks_per_group=max_num_blocks_per_group,
@@ -844,6 +861,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
+            kernel_block_sizes=(
+                [g.block_size for g in kv_cache_groups] if kvp_size > 1 else None
+            ),
         )
         if self.pcp_manager is not None:
             self.pcp_manager.set_block_tables(self.block_tables)
@@ -937,6 +957,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
+        self.generic_kvp = maybe_build_generic_kvp(self, kv_caches_dict)
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
 
         if is_profiling:
@@ -2340,6 +2361,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
                 )
+                if self.generic_kvp is not None:
+                    self.generic_kvp.prepare(
+                        batch_req_state, self.req_states.num_computed_tokens_np
+                    )
                 if ubatch_state is not None:
                     assert self.ubatch_runner is not None
                     model_output = self.ubatch_runner.run(
@@ -2455,6 +2480,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model_state.postprocess_state(input_batch.idx_mapping, 0)
 
             # Post-step KV connector related operations.
+            if self.generic_kvp is not None:
+                self.generic_kvp.wait_writes()
             kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
             # The first PP rank holds the encoder cache, so pass its EC output on.
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
@@ -2533,6 +2560,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
         defer_kv_finalize = self.speculator is not None
+        if self.generic_kvp is not None:
+            self.generic_kvp.wait_writes()
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(
             finished_req_ids, defer_finalize=defer_kv_finalize
         )
@@ -2621,6 +2650,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.pp_handler is not None and num_spec_tokens > 0:
                 self.pp_handler.broadcast_drafts(draft_tokens)
 
+        if self.generic_kvp is not None:
+            self.generic_kvp.wait_writes()
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
@@ -2673,6 +2704,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.execute_model_state = None
 
         # Post-step KV connector related operations.
+        if self.generic_kvp is not None:
+            self.generic_kvp.wait_writes()
         kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
 
         if not self.is_last_pp_rank:
