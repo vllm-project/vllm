@@ -5,6 +5,7 @@ build-context file the keyed Dockerfile parts read, or editing that file would
 ship a stale image."""
 
 import hashlib
+import importlib.util
 import os
 import subprocess
 import time
@@ -153,6 +154,7 @@ case $2 in
     # BAKE_ERROR: the stack bake prints it and fails.
     [[ -n $BAKE_ERROR && ${@: -1} == base ]] && { echo "$BAKE_ERROR" >&2; exit 1; }
     echo "cache: ${CACHE:-own only}, to: ${CACHE_TO:-none}" >&2
+    [[ -z $ROCM_STACK_ARGS ]] || echo "stack args: $ROCM_STACK_ARGS" >&2
     [[ $5 == --metadata-file ]] && for t in stack-rocm stack-wheels runtime test-deps
     do
       printf '  "%s": {\\n    "containerimage.digest": "sha256:%064d"\\n  },\\n' "$t" 1
@@ -179,6 +181,12 @@ exit 0
 echo "upload ${PWD##*/}/$3" >> "$CALLS"
 [[ $FAILURE == upload && $3 == kernel_symbol_map.rocm.json.gz ]] && exit 1
 exit 0
+"""
+    )
+    # The ROCm tip-of-tree resolver.
+    (fake / "python3").write_text(
+        """#!/bin/bash
+echo '{"ROCM_SDK_VERSION": "10.3.0a20261201"}'
 """
     )
     # Skip the registry retry delays.
@@ -963,3 +971,97 @@ def test_check_fails_when_it_cannot_tell(tmp_path, env, status):
     got, stderr, calls = check(tmp_path, **env)
     assert got == status, stderr
     assert not annotations(calls)
+
+
+def test_rocm_tot_builds_its_own_stack_from_the_nightly(tmp_path):
+    # Main is building its images under main's keys: a ToT build must neither wait
+    # for nor reuse them, and must bake the nightly's stack args.
+    status, stderr, calls = run_build(
+        tmp_path,
+        "base",
+        ROCM_CI_REPO="rocm/vllm-dev",
+        BUILDKITE_PULL_REQUEST="false",
+        BUILDKITE_BRANCH="main",
+        ROCM_TOT="1",
+        BEAT_AGE="60",
+    )
+    assert status == 0, stderr
+    assert "waiting for main's build" not in stderr
+    assert all(t.endswith("-tot20261201") for t in built_tags(calls, stderr))
+    assert 'stack args: {"ROCM_SDK_VERSION": "10.3.0a20261201"}' in stderr
+
+
+@pytest.mark.parametrize(
+    ("mode", "env"),
+    [
+        ("base", {"ROCM_CI_REPO": "rocm/vllm-ci"}),
+        ("release", {"ROCM_CI_REPO": "ecr/release"}),
+        ("base", {"AITER_NIGHTLY": "1"}),
+    ],
+)
+def test_rocm_tot_refuses_trusted_release_and_aiter_nightly_builds(tmp_path, mode, env):
+    status, stderr, calls = run_build(
+        tmp_path, mode, **{"ROCM_CI_REPO": "rocm/vllm-dev", "ROCM_TOT": "1", **env}
+    )
+    assert status == 2, stderr
+    assert calls == []
+
+
+def test_rocm_nightly_is_the_newest_complete_one(monkeypatch):
+    path = ROOT / ".buildkite/scripts/rocm/select_rocm_nightly.py"
+    spec = importlib.util.spec_from_file_location("select_rocm_nightly", path)
+    assert spec and spec.loader
+    resolver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(resolver)
+    monkeypatch.chdir(ROOT)
+    args = resolver.dockerfile_args("docker/Dockerfile.rocm_base")
+    py = "cp" + args["PYTHON_VERSION"].replace(".", "")
+    base = {
+        p: args[f"{p.upper()}_VERSION"].partition("+")[0]
+        for p in ("torch", "torchvision", "torchaudio")
+    }
+    files: dict[str, list[str]] = {}
+
+    def add(project, version, tag=f"{py}-{py}"):
+        name = f"{project.replace('-', '_')}-{version}-{tag}-linux_x86_64.whl"
+        files.setdefault(project, []).append(name)
+
+    for sdk in ("10.3.0a20261201", "10.4.0a20261202"):
+        for project, version in base.items():
+            add(project, f"{version}+rocm{sdk}")
+        for part in ("core", "libraries", "devel"):
+            add(f"rocm-sdk-{part}", sdk, "py3-none")
+        for arch in args["PYTORCH_ROCM_ARCH"].split(";"):
+            add(f"rocm-sdk-device-{arch}", sdk, "py3-none")
+        add("triton", f"3.9.0+rocm{sdk}")
+        # The newest nightly is still uploading: torch's gfx942 wheel is there for
+        # another Python only.
+        tag = "cp311-cp311" if sdk.endswith("1202") else f"{py}-{py}"
+        add("amd-torch-device-gfx942", f"{base['torch']}+rocm{sdk}", tag)
+    # Newer, but another torch release.
+    add("torch", "9.9.0+rocm10.4.0a20261203")
+
+    def wheel_urls(project):
+        if project not in files:
+            raise resolver.urllib.error.HTTPError(project, 404, "", None, None)
+        return {name: name for name in files[project]}
+
+    def pins(url, extras):
+        sdk = url.split("+rocm")[1].split("-")[0]
+        if not url.startswith("torch-") or "device-gfx942" not in extras:
+            return {}
+        return {
+            "triton": f"3.9.0+rocm{sdk}",
+            "amd-torch-device-gfx942": f"{base['torch']}+rocm{sdk}",
+        }
+
+    monkeypatch.setattr(resolver, "wheel_urls", wheel_urls)
+    monkeypatch.setattr(resolver, "pins", pins)
+
+    stack, skipped = resolver.select()
+    assert stack["ROCM_SDK_VERSION"] == "10.3.0a20261201"
+    assert stack["TRITON_VERSION"] == "3.9.0+rocm10.3.0a20261201"
+    (line,) = skipped
+    assert line.startswith("10.4.0a20261202: no amd-torch-device-gfx942==")
+    with pytest.raises(LookupError):
+        resolver.select("20261202")
