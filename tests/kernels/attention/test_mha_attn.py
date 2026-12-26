@@ -12,14 +12,20 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.config import get_current_vllm_config
+from vllm.config import (
+    CompilationConfig,
+    ModelConfig,
+    VllmConfig,
+    get_current_vllm_config,
+    set_current_vllm_config,
+)
 from vllm.config.multimodal import MultiModalConfig
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.platforms import current_platform
 from vllm.platforms.cpu import CpuPlatform
 from vllm.platforms.cuda import CudaPlatform
 from vllm.platforms.interface import DeviceCapability
-from vllm.platforms.rocm import RocmPlatform, on_cdna, on_mi3xx
+from vllm.platforms.rocm import RocmPlatform, on_cdna, on_gfx115x, on_mi3xx
 from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import _cached_get_attn_backend
@@ -59,6 +65,8 @@ def test_mha_attn_platform(default_vllm_config, device: str):
             assert attn.attn_backend == AttentionBackendEnum.TORCH_SDPA
     elif device == "hip":
         cases = [(False, AttentionBackendEnum.FLASH_ATTN)]
+        if on_gfx115x():
+            cases = [(False, AttentionBackendEnum.ROCM_RDNA_ATTN)]
         if on_cdna():
             cases.append((True, AttentionBackendEnum.ROCM_AITER_FA))
         for aiter_mha_enabled, expected_backend in cases:
@@ -610,3 +618,157 @@ def test_mha_attn_fp8_rejects_wrong_backend(default_vllm_config):
             MMEncoderAttention(4, 64)
     finally:
         vllm_config.model_config = old_model_config
+
+
+@pytest.fixture
+def rdna_encoder_config():
+    """A VllmConfig that selects ROCM_RDNA_ATTN for the multimodal encoder."""
+    from vllm.platforms.rocm import on_gfx115x, on_rdna4
+
+    if not current_platform.is_rocm() or not (on_gfx115x() or on_rdna4()):
+        pytest.skip("ROCM_RDNA_ATTN's encoder kernels: gfx115x, RDNA4")
+    model_config = ModelConfig(
+        "llava-hf/llava-1.5-7b-hf", mm_encoder_attn_backend="ROCM_RDNA_ATTN"
+    )
+    with set_current_vllm_config(VllmConfig(model_config=model_config)):
+        yield
+
+
+def _varlen_reference(q, k, v, segments, scale):
+    """Attention within each segment, in float."""
+    return torch.cat(
+        [
+            ref_attention(q_i.float(), k_i.float(), v_i.float(), scale)
+            for q_i, k_i, v_i in zip(
+                *(torch.split(x, segments, dim=1) for x in (q, k, v))
+            )
+        ],
+        dim=1,
+    )
+
+
+@pytest.mark.parametrize(
+    "segments",
+    [[4096], [577] * 5, [1024, 257, 9, 4, 7, 64, 8, 1], [4, 8, 4, 1]],
+    ids=["one", "equal", "mixed", "short"],
+)
+@pytest.mark.parametrize("head_size", [72, 64, 80])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_mha_attn_rdna_varlen_forward(rdna_encoder_config, segments, head_size, dtype):
+    """ROCM_RDNA_ATTN serves an encoder's segments, however short, with its
+    own kernels and matches the reference."""
+    from vllm.v1.attention.ops import rocm_rdna_hip
+
+    set_random_seed(0)
+    torch.set_default_device("cuda")
+    torch.set_default_dtype(dtype)
+    attn = MMEncoderAttention(16, head_size, scale=head_size**-0.5)
+    assert attn.attn_backend == AttentionBackendEnum.ROCM_RDNA_ATTN
+    q, k, v = (torch.randn(1, sum(segments), 16, head_size) for _ in range(3))
+    assert rocm_rdna_hip.encoder_unsupported(16, 16, head_size, dtype) is None
+    cu_seqlens = torch.tensor([0, *itertools.accumulate(segments)], dtype=torch.int32)
+    out = attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=torch.tensor(max(segments)))
+    ref = _varlen_reference(q, k, v, segments, head_size**-0.5)
+    torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("head_size", [72, 64])
+def test_mha_attn_rdna_forward_without_cu_seqlens(rdna_encoder_config, head_size):
+    """Without cu_seqlens each batch row is a segment."""
+    set_random_seed(0)
+    torch.set_default_device("cuda")
+    torch.set_default_dtype(torch.float16)
+    attn = MMEncoderAttention(16, head_size, scale=head_size**-0.5)
+    q, k, v = (torch.randn(2, 320, 16, head_size) for _ in range(3))
+    out = attn(q, k, v)
+    ref = ref_attention(q.float(), k.float(), v.float(), scale=head_size**-0.5)
+    torch.testing.assert_close(out.float().view_as(ref), ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("max_seqlen", [200, 0])
+def test_mha_attn_rdna_falls_back_to_triton(rdna_encoder_config, max_seqlen):
+    """A head size without builds runs on TRITON_ATTN, on the device copy of
+    the host cu_seqlens, with the same result, whatever max_seqlen the tower
+    passes (0 from one that does not know the backend takes it)."""
+    from vllm.v1.attention.ops import rocm_rdna_hip
+
+    set_random_seed(0)
+    torch.set_default_device("cuda")
+    torch.set_default_dtype(torch.float16)
+    attn = MMEncoderAttention(16, 40, scale=40**-0.5)
+    q, k, v = (torch.randn(1, 300, 16, 40) for _ in range(3))
+    assert rocm_rdna_hip.encoder_unsupported(16, 16, 40, torch.float16) is not None
+    cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
+        attn.attn_backend, np.array([0, 100, 300], dtype=np.int32), 16 * 40, 1, q.device
+    )
+    out = attn(
+        q,
+        k,
+        v,
+        cu_seqlens=cu_seqlens,
+        max_seqlen=torch.tensor(max_seqlen, device="cpu"),
+    )
+    ref = _varlen_reference(q, k, v, [100, 200], 40**-0.5)
+    torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
+
+
+def test_mha_attn_rdna_cross_attention_runs_on_sdpa(rdna_encoder_config):
+    """Keys with their own number of tokens (Molmo's image pooling: one query
+    over four keys) run on TORCH_SDPA, as before ROCM_RDNA_ATTN was the
+    default; its kernels take as many keys as queries."""
+    set_random_seed(0)
+    torch.set_default_device("cuda")
+    torch.set_default_dtype(torch.float16)
+    attn = MMEncoderAttention(16, 64, scale=64**-0.5)
+    assert attn.attn_backend == AttentionBackendEnum.ROCM_RDNA_ATTN
+    q = torch.randn(8, 1, 16, 64)
+    k, v = (torch.randn(8, 4, 16, 64) for _ in range(2))
+    out = attn(q, k, v)
+    ref = ref_attention(q.float(), k.float(), v.float(), scale=64**-0.5)
+    torch.testing.assert_close(out.float().view_as(ref), ref, atol=1e-2, rtol=1e-2)
+
+
+def test_mha_attn_rdna_follows_each_cu_seqlens(rdna_encoder_config):
+    """Each call follows the lengths of its own cu_seqlens, whether built from
+    the host array or passed as a tensor, also after earlier ones are freed."""
+    set_random_seed(0)
+    torch.set_default_device("cuda")
+    torch.set_default_dtype(torch.float16)
+    attn = MMEncoderAttention(16, 64, scale=64**-0.5)
+    q, k, v = (torch.randn(1, 600, 16, 64) for _ in range(3))
+    for i, segments in enumerate(
+        [[600], [300, 300], [100, 500], [500, 100], [7, 593], [200, 200, 200]] * 3
+    ):
+        bounds = np.array([0, *itertools.accumulate(segments)], dtype=np.int32)
+        if i % 2:
+            cu_seqlens = torch.from_numpy(bounds).to(q.device)
+        else:
+            cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
+                attn.attn_backend, bounds, 16 * 64, 1, q.device
+            )
+        out = attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=torch.tensor(600))
+        del cu_seqlens
+        ref = _varlen_reference(q, k, v, segments, 64**-0.5)
+        torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
+
+
+def test_mha_attn_rdna_is_the_default_on_gfx115x(default_vllm_config):
+    """On gfx115x the encoder runs ROCM_RDNA_ATTN by default for the head sizes
+    it has builds for, but not under encoder CUDA graphs, which it cannot
+    serve."""
+    from vllm.platforms.rocm import on_gfx115x
+
+    if not current_platform.is_rocm() or not on_gfx115x():
+        pytest.skip("the default on gfx115x")
+    torch.set_default_dtype(torch.float16)
+    assert MMEncoderAttention(16, 64).attn_backend == (
+        AttentionBackendEnum.ROCM_RDNA_ATTN
+    )
+    assert MMEncoderAttention(16, 40).attn_backend != (
+        AttentionBackendEnum.ROCM_RDNA_ATTN
+    )
+    graphs = VllmConfig(compilation_config=CompilationConfig(cudagraph_mm_encoder=True))
+    with set_current_vllm_config(graphs):
+        assert MMEncoderAttention(16, 64).attn_backend != (
+            AttentionBackendEnum.ROCM_RDNA_ATTN
+        )

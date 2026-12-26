@@ -12,6 +12,7 @@ from vllm.model_executor.models.cohere_asr import (
     CohereAsrForConditionalGeneration,
     CohereASRModel,
     RelPositionMultiHeadAttention,
+    RoPEMultiHeadAttention,
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -130,3 +131,19 @@ def test_load_weights_preserves_runtime_bias_dtype() -> None:
 
     assert output.dtype == torch.float16
     assert output.shape == (1, 3, 4)
+
+
+def test_rope_attention_accepts_the_default_encoder_backend(
+    dist_init, default_vllm_config
+):
+    """The version-2 encoder builds with the multimodal encoder backend the
+    platform selects by default (ROCM_RDNA_ATTN on gfx115x for this shape)."""
+    with set_default_torch_dtype(torch.float16):
+        RoPEMultiHeadAttention(
+            n_head=4,
+            n_feat=256,
+            rope_theta=10000.0,
+            qkv_bias=True,
+            output_bias=True,
+            qk_norm_epsilon=None,
+        )
