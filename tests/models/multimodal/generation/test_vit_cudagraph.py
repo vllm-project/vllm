@@ -189,6 +189,22 @@ def _llava_next_dummy_hf_overrides(hf_config):
     return hf_config
 
 
+def _moondream3_dummy_hf_overrides(hf_config):
+    """Keep Moondream3's pooled grid equal to its crop patch grid.
+
+    The generic dummy override shrinks `enc_n_layers` to 1, but Moondream3
+    also uses it as the pooled spatial size: the global crop has
+    (crop_size / enc_patch_size)^2 rows, so pooling to 1x1 would make the
+    global/local concatenation in `_encode_image_input` invalid.
+    """
+    hf_config = dummy_hf_overrides(hf_config, model_arch="Moondream3ForCausalLM")
+    if hasattr(hf_config, "vision_config"):
+        vision_config = hf_config.vision_config
+        grid = vision_config.crop_size // vision_config.enc_patch_size
+        vision_config.update({"enc_n_layers": grid})
+    return hf_config
+
+
 MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
     "pixtral": VitCudagraphTestConfig(
         model="mistralai/Ministral-3-3B-Instruct-2512",
@@ -775,6 +791,27 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         vllm_runner_kwargs={
             "load_format": "dummy",
             "hf_overrides": _llava_next_dummy_hf_overrides,
+        },
+        marks=[pytest.mark.core_model],
+    ),
+    "moondream3": VitCudagraphTestConfig(
+        model="moondream/moondream3-preview",
+        modalities=["image"],
+        image_prompt=(
+            "<|endoftext|><image><|md_reserved_0|>query<|md_reserved_1|>"
+            "What color is the stop sign?<|md_reserved_2|>"
+        ),
+        max_model_len=4096,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [729, 1458, 2916],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            # The checkpoint ships only its skills config; the text tokenizer
+            # lives in a separate Moondream repo.
+            "tokenizer_name": "moondream/starmie-v1",
+            "hf_overrides": _moondream3_dummy_hf_overrides,
         },
         marks=[pytest.mark.core_model],
     ),
@@ -2616,3 +2653,200 @@ def test_llava_next_encoder_cudagraph(dist_init, tmp_path):
     with gpu_sync_allowed():
         model.multi_modal_projector.linear_1.to("cpu")
     assert model.get_encoder_cudagraph_config().modalities == []
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+def test_moondream3_encoder_cudagraph_matches_eager(dist_init, tmp_path):
+    """Verify Moondream3 vision-graph capture, replay parity and fallbacks."""
+    import json
+
+    import torch
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    from vllm.config import CompilationConfig, ModelConfig, VllmConfig
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.model_executor.models.moondream3 import Moondream3ForCausalLM
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    cfg_dir = tmp_path / "moondream3_tiny"
+    cfg_dir.mkdir()
+    tok = Tokenizer(
+        WordLevel(
+            {
+                "<unk>": 0,
+                "<|endoftext|>": 1,
+                "<image>": 2,
+                "<|md_reserved_0|>": 3,
+                "<|md_reserved_1|>": 4,
+                "<|md_reserved_2|>": 5,
+            },
+            "<unk>",
+        )
+    )
+    tok.pre_tokenizer = Whitespace()
+    tok.save(str(cfg_dir / "tokenizer.json"))
+    (cfg_dir / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"})
+    )
+    # A 28x28 crop with patch size 14 gives a 2x2 patch grid; using the same
+    # value for enc_n_layers keeps the HF global/local concatenation valid.
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "moondream3",
+                "architectures": ["Moondream3ForCausalLM"],
+                "config": {
+                    "text": {
+                        "dim": 128,
+                        "ff_dim": 256,
+                        "n_layers": 1,
+                        "vocab_size": 32,
+                        "n_heads": 4,
+                        "n_kv_heads": 4,
+                        "prefix_attn": 5,
+                        "moe": {
+                            "start_layer": 99,
+                            "n_experts": 2,
+                            "n_experts_per_tok": 1,
+                            "expert_inner_dim": 32,
+                        },
+                    },
+                    "vision": {
+                        "enc_dim": 32,
+                        "enc_patch_size": 14,
+                        "enc_n_layers": 2,
+                        "enc_ff_dim": 64,
+                        "enc_n_heads": 4,
+                        "proj_inner_dim": 64,
+                        "crop_size": 28,
+                        "max_crops": 3,
+                        "overlap_margin": 0,
+                    },
+                },
+                "torch_dtype": "bfloat16",
+            }
+        )
+    )
+    device = torch.device(current_platform.device_type, 0)
+    dtype = torch.bfloat16
+
+    def build():
+        vllm_cfg = VllmConfig(
+            model_config=ModelConfig(
+                str(cfg_dir),
+                dtype="bfloat16",
+                max_model_len=128,
+                mm_encoder_attn_backend="TORCH_SDPA",
+            ),
+            compilation_config=CompilationConfig(
+                cudagraph_mm_encoder=True,
+                # Each 28x28 crop emits a 2x2 = 4 patch features.
+                encoder_cudagraph_token_budgets=[4, 8, 12, 20],
+                encoder_cudagraph_max_vision_items_per_batch=2,
+                encoder_cudagraph_max_frames_per_batch=4,
+            ),
+        )
+        with set_default_torch_dtype(dtype):
+            m = initialize_model(vllm_cfg).to(device).eval()
+        assert isinstance(m, Moondream3ForCausalLM)
+        torch.manual_seed(0)
+        for name, param in m.named_parameters():
+            if "norm" in name and param.ndim == 1:
+                param.data.zero_() if "bias" in name else param.data.fill_(1.0)
+            else:
+                param.data.normal_(std=0.02)
+        return m, vllm_cfg
+
+    def make_batch(counts, tilings, seed=0):
+        crops = []
+        for i, count in enumerate(counts):
+            gen = torch.Generator(device=device).manual_seed(seed + 100 * i)
+            crops.append(
+                torch.randn(count, 3, 28, 28, generator=gen, device=device, dtype=dtype)
+            )
+        pixel_values = torch.stack(crops) if len(set(counts)) == 1 else crops
+        kwargs: dict = {"pixel_values": pixel_values}
+        if tilings is not None:
+            kwargs["tilings"] = torch.tensor(tilings, dtype=torch.int64)
+        return kwargs
+
+    m, vllm_cfg = build()
+    cg_cfg = m.get_encoder_cudagraph_config()
+    assert cg_cfg.modalities == ["image"]
+    assert cg_cfg.buffer_keys == ["pixel_values_flat"]
+    min_budget, max_budget = m.get_encoder_cudagraph_budget_range(vllm_cfg)
+    assert min_budget == 4 and max_budget >= 20
+
+    mgr = EncoderCudaGraphManager(
+        vllm_config=vllm_cfg, device=device, dtype=dtype, model=m
+    )
+    with graph_capture(device=device):
+        mgr.capture(graph_pool=current_platform.graph_pool_handle())
+    assert mgr.is_captured()
+    assert mgr.token_budgets == [4, 8, 12, 20]
+
+    with torch.inference_mode():
+        # 1. Uniform batch: 1 crop per image (4 + 4 = 8 patch features).
+        uniform = make_batch([1, 1], [(1, 1), (1, 1)], seed=1)
+        eager_uniform = m.embed_multimodal(**uniform)
+        before = mgr.get_cumulative_stats()
+        cg_uniform = mgr.execute(uniform)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 2
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        for actual, ref in zip(cg_uniform, eager_uniform, strict=True):
+            assert actual.shape == (5, 128)
+            torch.testing.assert_close(actual, ref, rtol=1e-3, atol=1e-3)
+        retained = cg_uniform[0].clone()
+
+        # 2. Tiled batch: 2 and 3 crops exercise crop reconstruction.
+        tiled = make_batch([2, 3], [(1, 1), (2, 1)], seed=2)
+        eager_tiled = m.embed_multimodal(**tiled)
+        before = mgr.get_cumulative_stats()
+        cg_tiled = mgr.execute(tiled)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 2
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        for actual, ref in zip(cg_tiled, eager_tiled, strict=True):
+            assert actual.shape == (5, 128)
+            torch.testing.assert_close(actual, ref, rtol=1e-3, atol=1e-3)
+
+        # 3. Ragged batch: uneven crop counts are kept as a list.
+        ragged = make_batch([1, 2], [(1, 1), (1, 1)], seed=3)
+        eager_ragged = m.embed_multimodal(**ragged)
+        before = mgr.get_cumulative_stats()
+        cg_ragged = mgr.execute(ragged)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 2
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        for actual, ref in zip(cg_ragged, eager_ragged, strict=True):
+            torch.testing.assert_close(actual, ref, rtol=1e-3, atol=1e-3)
+
+        # 4. Replay with new values must not mutate an earlier returned output.
+        other = make_batch([1, 1], [(1, 1), (1, 1)], seed=4)
+        mgr.execute(other)
+        torch.testing.assert_close(cg_uniform[0], retained, rtol=0, atol=0)
+
+        # 5. Three items exceed max_batch_size and fall back to eager.
+        overflow = make_batch([1, 1, 1], [(1, 1)] * 3, seed=5)
+        eager_overflow = m.embed_multimodal(**overflow)
+        before = mgr.get_cumulative_stats()
+        cg_overflow = mgr.execute(overflow)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 0
+        assert after["graph_misses"] - before["graph_misses"] == 3
+        for actual, ref in zip(cg_overflow, eager_overflow, strict=True):
+            torch.testing.assert_close(actual, ref, rtol=1e-3, atol=1e-3)
+
+    # 6. CPU offload guard disables the protocol.
+    with gpu_sync_allowed():
+        m.vision.to("cpu")
+    assert m.get_encoder_cudagraph_config().modalities == []
