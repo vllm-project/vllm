@@ -11,6 +11,7 @@ import numpy as np
 from vllm import CompletionOutput, RequestOutput
 from vllm.engine.protocol import EngineClient
 from vllm.inputs import EngineInput
+from vllm.logprobs import LogprobsOnePosition
 from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer
 from vllm.sampling_params import BeamSearchParams, SamplingParams
@@ -22,6 +23,21 @@ from .utils import (
     create_sort_beams_key_function,
     get_beam_search_eos_token_ids,
 )
+
+
+def _beam_response_logprobs(
+    row: LogprobsOnePosition, chosen: int, count: int
+) -> LogprobsOnePosition:
+    # Replace the engine sample with this beam's chosen token. The engine
+    # puts its sample first even if it ranks outside the requested top-k.
+    entries = sorted(row.items(), key=lambda pair: pair[1].rank or 0)
+    if count >= 0:
+        entries = entries[:count]
+    # Chat takes the first count entries. Completions can also return the
+    # chosen token when it falls outside that prefix.
+    result = dict(entries)
+    result.setdefault(chosen, row[chosen])
+    return result
 
 
 class BeamSearchOnlineMixin(ABC):
@@ -40,6 +56,7 @@ class BeamSearchOnlineMixin(ABC):
         session_id: str | None = None,
         priority: int = 0,
         data_parallel_rank: int | None = None,
+        response_logprobs: int | None = None,
     ) -> AsyncGenerator[RequestOutput, None]:
         beam_width = params.beam_width
         max_tokens = params.max_tokens
@@ -63,9 +80,14 @@ class BeamSearchOnlineMixin(ABC):
 
         tokenized_length = len(prompt_token_ids)
 
-        logprobs_num = 2 * beam_width
+        candidate_limit = 2 * beam_width
         sampling_params = SamplingParams(
-            logprobs=logprobs_num,
+            logprobs=(
+                -1
+                if response_logprobs == -1
+                else max(candidate_limit, response_logprobs or 0)
+            ),
+            _stable_logprob_topk=params.allowed_token_ids is None,
             max_tokens=1,
             temperature=temperature,
             watermarking=False,
@@ -171,7 +193,15 @@ class BeamSearchOnlineMixin(ABC):
                         }
                         for score in logprobs.values():
                             score.rank = None
-                    for token_id, logprob_obj in logprobs.items():
+                    for index, (token_id, logprob_obj) in enumerate(logprobs.items()):
+                        # The sampled token is always a candidate. Additional
+                        # response logprobs beyond the search width are not.
+                        if (
+                            index
+                            and logprob_obj.rank is not None
+                            and logprob_obj.rank > candidate_limit
+                        ):
+                            break
                         candidate_logprob = (
                             current_beam.cum_logprob + logprob_obj.logprob
                         )
@@ -246,6 +276,11 @@ class BeamSearchOnlineMixin(ABC):
                 tokens = beam.tokens[tokenized_length:-1]
             else:
                 tokens = beam.tokens[tokenized_length:]
+            if response_logprobs is not None:
+                for i, token in enumerate(beam.tokens[tokenized_length:]):
+                    beam.logprobs[i] = _beam_response_logprobs(
+                        beam.logprobs[i], token, response_logprobs
+                    )
             beam.text = tokenizer.decode(
                 tokens, skip_special_tokens=params.skip_special_tokens
             )

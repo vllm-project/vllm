@@ -485,8 +485,7 @@ pub fn validate_beam_search_request(
 /// explicit so generation config defaults do not apply, as in Python.
 ///
 /// Each step asks for the `2 * beam_width` logprobs that rank candidates, or
-/// the requested number if larger. Python asks for the former only, so it
-/// returns fewer logprobs than requested when `logprobs > 2 * beam_width`.
+/// the requested number if larger.
 ///
 /// Unlike Python, candidates come from the top-k alone, never from the token
 /// the step samples, so the search is deterministic. The temperature is still

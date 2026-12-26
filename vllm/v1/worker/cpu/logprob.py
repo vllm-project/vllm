@@ -12,6 +12,7 @@ from vllm.config.model import LogprobsMode
 from vllm.platforms import current_platform
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.v1.outputs import LogprobsTensors
+from vllm.v1.worker.beam_logprobs import topk_logprob_ids
 from vllm.v1.worker.cpu.input_batch import InputBatch
 
 CHUNK_SIZE = 1024
@@ -90,6 +91,7 @@ def compute_topk_scores(
     expanded_idx_mapping: torch.Tensor | None = None,
     max_per_req_token_ids: int = 0,
     logits_mode: bool = False,
+    stable_rows: slice | torch.Tensor | None = None,
 ) -> LogprobsTensors:
     assert num_logprobs >= 0
     sampled_token_ids = sampled_token_ids.to(torch.int64)
@@ -97,7 +99,7 @@ def compute_topk_scores(
     if max_per_req_token_ids == 0:
         logprob_token_ids = sampled_token_ids.unsqueeze(-1)
         if num_logprobs > 0:
-            topk_token_ids = torch.topk(logits, num_logprobs, dim=-1).indices
+            topk_token_ids = topk_logprob_ids(logits, num_logprobs, stable_rows)
             logprob_token_ids = torch.cat((logprob_token_ids, topk_token_ids), dim=1)
         valid_mask = None
     else:
@@ -110,7 +112,7 @@ def compute_topk_scores(
         valid_mask = torch.zeros_like(selected_token_ids, dtype=torch.bool)
 
         if num_logprobs > 0:
-            topk_token_ids = torch.topk(logits, num_logprobs, dim=-1).indices
+            topk_token_ids = topk_logprob_ids(logits, num_logprobs, stable_rows)
             selected_token_ids[:, :num_logprobs] = topk_token_ids
         valid_mask[:, :num_logprobs] = True
 

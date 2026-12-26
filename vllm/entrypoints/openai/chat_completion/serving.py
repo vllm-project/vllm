@@ -341,6 +341,9 @@ class OpenAIServingChat(GenerateBaseServing):
 
             if isinstance(sampling_params, BeamSearchParams):
                 generator = self.beam_search(
+                    response_logprobs=request.top_logprobs
+                    if request.logprobs
+                    else None,
                     prompt=engine_input,
                     request_id=sub_request_id,
                     params=sampling_params,

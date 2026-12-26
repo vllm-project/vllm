@@ -464,6 +464,9 @@ class SamplingParams(
     token IDs during decoding instead of sampling randomly. Real logprobs are
     still computed. Conflict checking is performed at the engine level."""
 
+    # Online beam search needs the same ranked prefix at every response width.
+    _stable_logprob_topk: bool = False
+
     @staticmethod
     def from_optional(
         n: int | None = 1,

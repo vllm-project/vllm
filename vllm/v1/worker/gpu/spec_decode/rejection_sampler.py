@@ -11,6 +11,7 @@ from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
+from vllm.v1.worker.beam_logprobs import beam_logit_rows
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     get_num_sampled_and_rejected,
@@ -214,6 +215,7 @@ class RejectionSampler:
         cu_num_logits_np: np.ndarray,
         expanded_idx_mapping: torch.Tensor,
         logprobs_dims: tuple[int, int] | None,
+        stable_rows: slice | torch.Tensor | None = None,
     ) -> LogprobsTensors | None:
         if logprobs_dims is None:
             return None
@@ -249,6 +251,7 @@ class RejectionSampler:
             logprob_token_ids_state=self.sampler.logprob_token_ids_state,
             expanded_idx_mapping=expanded_idx_mapping,
             max_per_req_token_ids=max_token_ids,
+            stable_rows=stable_rows,
             logits_mode=self.sampler.logprobs_mode
             in ("raw_logits", "processed_logits"),
         )
@@ -360,6 +363,7 @@ class RejectionSampler:
         pos: torch.Tensor,
         max_chunk_logits: int,
         logprobs_dims: tuple[int, int] | None,
+        beam_mask: np.ndarray | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -418,6 +422,15 @@ class RejectionSampler:
                 chunk_cu_num_logits_np,
                 input_batch.expanded_idx_mapping[lo:hi],
                 logprobs_dims,
+                stable_rows=beam_logit_rows(
+                    beam_mask[start:end],
+                    logits.device,
+                    chunk_cu_num_logits
+                    if self.enable_adaptive_verification
+                    else chunk_cu_num_logits_np,
+                )
+                if beam_mask is not None
+                else None,
             )
             if chunk_logprobs is not None:
                 logprobs_chunks.append(chunk_logprobs)
@@ -505,6 +518,9 @@ class RejectionSampler:
             pos,
             chunk_logit_limit,
             logprobs_dims,
+            beam_mask=self.sampler.sampling_states.stable_logprob_topk[
+                input_batch.idx_mapping_np
+            ],
         )
 
         num_sampled, num_rejected = get_num_sampled_and_rejected(

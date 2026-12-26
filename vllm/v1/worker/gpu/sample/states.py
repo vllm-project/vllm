@@ -56,6 +56,7 @@ class SamplingStates:
         self.num_logprobs = np.empty(self.max_num_reqs, dtype=np.int32)
         # -1 means no logprobs are requested.
         self.num_logprobs.fill(NO_LOGPROBS)
+        self.stable_logprob_topk = np.zeros(max_num_reqs, dtype=bool)
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         temperature = sampling_params.temperature
@@ -88,6 +89,7 @@ class SamplingStates:
         elif num_logprobs == -1:
             num_logprobs = self.vocab_size
         self.num_logprobs[req_idx] = num_logprobs
+        self.stable_logprob_topk[req_idx] = sampling_params._stable_logprob_topk
 
         return temperature != 0.0 and (
             temperature != 1.0
