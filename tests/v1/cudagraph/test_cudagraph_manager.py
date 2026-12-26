@@ -4,6 +4,7 @@
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -1396,9 +1397,9 @@ def test_dynamic_spec_decode_shared_token_count_stays_reachable(monkeypatch):
         ), desc
 
 
-@pytest.mark.parametrize("specialize", [False, True])
-def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
-    """Equal batch shapes must replay the graph captured for the selected K."""
+@pytest.fixture
+def speculator_graphs(monkeypatch):
+    """Record forward arguments at capture and replay the registered graphs on CPU."""
     monkeypatch.setattr(
         gpu_cudagraph_utils,
         "get_pp_group",
@@ -1412,18 +1413,84 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
         spec_cudagraph_utils, "prepare_inputs_to_capture", lambda *a, **kw: ({}, {})
     )
     forward = MagicMock()
-    replayed_widths: list[int] = []
+    replays = []
 
     def capture(manager, create_forward_fn, progress_bar_desc):
         for desc in manager._capture_descs[CUDAGraphMode.FULL]:
             create_forward_fn(desc)(CUDAGraphMode.FULL)
-            k = forward.call_args.kwargs["num_speculative_steps"]
+            kwargs = forward.call_args.kwargs
             graph = MagicMock()
-            graph.replay.side_effect = lambda k=k: replayed_widths.append(k)
+            graph.replay.side_effect = lambda kwargs=kwargs: replays.append(kwargs)
             manager.graphs[desc] = graph
         manager._graphs_captured = True
 
     monkeypatch.setattr(gpu_cudagraph_utils.CudaGraphManager, "capture", capture)
+    return forward, replays
+
+
+def test_all_zero_schedule_captures_prefill_without_decode_steps(speculator_graphs):
+    """A one-token-only prefill graph must not receive decode-only arguments."""
+    forward, replays = speculator_graphs
+    config = _create_decode_vllm_config(
+        capture_sizes=[8],
+        num_speculative_tokens=4,
+        dynamic_spec_schedule=[(1, 8, 0)],
+        decode_sizes=[4, 8],
+    )
+    manager = SpeculatorCudaGraphManager(
+        config,
+        torch.device("cpu"),
+        CUDAGraphMode.FULL_DECODE_ONLY,
+        config.get_decode_cudagraph_query_lens(config.uniform_decode_query_len),
+    )
+    manager.add_kv_only_graphs()
+    manager.capture(forward, MagicMock(), MagicMock(), MagicMock(), [], MagicMock())
+    assert all("num_speculative_steps" not in c.kwargs for c in forward.call_args_list)
+    desc = manager.dispatch(3, 3, uniform_token_count=1, num_active_loras=0)
+    manager.run_prefill_graph(desc, 0)
+    assert replays == [{"skip_sample": True}]
+
+
+@pytest.mark.parametrize("dp_size,fallback", [(1, False), (2, False), (1, True)])
+def test_draft_prefill_replays_kv_only_at_zero_width(
+    speculator_graphs, dp_size, fallback
+):
+    """Three requests pad to four, where the static schedule itself has K=1."""
+    forward, replays = speculator_graphs
+    schedule = [(1, 2, 4), (3, 3, 0), (4, 7, 1), (8, 8, 0)]
+    config = _create_decode_vllm_config(
+        capture_sizes=[8],
+        num_speculative_tokens=4,
+        dynamic_spec_schedule=[(1, 8, 1)] if fallback else schedule,
+        decode_sizes=[1, 2, 4, 6, 8],
+    )
+    config.speculative_config.enable_realized_tau_fallback = fallback
+    config.parallel_config.data_parallel_size = dp_size
+    manager = SpeculatorCudaGraphManager(
+        config,
+        torch.device("cpu"),
+        CUDAGraphMode.FULL_DECODE_ONLY,
+        {1: 8, 2: 8 if fallback else 7},
+    )
+    manager.add_kv_only_graphs()
+    manager.capture(forward, MagicMock(), MagicMock(), MagicMock(), [], MagicMock())
+    sizes = sorted(
+        d.num_tokens
+        for d in manager.graphs
+        if isinstance(d, spec_cudagraph_utils.SpeculatorBatchDescriptor)
+    )
+    assert sizes == ([1, 2, 4, 6, 8] if dp_size > 1 or fallback else [4, 8])
+    for n, k in [(3, 0), (4, 1), (3, 0)]:
+        desc = manager.dispatch(n, n, uniform_token_count=1, num_active_loras=0)
+        assert desc.num_reqs == 4
+        manager.run_prefill_graph(desc, k)
+    assert replays == [{"skip_sample": True}, {}, {"skip_sample": True}]
+
+
+@pytest.mark.parametrize("specialize", [False, True])
+def test_speculator_replays_graph_for_runtime_width(speculator_graphs, specialize):
+    """Equal batch shapes must replay the graph captured for the selected K."""
+    forward, replays = speculator_graphs
     manager = spec_cudagraph_utils.SpeculatorCudaGraphManager(
         _create_decode_vllm_config(
             capture_sizes=[8],
@@ -1436,7 +1503,7 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
         decode_query_lens={1: 8},
     )
     manager.capture(
-        forward,
+        partial(forward, num_speculative_steps=4),
         MagicMock(),
         MagicMock(),
         MagicMock(),
@@ -1469,7 +1536,7 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
             assert desc.cg_mode == CUDAGraphMode.FULL
             assert desc.num_tokens == 4
             manager.run_fullgraph(desc)
-            assert replayed_widths[-1] == captured_k
+            assert replays[-1]["num_speculative_steps"] == captured_k
         else:
             assert desc.cg_mode == CUDAGraphMode.NONE
 

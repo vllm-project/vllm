@@ -181,7 +181,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         )
         with collectives:
             self.decode_cudagraph_manager.capture(
-                decode_fn,
+                functools.partial(
+                    decode_fn, num_speculative_steps=self.num_speculative_steps
+                ),
                 self.model_state,
                 self.input_buffers,
                 self.block_tables,
