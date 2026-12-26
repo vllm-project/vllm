@@ -452,6 +452,7 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
 class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
     """Muse DSpark head with the target's output-distribution transform."""
 
+    supports_scheduled_width = False
     has_own_lm_head = True
 
     hf_to_vllm_mapper = WeightsMapper(

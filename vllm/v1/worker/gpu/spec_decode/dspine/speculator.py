@@ -16,6 +16,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 class DSpineSpeculator(DFlash2Speculator):
     _speculator_name = "DSpine"
     _candidate_top_k_key = "transition_top_k"
+    _supports_narrow_draft_block = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -35,7 +36,9 @@ class DSpineSpeculator(DFlash2Speculator):
             raise ValueError("DSpine needs an unquantized lm_head.")
         return model
 
-    def _prepare_candidates(self, model_output, num_reqs):
+    def _prepare_candidates(self, model_output, num_reqs, num_steps):
+        # DSpine opts out of narrow_dflash_draft_block.
+        assert num_steps == self.num_speculative_steps
         hidden_states, final_pre_injection = model_output
         num_sample = num_reqs * self.num_speculative_steps
         sample_indices = self.sample_indices[:num_sample]

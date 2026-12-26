@@ -11,11 +11,13 @@ import torch
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
     DFlashSpeculator,
     _concat_columns,
     _prepare_dflash_inputs_kernel,
 )
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 pytestmark = pytest.mark.skipif(
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
@@ -34,11 +36,14 @@ def _run_prepare(
     num_scheduled_tokens: int = 4,
     attn_groups: list | None = None,
     draft_temperature: float | None = None,
+    sample_from_anchor: bool = True,
+    scheduled_k: int | None = None,
 ):
     device = torch.device(current_platform.device_type)
     max_num_reqs = 4
     max_num_tokens = 16
     num_speculative_steps = 3
+    offset = int(not sample_from_anchor)
 
     input_buffers = SimpleNamespace(
         input_ids=torch.full((max_num_tokens,), -1, dtype=torch.int32, device=device),
@@ -74,9 +79,7 @@ def _run_prepare(
         device=device,
     )
     sample_pos = torch.full_like(sample_indices, -1)
-    sample_idx_mapping = torch.full(
-        sample_indices.shape, -1, dtype=torch.int32, device=device
-    )
+    sample_idx_mapping = torch.zeros_like(sample_indices, dtype=torch.int32)
     temperature = torch.zeros(max_num_reqs, dtype=torch.float32, device=device)
     seeds = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
     input_temperature = torch.tensor(
@@ -123,12 +126,14 @@ def _run_prepare(
         ),
         dcp_size=cp_size if draft_dcp_size is None else draft_dcp_size,
         parallel_drafting_token_id=123,
-        num_query_per_req=num_speculative_steps,
+        num_query_per_req=num_speculative_steps + offset,
+        decode_query_lens={1 + offset: max_num_reqs, num_speculative_steps + offset: 2},
+        enable_adaptive_verification=False,
         num_speculative_steps=num_speculative_steps,
         max_num_reqs=max_num_reqs,
         max_num_tokens=max_num_tokens,
         max_model_len=128,
-        sample_from_anchor=True,
+        sample_from_anchor=sample_from_anchor,
         context_kv_only=False,
     )
     with (
@@ -151,6 +156,7 @@ def _run_prepare(
             next_prefill_tokens,
             input_temperature,
             input_seeds,
+            num_speculative_tokens=scheduled_k,
         )
     torch.accelerator.synchronize()
     return SimpleNamespace(
@@ -159,11 +165,11 @@ def _run_prepare(
         context_positions=context_positions.cpu(),
         context_slot_mapping=context_slot_mapping.cpu(),
         sample_indices=sample_indices.cpu(),
-        sample_pos=sample_pos.cpu(),
-        sample_idx_mapping=sample_idx_mapping.cpu(),
-        temperature=temperature.cpu(),
+        sample_pos=sample_pos,
+        sample_idx_mapping=sample_idx_mapping,
+        temperature=temperature,
         input_temperature=input_temperature.cpu(),
-        seeds=seeds.cpu(),
+        seeds=seeds,
     )
 
 
@@ -226,6 +232,36 @@ def test_prepare_dflash_inputs_excludes_rejected_context_suffix_with_dcp():
     assert out.query_slot_mapping[:3].tolist() == [PAD_SLOT_ID, PAD_SLOT_ID, 30]
 
 
+def test_narrow_draft_padding_does_not_overwrite_logits():
+    out = _run_prepare(
+        target_positions=[10, 11, 12, 13],
+        block_table_values=[0, 0, 7, 8],
+        sample_from_anchor=False,
+        scheduled_k=1,
+    )
+    assert out.input_buffers.query_start_loc.tolist() == [0, 2, 2, 2, 2]
+    assert out.sample_indices[:4].tolist() == [1, 0, 0, 0]
+    assert out.sample_idx_mapping[:4].tolist() == [2, -1, -1, -1]
+
+    device = out.input_buffers.input_ids.device
+    logits = torch.arange(32, dtype=torch.float32, device=device).view(4, 8)
+    cache = DraftLogitsCache(4, 3, 8, dtype=logits.dtype, fill=-1.0, device=device)
+    gumbel_sample(
+        logits,
+        out.sample_idx_mapping[:4],
+        out.temperature,
+        out.seeds,
+        out.sample_pos[:4],
+        apply_temperature=True,
+        is_drafting=True,
+        logits_cache=cache.values,
+        logits_cache_col=torch.tensor(0, dtype=torch.int32, device=device),
+    )
+    expected = torch.full_like(cache.values, -1.0)
+    expected[2, 0] = logits[0]
+    assert torch.equal(cache.values, expected)
+
+
 def test_prepare_dflash_inputs_slots_step_by_block_stride():
     # Blocks of 4 tokens that start 5 kernel blocks of 2 tokens apart.
     group = SimpleNamespace(kernel_block_stride=5, kernel_block_size=2)
@@ -284,6 +320,8 @@ def test_prepare_dflash_inputs_compiles_once_for_all_query_lengths():
     _run_prepare(**kwargs)
     warmed = compiled_variants()
     _run_prepare(**kwargs, num_scheduled_tokens=300)
+    narrow = _run_prepare(**kwargs, scheduled_k=1)
+    assert narrow.input_buffers.query_start_loc.tolist() == [0, 1, 1, 1, 1]
     assert compiled_variants() == warmed
 
 
@@ -301,3 +339,87 @@ def test_concat_columns_is_a_view_only_for_adjacent_columns():
     assert torch.equal(out, torch.cat(gap, dim=-1))
     loose = [torch.ones(2, 3), torch.zeros(2, 3)]
     assert torch.equal(_concat_columns(loose), torch.cat(loose, dim=-1))
+
+
+def test_narrowed_draft_block_leaves_no_stale_sample_rows():
+    """A K < N pass after a full-width pass lays sample rows out as
+    req * K + offset and marks every row up to max_num_reqs * K inert, so no
+    row a K-wide graph reads keeps the previous step's request."""
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
+        prepare_dflash_inputs,
+    )
+
+    device = torch.device(current_platform.device_type)
+    max_num_reqs, max_num_tokens, num_steps = 4, 32, 4
+    buffers = SimpleNamespace(
+        input_ids=torch.zeros(max_num_tokens, dtype=torch.int32, device=device),
+        positions=torch.zeros(max_num_tokens, dtype=torch.int64, device=device),
+        is_padding=torch.zeros(max_num_tokens, dtype=torch.bool, device=device),
+        query_start_loc=torch.zeros(max_num_reqs + 1, dtype=torch.int32, device=device),
+        seq_lens=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
+    )
+    sample_indices = torch.zeros(
+        max_num_reqs * num_steps, dtype=torch.int64, device=device
+    )
+    sample_pos = torch.zeros_like(sample_indices)
+    sample_idx_mapping = torch.full_like(sample_indices, -1)
+    block_table = torch.tensor(
+        [[1, 2, 3, 4]] * max_num_reqs, dtype=torch.int32, device=device
+    )
+
+    def prepare(num_reqs: int, width: int) -> None:
+        positions = [p for r in range(num_reqs) for p in (8 * r + 4, 8 * r + 5)]
+        batch = SimpleNamespace(
+            num_reqs=num_reqs,
+            num_scheduled_tokens=np.full(num_reqs, 2, dtype=np.int32),
+            positions=torch.tensor(positions, dtype=torch.int64, device=device),
+            query_start_loc=torch.arange(
+                0, 2 * num_reqs + 1, 2, dtype=torch.int32, device=device
+            ),
+            idx_mapping=torch.arange(
+                10, 10 + num_reqs, dtype=torch.int32, device=device
+            ),
+        )
+        ones = torch.ones(max_num_reqs, dtype=torch.int32, device=device)
+        state = torch.zeros(16, dtype=torch.int64, device=device)
+        prepare_dflash_inputs(
+            buffers,
+            torch.zeros(max_num_tokens, dtype=torch.int64, device=device),
+            torch.zeros(max_num_tokens, dtype=torch.int64, device=device),
+            torch.zeros(max_num_tokens, dtype=torch.int64, device=device),
+            sample_indices,
+            sample_pos,
+            sample_idx_mapping,
+            torch.zeros(16, dtype=torch.float32, device=device),
+            torch.zeros(16, dtype=torch.int64, device=device),
+            batch,
+            ones,
+            ones * 0,
+            state,
+            state,
+            torch.zeros(16, dtype=torch.float32, device=device),
+            state,
+            block_table,
+            block_size=16,
+            block_stride=16,
+            cp_rank=0,
+            cp_size=1,
+            cp_interleave=1,
+            parallel_drafting_token_id=123,
+            num_query_per_req=1 + width,
+            num_speculative_steps=width,
+            max_num_reqs=max_num_reqs,
+            max_num_tokens=max_num_tokens,
+            max_model_len=128,
+        )
+
+    prepare(num_reqs=3, width=num_steps)
+    prepare(num_reqs=2, width=2)
+    torch.accelerator.synchronize()
+
+    mapping = sample_idx_mapping.cpu().tolist()
+    # Two requests of two rows each, then inert rows up to max_num_reqs * K.
+    assert mapping[:4] == [10, 10, 11, 11]
+    assert mapping[4 : max_num_reqs * 2] == [-1] * (max_num_reqs * 2 - 4)
+    # Each row samples the mask query of its own request (query base req * 3).
+    assert sample_indices[:4].cpu().tolist() == [1, 2, 4, 5]

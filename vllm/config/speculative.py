@@ -589,6 +589,13 @@ class SpeculativeConfig:
     inclusive batch-size range.
     """
 
+    narrow_dflash_draft_block: bool = False
+    """With a dynamic schedule, run the DFlash/DFlash2 draft pass on 1 + K
+    query positions per request, where K is the step's scheduled number of
+    speculative tokens, instead of 1 + num_speculative_tokens. Off by default:
+    the mask positions of a block attend to each other, so a shorter block can
+    change the drafts."""
+
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the draft model initialized internal."""
@@ -2187,6 +2194,16 @@ class SpeculativeConfig:
                 "masked_token_ids is not supported with "
                 f"rejection_sample_method={self.rejection_sample_method!r}."
             )
+
+        if self.narrow_dflash_draft_block:
+            from vllm.v1.worker.gpu.spec_decode.dflash.config import (
+                DFlashSpeculatorConfig,
+            )
+
+            if not isinstance(self.speculator_config, DFlashSpeculatorConfig):
+                raise ValueError(
+                    "narrow_dflash_draft_block requires a DFlash-family speculator."
+                )
 
         self.verify_equal_vocab_size_if_draft_model()
         return self

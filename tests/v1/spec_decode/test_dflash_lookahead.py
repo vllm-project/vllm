@@ -4,23 +4,32 @@
 import pytest
 import torch
 
+from tests.config_utils import create_test_model_config
 from tests.v1.core.utils import create_requests, new_kv_cache_group
 from vllm.config import (
     CacheConfig,
+    CUDAGraphMode,
     KVTransferConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
+    set_current_vllm_config,
 )
+from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
+from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 DFLASH_TARGET_DIR = "Qwen/Qwen3-8B"
 DFLASH_DRAFT_DIR = "z-lab/Qwen3-8B-DFlash-b16"
@@ -44,6 +53,152 @@ def _dflash_speculative_config(
         num_speculative_tokens=num_speculative_tokens,
         **kwargs,
     )
+
+
+def _dspark_config(
+    from_anchor: bool, schedule: list[tuple[int, int, int]] | None = None
+) -> VllmConfig:
+    target = create_test_model_config(max_model_len=128)
+    spec = SpeculativeConfig(
+        method="dspark",
+        num_speculative_tokens=3,
+        num_speculative_tokens_per_batch_size=schedule,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+    )
+    draft = spec.draft_model_config.hf_config
+    draft.dspark_noise_token_id = 7
+    draft.sample_from_anchor = from_anchor
+    draft.target_layer_ids = [0]
+    return VllmConfig(
+        model_config=target,
+        speculative_config=spec,
+        scheduler_config=SchedulerConfig.default_factory(
+            max_num_seqs=8, max_num_batched_tokens=128
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "from_anchor", "expected"),
+    [
+        ("dynamic", False, {4: 2, 2: 8}),
+        ("dynamic", True, {3: 2, 1: 8}),
+        ("model_opt_out", False, {4: 8}),
+        ("all_zero", False, {4: 0}),
+    ],
+)
+def test_dspark_draft_graphs_follow_scheduled_width(path, from_anchor, expected):
+    schedule = [(1, 8, 0)] if path == "all_zero" else [(1, 2, 3), (3, 4, 0), (5, 8, 1)]
+    config = _dspark_config(from_anchor, schedule)
+    speculator = DSparkSpeculator(config, torch.device("cpu"))
+    speculator.model = torch.nn.Module()
+    if path == "model_opt_out":
+        speculator.model.supports_scheduled_width = False
+
+    assert speculator._get_decode_query_lens() == expected
+
+
+class AnchorMarkovModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.compute_draft_logits = torch.nn.Identity()
+        self.map_draft_to_target = torch.nn.Identity()
+        self.markov_embed = torch.nn.Embedding.from_pretrained(torch.eye(8))
+        self.markov_bias = torch.nn.Identity()
+
+    def compute_confidence(
+        self, _hidden: torch.Tensor, embed: torch.Tensor
+    ) -> torch.Tensor:
+        return embed.argmax(dim=-1).float() / 8
+
+
+@pytest.mark.parametrize("from_anchor", [False, True])
+def test_dspark_sampling_uses_anchors_at_the_current_width(from_anchor):
+    speculator = DSparkSpeculator(_dspark_config(from_anchor), torch.device("cpu"))
+    speculator.model = AnchorMarkovModel()
+    speculator.use_confidence_head = True
+    speculator.draft_token_confidence_probs.zero_()
+    expected = torch.zeros_like(speculator.draft_tokens)
+    hidden = torch.zeros(2 * speculator.num_query_per_req, 8)
+    input_ids = speculator.input_buffers.input_ids
+
+    for k, anchors in [(3, [1, 2]), (2, [3, 4]), (3, [5, 6])]:
+        query_len = k + int(not from_anchor)
+        queries = input_ids[: 2 * query_len].view(2, query_len)
+        queries.fill_(7)
+        tokens = torch.tensor(anchors)
+        queries[:, 0] = tokens
+        speculator._sample_sequential(2, hidden, k)
+
+        expected[:2, :k] = tokens[:, None]
+        assert torch.equal(speculator.draft_tokens, expected)
+        assert torch.equal(
+            speculator.draft_token_confidence_probs, expected.float() / 8
+        )
+
+
+def test_dflash_graph_context_overflow_writes_each_slot_once():
+    config = _dspark_config(from_anchor=False)
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    device = torch.device("cpu")
+    speculator = DSparkSpeculator(config, device)
+    with set_current_vllm_config(config):
+        layer = Attention(
+            num_heads=1,
+            head_size=64,
+            scale=0.125,
+            cache_config=config.cache_config,
+            attn_backend=CPUAttentionBackend,
+            prefix="draft.context",
+        )
+    writes = []
+
+    class ContextModel(torch.nn.Module):
+        def combine_hidden_states(self, hidden_states):
+            return hidden_states
+
+        def precompute_and_store_context_kv(self, hidden_states, positions, slots):
+            values = hidden_states[:, 0].tolist()
+            writes.extend(zip(slots.tolist(), positions.tolist(), values))
+
+    speculator.model = ContextModel()
+    speculator.draft_attn_layer_names = {layer.layer_name}
+    layer_config = layer.get_kv_cache_config(config)
+    assert layer_config is not None
+    group = new_kv_cache_group([layer.layer_name], layer_config.spec)
+    block_size = layer_config.spec.block_size
+    speculator.set_attn(
+        DefaultModelState(config, speculator.model, None, device),
+        KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[group]),
+        BlockTables([block_size], 2, speculator.max_num_tokens, [1], device),
+        speculator.input_buffers,
+        [],
+        [block_size],
+    )
+
+    num_reqs, k = 2, 1
+    num_tokens = num_reqs * (speculator.num_speculative_steps + 1)
+    batch = InputBatch.make_dummy(num_reqs, num_tokens, speculator.input_buffers)
+    rows = torch.arange(num_tokens)
+    slots, positions = rows.flip(0), rows + 10
+    speculator._context_slot_mappings[0, :num_tokens].copy_(slots)
+    speculator.context_positions[:num_tokens].copy_(positions)
+    aux = rows[:, None].expand(-1, speculator.hidden_size)
+    expected = list(zip(slots.tolist(), positions.tolist(), rows.tolist()))
+    speculator._prepare_graph_replay(
+        batch,
+        num_reqs,
+        speculator.hidden_states,
+        [aux],
+        torch.zeros(num_reqs),
+        dummy_run=False,
+        num_draft_steps=k,
+    )
+    assert writes == expected[num_reqs * (k + 1) :]
+
+    speculator._prepare_graph_forward(num_reqs, num_draft_steps=k, attn_metadata=None)
+    assert sorted(writes) == sorted(expected)
 
 
 def _create_dflash_scheduler(

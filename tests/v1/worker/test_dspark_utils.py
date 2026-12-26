@@ -471,6 +471,8 @@ def test_dspark_pcp_dummy_run_resets_block_tables(monkeypatch):
         model_config=SimpleNamespace(max_model_len=128)
     )
     speculator.context_kv_only = False
+    speculator.num_speculative_steps = 4
+    speculator.enable_adaptive_verification = False
     speculator.num_query_per_req = 4
     speculator.pcp_manager = object()
     speculator._replicated_pcp_draft = False

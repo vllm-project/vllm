@@ -355,6 +355,7 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
         self.max_num_reqs = 3
         self.num_speculative_steps = 2
         self.num_query_per_req = 3
+        self.narrow_draft_block = False
         self.dtype = torch.float32
 
     monkeypatch.setattr(DFlashSpeculator, "__init__", init_base)
@@ -366,6 +367,7 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
     spec.sample_pos = torch.arange(6)
     spec.sample_idx_mapping = torch.tensor([1, 1, 0, 0, -1, -1])
     spec.sample_col = torch.tensor([0, 1, 0, 1, 0, 1])
+    spec._sample_cols = {2: spec.sample_col}
     spec.temperature = torch.ones(3)
     spec.seeds = torch.arange(3)
     spec.draft_tokens = torch.empty(3, 2, dtype=torch.long)
