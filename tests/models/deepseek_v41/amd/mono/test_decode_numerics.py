@@ -138,7 +138,6 @@ WAVE = 64
 NORM_EPS = 1e-20  # `seam.EPS`, inside the `fma` with 1 / HIDDEN
 
 
-
 # ---------------------------------------------------------------- inputs
 @dataclass(frozen=True, slots=True)
 class FFNInputs:
