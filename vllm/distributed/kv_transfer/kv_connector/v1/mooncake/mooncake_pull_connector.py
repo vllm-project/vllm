@@ -25,27 +25,33 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     MooncakeConnectorConfig,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
-    _PULL_HEARTBEAT_IVL_MS,
-    _PULL_HEARTBEAT_TIMEOUT_MS,
-    MooncakeBaseConnector,
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     MooncakeConnectorMetadata,
-    MooncakeConnectorWorker,
-    MooncakeXferMetadata,
-    MooncakeXferResponse,
-    MooncakeXferResponseStatus,
     PullReqMeta,
     ReqId,
     SendBlockMeta,
     TransferId,
-    TransferPlan,
-    TransferRequest,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+    _PULL_HEARTBEAT_IVL_MS,
+    _PULL_HEARTBEAT_TIMEOUT_MS,
+    MooncakeBaseConnector,
+    MooncakeConnectorWorker,
     _lost_peer_monitor,
     _recv_unless_lost,
-    plan_transfer_descriptors,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
+    MooncakeXferMetadata,
+    MooncakeXferResponse,
+    MooncakeXferResponseStatus,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend import (
     TransferOp,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
+    TransferPlan,
+    TransferRequest,
+    plan_transfer_descriptors,
 )
 from vllm.logger import init_logger
 from vllm.utils.network_utils import make_zmq_socket
