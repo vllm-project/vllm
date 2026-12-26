@@ -114,6 +114,7 @@ from vllm.v1.engine.utils import (
 )
 from vllm.v1.executor import Executor
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
+    ENGINE_DEAD_ERROR,
     FT_UTILITY_METHOD,
     EngineCoreSentinel,
     FaultTolerancePause,
@@ -2125,13 +2126,15 @@ class EngineCoreProc(EngineCore):
 
     def _reject_add(self, request: Request) -> bool:
         """Reject new requests with a retryable error while the engine is
-        shutting down or paused."""
+        shutting down, dead or paused."""
         if self.shutdown_state != EngineShutdownState.RUNNING:
             error = RequestError(
                 code="engine_shutting_down",
                 message="Server is shutting down. Please retry on another instance.",
                 retryable=True,
             )
+        elif self.enable_fault_tolerance and self.ft_sentinel.is_dead:
+            error = ENGINE_DEAD_ERROR
         elif self.reject_new_requests:
             error = RequestError(
                 code="engine_paused",

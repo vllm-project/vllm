@@ -805,7 +805,8 @@ class OutputProcessor:
 
             error = engine_core_output.error
             if error is not None and req_state.queue is not None:
-                # Rejected on arrival, e.g. by a paused engine; nothing was run.
+                # Failed by the engine, e.g. rejected by a paused engine or
+                # ended by a dead one.
                 req_state.queue.put(error.to_exception())
                 self._finish_request(req_state)
                 if req_state.streaming_input:

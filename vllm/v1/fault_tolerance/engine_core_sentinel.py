@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """EngineCoreSentinel and fault_tolerant_wrapper for the engine core."""
 
+import queue
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
@@ -22,6 +24,7 @@ from vllm.distributed.utils import (
     set_gloo_backend_timeout,
 )
 from vllm.logger import init_logger
+from vllm.outputs import RequestError
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -30,6 +33,7 @@ from vllm.v1.engine import (
     EngineCoreOutputs,
     EngineCoreRequestType,
     EngineStatusType,
+    FinishReason,
     UtilityOutput,
 )
 from vllm.v1.fault_tolerance.utils import (
@@ -53,6 +57,14 @@ FT_UTILITY_METHOD = "handle_fault_tolerance"
 # apply POSTs are fired concurrently),.
 _ROUND_CHECKIN_TIMEOUT_SEC = 10
 
+# Ends the requests of a DEAD engine, held and new. Retryable: the engine
+# failed, not the request, so another engine can serve it.
+ENGINE_DEAD_ERROR = RequestError(
+    code="engine_dead",
+    message="The engine failed and cannot recover. Please retry on another instance.",
+    retryable=True,
+)
+
 
 class FaultTolerancePause(Exception):
     """Controller-requested pause for fault recovery."""
@@ -71,6 +83,11 @@ class EngineCoreSentinel:
         self.resumed = threading.Event()
         self.resumed.set()
         self._status_lock = threading.Lock()
+        # Wakes the busy loop's wait_for_recovery().
+        self._status_changed = threading.Condition(self._status_lock)
+        # Set while retry or scale_down runs on the input thread, which then
+        # owns the scheduler.
+        self._recovering = False
         self.status_type = EngineStatusType.HEALTHY
         self.fault_info: str | None = None
         self.pause_requested = False
@@ -86,6 +103,11 @@ class EngineCoreSentinel:
         after a scale_down the engine never idle-pauses and keeps stepping
         dummy batches instead."""
         return bool(self._dead_dp_ranks)
+
+    @property
+    def is_dead(self) -> bool:
+        """True once the engine is DEAD, which is final."""
+        return self.status_type == EngineStatusType.DEAD
 
     def activate_cpu_group_timeouts(self) -> None:
         """Give startup-created gloo groups the configured cpu timeout."""
@@ -123,7 +145,7 @@ class EngineCoreSentinel:
             )
         elif ft_request.instruction == "pause":
             result = self.pause(ft_request)
-        elif self.status_type != EngineStatusType.UNHEALTHY:
+        elif not self._begin_recovery():
             reason = (
                 f"[FT] Rejecting {ft_request.instruction} on engine "
                 f"{self.engine_index}: status is {self.status_type.name}"
@@ -142,12 +164,89 @@ class EngineCoreSentinel:
                 result = FaultToleranceResult(
                     request_id=ft_request.request_id, success=False, reason=str(e)
                 )
+            finally:
+                with self._status_changed:
+                    self._recovering = False
+                    self._status_changed.notify_all()
 
         uo = UtilityOutput(call_id)
         uo.result = UtilityResult(msgspec.structs.asdict(result))
         self.engine.output_queue.put_nowait(
             (client_idx, EngineCoreOutputs(utility_output=uo))
         )
+
+    def _begin_recovery(self) -> bool:
+        """Start a recovery command if the engine is UNHEALTHY."""
+        with self._status_lock:
+            self._recovering = self.status_type == EngineStatusType.UNHEALTHY
+            return self._recovering
+
+    def wait_for_recovery(self) -> bool:
+        """Block the faulted busy loop until it may resume; True if it may.
+
+        A DEAD engine never recovers, so its requests end at once. The process
+        stays up until the timeout so the controller can read DEAD.
+        """
+        deadline = time.monotonic() + self.engine_recovery_timeout_sec
+        with self._status_changed:
+            self._status_changed.wait_for(
+                lambda: self.resumed.is_set() or self._dead_and_idle(),
+                timeout=self.engine_recovery_timeout_sec,
+            )
+            if self.resumed.is_set():
+                return True
+            dead = self._dead_and_idle()
+        if dead:
+            self._fail_requests_until(deadline)
+        return False
+
+    def _dead_and_idle(self) -> bool:
+        return self.is_dead and not self._recovering
+
+    def _mark_dead(self) -> None:
+        """Enter DEAD, which is final, and wake the busy loop to fail its
+        requests. The caller holds _status_lock."""
+        self.status_type = EngineStatusType.DEAD
+        self._status_changed.notify_all()
+
+    def _fail_requests_until(self, deadline: float) -> None:
+        """End every request with ENGINE_DEAD_ERROR. Until the deadline, reject
+        new requests through _reject_add, fail utility calls and drop other inputs."""
+        engine = self.engine
+        failed = engine.scheduler.finish_requests(None, RequestStatus.FINISHED_ERROR)
+        by_client = defaultdict[int, list[str]](list)
+        for request in failed:
+            by_client[request.client_index].append(request.request_id)
+        for client_index, req_ids in by_client.items():
+            engine._send_finish_outputs_to_client(
+                req_ids, client_index, FinishReason.ERROR, ENGINE_DEAD_ERROR
+            )
+        logger.error(
+            "[FT] Engine %d is DEAD and cannot recover; failed %d requests.",
+            self.engine_index,
+            len(failed),
+        )
+        while (remaining := deadline - time.monotonic()) > 0:
+            if engine._deferred_inputs:
+                request_type, request = engine._deferred_inputs.popleft()
+            else:
+                try:
+                    request_type, request = engine.input_queue.get(timeout=remaining)
+                except queue.Empty:
+                    return
+            if request_type == EngineCoreRequestType.ADD:
+                # What _reject_add lets through (a KV cleanup marker, or an input
+                # to a request still held) is dropped: a dead engine takes no work.
+                engine._reject_add(request[0])
+            elif request_type == EngineCoreRequestType.UTILITY:
+                # Fail utility calls rather than run them on a dead engine's executor.
+                client_idx, call_id, _, _ = request
+                output = UtilityOutput(
+                    call_id, failure_message=ENGINE_DEAD_ERROR.message
+                )
+                engine.output_queue.put_nowait(
+                    (client_idx, EngineCoreOutputs(utility_output=output))
+                )
 
     def on_fault(self, exc: Exception):
         """Called by the wrapper when the busy loop raises an exception."""
@@ -180,7 +279,7 @@ class EngineCoreSentinel:
             if self.status_type == EngineStatusType.DEAD or getattr(
                 engine.model_executor, "is_failed", False
             ):
-                self.status_type = EngineStatusType.DEAD
+                self._mark_dead()
             else:
                 # Push DIAGNOSING first. Commands are rejected until UNHEALTHY.
                 self.status_type = EngineStatusType.DIAGNOSING
@@ -295,7 +394,7 @@ class EngineCoreSentinel:
         """Notify the client about the executor failure"""
         with self._status_lock:
             if self.status_type != EngineStatusType.HEALTHY:
-                self.status_type = EngineStatusType.DEAD
+                self._mark_dead()
                 self._push_status()
 
     def _push_status(self, mask: list[int] | None = None):
@@ -548,7 +647,7 @@ class EngineCoreSentinel:
 
         if terminal:
             with self._status_lock:
-                self.status_type = EngineStatusType.DEAD
+                self._mark_dead()
                 self.fault_info = "Recovery failed; full restart required"
                 self._push_status()
         if local_error is not None:
@@ -557,6 +656,14 @@ class EngineCoreSentinel:
 
     def _mark_healthy(self, ft_request: FaultToleranceRequest) -> FaultToleranceResult:
         with self._status_lock:
+            # DEAD is final: the executor can fail during the retry even when
+            # its vote succeeds.
+            if self.status_type == EngineStatusType.DEAD:
+                return FaultToleranceResult(
+                    request_id=ft_request.request_id,
+                    success=False,
+                    reason="Executor failed during recovery",
+                )
             self.status_type = EngineStatusType.HEALTHY
             logger.info("[FT] Engine %d status -> HEALTHY", self.engine_index)
             self.resumed.set()
@@ -618,15 +725,19 @@ def fault_tolerant_wrapper(busy_loop_func: Callable):
                 if not self.enable_fault_tolerance:
                     raise
                 self.ft_sentinel.on_fault(exc)
-                recovered = self.ft_sentinel.resumed.wait(
-                    timeout=self.ft_sentinel.engine_recovery_timeout_sec
-                )
-                if recovered:
+                if self.ft_sentinel.wait_for_recovery():
                     continue
-                logger.error(
-                    "[FT] No recovery within %ds timeout.",
-                    self.ft_sentinel.engine_recovery_timeout_sec,
-                )
+                if self.ft_sentinel.is_dead:
+                    logger.error(
+                        "[FT] Engine %d is DEAD; exiting at the %ds recovery timeout.",
+                        self.engine_index,
+                        self.ft_sentinel.engine_recovery_timeout_sec,
+                    )
+                else:
+                    logger.error(
+                        "[FT] No recovery within %ds timeout.",
+                        self.ft_sentinel.engine_recovery_timeout_sec,
+                    )
                 raise
 
     return run_with_fault_tolerance

@@ -13,6 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import openai
 import pytest
 import requests
 
@@ -743,3 +744,37 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive, reba
             f"(diff: {recovered_accuracy - initial_accuracy:+.3f})\n"
             f"  Tolerance:        {ACCURACY_TOL:.3f}"
         )
+
+
+@pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
+@multi_gpu_test(num_gpus=2)
+def test_dead_engine_fails_held_stream_at_once():
+    """A killed worker leaves its engine DEAD. The stream it holds under the
+    recompute policy fails with a retryable error at once, not at the
+    recovery timeout, and the engine still reports DEAD."""
+    extra_args = ["--fault-tolerance-config.request_failure_policy", "recompute"]
+    with _ft_manager(extra_args) as servers:
+        victim = _server_for_rank(servers, 1)
+        _assert_serving_and_healthy([server for server, _ in servers])
+        stream = victim.get_client().completions.create(
+            model=MODEL_NAME,
+            prompt="Count from one to a thousand:",
+            max_tokens=1024,
+            temperature=0,
+            stream=True,
+            extra_body={"ignore_eos": True},
+        )
+        try:
+            assert next(stream).choices[0].finish_reason is None
+            killed_at = time.monotonic()
+            find_server_process(victim, "Worker").kill()
+            with pytest.raises(openai.APIError, match="cannot recover") as excinfo:
+                for _ in stream:
+                    pass
+            failed_after_s = time.monotonic() - killed_at
+        finally:
+            stream.close()
+        assert excinfo.value.body["code"] == 503
+        assert failed_after_s < FAULT_DETECTION_DEADLINE_S, failed_after_s
+        dead = _wait_for_engines([victim], match_key="status", match_values={"dead"})
+        assert all(dead), dead
