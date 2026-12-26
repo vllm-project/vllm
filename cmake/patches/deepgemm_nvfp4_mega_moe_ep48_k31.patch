@@ -1,0 +1,98 @@
+Apply after pxwide. Bits 63 and 61 choose full-mask combine and the short FC1 epilogue.
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -257,3 +257,3 @@
+     if (deep_jit::get_env<int>("DG_K31_M1_WIDE") != 0)
+-        code = "#define DG_K31_M1_WIDE 1 // K31_PX_TWO_WARP\n" + code;
++        code = "#define DG_K31_M1_WIDE 1 // K31_PX_TWO_WARP K31_EP48_FOLD_V1\n" + code;
+     const auto kernel = jit->compile("sm100_nvfp4_mega_moe", code);
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -1,3 +1,4 @@
++// K31_EP48_FOLD_V1
+ // Modified by NVIDIA: Kimi K3 SiTU (alpha * tanh(gate / alpha) * sigmoid(gate) * beta * tanh(up / beta)) in place of the
+ // SwiGLU epilogue, static per-expert L2 input scales, and an optional pre-dispatched launch (M1).
+ // Modified by NVIDIA: an optional fold launch (TP-sliced latent in and out) for tensor-parallel decode.
+@@ -1719,6 +1720,13 @@
+                 // Drain this warpgroup's accumulator slice from TMEM first, then release the TMEM stage, so the next
+                 // task's MMAs overlap the SwiGLU, quantization and stores below. The slice is kept as the per-token-scaled,
+                 // BF16-rounded and clamped gate/up pairs that SwiGLU consumes.
++                constexpr bool short_fc1_shape = kNumRanks == 48 and kNumSMs == 152 and
++                    kNumExperts == 912 and kNumTopk == 16 and kHidden == 3584 and kIntermediateHidden == 3072 and
++                    kNumDispatchThreads == 128 and kNumEpilogueThreads == 256 and kDecodeShaped and
++                    not kHasShared and not kUseXScales and BLOCK_M == 128 and BLOCK_N == 128 and BLOCK_K == 128 and
++                    STORE_BLOCK_M == 32 and ATOM_M == 8 and L1_OUT_BLOCK_N == 64;
++                const bool short_fc1 = short_fc1_shape and k31_is_px and k31_is_fold and (k31_pre_word & (1ull << 61)) and
++                    num_tokens >= 6 and num_tokens <= 16 and valid_m <= 8 and not task_info.is_shared();
+                 constexpr uint32_t kNumStoreBlocks = WG_BLOCK_M / STORE_BLOCK_M;
+                 constexpr uint32_t kNumAtoms = WG_BLOCK_M / ATOM_M;
+                 constexpr uint32_t kNumTokenCaches = math::constexpr_ceil_div(WG_BLOCK_M, 32u);
+@@ -1752,6 +1760,7 @@
+                         uint2 raw_values[kNumAtomsPerStore][4];
+                         #pragma unroll
+                         for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
++                            if (i >= 1 and short_fc1) continue;
+                             const uint32_t tmem_addr = accum_stage_idx * UMMA_N + get_store_block_row(s) + i * ATOM_M;
+                             cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
+                                 raw_values[i][0].x, raw_values[i][0].y, raw_values[i][1].x, raw_values[i][1].y);
+@@ -1761,6 +1770,7 @@
+                         cutlass::arch::fence_view_async_tmem_load();
+                         #pragma unroll
+                         for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
++                            if (i >= 1 and short_fc1) continue;
+                             const uint32_t j = s * kNumAtomsPerStore + i;
+
+                             // Per-token input scales join the per-expert alpha before BF16 rounding
+@@ -1813,6 +1823,10 @@
+                     float2 amax_values[kNumAtomsPerStore];
+                     #pragma unroll
+                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
++                        if (i >= 1 and short_fc1) {
++                            amax_values[i] = float2{0.f, 0.f};
++                            continue;
++                        }
+                         const uint32_t j = s * kNumAtomsPerStore + i;
+
+                         // Apply SiTU (Kimi K3): alpha * tanh(gate / alpha) * sigmoid(gate) * beta * tanh(up / beta),
+@@ -1923,6 +1937,14 @@
+                     // Cast to FP8 E4M3 and store into shared memory
+                     #pragma unroll
+                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
++                        if (i >= 1 and short_fc1) {
++                            // All 128 lanes clear 256 bytes. Retain the full TMA footprint.
++                            auto* dst = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]);
++                            const uint32_t j = i * 256 + warp_idx_in_wg * 32 + lane_idx;
++                            dst[j] = 0;
++                            dst[j + 128] = 0;
++                            continue;
++                        }
+                         if (not task_info.is_shared()) {
+                             // Inverse scales of this lane's two tokens from their owner lanes
+                             const float2 inv = {
+@@ -2334,7 +2356,25 @@
+                         k31_bar->wait(k31_phase);
+                         k31_phase ^= 1;
+                         // Slots ascending, the same FMA chain as the double-buffer path
+-                        for (uint32_t m = total_mask; m != 0; m &= m - 1) {
++                        if (kNumRanks == 48 and kNumSMs == 152 and kHidden == 3584 and kNumTopk == 16 and
++                            k31_is_px and k31_is_fold and kNumExperts == 912 and kK31FoldTP == 8 and (k31_pre_word & (1ull << 63)) and num_tokens >= 6 and num_tokens <= 16 and total_mask == 0xffffu) {
++                            #pragma unroll 4
++                            for (uint32_t slot_idx = 0; slot_idx < 16; ++slot_idx) {
++                                const float weight = ptx::exchange(stored_topk_weight, slot_idx);
++                                const auto slice = k31_slice_buffer(slot_idx);
++                                #pragma unroll
++                                for (uint32_t j = 0; j < kSliceUint4PerLane; ++ j) {
++                                    if (j * 32 + lane_idx < kSliceUint4) {
++                                        const auto uint4_values = slice[j * 32 + lane_idx];
++                                        const auto bf16_values = reinterpret_cast<const nv_bfloat162*>(&uint4_values);
++                                        #pragma unroll
++                                        for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
++                                            reduced[j * kNumElemsPerUint4 + l] = __ffma2_rn(
++                                                __bfloat1622float2(bf16_values[l]), {weight, weight}, reduced[j * kNumElemsPerUint4 + l]);
++                                    }
++                                }
++                            }
++                        } else for (uint32_t m = total_mask; m != 0; m &= m - 1) {
+                             const uint32_t slot_idx = __ffs(m) - 1;
+                             const float weight = ptx::exchange(stored_topk_weight, slot_idx);
+                             const auto slice = k31_slice_buffer(slot_idx);

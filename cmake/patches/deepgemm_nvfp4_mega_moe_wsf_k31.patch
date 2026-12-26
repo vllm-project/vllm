@@ -1,0 +1,333 @@
+Compressed routed-weight block scales for DeepGEMM's SM100 NVFP4 Mega MoE kernel
+(K31_MM_WSF, opt-in), on top of deepgemm_nvfp4_mega_moe_dep_k31.patch. Applied by
+cmake/external_projects/deepgemm.cmake to the pinned DeepGEMM checkout, after the
+decode-path patch, only when VLLM_K31_NVFP4_SITU_PATCH is ON.
+
+The routed weight scales may be passed as int16 (two E8M0 codes per row and K64)
+or uint8 (two 4-bit E4M3 exponent fields per row and K64) instead of the int32
+E4M3 g16 words, in the same MN-major layout. The host (csrc) accepts those dtypes
+(UINT16 tensor maps, layout checks, routed-only launches), defines DG_K31_WSF in
+the JIT source and adds one barrier per stage to the dynamic shared memory. The
+header loads the compressed tile into the top of the stage's SF slot on a per-CTA
+barrier, re-expands it in place to the identical E4M3 words (leader: the MMA
+warp; peer: the scheduler warp, which then arrives on the leader's full barrier),
+and the UTCCP / MMA path is unchanged, so outputs are bitwise identical. Lossless
+only for scales whose bytes are (exponent << 3) with equal g16 pairs per K32; the
+vLLM loader checks every byte and refuses others. With int32 scales the generated
+source and the kernel are exactly as before (DG_K31_WSF undefined = 0).
+
+The bench-only
+DG_K31_WSF_DBG knobs and the unused expand2 variant are not carried.
+
+diff --git a/csrc/apis/nvfp4_mega_moe.hpp b/csrc/apis/nvfp4_mega_moe.hpp
+index ae1e4ac..7297828 100644
+--- a/csrc/apis/nvfp4_mega_moe.hpp
++++ b/csrc/apis/nvfp4_mega_moe.hpp
+@@ -338,10 +338,28 @@ static void nvfp4_mega_moe(
+     // Packed E4M3 block-scale bytes, MN-major and TMA aligned.
+     constexpr int kGranMN = 1;
+     constexpr int kGranK = 16;
+-    check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
+-                    num_experts_per_rank, true, false, torch::headeronly::ScalarType::Int);
+-    check_sf_layout(l2_weights_sf, hidden, intermediate_hidden, kGranMN, kGranK,
+-                    num_experts_per_rank, true, false, torch::headeronly::ScalarType::Int);
++    // K31 E8M0: the routed-weight scales may also come compressed (one element per row and K64, same MN-major layout):
++    // int16 = two E8M0 codes (g32: E4M3 byte = (code - 120) << 3, each code covering its two g16 groups), uint8 = two
++    // 4-bit E4M3 exponent fields (E4M3 byte = field << 3). The header (DG_K31_WSF) re-expands them to the identical
++    // E4M3 bytes before UTCCP, so the MMA operands are bit-identical. Only routed-only launches (no fused shared experts).
++    const auto wsf_dtype = l1_weights_sf.scalar_type();
++    DG_HOST_ASSERT(l2_weights_sf.scalar_type() == wsf_dtype);
++    if (wsf_dtype == torch::headeronly::ScalarType::Int) {
++        check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
++                        num_experts_per_rank, true, false, torch::headeronly::ScalarType::Int);
++        check_sf_layout(l2_weights_sf, hidden, intermediate_hidden, kGranMN, kGranK,
++                        num_experts_per_rank, true, false, torch::headeronly::ScalarType::Int);
++    } else {
++        DG_HOST_ASSERT(wsf_dtype == torch::headeronly::ScalarType::Short or wsf_dtype == torch::headeronly::ScalarType::Byte);
++        DG_HOST_ASSERT(not shared_l1_weights_tuple_opt.has_value());
++        for (const auto& [sf, mn, k]: {std::make_tuple(l1_weights_sf, intermediate_hidden * 2, hidden),
++                                       std::make_tuple(l2_weights_sf, hidden, intermediate_hidden)}) {
++            DG_HOST_ASSERT(sf.dim() == 3 and sf.size(0) == num_experts_per_rank);
++            DG_HOST_ASSERT(sf.size(1) == mn and sf.size(2) == k / 64);
++            DG_HOST_ASSERT(sf.stride(1) == 1 and sf.stride(2) == mn and sf.stride(0) == static_cast<int64_t>(mn) * (k / 64));
++            DG_HOST_ASSERT((static_cast<int64_t>(mn) * sf.element_size()) % 16 == 0);
++        }
++    }
+ 
+     int num_shared_experts = 0, shared_intermediate_hidden = 0;
+     bool shared_bf16 = false;
+diff --git a/csrc/jit_kernels/impls/runtime_utils.hpp b/csrc/jit_kernels/impls/runtime_utils.hpp
+index e003d91..b24d37f 100644
+--- a/csrc/jit_kernels/impls/runtime_utils.hpp
++++ b/csrc/jit_kernels/impls/runtime_utils.hpp
+@@ -97,6 +97,8 @@ static CUtensorMapDataType aten_dtype_to_tensor_map_dtype(const torch::headeronl
+         case torch::headeronly::ScalarType::Float8_e4m3fn: return CU_TENSOR_MAP_DATA_TYPE_UINT8;
+         // Raw bytes (e.g. packed-FP4 tensors moved without smem unpacking)
+         case torch::headeronly::ScalarType::Byte:          return CU_TENSOR_MAP_DATA_TYPE_UINT8;
++        // K31 E8M0: compressed NVFP4 MegaMoE routed-weight block scales (two E8M0 codes per K64)
++        case torch::headeronly::ScalarType::Short:         return CU_TENSOR_MAP_DATA_TYPE_UINT16;
+         case kPackedFP4:            return fp4_unpacked_smem ? CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B
+                                                              : CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B;
+         default: DG_HOST_UNREACHABLE("Unsupported dtype");
+diff --git a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+index 379c176..71888bd 100644
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -174,8 +174,14 @@ static void sm100_nvfp4_mega_moe(
+ 
+     const auto num_sms = runtime->get_num_sms();
+ 
++    // K31 E8M0: compressed routed-weight scales (int16 E8M0 pairs = 1, uint8 4-bit exponent fields = 2) select the
++    // header's DG_K31_WSF path; int32 E4M3 words (0) leave the generated source exactly as before
++    const int k31_wsf = l1_weights_sf.scalar_type() == torch::headeronly::ScalarType::Short ? 1 :
++                        l1_weights_sf.scalar_type() == torch::headeronly::ScalarType::Byte ? 2 : 0;
++    DG_HOST_ASSERT(k31_wsf == 0 or num_shared_experts == 0);
++
+     // Compile
+-    const auto kernel = jit->compile("sm100_nvfp4_mega_moe", std::format(R"(
++    const auto kernel = jit->compile("sm100_nvfp4_mega_moe", (k31_wsf ? std::format("#define DG_K31_WSF {}\n", k31_wsf) : std::string()) + std::format(R"(
+ #include <deep_gemm/impls/sm100_nvfp4_mega_moe.cuh>
+ 
+ using namespace deep_gemm;
+@@ -232,7 +238,8 @@ static void __instantiate_kernel() {{
+     // Launch
+     jit->launch(
+         kernel, {
+-            .num_smem_bytes = config.smem_size,
++            // K31 E8M0: compressed weight scales add one 8-byte barrier per stage (<= 16 stages; the header checks the size)
++            .num_smem_bytes = k31_wsf == 0 ? config.smem_size : std::min(config.smem_size + 128, SM100ArchSpec::smem_capacity),
+             .grid_dim = dim3(num_sms, 1, 1),
+             .block_dim = dim3(config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads, 1, 1),
+             .cluster_dim = dim3(2, 1, 1),
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+index f4f33f1..69df0d2 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -106,6 +106,75 @@ CUTLASS_DEVICE void tma_copy_2sm_multicast(void const* desc_ptr, cutlass::arch::
+     }
+ }
+ 
++// K31 E8M0 (K31_MM_WSF): compressed routed-weight block scales, re-expanded in shared memory. The host defines
++// DG_K31_WSF from the scale dtype (1 = int16 E8M0 pairs, 2 = uint8 4-bit exponent fields); 0 = the int32 E4M3 words
++// as before (no code below is compiled in, the shared storage is unchanged)
++#ifndef DG_K31_WSF
++#define DG_K31_WSF 0
++#endif
++
++// Expand `kNumWords` E4M3 g16 scale words in place from the compressed copy the TMA left in the upper half (mode 1:
++// uint16 = E8M0 code of K32 group 0 | code of group 1 << 8) or upper quarter (mode 2: uint8 = 4-bit E4M3 exponent
++// field of group 0 | field of group 1 << 4) of `sf`. One warp; every lane loads all its input before any lane stores.
++// Every output byte is (exponent field << 3) with mantissa and sign 0: the host only compresses scales whose bytes are
++// all of that form and whose g16 pairs within each K32 group are equal, so the words are the original E4M3 words.
++template <uint32_t kMode, uint32_t kNumWords>
++CUTLASS_DEVICE void k31_wsf_expand(uint32_t* sf, const uint32_t& lane_idx) {
++    DG_STATIC_ASSERT(kMode == 1 or kMode == 2, "Invalid compressed SF mode");
++    DG_STATIC_ASSERT(kNumWords % 256 == 0, "8 words per lane and chunk");
++    constexpr uint32_t kChunks = kNumWords / 256;
++    uint32_t in[kChunks][kMode == 1 ? 4 : 2];
++    #pragma unroll
++    for (uint32_t j = 0; j < kChunks; ++ j) {
++        const uint32_t c = lane_idx + 32 * j;
++        if constexpr (kMode == 1) {
++            const auto v = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(sf) + kNumWords * 2)[c];
++            in[j][0] = v.x, in[j][1] = v.y, in[j][2] = v.z, in[j][3] = v.w;
++        } else {
++            const auto v = reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(sf) + kNumWords * 3)[c];
++            in[j][0] = v.x, in[j][1] = v.y;
++        }
++    }
++    __syncwarp();
++    #pragma unroll
++    for (uint32_t j = 0; j < kChunks; ++ j) {
++        const uint32_t c = lane_idx + 32 * j;
++        uint32_t o[8];
++        if constexpr (kMode == 1) {
++            #pragma unroll
++            for (uint32_t i = 0; i < 4; ++ i) {
++                // Bytes [a0, a1, b0, b1] (two rows a, b; E8M0 codes 120..135) -> E4M3 bytes (code - 120) << 3
++                const uint32_t t = (in[j][i] - 0x78787878u) << 3;
++                o[2 * i] = __byte_perm(t, 0u, 0x1100);
++                o[2 * i + 1] = __byte_perm(t, 0u, 0x3322);
++            }
++        } else {
++            #pragma unroll
++            for (uint32_t i = 0; i < 2; ++ i) {
++                const uint32_t lo = (in[j][i] & 0x0f0f0f0fu) << 3, hi = ((in[j][i] >> 4) & 0x0f0f0f0fu) << 3;
++                o[4 * i] = __byte_perm(lo, hi, 0x4400);
++                o[4 * i + 1] = __byte_perm(lo, hi, 0x5511);
++                o[4 * i + 2] = __byte_perm(lo, hi, 0x6622);
++                o[4 * i + 3] = __byte_perm(lo, hi, 0x7733);
++            }
++        }
++        auto* dst = reinterpret_cast<uint4*>(sf) + c * 2;
++        dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
++        dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
++    }
++}
++
++CUTLASS_DEVICE void k31_fence_proxy_async_smem() {
++    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
++}
++
++// Per-stage barrier for this CTA's compressed SF TMA, only in DG_K31_WSF builds (the default storage is unchanged)
++#if DG_K31_WSF
++#define K31_WSF_STAGE_BARRIERS(kStages_) Barrier k31_sf_full[kStages_];
++#else
++#define K31_WSF_STAGE_BARRIERS(kStages_)
++#endif
++
+ template <
+     uint32_t kNumMaxTokensPerRank,
+     uint32_t kHidden, uint32_t kIntermediateHidden,
+@@ -316,6 +385,7 @@ sm100_nvfp4_mega_moe_impl(void* y,
+         Barrier dispatch_barriers[kNumDispatchWarps]; \
+         Barrier full_barriers[kStages_]; \
+         Barrier empty_barriers[kStages_]; \
++        K31_WSF_STAGE_BARRIERS(kStages_) \
+         Barrier tmem_full_barriers[kNumEpilogueStages]; \
+         Barrier tmem_empty_barriers[kNumEpilogueStages]; \
+         Barrier combine_barriers[kNumEpilogueWarps * 2]; \
+@@ -323,9 +393,9 @@ sm100_nvfp4_mega_moe_impl(void* y,
+         Barrier task_info_empty_barriers[kNumScheduleStages]; \
+         uint32_t tmem_ptr_in_smem;
+     constexpr uint32_t kSingleTileStageBytes = sizeof(a_dtype_t) * LOAD_BLOCK_M * SHARED_BLOCK_K +
+-        sizeof(shared_b_dtype_t) * LOAD_BLOCK_N * SHARED_BLOCK_K + 4 * (SF_BLOCK_M + SF_BLOCK_N) * (BLOCK_K / 64) + 16;
++        sizeof(shared_b_dtype_t) * LOAD_BLOCK_N * SHARED_BLOCK_K + 4 * (SF_BLOCK_M + SF_BLOCK_N) * (BLOCK_K / 64) + 16 + (DG_K31_WSF ? 8 : 0);
+     constexpr uint32_t kTwoTileStageBytes = sizeof(a_dtype_t) * LOAD_BLOCK_M * SHARED_BLOCK_K +
+-        sizeof(shared_b_dtype_t) * LOAD_BLOCK_N * SHARED_BLOCK_K + 4 * (SF_BLOCK_M + SF_BLOCK_N) * (BLOCK_K * 2 / 64) + 16;
++        sizeof(shared_b_dtype_t) * LOAD_BLOCK_N * SHARED_BLOCK_K + 4 * (SF_BLOCK_M + SF_BLOCK_N) * (BLOCK_K * 2 / 64) + 16 + (DG_K31_WSF ? 8 : 0);
+     constexpr uint32_t kNumTwoTileStages = cute::max((kNumStages * kSingleTileStageBytes - 1024) / kTwoTileStageBytes, 1u);
+     struct SingleTileSharedStorage {
+         DG_NVFP4_MEGA_MOE_SHARED_STORAGE_FIELDS(kNumStages, BLOCK_K)
+@@ -363,6 +433,14 @@ sm100_nvfp4_mega_moe_impl(void* y,
+     constexpr uint32_t kRoutedABytes = LOAD_BLOCK_M * BLOCK_K / 2, kRoutedBBytes = LOAD_BLOCK_N * BLOCK_K / 2;
+     constexpr uint32_t kRoutedSFABytes = SF_BLOCK_M * (BLOCK_K / 64) * 4, kRoutedSFBBytes = SF_BLOCK_N * (BLOCK_K / 64) * 4;
+     constexpr uint32_t kSharedSFABytes = SF_BLOCK_M * (BLOCK_K / 128) * 4, kSharedSFBBytes = BLOCK_N * (BLOCK_K / 128) * 4;
++    // K31 E8M0: compressed routed-weight scales (DG_K31_WSF 1 = int16 E8M0 pairs, 2 = uint8 4-bit fields)
++    constexpr uint32_t kK31WSF = DG_K31_WSF;
++    DG_STATIC_ASSERT(kK31WSF <= 2, "Invalid DG_K31_WSF");
++    DG_STATIC_ASSERT(kK31WSF == 0 or not kHasShared, "Compressed weight scales: routed-only launches");
++    using k31_wsf_t = cute::conditional_t<kK31WSF == 2, uint8_t, uint16_t>;
++    constexpr uint32_t kK31WSFWords = SF_BLOCK_N * (ROUTED_STAGE_K / 64);
++    constexpr uint32_t kK31WSFTileBytes = SF_BLOCK_N * (BLOCK_K / 64) * (kK31WSF == 2 ? 1 : 2);
++    constexpr uint32_t kK31WSFRawOffset = kK31WSFWords * (kK31WSF == 2 ? 3 : 2);
+ 
+     // Send buffers
+     constexpr auto pull_layout = layout::Data(kNumBytesPerPull);
+@@ -382,6 +460,12 @@ sm100_nvfp4_mega_moe_impl(void* y,
+     constexpr uint32_t kTmemStartColOfSFB = kNumAccumTmemCols + kNumSFATmemCols;
+     DG_STATIC_ASSERT(32 <= kNumTmemCols and kNumTmemCols <= 512, "Invalid tensor memory columns");
+ 
++    if constexpr (kK31WSF != 0) {
++        uint32_t k31_dsm;
++        asm volatile("mov.u32 %0, %%dynamic_smem_size;" : "=r"(k31_dsm));
++        DG_DEVICE_ASSERT(sizeof(SharedStorage) <= k31_dsm);
++    }
++
+     // A cluster sync is essential for 2CTA tensor memory allocation
+     comm::cluster_sync_with_relaxed_arrive();
+ 
+@@ -406,8 +490,11 @@ sm100_nvfp4_mega_moe_impl(void* y,
+         if (cute::elect_one_sync()) {
+             #pragma unroll
+             for (uint32_t i = 0; i < kNumPipelineStages; ++ i) {
+-                // Arrive at 2 CTAs, A + B
+-                shared_storage.full_barriers[i].init(2 * 2);
++                // Arrive at 2 CTAs, A + B (K31 E8M0: the leader's also waits for the peer's SF expander)
++                shared_storage.full_barriers[i].init(kK31WSF == 0 or not is_leader_cta ? 2 * 2 : 2 * 2 + 1);
++#if DG_K31_WSF
++                shared_storage.k31_sf_full[i].init(1);
++#endif
+                 shared_storage.empty_barriers[i].init(1);
+             }
+             #pragma unroll
+@@ -1187,6 +1274,31 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                             shared_storage.full_barriers[stage_idx].arrive(0u);
+                         }
+                     } else {
++#if DG_K31_WSF
++                        // K31 E8M0: the compressed SF first, to this CTA's own SF barrier, at the top of the stage's SF
++                        // slot (expanded in place while the weight tiles stream); weights to the leader's barrier
++                        #pragma unroll
++                        for (uint32_t r = 0; r < kNumRoutedTilesPerStage; ++ r) {
++                            tma::copy<BLOCK_N, BLOCK_K / 64, 0, k31_wsf_t, false, kWeightCacheHint>(
++                                tensor_map_sfb_ptr, &shared_storage.k31_sf_full[stage_idx],
++                                reinterpret_cast<k31_wsf_t*>(reinterpret_cast<uint8_t*>(shared_storage.smem_sfb[stage_idx]) +
++                                                             kK31WSFRawOffset + r * kK31WSFTileBytes),
++                                sfb_n_idx, sfb_k_idx + r * (BLOCK_K / 64), 1);
++                        }
++                        shared_storage.k31_sf_full[stage_idx].arrive_and_expect_tx(kK31WSFTileBytes * kNumRoutedTilesPerStage);
++                        #pragma unroll
++                        for (uint32_t r = 0; r < kNumRoutedTilesPerStage; ++ r) {
++                            tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, weight_dtype_t, false, kWeightCacheHint>(
++                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx],
++                                reinterpret_cast<weight_dtype_t*>(reinterpret_cast<uint8_t*>(shared_storage.smem_b[stage_idx]) + r * kRoutedBBytes),
++                                k_idx + r * BLOCK_K, n_idx, 2);
++                        }
++                        if (is_leader_cta) {
++                            shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(kRoutedBBytes * 2 * kNumRoutedTilesPerStage);
++                        } else {
++                            shared_storage.full_barriers[stage_idx].arrive(0u);
++                        }
++#else
+                         #pragma unroll
+                         for (uint32_t r = 0; r < kNumRoutedTilesPerStage; ++ r) {
+                             tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, weight_dtype_t, false, kWeightCacheHint>(
+@@ -1204,6 +1316,7 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                         } else {
+                             shared_storage.full_barriers[stage_idx].arrive(0u);
+                         }
++#endif
+                     }
+                 }
+                 __syncwarp();
+@@ -1284,6 +1397,17 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                 #pragma unroll 2
+                 for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                     // Wait TMA load completion
++#if DG_K31_WSF
++                    // K31 E8M0: expand our own SF slot as soon as its compressed copy lands, then wait for the tiles
++                    // and the peer's expanded SF. The peer fenced its generic SF stores for its async proxy before
++                    // arriving, and the 2-CTA UTCCP reads each CTA's slot on that CTA: a CTA-scope wait suffices
++                    if (not task_info.is_shared()) {
++                        shared_storage.k31_sf_full[stage_idx].wait(phase);
++                        k31_wsf_expand<kK31WSF, kK31WSFWords>(shared_storage.smem_sfb[stage_idx], lane_idx);
++                        k31_fence_proxy_async_smem();
++                        __syncwarp();
++                    }
++#endif
+                     shared_storage.full_barriers[stage_idx].wait(phase);
+                     ptx::tcgen05_after_thread_sync();
+ 
+@@ -1393,9 +1517,30 @@ sm100_nvfp4_mega_moe_impl(void* y,
+         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
+ 
+         // Do mainloop by the leader CTA
+-        if (is_leader_cta)
++        if (is_leader_cta) {
+             // NOTES: NVFP4 weights are never localized, so the scheduler uses a single locality domain
+             scheduler.mainloop(num_tokens, nullptr);
++        }
++#if DG_K31_WSF
++        else {
++            // K31 E8M0: the peer CTA expands its compressed weight SF (same task / stage order as the B producer),
++            // then releases the stage to the leader's MMA. Routed-only launches (asserted), so every stage has SF.
++            task_info_t task_info;
++            while (scheduler.get_next_task(task_info)) {
++                const auto num_k_blocks = math::ceil_div(task_info.shape_k, ROUTED_STAGE_K);
++                for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
++                    shared_storage.k31_sf_full[stage_idx].wait(phase);
++                    k31_wsf_expand<kK31WSF, kK31WSFWords>(shared_storage.smem_sfb[stage_idx], lane_idx);
++                    k31_fence_proxy_async_smem();
++                    __syncwarp();
++                    // After the proxy fence, a plain remote arrive orders the expansion before the leader's UTCCP
++                    if (lane_idx == 0)
++                        shared_storage.full_barriers[stage_idx].arrive(0u);
++                    __syncwarp();
++                }
++            }
++        }
++#endif
+     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
+         // Adjust registers
+         cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();

@@ -1640,6 +1640,8 @@ package_data = {
         "models/inkling2/nvidia/ops/*.cu",
         # ZAYA1 gfx950 kernels, compiled at first use
         "models/zaya/amd/*.hip",
+        # Kimi K3 kernels, compiled at model load
+        "models/kimi_k3/nvidia/**/*.cu",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         # numa_utils.py execs NUMA-bound workers through this wrapper (default

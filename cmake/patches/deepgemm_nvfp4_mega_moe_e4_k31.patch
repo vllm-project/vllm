@@ -1,0 +1,93 @@
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -169,5 +169,58 @@
+         auto* dst = reinterpret_cast<uint4*>(sf) + c * 2;
+         dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
+         dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
++    }
++}
++
++// K31_EP48_E4_V1
++template <uint32_t kMode, uint32_t kNumWords>
++CUTLASS_DEVICE void k31_ep48_wsf_expand(uint32_t* sf, const uint32_t& lane_idx) {
++    DG_STATIC_ASSERT(kMode == 1 or kMode == 2, "Invalid compressed SF mode");
++    DG_STATIC_ASSERT(kNumWords % 256 == 0, "8 words per lane and chunk");
++    constexpr uint32_t kChunks = kNumWords / 256;
++    uint32_t in[kChunks][kMode == 1 ? 4 : 2];
++    #pragma unroll
++    for (uint32_t j = 0; j < kChunks; ++ j) {
++        const uint32_t c = lane_idx + 32 * j;
++        if constexpr (kMode == 1) {
++            const auto v = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(sf) + kNumWords * 2)[c];
++            in[j][0] = v.x, in[j][1] = v.y, in[j][2] = v.z, in[j][3] = v.w;
++        } else {
++            const auto* src = sf + kNumWords * 3 / 4 + 64 * j + lane_idx;
++            in[j][0] = src[0], in[j][1] = src[32];
++        }
++    }
++    __syncwarp();
++    #pragma unroll
++    for (uint32_t j = 0; j < kChunks; ++ j) {
++        const uint32_t c = lane_idx + 32 * j;
++        uint32_t o[8];
++        if constexpr (kMode == 1) {
++            #pragma unroll
++            for (uint32_t i = 0; i < 4; ++ i) {
++                // Bytes [a0, a1, b0, b1] (two rows a, b; E8M0 codes 120..135) -> E4M3 bytes (code - 120) << 3
++                const uint32_t t = (in[j][i] - 0x78787878u) << 3;
++                o[2 * i] = __byte_perm(t, 0u, 0x1100);
++                o[2 * i + 1] = __byte_perm(t, 0u, 0x3322);
++            }
++        } else {
++            #pragma unroll
++            for (uint32_t i = 0; i < 2; ++ i) {
++                const uint32_t lo = (in[j][i] & 0x0f0f0f0fu) << 3, hi = ((in[j][i] >> 4) & 0x0f0f0f0fu) << 3;
++                o[4 * i] = __byte_perm(lo, hi, 0x4400);
++                o[4 * i + 1] = __byte_perm(lo, hi, 0x5511);
++                o[4 * i + 2] = __byte_perm(lo, hi, 0x6622);
++                o[4 * i + 3] = __byte_perm(lo, hi, 0x7733);
++            }
++        }
++        if constexpr (kMode == 2) {
++            auto* dst = reinterpret_cast<uint4*>(sf) + 64 * j + lane_idx;
++            dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
++            dst[32] = make_uint4(o[4], o[5], o[6], o[7]);
++        } else {
++            auto* dst = reinterpret_cast<uint4*>(sf) + c * 2;
++            dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
++            dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
++        }
+     }
+ }
+@@ -1482,7 +1535,14 @@
+                     // arriving, and the 2-CTA UTCCP reads each CTA's slot on that CTA: a CTA-scope wait suffices
+                     if (not task_info.is_shared()) {
+                         shared_storage.k31_sf_full[stage_idx].wait(phase);
+-                        k31_wsf_expand<kK31WSF, kK31WSFWords>(shared_storage.smem_sfb[stage_idx], lane_idx);
++                        if constexpr (kK31WSF == 2 and kNumRanks == 48 and kNumSMs == 152 and
++                                      kNumExperts == 912 and kNumTopk == 16 and kHidden == 3584 and
++                                      kIntermediateHidden == 3072 and kDecodeShaped and not kHasShared and
++                                      not kUseXScales and BLOCK_M == 128 and BLOCK_N == 128 and BLOCK_K == 128) {
++                            k31_ep48_wsf_expand<kK31WSF, kK31WSFWords>(shared_storage.smem_sfb[stage_idx], lane_idx);
++                        } else {
++                            k31_wsf_expand<kK31WSF, kK31WSFWords>(shared_storage.smem_sfb[stage_idx], lane_idx);
++                        }
+                         k31_fence_proxy_async_smem();
+                         __syncwarp();
+                     }
+@@ -1609,7 +1669,14 @@
+                 const auto num_k_blocks = math::ceil_div(task_info.shape_k, ROUTED_STAGE_K);
+                 for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                     shared_storage.k31_sf_full[stage_idx].wait(phase);
+-                    k31_wsf_expand<kK31WSF, kK31WSFWords>(shared_storage.smem_sfb[stage_idx], lane_idx);
++                    if constexpr (kK31WSF == 2 and kNumRanks == 48 and kNumSMs == 152 and
++                                  kNumExperts == 912 and kNumTopk == 16 and kHidden == 3584 and
++                                  kIntermediateHidden == 3072 and kDecodeShaped and not kHasShared and
++                                  not kUseXScales and BLOCK_M == 128 and BLOCK_N == 128 and BLOCK_K == 128) {
++                        k31_ep48_wsf_expand<kK31WSF, kK31WSFWords>(shared_storage.smem_sfb[stage_idx], lane_idx);
++                    } else {
++                        k31_wsf_expand<kK31WSF, kK31WSFWords>(shared_storage.smem_sfb[stage_idx], lane_idx);
++                    }
+                     k31_fence_proxy_async_smem();
+                     __syncwarp();
+                     // After the proxy fence, a plain remote arrive orders the expansion before the leader's UTCCP

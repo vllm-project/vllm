@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterator
+from contextvars import ContextVar
 from types import MethodType
 from typing import TYPE_CHECKING
 from weakref import WeakMethod
@@ -539,6 +540,10 @@ def _use_k3_situ_aiter(moe: FusedMoEConfig) -> bool:
     )
 
 
+# Optional model-local factory for the two scale tensors, construction only.
+scale_factory: ContextVar = ContextVar("mxfp4_scale_factory", default=None)
+
+
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     """MXFP4 MoE quantization method."""
 
@@ -714,8 +719,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w13_weight, extra_weight_attrs)
         set_weight_attrs(w13_weight, {"weight_loader": weight_loader})
 
+        factory = scale_factory.get()
+        scale_zeros = (
+            torch.zeros if factory is None else factory(self, w13_weight.device)
+        )
         w13_weight_scale = torch.nn.Parameter(
-            torch.zeros(
+            scale_zeros(
                 num_experts,
                 self.moe.w13_num_shards * intermediate_size_per_partition,
                 hidden_size // mxfp4_block,
@@ -743,7 +752,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_weight, {"weight_loader": weight_loader})
 
         w2_weight_scale = torch.nn.Parameter(
-            torch.zeros(
+            scale_zeros(
                 num_experts,
                 hidden_size,
                 intermediate_size_per_partition // mxfp4_block,

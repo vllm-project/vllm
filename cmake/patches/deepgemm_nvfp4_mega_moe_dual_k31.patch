@@ -1,0 +1,67 @@
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -244,6 +244,10 @@
+         config.compact_dispatch ? "true" : "false",
+         config.batched_sf_pulls ? "true" : "false",
+         config.decode_shaped ? "true" : "false");
++    // K3.1 routed EP48 uses per-expert scales. The scalar only selects a JIT variant.
++    if (k31_wsf == 2 and num_ranks == 48 and num_shared_experts == 0 and
++        not use_x_scales and l2_activation_scale == 37632.5f)
++        code = "#define DG_K31_EP48_DUAL 1\n" + code;
+     if (k31_k9) {
+         const std::string default_header = "<deep_gemm/impls/sm100_nvfp4_mega_moe.cuh>";
+         const auto pos = code.find(default_header);
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -1776,7 +1776,7 @@
+         // Ensure the epilogue barrier cannot run with the pull barrier
+         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+
+-#if defined(DG_K31_EP48_PREFETCH)
++#if defined(DG_K31_EP48_PREFETCH) || defined(DG_K31_EP48_DUAL)
+ #if DG_K31_WSF == 2
+         // EP48 prefetch. The local rendezvous has already released dispatch.
+         // The epilogue has no accumulator yet. Issue FC1 hints only, with
+@@ -1786,11 +1786,19 @@
+             kHidden == 3584 and kIntermediateHidden == 3072 and BLOCK_M == 128 and BLOCK_N == 128 and BLOCK_K == 128 and
+             kNumDispatchThreads == 128 and kNumNonEpilogueThreads == 128 and kNumEpilogueThreads == 256;
+         if constexpr (ep48_prefetch_shape) {
+-            if (k31_is_px and k31_is_fold and num_tokens >= 8 and num_tokens <= 16 and epilogue_warp_idx < 4 and
+-                l2_activation_scale == 37630.5f and lane_idx == 0) {
++#if defined(DG_K31_EP48_DUAL)
++            constexpr uint32_t count = 2u;
++            constexpr uint32_t min_tokens = 4;
++            constexpr float selector = 37632.5f;
++#else
++            constexpr uint32_t count = 1u;
++            constexpr uint32_t min_tokens = 8;
++            constexpr float selector = 37630.5f;
++#endif
++            if (k31_is_px and k31_is_fold and num_tokens >= min_tokens and num_tokens <= 16 and epilogue_warp_idx < 4 and
++                l2_activation_scale == selector and lane_idx == 0) {
+                 constexpr uint32_t nx = kHidden / BLOCK_K;
+                 constexpr uint32_t ny = 2 * kIntermediateHidden / BLOCK_N;
+-                const uint32_t count = 1u;
+                 #pragma unroll 1
+                 for (uint32_t tile = sm_idx * 4 + epilogue_warp_idx; tile < count * nx * ny; tile += 4 * kNumSMs) {
+                     const uint32_t x = ((tile / ny) % nx) * BLOCK_K;
+@@ -1942,8 +1950,19 @@
+                 ptx::tcgen05_before_thread_sync();
+                 shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
+
++#if defined(DG_K31_EP48_DUAL) && DG_K31_WSF == 2
++                // Generation zero has no previous FC2 consumer. Preserve the
++                // original wait on every physical-slot reuse, as for FC1 input.
++                constexpr bool kFirstUseShape = kNumRanks == 48 and kNumExperts == 912 and
++                    kNumTopk == 16 and kHidden == 3584 and kIntermediateHidden == 3072 and
++                    BLOCK_M == 128 and BLOCK_N == 128 and BLOCK_K == 128 and
++                    not kHasShared and kDecodeShaped;
++                if (not task_info.is_shared() and
++                    (pool_block_idx >= kNumRingBlocks or not (kFirstUseShape))) {
++#else
+                 if (not task_info.is_shared()) {
+                     // Wait L2 block empty
++#endif
+                     const auto l2_empty_ptr = workspace.get_l2_empty_count_ptr(ring_block_idx);
+                     const auto num_expected_blocks = (L2_SHAPE_N / BLOCK_N) * (pool_block_idx / kNumRingBlocks);
+                     while (ptx::ld_acq(l2_empty_ptr) != num_expected_blocks);

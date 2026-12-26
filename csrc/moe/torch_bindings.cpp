@@ -154,6 +154,9 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "shuffle_rows(Tensor input_tensor, Tensor dst2src_map, Tensor! "
       "output_tensor) -> ()");
 
+  m.def("k31_packed_topk(Tensor logits, Tensor bias) -> (Tensor, Tensor)");
+  m.def("k31_packed_topk_16(Tensor logits, Tensor bias) -> (Tensor, Tensor)");
+
   // Apply grouped topk routing to select experts.
   m.def(
       "grouped_topk(Tensor scores, int n_group, int "
@@ -186,6 +189,8 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
   m.impl("lut_b_moe_gemm", TORCH_BOX(&lut_b_moe_gemm));
   #endif
   m.impl("shuffle_rows", TORCH_BOX(&shuffle_rows));
+  m.impl("k31_packed_topk", TORCH_BOX(&k31_packed_topk));
+  m.impl("k31_packed_topk_16", TORCH_BOX(&k31_packed_topk));
   m.impl("grouped_topk", TORCH_BOX(&grouped_topk));
 #endif
 }

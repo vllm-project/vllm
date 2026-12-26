@@ -1,0 +1,120 @@
+--- a/deep_gemm/mega/nvfp4.py
++++ b/deep_gemm/mega/nvfp4.py
+@@ -149,3 +149,7 @@
+         activation_alpha, activation_beta,
+         l1_alpha, l2_alpha, l2_activation_scale, use_x_scales, activation
+     )
++
++
++# The coupled C++ op validates the extended tensor before entering the JIT.
++nvfp4_mega_moe.k31_fold_norm = True
+--- a/csrc/apis/nvfp4_mega_moe.hpp
++++ b/csrc/apis/nvfp4_mega_moe.hpp
+@@ -327,10 +327,16 @@
+     DG_HOST_ASSERT(y.dim() == 2 and y.size(1) == hidden);
+     DG_HOST_ASSERT(y.scalar_type() == torch::headeronly::ScalarType::BFloat16 and y.is_contiguous() and y.device().type() == torch::headeronly::kCUDA);
+     DG_HOST_ASSERT(hidden % 128 == 0 and intermediate_hidden % 128 == 0);
++    // Only the second scale tensor may carry the EP48 fold payload.
++    bool first_scale = true;
+     for (const auto& alpha: {l1_alpha_opt, l2_alpha_opt}) {
++        const bool fold_payload = !first_scale && num_experts_per_rank == 19 &&
++            l2_activation_scale == 37633.5f && (num_tokens == 9 || num_tokens == 10);
++        first_scale = false;
+         if (alpha.has_value()) {
+             DG_HOST_ASSERT(alpha->scalar_type() == torch::headeronly::ScalarType::Float and alpha->is_contiguous());
+-            DG_HOST_ASSERT(alpha->dim() == 1 and alpha->numel() == num_experts_per_rank);
++            DG_HOST_ASSERT(alpha->dim() == 1 and (alpha->numel() == num_experts_per_rank ||
++                (fold_payload && alpha->numel() == 468)));
+             DG_HOST_ASSERT(alpha->device() == y.device());
+         }
+     }
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -244,6 +244,16 @@
+         config.compact_dispatch ? "true" : "false",
+         config.batched_sf_pulls ? "true" : "false",
+         config.decode_shaped ? "true" : "false");
++    if (l2_alpha.has_value() && l2_alpha->numel() != num_experts_per_rank) {
++        DG_HOST_ASSERT(l2_alpha->numel() == 468 && num_experts_per_rank == 19 &&
++                       l2_activation_scale == 37633.5f && !use_x_scales && fast_math &&
++                       k31_wsf == 2 && num_ranks == 48 && num_shared_experts == 0 &&
++                       hidden == 3584 && intermediate_hidden == 3072 && num_topk == 16 &&
++                       (num_tokens == 9 || num_tokens == 10) && !k31_k9 &&
++                       deep_jit::get_env<int>("DG_K31_M1_WIDE") != 0);
++        code = "#define DG_K31_FOLD_NORM 1\n" + code +
++               "\n#ifndef DG_K31_FOLD_NORM_SUPPORTED\n#error Missing K31 fold normalization\n#endif\n";
++    }
+     // K3.1 routed EP48 uses per-expert scales. The scalar only selects a JIT variant.
+     if (k31_wsf == 2 and num_ranks == 48 and num_shared_experts == 0 and
+         not use_x_scales and l2_activation_scale == 37632.5f)
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -2624,6 +2624,7 @@
+                         ptx::st_shared(combine_store_buffer + j * 32 + lane_idx, casted.x, casted.y, casted.z, casted.w);
+                 }
+                 __syncwarp();
++#ifndef DG_K31_FOLD_NORM
+                 if (cute::elect_one_sync()) {
+                     cute::tma_store_fence();
+                     ptx::tma_store_1d(
+@@ -2632,6 +2633,7 @@
+                     cute::tma_store_arrive();
+                 }
+                 __syncwarp();
++#endif
+                 // The row's slice sum of squares (butterfly: every lane ends with the same sum) to the 8 group ranks,
+                 // value and epoch tag in one 64-bit word, so readers need no flag (k31_predispatch.fold_sumsq)
+                 #pragma unroll
+@@ -2643,6 +2645,52 @@
+                                         (static_cast<uint64_t>(static_cast<uint32_t>(k31_epoch)) << 32) |
+                                             static_cast<uint64_t>(__float_as_uint(k31_sq)));
+                 }
++#ifdef DG_K31_FOLD_NORM
++#define DG_K31_FOLD_NORM_SUPPORTED 1
++                // One warp per row. Publish our tagged sum before polling the group.
++                // The scale buffer contains 19 alphas, epsilon and 448 FP32 weights.
++                static_assert(kNumSMs == 152 && kNumRanks == 48 && kK31FoldTP == 8 &&
++                              kHidden == 3584 && kNumExperts == 912 && kSliceUint4 == 56);
++                if (!k31_publish || num_rows > 128 || l2_alpha == nullptr) asm volatile("trap;");
++                __syncwarp();
++                const auto payloads = reinterpret_cast<const volatile uint64_t*>(k31_words + row * 8);
++                float total;
++                const auto expected_tag = static_cast<uint32_t>(k31_epoch);
++                const float epsilon = l2_alpha[19];
++                const auto gamma = reinterpret_cast<const float4*>(l2_alpha + 20);
++                float4 w[4];
++                #pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    if (i*32+lane_idx < 112) w[i] = gamma[i*32+lane_idx];
++                }
++                uint64_t word;
++                do {
++                    word = payloads[lane_idx & 7];
++                } while (!__all_sync(0xffffffffu, static_cast<uint32_t>(word >> 32) == expected_tag));
++                const float part = __uint_as_float(static_cast<uint32_t>(word));
++                total = __shfl_sync(0xffffffffu, part, 0);
++                #pragma unroll
++                for (int r = 1; r < 8; ++r)
++                    total = __fadd_rn(total, __shfl_sync(0xffffffffu, part, r));
++                const float inv = rsqrtf(__fadd_rn(__fdiv_rn(total, 3584.f), epsilon));
++                auto normalized_row = reinterpret_cast<uint4*>(y) + row * 56;
++                #pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    const int offset = 32*i + lane_idx;
++                    if (offset < 112) {
++                        auto v = reinterpret_cast<const uint2*>(combine_store_buffer)[offset];
++                        const auto a = reinterpret_cast<const nv_bfloat16*>(&v);
++                        const auto g = reinterpret_cast<const float*>(&w[i]);
++                        uint2 res;
++                        #pragma unroll
++                        for (int q = 0; q < 4; ++q) {
++                            const float scaled = __fmul_rn(__bfloat162float(a[q]), inv);
++                            reinterpret_cast<nv_bfloat16*>(&res)[q] = __float2bfloat16_rn(__fmul_rn(scaled, g[q]));
++                        }
++                        reinterpret_cast<uint2*>(normalized_row)[offset] = res;
++                    }
++                }
++#endif
+             }
+         } else if (num_tokens >= 256u) {   // TMA ring combine from 256 tokens
+         for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx; token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumSMs * kNumEpilogueWarps) {

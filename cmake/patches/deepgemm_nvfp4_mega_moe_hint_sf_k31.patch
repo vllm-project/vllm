@@ -1,0 +1,26 @@
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -248,6 +248,9 @@
+     if (k31_wsf == 2 and num_ranks == 48 and num_shared_experts == 0 and
+         not use_x_scales and l2_activation_scale == 37632.5f)
+         code = "#define DG_K31_EP48_DUAL 1\n" + code;
++    if (k31_wsf == 2 and num_ranks == 48 and num_shared_experts == 0 and
++        not use_x_scales and l2_activation_scale == 37633.5f)
++        code = "#define DG_K31_EP48_PEER_SF 1\n#define DG_K31_EP48_PREFETCH 1\n" + code;
+     if (k31_k9) {
+         const std::string default_header = "<deep_gemm/impls/sm100_nvfp4_mega_moe.cuh>";
+         const auto pos = code.find(default_header);
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -1793,7 +1793,11 @@
+ #else
+             constexpr uint32_t count = 1u;
+             constexpr uint32_t min_tokens = 8;
++#if defined(DG_K31_EP48_PEER_SF)
++            constexpr float selector = 37633.5f;
++#else
+             constexpr float selector = 37630.5f;
++#endif
+ #endif
+             if (k31_is_px and k31_is_fold and num_tokens >= min_tokens and num_tokens <= 16 and epilogue_warp_idx < 4 and
+                 l2_activation_scale == selector and lane_idx == 0) {

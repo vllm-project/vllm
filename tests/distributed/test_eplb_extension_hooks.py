@@ -10,6 +10,7 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -30,6 +31,7 @@ from vllm.distributed.eplb.async_worker import (
 )
 from vllm.distributed.eplb.eplb_communicator import TorchDistGlooStagedEplbCommunicator
 from vllm.distributed.eplb.eplb_state import (
+    EplbLayerState,
     EplbModelState,
     EplbState,
     EplbStats,
@@ -209,6 +211,7 @@ class _ExpertModel(torch.nn.Module):
         )
         self.expert_weights = [[self.weight]]
         self.num_moe_layers = 1
+        self.moe_layers = [SimpleNamespace(eplb_state=EplbLayerState())]
         self.num_logical_experts = 4
         self.num_physical_experts = 4
         self.num_expert_groups = 1
@@ -319,6 +322,8 @@ def test_async_commit_updates_maps_before_buffer_acknowledgement(
     model_state.fail_commit = fail_commit
     target = torch.tensor([[1, 0, 3, 2]])
     original = model_state.model.weight.detach().clone()
+    changed_rows: list[int] = []
+    model_state.model.moe_layers[0].eplb_state.on_commit = changed_rows.extend
     metadata = transfer_layer(
         old_layer_indices=model_state.physical_to_logical_map[0],
         new_layer_indices=target[0],
@@ -341,10 +346,12 @@ def test_async_commit_updates_maps_before_buffer_acknowledgement(
     torch.testing.assert_close(model_state.physical_to_logical_map, target)
     if fail_commit:
         assert model_state.committed_layers == []
+        assert changed_rows == []
         assert model_state.pending_result is result
         assert not result.consumed_event._recorded.is_set()
     else:
         assert model_state.committed_layers == [0]
+        assert changed_rows == [0, 1, 2, 3]
         torch.testing.assert_close(model_state.committed_maps[0], target)
         assert model_state.pending_result is None
         assert result.consumed_event._recorded.is_set()

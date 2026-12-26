@@ -1,0 +1,104 @@
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -262,4 +262,9 @@
+     if (deep_jit::get_env<int>("DG_K31_M1_WIDE") != 0)
+         code = "#define DG_K31_M1_WIDE 1 // K31_PX_TWO_WARP K31_EP48_FOLD_V1\n" + code;
++    // EP48 routes with static scales use the otherwise unused scalar
++    // to select a separate JIT key for paired scale expansion.
++    if (k31_wsf == 2 and num_ranks == 48 and num_shared_experts == 0 and
++        not use_x_scales and l2_activation_scale == 37631.5f)
++        code = "#define DG_K31_EP48_PEER_SF 1\n" + code;
+     const auto kernel = jit->compile("sm100_nvfp4_mega_moe", code);
+
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -506,4 +506,14 @@
+     // K31 E8M0: compressed routed-weight scales (DG_K31_WSF 1 = int16 E8M0 pairs, 2 = uint8 4-bit fields)
+     constexpr uint32_t kK31WSF = DG_K31_WSF;
++#if defined(DG_K31_EP48_PEER_SF) && DG_K31_WSF == 2
++
++    // Move scheduling to the peer CTA so both CTAs can expand scales.
++    constexpr bool peer_sf_shape = kCompactDispatch and kDecodeShaped and not kHasShared and not kUseXScales and
++        kNumRanks == 48 and kNumSMs == 152 and kNumExperts == 912 and kNumTopk == 16 and kK31FoldTP == 8 and
++        kHidden == 3584 and kIntermediateHidden == 3072 and BLOCK_M == 128 and BLOCK_N == 128 and BLOCK_K == 128 and
++        kNumDispatchThreads == 128 and kNumNonEpilogueThreads == 128 and kNumEpilogueThreads == 256;
++    constexpr bool peer_sf = peer_sf_shape;
++
++#endif
+     DG_STATIC_ASSERT(kK31WSF <= 2, "Invalid DG_K31_WSF");
+     DG_STATIC_ASSERT(kK31WSF == 0 or not kHasShared, "Compressed weight scales: routed-only launches");
+@@ -562,5 +572,9 @@
+             for (uint32_t i = 0; i < kNumPipelineStages; ++ i) {
+                 // Arrive at 2 CTAs, A + B (K31 E8M0: the leader's also waits for the peer's SF expander)
++#if defined(DG_K31_EP48_PEER_SF) && DG_K31_WSF == 2
++                shared_storage.full_barriers[i].init(kK31WSF == 0 or not is_leader_cta ? 2 * 2 : 2 * 2 + 1 + uint32_t(peer_sf));
++#else
+                 shared_storage.full_barriers[i].init(kK31WSF == 0 or not is_leader_cta ? 2 * 2 : 2 * 2 + 1);
++#endif
+ #if DG_K31_WSF
+                 shared_storage.k31_sf_full[i].init(1);
+@@ -619,4 +633,8 @@
+     }
+
++#if defined(DG_K31_EP48_PEER_SF) && DG_K31_WSF == 2
++    if (peer_sf and not (k31_is_fold and k31_is_px))
++        DG_DEVICE_ASSERT(false and "EP48 peer scales requires folded PX");
++#endif
+     // Task scheduler
+     auto scheduler = sched::MegaMoEScheduler<
+@@ -1455,5 +1473,9 @@
+             }
+         }
++#if defined(DG_K31_EP48_PEER_SF) && DG_K31_WSF == 2
++    } else if (warp_idx == kNumDispatchWarps + 2 and (is_leader_cta or not peer_sf)) {
++#else
+     } else if (warp_idx == kNumDispatchWarps + 2) {
++#endif
+         // Adjust registers
+         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
+@@ -1534,5 +1556,9 @@
+                     // and the peer's expanded SF. The peer fenced its generic SF stores for its async proxy before
+                     // arriving, and the 2-CTA UTCCP reads each CTA's slot on that CTA: a CTA-scope wait suffices
++#if defined(DG_K31_EP48_PEER_SF) && DG_K31_WSF == 2
++                    if (not peer_sf and not task_info.is_shared()) {
++#else
+                     if (not task_info.is_shared()) {
++#endif
+                         shared_storage.k31_sf_full[stage_idx].wait(phase);
+                         if constexpr (kK31WSF == 2 and kNumRanks == 48 and kNumSMs == 152 and
+@@ -1652,10 +1678,19 @@
+             }
+         }
++#if defined(DG_K31_EP48_PEER_SF) && DG_K31_WSF == 2
++    } else if (warp_idx <= kNumDispatchWarps + 3) {
++#else
+     } else if (warp_idx == kNumDispatchWarps + 3) {
++#endif
+         // Adjust registers
+         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
+
++#if defined(DG_K31_EP48_PEER_SF) && DG_K31_WSF == 2
++        // Peer warp 6 schedules. Warp 7 in each CTA expands local scale factors.
++        if (peer_sf ? warp_idx == kNumDispatchWarps + 2 : is_leader_cta) {
++#else
+         // Do mainloop by the leader CTA
+         if (is_leader_cta) {
++#endif
+             // NOTES: NVFP4 weights are never localized, so the scheduler uses a single locality domain
+             scheduler.mainloop(num_tokens, nullptr);
+@@ -1779,5 +1814,15 @@
+
+             // Now we can release the task
++#if defined(DG_K31_EP48_PEER_SF) && DG_K31_WSF == 2
++            if (peer_sf) {
++                // Non-ping-pong scheduler, two task slots, credits return to CTA 1.
++                ptx::fence_acq_rel_cta();
++                shared_storage.task_info_empty_barriers[scheduler.sched_stage_idx ^ 1].arrive(1u);
++            } else {
++                scheduler.release_task_info();
++            }
++#else
+             scheduler.release_task_info();
++#endif
+
+             // Compute offsets

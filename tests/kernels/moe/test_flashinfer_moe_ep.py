@@ -1404,5 +1404,6 @@ def _adapter_moe(backend: str, geometry: Geometry) -> SimpleNamespace:
         intermediate_size=geometry.intermediate_size,
         max_num_tokens=MAX_TOKENS_PER_RANK,
         swiglu_limit=10.0,
+        activation=MoEActivation.SILU,
         routing_method=_routing_method(backend),
     )

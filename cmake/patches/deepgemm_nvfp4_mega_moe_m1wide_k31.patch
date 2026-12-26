@@ -1,0 +1,180 @@
+Pre-dispatch (M1) above 32 EP ranks for DeepGEMM's SM100 NVFP4 Mega MoE kernel (opt-in
+DG_K31_M1_WIDE=1, which vLLM sets from K31_M1_WIDE=1), on top of
+deepgemm_nvfp4_mega_moe_k9_k31.patch. Applied by cmake/external_projects/deepgemm.cmake to the
+pinned DeepGEMM checkout, after the K9 patch, only when VLLM_K31_NVFP4_SITU_PATCH is ON.
+
+Brings "K2 set 1" (the served DEP48 header) into the default header, every
+change it made for more than 32 ranks:
+- compact dispatch at every rank count (lane loops over ceil(ranks / 32) source ranks for the
+  per-rank counts); the pre-dispatch kernel writes only what the compact path reads,
+- the pre-dispatched word is read at every width (was forced to 0 above 32 ranks, so a
+  pre-dispatched launch above 32 ran the count exchange and the before-pull barrier a second
+  time: the W12-4 DEP48 hang, grid sync 76 / 152 SMs),
+- 64-bit ready-mask words (ranks 0-63 / 64-127) for the per-warp M1 readiness acquires,
+- ready words below the epoch word, at most 126 ranks (static assert),
+- staged (PX) launches, whose input-ready wait is one lane per rank, assert at <= 32 ranks.
+The K9 prefill header already has all of these (it is that header).
+
+Every header change sits in `#if DG_K31_M1_WIDE ... #else <original> #endif`; the host emits
+`#define DG_K31_M1_WIDE 1` only with the env knob, so without it the generated source and the
+preprocessed header are token-identical to before, and `#line` directives after every added block keep
+each original line's __LINE__ (device asserts embed it), so the SASS is unchanged. With it, the
+code differs only at kNumRanks > 32 in behaviour (at <= 32 the 64-bit mask words and the
+one-iteration rank loop are equivalent). Outputs: compact vs non-compact dispatch assign the
+same slots (bitwise).
+
+diff --git a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+index d0f5fb7..eea7c76 100644
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -250,6 +250,12 @@ static void __instantiate_kernel() {{
+         DG_HOST_ASSERT(pos != std::string::npos);
+         code.replace(pos, default_header.size(), "<deep_gemm/impls/sm100_nvfp4_mega_moe_k9.cuh>");
+     }
++    // K31 M1 wide (opt-in DG_K31_M1_WIDE=1, which vLLM sets from K31_M1_WIDE=1): the default header's pre-dispatch
++    // (M1) path above 32 EP ranks (K2 set 1: compact dispatch at every rank count, 64-bit ready mask words, the
++    // pre-dispatched word read at every width). Without the knob the generated source is exactly as before; at
++    // <= 32 ranks the header compiles the same code with or without it.
++    if (deep_jit::get_env<int>("DG_K31_M1_WIDE") != 0)
++        code = "#define DG_K31_M1_WIDE 1\n" + code;
+     const auto kernel = jit->compile("sm100_nvfp4_mega_moe", code);
+ 
+     // Launch
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+index 69df0d2..a2bdbd0 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -6,8 +6,15 @@
+ // Modified by NVIDIA: decode-sized launches use the compact count exchange at every local expert count (up to 32
+ // ranks), an arrive-only end-of-launch barrier, a per-chunk combine below 256 tokens, multicast token scale factors,
+ // L1-first task claims up to BLOCK_M 128 and a shorter SiTU / NVFP4 quantization epilogue (bitwise-identical outputs).
++// Modified by NVIDIA: an optional pre-dispatched launch above 32 EP ranks (DG_K31_M1_WIDE, K2 set 1).
++#line 9
+ #pragma once
+ #define K2_LAZY_END_BARRIER 1
++// K31 M1 wide (opt-in): the host defines DG_K31_M1_WIDE 1 (env DG_K31_M1_WIDE=1); 0 = the code as before
++#ifndef DG_K31_M1_WIDE
++#define DG_K31_M1_WIDE 0
++#endif
++#line 11
+ 
+ #include <cstdint>
+ #include <cuda_fp4.h>
+@@ -263,7 +270,16 @@ sm100_nvfp4_mega_moe_impl(void* y,
+     //     (evict-first loads), and small tiles claim all L1 tasks before L2 tasks
+     // Compact dispatch (one source rank per lane) at every local expert count: the count exchange skips zero-count
+     // atomics and remote count sums, and each lane sums the receive counts of its local experts from shared memory
++#if DG_K31_M1_WIDE
++    // K31 M1 wide (K2 set 1): above 32 ranks too, each lane holding ceil(ranks / 32) source ranks; the pre-dispatch
++    // kernel writes exactly what the compact path reads ([source rank][local expert] counts + tagged totals)
++    constexpr bool kK31M1Wide = kNumRanks > 32;
++    constexpr bool kCompactDispatch = true;
++#else
++#line 266
+     constexpr bool kCompactDispatch = kNumRanks <= 32;
++#endif
++#line 267
+     constexpr uint32_t kNumLocalExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u);
+ 
+     // Thread indices
+@@ -525,9 +541,19 @@ sm100_nvfp4_mega_moe_impl(void* y,
+ 
+     // Pre-dispatch (M1): pre-dispatched launch (see k31_mega_predispatch); every SM reads the word before any grid sync
+     // (one ready-mask bit per rank: never above 32 ranks, where the host does not enable it)
++#if DG_K31_M1_WIDE
++    // K31 M1 wide: one ready word per source rank below the epoch word, two 64-bit ready-mask words per warp
++    DG_STATIC_ASSERT(kNumExperts <= kK31XReadyBaseIdx and kK31XReadyBaseIdx + kNumRanks <= kK31EpochWordIdx and
++                     kNumRanks <= 126, "M1 spare words or ready mask");
++    const uint64_t k31_pre_word = *reinterpret_cast<volatile uint64_t*>(
++        workspace.signals->expert_send_count + kK31PreWordIdx);
++#else
++#line 528
+     DG_STATIC_ASSERT(kNumExperts <= kK31XReadyBaseIdx, "M1 spare words");
+     const uint64_t k31_pre_word = kNumRanks > 32 ? 0 : *reinterpret_cast<volatile uint64_t*>(
+         workspace.signals->expert_send_count + kK31PreWordIdx);
++#endif
++#line 531
+     const bool k31_is_pre = (k31_pre_word & kK31PreBit) != 0;
+     const uint64_t k31_epoch = k31_pre_word & (kK31PxBit - 1);
+     const bool k31_is_fold = k31_is_pre and (k31_pre_word & kK31FoldBit) != 0;
+@@ -751,7 +777,15 @@ sm100_nvfp4_mega_moe_impl(void* y,
+         if constexpr (not kCompactDispatch) {
+             if (k31_is_px)
+                 DG_DEVICE_ASSERT(false and "K31 PX launch needs the compact dispatch");
++#if DG_K31_M1_WIDE
+         } else if (k31_is_px) {
++            if constexpr (kK31M1Wide)
++                DG_DEVICE_ASSERT(false and "K31 PX launch above 32 ranks");
++#else
++#line 754
++        } else if (k31_is_px) {
++#endif
++#line 755
+             if (warp_idx == 0) {
+                 if (lane_idx < kNumRanks) {
+                     const auto k31_ready_ptr = workspace.signals->expert_send_count + kK31XReadyBaseIdx + lane_idx;
+@@ -804,7 +838,13 @@ sm100_nvfp4_mega_moe_impl(void* y,
+         }
+ 
+         constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
++#if DG_K31_M1_WIDE
++        uint64_t k31_ready_mask_lo = 0, k31_ready_mask_hi = 0;  // Pre-dispatch (M1): peers acquired (ranks 0-63 / 64-127)
++#else
++#line 807
+         uint32_t k31_ready_mask = 0;  // Pre-dispatch (M1): peers whose inputs this warp has acquired
++#endif
++#line 808
+         uint32_t k31_fold_group_mask = 0;  // Fold: TP groups whose 8 slice owners this warp has acquired
+         for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; ; token_idx += kNumGlobalWarps) {
+             // Advance expert until within the range
+@@ -829,8 +869,19 @@ sm100_nvfp4_mega_moe_impl(void* y,
+             if (old_expert_idx != current_expert_idx) {
+                 old_expert_idx = current_expert_idx;
+                 if constexpr (kCompactDispatch) {
++#if DG_K31_M1_WIDE
++                    #pragma unroll
++                    for (uint32_t i = 0; i < kNumRanksPerLane; ++ i) {
++                        const uint32_t j = i * 32 + lane_idx;
++                        stored_rank_count[i] = j < kNumRanks ?
++                            shared_storage.expert_token_count[j * kNumExpertsPerRank + current_expert_idx] : 0u;
++                    }
++#else
++#line 832
+                     stored_rank_count[0] = lane_idx < kNumRanks ?
+                         shared_storage.expert_token_count[lane_idx * kNumExpertsPerRank + current_expert_idx] : 0u;
++#endif
++#line 834
+                 } else {
+                     #pragma unroll
+                     for (uint32_t i = 0; i < kNumRanksPerLane; ++ i) {
+@@ -929,13 +980,30 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                     __syncwarp();
+                     k31_fold_group_mask |= group_bit;
+                 }
++#if DG_K31_M1_WIDE
++            } else if (k31_is_pre and not k31_is_px and
++                       not ((((current_rank_in_expert_idx >= 64u) ? k31_ready_mask_hi : k31_ready_mask_lo) >>
++                             (current_rank_in_expert_idx & 63u)) & 1ull)) {
++#else
++#line 932
+             } else if (k31_is_pre and not k31_is_px and not ((k31_ready_mask >> current_rank_in_expert_idx) & 1u)) {
++#endif
++#line 933
+                 // Pre-dispatch (M1): every lane acquires the source rank's readiness before its remote loads
+                 const auto k31_ready_ptr = workspace.signals->expert_send_count + kK31XReadyBaseIdx + current_rank_in_expert_idx;
+                 comm::wait_until([&]() { return ptx::ld_acq_sys(k31_ready_ptr) >= k31_epoch; }, [&]() {
+                     printf("K31 M1 input-ready timeout: rank=%u, peer=%u\n", sym_buffer.rank_idx, current_rank_in_expert_idx);
+                 });
++#if DG_K31_M1_WIDE
++                if (current_rank_in_expert_idx >= 64u)
++                    k31_ready_mask_hi |= 1ull << (current_rank_in_expert_idx & 63u);
++                else
++                    k31_ready_mask_lo |= 1ull << (current_rank_in_expert_idx & 63u);
++#else
++#line 938
+                 k31_ready_mask |= 1u << current_rank_in_expert_idx;
++#endif
++#line 939
+             }
+             const auto src_base_ptr = sym_buffer.map(
+                 buffer.input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(), current_rank_in_expert_idx);

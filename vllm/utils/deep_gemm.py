@@ -747,6 +747,7 @@ def fp8_fp4_mqa_logits(
     cu_seqlen_ke: torch.Tensor,
     max_seqlen_k: int,
     logits_dtype: torch.dtype = torch.float32,
+    schedule_meta: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute MQA logits for a single sequence without KV paging.
 
@@ -768,6 +769,11 @@ def fp8_fp4_mqa_logits(
             position, shape [M], dtype int32.
         max_seqlen_k: Upper bound on `cu_seqlen_ke - cu_seqlen_ks`.
         logits_dtype: Output dtype, fp32 or bf16.
+        schedule_meta: Optional SM100 cost-balanced schedule from
+            `get_mqa_logits_metadata` (same cu_seqlen_ks / ke / KV length):
+            splits Q blocks across SMs at KV-split boundaries instead of one Q
+            block per SM per wave; the logits are bit-identical
+            (VLLM_K31_IDX_SCHED).
 
     Returns:
         Compressed logits of shape [M, max_seqlen_k]: row `i` holds K
@@ -778,6 +784,17 @@ def fp8_fp4_mqa_logits(
     _lazy_init()
     if _fp8_fp4_mqa_logits_impl is None:
         return _missing()
+    if schedule_meta is not None:
+        return _fp8_fp4_mqa_logits_impl(
+            q,
+            kv,
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            max_seqlen_k,
+            logits_dtype=logits_dtype,
+            schedule_meta=schedule_meta,
+        )
     return _fp8_fp4_mqa_logits_impl(
         q,
         kv,
@@ -787,6 +804,26 @@ def fp8_fp4_mqa_logits(
         max_seqlen_k,
         logits_dtype=logits_dtype,
     )
+
+
+# [Kimi K3] begin pf lane: PF-IDX schedule
+def get_mqa_logits_metadata(
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    num_kv_tokens: int,
+    num_heads: int,
+) -> torch.Tensor | None:
+    """SM100 cost-balanced schedule for `fp8_fp4_mqa_logits` (int32 words), or
+    None when the DeepGEMM build has no contiguous MQA-logits scheduler."""
+    _lazy_init()
+    dg = _import_deep_gemm()
+    fn = getattr(dg, "get_mqa_logits_metadata", None) if dg is not None else None
+    if fn is None:
+        return None
+    return fn(cu_seqlen_ks, cu_seqlen_ke, num_kv_tokens, num_heads)
+
+
+# [Kimi K3] end pf lane
 
 
 def native_next_n_supported(next_n: int) -> bool:
@@ -1206,6 +1243,7 @@ __all__ = [
     "fp8_fp4_mqa_logits",
     "fp8_fp4_paged_mqa_logits",
     "get_paged_mqa_logits_metadata",
+    "get_mqa_logits_metadata",
     "mqa_logits_mx_inputs",
     "mqa_logits_use_mx_scales",
     "native_next_n_supported",

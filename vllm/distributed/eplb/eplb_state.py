@@ -28,8 +28,9 @@ physical experts.
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch.distributed import ProcessGroup, all_reduce
@@ -56,6 +57,7 @@ from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
 from .policy_process import EplbPolicyProcess
+from .policy.sticky import k31_resolve_policy_call
 from .rebalance_execute import (
     AsyncEplbLayerResult,
     copy_rows,
@@ -113,11 +115,12 @@ def _planning_stats(
     window: torch.Tensor,
     topology: tuple[int, int, int, int],
     prefill: torch.Tensor | None,
+    **k31_stats: Any,
 ) -> EplbStats:
     """Planning input; `topology` is (replicas, groups, nodes, GPUs)."""
     if prefill is None:
-        return EplbStats(window, *topology)
-    return PhasedEplbStats(window, *topology, prefill)
+        return EplbStats(window, *topology, **k31_stats)
+    return PhasedEplbStats(window, *topology, prefill, **k31_stats)
 
 
 def _initial_physical_to_logical_map(model: MixtureOfExperts) -> torch.Tensor | None:
@@ -373,7 +376,7 @@ class EplbModelState:
     ) -> None:
         result = self.pending_result
         assert result is not None
-        move_from_buffer(
+        changed_rows = move_from_buffer(
             expert_weights=self.model.expert_weights[result.layer_idx],
             expert_weights_buffers=self.expert_buffer,
             transfer_metadata=result.transfer_metadata,
@@ -385,6 +388,11 @@ class EplbModelState:
             result.new_physical_to_logical_map,
             result.layer_idx,
         )
+        layer_state = getattr(
+            self.model.moe_layers[result.layer_idx], "eplb_state", None
+        )
+        if layer_state is not None and layer_state.on_commit is not None:
+            layer_state.on_commit(changed_rows)
         self.num_committed_layers = result.layer_idx + 1
 
         if result.layer_idx == self.model.num_moe_layers - 1:
@@ -409,6 +417,8 @@ class EplbState:
         Selected EPLB algorithm
         """
         self.policy_process: EplbPolicyProcess | None = None
+        # pf lane: EPLB sticky policy-call count (policy/sticky.py)
+        self.k31_eplb_policy_calls: int = 0
         self.expert_load_window_step: int = 0
         """
         Current step in the sliding window.
@@ -1196,6 +1206,17 @@ class EplbState:
             topology = (num_replicas, num_groups, num_nodes, num_gpus)
             if not is_profile:
                 eplb_model_state.last_expert_load = global_expert_load_window
+            # [Kimi K3] begin pf lane: EPLB sticky call count, kept here
+            # (inference process) for both the in-process and the async child
+            # policy; one count per policy invocation incl. the profile call.
+            with gpu_sync_allowed():
+                self.k31_eplb_policy_calls, k31_stats = k31_resolve_policy_call(
+                    self.k31_eplb_policy_calls,
+                    global_expert_load_window,
+                    eplb_model_state.physical_to_logical_map.shape,
+                    num_replicas,
+                )
+            # [Kimi K3] end pf lane
             if not self.is_async or is_profile:
                 # Get new expert mappings for the model. The policy runs on the
                 # host, so the load window and current map have to come back.
@@ -1208,7 +1229,9 @@ class EplbState:
                         eplb_model_state.physical_to_logical_map.cpu()
                     )
                 new_physical_to_logical_map = self.policy.rebalance_experts(
-                    _planning_stats(load_window_cpu, topology, prefill_cpu),
+                    _planning_stats(
+                        load_window_cpu, topology, prefill_cpu, **k31_stats
+                    ),
                     old_physical_to_logical_map,
                 )
 
@@ -1286,6 +1309,7 @@ class EplbState:
                     global_expert_load_window.clone(),
                     topology,
                     prefill_expert_load_windows[i].clone() if phased else None,
+                    **k31_stats,
                 )
                 eplb_model_state.num_committed_layers = 0
                 eplb_model_state.worker_progress = -1
@@ -1550,6 +1574,11 @@ class EplbLayerState:
     """
     Reference to the parent `EplbModelState`'s tensor list so the
     router can read the correct per-[u]batch unpadded token count.
+    """
+    on_commit: Callable[[list[int]], None] | None = None
+    """
+    Called with the changed local rows once async EPLB has committed the layer's
+    new weights and maps, to update copies derived from the weights.
     """
 
     def set_layer_state(

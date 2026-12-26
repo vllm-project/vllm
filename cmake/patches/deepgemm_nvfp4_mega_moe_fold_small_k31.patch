@@ -1,0 +1,54 @@
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -271,6 +271,18 @@
+         DG_HOST_ASSERT(pos != std::string::npos);
+         code.replace(pos, default_header.size(), "<deep_gemm/impls/sm100_nvfp4_mega_moe_k9.cuh>");
+     }
++    // Only this specialization consumes the low-token EP48 fold bits.
++    if (!k31_k9 && num_ranks == 48 && num_shared_experts == 0 && num_sms == 152 &&
++        config.block_m == 128 && config.decode_shaped && config.batched_sf_pulls &&
++        !config.compact_dispatch && config.num_dispatch_threads == 128 &&
++        config.num_epilogue_threads == 256 && config.num_non_epilogue_threads == 128 &&
++        config.block_n == 128 && config.block_k == 128 && config.store_block_m == 32 &&
++        config.num_stages == 7 && num_experts == 912 && fast_math &&
++        !use_x_scales && l2_activation_scale == 37629.5f && hidden == 3584 && intermediate_hidden == 3072 && num_topk == 16 &&
++        ((k31_wsf == 0 && num_tokens >= 1 && num_tokens <= 4) ||
++         (k31_wsf == 2 && num_tokens >= 3 && num_tokens <= 5)) &&
++        deep_jit::get_env<int>("DG_K31_M1_WIDE") != 0)
++        code = "#define DG_K31_EP48_SMALL 1\n" + code;
+     // Routed-only EP48 loads per-expert scales from the buffer. The unused
+     // scalar selects a separate JIT specialization for verified widths.
+     if (k31_wsf == 2 and num_ranks == 48 and num_shared_experts == 0 and
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -10,6 +10,12 @@
+ // Modified by NVIDIA: an optional pre-dispatched launch above 32 EP ranks (DG_K31_M1_WIDE, K2 set 1).
+ #line 9
+ #pragma once
++// K31_EP48_FOLD_SMALL_V1
++#ifdef DG_K31_EP48_SMALL
++#define DG_K31_FOLD_MIN_TOKENS 1
++#else
++#define DG_K31_FOLD_MIN_TOKENS 6
++#endif
+ #define K2_LAZY_END_BARRIER 1
+ // K31 M1 wide (opt-in): the host defines DG_K31_M1_WIDE 1 (env DG_K31_M1_WIDE=1); 0 = the code as before
+ #ifndef DG_K31_M1_WIDE
+@@ -1876,7 +1882,7 @@
+                     not kHasShared and not kUseXScales and BLOCK_M == 128 and BLOCK_N == 128 and BLOCK_K == 128 and
+                     STORE_BLOCK_M == 32 and ATOM_M == 8 and L1_OUT_BLOCK_N == 64;
+                 const bool short_fc1 = short_fc1_shape and k31_is_px and k31_is_fold and (k31_pre_word & (1ull << 61)) and
+-                    num_tokens >= 6 and num_tokens <= 16 and valid_m <= 8 and not task_info.is_shared();
++                    num_tokens >= DG_K31_FOLD_MIN_TOKENS and num_tokens <= 16 and valid_m <= 8 and not task_info.is_shared();
+                 constexpr uint32_t kNumStoreBlocks = WG_BLOCK_M / STORE_BLOCK_M;
+                 constexpr uint32_t kNumAtoms = WG_BLOCK_M / ATOM_M;
+                 constexpr uint32_t kNumTokenCaches = math::constexpr_ceil_div(WG_BLOCK_M, 32u);
+@@ -2518,7 +2524,7 @@
+                         k31_phase ^= 1;
+                         // Slots ascending, the same FMA chain as the double-buffer path
+                         if (kNumRanks == 48 and kNumSMs == 152 and kHidden == 3584 and kNumTopk == 16 and
+-                            k31_is_px and k31_is_fold and kNumExperts == 912 and kK31FoldTP == 8 and (k31_pre_word & (1ull << 63)) and num_tokens >= 6 and num_tokens <= 16 and total_mask == 0xffffu) {
++                            k31_is_px and k31_is_fold and kNumExperts == 912 and kK31FoldTP == 8 and (k31_pre_word & (1ull << 63)) and num_tokens >= DG_K31_FOLD_MIN_TOKENS and num_tokens <= 16 and total_mask == 0xffffu) {
+                             #pragma unroll 4
+                             for (uint32_t slot_idx = 0; slot_idx < 16; ++slot_idx) {
+                                 const float weight = ptx::exchange(stored_topk_weight, slot_idx);

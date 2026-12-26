@@ -422,11 +422,17 @@ def move_to_buffer(
     if communicator.needs_recv_rows:
         recv_rows = []
         for start in range(0, old_indices.shape[0], num_local_experts):
-            experts, rows = _remote_recv_rows(
-                old_indices[start : start + num_local_experts],
-                new_indices[start : start + num_local_experts],
-            )
-            recv_rows.append(dict(zip(experts.tolist(), rows.tolist())))
+            shard = slice(start, start + num_local_experts)
+            if num_local_experts <= 32:
+                # Avoid per-peer NumPy membership and sorting for small shards.
+                local = set(old_indices[shard].tolist())
+                first = _first_rows(new_indices[shard])
+                recv_rows.append({e: row for e, row in first.items() if e not in local})
+            else:
+                experts, rows = _remote_recv_rows(
+                    old_indices[shard], new_indices[shard]
+                )
+                recv_rows.append(dict(zip(experts.tolist(), rows.tolist())))
     communicator.set_transfer_context(old_indices, layer_idx, recv_rows)
 
     # 2. Post sends
@@ -506,7 +512,7 @@ def move_from_buffer(
     transfer_metadata: TransferMetadata,
     new_indices: np.ndarray,
     ep_rank: int,
-) -> None:
+) -> list[int]:
     """Copies expert weights from communication buffers back to the target weight
     tensors after EPLB rebalancing.
 
@@ -518,6 +524,9 @@ def move_from_buffer(
         new_indices: (num_experts_total,) mapping from local rows to desired
             (possibly global) expert id, after rebalance.
         ep_rank: Rank of the process in the expert parallel group.
+
+    Returns:
+        The local rows that changed.
 
     """
     is_unchanged = transfer_metadata.is_unchanged
@@ -568,6 +577,7 @@ def move_from_buffer(
             expert_weights_buffers,
             src_rows.tolist(),
         )
+    return dst_rows.tolist()
 
 
 @triton.jit(do_not_specialize=["num_rows"])

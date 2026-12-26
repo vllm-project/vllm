@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -34,6 +34,24 @@ class EplbStats:
     """
     Number of GPUs.
     """
+    # [Kimi K3] begin pf lane: EPLB sticky
+    # placement. Resolved by EplbState in the inference process
+    # (policy/sticky.py k31_resolve_policy_call), because async planning runs the
+    # policy in a child process that must not keep its own call count.
+    k31_policy_call: int | None = field(default=None, kw_only=True)
+    """
+    1-based policy call index (VLLM_EPLB_STICKY_AFTER count), or None when the
+    sticky knobs are not resolved (stock placement).
+    """
+    k31_sticky: str = field(default="", kw_only=True)
+    """
+    Sticky move budget for this call ("" = default re-pack).
+    """
+    k31_keep: bool = field(default=False, kw_only=True)
+    """
+    Keep the current placement (K31_EPLB_MIN_TOKENS: near-empty load window).
+    """
+    # [Kimi K3] end pf lane
 
 
 @dataclass(slots=True)

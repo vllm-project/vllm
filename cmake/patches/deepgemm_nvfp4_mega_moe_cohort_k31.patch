@@ -1,0 +1,131 @@
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -445,8 +445,22 @@
+     // row), while routed operands are packed FP4 (`BLOCK_K / 2` bytes per row). When enough stages remain, a stage carries
+     // two routed BLOCK_K tiles: half the barrier round trips and MMA commits per routed K, within the shared memory budget
+     // the host computed for `kNumStages` single-tile stages. Shared tasks keep one SHARED_BLOCK_K tile per stage.
++// K31_EP48_COHORT_V1. Partial sums occupy padding before dispatch_send_buffer.
++#ifdef DG_K31_EP48_COHORT
++    static_assert(kCompactDispatch && kNumSMs == 152 && kNumRanks == 48 &&
++                  kNumExperts == 912 && kNumDispatchThreads == 128 &&
++                  kNumExpertsPerRank == 19 && kNumLocalExpertsPerLane == 1 &&
++                  kK31FoldTP == 8 && kNumTopk == 16 && kHidden == 3584 &&
++                  kIntermediateHidden == 3072 && BLOCK_M == 128 &&
++                  !kHasShared && !kUseXScales && kSharedMemoryAlignment == 1024);
++    constexpr uint32_t kCountWords = kNumExperts + 4 * kNumExpertsPerRank;
++    static_assert(kCountWords * sizeof(uint32_t) <= 4096);
++#else
++    constexpr uint32_t kCountWords = kNumExperts;
++#endif
++#line 372
+ #define DG_NVFP4_MEGA_MOE_SHARED_STORAGE_FIELDS(kStages_, kSFStageK_) \
+-        alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kNumExperts]; \
++        alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kCountWords]; \
+         alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumDispatchWarps][kNumBytesPerPull]; \
+         union { \
+             alignas(kSharedMemoryAlignment) shared_dtype_t l1[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M * L1_OUT_BLOCK_N]; \
+@@ -632,6 +646,15 @@
+     const uint64_t k31_epoch = k31_pre_word & (kK31PxBit - 1);
+     const bool k31_is_fold = k31_is_pre and (k31_pre_word & kK31FoldBit) != 0;
+     const bool k31_is_px = k31_is_pre and (k31_pre_word & kK31PxBit) != 0;
++#ifdef DG_K31_EP48_COHORT
++    // The host selects B16 only. Keep the verified device range guard
++    // and the original diagnostic line numbers for both specializations.
++#line 539
++    if (!k31_is_px || !k31_is_fold || num_tokens < 12 || num_tokens > 16) asm volatile("trap;");
++#line 538
++#else
++#line 534
++#endif
+     if constexpr (kUseXScales or kHasShared or kHidden % (kK31FoldTP * 64) != 0 or kNumBytesPerPull != kHidden / 2) {
+         // A fold launch needs the static input scale, no fused shared expert and one pull per token
+         if (k31_is_fold)
+@@ -850,6 +873,42 @@
+         uint32_t expert_start_idx = 0, expert_end_idx = 0;
+         uint32_t expert_pool_block_offset = 0;
+
++#ifdef DG_K31_EP48_COHORT
++#line 759
++        // Four disjoint cohorts, no count reads until that cohort's system acquires succeed.
++        const uint32_t cohort = warp_idx * 12;
++        if (lane_idx < 12) {
++            const auto signal = workspace.signals->expert_send_count + kK31XReadyBaseIdx + cohort + lane_idx;
++            comm::wait_until([&]() { return ptx::ld_acq_sys(signal) >= k31_epoch; },
++                           [&]() { printf("K31 PX timeout: receiver=%u source=%u\n", sym_buffer.rank_idx, cohort+lane_idx); });
++        }
++        __syncwarp();
++        asm volatile("" ::: "memory");
++        if (lane_idx < 19) {
++            uint32_t sum = 0;
++            #pragma unroll
++            for (uint32_t j=0; j<12; ++j) {
++                const uint32_t s = cohort + j;
++                const auto count = static_cast<uint32_t>(*workspace.get_expert_recv_count_ptr(s,lane_idx));
++                shared_storage.expert_token_count[s*19+lane_idx] = count;
++                sum += count;
++            }
++            shared_storage.expert_token_count[912+warp_idx*19+lane_idx] = sum;
++        }
++        // Both shared table and all 48 acquires precede ANY token pull.
++        ptx::sync_aligned(kNumDispatchThreads,kDispatchBarrierIdx);
++        uint32_t total = 0;
++        if (lane_idx < 19) {
++            #pragma unroll
++            for (uint32_t w=0;w<4;++w)
++                total += shared_storage.expert_token_count[912+w*19+lane_idx];
++            if (sm_idx==0 && warp_idx==0)
++                ptx::st_rel(workspace.get_expert_recv_count_sum_ptr(lane_idx),
++                            (static_cast<uint64_t>(kNumSMs*kNumRanks)<<32) | static_cast<uint64_t>(total));
++        }
++        scheduler.stored_num_tokens_per_expert[0]=total;
++#else
++#line 753
+         // Staged launch: acquire every source rank's input-ready word (released after its source indices, counts and
+         // inputs) before the count table is read; the dispatch barrier orders every dispatch thread after it
+         if constexpr (not kCompactDispatch) {
+@@ -925,6 +984,12 @@
+             scheduler.fetch_expert_recv_count();
+         }
+
++#endif
++#ifdef DG_K31_EP48_COHORT
++#line 788
++#else
++#line 805
++#endif
+         constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
+ #if DG_K31_M1_WIDE
+         uint64_t k31_ready_mask_lo = 0, k31_ready_mask_hi = 0;  // Pre-dispatch (M1): peers acquired (ranks 0-63 / 64-127)
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -191,7 +191,20 @@
+                         deep_jit::get_env<int>("DG_K9_EPI_THREADS") > 0 or deep_jit::get_env<int>("DG_K31_K9_HEADER") != 0;
+
+     // Compile
+-    auto code = (k31_wsf ? std::format("#define DG_K31_WSF {}\n", k31_wsf) : std::string()) + std::format(R"(
++    // Static routed scales use the per-expert buffer. This marker selects
++    // a separate JIT cache entry without changing kernel arguments.
++    const bool cohort = !k31_k9 && num_ranks == 48 && num_shared_experts == 0 &&
++        num_sms == 152 && num_experts == 912 && num_max_tokens_per_rank == 1920 &&
++        hidden == 3584 && intermediate_hidden == 3072 && num_topk == 16 &&
++        config.block_m == 128 && config.decode_shaped && config.batched_sf_pulls &&
++        !config.compact_dispatch && config.num_dispatch_threads == 128 &&
++        config.num_epilogue_threads == 256 && config.num_non_epilogue_threads == 128 &&
++        config.block_n == 128 && config.block_k == 128 && config.store_block_m == 32 &&
++        config.num_stages == 7 && fast_math && !use_x_scales && k31_wsf == 2 &&
++        num_tokens == 16 && !cumulative_local_expert_recv_stats_ptr &&
++        l2_activation_scale == 37634.5f && deep_jit::get_env<int>("DG_K31_M1_WIDE") != 0;
++    auto code = (cohort ? std::string("#define DG_K31_EP48_COHORT 1\n") : std::string()) +
++                (k31_wsf ? std::format("#define DG_K31_WSF {}\n", k31_wsf) : std::string()) + std::format(R"(
+ #include <deep_gemm/impls/sm100_nvfp4_mega_moe.cuh>
+
+ using namespace deep_gemm;
+@@ -314,7 +327,7 @@
+         cumulative_local_expert_recv_stats_ptr,
+         l1_alpha.has_value() ? l1_alpha->const_data_ptr<float>() : nullptr,
+         l2_alpha.has_value() ? l2_alpha->const_data_ptr<float>() : nullptr,
+-        l2_activation_scale,
++        cohort ? 1.0f : l2_activation_scale,
+         num_tokens,
+         layout::SymBuffer<>(sym_buffer_ptrs, rank_idx),
+         tensor_map_l1_acts,

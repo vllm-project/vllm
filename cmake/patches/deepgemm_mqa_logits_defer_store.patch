@@ -1,0 +1,43 @@
+Store the Q tokens of a block after the block's last head reduction in DeepGEMM's SM100 MQA logits kernel
+(contiguous path of deepgemm_mqa_logits_tmem_prefetch.patch, applied after it). The logits values are bitwise
+identical (same reductions, same rounding); only the order of the global stores changes. K8 measured on GB300,
+MXFP4 indexer, 2048 rows: 632 -> 582 us at 131k keys, 1236 -> 1127 us at 262k (cluster/k8/bench_idx_probe.py st_defer2).
+
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh b/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
+index bc90653..959ea7b 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
+@@ -1,5 +1,6 @@
+ // Modified by NVIDIA: contiguous (non-paged) MQA logits load each token's TMEM accumulators before the previous
+-// token's reduction (two register buffers); the reduction order and rounding are unchanged.
++// token's reduction (two register buffers), and store a block's tokens after its last reduction; the reduction
++// order and rounding are unchanged.
+ #pragma once
+ 
+ #include <cutlass/arch/reg_reconfig.h>
+@@ -539,6 +540,9 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
+ 
+                     if constexpr (kNumHeads == 32 and not kIsPaged) {
+                         float pf_acc[2][kNumHeads];
++                        // Stores are deferred until every token of the block is reduced (bitwise-identical logits): an
++                        // early store between tokens stalls the next token's reduction (-9% kernel time at prefill).
++                        sum_dtype_t pf_sum_0[kNumValidTokens], pf_sum_1[kNumValidTokens];
+                         const auto pf_load = [&](const uint32_t& t, float* dst) {
+                             ptx::tmem_load_32dp32b<16>(tmem_stage_idx * UMMA_N + t * kNumHeads, reinterpret_cast<uint32_t*>(dst));
+                             ptx::tmem_load_32dp32b<16>(tmem_stage_idx * UMMA_N + t * kNumHeads + 16, reinterpret_cast<uint32_t*>(dst + 16));
+@@ -558,10 +562,14 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
+                             }
+                             reduce_pairs(pf_acc[i & 1], weights[i], smem.smem_weights[q_stage_idx] + i * kNumWeightElementsPerRow,
+                                          kNumHeads, sum_0, sum_1);
+-                            store_token(i, kv_offset, sum_0, sum_1);
++                            pf_sum_0[i] = sum_0;
++                            pf_sum_1[i] = sum_1;
+                             if (i + 1 < kNumValidTokens)
+                                 cutlass::arch::fence_view_async_tmem_load();
+                         }
++                        #pragma unroll
++                        for (uint32_t i = 0; i < kNumValidTokens; ++ i)
++                            store_token(i, kv_offset, pf_sum_0[i], pf_sum_1[i]);
+                     } else {
+                     #pragma unroll
+                     for (uint32_t i = 0; i < kNumValidTokens; ++ i) {

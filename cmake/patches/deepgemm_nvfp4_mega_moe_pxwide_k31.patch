@@ -1,0 +1,34 @@
+Wide staged input readiness for the K31 NVFP4 decode header.
+Apply after deepgemm_nvfp4_mega_moe_m1wide_k31.patch.
+
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -255,5 +255,5 @@ static void __instantiate_kernel() {{
+     // pre-dispatched word read at every width). Without the knob the generated source is exactly as before; at
+     // <= 32 ranks the header compiles the same code with or without it.
+     if (deep_jit::get_env<int>("DG_K31_M1_WIDE") != 0)
+-        code = "#define DG_K31_M1_WIDE 1\n" + code;
++        code = "#define DG_K31_M1_WIDE 1 // K31_PX_TWO_WARP\n" + code;
+     const auto kernel = jit->compile("sm100_nvfp4_mega_moe", code);
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -779,8 +779,18 @@
+                 DG_DEVICE_ASSERT(false and "K31 PX launch needs the compact dispatch");
+ #if DG_K31_M1_WIDE
+         } else if (k31_is_px) {
+-            if constexpr (kK31M1Wide)
++            // K31_PX_TWO_WARP. One acquire per peer, followed by the existing dispatch barrier.
++            if constexpr (kNumRanks == 48 or kNumRanks == 64) {
++                static_assert(kNumDispatchThreads >= kNumRanks);
++                if (thread_idx < kNumRanks) {
++                    const auto ready = workspace.signals->expert_send_count + kK31XReadyBaseIdx + thread_idx;
++                    comm::wait_until([&]() { return ptx::ld_acq_sys(ready) >= k31_epoch; }, [&]() {
++                        printf("K31 PX input-ready timeout: rank=%u, peer=%u\n", sym_buffer.rank_idx, thread_idx);
++                    });
++                }
++            } else if constexpr (kK31M1Wide) {
+                 DG_DEVICE_ASSERT(false and "K31 PX launch above 32 ranks");
++            } else
+ #else
+ #line 754
+         } else if (k31_is_px) {

@@ -88,6 +88,9 @@ torch::stable::Tensor moe_wna16_gemm(
     int64_t BLOCK_SIZE_M, int64_t BLOCK_SIZE_N, int64_t BLOCK_SIZE_K,
     int64_t bit);
 
+std::tuple<torch::stable::Tensor, torch::stable::Tensor> k31_packed_topk(
+    const torch::stable::Tensor& logits, const torch::stable::Tensor& bias);
+
 std::tuple<torch::stable::Tensor, torch::stable::Tensor> grouped_topk(
     const torch::stable::Tensor& scores, int64_t n_group, int64_t topk_group,
     int64_t topk, bool renormalize, double routed_scaling_factor,

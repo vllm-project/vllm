@@ -1,0 +1,49 @@
+--- a/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe.hpp
+@@ -250,6 +250,11 @@
+         DG_HOST_ASSERT(pos != std::string::npos);
+         code.replace(pos, default_header.size(), "<deep_gemm/impls/sm100_nvfp4_mega_moe_k9.cuh>");
+     }
++    // Routed-only EP48 loads per-expert scales from the buffer. The unused
++    // scalar selects a separate JIT specialization for verified widths.
++    if (k31_wsf == 2 and num_ranks == 48 and num_shared_experts == 0 and
++        not use_x_scales and l2_activation_scale == 37630.5f)
++        code = "#define DG_K31_EP48_PREFETCH 1\n" + code;
+     // K31 M1 wide (opt-in DG_K31_M1_WIDE=1, which vLLM sets from K31_M1_WIDE=1): the default header's pre-dispatch
+     // (M1) path above 32 EP ranks (K2 set 1: compact dispatch at every rank count, 64-bit ready mask words, the
+     // pre-dispatched word read at every width). Without the knob the generated source is exactly as before; at
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -1741,6 +1741,32 @@
+         // Ensure the epilogue barrier cannot run with the pull barrier
+         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+
++#if defined(DG_K31_EP48_PREFETCH)
++#if DG_K31_WSF == 2
++        // EP48 prefetch. The local rendezvous has already released dispatch.
++        // The epilogue has no accumulator yet. Issue FC1 hints only, with
++        // the same logical K,N coordinates as the demand TMA for these tiles.
++        constexpr bool ep48_prefetch_shape = kCompactDispatch and kDecodeShaped and not kHasShared and not kUseXScales and
++            kNumRanks == 48 and kNumSMs == 152 and kNumExperts == 912 and kNumTopk == 16 and kK31FoldTP == 8 and
++            kHidden == 3584 and kIntermediateHidden == 3072 and BLOCK_M == 128 and BLOCK_N == 128 and BLOCK_K == 128 and
++            kNumDispatchThreads == 128 and kNumNonEpilogueThreads == 128 and kNumEpilogueThreads == 256;
++        if constexpr (ep48_prefetch_shape) {
++            if (k31_is_px and k31_is_fold and num_tokens >= 8 and num_tokens <= 16 and epilogue_warp_idx < 4 and
++                l2_activation_scale == 37630.5f and lane_idx == 0) {
++                constexpr uint32_t nx = kHidden / BLOCK_K;
++                constexpr uint32_t ny = 2 * kIntermediateHidden / BLOCK_N;
++                const uint32_t count = 1u;
++                #pragma unroll 1
++                for (uint32_t tile = sm_idx * 4 + epilogue_warp_idx; tile < count * nx * ny; tile += 4 * kNumSMs) {
++                    const uint32_t x = ((tile / ny) % nx) * BLOCK_K;
++                    const uint32_t y0 = ((tile / (nx * ny)) * ny + tile % ny) * BLOCK_N;
++                    asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];"
++                                 :: "l"(&tensor_map_l1_weights), "r"(x), "r"(y0) : "memory");
++                }
++            }
++        }
++#endif
++#endif
+         // Persistently schedule over blocks
+         uint32_t current_iter_idx = 0;
+         task_info_t task_info;

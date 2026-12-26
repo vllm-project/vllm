@@ -286,6 +286,28 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
             else None
         )
 
+        # [Kimi K3] begin pf lane: EPLB sticky
+        # placement. All opt-in; placement only, no numerics change.
+        # The decision comes resolved in `stats` (EplbState counts the calls in the
+        # inference process); nothing here reads env or keeps module state, so the
+        # async policy child process takes the same decision.
+        if stats.k31_policy_call is not None:
+            old_shape_ok = (
+                old_phy2log_np is not None
+                and old_phy2log_np.shape == (weight_np.shape[0], num_replicas)
+            )
+            if stats.k31_keep and old_shape_ok:
+                assert old_global_expert_indices is not None
+                return old_global_expert_indices.cpu().clone()
+            if stats.k31_sticky and old_shape_ok and old_phy2log_np.min() >= 0:
+                from .sticky import sticky_rebalance
+
+                phy2log_np, _ = sticky_rebalance(
+                    weight_np, old_phy2log_np, num_ranks, float(stats.k31_sticky)
+                )
+                return torch.from_numpy(phy2log_np)
+        # [Kimi K3] end pf lane
+
         if num_groups % num_nodes == 0:
             # use hierarchical load-balance policy
             phy2log_np = self.rebalance_experts_hierarchical(

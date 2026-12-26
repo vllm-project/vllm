@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
     MegaMoEWeightSpec,
+    _k31_situ_header,
 )
 from vllm.model_executor.layers.fused_moe.prepare_megamoe import (
     prepare_megamoe_inputs,
@@ -1738,6 +1739,8 @@ KERNEL_FORMATS = {"mxfp4": MEGA_MOE_MXFP4_SM90} if is_sm90 else MEGA_MOE_WEIGHT_
 def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_name):
     """`shared` is the fused shared-expert dtype; None runs it unfused."""
     fmt, act = KERNEL_FORMATS[fmt_name], ACTIVATIONS[act_name]
+    if fmt.uses_nvfp4_api and (act.name == "situ") != _k31_situ_header():
+        pytest.skip(f"This DeepGEMM build has no NVFP4 MegaMoE {act.name}")
     shared_spec = next(
         (spec for spec in fmt.shared if spec.dtype == shared), fmt.shared[0]
     )
@@ -1787,8 +1790,10 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
 
     w13 = torch.empty(NUM_EXPERTS, 2 * INTER, HIDDEN, device=device)
     w2 = torch.empty(NUM_EXPERTS, HIDDEN, INTER, device=device)
-    # NVFP4 L2 input scales; the kernel uses their max.
+    # NVFP4 input scales: the kernel uses the max L2 scale and per-token L1 scales,
+    # or with checkpoint scales each expert's own L2 scale and one L1 scale.
     l2_scales = [2e-3 * (e + 1) for e in range(NUM_EXPERTS)]
+    l1_scale = 2e-3
     for e in range(NUM_EXPERTS):
         # w1 and w3 are quantized together: NVFP4 needs one global scale.
         w13_ckpt = _quantize(randn(2 * INTER, HIDDEN, fan_in=HIDDEN), fmt.routed)
@@ -1806,6 +1811,8 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
             }
             if shard_id == "w2" and global_scale is not None:
                 tensors["input_scale"] = torch.tensor(l2_scales[e])
+            elif experts.ckpt_scales:
+                tensors["input_scale"] = torch.tensor(l1_scale)
             for suffix, tensor in tensors.items():
                 if tensor is None:
                     continue
@@ -1849,11 +1856,14 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
         None if fuse_shared else reference_shared,
     )
 
-    x = _round_trip(hidden_states.float(), fmt.hidden_quant)
-    l2_scale = experts.l2_activation_scale
+    ckpt_scales = experts.ckpt_scales
+    x = _round_trip(
+        hidden_states.float(), fmt.hidden_quant, l1_scale if ckpt_scales else None
+    )
     expected = reference_shared(hidden_states).float()
     for e in range(NUM_EXPERTS):
         token, slot = (topk_ids == e).nonzero(as_tuple=True)
+        l2_scale = l2_scales[e] if ckpt_scales else experts.l2_activation_scale
         expected.index_add_(
             0,
             token,

@@ -693,7 +693,7 @@ enum MNNVLTwoShotStage : uint8_t {
 // and broadcasts them through multicast. WaitForResults also gathers the
 // reduced rows into outputPtr; otherwise a follow-up kernel consumes them.
 template <uint8_t WorldSize, typename T, bool WaitForResults = true,
-          typename PackedType = float4>
+          typename PackedType = float4, bool PublishOnly = false>
 __global__ __launch_bounds__(128) void twoshotAllreduceKernel(
     AllReduceKernelParams<T> params) {
   using namespace utils;
@@ -752,11 +752,13 @@ __global__ __launch_bounds__(128) void twoshotAllreduceKernel(
   flag.clearDirtyLamportBuf(params.inputPtrs[params.rank],
                             MNNVLTwoShotStage::BROADCAST);
 
-  if constexpr (WaitForResults) {
+  // PublishOnly leaves the completed slot in flags[1] for the following
+  // kernel. Existing split collectives still rotate in their own consumers.
+  if constexpr (WaitForResults || PublishOnly) {
     // Out-of-bounds threads still arrive so waitAndUpdate sees every CTA.
     flag.ctaArrive();
 
-    if (inBounds) {
+    if (WaitForResults && inBounds) {
       auto loaded =
           loadPackedVolatile<PackedType>(&broadcastBufR[threadOffset]);
       while (isLamportDirty(loaded)) {
@@ -772,6 +774,64 @@ __global__ __launch_bounds__(128) void twoshotAllreduceKernel(
          static_cast<uint32_t>(params.numTokens * params.tokenDim * kELT_SIZE),
          0, 0});
   }
+}
+
+// The sender writes an entire 128x64 tile to its column owner.
+// Each 128-row block has 14 bands of eight consecutive sender-rank tiles. The
+// tiles of a shorter last block hold its rows only.
+// The receiver undoes the 8-row interleave before multicast.
+template <uint8_t WorldSize, typename T, bool WaitForResults = true,
+          typename PackedType = float4, bool PublishOnly = false>
+__global__ __launch_bounds__(128) void columnPrescattered8(
+    AllReduceKernelParams<T> params) {
+  using namespace utils;
+  constexpr int kELTS_PER_THREAD = sizeof(PackedType) / sizeof(T);
+  constexpr uint32_t kELT_SIZE = sizeof(T);
+
+  static_assert(WorldSize == 8 && kELTS_PER_THREAD == 8 && PublishOnly && !WaitForResults);
+  // Block 128 and grid rows x 7, one CTA per 16 rows of a band. Keep all CTAs
+  // for slot clearing.
+  int const packet = blockIdx.x * gridDim.y + blockIdx.y;
+  int const block = min(packet / 112, params.numTokens / 128);
+  int const blockRows = min(params.numTokens - block * 128, 128);
+  int const pieces = max((blockRows + 15) / 16, 1);
+  int const band = (packet - block * 112) / pieces;
+  int const v = (packet - block * 112) % pieces * 128 + threadIdx.x;
+  int const dstRow = block * 128 + v / (8 * 8) * 8 + v % 8;
+  int const dstPack = (band * 8 + params.rank) * 8 + (v / 8) % 8;
+  cudaGridDependencySynchronize();
+
+  LamportFlags<PackedType> flag(params.bufferFlags,
+                                MNNVLTwoShotStage::NUM_STAGES);
+  T* scatterBufLocal = reinterpret_cast<T*>(flag.getCurLamportBuf(
+      params.inputPtrs[params.rank], MNNVLTwoShotStage::SCATTER));
+  T* broadcastBufW = reinterpret_cast<T*>(
+      flag.getCurLamportBuf(params.mcastPtr, MNNVLTwoShotStage::BROADCAST));
+  cudaTriggerProgrammaticLaunchCompletion();
+  flag.clearDirtyLamportBuf(params.inputPtrs[params.rank],
+                            MNNVLTwoShotStage::SCATTER);
+
+  if (packet < (params.numTokens + 15) / 16 * 14 && v < blockRows * 8) {
+    int const localToken = band;
+    constexpr int kRankChunk = WorldSize < 16 ? WorldSize : 16;
+    PackedVec<PackedType, T> packedAccum =
+        reduceLamportRanksChunked<WorldSize, kRankChunk, T, PackedType,
+                                  kELTS_PER_THREAD>(
+            scatterBufLocal + block * 128 * 7168, localToken, blockRows * 64,
+            v * 8);
+    // A reduced value can round to the sentinel.
+    sanitizeLamportPayload<PackedType, T>(packedAccum);
+    reinterpret_cast<PackedType*>(
+        &broadcastBufW[dstRow * 7168])[dstPack] =
+        packedAccum.packed;
+  }
+
+  flag.clearDirtyLamportBuf(params.inputPtrs[params.rank],
+                            MNNVLTwoShotStage::BROADCAST);
+
+  flag.ctaArrive();
+  uint32_t const bytes = params.numTokens * 7168 * kELT_SIZE;
+  flag.waitAndUpdate({bytes, bytes, 0, 0});
 }
 
 }  // namespace mnnvl

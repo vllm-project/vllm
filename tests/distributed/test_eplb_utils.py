@@ -465,6 +465,7 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(dist_init):
         logcnt=torch.ones(num_layers, num_experts, dtype=torch.long, device=device),
     )
     model_state.model.num_moe_layers = num_layers
+    model_state.model.moe_layers = [None] * num_layers
     model_state.model.num_logical_experts = num_experts
     model_state.model.num_physical_experts = num_experts
     model_state.model.num_expert_groups = 1
