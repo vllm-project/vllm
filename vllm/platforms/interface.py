@@ -712,6 +712,16 @@ class Platform:
         pass
 
     @classmethod
+    def initialize_engine_core_process(cls, vllm_config: "VllmConfig") -> None:
+        """Perform process-local setup in each fresh Ray engine actor.
+
+        Called before actor-specific DP ranks are assigned and device visibility
+        is selected. Overrides must be idempotent and must not rerun full
+        config validation.
+        """
+        pass
+
+    @classmethod
     def _find_non_ssm_backends(
         cls, vllm_config: "VllmConfig"
     ) -> "list[type[AttentionBackend]]":

@@ -15,8 +15,17 @@ import ray
 import zmq
 from torch.distributed import TCPStore
 
+from tests.config_utils import create_test_vllm_config
+from vllm import platforms
+from vllm.platforms.interface import Platform
 from vllm.utils.network_utils import make_zmq_socket, split_zmq_path
-from vllm.v1.engine.core import EngineCoreActorMixin
+from vllm.v1.engine.core import (
+    DPEngineCoreProc,
+    DPMoEEngineCoreActor,
+    EngineCoreActor,
+    EngineCoreActorMixin,
+    EngineCoreProc,
+)
 from vllm.v1.engine.core_client import BackgroundResources
 from vllm.v1.engine.utils import (
     CoreEngineActorManager,
@@ -27,6 +36,42 @@ from vllm.v1.engine.utils import (
     launch_core_engines,
 )
 from vllm.v1.utils import APIServerProcessManager
+
+
+@pytest.mark.parametrize(
+    ("actor", "proc", "expected_rank"),
+    [(EngineCoreActor, EngineCoreProc, 0), (DPMoEEngineCoreActor, DPEngineCoreProc, 1)],
+)
+@pytest.mark.parametrize("custom_setup", [True, False])
+def test_actor_platform_setup(monkeypatch, actor, proc, expected_rank, custom_setup):
+    config = create_test_vllm_config()
+    config.parallel_config.data_parallel_rank = 2
+    initial_ranks = []
+
+    class TestPlatform(Platform):
+        @classmethod
+        def initialize_engine_core_process(cls, vllm_config):
+            assert vllm_config is config
+            initial_ranks.append(vllm_config.parallel_config.data_parallel_rank)
+            cls.device_control_env_var = "TEST_VISIBLE_DEVICES"
+
+    platform = TestPlatform() if custom_setup else Platform()
+    monkeypatch.setattr(platforms, "_current_platform", platform)
+    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "127.0.0.1")
+    monkeypatch.setenv("VLLM_NIXL_SIDE_CHANNEL_HOST", "127.0.0.1")
+    device_ids = Mock(return_value=[0])
+    monkeypatch.setattr(
+        "vllm.v1.engine.core.get_physical_gpu_ids_for_local_dp_rank", device_ids
+    )
+    monkeypatch.setattr(proc, "__init__", lambda *args, **kwargs: None)
+
+    actor(config, True, EngineZmqAddresses([], []), Mock, False, dp_rank=1)
+
+    assert initial_ranks == ([2] if custom_setup else [])
+    assert config.parallel_config.data_parallel_rank == expected_rank
+    assert device_ids.call_args.args[0] == (
+        "TEST_VISIBLE_DEVICES" if custom_setup else Platform.device_control_env_var
+    )
 
 
 class _StubEngineCoreActor(EngineCoreActorMixin):

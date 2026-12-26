@@ -103,6 +103,7 @@ Every plugin has three parts:
     - `device_type`: This property should return the type of the device which pytorch uses. For example, `"cpu"`, `"cuda"`, etc.
     - `device_name`: This property is set the same as `device_type` usually. It's mainly used for logging purposes.
     - `check_and_update_config`: This function is called very early in the vLLM's initialization process. It's used for plugins to update the vllm configuration. For example, the block size, graph mode config, etc., can be updated in this function. The most important thing is that the **worker_cls** should be set in this function to let vLLM know which worker class to use for the worker process.
+    - `initialize_engine_core_process`: This optional hook runs in each new Ray engine actor before vLLM assigns actor-specific DP ranks and selects device visibility. Use it for idempotent process-local setup without rerunning full config validation.
     - `get_attn_backend_cls`: This function should return the attention backend class's fully qualified name.
     - `get_device_communicator_cls`: This function should return the device communicator class's fully qualified name.
 
