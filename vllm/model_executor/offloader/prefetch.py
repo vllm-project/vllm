@@ -175,6 +175,7 @@ class PrefetchOffloader(BaseOffloader):
         self.module_offloaders: list[_ModuleOffloader] = []
         self.buffer_pool: StaticBufferPool | None = None
         self.total_offloaded_bytes = 0
+        self._param_to_cpu_storage: dict[int, torch.Tensor] = {}
 
     def wrap_modules(
         self,
@@ -373,10 +374,19 @@ class PrefetchOffloader(BaseOffloader):
             slot_idx = idx % self.prefetch_step
             offloader.assign_buffer_slot(self.buffer_pool, slot_idx)
 
-        # Collect offloaded bytes
+        # Collect offloaded bytes and index offloaded params for reloads.
+        self._param_to_cpu_storage.clear()
         for offloader in self.module_offloaders:
             offloader.post_init()
             self.total_offloaded_bytes += offloader.offloaded_bytes
+            for param_offloader in offloader._param_offloaders.values():
+                if (
+                    not getattr(param_offloader, "_param_deleted", False)
+                    and param_offloader._cpu_storage is not None
+                ):
+                    self._param_to_cpu_storage[id(param_offloader._param)] = (
+                        param_offloader._cpu_storage
+                    )
 
         logger.info_once(
             f"[PrefetchOffloader] Initialized {len(self.module_offloaders)} modules. "
@@ -387,6 +397,16 @@ class PrefetchOffloader(BaseOffloader):
         )
 
         # Start initial prefetches
+        self.prefetch_initial()
+
+    def get_cpu_storage(self, param: nn.Parameter) -> torch.Tensor | None:
+        """Return the backing CPU storage for an offloaded parameter, if any."""
+        return self._param_to_cpu_storage.get(id(param))
+
+    def prefetch_initial(self) -> None:
+        """Prefetch the first `prefetch_step` offloaded layers into GPU buffers."""
+        if self.buffer_pool is None:
+            return
         for i in range(min(self.prefetch_step, len(self.module_offloaders))):
             self.module_offloaders[i].start_onload_to_static()
 
