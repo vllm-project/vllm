@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
+import threading
 from collections.abc import AsyncGenerator
 from unittest.mock import MagicMock
 
@@ -314,6 +316,52 @@ async def test_batched_parser_receives_each_prompt_prefix(serving) -> None:
 
     assert not isinstance(response, ErrorResponse)
     assert prefixes == [[1], [2]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_global_cleanup
+async def test_batched_parsing_does_not_block_event_loop(serving) -> None:
+    loop = asyncio.get_running_loop()
+    loop_was_free = []
+
+    def wait_for_event_loop():
+        ran = threading.Event()
+        loop.call_soon_threadsafe(ran.set)
+        loop_was_free.append(ran.wait(timeout=1))
+
+    class SlowParser:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def set_prompt_token_ids(self, prompt_token_ids):
+            pass
+
+        def parse(self, model_output, **kwargs):
+            wait_for_event_loop()
+            return "thought", model_output, None
+
+        def count_reasoning_tokens(self, token_ids):
+            wait_for_event_loop()
+            return 1
+
+    serving.online_renderer.parser = SlowParser
+
+    conversation = [{"role": "user", "content": "hi"}]
+    response = await serving.chat_completion_full_generator_batch(
+        single_requests=[
+            ChatCompletionRequest(model="test-model", messages=conversation)
+        ],
+        all_conversations=[conversation],
+        generators=[_generator(0, "answer")],
+        request_id="req-loop",
+        model_name="test-model",
+        tokenizer=object(),
+        request_metadata=RequestResponseMetadata(request_id="req-loop"),
+    )
+
+    assert loop_was_free == [True, True]
+    assert response.choices[0].message.reasoning == "thought"
+    assert response.choices[0].message.content == "answer"
 
 
 REASONING_PARSER = "kimi_k3"
