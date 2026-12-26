@@ -247,9 +247,29 @@ BLOCKWISE_MISALIGNED_FACTORS = [
     (4097, 4096, 12288),
 ]
 
+# 16 < M <= 64 on the SM 10.x dispatch, which picks swap-AB or non-swap-AB by M
+# and the number of 128-wide N tiles (on 148 SMs). Non-swap-AB: (17, 16384),
+# (40, 8192), (56, 5120) and (63, 34816) (two waves); swap-AB is kept for
+# (24, 34816) (one N tile per SM already), (48, 5120) and (17, 4096). Odd M also
+# covers the padded activation scales of the non-swap-AB path. The branch each
+# case takes holds for 148 SMs; other SM counts move the cases.
+BLOCKWISE_SMALL_M_FACTORS = [
+    (17, 16384, 1024),
+    (17, 4096, 256),
+    (24, 34816, 512),
+    (40, 8192, 512),
+    (48, 5120, 1024),
+    (56, 5120, 1024),
+    (63, 34816, 256),
+]
+
 
 @pytest.mark.parametrize(
-    "m,n,k", MNK_FACTORS + BLOCKWISE_PREFILL_FACTORS + BLOCKWISE_MISALIGNED_FACTORS
+    "m,n,k",
+    MNK_FACTORS
+    + BLOCKWISE_PREFILL_FACTORS
+    + BLOCKWISE_MISALIGNED_FACTORS
+    + BLOCKWISE_SMALL_M_FACTORS,
 )
 @pytest.mark.parametrize(
     "a_scale_group_shape,b_scale_group_shape", [((1, 128), (128, 128))]
