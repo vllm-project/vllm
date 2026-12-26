@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from abc import abstractmethod
 from collections.abc import Hashable, Iterable, Mapping
 from typing import Annotated, Any, Literal, Protocol, TypeAlias, TypeVar
@@ -99,6 +100,49 @@ class LlavaNextLikeConfig(LlavaLikeConfig, Protocol):
     image_grid_pinpoints: list[list[int]]
 
 
+# Based on: https://github.com/huggingface/text-generation-inference/blob/v3.0.1/server/text_generation_server/models/vlm_causal_lm.py#L86
+# with the anyres_max cap taken from LlavaOnevisionProcessor
+def get_num_unpadded_features(
+    *,
+    original_height: int,
+    original_width: int,
+    npatches: int,
+    num_patch_height: int,
+    num_patch_width: int,
+    vision_aspect_ratio: str = "anyres",
+) -> tuple[int, int]:
+    current_height = npatches * num_patch_height
+    current_width = npatches * num_patch_width
+
+    aspect_ratio = original_width / original_height
+    current_aspect_ratio = current_width / current_height
+
+    if aspect_ratio > current_aspect_ratio:
+        new_height = int(round(original_height * (current_width / original_width), 7))
+        padding = (current_height - new_height) // 2
+        current_height = current_height - (2 * padding)
+    else:
+        new_width = int(round(original_width * (current_height / original_height), 7))
+        padding = (current_width - new_width) // 2
+        current_width = current_width - (2 * padding)
+
+    unpadded_features = current_height * current_width
+    newline_features = current_height
+
+    if vision_aspect_ratio.startswith("anyres_max_"):
+        max_num_patches = int(vision_aspect_ratio.removeprefix("anyres_max_"))
+        ratio = math.sqrt(
+            current_height * current_width / (max_num_patches * npatches**2)
+        )
+        if ratio > 1.1:
+            height_factor = int(current_height // ratio)
+            width_factor = int(current_width // ratio)
+            unpadded_features = height_factor * width_factor
+            newline_features = height_factor
+
+    return (unpadded_features, newline_features)
+
+
 class LlavaNextProcessingInfo(BaseLlavaProcessingInfo):
     def get_hf_config(self) -> LlavaNextLikeConfig:
         return self.ctx.get_hf_config(LlavaNextConfig)
@@ -152,7 +196,6 @@ class LlavaNextProcessingInfo(BaseLlavaProcessingInfo):
 
         return unpadded_feature_size + newline_feature_size + base_feature_size
 
-    # Based on: https://github.com/huggingface/text-generation-inference/blob/v3.0.1/server/text_generation_server/models/vlm_causal_lm.py#L86
     @staticmethod
     def _get_num_unpadded_features(
         *,
@@ -162,29 +205,13 @@ class LlavaNextProcessingInfo(BaseLlavaProcessingInfo):
         num_patch_height: int,
         num_patch_width: int,
     ) -> tuple[int, int]:
-        current_height = npatches * num_patch_height
-        current_width = npatches * num_patch_width
-
-        aspect_ratio = original_width / original_height
-        current_aspect_ratio = current_width / current_height
-
-        if aspect_ratio > current_aspect_ratio:
-            new_height = int(
-                round(original_height * (current_width / original_width), 7)
-            )
-            padding = (current_height - new_height) // 2
-            current_height = current_height - (2 * padding)
-        else:
-            new_width = int(
-                round(original_width * (current_height / original_height), 7)
-            )
-            padding = (current_width - new_width) // 2
-            current_width = current_width - (2 * padding)
-
-        unpadded_features = current_height * current_width
-        newline_features = current_height
-
-        return (unpadded_features, newline_features)
+        return get_num_unpadded_features(
+            original_height=original_height,
+            original_width=original_width,
+            npatches=npatches,
+            num_patch_height=num_patch_height,
+            num_patch_width=num_patch_width,
+        )
 
     def get_image_size_with_most_features(self) -> ImageSize:
         hf_config = self.get_hf_config()
@@ -745,14 +772,12 @@ model_executor.models.llava_next.LlavaNextProcessingInfo.get_num_image_tokens].
             self.config.image_grid_pinpoints,
             vision_config.image_size,
         )
-        unpadded_features, newline_features = (
-            LlavaNextProcessingInfo._get_num_unpadded_features(
-                original_height=orig_height,
-                original_width=orig_width,
-                npatches=npatches,
-                num_patch_height=num_patch_height,
-                num_patch_width=num_patch_width,
-            )
+        unpadded_features, newline_features = get_num_unpadded_features(
+            original_height=orig_height,
+            original_width=orig_width,
+            npatches=npatches,
+            num_patch_height=num_patch_height,
+            num_patch_width=num_patch_width,
         )
         return base_tokens + unpadded_features + newline_features
 

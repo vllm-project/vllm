@@ -55,6 +55,7 @@ from .llava_next import (
     BaseLlavaNextMultiModalProcessor,
     LlavaNextLikeConfig,
     LlavaNextProcessingInfo,
+    get_num_unpadded_features,
 )
 from .siglip import SiglipVisionModel
 from .utils import (
@@ -154,8 +155,6 @@ class LlavaOnevisionProcessingInfo(LlavaNextProcessingInfo):
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"image": None, "video": None}
 
-    # Based on: https://github.com/huggingface/text-generation-inference/blob/v3.0.1/server/text_generation_server/models/vlm_causal_lm.py#L86
-    # with additional logic afterwards taken from LlavaOnevisionProcessor
     def _get_num_unpadded_features(
         self,
         *,
@@ -165,41 +164,14 @@ class LlavaOnevisionProcessingInfo(LlavaNextProcessingInfo):
         num_patch_height: int,
         num_patch_width: int,
     ) -> tuple[int, int]:
-        current_height = npatches * num_patch_height
-        current_width = npatches * num_patch_width
-
-        aspect_ratio = original_width / original_height
-        current_aspect_ratio = current_width / current_height
-
-        if aspect_ratio > current_aspect_ratio:
-            new_height = int(
-                round(original_height * (current_width / original_width), 7)
-            )
-            padding = (current_height - new_height) // 2
-            current_height = current_height - (2 * padding)
-        else:
-            new_width = int(
-                round(original_width * (current_height / original_height), 7)
-            )
-            padding = (current_width - new_width) // 2
-            current_width = current_width - (2 * padding)
-
-        unpadded_features = current_height * current_width
-        newline_features = current_height
-
-        vision_aspect_ratio = self.get_hf_config().vision_aspect_ratio
-        if vision_aspect_ratio.startswith("anyres_max_"):
-            max_num_patches = int(vision_aspect_ratio.removeprefix("anyres_max_"))
-            ratio = math.sqrt(
-                current_height * current_width / (max_num_patches * npatches**2)
-            )
-            if ratio > 1.1:
-                height_factor = int(current_height // ratio)
-                width_factor = int(current_width // ratio)
-                unpadded_features = height_factor * width_factor
-                newline_features = height_factor
-
-        return (unpadded_features, newline_features)
+        return get_num_unpadded_features(
+            original_height=original_height,
+            original_width=original_width,
+            npatches=npatches,
+            num_patch_height=num_patch_height,
+            num_patch_width=num_patch_width,
+            vision_aspect_ratio=self.get_hf_config().vision_aspect_ratio,
+        )
 
     def get_image_size_with_most_features(self) -> ImageSize:
         # NOTE: This hardcoded value is found via processor tests
@@ -602,24 +574,15 @@ class LlavaOnevisionForConditionalGeneration(
         patch_grid = (
             self.config.vision_config.image_size // self.config.vision_config.patch_size
         )
-        current_height = patch_grid * grid_h
-        current_width = patch_grid * grid_w
-
-        aspect_ratio = orig_width / orig_height
-        current_aspect_ratio = current_width / current_height
-        if aspect_ratio > current_aspect_ratio:
-            new_height = int(round(orig_height * current_width / orig_width, 7))
-            current_height -= 2 * ((current_height - new_height) // 2)
-        else:
-            new_width = int(round(orig_width * current_height / orig_height, 7))
-            current_width -= 2 * ((current_width - new_width) // 2)
-
-        ratio = math.sqrt(current_height * current_width / (9 * patch_grid**2))
-        if ratio > 1.1:
-            current_height = int(current_height // ratio)
-            current_width = int(current_width // ratio)
-
-        return patch_grid**2 + current_height * current_width + current_height
+        unpadded_features, newline_features = get_num_unpadded_features(
+            original_height=orig_height,
+            original_width=orig_width,
+            npatches=patch_grid,
+            num_patch_height=grid_h,
+            num_patch_width=grid_w,
+            vision_aspect_ratio=self.config.vision_aspect_ratio,
+        )
+        return patch_grid**2 + unpadded_features + newline_features
 
     def _get_video_output_tokens(self, num_frames: int) -> int:
         vision_config = self.config.vision_config
