@@ -268,7 +268,7 @@ Known issues:
       when tools are provided, that results in much better reliability when working with parallel tool calling.
 
 3. With the official Mistral format (`--tokenizer-mode mistral`) and a Tekken v11+ tokenizer, as in recent models such as Mistral Small 3.2, Ministral 3 and Magistral,
-   Chat Completions tool calls are constrained by [mistral-common](https://github.com/mistralai/mistral-common)'s grammar.
+   Chat Completions tool calls, and required or named tool calls in the Responses API, are constrained by [mistral-common](https://github.com/mistralai/mistral-common)'s grammar.
    For `tool_choice="required"` and named tool choice, this grammar allows content, including reasoning, before the tool calls, and the model is not told that a call is required.
    A call is therefore not guaranteed: the model can keep answering in text until `max_tokens` (`finish_reason="length"`).
    Tool names are enforced only for a named tool choice or when at least one tool sets `strict: true`, and argument schemas only for tools with `strict: true`.
