@@ -147,9 +147,12 @@ class SnapshotCache:
             for key in chain(self._evict_first, self.lru):
                 node = self.nodes[key]
                 gids = parent_ids if node.children else group_ids
-                blocks = chain.from_iterable(node.blocks[gid] for gid in gids)
                 # A block is freed if this snapshot holds the only reference to it.
-                frees_block = any(b.total_ref_cnt == 1 for b in blocks)
+                # Others reference contiguous blocks, so check both ends.
+                ends = ((b[0], b[-1]) for gid in gids if (b := node.blocks[gid]))
+                frees_block = any(
+                    b.total_ref_cnt == 1 for b in chain.from_iterable(ends)
+                )
                 # Evict shared prefixes last.
                 if frees_block and len(node.children) <= 1:
                     break
