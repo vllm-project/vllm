@@ -36,6 +36,13 @@ selection and weight-only fallback. An explicit
 `--quantization-config.linear.activation` override takes precedence over the
 checkpoint's activation format.
 
+## MXFP4 token embedding and LM head
+
+vLLM loads packed MXFP4 (W4A16) weights for the token embedding and the LM head.
+The embedding stays packed and only the looked-up rows are decoded. It is treated
+as quantized only when a layer pattern in the Quark config names it, and it cannot
+be tied to the LM head.
+
 ## Quantization Process
 
 After installing Quark, we will use an example to illustrate how to use Quark.
