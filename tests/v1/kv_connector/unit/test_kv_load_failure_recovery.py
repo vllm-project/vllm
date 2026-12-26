@@ -665,12 +665,14 @@ class _HMAMockConnector(Mock, SupportsHMA):
         return False, None
 
 
-def _multi_group_sync_load_scheduler(policy: str, *requests: Request) -> Scheduler:
-    """Two KV cache groups (full + sliding window); the first request loads
-    all but its last block synchronously."""
+def _multi_group_sync_load_scheduler(
+    policy: str, *requests: Request, swa_enabled: bool = True
+) -> Scheduler:
+    """Two KV cache groups (full + sliding window), or only the first; the first
+    request loads all but its last block synchronously."""
     scheduler = create_scheduler(
         create_vllm_config(kv_load_failure_policy=policy),
-        kv_cache_config=make_kv_cache_config(block_size=16, swa_enabled=True),
+        kv_cache_config=make_kv_cache_config(block_size=16, swa_enabled=swa_enabled),
     )
     for request in requests:
         scheduler.add_request(request=request)
@@ -762,6 +764,41 @@ def test_multi_group_sync_load_failure_recovers_sharing_requests(policy: str):
         else RequestStatus.FINISHED_ERROR
     )
     assert failed.status == sharing.status == expected
+
+
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+@pytest.mark.parametrize("report", ["failed_sync_recving", "invalid_block_ids"])
+@pytest.mark.parametrize("aborted", ["loader", "sharer"])
+def test_sync_load_failure_leaves_no_blocks_of_aborted_requests(
+    aborted: str, report: str, policy: str
+):
+    """A request aborted while its step runs is gone when the failed load is
+    reported. The blocks it holds over that load must leave the prefix cache."""
+    loader = create_request(num_tokens=64, common_prefix_len=48)
+    sharer = create_request(num_tokens=96, common_prefix_len=48)
+    scheduler = _multi_group_sync_load_scheduler(
+        policy, loader, sharer, swa_enabled=report == "failed_sync_recving"
+    )
+
+    scheduler_output = scheduler.schedule()
+    get_block_ids = scheduler.kv_cache_manager.get_block_ids
+    loader_blocks = get_block_ids(loader.request_id)
+    sharer_blocks = get_block_ids(sharer.request_id)
+    assert sharer_blocks[0][:3] == loader_blocks[0][:3]
+
+    request = loader if aborted == "loader" else sharer
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    failure = {
+        "failed_sync_recving": {loader.request_id},
+        "invalid_block_ids": set(loader_blocks[0][:3]),
+    }
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output([loader, sharer], **{report: failure[report]}),
+    )
+
+    assert not _cached(scheduler, loader_blocks)
+    assert not _cached(scheduler, sharer_blocks)
 
 
 @pytest.mark.parametrize("policy", ["recompute", "fail"])
