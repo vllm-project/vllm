@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
+import json
 import subprocess
 import tempfile
 import time
@@ -8,6 +10,8 @@ from pathlib import Path
 import pytest
 import requests
 import urllib3
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from prometheus_client.parser import text_string_to_metric_families
 
 from ..utils import RemoteOpenAIServer
@@ -225,6 +229,60 @@ def test_bench_serve_chat(server):
     print(result.stderr)
 
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+async def test_bench_serve_capped_burst(tmp_path: Path):
+    """A burst arrives together and refills free slots without reordering results."""
+    from vllm.benchmarks.serve import add_cli_args, main_async
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    prompts = [f"prompt-{i}" for i in range(64)]
+    dataset = tmp_path / "requests.jsonl"
+    dataset.write_text("".join(json.dumps({"prompt": p}) + "\n" for p in prompts))
+    refilled = asyncio.Event()
+    existing = asyncio.all_tasks()
+    tasks_at_first_request = None
+
+    async def completions(request: web.Request) -> web.Response:
+        nonlocal tasks_at_first_request
+        if tasks_at_first_request is None:
+            tasks_at_first_request = len(asyncio.all_tasks() - existing)
+        prompt = (await request.json())["prompt"]
+        if prompt == prompts[0]:
+            await asyncio.wait_for(refilled.wait(), timeout=10)
+        elif prompt == prompts[2]:
+            refilled.set()
+        chunk = json.dumps({"choices": [{"text": prompt}]})
+        return web.Response(text=f"data: {chunk}\n\ndata: [DONE]\n\n")
+
+    app = web.Application()
+    app.router.add_post("/v1/completions", completions)
+    parser = FlexibleArgumentParser()
+    add_cli_args(parser)
+    async with TestServer(app) as server:
+        args = parser.parse_args(
+            [
+                f"--base-url={str(server.make_url('')).rstrip('/')}",
+                "--model=stub",
+                "--dataset-name=custom",
+                f"--dataset-path={dataset}",
+                "--disable-shuffle",
+                "--skip-tokenizer-init",
+                "--ready-check-timeout-sec=0",
+                f"--num-prompts={len(prompts)}",
+                "--max-concurrency=2",
+                "--save-detailed",
+            ]
+        )
+        result = await main_async(args)
+
+    # Count includes the local server, but there must not be a task per prompt.
+    assert tasks_at_first_request is not None and tasks_at_first_request < len(prompts)
+    assert result["generated_texts"] == prompts
+    arrivals = [s - q for s, q in zip(result["start_times"], result["queue_times"])]
+    assert arrivals == [arrivals[0]] * len(prompts)
 
 
 def test_parse_spec_decode_metrics_per_position_drafts():

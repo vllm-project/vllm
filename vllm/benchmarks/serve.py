@@ -37,7 +37,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import aiohttp
 import numpy as np
@@ -537,9 +537,6 @@ async def get_request(
             The ending request rate for ramp-up.
 
     """
-    assert burstiness > 0, (
-        f"A positive burstiness factor is expected, but given {burstiness}."
-    )
     # Convert to list to get length for ramp-up calculations
     if isinstance(input_requests, Iterable) and not isinstance(input_requests, list):
         input_requests = list(input_requests)
@@ -916,6 +913,9 @@ async def benchmark(
     self_timed: bool = False,
     probe_request_rate: float = 0.0,
 ):
+    assert burstiness > 0, (
+        f"A positive burstiness factor is expected, but given {burstiness}."
+    )
     try:
         request_func = ASYNC_REQUEST_FUNCS[endpoint_type]
     except KeyError:
@@ -1108,22 +1108,23 @@ async def benchmark(
 
     pbar = None if disable_tqdm else tqdm(total=len(input_requests))
 
+    all_at_once = (
+        request_rate == float("inf") and ramp_up_strategy is None and not self_timed
+    )
     semaphore = (
         asyncio.Semaphore(max_concurrency)
-        if max_concurrency
+        if max_concurrency and not all_at_once
         else contextlib.nullcontext()
     )
 
-    async def limited_request_func(
-        request_func_input, session, pbar, request_arrival_time
-    ):
+    async def send_request(
+        request_input: RequestFuncInput, arrival: float
+    ) -> RequestFuncOutput:
         async with semaphore:
             output = await request_func(
-                request_func_input=request_func_input, session=session, pbar=pbar
+                request_func_input=request_input, session=session, pbar=pbar
             )
-        # Preserve start_time as the time the request was sent. It is used by
-        # throughput calculations; record client-side semaphore delay separately.
-        output.client_queue_time = output.start_time - request_arrival_time
+        output.client_queue_time = output.start_time - arrival
         return output
 
     probe_outputs: list[RequestFuncOutput] = []
@@ -1157,8 +1158,6 @@ async def benchmark(
         probe_task = asyncio.create_task(probe_loop())
 
     benchmark_start_time = time.perf_counter()
-    tasks: list[asyncio.Task] = []
-
     rps_change_events = []
     last_int_rps = -1
     if ramp_up_strategy is not None and ramp_up_start_rps is not None:
@@ -1170,22 +1169,7 @@ async def benchmark(
             }
         )
 
-    async for request, current_request_rate in get_request(
-        input_requests,
-        request_rate,
-        burstiness,
-        ramp_up_strategy,
-        ramp_up_start_rps,
-        ramp_up_end_rps,
-        self_timed,
-    ):
-        if ramp_up_strategy is not None:
-            current_int_rps = int(current_request_rate)
-            if current_int_rps > last_int_rps:
-                timestamp = datetime.now().isoformat()
-                for rps_val in range(last_int_rps + 1, current_int_rps + 1):
-                    rps_change_events.append({"rps": rps_val, "timestamp": timestamp})
-                last_int_rps = current_int_rps
+    def make_request_input(request: SampleRequest) -> RequestFuncInput:
         prompt, prompt_len, output_len, mm_content, request_id = (
             request.prompt,
             request.prompt_len,
@@ -1203,7 +1187,7 @@ async def benchmark(
         if isinstance(mm_content, (dict, list)):
             mm_content_typed = mm_content
 
-        request_func_input = RequestFuncInput(
+        return RequestFuncInput(
             model=req_model_id,
             model_name=req_model_name,
             prompt=prompt,
@@ -1218,15 +1202,47 @@ async def benchmark(
             request_id=request_id,
             chat_messages=request.chat_messages,
         )
-        request_arrival_time = time.perf_counter()
-        tasks.append(
-            asyncio.create_task(
-                limited_request_func(
-                    request_func_input, session, pbar, request_arrival_time
+
+    if all_at_once and max_concurrency:
+        # The whole backlog arrives at benchmark start. Pull the next prompt
+        # when a slot frees up so we only need one task per slot.
+        pending = enumerate(input_requests)
+        slots: list[RequestFuncOutput | None] = [None] * len(input_requests)
+
+        async def worker() -> None:
+            for i, request in pending:
+                slots[i] = await send_request(
+                    make_request_input(request), benchmark_start_time
                 )
+
+        workers = min(max_concurrency, len(input_requests))
+        await asyncio.gather(*(worker() for _ in range(workers)))
+        outputs = cast(list[RequestFuncOutput], slots)
+    else:
+        tasks = []
+        async for request, current_request_rate in get_request(
+            input_requests,
+            request_rate,
+            burstiness,
+            ramp_up_strategy,
+            ramp_up_start_rps,
+            ramp_up_end_rps,
+            self_timed,
+        ):
+            if ramp_up_strategy is not None:
+                current_int_rps = int(current_request_rate)
+                if current_int_rps > last_int_rps:
+                    timestamp = datetime.now().isoformat()
+                    for rps_val in range(last_int_rps + 1, current_int_rps + 1):
+                        rps_change_events.append(
+                            {"rps": rps_val, "timestamp": timestamp}
+                        )
+                    last_int_rps = current_int_rps
+            request_input = make_request_input(request)
+            tasks.append(
+                asyncio.create_task(send_request(request_input, time.perf_counter()))
             )
-        )
-    outputs: list[RequestFuncOutput] = await asyncio.gather(*tasks)
+        outputs = await asyncio.gather(*tasks)
 
     if pbar is not None:
         pbar.close()

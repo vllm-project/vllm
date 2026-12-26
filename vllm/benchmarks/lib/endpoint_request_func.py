@@ -103,7 +103,7 @@ class RequestFuncOutput:
     # HTTP status of a non-200 response; None for success or a transport error.
     status_code: int | None = None
     start_time: float = 0.0
-    # Time spent awaiting the benchmark client concurrency semaphore.
+    # Time from arrival at the benchmark client until the request is sent.
     client_queue_time: float = 0.0
     server_queue_time: float | None = None
     server_ttft: float | None = None
