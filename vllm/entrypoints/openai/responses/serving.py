@@ -1092,6 +1092,9 @@ class OpenAIServingResponses(GenerateBaseServing):
                 assert stored_response is not None
                 if stored_response.status not in ("completed", "cancelled"):
                     stored_response.status = "failed"
+            event_store_entry = self.event_store.get(response_id)
+            if event_store_entry is not None:
+                event_store_entry[1].set()
 
     async def responses_background_stream_generator(
         self,
@@ -1108,6 +1111,13 @@ class OpenAIServingResponses(GenerateBaseServing):
         event_deque, new_event_signal = self.event_store[response_id]
         start_index = 0 if starting_after is None else starting_after + 1
         current_index = start_index
+        terminal_event_types = {
+            "response.completed",
+            "response.incomplete",
+            "response.failed",
+            "response.cancelled",
+        }
+        terminal_statuses = {"completed", "incomplete", "failed", "cancelled"}
 
         while True:
             new_event_signal.clear()
@@ -1116,12 +1126,22 @@ class OpenAIServingResponses(GenerateBaseServing):
             while current_index < len(event_deque):
                 event = event_deque[current_index]
                 yield event
-                if getattr(event, "type", "unknown") in (
-                    "response.completed",
-                    "response.incomplete",
-                ):
+                if getattr(event, "type", "unknown") in terminal_event_types:
                     return
                 current_index += 1
+
+            # A resumed stream can begin past its terminal event. Failed and
+            # cancelled background requests may also finish without emitting
+            # a terminal event, so consult the stored response status as well.
+            if any(
+                getattr(event, "type", "unknown") in terminal_event_types
+                for event in event_deque
+            ):
+                return
+            async with self.response_store_lock:
+                response = self.response_store.get(response_id)
+                if response is not None and response.status in terminal_statuses:
+                    return
 
             await new_event_signal.wait()
 
