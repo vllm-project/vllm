@@ -41,7 +41,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import (
+    KVConnectorOutput,
+    KVLoadAttestation,
+    KVLoadFailureReport,
+)
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
@@ -592,6 +596,66 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             agg_block_ids |= c.get_block_ids_with_load_errors()
         return agg_block_ids
+
+    def note_transfer_attempt(
+        self, request: "Request", transfer_generation: int
+    ) -> None:
+        """Forward the transfer identity to the child connector CHOSEN for
+        this request's load.
+
+        Selection happens in get_num_new_matched_tokens() (the first child
+        advertising tokens records itself in _requests_to_connector);
+        the scheduler calls this at admission, after selection and before
+        update_state_after_alloc(). Only the chosen child is performing
+        the external load, so only it may carry the attempt's identity:
+        notifying the other children as though they were loading too
+        would let them emit evidence for an attempt they never executed.
+
+        A child that ignores the notification (the base no-op) produces
+        identity-less evidence, which the scheduler's gates loudly reject
+        under the repair policy -- fail-closed, never silent.
+        """
+        chosen = self._requests_to_connector.get(request.request_id)
+        if chosen is None:
+            # No child was selected for this request: no load attempt
+            # exists to notify anyone about (the scheduler only calls this
+            # for requests with external computed tokens, which imply a
+            # selection; defensive no-op otherwise).
+            return
+        self._connectors[chosen].note_transfer_attempt(request, transfer_generation)
+
+    def get_load_failure_reports(self) -> list[KVLoadFailureReport]:
+        """Aggregate the children's structured load-failure reports.
+
+        Only the chosen child reports for a request it is actually
+        loading, but an unselected or misbehaving child's report is
+        preserved rather than filtered here: attribution and identity
+        are the scheduler's judgment, not the wrapper's. A child whose
+        getter raises propagates: an exception here means the child's
+        failure state is unknown, and reporting a partial or empty
+        list would read as healthy evidence the scheduler cannot
+        distinguish from "no failures".
+        """
+        evidence: list[KVLoadFailureReport] = []
+        for c in self._connectors:
+            evidence.extend(c.get_load_failure_reports())
+        return evidence
+
+    def get_load_attestations(self) -> list[KVLoadAttestation]:
+        """Aggregate the children's positive per-rank attestations.
+
+        Each TP rank's worker-side MultiConnector instance attests only
+        for the children that actually loaded on that rank; concatenation
+        preserves every statement (and every generation) unchanged, and
+        the TP output aggregator stamps the authoritative source_rank.
+        A child whose getter raises propagates: an exception here means
+        its positive statement cannot be trusted as complete, and a
+        partial list would look like complete evidence.
+        """
+        evidence: list[KVLoadAttestation] = []
+        for c in self._connectors:
+            evidence.extend(c.get_load_attestations())
+        return evidence
 
     def set_host_xfer_buffer_ops(self, copy_operation: CopyBlocksOp):
         """Set xPU-specific copy ops for all sub-connectors."""
