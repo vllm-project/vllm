@@ -138,7 +138,12 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
         )
 
         self.kernel = init_nvfp4_linear_kernel(
-            activation_quant_key=None, act_dtype=params_dtype
+            activation_quant_key=None,
+            act_dtype=params_dtype,
+            partition_weight_shape=(
+                input_size_per_partition,
+                sum(output_partition_sizes),
+            ),
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:

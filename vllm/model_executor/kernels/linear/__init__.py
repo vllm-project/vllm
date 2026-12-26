@@ -6,6 +6,7 @@ and their selectors. Import kernels from here rather than from the scheme
 subpackages; add new kernels and selectors here too.
 """
 
+import dataclasses
 from typing import Any, TypeVar
 
 import torch
@@ -1163,6 +1164,9 @@ def init_wfp8_a16_linear_kernel(
 def init_nvfp4_linear_kernel(
     activation_quant_key: QuantKey | None = kNvfp4Dynamic,
     act_dtype: torch.dtype | None = None,
+    partition_weight_shape: tuple[int, int] | None = None,
+    *,
+    _ignore_linear_backend: bool = False,
 ) -> NvFp4LinearKernel:
     """Select and instantiate the best NVFP4 linear kernel for the
     current platform.
@@ -1172,6 +1176,11 @@ def init_nvfp4_linear_kernel(
             weight-only (W4A16).
         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
             kernels are skipped for FP16 models. None if unknown.
+        partition_weight_shape: (in, out) features of this rank's weight
+            shard, so that kernels with alignment limits are skipped for
+            layers they cannot run. None if unknown.
+        _ignore_linear_backend: Select as if --linear-backend were "auto".
+            Used for a layer whose shape the requested backend cannot run.
 
     Returns:
         The kernel, or a placeholder for requantization sources, which have
@@ -1182,6 +1191,7 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
+    checkpoint_activation_key = activation_quant_key
     checkpoint_a16 = activation_quant_key is None
     activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
     use_a16 = activation_quant_key is None
@@ -1192,7 +1202,9 @@ def init_nvfp4_linear_kernel(
         )
 
     config = NvFp4LinearLayerConfig(
-        act_dtype=act_dtype, activation_quant_key=activation_quant_key
+        act_dtype=act_dtype,
+        activation_quant_key=activation_quant_key,
+        partition_weight_shape=partition_weight_shape,
     )
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
@@ -1206,7 +1218,11 @@ def init_nvfp4_linear_kernel(
     # overrides --linear-backend.
     force_kernel: type[NvFp4LinearKernel] | None = None
     quantization = "nvfp4_w4a16" if use_a16 else "nvfp4_w4a4"
-    linear_backend = _get_linear_backend(quantization=quantization)
+    linear_backend = (
+        "auto"
+        if _ignore_linear_backend
+        else _get_linear_backend(quantization=quantization)
+    )
     if envs.VLLM_BATCH_INVARIANT:
         if use_a16:
             force_kernel, bi_backend = HummingNvFp4LinearKernel, "humming"
@@ -1275,15 +1291,45 @@ def init_nvfp4_linear_kernel(
         possible = [kernel for kernel in possible if kernel in a16_kernels]
 
     # Apply --linear-backend filtering when set.
-    possible = _resolve_backend_kernels(
-        possible,
-        "NVFP4",
-        quantization=quantization,
+    filtered = (
+        prioritize_humming(possible, None)
+        if _ignore_linear_backend
+        else _resolve_backend_kernels(possible, "NVFP4", quantization=quantization)
     )
 
+    kernel_cls: type[NvFp4LinearKernel] | None
     kernel_cls, failure_reasons = _first_usable_kernel(
-        possible, config, kNvfp4Static, activation_quant_key
+        filtered, config, kNvfp4Static, activation_quant_key
     )
+    if (
+        kernel_cls is None
+        and linear_backend != "auto"
+        and partition_weight_shape is not None
+        and _first_usable_kernel(
+            filtered,
+            dataclasses.replace(config, partition_weight_shape=None),
+            kNvfp4Static,
+            activation_quant_key,
+        )[0]
+        is not None
+    ):
+        # The requested backend runs this NVFP4 layer type, but not at this
+        # layer's shape. Select this layer exactly as --linear-backend auto
+        # would, including its per-architecture preferences.
+        logger.warning_once(
+            "--linear-backend=%s cannot implement the NVFP4 linear layer with "
+            "weight shape %s (%s); using automatic selection for this layer.",
+            linear_backend,
+            partition_weight_shape,
+            "; ".join(failure_reasons),
+            scope="global",
+        )
+        return init_nvfp4_linear_kernel(
+            activation_quant_key=checkpoint_activation_key,
+            act_dtype=act_dtype,
+            partition_weight_shape=partition_weight_shape,
+            _ignore_linear_backend=True,
+        )
     if kernel_cls is not None:
         if kernel_cls is EmulationNvFp4LinearKernel and failure_reasons:
             logger.warning_once(

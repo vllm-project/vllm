@@ -3200,7 +3200,16 @@ def select_linear_kernel(
             config, w_q_param_name="weight", w_s_param_name="weight_scale"
         )
     if w.dtype == FP4_DTYPE:
-        return init_nvfp4_linear_kernel(activation_quant_key=spec.activation)
+        # act_dtype is only read by weight-only kernels, which a W4A4
+        # checkpoint can also reach through quantization_config.linear.
+        return init_nvfp4_linear_kernel(
+            activation_quant_key=spec.activation,
+            act_dtype=rt.input_dtype,
+            partition_weight_shape=(
+                layer.input_size_per_partition,
+                layer.output_size_per_partition,
+            ),
+        )
     if w.scale.dtype == MXFP8_SCALE_DTYPE:
         return init_mxfp8_linear_kernel(
             weight_shape=weight_shape or layer.weight.shape,
@@ -3363,7 +3372,7 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.fmt = format_scheme or FormatScheme()
         self.wkey = SCHEME_FOR[spec.weight]
         self.akey = None if spec.activation is None else SCHEME_FOR[spec.activation]
-        # Only the fp8/mxfp8 kernels read input_dtype; nvfp4 ignores it. During
+        # The fp8/mxfp8 kernels and NVFP4 W4A16 read input_dtype. During
         # real serving model_config is always set; fall back defensively when
         # there is no config context (bare unit-test dispatch).
         model_config = getattr(get_current_vllm_config_or_none(), "model_config", None)
