@@ -9,6 +9,7 @@ import numpy as np
 
 from vllm.lora.request import LoRARequest
 from vllm.lora.utils import get_captured_lora_counts
+from vllm.lora.variant_graph_capture import variant_for_modules
 
 if TYPE_CHECKING:
     from vllm.config.compilation import CompilationConfig
@@ -58,15 +59,39 @@ def get_num_active_loras_for_dispatch(
     return 0
 
 
+def set_lora_variant_for_dispatch(
+    runner: Any, req_ids: list[str], dummy_run: bool
+) -> None:
+    """With `--lora-variants`, pick the batch's variant for CUDA graph dispatch
+    and set the layer flags for it. Fails closed to `ALL_VARIANT` for an adapter
+    that is not resident yet or is reloaded this step."""
+    mgr = runner.lora_manager._adapter_manager
+    if mgr.lora_variants is None or dummy_run:
+        return
+    linear = mgr.lora_variants.linear_modules
+    modules = []
+    for r in runner.lora_state.get_activate_loras(req_ids):
+        adapter = None if r.load_inplace else mgr.get_adapter(r.lora_int_id)
+        mods = adapter.active_modules if adapter is not None else None
+        modules.append(mods & linear if mods is not None else None)
+    variant = variant_for_modules(mgr.lora_variants.variants, modules)
+    if modules:  # A batch without adapters runs no LoRA kernel.
+        mgr.lora_variants.set_flags(variant)
+    if runner.cudagraph_manager is not None:
+        runner.cudagraph_manager.lora_variant = variant
+
+
 def create_lora_capture_hook(
     lora_config: "LoRAConfig | None",
     runner: Any,
-) -> Callable[[int, int, int], None] | None:
+) -> Callable[[int, int, int, str], None] | None:
     """Create a hook to set up LoRA state before each cudagraph capture."""
     if lora_config is None:
         return None
 
-    def hook(num_active_loras: int, num_reqs: int, num_tokens: int) -> None:
+    def hook(
+        num_active_loras: int, num_reqs: int, num_tokens: int, lora_variant: str
+    ) -> None:
         # Match InputBatch.make_dummy: distribute the remainder evenly so no
         # dummy request exceeds ceil(num_tokens / num_reqs) tokens.
         num_scheduled = np.full(num_reqs, num_tokens // num_reqs, dtype=np.int32)
@@ -76,7 +101,9 @@ def create_lora_capture_hook(
         with runner.maybe_select_dummy_loras(
             lora_config, num_scheduled, num_active_loras=num_active_loras
         ):
-            pass
+            variants = runner.lora_manager._adapter_manager.lora_variants
+            if variants is not None:
+                variants.set_flags(lora_variant)
 
     return hook
 

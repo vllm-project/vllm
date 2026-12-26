@@ -47,6 +47,7 @@ class LoRAModel:
         is_3d_lora_weight: bool = False,
         *,
         modules_to_save: dict[str, LoRAFullModuleWeights] | None = None,
+        active_modules: frozenset[str] | None = None,
     ) -> None:
         """Args:
         lora_model_id: The integer id for the lora model.
@@ -56,6 +57,8 @@ class LoRAModel:
             fused (gate_up_proj / down_proj) layout. Propagated from the
             originating LoRARequest. Only consulted by the LoRA model
             manager when enable_mixed_moe_lora_format is on.
+        active_modules: Checkpoint module names the adapter targets, for
+            `--lora-variants`. None if not known.
 
         """
         self.id = lora_model_id
@@ -67,6 +70,7 @@ class LoRAModel:
         self.loras: dict[str, LoRALayerWeights] = loras
         self.modules_to_save = modules_to_save or {}
         self.is_3d_lora_weight = is_3d_lora_weight
+        self.active_modules = active_modules
 
     def clone(self, lora_model_id: int) -> "LoRAModel":
         """Return a copy of the object with different ids.
@@ -78,6 +82,7 @@ class LoRAModel:
             loras=self.loras.copy(),
             is_3d_lora_weight=self.is_3d_lora_weight,
             modules_to_save=self.modules_to_save.copy(),
+            active_modules=self.active_modules,
         )
 
     def get_lora(self, module_name: str) -> LoRALayerWeights | None:
@@ -236,7 +241,13 @@ class LoRAModel:
                 f"adapter, received {sorted(modules_to_save)}."
             )
 
-        return cls(lora_model_id, peft_helper.r, loras, modules_to_save=modules_to_save)
+        return cls(
+            lora_model_id,
+            peft_helper.r,
+            loras,
+            modules_to_save=modules_to_save,
+            active_modules=frozenset(n.rsplit(".", 1)[-1] for n in loras),
+        )
 
     @classmethod
     def from_local_checkpoint(

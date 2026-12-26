@@ -143,6 +143,9 @@ def test_from_lora_tensors(qwen3_lora_files, device):
             f"{lora.lora_a.shape=}, {lora.lora_b.shape=}"
         )
         assert lora.lora_a.shape[0] == 8
+    # Checkpoint module names, for `--lora-variants`.
+    assert lora_model.active_modules == set(peft_helper.target_modules)
+    assert lora_model.clone(2).active_modules == lora_model.active_modules
 
 
 @pytest.mark.parametrize("is_pooling_model", [False, True])
