@@ -495,6 +495,10 @@ fn fake_chat_tokenizer() -> TestTokenizer {
         .with_regular_token("<|END_THINKING|>", 0xF004)
         .with_regular_token("◁think▷", 0xF005)
         .with_regular_token("◁/think▷", 0xF006)
+        .with_special_token("<|open|>", 0xF007)
+        .with_special_token("<|close|>", 0xF008)
+        .with_special_token("<|sep|>", 0xF009)
+        .with_special_token("<|end_of_msg|>", 0xF00A)
         .with_regular_token("<｜fim▁hole｜>", 128800)
         .with_regular_token("<｜fim▁begin｜>", 128801)
         .with_regular_token("<｜fim▁end｜>", 128802)
@@ -1335,6 +1339,52 @@ async fn openai_routes_strip_billing_headers_only_from_system_messages() {
         assert_eq!(status, StatusCode::OK, "{route}: {response}");
         engine_task.finish().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_rejects_tool_grammar_over_shared_budget() {
+    let parser = ParserSelection::Explicit("kimi_k3".to_string());
+    let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
+        Arc::new(FakeChatBackend::new().with_parser_selections(parser.clone(), parser)),
+        default_stream_output_specs(),
+    )
+    .await;
+    let values = (0..4096).collect::<Vec<_>>();
+    let make_tool = |name| {
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {"value": {"enum": values}},
+                    "required": ["value"],
+                    "additionalProperties": false
+                }
+            }
+        })
+    };
+    let mut body = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tool_choice": "required",
+        "tools": [make_tool("lookup"), make_tool("search")],
+    });
+
+    let (status, error) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["param"], "tools");
+    assert_eq!(
+        error["error"]["message"],
+        "failed to build output grammar: tool parameter schemas are too complex"
+    );
+
+    body["tools"].as_array_mut().unwrap().pop();
+    let (status, response) = post_json(&mut app, "/v1/chat/completions", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.await.expect("mock engine task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
