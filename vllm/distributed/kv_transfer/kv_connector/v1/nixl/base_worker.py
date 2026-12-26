@@ -3042,7 +3042,9 @@ class NixlBaseConnectorWorker:
                 num_decode_blocks = len(decode_block_ids[i])
                 assert num_decode_blocks <= len(prefill_group)
                 if num_decode_blocks < len(prefill_group):
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    prefill_block_ids[i] = (
+                        prefill_group[-num_decode_blocks:] if num_decode_blocks else []
+                    )
         else:
             # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
             # due to logical block rounding.
@@ -3077,7 +3079,9 @@ class NixlBaseConnectorWorker:
                     )
                     num_blocks = min(num_decode_blocks, num_prefill_blocks)
                     if num_decode_blocks < num_prefill_blocks:
-                        prefill_block_ids[i] = prefill_group[-num_blocks:]
+                        prefill_block_ids[i] = (
+                            prefill_group[-num_blocks:] if num_blocks else []
+                        )
                     else:
                         decode_block_ids[i] = decode_block_ids[i][:num_blocks]
                 elif (
@@ -3085,7 +3089,9 @@ class NixlBaseConnectorWorker:
                     and num_decode_blocks < num_prefill_blocks
                 ):
                     # Partial prefix cache hit for FA group.
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                    prefill_block_ids[i] = (
+                        prefill_group[-num_decode_blocks:] if num_decode_blocks else []
+                    )
                 else:
                     # TODO Handle prefix caching with different block_sizes
                     # Allocation rounding legitimately leaves up to

@@ -1018,6 +1018,71 @@ def test_apply_prefix_caching_mamba_hybrid(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
+    "has_mamba,local_block_ids,remote_block_ids,expected_local,expected_remote",
+    [
+        pytest.param(
+            False,
+            [[]],
+            [[1, 2, 3]],
+            [[]],
+            [[]],
+            id="non_mamba_zero_decode",
+        ),
+        pytest.param(
+            True,
+            [list(range(10)), []],
+            [list(range(10)), [10, 20, 42]],
+            [list(range(10)), []],
+            [list(range(10)), []],
+            id="mamba_ssm_zero_decode",
+        ),
+        pytest.param(
+            True,
+            [[], [42]],
+            [list(range(10)), [42]],
+            [[], [42]],
+            [[], [42]],
+            id="mamba_fa_zero_decode",
+        ),
+    ],
+)
+def test_apply_prefix_caching_zero_decode_blocks(
+    has_mamba,
+    local_block_ids,
+    remote_block_ids,
+    expected_local,
+    expected_remote,
+):
+    """A decode group that needs 0 blocks trims its prefill group to empty."""
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    worker = object.__new__(NixlConnectorWorker)
+    worker._has_mamba = has_mamba
+    worker._physical_blocks_per_logical_kv_block = 10
+    worker._group_spec_types = (
+        (AttentionSpec, MambaSpec) if has_mamba else (AttentionSpec,)
+    )
+    worker.kv_cache_config = make_kv_cache_config(
+        block_size=16, mamba_enabled=has_mamba
+    )
+
+    aligned_local, aligned_remote = worker._apply_prefix_caching(
+        local_block_ids,
+        remote_block_ids,
+        10,
+        10,
+    )
+
+    assert aligned_local == expected_local, (
+        f"Expected local {expected_local}, got {aligned_local}"
+    )
+    assert aligned_remote == expected_remote, (
+        f"Expected remote {expected_remote}, got {aligned_remote}"
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
     "local_physical_per_logical,remote_physical_per_logical,"
     "local_block_ids,remote_block_ids,"
     "expected_local,expected_remote",
