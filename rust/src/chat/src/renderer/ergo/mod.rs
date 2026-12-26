@@ -11,6 +11,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -103,13 +104,14 @@ impl ErgoChatRenderer {
         };
 
         let default_system = ChatMessage::system(DEFAULT_SYSTEM_PROMPT);
-        // A message that only declares tools writes no turn: its tools are in
-        // the tool block.
-        let mut messages: Vec<&ChatMessage> = request
+        // Tools are in the tool block, so a tool declaration is the message
+        // its text is, and writes no turn without text.
+        let messages: Vec<_> = request
             .messages
             .iter()
-            .filter(|message| !message.only_declares_tools())
+            .filter_map(ChatMessage::without_declared_tools)
             .collect();
+        let mut messages: Vec<&ChatMessage> = messages.iter().map(Cow::as_ref).collect();
         if !messages.iter().any(|message| {
             matches!(
                 message,
@@ -148,7 +150,7 @@ impl ErgoChatRenderer {
                     for block in content {
                         match block {
                             AssistantContentBlock::Reasoning { text } => reasoning.push_str(text),
-                            AssistantContentBlock::Text { text: part } => text.push_str(part),
+                            AssistantContentBlock::Text { text: part, .. } => text.push_str(part),
                             AssistantContentBlock::ToolCall(call) => tool_calls.push(call),
                         }
                     }
@@ -162,7 +164,7 @@ impl ErgoChatRenderer {
                         out.control(control.function_end);
                     }
                 }
-                ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+                ChatMessage::System { content } | ChatMessage::Developer { content } => {
                     let mut text = content_text(&request.tool_context, content)?;
                     if let Some(block) = tool_block.take() {
                         // One string, so a system prompt ending in "\n" merges with
@@ -173,6 +175,9 @@ impl ErgoChatRenderer {
                 }
                 ChatMessage::User { content } | ChatMessage::ToolResponse { content, .. } => {
                     out.text(&content_text(&request.tool_context, content)?)?;
+                }
+                ChatMessage::ToolDeclaration { .. } => {
+                    unreachable!("replaced by its text above")
                 }
                 ChatMessage::Custom { .. } => unreachable!("`label` rejects custom roles"),
             }
@@ -247,6 +252,7 @@ fn label(message: &ChatMessage) -> Result<&'static str> {
         ChatMessage::User { .. } => "User",
         ChatMessage::Assistant { .. } => "Assistant",
         ChatMessage::ToolResponse { .. } => "CodeExecutor",
+        ChatMessage::ToolDeclaration { .. } => unreachable!("replaced by its text"),
         ChatMessage::Custom { role, .. } => {
             return Err(Error::UnsupportedChatRole { role: role.clone() });
         }

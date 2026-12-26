@@ -9,8 +9,8 @@
 //!
 //! The tool-call fixture also snapshots the output grammars built by the initialized parser, one
 //! entry per distinct grammar with the rendered completion of every variant that builds it as a
-//! generation, as one file per model under `tests/grammar_replay/`. `grammar_replay.rs` replays
-//! these generations through the real XGrammar.
+//! generation, as one JSON Lines file per model under `tests/grammar_replay/`.
+//! `grammar_replay.rs` replays these generations through the real XGrammar.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -21,14 +21,13 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::{Stream, StreamExt as _, stream};
-use serde::ser::Error as _;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use serde_json_fmt::JsonFormat as JsonFmt;
 use vllm_chat::{
     AssistantContentBlock, AssistantMessage, AssistantMessageExt as _, AssistantToolCall,
     ChatEvent, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice, FinishReason,
     GenerationPromptMode, LoadModelBackendsOptions, ModelRegistry, NewChatOutputProcessorOptions,
-    ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
+    ParserSelection, Phase, RendererSelection, ToolStrictLevel, load_model_backends,
     register_builtin_models,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
@@ -167,7 +166,22 @@ enum ToolCallMixVariant {
     /// `auto` with a JSON schema, answered with tool calls only: builder
     /// grammars hold either schema-valid content or the calls.
     AutoSchemaCalls,
+    /// `auto` with a JSON schema and `parallel_tool_calls: false`, answered
+    /// with a single tool call.
+    AutoSchemaSingleCall,
+    /// `required` with a JSON schema, answered with tool calls only.
+    RequiredSchema,
+    /// `auto` with a JSON schema, answered with schema-valid content and then
+    /// tool calls: the content is a preamble, which the schema governs.
+    AutoSchemaContentThenCalls,
+    /// `auto` with a JSON schema on a route that labels commentary, answered
+    /// with commentary and then tool calls.
+    AutoSchemaCommentaryCalls,
 }
+
+/// The content of the `auto` variant, and the commentary of the variant that
+/// labels it.
+const CONTENT: &str = "I will call the tools.";
 
 /// The schema-valid content of the schema variants answered with content.
 const SCHEMA_CONTENT: &str = r#"{"answer":"sunny"}"#;
@@ -182,8 +196,13 @@ impl ToolCallMixVariant {
 
     fn tool_choice(self) -> ChatToolChoice {
         match self {
-            Self::Auto | Self::AutoSchemaContent | Self::AutoSchemaCalls => ChatToolChoice::Auto,
-            Self::Required => ChatToolChoice::Required,
+            Self::Auto
+            | Self::AutoSchemaContent
+            | Self::AutoSchemaCalls
+            | Self::AutoSchemaSingleCall
+            | Self::AutoSchemaContentThenCalls
+            | Self::AutoSchemaCommentaryCalls => ChatToolChoice::Auto,
+            Self::Required | Self::RequiredSchema => ChatToolChoice::Required,
             Self::Named => ChatToolChoice::Function {
                 name: "get_weather".to_string(),
             },
@@ -191,12 +210,16 @@ impl ToolCallMixVariant {
         }
     }
 
+    fn label_commentary(self) -> bool {
+        self == Self::AutoSchemaCommentaryCalls
+    }
+
+    fn parallel_tool_calls(self) -> bool {
+        self != Self::AutoSchemaSingleCall
+    }
+
     fn structured_outputs(self) -> Option<StructuredOutputsParams> {
-        matches!(
-            self,
-            Self::NoneSchema | Self::AutoSchemaContent | Self::AutoSchemaCalls
-        )
-        .then(|| {
+        (!matches!(self, Self::Auto | Self::Required | Self::Named)).then(|| {
             StructuredOutputsParams::json(serde_json::json!({
                 "type": "object",
                 "properties": { "answer": { "type": "string" } },
@@ -205,13 +228,15 @@ impl ToolCallMixVariant {
         })
     }
 
-    /// The expected text content and number of tool calls.
-    fn expected(self) -> (Option<&'static str>, usize) {
+    /// The expected text content, with its phase, and number of tool calls.
+    fn expected(self) -> (Option<(&'static str, Option<Phase>)>, usize) {
         match self {
-            Self::Auto => (Some("I will call the tools."), 2),
-            Self::Required | Self::AutoSchemaCalls => (None, 2),
-            Self::Named => (None, 1),
-            Self::NoneSchema | Self::AutoSchemaContent => (Some(SCHEMA_CONTENT), 0),
+            Self::Auto => (Some((CONTENT, None)), 2),
+            Self::Required | Self::AutoSchemaCalls | Self::RequiredSchema => (None, 2),
+            Self::Named | Self::AutoSchemaSingleCall => (None, 1),
+            Self::NoneSchema | Self::AutoSchemaContent => (Some((SCHEMA_CONTENT, None)), 0),
+            Self::AutoSchemaContentThenCalls => (Some((SCHEMA_CONTENT, None)), 2),
+            Self::AutoSchemaCommentaryCalls => (Some((CONTENT, Some(Phase::Commentary))), 2),
         }
     }
 }
@@ -450,9 +475,16 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::DisableReasoning { default: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so `auto` with a schema
-            // is refused.
-            with_schema: &[ToolCallMixVariant::NoneSchema],
+            // Muse builds its own grammar, so the case runs every schema variant.
+            with_schema: &[
+                ToolCallMixVariant::NoneSchema,
+                ToolCallMixVariant::AutoSchemaContent,
+                ToolCallMixVariant::AutoSchemaCalls,
+                ToolCallMixVariant::AutoSchemaSingleCall,
+                ToolCallMixVariant::RequiredSchema,
+                ToolCallMixVariant::AutoSchemaContentThenCalls,
+                ToolCallMixVariant::AutoSchemaCommentaryCalls,
+            ],
         }
     }
 
@@ -469,8 +501,6 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so `auto` with a schema
-            // is refused.
             with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
@@ -581,7 +611,14 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Compact,
             sort_json_keys: false,
-            with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
+            // Harmony builds its own grammar, so the case also runs a single
+            // call, a forced call, and a schema-valid preamble before calls.
+            with_schema: &[
+                ToolCallMixVariant::AutoSchemaCalls,
+                ToolCallMixVariant::AutoSchemaSingleCall,
+                ToolCallMixVariant::RequiredSchema,
+                ToolCallMixVariant::AutoSchemaContentThenCalls,
+            ],
         }
     }
 
@@ -682,7 +719,8 @@ roundtrip_tests! {
     hy_v4 => [reasoning_and_content, continue_final_message, tool_call_mix],
     muse_spark => [reasoning_and_content, continue_final_message, tool_call_mix],
     muse_glimmer => [reasoning_and_content, continue_final_message], // Glimmer drops content on tool-call turns in history
-    gpt_oss => [tool_call_mix], // Harmony strips reasoning in history if there's no tool call
+    // Harmony strips reasoning in history if there's no tool call.
+    gpt_oss => [tool_call_mix, phased_commentary],
     inkling => [reasoning_and_content, tool_call_mix],
     ergo => [reasoning_and_content, continue_final_message, tool_call_mix],
     mistral_large4 => [reasoning_and_content, continue_final_message, tool_call_mix],
@@ -732,6 +770,7 @@ async fn run_roundtrip_reasoning_and_content_inner(
         }
         content.push(AssistantContentBlock::Text {
             text: expected_text.to_string(),
+            phase: None,
         });
         AssistantMessage { content }
     };
@@ -785,7 +824,7 @@ async fn run_roundtrip_continue_final_message_inner(
                 text: "Need compute 2 + 2 directly.".to_string(),
             });
         }
-        content.push(AssistantContentBlock::Text { text });
+        content.push(AssistantContentBlock::Text { text, phase: None });
         let mut request = roundtrip_request(
             "roundtrip-continue-final-message",
             vec![
@@ -834,6 +873,53 @@ async fn run_roundtrip_continue_final_message_inner(
     Ok(())
 }
 
+/// Run the fixed fixture of commentary before a tool call, labeled by phase,
+/// for a format whose message headers name it.
+async fn run_roundtrip_phased_commentary(
+    case: &RoundtripCase,
+    backends: &vllm_chat::LoadedModelBackends,
+) -> Result<()> {
+    let mut request = roundtrip_request(
+        "roundtrip-phased-commentary",
+        vec![ChatMessage::text(ChatRole::User, "Check Shanghai weather.")],
+        test_tools(),
+        Some(ChatToolChoice::Auto),
+        None,
+        case.thinking_behavior,
+    );
+    request.label_commentary = true;
+    let assistant = AssistantMessage {
+        content: vec![
+            AssistantContentBlock::Text {
+                text: "I will check the weather.\nCalling the tool now.".to_string(),
+                phase: Some(Phase::Commentary),
+            },
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: "functions.get_weather:0".to_string(),
+                name: "get_weather".to_string(),
+                arguments: r#"{"location":"Shanghai"}"#.to_string(),
+            }),
+        ],
+    };
+    let result = run_roundtrip(case, backends, &request, assistant.clone()).await?;
+
+    // The commentary renders and parses back with its phase.
+    assert_eq!(result.parsed_message.content[0], assistant.content[0]);
+    let tool_calls = result.parsed_message.tool_calls().collect::<Vec<_>>();
+    assert_eq!(
+        tool_calls.len(),
+        1,
+        "parsed message: {:#?}",
+        result.parsed_message
+    );
+    assert_eq!(tool_calls[0].arguments, r#"{"location":"Shanghai"}"#);
+    assert_eq!(
+        result.rerendered_closed_completion,
+        result.closed_completion
+    );
+    Ok(())
+}
+
 /// Run the fixed reasoning+multiple-tools fixture for one model/parser case,
 /// once per tool-choice variant.
 async fn run_roundtrip_tool_call_mix(
@@ -867,15 +953,20 @@ async fn run_roundtrip_tool_call_mix_inner(
         case.thinking_behavior,
     );
     request.sampling_params.structured_outputs = variant.structured_outputs();
+    request.tool_context.parallel_tool_calls = variant.parallel_tool_calls();
+    request.label_commentary = variant.label_commentary();
     let expected_reasoning = "Need call the weather and add tools.";
     let (expected_text, tool_call_count) = variant.expected();
 
     let mut content = vec![AssistantContentBlock::Reasoning {
         text: expected_reasoning.to_string(),
     }];
-    content.extend(expected_text.map(|text| AssistantContentBlock::Text {
-        text: text.to_string(),
-    }));
+    content.extend(
+        expected_text.map(|(text, phase)| AssistantContentBlock::Text {
+            text: text.to_string(),
+            phase,
+        }),
+    );
     let tool_calls = [
         AssistantContentBlock::ToolCall(AssistantToolCall {
             id: "functions.get_weather:0".to_string(),
@@ -902,7 +993,7 @@ async fn run_roundtrip_tool_call_mix_inner(
     );
     assert_eq!(
         result.parsed_message.text(),
-        expected_text.unwrap_or_default()
+        expected_text.map_or("", |(text, _)| text)
     );
 
     let tool_calls = result.parsed_message.tool_calls().collect::<Vec<_>>();
@@ -1424,19 +1515,17 @@ fn incremental_decode_chunks(
     Ok(chunks)
 }
 
-/// Grammar replay cases of one model, replayed through the real XGrammar by
-/// `grammar_replay.py`.
+/// The model whose grammar replay cases `grammar_replay.py` replays through
+/// the real XGrammar: the first line of its grammar replay file, followed by
+/// one [`GrammarReplayCase`] per line.
 #[derive(Serialize)]
-struct GrammarReplayFile {
+struct GrammarReplayModel {
     /// Hugging Face model id whose tokenizer the replay loads.
     model_id: &'static str,
     /// Model vocabulary size, which sizes the XGrammar token mask.
     vocab_size: usize,
     /// Request stop set, passed to the matcher as `override_stop_tokens`.
-    #[serde(serialize_with = "serialize_one_line")]
     all_stop_token_ids: BTreeSet<u32>,
-    /// Distinct output grammars, in the order of the first variant building each.
-    grammars: Vec<GrammarReplayCase>,
 }
 
 /// One parser-built output grammar with the generations it must accept.
@@ -1455,19 +1544,7 @@ struct GrammarReplayGeneration {
     /// Generated completion text, without the stop token.
     completion: String,
     /// Generated token IDs presented to the matcher, ending with a stop token.
-    #[serde(serialize_with = "serialize_one_line")]
     generation_token_ids: Vec<u32>,
-}
-
-/// Serialize a token ID list on one line inside the pretty-printed file.
-fn serialize_one_line<S: Serializer>(
-    token_ids: &impl Serialize,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    let json = spaced_json_fmt().format_to_string(token_ids).map_err(S::Error::custom)?;
-    serde_json::value::RawValue::from_string(json)
-        .map_err(S::Error::custom)?
-        .serialize(serializer)
 }
 
 /// Directory of checked-in grammar replay files.
@@ -1484,7 +1561,7 @@ fn check_grammar_replay_file(
     results: Vec<(ToolCallMixVariant, RoundtripResult)>,
 ) -> Result<()> {
     let model_name = case.model_id.rsplit_once('/').map_or(case.model_id, |(_, name)| name);
-    let path = grammar_replay_dir().join(format!("{model_name}.json"));
+    let path = grammar_replay_dir().join(format!("{model_name}.jsonl"));
     let outline_path = path.with_extension("txt");
     let results = results
         .into_iter()
@@ -1588,15 +1665,19 @@ fn check_grammar_replay_file(
     }
     expect_test::expect_file![outline_path].assert_eq(&outline);
 
-    let file = GrammarReplayFile {
+    let model = GrammarReplayModel {
         model_id: case.model_id,
         vocab_size: backends.text_backend.model_vocab_size(),
         all_stop_token_ids,
-        grammars,
     };
-    let mut json = serde_json::to_string_pretty(&file)?;
-    json.push('\n');
-    expect_test::expect_file![path].assert_eq(&json);
+    // The model, then the distinct output grammars, in the order of the first
+    // variant building each, one JSON value per line.
+    let mut json_lines = serde_json::to_string(&model)? + "\n";
+    for case in &grammars {
+        json_lines += &serde_json::to_string(case)?;
+        json_lines.push('\n');
+    }
+    expect_test::expect_file![path].assert_eq(&json_lines);
 
     Ok(())
 }

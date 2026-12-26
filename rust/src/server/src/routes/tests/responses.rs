@@ -1365,6 +1365,114 @@ async fn responses_streaming_emits_ordered_event_sequence() {
     assert_eq!(completed["usage"]["output_tokens"], 3);
 }
 
+/// The fake tokenizer with Harmony's structural tokens.
+fn harmony_tokenizer() -> TestTokenizer {
+    [
+        "<|start|>",
+        "<|message|>",
+        "<|end|>",
+        "<|call|>",
+        "<|return|>",
+        "<|channel|>",
+        "<|constrain|>",
+    ]
+    .into_iter()
+    .zip(0xF200..)
+    .fold(fake_chat_tokenizer(), |tokenizer, (token, id)| {
+        tokenizer.with_special_token(token, id)
+    })
+}
+
+/// A backend that parses Harmony messages, for gpt-oss.
+fn harmony_backend() -> FakeChatBackend {
+    let tokenizer = Arc::new(harmony_tokenizer());
+    FakeChatBackend {
+        parsers: ResolvedParsers::new(
+            "openai/gpt-oss-20b",
+            tokenizer.clone(),
+            &ParserSelection::Auto,
+            &ParserSelection::Auto,
+            &crate::builtin_registry(),
+        )
+        .unwrap(),
+        tokenizer: Some(tokenizer),
+        ..FakeChatBackend::new()
+    }
+}
+
+/// The `phase` of each message item in `items`, `None` where the key is
+/// absent.
+fn message_phases<'a>(
+    items: impl IntoIterator<Item = &'a serde_json::Value>,
+) -> Vec<Option<&'a str>> {
+    items
+        .into_iter()
+        .filter(|item| item["type"] == "message")
+        .map(|item| item.get("phase").map(|phase| phase.as_str().unwrap()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_message_phase_agrees_across_events_and_output() {
+    let harmony = || {
+        let completion = [
+            "<|channel|>commentary<|message|>One.<|end|>",
+            "<|start|>assistant<|channel|>commentary<|message|>Two.<|end|>",
+            "<|start|>assistant<|channel|>final<|message|>Done.",
+        ]
+        .concat();
+        let tokens = harmony_tokenizer().encode(&completion, false).unwrap();
+        // '!' is the fake tokenizer's stop token.
+        let outputs = tokens
+            .chunks(3)
+            .map(|chunk| (chunk.to_vec(), None))
+            .chain([(vec![u32::from(b'!')], Some(EngineCoreFinishReason::Stop))])
+            .collect();
+        (Arc::new(harmony_backend()), outputs)
+    };
+    let positional = || {
+        (
+            Arc::new(FakeChatBackend::new()),
+            default_stream_output_specs(),
+        )
+    };
+    let labeled = [Some("commentary"), Some("final_answer")];
+    for ((backend, outputs), texts, phases) in [
+        (harmony(), &["One.\nTwo.", "Done."][..], &labeled[..]),
+        // A model that tells text apart only by position omits the key.
+        (positional(), &["hi"][..], &[None][..]),
+    ] {
+        for stream in [false, true] {
+            let (app, engine_task) =
+                test_app_with_backend_and_stream_output_specs(backend.clone(), outputs.clone())
+                    .await;
+            let payloads =
+                responses_payloads(&app, json!({ "input": "hello", "stream": stream })).await;
+            engine_task.await.expect("mock engine task");
+            let output = if stream {
+                let items = |kind: &str| -> Vec<_> {
+                    payloads
+                        .iter()
+                        .filter(|payload| payload["type"] == kind)
+                        .map(|payload| &payload["item"])
+                        .collect()
+                };
+                assert_eq!(message_phases(items("response.output_item.added")), phases);
+                assert_eq!(message_phases(items("response.output_item.done")), phases);
+                &payloads.last().unwrap()["response"]["output"]
+            } else {
+                &payloads[0]["output"]
+            };
+            let output = output.as_array().unwrap();
+            assert_eq!(message_phases(output), phases, "stream={stream}");
+            let output_texts: Vec<_> =
+                output.iter().map(|item| item["content"][0]["text"].as_str().unwrap()).collect();
+            assert_eq!(output_texts, texts, "stream={stream}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_streaming_emits_function_call_events() {

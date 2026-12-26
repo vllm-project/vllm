@@ -448,32 +448,79 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
 
     @property
     def supports_load_range(self) -> bool:
-        # WRITE on D with one full-attention group: P skips the range's prefix.
+        # WRITE on D: P skips each full-attention group's blocks before the
+        # range and still pushes every sliding window, ring buffer and Mamba
+        # state.
         sched = self.connector_scheduler
         groups = self._kv_cache_config.kv_cache_groups
         return (
             sched is not None
             and sched.mode == MoRIIOMode.WRITE
             and not sched.is_producer
-            and len(groups) == 1
-            and issubclass(groups[0].manager_cls, FullAttentionManager)
+            # Only the hybrid notify sends every group's blocks.
+            and (len(groups) == 1 or sched._is_hma_required)
+            and self._kv_cache_config.transfer_group_ids == tuple(range(len(groups)))
+            and all(
+                issubclass(
+                    g.manager_cls,
+                    (
+                        FullAttentionManager,
+                        SlidingWindowManager,
+                        MambaManager,
+                        CircularBufferManager,
+                    ),
+                )
+                for g in groups
+            )
         )
+
+    @functools.cached_property
+    def _range_block_sizes(self) -> list[int | None]:
+        """Each group's block size, None for groups P pushes whole."""
+        dcp_size = self._vllm_config.parallel_config.decode_context_parallel_size
+        return [
+            resolve_dcp_kv_block_size(g, dcp_size)
+            if issubclass(g.manager_cls, FullAttentionManager)
+            else None
+            for g in self._kv_cache_config.kv_cache_groups
+        ]
+
+    @functools.cached_property
+    def load_range_alignment(self) -> int | None:
+        # A range start must end a block in every full-attention group.
+        return math.lcm(*(b for b in self._range_block_sizes if b is not None))
+
+    def get_loadable_window_group_ids(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        if not self.supports_load_range:
+            return ()
+        # Only the endpoint of this request's WRITE load has complete states.
+        end, _ = self.get_num_new_matched_tokens(request, 0)
+        if not end or end_token != end:
+            return ()
+        return tuple(i for i, b in enumerate(self._range_block_sizes) if b is None)
 
     def update_state_after_alloc_for_range(
         self, request: "Request", blocks: "KVCacheBlocks", load_range: KVLoadRange
     ) -> None:
         assert self.connector_scheduler is not None
-        block_size = resolve_dcp_kv_block_size(
-            self._kv_cache_config.kv_cache_groups[0],
-            self._vllm_config.parallel_config.decode_context_parallel_size,
-        )
+        sizes = self._range_block_sizes
+        # Nonempty ranges start on block boundaries. A window-only load
+        # also skips the partial final block owned by the preceding source.
+        skips = [0 if b is None else cdiv(load_range.start_token, b) for b in sizes]
+        max_blocks = None
+        if len(sizes) == 1 and sizes[0] is not None:
+            # One full-attention group: P stops at the range end.
+            max_blocks = cdiv(load_range.end_token, sizes[0])
         self.connector_scheduler.update_state_after_alloc(
             request,
             blocks,
             load_range.num_tokens,
             self.connector_worker,
-            min_skip_blocks=load_range.start_token // block_size,
-            max_blocks=cdiv(load_range.end_token, block_size),
+            min_skip_blocks=skips[0] if len(skips) == 1 else skips,
+            max_blocks=max_blocks,
+            window_load=bool(load_range.window_group_ids),
         )
 
     def on_new_request(self, request: "Request") -> None:
@@ -1288,8 +1335,9 @@ class MoRIIOConnectorScheduler:
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
         connector_worker: "MoRIIOConnectorWorker | None" = None,
-        min_skip_blocks: int = 0,
+        min_skip_blocks: int | list[int] = 0,
         max_blocks: int | None = None,
+        window_load: bool = False,
     ):
         """Scheduler-side post-allocation hook (decode leg in WRITE mode).
 
@@ -1335,11 +1383,14 @@ class MoRIIOConnectorScheduler:
         )
         request_id = request.request_id
         self.map_request_id(request_id, transfer_id)
+        # A range load can leave no token here but still the windows and
+        # states P writes where it stops.
+        expects_write = num_external_tokens > 0 or window_load
         if (
             not self.is_producer
             and self.mode == MoRIIOMode.WRITE
             and params.get("do_remote_prefill")
-            and num_external_tokens > 0
+            and expects_write
         ):
             self._write_recvs_in_flight.setdefault(request_id, False)
         if params.get("do_remote_decode") and self.mode == MoRIIOMode.WRITE:
@@ -1537,7 +1588,7 @@ class MoRIIOConnectorScheduler:
                     _should_notify = self._global_dp_rank == remote_dp_rank
                 else:
                     _should_notify = self._is_kv_master
-                if _should_notify and num_external_tokens == 0:
+                if _should_notify and not expects_write:
                     # Nothing left to fetch (full local prefix hit), so release
                     # the producer's blocks instead of sending an empty
                     # allocation, which it rejects.
@@ -1583,6 +1634,12 @@ class MoRIIOConnectorScheduler:
                         skips = self._local_hit_skip_blocks(
                             request, blocks, block_notify_list
                         )
+                        # A range load gives P one skip count per group.
+                        if isinstance(min_skip_blocks, list):
+                            skips = [
+                                max(a, b)
+                                for a, b in zip(skips, min_skip_blocks, strict=True)
+                            ]
                         if any(skips):
                             num_skip_blocks = skips
                     else:
