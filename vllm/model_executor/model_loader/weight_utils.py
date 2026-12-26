@@ -1727,6 +1727,20 @@ def transformed_weight_loader(
 _DUMMY_E8M0_SCALE_BYTE = 120
 
 
+# Contiguous FP8 params are filled in chunks of this many elements so the bool
+# mask for random codes or the fp16 temporary for an explicit range stays small.
+_DUMMY_FP8_CHUNK_ELEMS = 64 * 1024 * 1024
+
+
+def _fp8_chunks(param: torch.Tensor) -> Iterable[torch.Tensor]:
+    if not param.is_contiguous():
+        yield param
+        return
+    flat = param.view(-1)
+    for start in range(0, flat.numel(), _DUMMY_FP8_CHUNK_ELEMS):
+        yield flat[start : start + _DUMMY_FP8_CHUNK_ELEMS]
+
+
 def _fill_random_fp8_codes(param: torch.Tensor, generator: torch.Generator) -> None:
     """Fill an 8-bit float tensor with random finite codes across its range.
 
@@ -1735,11 +1749,13 @@ def _fill_random_fp8_codes(param: torch.Tensor, generator: torch.Generator) -> N
     (few exponent codes) let power-capped GPUs run measurably faster than real
     weights do.
     """
-    raw = param.view(torch.uint8)
-    raw.random_(0, 256, generator=generator)
     codes = torch.arange(256, dtype=torch.uint8).view(param.dtype).float()
-    for code in (~codes.isfinite()).nonzero().flatten().tolist():
-        raw[raw == code] = 0
+    nonfinite_codes = (~codes.isfinite()).nonzero().flatten().tolist()
+    for part in _fp8_chunks(param):
+        raw = part.view(torch.uint8)
+        raw.random_(0, 256, generator=generator)
+        for code in nonfinite_codes:
+            raw[raw == code] = 0
 
 
 @torch.no_grad()
@@ -1837,9 +1853,10 @@ def initialize_single_dummy_weight(
     generator.manual_seed(seed)
     if torch.finfo(param.data.dtype).bits < 16:
         # uniform_ doesn't support < 16-bit datatypes (FP8)
-        tmp_param = torch.empty_like(param, dtype=torch.float16)
-        tmp_param.uniform_(low, high, generator=generator)
-        param.copy_(tmp_param)
+        for part in _fp8_chunks(param.data):
+            tmp = torch.empty_like(part, dtype=torch.float16)
+            tmp.uniform_(low, high, generator=generator)
+            part.copy_(tmp)
     else:
         param.uniform_(low, high, generator=generator)
 
