@@ -959,6 +959,32 @@ def test_outlines_choice_with_non_bmp_characters(tokenizer):
     assert grammar.accept_tokens("", tokenizer.encode(choices[0]))
 
 
+@pytest.mark.parametrize(
+    "choices",
+    [
+        ["Python 3.12", "Python", "Python 3"],
+        ["yes", "yes, please"],
+        ["a", ""],
+    ],
+)
+def test_outlines_choice_prefixes_stay_reachable(tokenizer, choices: list[str]):
+    """Every choice can be generated, also when one is a prefix of another."""
+    backend = OutlinesBackend(
+        VllmConfig(), tokenizer=tokenizer, vocab_size=len(tokenizer)
+    )
+    request_type, grammar_spec = get_structured_output_key(
+        StructuredOutputsParams(choice=choices)
+    )
+
+    def accepts(text: str) -> bool:
+        grammar = backend.compile_grammar(request_type, grammar_spec)
+        return grammar.accept_tokens(
+            "", [*tokenizer.encode(text), tokenizer.eos_token_id]
+        )
+
+    assert [c for c in choices if not accepts(c)] == []
+
+
 def test_xgrammar_compiles_choice_without_rewrite(tokenizer):
     """Frontends that skip Python request validation send `choice` as is."""
     choices = ["yes", "no\nplease"]
