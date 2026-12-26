@@ -484,22 +484,25 @@ class CPUOffloadingManager(OffloadingManager):
         request_level: bool = False,
     ) -> PrepareStoreOutput | None:
         return self._prepare_store(
-            self._admit_stores(keys, req_context, trigger, request_level),
+            keys,
             key_positions(keys, positions),
             req_context,
+            declined_keys=self._decline_stores(
+                keys, req_context, trigger, request_level
+            ),
             allow_partial=True,
             record_stored=True,
             drain=drain,
         )
 
-    def _admit_stores(
+    def _decline_stores(
         self,
         keys: Sequence[OffloadKey],
         req_context: ReqContext,
         trigger: StoreTrigger,
         request_level: bool,
-    ) -> Sequence[OffloadKey]:
-        """The offered keys that may be stored.
+    ) -> Collection[OffloadKey]:
+        """The offered keys that may not be stored.
 
         A resident chunk is a request reuse even if its tracker entry was aged
         out, so the threshold applies only to new store candidates. A
@@ -507,10 +510,10 @@ class CPUOffloadingManager(OffloadingManager):
         request-level store passes it: its tier needs every chunk.
         """
         if self.counts is None:
-            return keys
+            return ()
         state = self._get_request_cache_access(req_context)
         self._record_accesses(keys, state.counted_keys)
-        admitted_keys: list[OffloadKey] = []
+        declined_keys: set[OffloadKey] = set()
         for key in keys:
             if (
                 trigger is StoreTrigger.ON_PREEMPTION
@@ -518,11 +521,12 @@ class CPUOffloadingManager(OffloadingManager):
                 or self.counts.get(key, 0) >= self.store_threshold
                 or self._policy.get(key) is not None
             ):
-                admitted_keys.append(key)
-            elif key not in state.counted_keys:
+                continue
+            declined_keys.add(key)
+            if key not in state.counted_keys:
                 self.stores_skipped_in_current_batch += 1
         state.counted_keys.update(keys)
-        return admitted_keys
+        return declined_keys
 
     def _prepare_store(
         self,
@@ -530,6 +534,7 @@ class CPUOffloadingManager(OffloadingManager):
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
         *,
+        declined_keys: Collection[OffloadKey] = (),
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
@@ -545,7 +550,8 @@ class CPUOffloadingManager(OffloadingManager):
         for key in keys:
             chunk = self._policy.get(key)
             if chunk is None:
-                keys_to_store.append(key)
+                if key not in declined_keys:
+                    keys_to_store.append(key)
             elif chunk.invalidated:
                 continue
             elif chunk.is_ready:
