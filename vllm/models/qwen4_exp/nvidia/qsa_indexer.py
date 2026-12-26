@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -201,6 +201,8 @@ class QSAIndexer(nn.Module):
             cache_config=cache_config,
             vllm_config=vllm_config,
         )
+        self.decode_topk_calls = 0
+        self.decode_topk_skipped_calls = 0
 
     @property
     def block_topk(self) -> int:
@@ -281,6 +283,36 @@ class QSAIndexer(nn.Module):
         )
         raw_key_state_cache = self.raw_key_cache
         compressed_key_cache = self.compressed_key_cache.kv_cache
+
+        num_decode_tokens = compressed_metadata.num_decode_tokens
+        decode_query_len = compressed_metadata.decode_query_len
+        visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
+        hisparse_cache = getattr(attn, "hisparse_cache", None)
+        runtime = (
+            hisparse_cache.runtime
+            if hisparse_cache is not None and not hisparse_cache.draft_layer
+            else None
+        )
+        in_full_cg = False
+        skip_decode_topk = False
+        decode_visible = visible_blocks[:num_decode_tokens]
+        if not self.skip_topk and num_decode_tokens:
+            num_decodes = compressed_metadata.num_decodes
+            if num_decodes * decode_query_len != num_decode_tokens:
+                raise ValueError("QSA decode rows must form a uniform request batch")
+            if runtime is not None and runtime.retrieve_stride > 1:
+                in_full_cg = (
+                    get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+                )
+                # Mask visible_blocks before qsa_prepare so qsa_prepare remains
+                # the immediately preceding kernel for PDL on SM90+.
+                if not in_full_cg and runtime.is_decode_all_reuse(num_decodes):
+                    skip_decode_topk = True
+                elif in_full_cg or runtime.has_decode_reuse(num_decodes):
+                    row_mask = runtime.decode_row_reuse_mask(
+                        num_decodes, decode_query_len
+                    )
+                    decode_visible = torch.where(row_mask, 0, decode_visible)
 
         main_outputs: tuple[torch.Tensor, torch.Tensor] | None = None
         if attn.use_fused_qsa_prepare:
@@ -401,27 +433,27 @@ class QSAIndexer(nn.Module):
         elif out.shape != (num_tokens, self.block_topk):
             raise ValueError("QSA selection output has an invalid shape")
 
-        num_decode_tokens = compressed_metadata.num_decode_tokens
-        decode_query_len = compressed_metadata.decode_query_len
-        visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
         block_indices = out
         # Decode requests occupy the leading rows and share one query length.
         if num_decode_tokens:
             num_decodes = compressed_metadata.num_decodes
-            if num_decodes * decode_query_len != num_decode_tokens:
-                raise ValueError("QSA decode rows must form a uniform request batch")
-            decode_slice = slice(0, num_decode_tokens)
-            qsa_select_paged_decode(
-                q[decode_slice],
-                compressed_key_cache,
-                compressed_metadata.block_table[:num_decodes],
-                visible_blocks[decode_slice],
-                self.token_topk,
-                self.compress_ratio,
-                decode_query_len,
-                block_indices[decode_slice],
-                self.topk_backend,
-            )
+            if skip_decode_topk:
+                self.decode_topk_skipped_calls += 1
+            else:
+                if not in_full_cg:
+                    self.decode_topk_calls += 1
+                decode_slice = slice(0, num_decode_tokens)
+                qsa_select_paged_decode(
+                    q[decode_slice],
+                    compressed_key_cache,
+                    compressed_metadata.block_table[:num_decodes],
+                    decode_visible,
+                    self.token_topk,
+                    self.compress_ratio,
+                    decode_query_len,
+                    block_indices[decode_slice],
+                    self.topk_backend,
+                )
 
         # Prefill requests follow the leading decode rows in the reordered batch.
         if num_decode_tokens < num_tokens:

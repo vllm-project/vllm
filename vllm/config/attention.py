@@ -40,6 +40,13 @@ class HiSparseConfig:
     `--kv-transfer-config` (e.g. NIXL for P/D) is kept as written and composed
     with them through `MultiConnector`."""
 
+    retrieve_stride: int = Field(default=1, ge=1)
+    """Decode step interval between sparse Top-K KV retrievals from host memory
+    (StrideKV). When > 1, decode steps with
+    `global_decode_step % retrieve_stride != 0` reuse each request's previously
+    resolved GPU hot-buffer slots and append only newly generated local-window
+    tokens from pinned device pages."""
+
 
 @config
 class AttentionConfig:

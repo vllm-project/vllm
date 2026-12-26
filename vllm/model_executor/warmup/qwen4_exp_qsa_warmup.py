@@ -90,7 +90,15 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             prefill_width,
         )
 
-    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import hisparse_decode_paged_cache
+    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import (
+        get_qsa_stridekv_extra_units,
+        hisparse_decode_paged_cache,
+    )
+
+    extra_units = get_qsa_stridekv_extra_units(
+        worker.vllm_config, indexer.compress_ratio
+    )
+    decode_block_topk = indexer.block_topk + extra_units
 
     nvfp4_owner = owners.get(True)
     if nvfp4_owner is not None and nvfp4_owner.impl.use_nvfp4_triton:
@@ -109,9 +117,9 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         logger.info("Warmed up Qwen4Exp QSA NVFP4 kernels: %s.", nvfp4_profiles)
         if nvfp4_owner.index_group is not None:
             hot_profiles = warmup_qsa_nvfp4_triton(
-                *hisparse_decode_paged_cache(nvfp4_owner),
+                *hisparse_decode_paged_cache(nvfp4_owner, extra_units),
                 num_query_heads=nvfp4_owner.num_heads,
-                block_topk=indexer.block_topk,
+                block_topk=decode_block_topk,
                 compress_ratio=indexer.compress_ratio,
             )
             logger.info(
@@ -142,9 +150,9 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     )
     if owner.index_group is not None:
         hot_profiles = warmup_qsa_sparse_paged_attention(
-            *hisparse_decode_paged_cache(owner),
+            *hisparse_decode_paged_cache(owner, extra_units),
             num_query_heads=owner.num_heads,
-            block_topk=indexer.block_topk,
+            block_topk=decode_block_topk,
             compress_ratio=indexer.compress_ratio,
         )
         logger.info("Warmed up Qwen4Exp QSA HiSparse decode kernels: %s.", hot_profiles)

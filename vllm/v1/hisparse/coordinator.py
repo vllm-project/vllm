@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
@@ -33,6 +34,8 @@ from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+logger = init_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -190,6 +193,10 @@ class HiSparseCoordinator:
         # Released GPU block id -> (request, page) pairs still reading it.
         self._gpu_copy_readers: dict[int, tuple[tuple[str, int], ...]] = {}
         self._eviction_watcher = self._on_block_evicted
+        self.global_decode_step = 0
+        self.reuse_initialized_reqs: set[str] = set()
+        self.decode_retrieve_steps = 0
+        self.decode_reuse_steps = 0
 
     @property
     def gpu_pool(self) -> BlockPool:
@@ -484,6 +491,7 @@ class HiSparseCoordinator:
 
     def _unmap_evicted_page(self, request_id: str, page_idx: int) -> None:
         self._on_device_requests.discard(request_id)
+        self.reuse_initialized_reqs.discard(request_id)
         state = self.request_states.get(request_id)
         if state is None:
             return
@@ -970,6 +978,83 @@ class HiSparseCoordinator:
         self.transfers_to_send = []
         return command
 
+    def step_decode_reuse(
+        self,
+        scheduled_requests: Sequence[tuple[str, int, int, int]],
+        *,
+        retrieve_stride: int,
+        all_context_pages_on_device: bool,
+        residency_updates: Mapping[str, HiSparseResidencyUpdate],
+        reset_req_ids: Iterable[str] = (),
+    ) -> tuple[bool, frozenset[str]]:
+        """Advance the global decode clock and return StrideKV reuse state.
+
+        Each entry in `scheduled_requests` is
+        `(request_id, scheduled_start, scheduled_count, num_prompt_tokens)`.
+        """
+        if retrieve_stride <= 1:
+            return False, frozenset()
+
+        for req_id in reset_req_ids:
+            self.reuse_initialized_reqs.discard(req_id)
+
+        for req_id, update in residency_updates.items():
+            if any(0 in group_ids for group_ids in update.block_ids):
+                self.reuse_initialized_reqs.discard(req_id)
+
+        decode_req_ids: list[str] = []
+        has_prefill_rows = False
+        for req_id, start, count, num_prompt_tokens in scheduled_requests:
+            if count > 1:
+                has_prefill_rows = True
+                self.reuse_initialized_reqs.discard(req_id)
+            elif start + count > num_prompt_tokens:
+                decode_req_ids.append(req_id)
+            else:
+                self.reuse_initialized_reqs.discard(req_id)
+
+        if not decode_req_ids:
+            return False, frozenset()
+
+        step_idx = self.global_decode_step
+        self.global_decode_step += 1
+        is_global_reuse_step = (step_idx % retrieve_stride) != 0
+
+        if all_context_pages_on_device and has_prefill_rows:
+            self.reuse_initialized_reqs.difference_update(decode_req_ids)
+            self.decode_retrieve_steps += 1
+            return False, frozenset()
+
+        reuse_reqs = (
+            frozenset(
+                req_id
+                for req_id in decode_req_ids
+                if req_id in self.reuse_initialized_reqs
+            )
+            if is_global_reuse_step
+            else frozenset()
+        )
+        self.reuse_initialized_reqs.update(decode_req_ids)
+
+        num_reused = len(reuse_reqs)
+        num_retrieved = len(decode_req_ids) - num_reused
+        if num_retrieved == 0:
+            self.decode_reuse_steps += 1
+        else:
+            self.decode_retrieve_steps += 1
+        logger.debug(
+            "StrideKV decode step=%d (stride=%d): global_reuse=%s, "
+            "reused=%d/%d, retrieve_steps=%d, reuse_steps=%d",
+            step_idx,
+            retrieve_stride,
+            is_global_reuse_step,
+            num_reused,
+            len(decode_req_ids),
+            self.decode_retrieve_steps,
+            self.decode_reuse_steps,
+        )
+        return is_global_reuse_step, reuse_reqs
+
     def has_pending_block_frees(self) -> bool:
         """Whether an in-flight transfer will free GPU or host blocks on completion."""
         return any(
@@ -1091,6 +1176,7 @@ class HiSparseCoordinator:
     def free(self, request_id: str) -> None:
         """Detach the request; its host-synced pages stay readable GPU copies."""
         self._on_device_requests.discard(request_id)
+        self.reuse_initialized_reqs.discard(request_id)
         self._pending_import_tokens.pop(request_id, None)
         self._import_pages.pop(request_id, None)
         self._set_import_reservation(request_id, 0)

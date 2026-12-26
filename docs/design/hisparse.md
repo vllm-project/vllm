@@ -140,6 +140,28 @@ and recurrent state in their normal GPU cache groups. With prefix caching,
 prefixes are reused at whole scheduler-page boundaries; matching tokens past
 the boundary are recomputed.
 
+To reduce decode-time Top-K selection and host-to-GPU swap-in overhead under
+batched long-context decoding, set `hisparse_config.retrieve_stride` (default
+`1`, StrideKV):
+
+```bash
+vllm serve QSA_MODEL \
+  --attention-config.hisparse_config.auto_total_host_mem_gib 8 \
+  --attention-config.hisparse_config.retrieve_stride 2
+```
+
+When `retrieve_stride == 1` (the default), HiSparse retrieves on every decode
+step with zero extra memory or runtime overhead. When `retrieve_stride > 1`,
+`HiSparseCoordinator` maintains a global decode step clock so decode batches
+synchronize retrieval on `global_decode_step % stride == 0` and reuse each
+request's cached hot-buffer physical slots on intervening steps, appending
+newly generated local-window units directly from pinned device tail pages.
+Newly admitted requests and requests whose device pages were evicted mid-stride
+fall back to a one-off retrieval and re-align at the next retrieve step.
+`retrieve_stride > 1` currently supports QSA models only; speculative decoding /
+MTP, DBO microbatching, and stride windows exceeding
+`ACTIVE_TAIL_PAGES * block_size` are rejected.
+
 QSA does not yet implement decode context parallelism, even without HiSparse.
 The current HiSparse configuration also rejects DCP.
 

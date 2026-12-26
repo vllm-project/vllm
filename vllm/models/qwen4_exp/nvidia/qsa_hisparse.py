@@ -16,9 +16,11 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
@@ -115,17 +117,265 @@ class QSADecodeRows:
     positions: torch.Tensor
     seq_lens: torch.Tensor
     token_to_req: torch.Tensor
+    attended_units: torch.Tensor | None = None
 
     @classmethod
     def empty(
-        cls, max_rows: int, block_topk: int, device: torch.device
+        cls,
+        max_rows: int,
+        block_topk: int,
+        device: torch.device,
+        *,
+        allocate_attended_units: bool = False,
     ) -> "QSADecodeRows":
         return cls(
             torch.empty(max_rows, block_topk, dtype=torch.int32, device=device),
             torch.empty(max_rows, dtype=torch.int64, device=device),
             torch.empty(max_rows, dtype=torch.int32, device=device),
             torch.arange(max_rows, dtype=torch.int32, device=device),
+            (
+                torch.empty(max_rows, block_topk + 1, dtype=torch.int32, device=device)
+                if allocate_attended_units
+                else None
+            ),
         )
+
+
+def get_qsa_stridekv_extra_units(vllm_config: VllmConfig, compress_ratio: int) -> int:
+    """Extra local-window compressed units needed between StrideKV refreshes."""
+    hisparse_cfg = vllm_config.attention_config.hisparse_config
+    if hisparse_cfg is None or hisparse_cfg.retrieve_stride <= 1:
+        return 0
+    return cdiv(
+        max_decode_query_len(vllm_config) * hisparse_cfg.retrieve_stride - 1,
+        compress_ratio,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_reqs",
+        "max_num_reqs",
+        "dev_num_blocks",
+        "attention_block_stride",
+    ]
+)
+def _stridekv_qsa_slots_kernel(
+    resolved_units_ptr,
+    positions_ptr,
+    token_to_req_ptr,
+    seq_lens_ptr,
+    state_indices_ptr,
+    req_reuse_mask_ptr,
+    cached_slots_ptr,
+    cached_visible_ptr,
+    device_bt_ptr,
+    attended_units_ptr,
+    virtual_blocks_ptr,
+    virtual_positions_ptr,
+    virtual_seq_lens_ptr,
+    stride_resolved_row,
+    stride_cached_row,
+    stride_dev_bt_row,
+    stride_attended_row,
+    stride_virtual_row,
+    num_reqs,
+    max_num_reqs,
+    dev_num_blocks,
+    attention_block_stride,
+    BLOCK_TOPK: tl.constexpr,
+    EXTRA_UNITS: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    DEV_UNITS_PER_BLOCK: tl.constexpr,
+    COLUMNS: tl.constexpr,
+    ALL_REUSE: tl.constexpr,
+) -> None:
+    VIRTUAL_TOPK: tl.constexpr = BLOCK_TOPK + EXTRA_UNITS
+    row = tl.program_id(0)
+    row_i64 = row.to(tl.int64)
+    position = tl.load(positions_ptr + row)
+    request = tl.load(token_to_req_ptr + row)
+    req_valid = (request >= 0) & (request < num_reqs)
+    state_row = tl.load(state_indices_ptr + request, mask=req_valid, other=-1)
+    valid_row = (
+        req_valid & (state_row >= 0) & (state_row < max_num_reqs) & (position >= 0)
+    )
+    state_row_i64 = tl.maximum(state_row, 0).to(tl.int64)
+
+    seq_len = tl.maximum(position.to(tl.int32) + 1, 0)
+    visible_cur = seq_len // COMPRESS_RATIO
+    tail = seq_len - visible_cur * COMPRESS_RATIO
+
+    cols = tl.arange(0, COLUMNS)
+    is_hist = cols < BLOCK_TOPK
+    is_extra = (cols >= BLOCK_TOPK) & (cols < VIRTUAL_TOPK)
+
+    if ALL_REUSE:
+        is_reuse = valid_row
+    else:
+        reuse_flag = tl.load(req_reuse_mask_ptr + request, mask=req_valid, other=0)
+        is_reuse = valid_row & (reuse_flag != 0)
+        is_retrieve = valid_row & (~is_reuse)
+
+        ret_hist = tl.load(
+            resolved_units_ptr + row_i64 * stride_resolved_row + cols,
+            mask=is_retrieve & is_hist,
+            other=-1,
+        )
+        tl.store(
+            cached_slots_ptr + state_row_i64 * stride_cached_row + cols,
+            ret_hist,
+            mask=is_retrieve & is_hist,
+        )
+        tl.store(
+            cached_visible_ptr + state_row_i64,
+            visible_cur.to(tl.int32),
+            mask=is_retrieve,
+        )
+        ret_tail = tl.load(
+            resolved_units_ptr + row_i64 * stride_resolved_row + BLOCK_TOPK,
+            mask=is_retrieve,
+            other=-1,
+        )
+
+    visible_0 = tl.load(cached_visible_ptr + state_row_i64, mask=is_reuse, other=0)
+    num_new_full = tl.minimum(tl.maximum(visible_cur - visible_0, 0), EXTRA_UNITS)
+    reuse_hist = tl.load(
+        cached_slots_ptr + state_row_i64 * stride_cached_row + cols,
+        mask=is_reuse & is_hist,
+        other=-1,
+    )
+    extra_k = cols - BLOCK_TOPK
+    extra_active = is_reuse & is_extra & (extra_k < num_new_full)
+    u = visible_0 + extra_k
+    dev_blk_idx = u // DEV_UNITS_PER_BLOCK
+    unit_in_blk = u % DEV_UNITS_PER_BLOCK
+    extra_in_bounds = extra_active & (u >= 0) & (dev_blk_idx < dev_num_blocks)
+    dev_phys_blk = tl.load(
+        device_bt_ptr + state_row_i64 * stride_dev_bt_row + dev_blk_idx,
+        mask=extra_in_bounds,
+        other=0,
+    )
+    extra_phys = tl.where(
+        extra_in_bounds & (dev_phys_blk > 0),
+        (dev_phys_blk.to(tl.int64) * attention_block_stride + unit_in_blk).to(tl.int32),
+        -1,
+    )
+    reuse_attended = tl.where(is_reuse, tl.where(is_hist, reuse_hist, extra_phys), -1)
+    tail_blk_idx = visible_cur // DEV_UNITS_PER_BLOCK
+    tail_unit_off = visible_cur % DEV_UNITS_PER_BLOCK
+    tail_in_bounds = (
+        is_reuse & (tail > 0) & (visible_cur >= 0) & (tail_blk_idx < dev_num_blocks)
+    )
+    tail_dev_blk = tl.load(
+        device_bt_ptr + state_row_i64 * stride_dev_bt_row + tail_blk_idx,
+        mask=tail_in_bounds,
+        other=0,
+    )
+    reuse_tail = tl.where(
+        tail_in_bounds & (tail_dev_blk > 0),
+        (tail_dev_blk.to(tl.int64) * attention_block_stride + tail_unit_off).to(
+            tl.int32
+        ),
+        -1,
+    )
+    if ALL_REUSE:
+        attended = reuse_attended
+        tail_phys = reuse_tail
+    else:
+        attended = tl.where(
+            is_retrieve, tl.where(is_hist, ret_hist, -1), reuse_attended
+        )
+        tail_phys = tl.where(is_retrieve, ret_tail, reuse_tail)
+
+    tl.store(
+        attended_units_ptr + row_i64 * stride_attended_row + cols,
+        attended.to(tl.int32),
+        mask=cols < VIRTUAL_TOPK,
+    )
+    tl.store(
+        attended_units_ptr + row_i64 * stride_attended_row + VIRTUAL_TOPK,
+        tail_phys.to(tl.int32),
+    )
+    v_blocks = tl.where((cols < VIRTUAL_TOPK) & (attended >= 0), cols, -1).to(tl.int32)
+    tl.store(
+        virtual_blocks_ptr + row_i64 * stride_virtual_row + cols,
+        v_blocks,
+        mask=cols < VIRTUAL_TOPK,
+    )
+    virtual_seq_len = VIRTUAL_TOPK * COMPRESS_RATIO + tail
+    tl.store(
+        virtual_positions_ptr + row,
+        tl.where(position < 0, -1, virtual_seq_len - 1).to(tl.int64),
+    )
+    req_seq_len = tl.load(
+        seq_lens_ptr + tl.maximum(request, 0), mask=req_valid, other=0
+    )
+    written = tl.minimum(
+        tl.maximum(req_seq_len - visible_cur * COMPRESS_RATIO, 0), COMPRESS_RATIO
+    )
+    tl.store(
+        virtual_seq_lens_ptr + row,
+        (VIRTUAL_TOPK * COMPRESS_RATIO + tl.where(tail > 0, written, 0)).to(tl.int32),
+    )
+
+
+def apply_stridekv_qsa_decode_rows(
+    *,
+    resolved_units: torch.Tensor,
+    positions: torch.Tensor,
+    token_to_req: torch.Tensor,
+    seq_lens: torch.Tensor,
+    request_state_indices: torch.Tensor,
+    req_reuse_mask: torch.Tensor,
+    cached_physical_slots: torch.Tensor,
+    cached_visible_units: torch.Tensor,
+    device_block_table: torch.Tensor,
+    attended_units: torch.Tensor,
+    out: QSADecodeRows,
+    block_topk: int,
+    extra_units: int,
+    compress_ratio: int,
+    dev_units_per_block: int,
+    attention_block_stride: int,
+    num_reqs: int,
+    all_reuse: bool,
+) -> None:
+    """Snapshot Retrieve slots or materialize Reuse slots with local tail units."""
+    num_rows = positions.shape[0]
+    virtual_topk = block_topk + extra_units
+    assert attended_units.shape == (num_rows, virtual_topk + 1)
+    assert out.block_indices.shape[1] == virtual_topk
+    _stridekv_qsa_slots_kernel[(num_rows,)](
+        resolved_units,
+        positions,
+        token_to_req,
+        seq_lens,
+        request_state_indices,
+        req_reuse_mask,
+        cached_physical_slots,
+        cached_visible_units,
+        device_block_table,
+        attended_units,
+        out.block_indices,
+        out.positions,
+        out.seq_lens,
+        resolved_units.stride(0),
+        cached_physical_slots.stride(0),
+        device_block_table.stride(0),
+        attended_units.stride(0),
+        out.block_indices.stride(0),
+        num_reqs,
+        cached_physical_slots.shape[0],
+        device_block_table.shape[1],
+        attention_block_stride,
+        BLOCK_TOPK=block_topk,
+        EXTRA_UNITS=extra_units,
+        COMPRESS_RATIO=compress_ratio,
+        DEV_UNITS_PER_BLOCK=dev_units_per_block,
+        COLUMNS=triton.next_power_of_2(virtual_topk),
+        ALL_REUSE=all_reuse,
+    )
 
 
 def relabel_qsa_decode_rows(
@@ -233,8 +483,13 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
             dtype=torch.int32,
             device=device,
         )
+        self.extra_units = get_qsa_stridekv_extra_units(vllm_config, self.block_size)
+        self.virtual_block_topk = self.block_topk + self.extra_units
         self.decode_rows = QSADecodeRows.empty(
-            get_sparse_mla_index_group_max_rows(vllm_config), self.block_topk, device
+            get_sparse_mla_index_group_max_rows(vllm_config),
+            self.virtual_block_topk,
+            device,
+            allocate_attended_units=self.extra_units > 0,
         )
         self.use_primts = self.is_nvfp4 and (
             current_platform.is_device_capability_family(100)
@@ -252,8 +507,8 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
             kv_cache_spec.num_kv_heads,
             kv_cache_spec.head_size,
             self.block_size,
-            (self.block_topk + 1) * self.block_size,
-            self.block_topk,
+            (self.virtual_block_topk + 1) * self.block_size,
+            self.virtual_block_topk,
             self.block_size,
             device,
         )
@@ -287,8 +542,8 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
                 spec.num_kv_heads,
                 spec.head_size,
                 self.block_size,
-                (self.block_topk + 1) * self.block_size,
-                self.block_topk,
+                (self.virtual_block_topk + 1) * self.block_size,
+                self.virtual_block_topk,
                 self.block_size,
                 self.device,
                 False,
@@ -348,6 +603,7 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
 
 def hisparse_decode_paged_cache(
     owner: torch.nn.Module,
+    extra_units: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The paged K/V view and block table HiSparse decode attends through."""
     group = owner.index_group
@@ -355,7 +611,12 @@ def hisparse_decode_paged_cache(
     kv_cache = owner.impl.kv_view(
         runtime.hot_units.view(-1, owner.indexer.compress_ratio, runtime.row_width)
     )
-    return kv_cache, runtime.index_group.shared_topk.physical_topk_indices
+    block_table = runtime.index_group.shared_topk.physical_topk_indices
+    if extra_units > 0:
+        block_table = block_table.new_empty(
+            block_table.shape[0], block_table.shape[1] + extra_units
+        )
+    return kv_cache, block_table
 
 
 def _cap_kv_len(
@@ -407,26 +668,95 @@ def run_hisparse_qsa_attention(
         logical_units = group.logical_topk_indices[:num_decode_tokens]
         assert metadata.seq_lens is not None
         decode_rows = metadata.decode_rows
-        relabel_qsa_decode_rows(
-            decode.block_indices,
-            decode.positions,
-            decode.token_to_req,
-            metadata.seq_lens,
-            compress_ratio,
-            logical_units,
-            decode_rows,
-        )
-        group.set_logical_topk_ready(0)
-        assert num_decode_tokens <= runtime.max_swap_rows
-        assert cache.host_block_table is not None
-        hot_units = cache.resolve_residency(
-            metadata.req_id_per_token,
-            cache.host_block_table,
-            logical_units,
-            block_size=metadata.block_size,
-            num_valid_rows=metadata.query_start_loc[-1:],
-        )
-        assert isinstance(hot_units, torch.Tensor)
+        if decode_rows.attended_units is None or cache.draft_layer:
+            relabel_qsa_decode_rows(
+                decode.block_indices,
+                decode.positions,
+                decode.token_to_req,
+                metadata.seq_lens,
+                compress_ratio,
+                logical_units,
+                decode_rows,
+            )
+            group.set_logical_topk_ready(0)
+            assert num_decode_tokens <= runtime.max_swap_rows
+            assert cache.host_block_table is not None
+            hot_units = cache.resolve_residency(
+                metadata.req_id_per_token,
+                cache.host_block_table,
+                logical_units,
+                block_size=metadata.block_size,
+                num_valid_rows=metadata.query_start_loc[-1:],
+            )
+            assert isinstance(hot_units, torch.Tensor)
+        else:
+            num_decodes = metadata.num_decodes
+            attended_units = decode_rows.attended_units[:num_decode_tokens]
+            block_topk = decode.block_indices.shape[1]
+            extra_units = decode_rows.block_indices.shape[1] - block_topk
+            hisparse_group = runtime.index_group
+            assert hisparse_group.cached_physical_slots is not None
+            assert hisparse_group.cached_visible_units is not None
+            assert runtime.request_state_indices is not None
+            assert runtime.req_reuse_mask is not None
+            assert cache.block_table is not None and cache.view is not None
+            in_full_cg = (
+                get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+            )
+            all_reuse = not in_full_cg and runtime.is_decode_all_reuse(num_decodes)
+            if all_reuse:
+                hisparse_group.decode_reuse_calls += 1
+                resolved_units = attended_units
+            else:
+                relabel_qsa_decode_rows(
+                    decode.block_indices,
+                    decode.positions,
+                    decode.token_to_req,
+                    metadata.seq_lens,
+                    compress_ratio,
+                    logical_units,
+                    decode_rows,
+                )
+                req_ids_for_resolve = metadata.req_id_per_token[:num_decode_tokens]
+                if in_full_cg or runtime.has_decode_reuse(num_decodes):
+                    decode_query_len = num_decode_tokens // num_decodes
+                    row_mask = runtime.decode_row_reuse_mask(
+                        num_decodes, decode_query_len
+                    )
+                    req_ids_for_resolve = torch.where(row_mask, -1, req_ids_for_resolve)
+                group.set_logical_topk_ready(0)
+                assert num_decode_tokens <= runtime.max_swap_rows
+                assert cache.host_block_table is not None
+                resolved = cache.resolve_residency(
+                    req_ids_for_resolve,
+                    cache.host_block_table,
+                    logical_units,
+                    block_size=metadata.block_size,
+                    num_valid_rows=metadata.query_start_loc[-1:],
+                )
+                assert isinstance(resolved, torch.Tensor)
+                resolved_units = resolved
+            apply_stridekv_qsa_decode_rows(
+                resolved_units=resolved_units,
+                positions=decode.positions,
+                token_to_req=decode.token_to_req,
+                seq_lens=metadata.seq_lens,
+                request_state_indices=runtime.request_state_indices,
+                req_reuse_mask=runtime.req_reuse_mask,
+                cached_physical_slots=hisparse_group.cached_physical_slots,
+                cached_visible_units=hisparse_group.cached_visible_units,
+                device_block_table=cache.block_table,
+                attended_units=attended_units,
+                out=decode_rows,
+                block_topk=block_topk,
+                extra_units=extra_units,
+                compress_ratio=compress_ratio,
+                dev_units_per_block=cache.view.block_size // compress_ratio,
+                attention_block_stride=runtime.residency_hot.attention_block_stride,
+                num_reqs=metadata.num_reqs,
+                all_reuse=all_reuse,
+            )
+            hot_units = attended_units
         impl.attend_paged(
             layer,
             QSAPagedRows(
