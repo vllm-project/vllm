@@ -566,6 +566,7 @@ class RadioWithNeck(nn.Module):
             last_hidden_state,
             quant_config=quant_config,
             prefix=f"{prefix}.sum_proj",
+            gather_output=True,
         )
         self.layer_norm3 = nn.LayerNorm(
             last_hidden_state, eps=1e-06, elementwise_affine=True
@@ -619,7 +620,10 @@ class RadioWithNeck(nn.Module):
             else:
                 param = adaptor_dict[name]
                 with torch.no_grad():
-                    default_weight_loader(param, w)
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, w)
 
         self.model_encoder.load_weights(model_encoder_weights)
 
@@ -785,7 +789,10 @@ class NemotronParseForConditionalGeneration(
                 trimmed_name = ".".join(name.split(".")[1:])
                 param = lm_head_dict[trimmed_name]
                 with torch.no_grad():
-                    default_weight_loader(param, w)
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, w)
             else:
                 logger.info("Found unexpected weight: %s", name)
 
