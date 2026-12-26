@@ -184,7 +184,6 @@ def _safe_open_body(body: str) -> str:
 
 
 class MuseToolParser(ToolParser):
-    _preserve_string_parameters = True
     _reasoning_recipients: tuple[str | None, ...] = (None, "self")
     _content_recipients: tuple[str | None, ...] = ("user", "commentary")
     _non_tool_recipients: tuple[str, ...] = ("self", "user", "commentary", "developer")
@@ -324,8 +323,6 @@ class MuseToolParser(ToolParser):
     def _parameter_types(
         self, request: ChatCompletionRequest | ResponsesRequest | None
     ) -> dict[str, ParameterTypes]:
-        if not self._preserve_string_parameters:
-            return {}  # MuseGlimmer keeps legacy decoding, so it never walks.
         return self._parameter_types_cache.for_tools(getattr(request, "tools", None))
 
     @staticmethod
