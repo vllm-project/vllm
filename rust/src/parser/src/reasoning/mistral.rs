@@ -5,7 +5,7 @@ use vllm_tokenizer::{DecodedText, DynTokenizer};
 
 use super::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
-    ReasoningParserContext, Result,
+    ReasoningParserContext, ReasoningTokenBoundaries, Result,
 };
 
 /// Reasoning parser for Mistral models using `[THINK]`/`[/THINK]` delimiters.
@@ -36,6 +36,10 @@ impl ReasoningParser for MistralReasoningParser {
     /// tokens would drop from the decoded text.
     fn preserve_special_tokens(&self) -> bool {
         true
+    }
+
+    fn reasoning_token_boundaries(&self) -> Option<ReasoningTokenBoundaries> {
+        Some(self.inner.token_boundaries())
     }
 
     fn push(&mut self, delta: DecodedText) -> Result<ReasoningDelta> {

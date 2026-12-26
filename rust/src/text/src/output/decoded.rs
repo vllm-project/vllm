@@ -52,6 +52,59 @@ impl Default for TextDecodeOptions {
     }
 }
 
+/// Token-level reasoning scope used to keep stop strings out of reasoning.
+///
+/// Built by the chat parser after prompt initialization; when present, client
+/// stop strings are only matched in visible content after the reasoning end
+/// token has been generated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopStringScope {
+    pub reasoning_start_token_id: u32,
+    pub reasoning_end_token_id: u32,
+    pub starts_in_reasoning: bool,
+}
+
+struct StopStringGate {
+    scope: StopStringScope,
+    in_reasoning: bool,
+    content_start: Option<usize>,
+}
+
+impl StopStringGate {
+    fn new(scope: StopStringScope) -> Self {
+        Self {
+            scope,
+            in_reasoning: scope.starts_in_reasoning,
+            content_start: (!scope.starts_in_reasoning).then_some(0),
+        }
+    }
+
+    /// Update the reasoning state for one generated token and return whether
+    /// stop strings may match on this token's newly decoded text.
+    fn observe_token(&mut self, token_id: u32, output_len: usize) -> bool {
+        if self.in_reasoning {
+            if token_id == self.scope.reasoning_end_token_id {
+                self.in_reasoning = false;
+                // The end marker is not content; content begins after it.
+                self.content_start = Some(output_len);
+            }
+            return false;
+        }
+
+        if token_id == self.scope.reasoning_start_token_id {
+            self.in_reasoning = true;
+            self.content_start = None;
+            return false;
+        }
+
+        true
+    }
+
+    fn min_match_start(&self) -> usize {
+        self.content_start.unwrap_or(usize::MAX)
+    }
+}
+
 const MAX_STOP_STRINGS_ENV: &str = "VLLM_MAX_STOP_STRINGS";
 const DEFAULT_MAX_STOP_STRINGS: usize = 4;
 
@@ -229,6 +282,7 @@ pub async fn decoded_text_event_stream(
     mut raw_stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>> + Unpin,
     mut decode_options: TextDecodeOptions,
     intermediate: bool,
+    stop_scope: Option<StopStringScope>,
     mut y: TryYielder<DecodedTextEvent, Error>,
 ) -> crate::Result<()> {
     let mut decoder: Option<Box<dyn IncrementalDecoder>> = None;
@@ -243,6 +297,7 @@ pub async fn decoded_text_event_stream(
     let mut sampling_mask_row_count: Option<usize> = None;
     let mut routed_experts = AuxOutputRows::default();
     let text_tokenizer = decode_options.detokenize.then_some(tokenizer.as_ref());
+    let mut stop_gate = stop_scope.map(StopStringGate::new);
 
     while let Some(next) = raw_stream.next().await {
         let mut output = next?;
@@ -327,9 +382,19 @@ pub async fn decoded_text_event_stream(
                 )?);
             }
             let new_bytes = decoder.push_token(token_id)?;
-            if output_token_count + tok_idx + 1 > decode_options.min_tokens as usize
+            let allow_stop = match stop_gate.as_mut() {
+                Some(gate) => gate.observe_token(token_id, decoder.output().len()),
+                None => true,
+            };
+            if allow_stop
+                && output_token_count + tok_idx + 1 > decode_options.min_tokens as usize
                 && let Some(stops) = decode_options.stop_strings.as_mut()
-                && let Some((idx, off)) = matches_stop_string(stops, decoder.output(), new_bytes)
+                && let Some((idx, off)) = matches_stop_string_from(
+                    stops,
+                    decoder.output(),
+                    new_bytes,
+                    stop_gate.as_ref().map_or(0, StopStringGate::min_match_start),
+                )
             {
                 let stop_str = stops.swap_remove(idx);
                 truncate_output_to = match decode_options.include_stop_str_in_output {
@@ -504,13 +569,29 @@ pub async fn decoded_text_event_stream(
 /// characters), the stop string that completes earliest in the text is selected,
 /// so the result matches appending one character at a time. Ties are broken by
 /// stop-list order.
+#[cfg(test)]
 fn matches_stop_string(stops: &[String], output: &str, new_bytes: usize) -> Option<(usize, usize)> {
+    matches_stop_string_from(stops, output, new_bytes, 0)
+}
+
+fn matches_stop_string_from(
+    stops: &[String],
+    output: &str,
+    new_bytes: usize,
+    min_match_start: usize,
+) -> Option<(usize, usize)> {
     // We compare byte subslices to avoid utf8 boundary problem
     let output = output.as_bytes();
+    if min_match_start > output.len() {
+        return None;
+    }
     let next_off = (output.len() + 1) - new_bytes;
     stops
         .iter()
-        .map(|ss| (ss.as_bytes(), ss.len(), next_off.saturating_sub(ss.len())))
+        .map(|ss| {
+            let start_off = next_off.saturating_sub(ss.len()).max(min_match_start);
+            (ss.as_bytes(), ss.len(), start_off)
+        })
         .enumerate()
         .filter_map(|(ss_idx, (ss, len, start_off))| {
             if len == 0 {
@@ -557,10 +638,17 @@ mod tests {
             Some(FinishReason::Length),
         ))]);
         let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
-        decoded_text_event_stream("test".into(), tokenizer, raw_stream, decode_options, false)
-            .collect_output()
-            .await
-            .unwrap()
+        decoded_text_event_stream(
+            "test".into(),
+            tokenizer,
+            raw_stream,
+            decode_options,
+            false,
+            None,
+        )
+        .collect_output()
+        .await
+        .unwrap()
     }
 
     /// With the real Qwen3 tokenizer, text streams as soon as each character
@@ -602,6 +690,7 @@ mod tests {
                 stream::iter(outputs.collect::<Vec<_>>()),
                 TextDecodeOptions::default(),
                 true,
+                None,
             )
             .collect::<Vec<_>>()
             .await;
@@ -636,6 +725,7 @@ mod tests {
             stream::iter([Ok(first), Ok(terminal)]),
             TextDecodeOptions::default(),
             true,
+            None,
         )
         .collect::<Vec<_>>()
         .await
@@ -674,6 +764,7 @@ mod tests {
             stream::iter([Ok(first), Ok(terminal)]),
             TextDecodeOptions::default(),
             false,
+            None,
         )
         .collect_output()
         .await
@@ -706,6 +797,7 @@ mod tests {
             stream::iter([Ok(terminal)]),
             TextDecodeOptions::default(),
             false,
+            None,
         )
         .collect_output()
         .await
@@ -769,6 +861,7 @@ mod tests {
             stream::iter(outputs.into_iter().map(Ok)),
             decode_options,
             true,
+            None,
         )
         .collect::<Vec<_>>()
         .await
@@ -938,6 +1031,7 @@ mod tests {
                 ..Default::default()
             },
             false,
+            None,
         )
         .collect_output()
         .await
@@ -1023,6 +1117,7 @@ mod tests {
             stream::iter([Ok(output)]),
             TextDecodeOptions::default(),
             false,
+            None,
         )
         .collect_output()
         .await
@@ -1162,6 +1257,7 @@ mod tests {
                     ..Default::default()
                 },
                 false,
+                None,
             )
             .collect_output()
             .await
@@ -1249,6 +1345,7 @@ mod tests {
             raw_stream,
             opts(&["ll"], 0),
             false,
+            None,
         )
         .collect_output()
         .await
@@ -1301,6 +1398,7 @@ mod tests {
             stream::iter([Ok(raw)]),
             opts(&["cx"], 0),
             false,
+            None,
         )
         .collect_output()
         .await
@@ -1346,6 +1444,7 @@ mod tests {
             stream::iter([Ok(first), Ok(second)]),
             opts(&["cx"], 0),
             false,
+            None,
         )
         .collect_output()
         .await
@@ -1373,6 +1472,7 @@ mod tests {
             stream::iter([Ok(first), Ok(second)]),
             opts(&["bc"], 0),
             false,
+            None,
         )
         .collect_output()
         .await
@@ -1460,6 +1560,7 @@ mod tests {
             raw_stream,
             opts(&["ll"], 0),
             false,
+            None,
         )
         .collect_output()
         .await
@@ -1630,5 +1731,129 @@ mod tests {
         // "世界" starts at byte 6
         let result = matches_stop_string(&stops, "你好世界", 3);
         assert_eq!(result, Some((0, 6)));
+    }
+
+    const TEST_THINK_START: u32 = 300;
+    const TEST_THINK_END: u32 = 301;
+
+    fn scoped_tokenizer(special_end: bool) -> DynTokenizer {
+        let tokenizer = TestTokenizer::new().with_regular_token("<think>", TEST_THINK_START);
+        let tokenizer = if special_end {
+            tokenizer.with_special_token("</think>", TEST_THINK_END)
+        } else {
+            tokenizer.with_regular_token("</think>", TEST_THINK_END)
+        };
+        Arc::new(tokenizer)
+    }
+
+    fn reasoning_stop_scope(starts_in_reasoning: bool) -> StopStringScope {
+        StopStringScope {
+            reasoning_start_token_id: TEST_THINK_START,
+            reasoning_end_token_id: TEST_THINK_END,
+            starts_in_reasoning,
+        }
+    }
+
+    async fn run_to_completion_with_scope(
+        tokenizer: DynTokenizer,
+        token_ids: Vec<u32>,
+        decode_options: TextDecodeOptions,
+        stop_scope: Option<StopStringScope>,
+    ) -> crate::output::CollectedTextOutput {
+        let prompt: Arc<[u32]> = Arc::from([]);
+        let raw_stream = stream::iter(vec![Ok(GenerateOutput::for_test(
+            Some(prompt),
+            token_ids,
+            Some(FinishReason::Length),
+        ))]);
+        decoded_text_event_stream(
+            "test-scope".into(),
+            tokenizer,
+            raw_stream,
+            decode_options,
+            false,
+            stop_scope,
+        )
+        .collect_output()
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stop_string_in_reasoning_is_ignored_until_reasoning_ends() {
+        let mut token_ids = ascii_tokens("abcTESTdef");
+        token_ids.push(TEST_THINK_END);
+        token_ids.extend(ascii_tokens("123TEST45"));
+
+        let output = run_to_completion_with_scope(
+            scoped_tokenizer(false),
+            token_ids,
+            opts(&["TEST"], 0),
+            Some(reasoning_stop_scope(true)),
+        )
+        .await;
+
+        assert_eq!(output.text, "abcTESTdef</think>123");
+        assert!(output.finish_reason.is_stop());
+    }
+
+    #[tokio::test]
+    async fn stop_string_only_in_reasoning_does_not_stop_request() {
+        let mut token_ids = ascii_tokens("abcZQ7def");
+        token_ids.push(TEST_THINK_END);
+        token_ids.extend(ascii_tokens("123</FINAL>"));
+
+        let output = run_to_completion_with_scope(
+            scoped_tokenizer(false),
+            token_ids,
+            opts(&["ZQ7"], 0),
+            Some(reasoning_stop_scope(true)),
+        )
+        .await;
+
+        assert_eq!(output.text, "abcZQ7def</think>123</FINAL>");
+        assert_eq!(output.finish_reason, FinishReason::Length);
+    }
+
+    #[tokio::test]
+    async fn stop_string_cannot_span_reasoning_end_marker() {
+        let mut token_ids = ascii_tokens("abc");
+        token_ids.push(TEST_THINK_END);
+        token_ids.extend(ascii_tokens("dxcd"));
+
+        let output = run_to_completion_with_scope(
+            scoped_tokenizer(true),
+            token_ids,
+            opts(&["cd"], 0),
+            Some(reasoning_stop_scope(true)),
+        )
+        .await;
+
+        assert_eq!(output.text, "abcdx");
+        assert!(output.finish_reason.is_stop());
+    }
+
+    #[tokio::test]
+    async fn stop_scope_without_reasoning_start_keeps_existing_behavior() {
+        let output = run_to_completion_with_scope(
+            scoped_tokenizer(false),
+            ascii_tokens("hello"),
+            opts(&["ll"], 0),
+            Some(reasoning_stop_scope(false)),
+        )
+        .await;
+
+        assert_eq!(output.text, "he");
+        assert!(output.finish_reason.is_stop());
+    }
+
+    #[test]
+    fn stop_string_from_respects_minimum_match_start() {
+        let stops = vec!["cd".to_string()];
+        assert_eq!(
+            matches_stop_string_from(&stops, "abcdxcd", 1, 3),
+            Some((0, 5))
+        );
+        assert_eq!(matches_stop_string_from(&stops, "abcd", 1, 3), None);
     }
 }

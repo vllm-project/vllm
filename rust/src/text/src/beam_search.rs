@@ -742,6 +742,7 @@ impl TextLlm {
             stream::iter([Ok(output)]),
             decode_options,
             false,
+            None,
         )
     }
 }
