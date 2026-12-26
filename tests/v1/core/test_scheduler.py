@@ -2053,6 +2053,10 @@ def test_same_step_duplicate_encoder_input_stays_cached():
 
     output = scheduler.schedule()
     assert output.scheduled_encoder_inputs == {request.request_id: [0]}
+    first, duplicate, future = output.scheduled_new_reqs[0].mm_features
+    assert first.data is not None
+    assert duplicate.data is None
+    assert future.data is not None
     _model_output(scheduler, output, [[]])
 
     # The second occurrence is partially consumed; the third is not scheduled.
@@ -11423,19 +11427,21 @@ def test_cpu_encoder_input_updates_resume_and_abort(async_scheduling):
     scheduler.update_from_output(second, model_output)
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
     resumed = scheduler.schedule()
-    assert resumed.scheduled_new_reqs[0].mm_features[0].data is not None
+    assert not resumed.scheduled_encoder_inputs
+    assert resumed.scheduled_new_reqs[0].mm_features[0].data is None
+    assert request.mm_features[0].data is not None
     assert resumed.encoder_input_updates == {}
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id not in scheduler.requests
     assert scheduler.schedule().encoder_input_updates == {}
 
 
-@pytest.mark.parametrize("prefix_hit", [False, True])
-def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
+@pytest.mark.parametrize("cache_hit", [None, "encoder", "prefix"])
+def test_cpu_encoder_input_updates_resend_after_kv_load_failure(cache_hit):
     """A sync KV load failure preempts the request and resends its pixels."""
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
-        enable_prefix_caching=prefix_hit,
+        enable_prefix_caching=cache_hit == "prefix",
     )
     warmup, request = create_requests(
         num_requests=2,
@@ -11444,7 +11450,7 @@ def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
         mm_hashes_list=[["image"], ["image"]],
         mm_positions=[[PlaceholderRange(offset=0, length=8)]] * 2,
     )
-    if prefix_hit:
+    if cache_hit:
         scheduler.add_request(warmup)
         warmup_output = scheduler.schedule()
         scheduler.update_from_output(
@@ -11460,7 +11466,7 @@ def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
         scheduler.finish_requests(warmup.request_id, RequestStatus.FINISHED_ABORTED)
     scheduler.add_request(request)
     first = scheduler.schedule()
-    assert (first.scheduled_new_reqs[0].mm_features[0].data is None) == prefix_hit
+    assert (first.scheduled_new_reqs[0].mm_features[0].data is None) == bool(cache_hit)
     model_output = ModelRunnerOutput(
         req_ids=[request.request_id],
         sampled_token_ids=[[1]],
@@ -11471,7 +11477,7 @@ def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
     scheduler.update_from_output(first, model_output)
     second = scheduler.schedule()
     assert second.encoder_input_updates == (
-        {} if prefix_hit else {request.request_id: {0: None}}
+        {} if cache_hit else {request.request_id: {0: None}}
     )
     # Evict the GPU embedding so the replay must encode, not hit that cache.
     scheduler.reset_encoder_cache()

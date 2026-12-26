@@ -70,6 +70,7 @@ class NewRequestData:
         prefill_token_ids: list[int],
         uses_mrope: bool = False,
         strip_computed_prompt_embeds: bool = False,
+        cached_encoder_input_ids: set[int] | None = None,
     ) -> "NewRequestData":
         prompt_embeds = request.prompt_embeds
         is_token_ids = request.prompt_is_token_ids
@@ -85,6 +86,7 @@ class NewRequestData:
                 request.mm_features,
                 request.num_computed_tokens,
                 uses_mrope=uses_mrope,
+                cached_encoder_input_ids=cached_encoder_input_ids,
             ),
             sampling_params=request.sampling_params,
             pooling_params=request.pooling_params,

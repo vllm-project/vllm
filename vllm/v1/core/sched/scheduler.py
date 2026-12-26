@@ -1912,6 +1912,9 @@ class Scheduler(SchedulerInterface):
                 req_to_new_blocks[req.request_id].get_block_ids(packed=True),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
+                cached_encoder_input_ids=self._get_encoder_cache_hits(
+                    req, scheduled_encoder_inputs
+                ),
                 # Recomputing a failed KV load can roll a request back below them.
                 strip_computed_prompt_embeds=self.connector is None
                 or not self.recompute_kv_load_failures,
@@ -3380,6 +3383,21 @@ class Scheduler(SchedulerInterface):
             request.num_output_placeholders -= num_new_tokens
             assert request.num_output_placeholders >= 0
         return new_token_ids, stopped
+
+    def _get_encoder_cache_hits(
+        self,
+        request: Request,
+        scheduled_encoder_inputs: dict[str, list[int]],
+    ) -> set[int] | None:
+        if not request.mm_features or self.is_encoder_decoder:
+            return None
+
+        if self.ec_connector is not None:
+            return None
+
+        cached = self.encoder_cache_manager.get_cached_input_ids(request)
+        scheduled = scheduled_encoder_inputs.get(request.request_id, ())
+        return cached.difference(scheduled)
 
     def _get_encoder_input_updates(
         self,

@@ -251,24 +251,26 @@ def strip_covered_mm_data(
     mm_features: list[MultiModalFeatureSpec],
     num_computed_tokens: int,
     uses_mrope: bool = False,
+    cached_encoder_input_ids: set[int] | None = None,
 ) -> list[MultiModalFeatureSpec]:
-    """Drop the tensor data of mm items whose placeholder span is fully inside
-    a prefix-cache-covered region: no encoder run can be scheduled for them,
-    so the workers never consume the payload fields. M-RoPE models keep
+    """Drop tensor data covered by the prefix or encoder cache. M-RoPE models keep
     CPU-side metadata fields used to compute positions. SHM address items
     are also kept so workers can balance the sender's reference count. The
     scheduler-side `Request` keeps the full features."""
-    if not mm_features or num_computed_tokens == 0:
+    if not mm_features or (num_computed_tokens == 0 and not cached_encoder_input_ids):
         return mm_features
 
-    def maybe_strip(f: MultiModalFeatureSpec) -> MultiModalFeatureSpec:
+    def maybe_strip(i: int, f: MultiModalFeatureSpec) -> MultiModalFeatureSpec:
         if (
             f.data is None
             # SHM address items must reach the worker so it can acknowledge
             # the sender's reference count before the item is evicted. This
             # mirrors how the SHM receiver identifies them ("address" in item).
             or "address" in f.data
-            or (f.mm_position.offset + f.mm_position.length > num_computed_tokens)
+            or (
+                f.mm_position.offset + f.mm_position.length > num_computed_tokens
+                and not (cached_encoder_input_ids and i in cached_encoder_input_ids)
+            )
         ):
             return f
 
@@ -279,7 +281,7 @@ def strip_covered_mm_data(
             )
         return replace(f, data=data)
 
-    return [maybe_strip(f) for f in mm_features]
+    return [maybe_strip(i, f) for i, f in enumerate(mm_features)]
 
 
 def group_and_batch_mm_items(
