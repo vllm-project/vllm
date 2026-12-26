@@ -1106,3 +1106,126 @@ def test_encoder_cap_keeps_the_alignment():
 def test_configs_that_would_stall_an_aligned_prefill_are_rejected(kwargs, message):
     with pytest.raises(ValueError, match=message):
         _aligned_scheduler(**kwargs)
+
+
+@pytest.mark.parametrize(
+    (
+        "block_size",
+        "max_num_batched_tokens",
+        "long_prefill_threshold",
+        "max_model_len",
+        "prefix_caching",
+        "expected_fragments",
+    ),
+    [
+        # 2048 floored to 1152 loses 43.8% of every non-final prefill chunk.
+        (1152, 2048, 0, 65536, True, ("effective chunk 1152", "43.8%", "e.g., 2304")),
+        # Qwen3.6-27B style block_size=1600 with MBT=2048 loses 21.9%.
+        (1600, 2048, 0, 65536, True, ("effective chunk 1600", "21.9%", "e.g., 3200")),
+        # Bottlenecked by long_prefill_token_threshold rather than MBT.
+        (
+            1152,
+            8192,
+            2048,
+            65536,
+            True,
+            (
+                "long_prefill_token_threshold=2048",
+                "effective chunk 1152",
+                "setting long_prefill_token_threshold",
+                "e.g., 2304",
+            ),
+        ),
+        # Tied limits: both MBT and long_prefill_token_threshold must be flagged.
+        (
+            1152,
+            2048,
+            2048,
+            65536,
+            True,
+            (
+                "max_num_batched_tokens=2048 and long_prefill_token_threshold=2048",
+                "effective chunk 1152",
+                "setting both max_num_batched_tokens and long_prefill_token_threshold",
+                "e.g., 2304",
+            ),
+        ),
+        # Aligned multiples produce no warning.
+        (1152, 2304, 0, 65536, True, ()),
+        (1152, 4608, 0, 65536, True, ()),
+        # Small remainder (<15% waste: 8192 -> 8064 is 1.6%) stays silent.
+        (1152, 8192, 0, 65536, True, ()),
+        # Sub-block budget advances without flooring to 0 -> stays silent.
+        (1152, 1024, 0, 65536, True, ()),
+        # Prompts can never exceed a single aligned chunk -> stays silent.
+        (1152, 2048, 0, 1152, True, ()),
+        # Prefix caching disabled -> Mamba split inactive -> stays silent.
+        (1152, 2048, 0, 65536, False, ()),
+    ],
+)
+def test_warn_mamba_chunk_alignment(
+    caplog_vllm,
+    _opt_model_config: ModelConfig,
+    block_size: int,
+    max_num_batched_tokens: int,
+    long_prefill_threshold: int,
+    max_model_len: int,
+    prefix_caching: bool,
+    expected_fragments: tuple[str, ...],
+) -> None:
+    model_config = (
+        _opt_model_config
+        if max_model_len == _opt_model_config.max_model_len
+        else ModelConfig(
+            model="facebook/opt-350m",
+            dtype="float16",
+            seed=42,
+            skip_tokenizer_init=True,
+            max_model_len=max_model_len,
+        )
+    )
+    num_blocks = 256
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=4,
+        max_num_batched_tokens=max_num_batched_tokens,
+        max_model_len=max_model_len,
+        long_prefill_token_threshold=long_prefill_threshold,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=model_config.is_encoder_decoder,
+        watermark=0.0,
+    )
+    cache_config = CacheConfig(
+        block_size=block_size,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=prefix_caching,
+    )
+    cache_config.num_gpu_blocks = num_blocks
+    vllm_config = VllmConfig(
+        scheduler_config=scheduler_config,
+        model_config=model_config,
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+    )
+    spec = MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,))
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["mamba"],
+                MambaManager.layer_config(spec, enable_prefix_caching=prefix_caching),
+            ),
+        ],
+    )
+    Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=block_size,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+    if expected_fragments:
+        for fragment in expected_fragments:
+            assert fragment in caplog_vllm.text
+    else:
+        assert "clips non-final prefill chunks" not in caplog_vllm.text

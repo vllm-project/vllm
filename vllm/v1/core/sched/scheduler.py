@@ -500,6 +500,8 @@ class Scheduler(SchedulerInterface):
         )
         if self.prefill_chunk_alignment > 1:
             self._validate_prefill_chunk_alignment()
+        if self.need_mamba_block_aligned_split:
+            self._warn_mamba_chunk_alignment()
         # Only split at shared-prefix junctions the manager can publish.
         self.mamba_shared_prefix_checkpoint = (
             self.mamba_partial_cache_hit
@@ -641,6 +643,53 @@ class Scheduler(SchedulerInterface):
                     f"Prefix caching every {cache_grid} tokens does not fit the "
                     f"prefill chunk alignment ({alignment})."
                 )
+
+    def _warn_mamba_chunk_alignment(self) -> None:
+        """Warn when Mamba block-aligned prefill splitting discards a large
+        fraction of the configured per-step prefill token budget."""
+        block_size = self.cache_config.block_size or self.block_size
+        if not block_size or block_size <= 1:
+            return
+        max_prefill_tokens = self.max_num_scheduled_tokens
+        long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
+        if 0 < long_prefill_threshold < max_prefill_tokens:
+            max_prefill_tokens = long_prefill_threshold
+            limit_desc = f"long_prefill_token_threshold={max_prefill_tokens}"
+            setting_desc = "long_prefill_token_threshold"
+        elif 0 < long_prefill_threshold == max_prefill_tokens:
+            limit_desc = (
+                f"max_num_batched_tokens={max_prefill_tokens} and "
+                f"long_prefill_token_threshold={long_prefill_threshold}"
+            )
+            setting_desc = (
+                "both max_num_batched_tokens and long_prefill_token_threshold"
+            )
+        else:
+            limit_desc = f"max_num_batched_tokens={max_prefill_tokens}"
+            setting_desc = "max_num_batched_tokens"
+        if max_prefill_tokens < block_size:
+            return
+        effective_chunk = (max_prefill_tokens // block_size) * block_size
+        if self.max_model_len <= effective_chunk:
+            return
+        wasted_tokens = max_prefill_tokens - effective_chunk
+        waste_ratio = wasted_tokens / max_prefill_tokens
+        if waste_ratio >= 0.15:
+            recommended = effective_chunk + block_size
+            logger.warning(
+                "Prefix caching on hybrid Mamba/Attention models clips "
+                "non-final prefill chunks to multiples of block_size=%d "
+                "(%s -> effective chunk %d, %.1f%% of per-step prefill "
+                "budget unused). Consider setting %s to a multiple of %d "
+                "(e.g., %d) to avoid cold-prefill latency regression.",
+                block_size,
+                limit_desc,
+                effective_chunk,
+                waste_ratio * 100.0,
+                setting_desc,
+                block_size,
+                recommended,
+            )
 
     def _mamba_block_aligned_split(
         self,
