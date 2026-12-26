@@ -12,6 +12,12 @@ BASE_IMAGE="quay.io/ascend/cann@sha256:cfa76a9bcd84dd81c487d6d26edb8b95e21405258
 VLLM_ASCEND_REPO="https://github.com/vllm-project/vllm-ascend.git"
 GH_PROXY_REWRITE="url.https://gh-proxy.test.osinfra.cn/https://github.com/.insteadOf=https://github.com/"
 
+# Indexes for the CPU-only runtime stack (same as the vllm-ascend image Dockerfile):
+# CPU torch wheels from the PyTorch CPU index, torch_npu / triton-ascend and the other
+# pinned deps from the Ascend PyPI mirrors.
+PYTORCH_CPU_INDEX_URL="https://download.pytorch.org/whl/cpu"
+ASCEND_PYPI_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+
 # Resolve vllm-ascend main to an exact commit so each run checks out one fixed
 # revision and the docker layer cache cannot reuse a checkout of another one.
 VLLM_ASCEND_SHA=$(git -c "${GH_PROXY_REWRITE}" ls-remote "${VLLM_ASCEND_REPO}" refs/heads/main | cut -f1)
@@ -67,6 +73,18 @@ RUN git config --global url."https://gh-proxy.test.osinfra.cn/https://github.com
     git -C /workspace/vllm-ascend fetch --depth 1 "${VLLM_ASCEND_REPO}" "${VLLM_ASCEND_SHA}" && \
     git -C /workspace/vllm-ascend checkout --detach FETCH_HEAD
 
+# Install the CPU-only runtime stack needed by the behavioral tests under
+# tests/e2e/vllm_interface/ (contract_incubation/, adapters/, platform_ut/):
+# CPU torch + vLLM built with VLLM_TARGET_DEVICE=empty, then torch_npu and
+# vllm-ascend installed pure-Python (COMPILE_CUSTOM_KERNELS=0, no kernels built).
+# These tests import vllm / vllm_ascend but never touch an NPU card. The
+# hash-locked pytest layer above and the source-only static analyzer are unchanged.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    VLLM_TARGET_DEVICE=empty pip install -e /workspace/vllm \
+        --extra-index-url "${PYTORCH_CPU_INDEX_URL}" && \
+    COMPILE_CUSTOM_KERNELS=0 PIP_EXTRA_INDEX_URL="${ASCEND_PYPI_INDEX_URL}" \
+    pip install -e /workspace/vllm-ascend --extra-index-url "${PYTORCH_CPU_INDEX_URL}"
+
 ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
 ENV VLLM_USE_MODELSCOPE=True
 
@@ -110,9 +128,9 @@ parse_and_gen_devices() {
 
 mapfile -t device_args < <(parse_and_gen_devices "${BUILDKITE_AGENT_NAME}") || exit 1
 
-# Run the image and execute the Out-Of-Tree (OOT) platform interface test case on Ascend NPU hardware.
-# This test checks whether the OOT platform interface is functioning properly in conjunction with
-# the hardware plugin vllm-ascend.
+# Run the image and execute the whole tests/e2e/vllm_interface/ directory: the OOT
+# platform interface compatibility analyzer plus the incubating behavioral contract
+# tests, adapters, and platform UT sentinels. All collected tests are CPU-only.
 model_cache_dir=/mnt/modelscope${agent_idx}
 mkdir -p "${model_cache_dir}"
 docker run \
@@ -131,5 +149,6 @@ docker run \
     "${image_name}" \
     bash -c '
     set -e
-    pytest --noconftest -v -s tests/e2e/vllm_interface/test_vllm_pr_interface_compatibility.py
+    . /usr/local/Ascend/ascend-toolkit/set_env.sh
+    pytest --noconftest -v -s tests/e2e/vllm_interface/
 '
