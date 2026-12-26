@@ -236,6 +236,11 @@ class Request:
         # Prefill tokens left at the last progress report; 0 before the first.
         self.last_prefill_progress = 0
 
+        # Opt-in per-request prefix-cache miss attribution (#60044).
+        # Empty unless CacheConfig.enable_prefix_cache_miss_attribution
+        # is set; holds tuple[PrefixCacheMissAttribution, ...].
+        self.prefix_cache_miss_attributions = ()
+
         # Per-request speculative-decoding acceptance accumulator. Populated by
         # the scheduler when --per-request-spec-decode-metrics is set (eagerly on
         # add_request, then observed each verify step); stays None otherwise.
