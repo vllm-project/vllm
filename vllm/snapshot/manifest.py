@@ -84,7 +84,6 @@ class SnapshotManifest(SnapshotRuntimeIdentity):
     created_at: str
     artifact_bytes: Annotated[int, Field(ge=0)]
     portable: Literal[True, False] = False
-    external_pid_namespace: Literal[True, False] = False
     work_dir: StrictStr
     # True if work_dir is removed when its owning run ends.
     # Always False for in-place artifacts because work_dir is also
@@ -127,9 +126,7 @@ class SnapshotManifest(SnapshotRuntimeIdentity):
             raise ValueError("cuda_holders contains duplicate PIDs")
         if not set(self.cuda_holders).issubset(self.process_tree):
             raise ValueError("cuda_holders must be a subset of process_tree")
-        if self.external_pid_namespace and not self.portable:
-            raise ValueError("external_pid_namespace requires a portable snapshot")
-        if self.external_pid_namespace and 1 in self.process_tree:
+        if self.portable and 1 in self.process_tree:
             raise ValueError("portable snapshot process_tree cannot contain PID 1")
         return self
 
@@ -259,7 +256,7 @@ def _fsync_directory(path: Path) -> None:
         os.close(directory_fd)
 
 
-def _write_json_atomic(path: Path, payload: object, *, overwrite: bool = False) -> None:
+def _write_bytes_atomic(path: Path, payload: bytes, *, overwrite: bool = False) -> None:
     temporary = path.with_name(f"{path.name}.tmp")
     if overwrite:
         temporary.unlink(missing_ok=True)
@@ -269,9 +266,7 @@ def _write_json_atomic(path: Path, payload: object, *, overwrite: bool = False) 
     descriptor = os.open(temporary, flags, 0o600)
     try:
         with os.fdopen(descriptor, "wb") as output:
-            output.write(
-                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-            )
+            output.write(payload)
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
@@ -279,6 +274,14 @@ def _write_json_atomic(path: Path, payload: object, *, overwrite: bool = False) 
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _write_json_atomic(path: Path, payload: object, *, overwrite: bool = False) -> None:
+    _write_bytes_atomic(
+        path,
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(),
+        overwrite=overwrite,
+    )
 
 
 def write_manifest_atomic(path: Path, manifest: SnapshotManifest) -> None:

@@ -52,6 +52,7 @@ from vllm.snapshot.manifest import (
     SnapshotSecurityError,
     _fsync_directory,
     _validation_path,
+    _write_bytes_atomic,
     _write_json_atomic,
     validate_artifact_root,
     write_manifest_atomic,
@@ -60,8 +61,7 @@ from vllm.snapshot.pidns import (
     _STUB_EXIT_TIMEOUT_S,
     PidnsError,
     PortablePidns,
-    portable_dump_args,
-    verify_criu_external_pidns,
+    choose_namespace_pid,
 )
 from vllm.snapshot.types import Oracle
 
@@ -211,6 +211,13 @@ def _validate_tcp_connections(
     )
 
 
+def _resolve_command_path(command: str) -> str:
+    resolved = shutil.which(command)
+    if resolved is not None:
+        return os.path.abspath(resolved)
+    return os.path.abspath(command) if os.sep in command else command
+
+
 class LocalSnapshotTools:
     """Host-owned CRIU and cuda-checkpoint implementation."""
 
@@ -236,7 +243,6 @@ class LocalSnapshotTools:
         command: list[str],
         *,
         timeout: float | None = None,
-        pass_fds: tuple[int, ...] = (),
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             command,
@@ -244,19 +250,12 @@ class LocalSnapshotTools:
             capture_output=True,
             text=True,
             timeout=timeout or self.timeout_s,
-            pass_fds=pass_fds,
         )
 
-    def preflight(
-        self,
-        action: str,
-        artifact: Path,
-        *,
-        external_pid_namespace: bool = False,
-    ) -> None:
+    def preflight(self, action: str, artifact: Path) -> None:
         if platform.system() != "Linux" or platform.machine() != "x86_64":
             raise RuntimeError("snapshot requires Linux x86_64")
-        if (action == "restore" or external_pid_namespace) and (
+        if action == "restore" and (
             not callable(getattr(os, "pidfd_open", None))
             or not callable(getattr(signal, "pidfd_send_signal", None))
         ):
@@ -274,13 +273,6 @@ class LocalSnapshotTools:
             validate_artifact_root(artifact, creating=False)
         else:
             validate_artifact_root(artifact, creating=True)
-        if action == "create" and external_pid_namespace:
-            try:
-                verify_criu_external_pidns(
-                    self._run, self.criu, self._privileged(), self.timeout_s
-                )
-            except PidnsError as error:
-                raise SnapshotCreateError(str(error)) from error
 
     def create_work_dir(
         self, requested: str | None, artifact: Path, *, portable: bool
@@ -550,51 +542,58 @@ class LocalSnapshotTools:
         arguments: list[str],
         work_dir: Path,
         *,
-        pidns: PortablePidns | None = None,
-    ) -> None:
+        isolate_pidns: bool = False,
+        ns_last_pid: int | None = None,
+    ) -> PortablePidns | None:
         if self.plugin_dir is None:
             raise RuntimeError("CRIU_CUDA_PLUGIN_DIR is required")
-        env = os.environ.copy()
-        env["PATH"] = f"{Path(self.cuda_checkpoint).parent}:{env['PATH']}"
-        env["VLLM_SNAPSHOT_IGNORED_FD_MAP"] = str(artifact / "ignored-nvidia-fds.tsv")
-        env["RIG_CRIU_IGNORED_FD_MAP"] = env["VLLM_SNAPSHOT_IGNORED_FD_MAP"]
+        base_path = os.environ.get("PATH", "")
+        if isolate_pidns:
+            cuda_checkpoint_bin = _resolve_command_path(self.cuda_checkpoint)
+            if not os.path.isabs(cuda_checkpoint_bin):
+                raise SnapshotRestoreError(
+                    f"snapshot dependency not found: {self.cuda_checkpoint}"
+                )
+            cuda_checkpoint_dir = Path(cuda_checkpoint_bin).parent
+            criu_bin = _resolve_command_path(self.criu)
+            plugin_dir = os.path.abspath(self.plugin_dir)
+            fd_map = str(artifact.absolute() / "ignored-nvidia-fds.tsv")
+        else:
+            cuda_checkpoint_dir = Path(self.cuda_checkpoint).parent
+            criu_bin = self.criu
+            plugin_dir = str(self.plugin_dir)
+            fd_map = str(artifact / "ignored-nvidia-fds.tsv")
+        env_assignments = [
+            f"PATH={cuda_checkpoint_dir}:{base_path}"
+            if base_path
+            else f"PATH={cuda_checkpoint_dir}",
+            f"VLLM_SNAPSHOT_IGNORED_FD_MAP={fd_map}",
+            f"RIG_CRIU_IGNORED_FD_MAP={fd_map}",
+        ]
         privileged = self._privileged()
         criu_command = [
-            self.criu,
+            criu_bin,
             action,
             "-L",
-            str(self.plugin_dir),
+            plugin_dir,
             *arguments,
         ]
-        pid_fd: int | None = None
         try:
-            if pidns is not None:
-                if privileged:
-                    criu_command = pidns.sudo_criu_command(criu_command)
-                else:
-                    pid_fd = pidns.open_pid_ns_fd()
-                    criu_command.extend(pidns.criu_restore_args(pid_fd))
-            command = [
-                *privileged,
-                "env",
-                f"PATH={env['PATH']}",
-                f"VLLM_SNAPSHOT_IGNORED_FD_MAP={env['VLLM_SNAPSHOT_IGNORED_FD_MAP']}",
-                f"RIG_CRIU_IGNORED_FD_MAP={env['RIG_CRIU_IGNORED_FD_MAP']}",
-                *criu_command,
-            ]
-            if pid_fd is not None:
-                self._run(command, pass_fds=(pid_fd,))
-            else:
-                self._run(command)
+            if isolate_pidns:
+                return PortablePidns.restore(
+                    criu_command,
+                    env_assignments=env_assignments,
+                    privileged=privileged,
+                    ns_last_pid=ns_last_pid,
+                    timeout_s=self.timeout_s,
+                )
+            self._run([*privileged, "env", *env_assignments, *criu_command])
+            return None
         except PidnsError as error:
             raise SnapshotRestoreError(str(error)) from error
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             self._log_criu_diagnostics(error, action, work_dir)
             raise
-        finally:
-            if pid_fd is not None:
-                with suppress(OSError):
-                    os.close(pid_fd)
 
     def _log_criu_diagnostics(
         self,
@@ -792,18 +791,7 @@ class LocalSnapshotTools:
         inventory: ProcessInventory,
         *,
         portable: bool = False,
-        external_pid_namespace: bool = False,
     ) -> tuple[SnapshotAttachment, ...]:
-        if external_pid_namespace and not portable:
-            raise SnapshotCreateError("--isolate-pid-namespace requires --portable")
-        try:
-            extra_args = (
-                portable_dump_args(inventory.process_tree)
-                if external_pid_namespace
-                else ()
-            )
-        except PidnsError as error:
-            raise SnapshotCreateError(str(error)) from error
         images = artifact / "images"
         images.mkdir(mode=0o700)
         fd_map = artifact / "ignored-nvidia-fds.tsv"
@@ -823,7 +811,6 @@ class LocalSnapshotTools:
                     "--log-file",
                     "dump.log",
                     *_COMMON_CRIU_OPTIONS,
-                    *extra_args,
                 ],
                 work_dir,
             )
@@ -985,7 +972,6 @@ class LocalSnapshotTools:
             created_at=datetime.now(UTC).isoformat(),
             artifact_bytes=self._artifact_bytes(artifact),
             portable=bool(getattr(args, "portable", False)),
-            external_pid_namespace=bool(getattr(args, "isolate_pid_namespace", False)),
             work_dir=str(work_dir),
             cleanup_work_dir=cleanup_work_dir,
             **identity.model_dump(),
@@ -1081,11 +1067,34 @@ class LocalSnapshotTools:
             raise SnapshotRestoreError("restored process pidfd poll failed")
         return bool(event & (select.POLLIN | select.POLLHUP))
 
-    def _start_pid_namespace(self) -> PortablePidns:
+    def _reserved_restore_pids(
+        self, artifact: Path, process_tree: tuple[int, ...]
+    ) -> set[int]:
+        """Collect captured PIDs and CRIU thread TIDs (`core-<tid>.img`)."""
+        images_dir = artifact / "images"
+        if images_dir.is_symlink():
+            raise SnapshotRestoreError(
+                f"snapshot images directory is a symlink: {images_dir}"
+            )
+        reserved = set(process_tree)
+        if not images_dir.exists():
+            return reserved
+        if not images_dir.is_dir():
+            raise SnapshotRestoreError(
+                f"snapshot images path is not a directory: {images_dir}"
+            )
         try:
-            return PortablePidns.start(self._run, self._privileged(), self.timeout_s)
-        except PidnsError as error:
-            raise SnapshotRestoreError(str(error)) from error
+            for entry in images_dir.iterdir():
+                name = entry.name
+                if name.startswith("core-") and name.endswith(".img"):
+                    tid_str = name[len("core-") : -len(".img")]
+                    if tid_str.isascii() and tid_str.isdigit():
+                        reserved.add(int(tid_str))
+        except OSError as error:
+            raise SnapshotRestoreError(
+                f"could not read snapshot images directory: {error}"
+            ) from error
+        return reserved
 
     def _pin_restored_tree(
         self,
@@ -1103,10 +1112,7 @@ class LocalSnapshotTools:
         if pidns is not None:
             try:
                 process_tree, cuda_holders, mapped = pidns.resolve_tree(
-                    work_dir,
-                    process_tree,
-                    cuda_holders,
-                    read_restored_pid=self._read_restored_pid,
+                    process_tree, cuda_holders
                 )
             except PidnsError as error:
                 raise SnapshotRestoreError(str(error)) from error
@@ -1127,8 +1133,6 @@ class LocalSnapshotTools:
                 raise SnapshotRestoreError(
                     "restored process exited during verification"
                 )
-            if pidns is not None:
-                pidns.verify_mount_ns(process_tree)
 
             root_state = self._process_state(root_pid)
             if root_state[1:3] != (root_pid, root_pid):
@@ -1227,6 +1231,7 @@ class LocalSnapshotTools:
         primary: BaseException,
         *,
         pidns: PortablePidns | None = None,
+        unlink_pidfile: bool = False,
         write_abort_marker: bool = True,
     ) -> NoReturn:
         secondary: list[str] = []
@@ -1253,7 +1258,7 @@ class LocalSnapshotTools:
                 secondary.append(
                     f"restore PID namespace cleanup failed: {_error_detail(error)}"
                 )
-        if pidns is not None:
+        if unlink_pidfile:
             with suppress(OSError):
                 (work_dir / "restored.pid").unlink(missing_ok=True)
         try:
@@ -1337,7 +1342,7 @@ class LocalSnapshotTools:
         return work_dir
 
     def restore(self, artifact: Path, manifest: SnapshotManifest) -> int:
-        if not manifest.external_pid_namespace:
+        if not manifest.portable:
             # This is necessarily a best-effort TOCTOU check. CRIU restore and the
             # rollback below remain authoritative if a PID is claimed after it.
             for pid in manifest.process_tree:
@@ -1355,6 +1360,14 @@ class LocalSnapshotTools:
         expected_root_pid = manifest.process_tree[0]
         staged_remaps: dict[str, tuple[int, int]] = {}
         work_dir = self._prepare_restore_work_dir(manifest)
+        ns_last_pid: int | None = None
+        if manifest.portable:
+            try:
+                ns_last_pid = choose_namespace_pid(
+                    self._reserved_restore_pids(artifact, manifest.process_tree)
+                )
+            except ValueError as error:
+                raise SnapshotRestoreError(str(error)) from error
         (work_dir / "release.json").unlink(missing_ok=True)
         (work_dir / "restored.pid").unlink(missing_ok=True)
         pidfile = work_dir / "restored.pid"
@@ -1379,13 +1392,13 @@ class LocalSnapshotTools:
         criu_started = False
         try:
             (work_dir / "restore.log").unlink(missing_ok=True)
-            pidns = (
-                self._start_pid_namespace() if manifest.external_pid_namespace else None
-            )
             staged_remaps = self._restore_link_remaps(artifact)
+            images_dir = (artifact.absolute() if manifest.portable else artifact) / (
+                "images"
+            )
             restore_args = [
                 "--images-dir",
-                str(artifact / "images"),
+                str(images_dir),
                 "--work-dir",
                 str(work_dir),
                 "--log-file",
@@ -1396,8 +1409,19 @@ class LocalSnapshotTools:
                 str(pidfile),
             ]
             criu_started = True
-            if pidns is not None:
-                self._criu("restore", artifact, restore_args, work_dir, pidns=pidns)
+            if manifest.portable:
+                pidns = self._criu(
+                    "restore",
+                    artifact,
+                    restore_args,
+                    work_dir,
+                    isolate_pidns=True,
+                    ns_last_pid=ns_last_pid,
+                )
+                if pidns is None:
+                    raise SnapshotRestoreError(
+                        "portable restore did not create a PID namespace"
+                    )
                 pinned_root_pid = self._pin_restored_tree(
                     work_dir, manifest.process_tree, manifest.cuda_holders, pidns=pidns
                 )
@@ -1409,11 +1433,15 @@ class LocalSnapshotTools:
                     work_dir, manifest.process_tree, manifest.cuda_holders
                 )
                 pinned_root_pid = expected_root_pid
-            restored_pid = self._read_restored_pid(pidfile)
-            if restored_pid != pinned_root_pid:
+            if self._read_restored_pid(pidfile) != expected_root_pid:
                 raise SnapshotRestoreError(
                     "restored PID does not match the captured process tree"
                 )
+            if manifest.portable:
+                _write_bytes_atomic(
+                    pidfile, f"{pinned_root_pid}\n".encode(), overwrite=True
+                )
+            restored_pid = pinned_root_pid
         except BaseException as error:
             self._abort_failed_restore(
                 work_dir,
@@ -1422,6 +1450,7 @@ class LocalSnapshotTools:
                 materialized,
                 error,
                 pidns=pidns,
+                unlink_pidfile=manifest.portable,
                 write_abort_marker=criu_started,
             )
         return restored_pid

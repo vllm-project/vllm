@@ -73,8 +73,6 @@ def validate_create_args(args: argparse.Namespace) -> None:
         raise ValueError("snapshot create does not support speculative decoding")
     if getattr(args, "work_dir", None) is not None and not args.portable:
         raise ValueError("--work-dir requires --portable")
-    if getattr(args, "isolate_pid_namespace", False) and not args.portable:
-        raise ValueError("--isolate-pid-namespace requires --portable")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise ValueError("snapshot create requires Linux x86_64")
 
@@ -150,14 +148,6 @@ class SnapshotSubcommand(CLISubcommand):
             help="Include the generated caches the engine depends on, so the "
             "artifact can be restored in another container or on another "
             "host. A plain checkpoint stays in place and includes nothing.",
-        )
-        create_parser.add_argument(
-            "--isolate-pid-namespace",
-            action="store_true",
-            default=False,
-            help="Capture a portable snapshot with an external PID namespace "
-            "so restore isolates it from host PID collisions. Requires "
-            "--portable and a CRIU build with checkpoint-restore/criu#3310.",
         )
         create_parser.set_defaults(snapshot_dispatch=run_create)
 
