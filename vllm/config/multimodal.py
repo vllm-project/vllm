@@ -62,6 +62,30 @@ _HF_PROCESSOR_KWARG_SCOPES = (
     "audio_kwargs",
 )
 
+_NORMALIZE_KWARGS = (
+    "do_normalize",
+    "do_rescale",
+    "image_mean",
+    "image_std",
+    "rescale_factor",
+)
+
+
+_PIXEL_KWARG_SCOPES = ("images_kwargs", "videos_kwargs")
+
+
+def _pixel_kwarg_scopes(kwargs: Mapping[str, object]) -> list[Mapping[str, object]]:
+    scopes = (kwargs.get(key) for key in _PIXEL_KWARG_SCOPES)
+    return [kwargs, *(scope for scope in scopes if isinstance(scope, Mapping))]
+
+
+def sets_normalize_kwargs(kwargs: Mapping[str, object] | None) -> bool:
+    return any(
+        key in scope
+        for scope in _pixel_kwarg_scopes(kwargs or {})
+        for key in _NORMALIZE_KWARGS
+    )
+
 
 def _recursively_merge_mm_processor_kwargs(
     defaults: Mapping[str, object],
@@ -782,8 +806,15 @@ class MultiModalConfig:
         if self.mm_device_do_normalize:
             # The model expects raw pixels and normalises on device;
             # overriding these per request would silently double-normalise.
-            for key in ("do_normalize", "do_rescale"):
-                if inference_kwargs.get(key):
+            flags = ("do_normalize", "do_rescale")
+            for scope_key in _PIXEL_KWARG_SCOPES:
+                scope = merged.get(scope_key)
+                if isinstance(scope, Mapping):
+                    merged[scope_key] = {
+                        k: v for k, v in scope.items() if k not in flags
+                    }
+            for key in flags:
+                if any(s.get(key) for s in _pixel_kwarg_scopes(inference_kwargs)):
                     logger.warning_once(
                         "mm_device_do_normalize is enabled; ignoring "
                         "per-request mm_processor_kwargs[%r].",
