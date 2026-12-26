@@ -8,6 +8,7 @@ from typing import assert_never
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from vllm.entrypoints.launchers.api_server.route_audience import RouteAudience
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.tokenize.protocol import (
     DetokenizeRequest,
@@ -81,10 +82,12 @@ async def detokenize(request: DetokenizeRequest, raw_request: Request):
 
 
 def attach_router(app: FastAPI):
+    app.include_router(router)
     if getattr(app.state.args, "enable_tokenizer_info_endpoint", False):
         """Conditionally register the tokenizer info endpoint if enabled."""
+        info_router = APIRouter()
 
-        @router.get("/tokenizer_info")
+        @info_router.get("/tokenizer_info")
         async def get_tokenizer_info(raw_request: Request):
             """Get comprehensive tokenizer information."""
             result = await tokenization(raw_request).get_tokenizer_info()
@@ -95,4 +98,4 @@ def attach_router(app: FastAPI):
                 else 200,
             )
 
-    app.include_router(router)
+        RouteAudience.SERVICE.include_router(app, info_router)

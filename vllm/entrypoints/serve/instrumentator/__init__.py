@@ -3,20 +3,26 @@
 
 from fastapi import FastAPI
 
+from vllm.entrypoints.launchers.api_server.route_audience import RouteAudience
+
 
 def register_instrumentator_api_routers(app: FastAPI):
-    from .basic import router as basic_router
+    from .basic import kv_events_router, load_router, version_router
 
-    app.include_router(basic_router)
+    RouteAudience.SERVICE.include_router(app, load_router)
+    RouteAudience.HEALTH.include_router(app, version_router)
+    RouteAudience.SERVICE.include_router(app, kv_events_router)
 
     from .health import router as health_router
 
-    app.include_router(health_router)
+    RouteAudience.HEALTH.include_router(app, health_router)
 
     from .metrics import attach_router as metrics_attach_router
 
-    metrics_attach_router(app)
+    with RouteAudience.SERVICE.register(app):
+        metrics_attach_router(app)
 
     from .offline_docs import attach_router as offline_docs_attach_router
 
-    offline_docs_attach_router(app)
+    with RouteAudience.PUBLIC.register(app):
+        offline_docs_attach_router(app)

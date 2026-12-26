@@ -18,6 +18,7 @@ from vllm.entrypoints.generate.factories import get_generate_invocation_types
 from vllm.entrypoints.generate.structured_decisions.factories import (
     get_structured_decisions_invocation_types,
 )
+from vllm.entrypoints.launchers.api_server.route_audience import RouteAudience
 from vllm.entrypoints.pooling.factories import get_pooling_invocation_types
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.engine.serving import BaseServing
@@ -101,7 +102,8 @@ def _attach_router(
     app."""
     import model_hosting_container_standards.sagemaker as sagemaker_standards
 
-    router = APIRouter()
+    ping_router = APIRouter()
+    invocation_router = APIRouter()
 
     # NOTE: Construct the TypeAdapters only once.
     # Structured decisions (systemone) is registered unconditionally and first;
@@ -122,14 +124,14 @@ def _attach_router(
         for request_type, (get_handler, endpoint) in INVOCATION_TYPES
     ]
 
-    @router.post("/ping", response_class=Response)
-    @router.get("/ping", response_class=Response)
+    @ping_router.post("/ping", response_class=Response)
+    @ping_router.get("/ping", response_class=Response)
     @sagemaker_standards.register_ping_handler
     async def ping(raw_request: Request) -> Response:
         """Ping check. Endpoint required for SageMaker."""
         return await health(raw_request)
 
-    @router.post(
+    @invocation_router.post(
         "/invocations",
         dependencies=[Depends(validate_json_request)],
         responses={
@@ -197,7 +199,8 @@ def _attach_router(
         res = base(raw_request).create_error_response(message=msg)
         return JSONResponse(content=res.model_dump(), status_code=res.error.code)
 
-    app.include_router(router)
+    RouteAudience.HEALTH.include_router(app, ping_router)
+    RouteAudience.PUBLIC.include_router(app, invocation_router)
 
 
 def sagemaker_standards_bootstrap(app: FastAPI) -> FastAPI:
@@ -211,7 +214,19 @@ def sagemaker_standards_bootstrap(app: FastAPI) -> FastAPI:
     try:
         import model_hosting_container_standards.sagemaker as sagemaker_standards
 
+        # Bootstrap can replace handlers and add LoRA aliases after plugins.
+        existing = {id(route): route for route in app.routes}
         app = sagemaker_standards.bootstrap(app)
+        for route in app.routes:
+            if id(route) in existing:
+                continue
+            match getattr(route, "path", None):
+                case "/ping":
+                    RouteAudience.HEALTH.mark(route)
+                case "/invocations":
+                    RouteAudience.PUBLIC.mark(route)
+                case "/adapters" | "/adapters/{adapter_name}":
+                    RouteAudience.OPERATOR.mark(route)
     finally:
         _restore_handler_levels(snapshot)
     return app
