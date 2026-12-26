@@ -110,7 +110,7 @@ def _make_builder(
     prefix_match_unit: int | None = None,
 ) -> _BuilderT:
     vllm_config = create_vllm_config(
-        model_name="Qwen/Qwen3.5-0.8B",
+        model_name="vllm/Kimi-K3-8L-dummy",
         block_size=BLOCK_SIZE,
     )
     if num_speculative_tokens:
