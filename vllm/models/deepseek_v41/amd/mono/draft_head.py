@@ -257,6 +257,8 @@ def _markov_head_kernel(
             # fewer words than threads: every warp polls a copy of them, and
             # `pending` counts one, so the others' may be older
             got = tl.load(at, cache_modifier=".cv", volatile=True)
+        missing = tl.sum(((got >> 33) != tag).to(tl.int32), axis=0)
+        pending = tl.sum(missing)
         if pending > 0:
             tl.store(err_ptr, ERR_CODE)
         payload = got & ((1 << 33) - 1)
@@ -265,7 +267,10 @@ def _markov_head_kernel(
         win = tl.sum(
             tl.where(lane_p[:, None] == lane[None, :], win[:, None], 0), axis=0
         )
-        prev = tl.where(live, 0x1FFFF - (win & 0x1FFFF), 0)
+        bad = tl.sum(
+            tl.where(lane_p[:, None] == lane[None, :], missing[:, None], 0), axis=0
+        ) > 0
+        prev = tl.where(live & ~bad, 0x1FFFF - (win & 0x1FFFF), 0)
         if t == 0:
             tl.store(tokens_ptr + lane * tokens_stride + j, prev, mask=live)
     old = tl.atomic_add(done_ptr, 1, sem="acq_rel", scope="gpu")
