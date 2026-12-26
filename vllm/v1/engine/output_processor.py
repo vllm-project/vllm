@@ -33,6 +33,7 @@ from vllm.tracing import (
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.engine.admission_control import PreemptionRateLimiter
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
@@ -597,6 +598,8 @@ class OutputProcessor:
         stream_interval: int = 1,
         tracing_enabled: bool = False,
         admission_stats: "SharedAdmissionStats | None" = None,
+        max_preemption_rate: float | None = None,
+        preemption_window_seconds: float = 60.0,
     ):
         self.collect_stats = collect_stats
         self.tokenizer = tokenizer
@@ -607,6 +610,13 @@ class OutputProcessor:
         self.lora_states = LoRARequestStates(collect_stats)
         self.tracing_enabled = tracing_enabled
         self.admission_stats = admission_stats
+        self.preemption_limiter = (
+            PreemptionRateLimiter(
+                max_preemption_rate, preemption_window_seconds, admission_stats
+            )
+            if max_preemption_rate is not None
+            else None
+        )
 
     def get_num_unfinished_requests(self):
         return len(self.request_states)
@@ -974,9 +984,15 @@ class OutputProcessor:
     def _update_admission_stats(self) -> None:
         if self.admission_stats is not None:
             self.admission_stats.set_num_requests(self.get_num_unfinished_requests())
+        if self.preemption_limiter is not None and not self.has_unfinished_requests():
+            self.preemption_limiter.on_drain()
 
-    def update_scheduler_stats(self, scheduler_stats: SchedulerStats | None):
+    def update_scheduler_stats(
+        self, scheduler_stats: SchedulerStats | None, engine_index: int = 0
+    ) -> None:
         self.lora_states.update_scheduler_stats(scheduler_stats)
+        if self.preemption_limiter is not None and scheduler_stats is not None:
+            self.preemption_limiter.update(scheduler_stats, engine_index)
 
     def do_tracing(
         self,

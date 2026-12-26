@@ -11686,3 +11686,86 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+@pytest.mark.parametrize(
+    "collect_stats,limit", [(True, None), (False, None), (False, 1.0)]
+)
+def test_make_stats_preemption_delta(collect_stats: bool, limit: float | None) -> None:
+    # Two full prompts leave no free block for the first decode token.
+    scheduler = create_scheduler(
+        block_size=16,
+        num_blocks=11,
+        enable_prefix_caching=False,
+        collect_stats=collect_stats,
+        max_preemption_rate=limit,
+    )
+    requests = create_requests(num_requests=2, num_tokens=80, block_size=16)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[r.request_id for r in requests],
+            sampled_token_ids=[[0], [0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    scheduler.schedule()
+    assert scheduler.get_request_counts() == (1, 1)
+
+    peek = scheduler.make_stats()
+    if not collect_stats and limit is None:
+        assert peek is None
+        return
+    assert peek is not None and peek.num_preemptions == 1
+    consumed = scheduler.make_stats(consume_preemptions=True)
+    assert consumed is not None and consumed.num_preemptions == 1
+    following = scheduler.make_stats()
+    assert following is not None and following.num_preemptions == 0
+
+
+def test_reset_prefix_cache_does_not_count_as_preemption_overload() -> None:
+    scheduler = create_scheduler(
+        block_size=16,
+        num_blocks=21,
+        enable_prefix_caching=True,
+        max_preemption_rate=10.0,
+    )
+    reqs = create_requests(num_requests=2, num_tokens=32, block_size=16)
+    for req in reqs:
+        scheduler.add_request(req)
+    scheduler.schedule()
+    assert scheduler.get_request_counts() == (2, 0)
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert scheduler.get_request_counts() == (0, 2)
+    stats = scheduler.make_stats(consume_preemptions=True)
+    assert stats is not None
+    assert stats.num_preemptions == 0
+
+
+def test_preemption_stats_route_to_client_zero() -> None:
+    scheduler = create_scheduler(
+        block_size=16,
+        num_blocks=21,
+        collect_stats=False,
+        max_preemption_rate=10.0,
+    )
+    req = create_requests(num_requests=1, num_tokens=16, block_size=16)[0]
+    req.client_index = 1
+    scheduler.add_request(req)
+    out = scheduler.schedule()
+    mro = ModelRunnerOutput(
+        req_ids=[req.request_id],
+        sampled_token_ids=[[EOS_TOKEN_ID - 1]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    outputs = scheduler.update_from_output(out, mro)
+    assert 0 in outputs
+    assert outputs[0].scheduler_stats is not None
+    assert outputs[1].scheduler_stats is None
