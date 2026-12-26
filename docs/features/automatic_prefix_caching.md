@@ -12,24 +12,6 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
-## Discovering the prefix layout over gRPC
-
-With the [native gRPC service](../usage/security.md#grpc-interface) enabled,
-call `vllm.Control/GetKvEventSources` to discover the event publishers and
-their optional prefix layout. To request full-width hashes, set
-`VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` and use
-`--enable-prefix-caching --prefix-caching-hash-algo sha256_cbor`.
-Configure a ZMQ publisher with a replay endpoint and a unique topic for each
-worker start in `--kv-events-config`.
-
-When `kv_routing_capabilities_json` is present, check `schema_version` and match
-each entry in `ranks` to its source by global DP rank and topic. Version 1
-includes the hash root, tokens per hash, and ordered cache groups with their
-block sizes in tokens. For example, a hybrid worker can report Mamba
-checkpoint groups alongside full attention. Refresh the layout when a worker
-restarts. If any engine lacks a supported layout, the RPC still returns
-event sources. Use an explicit layout in that case.
-
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.
@@ -136,6 +118,24 @@ vllm serve nvidia/Qwen3.5-122B-A10B-NVFP4 \
 The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt state has the precision of `--mamba-ssm-cache-dtype`. With the default 16-token buffer they add 16–19% to each request's SSM state. Where the existing padding of the Mamba page cannot hold them, the attention block grows and the KV cache holds fewer tokens: up to 13% with an FP32 state and up to 7% with a 16-bit state.
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
+
+## Discovering the prefix layout over gRPC
+
+With the [native gRPC service](../usage/security.md#grpc-interface) enabled,
+call `vllm.Control/GetKvEventSources` to discover the event publishers and
+their optional prefix layout. To request full-width hashes, set
+`VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` and use
+`--enable-prefix-caching --prefix-caching-hash-algo sha256_cbor`.
+Configure a ZMQ publisher with a replay endpoint and a unique topic for each
+worker start in `--kv-events-config`.
+
+When `kv_routing_capabilities_json` is present, check `schema_version` and match
+each entry in `ranks` to its source by global DP rank and topic. Version 1
+includes the hash root, tokens per hash, and ordered cache groups with their
+block sizes in tokens. For example, a hybrid worker can report Mamba
+checkpoint groups alongside full attention. Refresh the layout when a worker
+restarts. If any engine lacks a supported layout, the RPC still returns
+event sources. Use an explicit layout in that case.
 
 ## Example workloads
 

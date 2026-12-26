@@ -137,6 +137,8 @@ def test_kv_routing_omits_incomplete_rank(routing_engine, monkeypatch):
         replace(ready, prefix_hash_config=PrefixHashConfig("sha256", 16, bytes(32))),
         replace(ready, supports_lora=True),
         replace(ready, kv_connectors=["NixlConnector"]),
+        # The scheduler has no such connector, despite its reported name.
+        replace(ready, kv_connectors=["MooncakeStoreConnector"]),
         replace(ready, weight_transfer_backend="nccl"),
     ):
         assert get_kv_routing_capabilities(unsupported, scheduler) is None

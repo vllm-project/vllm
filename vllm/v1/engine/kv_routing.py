@@ -90,7 +90,7 @@ def get_kv_routing_capabilities(
         or ready.weight_transfer_backend is not None
         or not ready.kv_cache_groups
         # P/D connectors can shorten a prompt before prefix lookup.
-        or any(name != "MooncakeStoreConnector" for name in ready.kv_connectors)
+        or ready.kv_connectors not in ([], ["MooncakeStoreConnector"])
     ):
         return None
 
@@ -105,6 +105,16 @@ def get_kv_routing_capabilities(
         or scheduler.vllm_config.speculative_config is not None
     ):
         return None
+    # Names alone cannot distinguish an external implementation or a
+    # MultiConnector whose child has the same name.
+    if ready.kv_connectors == ["MooncakeStoreConnector"]:
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+            connector as mooncake_store,
+        )
+
+        connector = scheduler.get_kv_connector()
+        if type(connector) is not mooncake_store.MooncakeStoreConnector:
+            return None
     model = scheduler.vllm_config.model_config.served_model_name
     manager = scheduler.kv_cache_manager
     cache_groups = manager.kv_cache_config.kv_cache_groups
