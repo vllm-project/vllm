@@ -7306,7 +7306,7 @@ def test_rocm_aiter_mla_sparse_refuses_fp8_rope_free(
     topk_indices = torch.zeros((16, 8), dtype=torch.int32, device=device)
 
     monkeypatch.setattr(
-        rocm_aiter_ops, "is_triton_sparse_mla_enabled", lambda: triton_sparse_mla
+        rocm_aiter_ops, "is_triton_sparse_mla_enabled", lambda **_: triton_sparse_mla
     )
 
     kv_lora_rank, num_heads = 512, 16
