@@ -13,6 +13,7 @@ from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention import MLAAttention
+from vllm.model_executor.layers.attention.mla_attention import get_mla_dims
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -166,6 +167,9 @@ class MistralMLAAttention(nn.Module):
             kv_sharing_target_layer_name=kv_sharing_target_layer_name,
             non_causal_multi_token_decode=non_causal,
             sliding_window=sliding_window,
+            # NoPE layers share the RoPE layers' backends and metadata. Prefill runs
+            # as sparse MQA, which doesn't depend on the head dims.
+            mla_dims=get_mla_dims(vllm_config.model_config),
         )
 
     def _project_qkv(

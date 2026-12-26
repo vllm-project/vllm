@@ -23,6 +23,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonImpl,
     MLACommonMetadata,
     MLACommonMetadataBuilder,
+    MLADims,
     QueryLenSupport,
 )
 from vllm.platforms.interface import DeviceCapability
@@ -437,16 +438,15 @@ class FlashInferMLABackend(MLACommonBackend):
                     "kv_cache_dtype='nvfp4' MLA decode needs bfloat16 activations, "
                     "kv_lora_rank 512 and qk_rope_head_dim 64"
                 )
-        # FlashInfer MLA kernel requires qk_nope_head_dim in [64, 128, 192]
-        vllm_config = get_current_vllm_config()
-        if vllm_config.model_config is not None:
-            hf_text_config = vllm_config.model_config.hf_text_config
-            qk_nope_head_dim = getattr(hf_text_config, "qk_nope_head_dim", 1)
-            if qk_nope_head_dim not in [64, 128, 192]:
-                return (
-                    "FlashInfer MLA kernel requires qk_nope_head_dim "
-                    f"in [64, 128, 192], but got {qk_nope_head_dim}"
-                )
+        return None
+
+    @classmethod
+    def supports_mla_dims(cls, mla_dims: MLADims) -> str | None:
+        if mla_dims.qk_nope_head_dim not in [64, 128, 192]:
+            return (
+                "FlashInfer MLA kernel requires qk_nope_head_dim "
+                f"in [64, 128, 192], but got {mla_dims.qk_nope_head_dim}"
+            )
         return None
 
 
