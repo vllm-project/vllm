@@ -16,6 +16,7 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers
+from packaging.version import Version
 from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
@@ -25,7 +26,11 @@ from transformers import (
     PreTrainedConfig,
     core_model_loading,
 )
-from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.conversion_mapping import (
+    WeightConverter,
+    WeightRenaming,
+    get_checkpoint_conversion_mapping,
+)
 from transformers.utils.generic import is_flash_attention_requested
 
 from vllm.config import (
@@ -39,11 +44,13 @@ from vllm.config import (
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     record_metadata_for_reloading,
@@ -66,6 +73,7 @@ from vllm.model_executor.models.transformers.fusers.attention import (
     VLLM_ATTN_IMPL,
     VLLM_MM_ENCODER_ATTN_IMPL,
 )
+from vllm.model_executor.models.transformers.moe import TransformersRoutedExperts
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -1514,6 +1522,10 @@ def test_ignored_unexpected_patterns_match_renamed_keys():
 requires_split = pytest.mark.skipif(
     not hasattr(core_model_loading, "Split"), reason="`Split` needs Transformers 5.20"
 )
+requires_transpose = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.21.0"),
+    reason="`Transpose` applies from Transformers 5.21",
+)
 
 
 @requires_split
@@ -1660,10 +1672,78 @@ def test_joining_into_a_quantized_module_is_rejected():
     wte += [("model.wte.new_embedding", torch.rand(1, 2))]
 
     model.embed_tokens.quant_method = SimpleNamespace(uses_meta_device=False)
-    with pytest.raises(ValueError, match="quantized tensors is not supported"):
+    with pytest.raises(ValueError, match="quantized module is not supported"):
         list(convert(wte))
     model.embed_tokens.quant_method.uses_meta_device = True
     assert [name for name, _ in convert(wte)] == ["model.embed_tokens.weight"]
+
+
+def _experts_stub(**kwargs) -> _LoadPathStub:
+    """A stub with 4 fused experts (hidden size 32, intermediate size 64), loading
+    with Qwen3-VL-MoE's converters."""
+    model = nn.Module()
+    model.mlp = nn.Module()
+    model.mlp.experts = FusedMoEFactory(
+        num_experts=4,
+        top_k=2,
+        hidden_size=32,
+        intermediate_size=64,
+        prefix="model.mlp.experts",
+        routed_experts_cls=TransformersRoutedExperts,
+        **kwargs,
+    )
+    return _stub_for(model, *get_checkpoint_conversion_mapping("qwen3_vl_moe"))
+
+
+@requires_transpose
+@pytest.mark.parametrize("experts_transposed", [False, True])
+@pytest.mark.parametrize("stored_transposed", [False, True])
+def test_convert_weights_transposes_fused_experts(
+    stored_transposed, experts_transposed, dist_init, default_vllm_config
+):
+    """Experts load the same whether stored in Transformers' layout or transposed."""
+    stub = _experts_stub(is_fused_checkpoint_transposed=experts_transposed)
+    gate_up, down = torch.rand(4, 128, 32), torch.rand(4, 32, 64)
+    weights = {"gate_up_proj": gate_up, "down_proj": down}
+    if stored_transposed:
+        weights = {name: weight.mT for name, weight in weights.items()}
+
+    Base.load_weights(stub, [(f"model.mlp.experts.{n}", w) for n, w in weights.items()])
+
+    experts = stub.model.mlp.experts.routed_experts
+    assert torch.equal(experts.w13_weight, gate_up)
+    assert torch.equal(experts.w2_weight, down)
+
+
+@requires_transpose
+def test_transposing_quantized_experts_is_rejected(dist_init, default_vllm_config):
+    """Unless they are stored in Transformers' layout, which `check_dims` keeps."""
+    fp8 = Fp8Config(is_checkpoint_fp8_serialized=True)
+    convert = _experts_stub(quant_config=fp8)._apply_conversion_mapping
+    name = "model.mlp.experts.gate_up_proj"
+    weight = torch.rand(4, 128, 32).to(torch.float8_e4m3fn)
+
+    assert dict(convert([(name, weight)]))[name] is weight
+    with pytest.raises(ValueError, match="quantized module is not supported"):
+        list(convert([(name, weight.mT)]))
+
+
+@pytest.mark.parametrize(
+    ("version", "name"), [("5.20.2", "gate_kernel"), ("5.21.0", "gate.weight")]
+)
+def test_transpose_applies_from_transformers_5_21(version, name, monkeypatch):
+    """Ergo stores its router weight as `gate_kernel`, `[in, out]`."""
+    monkeypatch.setattr(transformers, "__version__", version)
+    model = nn.Module()
+    model.gate = nn.Linear(8, 4, bias=False)
+    transpose = WeightConverter(
+        "gate_kernel", "gate.weight", operations=[core_model_loading.Transpose()]
+    )
+    convert = _stub_for(model, transpose)._apply_conversion_mapping
+
+    weights = convert([("model.gate_kernel", torch.rand(8, 4))])
+
+    assert [n for n, _ in weights] == [f"model.{name}"]
 
 
 def test_converted_weight_with_no_module_is_left_to_the_loader():
