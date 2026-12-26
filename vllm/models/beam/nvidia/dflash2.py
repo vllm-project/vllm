@@ -332,12 +332,8 @@ class DFlash2BeamModel(nn.Module):
         draft_config = config.dflash_config
         params_dtype = vllm_config.model_config.dtype
 
-        # Replaced by the target's embedding when the speculator loads the draft.
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            prefix=maybe_prefix(prefix, "embed_tokens"),
-        )
+        # Installed from the target by `load_dflash_model`.
+        self.embed_tokens: VocabParallelEmbedding | None = None
 
         # Numbered after the target's layers so the attention layer names, which
         # key the KV cache, do not collide with the target's.
@@ -376,6 +372,9 @@ class DFlash2BeamModel(nn.Module):
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        assert self.embed_tokens is not None, (
+            "embed_tokens must be shared from the target model before inference"
+        )
         return self.embed_tokens(input_ids)
 
     def build_context_kv_weights(self) -> None:
@@ -480,11 +479,8 @@ class DFlash2BeamForCausalLM(nn.Module):
             start_layer_id=vllm_config.model_config.get_total_num_hidden_layers(),
             prefix=maybe_prefix(prefix, "model"),
         )
-        self.lm_head = ParallelLMHead(
-            self.config.vocab_size,
-            self.config.hidden_size,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        # Installed from the target by `load_dflash_model`.
+        self.lm_head: ParallelLMHead | None = None
         draft_config = self.config.dflash_config
         self.logits_processor = LogitsProcessor(
             self.config.vocab_size,
@@ -531,20 +527,24 @@ class DFlash2BeamForCausalLM(nn.Module):
         return [layer.self_attn.causal for layer in self.model.layers]
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        assert self.lm_head is not None, (
+            "lm_head must be shared from the target model before inference"
+        )
         return self.logits_processor(self.lm_head, hidden_states)
 
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The selector's top-k candidate ids and their logits at each position."""
+        assert self.lm_head is not None, (
+            "lm_head must be shared from the target model before inference"
+        )
         return self.logits_processor.get_top_k_tokens(
             self.lm_head, hidden_states, self.model.candidate_selector.top_k
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loaded = {f"model.{name}" for name in self.model.load_weights(weights)}
-        # Aliased to the target's after loading.
-        return loaded | {"model.embed_tokens.weight", "lm_head.weight"}
+        return {f"model.{name}" for name in self.model.load_weights(weights)}
 
     def process_weights_after_loading(self) -> None:
         self.model.build_context_kv_weights()
