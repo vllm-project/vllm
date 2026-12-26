@@ -189,3 +189,26 @@ def test_model_runner_v2_env_only_warns(monkeypatch, caplog_vllm):
     with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
         Platform.validate_environ(hard_fail=True)
     assert "VLLM_USE_V2_MODEL_RUNNER=1 is redundant" in caplog_vllm.text
+
+
+def test_kubernetes_service_env_vars_pass_validation(monkeypatch):
+    """Kubernetes injects these for a `vllm-qwen` Service; typos still fail."""
+    for env in list(os.environ):
+        if env.startswith("VLLM_"):
+            monkeypatch.delenv(env)
+    for env, value in {
+        "VLLM_QWEN_SERVICE_HOST": "10.0.0.1",
+        "VLLM_QWEN_SERVICE_PORT": "8000",
+        "VLLM_QWEN_SERVICE_PORT_HTTP": "8000",
+        "VLLM_QWEN_PORT": "tcp://10.0.0.1:8000",
+        "VLLM_QWEN_PORT_8000_TCP": "tcp://10.0.0.1:8000",
+        "VLLM_QWEN_PORT_8000_TCP_PROTO": "tcp",
+        "VLLM_QWEN_PORT_8000_TCP_PORT": "8000",
+        "VLLM_QWEN_PORT_8000_TCP_ADDR": "10.0.0.1",
+    }.items():
+        monkeypatch.setenv(env, value)
+    Platform.validate_environ(hard_fail=True)
+
+    monkeypatch.setenv("VLLM_QWEN_TYPO", "1")
+    with pytest.raises(ValueError, match="VLLM_QWEN_TYPO"):
+        Platform.validate_environ(hard_fail=True)
