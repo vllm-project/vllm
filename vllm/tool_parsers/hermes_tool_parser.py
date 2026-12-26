@@ -55,6 +55,7 @@ class Hermes2ProToolParser(ToolParser):
 
         # Streaming state: what has been sent to the client.
         self._sent_content_idx: int = 0
+        self._pending_content: str = ""
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -129,14 +130,27 @@ class Hermes2ProToolParser(ToolParser):
                 current_text, self.tool_call_start_token
             )
             sendable_idx = len(current_text) - overlap_length
+            self._pending_content = current_text[
+                max(self._sent_content_idx, sendable_idx) :
+            ]
         else:
             sendable_idx = current_text.index(self.tool_call_start_token)
+            self._pending_content = ""
 
         if sendable_idx > self._sent_content_idx:
             content = current_text[self._sent_content_idx : sendable_idx]
             self._sent_content_idx = sendable_idx
             return content
         return None
+
+    def finish_streaming(self) -> DeltaMessage | None:
+        """Flush any held-back partial start-tag prefix at end of stream."""
+        if not self._pending_content:
+            return None
+        content = self._pending_content
+        self._sent_content_idx += len(content)
+        self._pending_content = ""
+        return DeltaMessage(content=content)
 
     def _extract_tool_call_jsons(self, text: str) -> list[tuple[str, bool]]:
         """Extract (json_text, is_complete) for each <tool_call> region."""

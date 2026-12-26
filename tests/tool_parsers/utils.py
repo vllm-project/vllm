@@ -196,4 +196,9 @@ def run_tool_extraction_streaming(
             reconstructor.append_delta(delta_message)
         previous_text = current_text
         previous_tokens = current_tokens
+    finish = getattr(tool_parser, "finish_streaming", None)
+    if finish is not None:
+        flush_delta = finish()
+        if flush_delta is not None:
+            reconstructor.append_delta(flush_delta)
     return reconstructor

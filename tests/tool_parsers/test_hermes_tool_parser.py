@@ -5,12 +5,17 @@ import json
 
 import pytest
 
-from tests.tool_parsers.utils import get_function_delta
+from tests.tool_parsers.utils import (
+    get_function_delta,
+    run_tool_extraction,
+    run_tool_extraction_streaming,
+)
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import ToolParser
 from vllm.tool_parsers.granite4_tool_parser import Granite4ToolParser
 from vllm.tool_parsers.hermes_tool_parser import Hermes2ProToolParser
+from vllm.tool_parsers.longcat_tool_parser import LongcatFlashToolParser
 
 CONFIGS: dict[str, dict[str, type[ToolParser]]] = {
     "llama": {
@@ -192,6 +197,11 @@ def _simulate_streaming(
         previous_text = current_text
         if delta is not None:
             delta_messages.append(delta)
+    finish = getattr(parser, "finish_streaming", None)
+    if finish is not None:
+        flush_delta = finish()
+        if flush_delta is not None:
+            delta_messages.append(flush_delta)
     return delta_messages
 
 
@@ -420,3 +430,136 @@ def test_hermes_streaming_content_and_tool_call_in_single_chunk(
     assert tool_parts[0].function.name == "f"
     args_str = "".join(tc.function.arguments or "" for tc in tool_parts)
     assert json.loads(args_str) == {"x": 1}
+
+
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        "<",
+        "<t",
+        "<tool",
+        "<tool_call",
+        "while i <",
+        "a < b and c <",
+        "hello <tool",
+        "prefix <tool_call",
+        "x < y",
+        "<<<",
+    ],
+)
+@pytest.mark.parametrize("chunk_mode", ["char", "split_prefix", "single"])
+def test_hermes_streaming_flushes_trailing_partial_start_tag(
+    qwen_tokenizer: TokenizerLike,
+    any_chat_request: ChatCompletionRequest,
+    model_output: str,
+    chunk_mode: str,
+) -> None:
+    """Trailing partial prefixes of <tool_call> must be flushed at EOS."""
+    non_stream_content, non_stream_tools = run_tool_extraction(
+        Hermes2ProToolParser(qwen_tokenizer),
+        model_output,
+        any_chat_request,
+        streaming=False,
+    )
+    assert non_stream_content == model_output
+    assert non_stream_tools == []
+
+    if chunk_mode == "char":
+        deltas: list[str] = list(model_output)
+    elif chunk_mode == "single":
+        deltas = [model_output]
+    else:
+        lt_idx = model_output.rfind("<")
+        if lt_idx == -1:
+            deltas = [model_output]
+        else:
+            prefix = model_output[:lt_idx]
+            suffix = model_output[lt_idx:]
+            mid = max(1, len(suffix) // 2)
+            deltas = [p for p in (prefix, suffix[:mid], suffix[mid:]) if p]
+
+    reconstructor = run_tool_extraction_streaming(
+        Hermes2ProToolParser(qwen_tokenizer),
+        deltas,
+        any_chat_request,
+    )
+    assert reconstructor.other_content == non_stream_content
+    assert reconstructor.tool_calls == []
+
+
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        "<",
+        "<longcat",
+        "<longcat_tool_call",
+        "result: a <longcat_tool",
+    ],
+)
+def test_hermes_subclass_flushes_custom_start_tag_prefix(
+    qwen_tokenizer: TokenizerLike,
+    any_chat_request: ChatCompletionRequest,
+    model_output: str,
+) -> None:
+    """Subclasses overriding tool_call_start_token flush their own prefixes."""
+    non_stream_content, non_stream_tools = run_tool_extraction(
+        LongcatFlashToolParser(qwen_tokenizer),
+        model_output,
+        any_chat_request,
+        streaming=False,
+    )
+    stream_content, stream_tools = run_tool_extraction(
+        LongcatFlashToolParser(qwen_tokenizer),
+        model_output,
+        any_chat_request,
+        streaming=True,
+    )
+    assert stream_content == non_stream_content == model_output
+    assert stream_tools == non_stream_tools == []
+
+
+def test_hermes_finish_streaming_idempotent_and_no_spurious_empty_deltas(
+    qwen_tokenizer: TokenizerLike,
+    any_chat_request: ChatCompletionRequest,
+) -> None:
+    """finish_streaming() drains once, returns None thereafter, and never emits ''."""
+    # Empty / unused parser returns None.
+    empty_parser = Hermes2ProToolParser(qwen_tokenizer)
+    assert empty_parser.finish_streaming() is None
+
+    # Held-back prefix is flushed exactly once.
+    parser = Hermes2ProToolParser(qwen_tokenizer)
+    delta = parser.extract_tool_calls_streaming(
+        previous_text="",
+        current_text="<tool",
+        delta_text="<tool",
+        previous_token_ids=[],
+        current_token_ids=[],
+        delta_token_ids=[],
+        request=any_chat_request,
+    )
+    assert delta is None
+
+    flushed = parser.finish_streaming()
+    assert flushed is not None
+    assert flushed.content == "<tool"
+    assert not flushed.tool_calls
+    assert parser.finish_streaming() is None
+
+
+def test_hermes_finish_streaming_does_not_leak_tool_call_markup(
+    qwen_tokenizer: TokenizerLike,
+    any_chat_request: ChatCompletionRequest,
+) -> None:
+    """After a valid tool call, finish_streaming returns None and leaks no markup."""
+    text = (
+        'Intro <tool_call>{"name": "get_weather", '
+        '"arguments": {"city": "NYC"}}</tool_call> trailing <'
+    )
+    parser = Hermes2ProToolParser(qwen_tokenizer)
+    reconstructor = run_tool_extraction_streaming(parser, list(text), any_chat_request)
+    assert reconstructor.other_content == "Intro "
+    assert len(reconstructor.tool_calls) == 1
+    assert reconstructor.tool_calls[0].function.name == "get_weather"
+    assert json.loads(reconstructor.tool_calls[0].function.arguments) == {"city": "NYC"}
+    assert parser.finish_streaming() is None

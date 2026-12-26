@@ -895,3 +895,60 @@ def test_engine_reasoning_hermes_tool_multibyte_holdback(tokenizer, request_obj)
     )
     assert json.loads(tool_args) == {"city": city}
     assert content == ""
+
+
+class HermesOnlyParser(DelegatingParser):
+    reasoning_parser_cls = None
+    tool_parser_cls = Hermes2ProToolParser
+
+
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        "<",
+        "<t",
+        "<tool_call",
+        "while i <",
+        "a < b and c <",
+    ],
+)
+@pytest.mark.parametrize("empty_final_chunk", [False, True])
+def test_delegating_parser_hermes_flushes_trailing_prefix_at_eos(
+    tokenizer,
+    request_obj,
+    model_output: str,
+    empty_final_chunk: bool,
+) -> None:
+    """DelegatingParser must call finish_streaming() for legacy Hermes tool parser."""
+    parser = HermesOnlyParser(tokenizer)
+    token_ids = tokenizer.encode(model_output, add_special_tokens=False)
+    results: list[DeltaMessage | None] = []
+    prompt_token_ids: list[int] | None = []
+
+    for i, tid in enumerate(token_ids):
+        is_last = i == len(token_ids) - 1
+        results.append(
+            parser.parse_delta(
+                delta_text=tokenizer.decode([tid]),
+                delta_token_ids=[tid],
+                request=request_obj,
+                prompt_token_ids=prompt_token_ids,
+                finished=is_last and not empty_final_chunk,
+            )
+        )
+        prompt_token_ids = None
+
+    if empty_final_chunk:
+        results.append(
+            parser.parse_delta(
+                delta_text="",
+                delta_token_ids=[],
+                request=request_obj,
+                finished=True,
+            )
+        )
+
+    reasoning, content, tool_calls = collect_fields(results)
+    assert reasoning == ""
+    assert content == model_output
+    assert tool_calls == []
