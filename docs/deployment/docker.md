@@ -33,6 +33,20 @@ Release images for ROCm and XPU are also published as `vllm/vllm-rocm` and
 `vllm/vllm-xpu`, with the same tags as `vllm/vllm-openai-rocm` and
 `vllm/vllm-openai-xpu` (e.g. `vllm/vllm-rocm:v0.33.0`, `vllm/vllm-xpu:latest`).
 
+### Inspect a CPU image
+
+CPU release and nightly builds record the source commit in
+`org.opencontainers.image.revision` and the installed vLLM package version in
+`org.opencontainers.image.version`. Both labels stay with the image when it is
+retagged. For local builds, set the `VLLM_BUILD_COMMIT` and `VLLM_VERSION`
+build arguments to override their `unknown` defaults.
+
+To inspect a locally pulled nightly image, run
+
+```bash
+docker image inspect vllm/vllm-openai-cpu:nightly --format '{{json .Config.Labels}}'
+```
+
 ## Run a vLLM Recipes configuration
 
 [vLLM Recipes](https://recipes.vllm.ai/) can be converted into `config.yaml`

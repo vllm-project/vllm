@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HELPER = REPO_ROOT / ".buildkite" / "scripts" / "docker-build-metadata-args.sh"
@@ -171,6 +172,101 @@ def test_vllm_openai_image_embeds_metadata_contract() -> None:
         'ai.vllm.image.tag="${VLLM_IMAGE_TAG}"',
     ):
         assert expected in dockerfile
+
+
+@pytest.mark.parametrize(
+    ("arch", "tag"),
+    [
+        ("x86", "vllm-cpu-release-repo:abc123-x86_64"),
+        ("arm64", "vllm-arm64-cpu-release-repo:abc123-arm64"),
+    ],
+)
+@pytest.mark.parametrize("failure", [None, "export", "mismatch"])
+def test_cpu_image_uses_installed_version(
+    tmp_path: Path, arch: str, tag: str, failure: str | None
+) -> None:
+    pipeline = yaml.safe_load(
+        (REPO_ROOT / ".buildkite/release-pipeline.yaml").read_text()
+    )
+    step = next(
+        step
+        for group in pipeline["steps"]
+        for step in group.get("steps", [])
+        if step.get("key") == f"build-cpu-release-image-{arch}"
+    )
+    image = f"public.ecr.aws/q9t5s3a7/{tag}"
+    version = "0.36.1.dev42+cpu"
+    # Model a failed export that still wrote a valid archive, or a cache miss
+    # that installed a different version in the final image.
+    (tmp_path / "vllm-version.txt").write_text(version + "\n")
+    docker = tmp_path / "docker"
+    docker.write_text(
+        """#!/bin/bash
+echo "$@" >> "$OUT/calls"
+if [[ " $* " == *" --target vllm-version "* ]]; then
+    tar -cf - -C "$OUT" vllm-version.txt
+    exit "$STATUS"
+elif [[ $1 == run ]]; then
+    echo "$INSTALLED"
+fi
+"""
+    )
+    docker.chmod(0o755)
+    cmd = next(
+        c
+        for c in step["commands"]
+        if "build-cpu-release-image.sh" in c or "docker/Dockerfile.cpu" in c
+    )
+    result = subprocess.run(
+        ["bash", "-c", cmd],
+        cwd=REPO_ROOT,
+        env={
+            **step["env"],
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "BUILDKITE_COMMIT": "abc123",
+            "RELEASE_VERSION": "v0.37.0" if arch == "x86" else "",
+            "OUT": str(tmp_path),
+            "STATUS": "1" if failure == "export" else "0",
+            "INSTALLED": "0.37.0+cpu" if failure == "mismatch" else version,
+        },
+    )
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert option_values(calls[0].split(), "--target") == ["vllm-version"]
+    assert (result.returncode != 0) == bool(failure)
+    if failure == "export":
+        assert len(calls) == 1
+        return
+
+    probe, build, check = (line.split() for line in calls)
+    for args in (probe, build):
+        assert option_values(args, "-f") == ["docker/Dockerfile.cpu"]
+        assert ("VLLM_CPU_X86=true" in args) == (arch == "x86")
+    assert option_values(probe, "--output") == ["type=tar,dest=-"]
+    assert not option_values(probe, "--tag")
+    assert option_values(build, "--target") == ["vllm-openai"]
+    assert option_values(build, "--tag") == [image]
+    assert build_args(build)["VLLM_BUILD_COMMIT"] == "abc123"
+    assert build_args(build)["VLLM_VERSION"] == version
+    assert check[0] == "run" and "--pull=never" in check
+    assert option_values(check, "--network") == ["none"]
+    assert option_values(check, "--entrypoint") == ["python"]
+    assert check[check.index("-c") - 1] == image
+    assert 'version("vllm")' in calls[-1]
+    push = next(cmd for cmd in step["commands"] if cmd.startswith("docker push "))
+    assert push.replace("$BUILDKITE_COMMIT", "abc123") == f"docker push {image}"
+
+
+def test_cpu_image_overrides_base_metadata() -> None:
+    dockerfile = (REPO_ROOT / "docker" / "Dockerfile.cpu").read_text()
+    assert "FROM vllm-installed AS version-calc" in dockerfile
+    assert "FROM vllm-installed AS vllm-openai" in dockerfile
+    assert 'version("vllm")' in dockerfile
+    assert "COPY --from=version-calc /vllm-version.txt /" in dockerfile
+    release = dockerfile.split(" AS vllm-openai\n", 1)[1]
+    assert 'LABEL maintainer="vLLM Project"' in release
+    assert 'LABEL org.opencontainers.image.revision="${VLLM_BUILD_COMMIT}"' in release
+    assert 'LABEL org.opencontainers.image.version="${VLLM_VERSION}"' in release
+    assert "ARG VLLM_VERSION=unknown" in release
 
 
 def test_rust_build_cache_excludes_git_metadata() -> None:
