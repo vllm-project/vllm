@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.utils import large_gpu_mark
 from vllm.platforms import current_platform
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
@@ -216,6 +217,62 @@ def test_sampling_mask_preserves_top_k_boundary_ties():
     result = tensors.tolists()
 
     assert result.to_nested_list() == [expected_token_ids]
+
+
+@pytest.mark.parametrize("max_num_kept", [64, 2048])
+def test_sampling_mask_tensors_split_vocab(max_num_kept):
+    """Exercise split-vocab (vocab_size >= 32768, non-multiple of 8), multi-row
+    requests, inactive slots, empty/sparse/dense rows, and +inf/NaN."""
+    V, gen = 65_537, torch.Generator().manual_seed(42)
+    counts = np.array([2, 1, 0, 2], dtype=np.int32)
+    logits = torch.full((8, V), float("-inf"))
+    expected = []
+    for row, size in [(0, 0), (1, 50), (2, V), (6, 2055), (7, 17)]:
+        if size == V:
+            logits[row] = torch.randn(V, generator=gen)
+            expected.append(list(range(V)))
+        elif size == 0:
+            expected.append([])
+        else:
+            kept = torch.randperm(V, generator=gen)[:size].sort().values
+            logits[row, kept] = torch.randn(size, generator=gen)
+            if row == 7:
+                bad = [i for i in (0, 1, 2, V - 1) if i not in set(kept.tolist())]
+                logits[row, bad[0]], logits[row, bad[1]] = float("inf"), float("nan")
+            expected.append(kept.tolist())
+    t = SamplingMaskTensors.from_logits(
+        logits.to(DEVICE_TYPE),
+        torch.arange(0, 9, 2, device=DEVICE_TYPE, dtype=torch.int32),
+        torch.from_numpy(counts).to(DEVICE_TYPE),
+        max_num_kept=max_num_kept,
+        rows_per_request=2,
+    ).to_cpu_nonblocking()
+    torch.accelerator.synchronize()
+    res = t.tolists(counts)
+    assert res.to_nested_list() == expected
+    assert res.cu_num_generated_tokens == [0, 2, 3, 3, 5]
+
+
+@large_gpu_mark(min_gb=24)
+def test_sampling_mask_large_batch_int64_row_offset():
+    """Regression: row offsets must use int64 when batch_size * vocab_size > 2**31."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("int32 row-offset overflow is a GPU kernel issue")
+    V = 131072
+    B = 2**31 // V + 64
+    if torch.accelerator.get_memory_info()[0] < B * V * 4 + (1 << 30):
+        pytest.skip("insufficient free GPU memory")
+    logits = torch.full((B, V), float("-inf"), device=DEVICE_TYPE)
+    logits[-1, 7], logits[-1, V - 3] = 1.5, -0.25
+    t = SamplingMaskTensors.from_logits(
+        logits,
+        torch.arange(0, B + 1, device=DEVICE_TYPE, dtype=torch.int32),
+        torch.ones(B, device=DEVICE_TYPE, dtype=torch.int32),
+        max_num_kept=16,
+    )
+    torch.accelerator.synchronize()
+    assert int(t.counts[-1].item()) == 2
+    assert t.token_ids[-1, :2].tolist() == [7, V - 3]
 
 
 class TestLogprobsLists(TestCase):
