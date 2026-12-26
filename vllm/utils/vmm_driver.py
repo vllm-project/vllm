@@ -620,7 +620,11 @@ def get_vmm_driver() -> VmmDriver:
         return XpuVmmDriver()
     if torch.version.hip is not None:
         return HipVmmDriver()
-    return CudaVmmDriver()
+    if current_platform.is_cuda():
+        return CudaVmmDriver()
+    raise RuntimeError(
+        f"No VMM driver available for platform {current_platform.device_type!r}."
+    )
 
 
 @cache

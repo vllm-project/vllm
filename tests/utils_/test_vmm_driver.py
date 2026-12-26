@@ -34,6 +34,18 @@ def test_platform_driver_takes_precedence(monkeypatch):
     assert get_vmm_driver.__wrapped__() == {}
 
 
+def test_unsupported_platform_without_vmm_driver_raises(monkeypatch):
+    from vllm.platforms import current_platform
+    from vllm.utils.vmm_driver import get_vmm_driver
+
+    monkeypatch.setattr(current_platform, "get_vmm_driver_cls", lambda: None)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(torch.version, "hip", None)
+    with pytest.raises(RuntimeError, match="No VMM driver available"):
+        get_vmm_driver.__wrapped__()
+
+
 def test_find_loaded_library_matches_the_file_name_not_a_substring():
     """Torch maps libcudart before the driver; the driver lookup must not pick
     it (its symbols differ), nor match a path component."""
