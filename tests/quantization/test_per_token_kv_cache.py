@@ -800,3 +800,165 @@ def test_triton_unified_attention_per_token_head_scale(
     )
 
     torch.testing.assert_close(output_q, output_ref, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize(
+    "query_len,options,expected_3d",
+    [
+        (1, {}, True),
+        (4, {}, True),
+        (8, {}, True),
+        (9, {"num_seqs": 1}, False),
+        (4, {"mm_prefix": True}, False),
+        (4, {"batch_invariant": True}, False),
+        # BLOCK_Q is 2 for 8 query heads per KV head: 4 * ceil(4 / 2) == 8.
+        (4, {"num_seqs": 4, "threshold": 8}, True),
+        (4, {"num_seqs": 4, "threshold": 7}, False),
+        (4, {"num_seqs": 2, "scratch_rows": 7}, False),
+    ],
+)
+@torch.inference_mode()
+def test_int4_splitk_admission_and_accuracy(
+    monkeypatch,
+    query_len: int,
+    options: dict,
+    expected_3d: bool,
+):
+    """Multi-query INT4 split-K admission matches unified_attention and 2D output."""
+    import vllm.envs as envs
+    import vllm.v1.attention.ops.int4_per_token_head as int4_mod
+    from vllm.v1.attention.ops.int4_per_token_head import (
+        reshape_and_cache_int4,
+        unified_attention_int4,
+    )
+
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+
+    opts = options.copy()
+    monkeypatch.setattr(
+        envs, "VLLM_BATCH_INVARIANT", opts.pop("batch_invariant", False)
+    )
+    num_seqs = opts.pop("num_seqs", 2)
+    threshold = opts.pop("threshold", 64)
+    mm_prefix = opts.pop("mm_prefix", False)
+    scratch_rows = opts.pop("scratch_rows", num_seqs * query_len)
+
+    num_q_heads, num_kv_heads, head_size, block_size = 8, 1, 128, 16
+    kv_len = 256
+    blocks_per_seq = kv_len // block_size
+    num_blocks = num_seqs * blocks_per_seq
+
+    query = torch.randn(
+        num_seqs * query_len, num_q_heads, head_size, dtype=torch.bfloat16
+    )
+    key = torch.randn(num_seqs * kv_len, num_kv_heads, head_size, dtype=torch.bfloat16)
+    value = torch.randn(
+        num_seqs * kv_len, num_kv_heads, head_size, dtype=torch.bfloat16
+    )
+
+    k_cache = torch.zeros(
+        num_blocks, block_size, num_kv_heads, head_size // 2, dtype=torch.uint8
+    )
+    v_cache = torch.zeros_like(k_cache)
+    k_scales = torch.ones(num_blocks, block_size, num_kv_heads, dtype=torch.float32)
+    v_scales = torch.ones_like(k_scales)
+    slot_mapping = torch.arange(num_seqs * kv_len, dtype=torch.long)
+    reshape_and_cache_int4(
+        key,
+        value,
+        k_cache,
+        v_cache,
+        slot_mapping,
+        k_scale_cache=k_scales,
+        v_scale_cache=v_scales,
+    )
+
+    cu_q = torch.tensor(
+        [i * query_len for i in range(num_seqs + 1)], dtype=torch.int32
+    )
+    seq_k = torch.full((num_seqs,), kv_len, dtype=torch.int32)
+    block_table = torch.arange(num_blocks, dtype=torch.int32).view(
+        num_seqs, blocks_per_seq
+    )
+    mm_range = (
+        torch.zeros((num_seqs, 1, 2), dtype=torch.int32) if mm_prefix else None
+    )
+
+    num_segs = 16
+    segm_out = torch.empty(
+        (scratch_rows, num_q_heads, num_segs, head_size), dtype=torch.float32
+    )
+    segm_max = torch.empty((scratch_rows, num_q_heads, num_segs), dtype=torch.float32)
+    segm_expsum = torch.empty_like(segm_max)
+
+    original_reduce = int4_mod.reduce_segments
+    reduce_grids: list = []
+
+    def spy_launch(grid):
+        reduce_grids.append(grid)
+        return original_reduce[grid]
+
+    spy = MagicMock()
+    spy.__getitem__.side_effect = spy_launch
+    monkeypatch.setattr(int4_mod, "reduce_segments", spy)
+
+    out_splitk = torch.empty_like(query)
+    unified_attention_int4(
+        q=query,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        out=out_splitk,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=query_len,
+        seqused_k=seq_k,
+        max_seqlen_k=kv_len,
+        softmax_scale=head_size**-0.5,
+        window_size=(-1, -1),
+        block_table=block_table,
+        softcap=0.0,
+        sinks=None,
+        alibi_slopes=None,
+        use_alibi_sqrt=False,
+        qq_bias=None,
+        output_scale=None,
+        mm_prefix_range=mm_range,
+        k_scale_cache=k_scales,
+        v_scale_cache=v_scales,
+        seq_threshold_3D=threshold,
+        num_par_softmax_segments=num_segs,
+        softmax_segm_output=segm_out,
+        softmax_segm_max=segm_max,
+        softmax_segm_expsum=segm_expsum,
+    )
+    assert bool(reduce_grids) is expected_3d
+
+    out_2d = torch.empty_like(query)
+    unified_attention_int4(
+        q=query,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        out=out_2d,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=query_len,
+        seqused_k=seq_k,
+        max_seqlen_k=kv_len,
+        softmax_scale=head_size**-0.5,
+        window_size=(-1, -1),
+        block_table=block_table,
+        softcap=0.0,
+        sinks=None,
+        alibi_slopes=None,
+        use_alibi_sqrt=False,
+        qq_bias=None,
+        output_scale=None,
+        mm_prefix_range=mm_range,
+        k_scale_cache=k_scales,
+        v_scale_cache=v_scales,
+        seq_threshold_3D=None,
+        num_par_softmax_segments=None,
+        softmax_segm_output=None,
+        softmax_segm_max=None,
+        softmax_segm_expsum=None,
+    )
+    torch.testing.assert_close(out_splitk, out_2d, atol=2e-2, rtol=2e-2)
