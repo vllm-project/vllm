@@ -10,6 +10,7 @@ from transformers import (
     AutoConfig,
     PreTrainedConfig,
     Qwen3_5Config,
+    Qwen3_5MoeTextConfig,
     Qwen3_5TextConfig,
 )
 
@@ -20,6 +21,39 @@ _CHECKPOINTS = {
     "qwen3_5": "Qwen/Qwen3.8-27B",
     "qwen3_5_moe": "Qwen/Qwen3.6-35B-A3B",
 }
+
+
+@pytest.mark.parametrize(
+    "config_cls,expected_arch",
+    [(Qwen3_5TextConfig, "Qwen3_5MTP"), (Qwen3_5MoeTextConfig, "Qwen3_5MoeMTP")],
+)
+def test_text_only_mtp_decoder_config(config_cls, expected_arch):
+    cfg = config_cls(architectures=["SomeArch"], mtp_num_hidden_layers=1)
+    original_type = cfg.model_type
+    cfg.rope_parameters.update(mrope_section=[11, 11, 10], mrope_interleaved=True)
+    theta = cfg.rope_parameters["rope_theta"]
+
+    draft = SpeculativeConfig.hf_config_override(cfg)
+    text = draft.get_text_config()
+    assert draft.model_type == "qwen3_5_mtp"
+    assert draft.architectures == [expected_arch]
+    assert draft.n_predict == 1
+    assert text is not draft
+    assert text.model_type == original_type
+    for config in (draft, text):
+        assert "mrope_section" not in config.rope_parameters
+        assert "mrope_interleaved" not in config.rope_parameters
+        assert config.rope_parameters["rope_theta"] == theta
+
+
+def test_mtp_preserves_multimodal_rope():
+    cfg = Qwen3_5Config(architectures=["Qwen3_5ForConditionalGeneration"])
+    text = cfg.get_text_config()
+    text.rope_parameters.update(mrope_section=[11, 11, 10], mrope_interleaved=True)
+    draft = SpeculativeConfig.hf_config_override(cfg)
+    assert draft.get_text_config() is text
+    assert text.rope_parameters["mrope_section"] == [11, 11, 10]
+    assert text.rope_parameters["mrope_interleaved"] is True
 
 
 def _mtp_config(model_type: str) -> PreTrainedConfig:
