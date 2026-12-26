@@ -815,6 +815,11 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"architectures": ["GteNewForSequenceClassification"]},
     ),
+    "JevForAudioDecision": _HfExamplesInfo(
+        "FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny",
+        extras={"base": "FunAudioLLM/Qwen-Audio-3.1-Jev"},
+        max_model_len=4096,
+    ),
     "LlamaBidirectionalForSequenceClassification": _HfExamplesInfo(
         "nvidia/llama-nemotron-rerank-1b-v2", trust_remote_code=True
     ),
@@ -1714,6 +1719,13 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         # FIXME: Investigate the NVML failure in CI.
         is_available_online=False,
+    ),
+    "LingV3ForCausalLMDSparkMLA": _HfExamplesInfo(
+        "inclusionAI/Ling-3.3-flash",
+        # Set speculative_model when the separate MLA draft is published.
+        speculative_method="dspark",
+        is_available_online=False,
+        use_original_num_layers=True,
     ),
     "MuseSparkDSparkModel": _HfExamplesInfo(
         "meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
