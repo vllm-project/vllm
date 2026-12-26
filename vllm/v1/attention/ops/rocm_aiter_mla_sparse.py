@@ -4306,6 +4306,80 @@ def _rocm_sparse_attn_prefill_ragged_aiter_opus(
     return True
 
 
+@functools.cache
+def _get_aiter_sparse_mla_pp():
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if get_cdna_version() != 3 or not rocm_aiter_ops.is_mla_enabled():
+        return None
+    try:
+        from aiter.ops.flydsl import sparse_mla_pp
+    except ImportError:
+        return None
+    return sparse_mla_pp
+
+
+def _rocm_sparse_attn_prefill_aiter_pp(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    topk: int,
+    scale: float,
+    output: torch.Tensor,
+) -> bool:
+    """gfx942 FlyDSL kernel for rows that all select exactly `topk` keys."""
+    pp = _get_aiter_sparse_mla_pp()
+    if (
+        pp is None
+        or not pp.sparse_mla_pp_preferred(q.shape[0], topk)
+        or not pp.sparse_mla_pp_supported(q, kv, indices.numel(), output)
+    ):
+        return False
+    logger.info_once("Using AITER FlyDSL sparse_mla_pp for sparse MLA prefill")
+    pp.sparse_mla_pp_fwd_flydsl(q, kv, indices, output, softmax_scale=scale)
+    return True
+
+
+_SPARSE_MLA_PP_KV_CACHE_DTYPES = ("auto", "bfloat16")
+
+
+class Gfx942FlyDslSparseMlaPpKernel(
+    VllmJitKernel["Gfx942FlyDslSparseMlaPpKernel.CompileKey"]
+):
+    """Warm sparse_mla_pp; AITER builds one launcher per GPU for every shape."""
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        pass
+
+    def get_warmup_keys(  # type: ignore[override]
+        self, *, kv_cache_dtype: str, rope_head_dim: int, has_sink: bool
+    ) -> list[CompileKey]:
+        if (
+            has_sink
+            or rope_head_dim
+            or kv_cache_dtype not in _SPARSE_MLA_PP_KV_CACHE_DTYPES
+            or _get_aiter_sparse_mla_pp() is None
+        ):
+            return []
+        return [self.CompileKey()]
+
+    def compile(self, compile_key: CompileKey) -> None:
+        pp = _get_aiter_sparse_mla_pp()
+        assert pp is not None
+        device = torch.device(current_platform.device_type)
+        q = torch.zeros((1, 16, 512), dtype=torch.bfloat16, device=device)
+        kv = torch.zeros((1, 512), dtype=torch.bfloat16, device=device)
+        indices = torch.zeros(2048, dtype=torch.int32, device=device)
+        # FlyDSL compiles on first launch; AITER has no compile-only entry for it.
+        pp.sparse_mla_pp_fwd_flydsl(q, kv, indices, torch.empty_like(q))
+        torch.accelerator.synchronize()
+        self._compiled_cache[compile_key] = True
+
+
+_GFX942_FLYDSL_SPARSE_MLA_PP_KERNEL = Gfx942FlyDslSparseMlaPpKernel()
+
+
 def _rocm_sparse_attn_prefill_aiter(
     pa_prefill_sparse: Callable[..., torch.Tensor],
     q: torch.Tensor,
@@ -5080,6 +5154,7 @@ def rocm_sparse_attn_prefill(
     ragged_indices: torch.Tensor | None = None,
     ragged_indptr: torch.Tensor | None = None,
     kv_cache_dtype: str = "auto",
+    uniform_topk: int | None = None,  # Every ragged row holds this many indices.
 ) -> None:
     assert kv.ndim == 3 and kv.shape[1] == 1, (
         f"ROCm Triton sparse prefill expects kv=[skv,1,d], got {kv.shape}"
@@ -5116,6 +5191,19 @@ def rocm_sparse_attn_prefill(
             output=output,
         ):
             return
+
+    if (
+        uniform_topk is not None
+        and ragged_indices is not None
+        and ragged_indices.numel() == q.shape[0] * uniform_topk
+        and attn_sink is None
+        and rope_head_dim == 0
+        and kv_cache_dtype in _SPARSE_MLA_PP_KV_CACHE_DTYPES
+        and _rocm_sparse_attn_prefill_aiter_pp(
+            q, kv.squeeze(1), ragged_indices, uniform_topk, scale, output
+        )
+    ):
+        return
 
     if _can_use_aiter_pa_prefill_sparse(q, kv):
         from aiter.ops.triton.attention.pa_prefill_sparse import pa_prefill_sparse

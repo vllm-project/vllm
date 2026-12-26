@@ -60,6 +60,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
 from vllm.v1.attention.ops.mxfp4_mla.store import store_mxfp4_mla
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    _GFX942_FLYDSL_SPARSE_MLA_PP_KERNEL,
     build_ragged_indices_from_dense,
     rocm_sparse_attn_decode_bf16,
     rocm_sparse_attn_prefill,
@@ -284,6 +285,20 @@ def _use_rocm_sparse_triton(
         and (head_size == kv_lora_rank or on_gfx1250())
         and (num_prefills > 0 or num_decodes > 0)
     )
+
+
+def _all_rows_select_topk(
+    seq_lens_upper_bound: np.ndarray,
+    query_lens: np.ndarray,
+    topk_tokens: int,
+    seq_lens_slack: int,
+) -> bool:
+    """Whether every query row attends to at least `topk_tokens` tokens, given
+    seq_lens that may overstate the true lengths by up to `seq_lens_slack`."""
+    if query_lens.size == 0:
+        return False
+    min_context = int((seq_lens_upper_bound - query_lens).min()) - seq_lens_slack
+    return min_context >= topk_tokens - 1
 
 
 def _use_triton_long_bf16_prefill(
@@ -893,6 +908,8 @@ class ROCMAiterMLASparseMetadata(SparseMLACommonMetadata):
     paged_kv_indices: torch.Tensor | None = None
     paged_kv_indptr: torch.Tensor | None = None
     attn_out_dtype: torch.dtype | None = None
+    # Prefill batch in which every paged_kv_indptr row spans topk_tokens.
+    uniform_topk: bool = False
 
     # Per-token page ids, cached on first use by the DCP score-only path.
     _dcp_token_pages: torch.Tensor | None = None
@@ -1061,6 +1078,17 @@ class ROCMAiterMLASparseMetadataBuilder(
         self._prev_req_extent: int = 0
         self._prev_indices_extent: int = 0
         self._prev_metadata_key: tuple | None = None
+        # seq_lens overstate by K per unsettled async step. Adaptive verification
+        # splits queries on device, so host lengths cannot bound its rows.
+        spec_config = vllm_config.speculative_config
+        self._seq_lens_slack: int | None = 0
+        if spec_config is not None:
+            self._seq_lens_slack = (
+                None
+                if spec_config.enable_adaptive_verification
+                else spec_config.num_speculative_tokens
+                * (vllm_config.max_concurrent_batches - 1)
+            )
 
         if self.use_pcp and self.dcp_world_size > 1:
             self.pcp_dcp_shard_rows = _pcp_dcp_shard_rows(vllm_config)
@@ -1141,6 +1169,20 @@ class ROCMAiterMLASparseMetadataBuilder(
             # fill_() with a value that aliases the destination clones it first.
             indptr_tail = self.paged_kv_indptr[num_tokens + 1 :]
             indptr_tail.copy_(self.paged_kv_indptr[num_tokens].expand_as(indptr_tail))
+
+            seq_lens_upper = common_attn_metadata.seq_lens_cpu_upper_bound
+            # Prefill batches only: decode-only batches can be full CUDA graphs.
+            metadata.uniform_topk = (
+                num_prefills > 0
+                and self._seq_lens_slack is not None
+                and seq_lens_upper is not None
+                and _all_rows_select_topk(
+                    seq_lens_upper[:num_reqs].numpy(),
+                    seg_lengths,
+                    self.topk_tokens,
+                    self._seq_lens_slack,
+                )
+            )
 
         req_id_per_token = self.req_id_per_token_buffer[:num_tokens]
         qo_indptr = self.qo_indptr[: num_tokens + 1]
@@ -1509,6 +1551,13 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             )
             self.use_shardq = False
 
+        if vllm_config.kernel_config.enable_jit_warmup:
+            _GFX942_FLYDSL_SPARSE_MLA_PP_KERNEL.register_warmup(
+                kv_cache_dtype=kv_cache_dtype,
+                rope_head_dim=self.qk_rope_head_dim,
+                has_sink=sinks is not None,
+            )
+
         self.use_hisparse = isinstance(self.index_group, HiSparseMLAIndexGroup)
         if self.use_hisparse:
             # The DeepSeek V3.2 AMD model picks this backend without the
@@ -1658,9 +1707,12 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             is_mxfp4 = self.kv_cache_dtype == "mxfp4_mla"
             row_width = mxfp4_row_bytes(self.kv_lora_rank) if is_mxfp4 else q.shape[-1]
             kv = kv_c_and_k_pe_cache.view(-1, 1, row_width)
+            uniform_topk = None
             if kv_indptr is None:
                 kv_indptr = attn_metadata.paged_kv_indptr
                 kv_indices = attn_metadata.paged_kv_indices
+                if attn_metadata.uniform_topk:
+                    uniform_topk = attn_metadata.topk_tokens
             decode_num_splits = (
                 rocm_sparse_decode_bf16_num_splits(
                     num_tokens,
@@ -1702,6 +1754,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     ragged_indices=kv_indices,
                     ragged_indptr=kv_indptr,
                     kv_cache_dtype=self.kv_cache_dtype,
+                    uniform_topk=uniform_topk,
                 )
             output = AiterMLAHelper.get_mla_unpadded_o(self.num_heads, output)
             return output, None
