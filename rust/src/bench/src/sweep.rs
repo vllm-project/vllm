@@ -7,11 +7,10 @@ use crate::output::json::save_point_result;
 
 /// Reset the server's prefix cache by calling POST /reset_prefix_cache.
 /// Requires VLLM_SERVER_DEV_MODE=1 on the vLLM server.
-async fn reset_prefix_cache(base_url: &str) -> Result<()> {
-    let url = format!("{}/reset_prefix_cache", base_url.trim_end_matches('/'));
+async fn reset_prefix_cache(url: &url::Url) -> Result<()> {
     let client = reqwest::Client::new();
     let resp = client
-        .post(&url)
+        .post(url.clone())
         .send()
         .await
         .map_err(|e| BenchError::Backend(format!("Failed to reset prefix cache: {e}")))?;
@@ -62,8 +61,8 @@ pub async fn run_concurrency_sweep(
             format!(" Run {}/{}: max_concurrency={} ", i + 1, values.len(), mc)
         );
 
-        if base_config.reset_prefix_cache {
-            reset_prefix_cache(&base_config.base_url).await?;
+        if let Some(url) = &base_config.reset_prefix_cache_url {
+            reset_prefix_cache(url).await?;
         }
 
         let mut config = base_config.clone();
@@ -122,8 +121,8 @@ pub async fn run_multi_turn_concurrency_sweep(
             )
         );
 
-        if base_config.reset_prefix_cache {
-            reset_prefix_cache(&base_config.base_url).await?;
+        if let Some(url) = &base_config.reset_prefix_cache_url {
+            reset_prefix_cache(url).await?;
         }
 
         let mut config = base_config.clone();
@@ -187,8 +186,8 @@ pub async fn run_rate_sweep(base_config: &BenchConfig, values: &[f64]) -> Result
             )
         );
 
-        if base_config.reset_prefix_cache {
-            reset_prefix_cache(&base_config.base_url).await?;
+        if let Some(url) = &base_config.reset_prefix_cache_url {
+            reset_prefix_cache(url).await?;
         }
 
         let mut config = base_config.clone();
