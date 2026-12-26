@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use expect_test::expect;
 use image::{GrayImage, Luma, Rgb, RgbImage, Rgba, RgbaImage};
@@ -42,7 +43,10 @@ fn patches_match_python_processor() {
     let gray = GrayImage::from_pixel(1, 1, Luma([77]));
     let images = [rgba.into(), rgb.into(), gray.into()];
 
-    let output = Inkling2ImageProcessor.preprocess(&images.iter().collect::<Vec<_>>()).unwrap();
+    let processor = Inkling2ImageProcessor {
+        max_patch_bytes: 10 * PATCH_VALUES * size_of::<f32>(),
+    };
+    let output = processor.preprocess(&images.iter().collect::<Vec<_>>()).unwrap();
 
     assert_eq!(output.encoder_input.shape(), [10, 40, 40, 3]);
     assert_eq!(output.feature_token_counts, [6, 3, 1]);
@@ -59,24 +63,60 @@ fn patches_match_python_processor() {
     assert_eq!(fnv1a_bf16(patches), 0x167dd634e06ac81d);
 }
 
+fn image_part() -> MediaContentPart {
+    // 41x2 RGBA PNG.
+    MediaContentPart::ImageUrl {
+        url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACkAAAACCAYAAADFC/UDAAAAF0lEQVR4nGM8wcDAwMDAwDaYMRPDEAAA6bUBvJDJE7sAAAAASUVORK5CYII=".to_string().into(),
+        detail: None,
+        uuid: None,
+        max_long_side_pixel: None,
+    }
+}
+
+#[tokio::test]
+async fn patch_budget_counts_padding_across_images() {
+    let tokenizer = TestTokenizer::new().with_regular_token(IMAGE_PLACEHOLDER, IMAGE_MARKER_ID);
+    let mut info = test_info(MODEL_TYPE, json!({"model_type": MODEL_TYPE}), tokenizer);
+    info.image.as_mut().unwrap().processor = Arc::new(Inkling2ImageProcessor {
+        max_patch_bytes: 4 * PATCH_VALUES * size_of::<f32>() - 1,
+    });
+    let mut tokens = vec![IMAGE_MARKER_ID; 2];
+    let error = info
+        .prepare_multimodal(
+            vec![image_part(); 2],
+            &mut tokens,
+            ModelDtype::BFloat16,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::invalid_param("image"));
+
+    let mut tokens = vec![IMAGE_MARKER_ID];
+    info.prepare_multimodal(
+        vec![image_part()],
+        &mut tokens,
+        ModelDtype::BFloat16,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(tokens, [IMAGE_MARKER_ID, PAD, PAD]);
+}
+
 /// Engine inputs follow `Inkling2MultiModalProcessor`: marker kept, pad tokens
 /// embedded, patches flat by grid size, and grid batched on CPU.
 #[tokio::test]
 async fn prepares_engine_inputs_like_python_processor() {
     let tokenizer = TestTokenizer::new().with_regular_token(IMAGE_PLACEHOLDER, IMAGE_MARKER_ID);
     let info = test_info(MODEL_TYPE, json!({"model_type": MODEL_TYPE}), tokenizer);
-    // 41x2 RGBA PNG.
-    let image = MediaContentPart::ImageUrl {
-        url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACkAAAACCAYAAADFC/UDAAAAF0lEQVR4nGM8wcDAwMDAwDaYMRPDEAAA6bUBvJDJE7sAAAAASUVORK5CYII=".to_string().into(),
-        detail: None,
-        uuid: None,
-        max_long_side_pixel: None,
-    };
     let mut tokens = vec![11, IMAGE_MARKER_ID, 12, IMAGE_MARKER_ID];
 
     let features = info
         .prepare_multimodal(
-            vec![image.clone(), image],
+            vec![image_part(); 2],
             &mut tokens,
             ModelDtype::BFloat16,
             None,
