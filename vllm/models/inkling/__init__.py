@@ -11,6 +11,12 @@ if TYPE_CHECKING:
             InklingForConditionalGeneration,
         )
         from .amd.mtp import InklingMTP as InklingMTP
+    elif current_platform.is_xpu():
+        from .xpu.model import (
+            InklingForCausalLM,
+            InklingForConditionalGeneration,
+        )
+        from .xpu.mtp import InklingMTP as InklingMTP
     else:
         from .nvidia.model import (
             InklingForCausalLM,
@@ -32,6 +38,11 @@ def __getattr__(name: str):
 
             return amd_mtp.InklingMTP
 
+        if current_platform.is_xpu():
+            from .xpu import mtp as xpu_mtp
+
+            return xpu_mtp.InklingMTP
+
         from .nvidia import mtp as nvidia_mtp
 
         return nvidia_mtp.InklingMTP
@@ -41,6 +52,11 @@ def __getattr__(name: str):
             from .amd import model as amd_model
 
             return getattr(amd_model, name)
+
+        if current_platform.is_xpu():
+            from .xpu import model as xpu_model
+
+            return getattr(xpu_model, name)
 
         from .nvidia import model as nvidia_model
 
