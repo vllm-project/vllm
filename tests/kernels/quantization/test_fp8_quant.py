@@ -286,3 +286,23 @@ def test_static_fp8_quant_1d_scale(
     torch.testing.assert_close(ref_out.float(), ops_out.float(), rtol=0.12, atol=0.0)
 
     opcheck_fp8_quant(ops_out, x, scale=scale_1d, group_shape=group_shape)
+
+
+@pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@torch.inference_mode()
+def test_input_to_float8_fp16_zero_and_tiny(fp8_dtype: torch.dtype) -> None:
+    """input_to_float8 must not underflow clamp(min=1e-12) to 0.0 on FP16 inputs."""
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import input_to_float8
+
+    x_zero = torch.zeros((16, 64), dtype=torch.float16, device="cuda")
+    q, inv_scale = input_to_float8(x_zero, dtype=fp8_dtype)
+    assert torch.isfinite(q.float()).all()
+    assert torch.count_nonzero(q.float()) == 0
+    assert torch.isfinite(inv_scale).all() and (inv_scale > 0).all()
+
+    x_tiny = torch.full((16, 64), 1e-4, dtype=torch.float16, device="cuda")
+    q_tiny, inv_scale_tiny = input_to_float8(x_tiny, dtype=fp8_dtype)
+    assert torch.isfinite(q_tiny.float()).all()
+    torch.testing.assert_close(
+        q_tiny.float() * inv_scale_tiny, x_tiny.float(), rtol=0.15, atol=1e-5
+    )
