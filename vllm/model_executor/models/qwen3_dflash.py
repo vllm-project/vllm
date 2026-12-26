@@ -3,6 +3,7 @@
 
 import io
 from collections.abc import Iterable
+from functools import partial
 
 import regex as re
 import torch
@@ -57,6 +58,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dflash.kv_sharding import DFlashKVLayout
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     get_eagle3_aux_layers_from_config,
 )
@@ -341,15 +343,15 @@ class DFlashQwen3Attention(nn.Module):
         self.layer_name = prefix
         self.hidden_size = hidden_size
         tp_size = get_tensor_model_parallel_world_size()
+        layout = DFlashKVLayout(num_heads, num_kv_heads, tp_size)
         self.total_num_heads = num_heads
-        assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
-        self.total_num_kv_heads = num_kv_heads
-        if self.total_num_kv_heads >= tp_size:
-            assert self.total_num_kv_heads % tp_size == 0
-        else:
-            assert tp_size % self.total_num_kv_heads == 0
-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
+        self.num_heads = num_heads // tp_size
+        self.total_num_kv_heads = layout.projection_heads
+        self.num_kv_heads = layout.local_heads
+        if layout.projection_heads != num_kv_heads and quant_config is not None:
+            raise ValueError(
+                "Uneven DFlash KV partitioning requires unquantized draft projections"
+            )
         self.head_dim = head_dim or hidden_size // self.total_num_heads
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
@@ -365,6 +367,18 @@ class DFlashQwen3Attention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
+        if layout.projection_heads != num_kv_heads:
+            # The query path and the context precompute both read this local
+            # QKV projection. Attention publishes the same local KV count.
+            for param in (self.qkv_proj.weight, self.qkv_proj.bias):
+                if param is not None:
+                    param.weight_loader = partial(
+                        layout.load_qkv,
+                        rank=self.qkv_proj.tp_rank,
+                        dim=self.head_dim,
+                        original=param.weight_loader,
+                        copy_weight=copy_weight_,
+                    )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
