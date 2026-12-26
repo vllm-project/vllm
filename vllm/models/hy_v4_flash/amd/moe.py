@@ -9,6 +9,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward, HYV4MoEFused
+from vllm.models.hy_v4_flash.common.moe import LatentUpProjection
 from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 
 
@@ -55,7 +56,7 @@ class HYV4FlashMoE(HYV4MoEFused):
                 quant_config=quant_config,
                 prefix=f"{prefix}.routed_expert_down_proj",
             )
-            up = ReplicatedLinear(
+            up = LatentUpProjection(
                 latent,
                 config.hidden_size,
                 bias=False,

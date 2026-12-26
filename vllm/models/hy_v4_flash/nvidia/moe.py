@@ -7,10 +7,11 @@ from torch import nn
 
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
 from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward, HYV4MoEFused
+from vllm.models.hy_v4_flash.common.moe import LatentUpProjection
 from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 
 
@@ -29,30 +30,6 @@ def _post_norm(norm: RMSNorm | None, x: torch.Tensor, reduce: bool) -> torch.Ten
     if norm is None:
         return x
     return fused_allreduce_rms_norm(x, None, norm)[0] if reduce else norm(x)
-
-
-class LatentUpProjection(ReplicatedLinear):
-    """Routed latent-to-hidden projection.
-
-    When bias-free and unquantized it commutes with the TP sum, so the routed
-    and shared outputs share one all-reduce, and it takes the shared output as
-    the GEMM's accumulate input instead of a separate add.
-    """
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        plain = self.bias is None and isinstance(
-            self.quant_method, UnquantizedLinearMethod
-        )
-        self.reduce_commutative = self.accumulates_residual = plain
-
-    def forward(
-        self, x: torch.Tensor, residual: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, None]:
-        if residual is None:
-            return super().forward(x)
-        assert self.accumulates_residual
-        return residual.addmm_(x, self.weight.t()), None
 
 
 class HYV4FlashFeedForward(HYV4FeedForward):
