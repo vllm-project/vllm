@@ -14,8 +14,17 @@ from typing import Any, cast
 import pytest
 import torch
 
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.config.model import HfOverrides
-from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    MoEActivation,
+    RoutedExperts,
+    RoutingMethodType,
+    UnquantizedFusedMoEMethod,
+)
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.quantization.inc import INCConfig
@@ -45,6 +54,9 @@ from vllm.model_executor.layers.quantization.inc.schemes.inc_wna16_linear import
     INCARKLinearMethod,
     INCWNA16LinearScheme,
     INCXPULinearMethod,
+)
+from vllm.model_executor.layers.quantization.online.requantization import (
+    skip_checkpoint_backend_selection,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.utils import WeightsMapper
@@ -219,8 +231,54 @@ class DummyLayer:
     pass
 
 
-class DummyFusedMoE:
-    pass
+def make_routed_experts(
+    layer_name: str = "model.layers.0.mlp.experts",
+    *,
+    num_experts: int = 4,
+    num_redundant_experts: int = 0,
+    ckpt_gate_proj_name: str = "gate_proj",
+    ckpt_down_proj_name: str = "down_proj",
+    ckpt_up_proj_name: str | None = "up_proj",
+    activation: MoEActivation = MoEActivation.SILU,
+) -> RoutedExperts:
+    vllm_cfg = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    moe_par = FusedMoEParallelConfig.make_no_parallel()
+    total_experts = num_experts + num_redundant_experts
+    moe_cfg = FusedMoEConfig(
+        num_experts=total_experts,
+        experts_per_token=2,
+        hidden_dim=64,
+        intermediate_size=128,
+        num_local_experts=total_experts,
+        num_logical_experts=num_experts,
+        activation=activation,
+        device="cpu",
+        routing_method=RoutingMethodType.Default,
+        moe_parallel_config=moe_par,
+        in_dtype=torch.bfloat16,
+        max_num_tokens=16,
+    )
+    expert_map_manager = ExpertMapManager(
+        max_num_batched_tokens=16,
+        top_k=2,
+        global_num_experts=num_experts,
+        num_redundant_experts=num_redundant_experts,
+        num_expert_group=None,
+        moe_parallel_config=moe_par,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    with set_current_vllm_config(vllm_cfg), skip_checkpoint_backend_selection():
+        return RoutedExperts(
+            layer_name=layer_name,
+            params_dtype=torch.bfloat16,
+            moe_config=moe_cfg,
+            quant_config=None,
+            expert_map_manager=expert_map_manager,
+            ckpt_gate_proj_name=ckpt_gate_proj_name,
+            ckpt_down_proj_name=ckpt_down_proj_name,
+            ckpt_up_proj_name=ckpt_up_proj_name,
+        )
 
 
 def make_config(**overrides) -> INCConfig:
@@ -624,14 +682,21 @@ def test_inc_config_parser_suffix_match_for_lm_head() -> None:
 
 
 def test_inc_config_parser_fused_moe_requires_consistent_configs() -> None:
+    prefix = "layers.0.block_sparse_moe.experts"
+    layer = make_routed_experts(
+        prefix,
+        ckpt_gate_proj_name="w1",
+        ckpt_down_proj_name="w2",
+        ckpt_up_proj_name="w3",
+    )
     config = make_config(
         extra_config={
-            "layers.0.block_sparse_moe.experts.0.w1": {
+            f"{prefix}.0.w1": {
                 "bits": 4,
                 "group_size": 128,
                 "sym": True,
             },
-            "layers.0.block_sparse_moe.experts.0.w2": {
+            f"{prefix}.0.w2": {
                 "bits": 8,
                 "group_size": 128,
                 "sym": True,
@@ -640,7 +705,349 @@ def test_inc_config_parser_fused_moe_requires_consistent_configs() -> None:
     )
 
     with pytest.raises(ValueError, match="requires consistent quant config"):
-        config.config_parser.resolve(DummyFusedMoE(), "layers.0.block_sparse_moe")
+        config.config_parser.resolve(layer, prefix)
+
+
+def test_inc_config_parser_routed_experts_uniform_per_expert_override() -> None:
+    prefix = "model.layers.0.mlp.experts"
+    layer = make_routed_experts(prefix, num_experts=4, num_redundant_experts=2)
+    projs = ("gate_proj", "up_proj", "down_proj")
+
+    # Logical expert overrides (0..3) apply even when redundant EPLB slots exist.
+    config = make_config(
+        extra_config={
+            f"{prefix}.{i}.{proj}": {
+                "bits": 8,
+                "group_size": 64,
+                "sym": False,
+            }
+            for i in range(4)
+            for proj in projs
+        }
+    )
+    resolved = config.config_parser.resolve(layer, prefix)
+    assert resolved.bits == 8
+    assert resolved.group_size == 64
+    assert resolved.sym is False
+    assert resolved.quantized is True
+
+    # Scheme-switching override (global WNA16 int4 -> per-expert block FP8).
+    fp8_config = make_config(
+        extra_config={
+            f"{prefix}.{i}.{proj}": make_block_fp8_raw_config()
+            for i in range(4)
+            for proj in projs
+        }
+    )
+    fp8_resolved = fp8_config.config_parser.resolve(layer, prefix)
+    assert fp8_resolved.is_fp8_block is True
+
+
+def test_inc_config_parser_routed_experts_unquantized_mixed_metadata() -> None:
+    prefix = "mtp.layers.0.mlp.experts"
+    layer = make_routed_experts(prefix, num_experts=4)
+    projs = ("gate_proj", "up_proj", "down_proj")
+
+    # All-unquantized per-expert entries with differing unquantized metadata
+    # ("fp" vs "float") resolve cleanly to quantized=False.
+    extra_config = {
+        f"{prefix}.{i}.{proj}": {
+            "bits": 16,
+            "data_type": "fp" if i == 0 and proj == "down_proj" else "float",
+        }
+        for i in range(4)
+        for proj in projs
+    }
+    config = make_config(extra_config=extra_config)
+    resolved = config.config_parser.resolve(layer, prefix)
+    assert resolved.quantized is False
+    assert resolved.bits == 16
+    vllm_cfg = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    with set_current_vllm_config(vllm_cfg), skip_checkpoint_backend_selection():
+        method = config.get_quant_method(layer, prefix)
+    assert isinstance(method, UnquantizedFusedMoEMethod)
+
+    # Broad unquantized regex combined with a literal unquantized expert entry
+    # with different data_type metadata must also resolve as unquantized.
+    regex_mixed = make_config(
+        extra_config={
+            r".*mtp.*": {"bits": 16, "data_type": "float"},
+            f"{prefix}.0.down_proj": {"bits": 16, "data_type": "fp"},
+        }
+    )
+    resolved_regex = regex_mixed.config_parser.resolve(layer, prefix)
+    assert resolved_regex.quantized is False
+
+    # Layer excluded via block_name_to_quantize plus a partial unquantized
+    # literal entry with differing data_type still resolves as unquantized.
+    excluded_mixed = make_config(
+        block_name_to_quantize=["model.layers"],
+        extra_config={f"{prefix}.0.down_proj": {"bits": 16, "data_type": "fp"}},
+    )
+    assert excluded_mixed.config_parser.resolve(layer, prefix).quantized is False
+
+
+@pytest.mark.parametrize(
+    "prefix,extra_config",
+    [
+        pytest.param(
+            "model.layers.0.mlp.experts",
+            {
+                f"model.layers.0.mlp.experts.0.{proj}": {
+                    "bits": 8,
+                    "group_size": 64,
+                }
+                for proj in ("gate_proj", "up_proj", "down_proj")
+            },
+            id="partial_expert_quantized",
+        ),
+        pytest.param(
+            "model.layers.0.mlp.experts",
+            {
+                f"model.layers.0.mlp.experts.0.{proj}": {"bits": 16}
+                for proj in ("gate_proj", "up_proj", "down_proj")
+            },
+            id="partial_expert_unquantized",
+        ),
+        pytest.param(
+            "model.layers.0.mlp.experts",
+            {
+                "model.layers.0.mlp.experts.0.gate_proj": {"bits": 4},
+                "model.layers.0.mlp.experts.0.down_proj": {"bits": 8},
+            },
+            id="conflicting_projection_bits",
+        ),
+        pytest.param(
+            "model.layers.0.mlp.experts",
+            {r"model\.layers\.0\.mlp\.experts\.\d+\.down_proj": {"bits": 8}},
+            id="partial_projection_regex",
+        ),
+        pytest.param(
+            "mtp.layers.0.mlp.experts",
+            {
+                r".*mtp.*": {"bits": 16, "data_type": "float"},
+                "mtp.layers.0.mlp.experts.0.down_proj": {"bits": 4},
+            },
+            id="broad_unquantized_regex_with_quantized_literal",
+        ),
+        pytest.param(
+            "model.layers.0.mlp.experts",
+            {"model.layers.0.mlp.experts.0.custom_proj": {"bits": 8}},
+            id="partial_unknown_child_key",
+        ),
+    ],
+)
+def test_inc_config_parser_routed_experts_inconsistent_raises(
+    prefix: str, extra_config: dict[str, Any]
+) -> None:
+    layer = make_routed_experts(prefix, num_experts=4)
+    config = make_config(extra_config=extra_config)
+
+    with pytest.raises(ValueError, match="requires consistent quant config"):
+        config.config_parser.resolve(layer, prefix)
+
+
+def test_inc_config_parser_routed_experts_regex_override() -> None:
+    prefix = "model.layers.0.mlp.experts"
+    layer = make_routed_experts(prefix, num_experts=4)
+    for pattern in (
+        r"model\.layers\.0\.mlp\.experts\.\d+\.(gate|up|down)_proj",
+        r"model.layers.0.mlp.experts.\d+\.(gate|up|down)_proj",
+    ):
+        config = make_config(extra_config={pattern: {"bits": 8, "group_size": 64}})
+        resolved = config.config_parser.resolve(layer, prefix)
+        assert resolved.bits == 8
+        assert resolved.group_size == 64
+        assert resolved.quantized is True
+
+
+@pytest.mark.parametrize(
+    "extra_config,expected_bits,expected_group_size",
+    [
+        pytest.param(
+            {
+                **{
+                    f"model.layers.0.mlp.experts.{i}.{proj}": {
+                        "bits": 8,
+                        "group_size": 64,
+                    }
+                    for i in range(4)
+                    for proj in ("gate_proj", "up_proj", "down_proj")
+                },
+                r"model.layers.0.mlp.experts.*": {"bits": 16},
+            },
+            8,
+            64,
+            id="fallback_regex_with_literal_children",
+        ),
+        pytest.param(
+            {r"model.layers.0.mlp.experts.\d+\.w1": {"bits": 8}},
+            4,
+            32,
+            id="non_matching_regex_key",
+        ),
+    ],
+)
+def test_inc_config_parser_routed_experts_unescaped_dot_regex_keys(
+    extra_config: dict[str, Any],
+    expected_bits: int,
+    expected_group_size: int,
+) -> None:
+    prefix = "model.layers.0.mlp.experts"
+    layer = make_routed_experts(prefix, num_experts=4)
+    config = make_config(weight_bits=4, group_size=32, extra_config=extra_config)
+
+    resolved = config.config_parser.resolve(layer, prefix)
+    assert resolved.bits == expected_bits
+    assert resolved.group_size == expected_group_size
+    assert resolved.quantized is True
+
+
+def test_inc_config_parser_routed_experts_unescaped_dot_fallback_partial_raises() -> (
+    None
+):
+    prefix = "model.layers.0.mlp.experts"
+    layer = make_routed_experts(prefix, num_experts=4)
+    extra_config: dict[str, Any] = {
+        f"{prefix}.{i}.{proj}": {"bits": 8, "group_size": 64}
+        for i in range(4)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+        if not (i == 3 and proj == "down_proj")
+    }
+    extra_config[r"model.layers.0.mlp.experts.*"] = {"bits": 16}
+    config = make_config(weight_bits=4, group_size=32, extra_config=extra_config)
+
+    with pytest.raises(ValueError, match="requires consistent quant config"):
+        config.config_parser.resolve(layer, prefix)
+
+
+def test_inc_config_parser_routed_experts_stacked_and_per_expert_fused() -> None:
+    prefix = "model.layers.0.mlp.experts"
+    layer = make_routed_experts(prefix, num_experts=4)
+
+    # Stacked 3D keys (gate_up_proj + down_proj).
+    stacked_uniform = make_config(
+        extra_config={
+            f"{prefix}.gate_up_proj": {"bits": 8, "group_size": 64},
+            f"{prefix}.down_proj": {"bits": 8, "group_size": 64},
+        }
+    )
+    resolved = stacked_uniform.config_parser.resolve(layer, prefix)
+    assert resolved.bits == 8
+    assert resolved.group_size == 64
+
+    stacked_partial = make_config(
+        extra_config={f"{prefix}.down_proj": {"bits": 8, "group_size": 64}}
+    )
+    with pytest.raises(ValueError, match="requires consistent quant config"):
+        stacked_partial.config_parser.resolve(layer, prefix)
+
+    # Stacked 3D regex keys.
+    stacked_regex = make_config(
+        extra_config={
+            r"model\.layers\.0\.mlp\.experts\.(gate_up|down)_proj": {
+                "bits": 8,
+                "group_size": 64,
+            }
+        }
+    )
+    assert stacked_regex.config_parser.resolve(layer, prefix).bits == 8
+
+    stacked_regex_partial = make_config(
+        extra_config={r"model\.layers\.0\.mlp\.experts\.down_proj": {"bits": 8}}
+    )
+    with pytest.raises(ValueError, match="requires consistent quant config"):
+        stacked_regex_partial.config_parser.resolve(layer, prefix)
+
+    # Per-expert fused gate_up_proj + down_proj keys.
+    per_expert_fused = make_config(
+        extra_config={
+            f"{prefix}.{i}.{proj}": {"bits": 8, "group_size": 64}
+            for i in range(4)
+            for proj in ("gate_up_proj", "down_proj")
+        }
+    )
+    resolved_fused = per_expert_fused.config_parser.resolve(layer, prefix)
+    assert resolved_fused.bits == 8
+    assert resolved_fused.group_size == 64
+
+    per_expert_fused_partial = make_config(
+        extra_config={
+            f"{prefix}.0.gate_up_proj": {"bits": 8, "group_size": 64},
+            f"{prefix}.0.down_proj": {"bits": 8, "group_size": 64},
+        }
+    )
+    with pytest.raises(ValueError, match="requires consistent quant config"):
+        per_expert_fused_partial.config_parser.resolve(layer, prefix)
+
+
+def test_inc_config_parser_routed_experts_non_gated(monkeypatch) -> None:
+    if not (
+        current_platform.is_cuda_alike()
+        or current_platform.is_xpu()
+        or current_platform.is_cpu()
+    ):
+        monkeypatch.setattr(current_platform, "is_cpu", lambda: True)
+
+    prefix = "model.layers.0.mlp.experts"
+    layer = make_routed_experts(
+        prefix,
+        num_experts=4,
+        ckpt_gate_proj_name="up_proj",
+        ckpt_down_proj_name="down_proj",
+        ckpt_up_proj_name=None,
+        activation=MoEActivation.RELU2_NO_MUL,
+    )
+
+    unfused_cfg = make_config(
+        extra_config={
+            f"{prefix}.{i}.{proj}": {"bits": 8, "group_size": 64}
+            for i in range(4)
+            for proj in ("up_proj", "down_proj")
+        }
+    )
+    resolved = unfused_cfg.config_parser.resolve(layer, prefix)
+    assert resolved.bits == 8
+    assert resolved.group_size == 64
+
+    stacked_cfg = make_config(
+        extra_config={
+            f"{prefix}.up_proj": {"bits": 8, "group_size": 64},
+            f"{prefix}.down_proj": {"bits": 8, "group_size": 64},
+        }
+    )
+    resolved_stacked = stacked_cfg.config_parser.resolve(layer, prefix)
+    assert resolved_stacked.bits == 8
+    assert resolved_stacked.group_size == 64
+
+    partial_cfg = make_config(
+        extra_config={f"{prefix}.up_proj": {"bits": 8, "group_size": 64}}
+    )
+    with pytest.raises(ValueError, match="requires consistent quant config"):
+        partial_cfg.config_parser.resolve(layer, prefix)
+
+
+def test_inc_config_parser_routed_experts_prefix_boundary_isolation() -> None:
+    prefix = "model.layers.0.mlp.text_experts"
+    layer = make_routed_experts(prefix, num_experts=4)
+    config = make_config(
+        extra_config={
+            "model.layers.0.mlp.text_experts_gate": {
+                "bits": 16,
+                "data_type": "float",
+            }
+        }
+    )
+
+    resolved = config.config_parser.resolve(layer, prefix)
+    assert resolved.bits == 4
+    assert resolved.group_size == 128
+    assert resolved.quantized is True
+
+    # Empty layer_name must not match arbitrary keys.
+    empty_resolved = config.config_parser.resolve(layer, "")
+    assert empty_resolved.bits == 4
+    assert empty_resolved.quantized is True
 
 
 def test_inc_config_parser_fused_module_requires_consistent_configs() -> None:
@@ -992,9 +1399,6 @@ def test_qwen3_30b_a3b_w4a16_autoround_routes_to_gptq_moe(
     captured = {}
     expected_method = object()
 
-    class DummyMoeConfig:
-        pass
-
     class DummyMoEScheme:
         def __init__(self, layer_config) -> None:
             captured["layer_config"] = layer_config
@@ -1011,10 +1415,10 @@ def test_qwen3_30b_a3b_w4a16_autoround_routes_to_gptq_moe(
     )
 
     config = make_qwen3_autoround_config("qwen3_30b_a3b_w4a16")
-    layer = object.__new__(RoutedExperts)
-    layer.moe_config = DummyMoeConfig()
+    prefix = "model.layers.0.mlp.experts"
+    layer = make_routed_experts(prefix)
 
-    method = config.get_quant_method(layer, "model.layers.0.mlp")
+    method = config.get_quant_method(layer, prefix)
 
     assert method is expected_method
     assert captured["layer"] is layer
@@ -1027,9 +1431,6 @@ def test_qwen3_30b_a3b_w4a16_autoround_routes_to_gptq_moe(
 def test_qwen3_30b_a3b_mxfp4_autoround_routes_to_mxfp4_moe(
     monkeypatch,
 ) -> None:
-    class DummyMoeConfig:
-        pass
-
     class DummyMxfp4MoEMethod:
         def __init__(self, moe_config, *, act_bits) -> None:
             self.moe_config = moe_config
@@ -1040,14 +1441,14 @@ def test_qwen3_30b_a3b_mxfp4_autoround_routes_to_mxfp4_moe(
     )
 
     config = make_qwen3_autoround_config("qwen3_30b_a3b_mxfp4")
-    layer = object.__new__(RoutedExperts)
-    layer.moe_config = DummyMoeConfig()
+    prefix = "model.layers.0.mlp.experts"
+    layer = make_routed_experts(prefix)
 
     ignored_method = config.get_quant_method(
         object.__new__(LinearBase), "model.layers.0.self_attn.q_proj"
     )
-    method = config.get_quant_method(layer, "model.layers.0.mlp")
-    layer_config = config.config_parser.resolve(DummyLayer(), "model.layers.0.mlp")
+    method = config.get_quant_method(layer, prefix)
+    layer_config = config.config_parser.resolve(layer, prefix)
 
     assert isinstance(ignored_method, UnquantizedLinearMethod)
     assert layer_config.bits == 4
@@ -1076,13 +1477,13 @@ def test_qwen3_30b_a3b_mxfp8_autoround_routes_to_mxfp8_moe(
     )
 
     config = make_qwen3_autoround_config("qwen3_30b_a3b_mxfp8")
-    layer = object.__new__(RoutedExperts)
-    layer.moe_config = cast(Any, "moe-config")
+    prefix = "model.layers.0.mlp.experts"
+    layer = make_routed_experts(prefix)
 
     linear_method = config.get_quant_method(
         object.__new__(LinearBase), "model.layers.0.self_attn.q_proj"
     )
-    moe_method = config.get_quant_method(layer, "model.layers.0.mlp")
+    moe_method = config.get_quant_method(layer, prefix)
     gate_method = config.get_quant_method(
         object.__new__(LinearBase), "model.layers.0.mlp.gate"
     )
@@ -1096,7 +1497,7 @@ def test_qwen3_30b_a3b_mxfp8_autoround_routes_to_mxfp8_moe(
     assert isinstance(moe_method, INCMxfp8MoEMethod)
     assert moe_method.mxfp8_backend is expected_backend
     assert moe_method.experts_cls is expected_experts_cls
-    assert captured["moe_config"] == layer.moe_config
+    assert captured["moe_config"] is layer.moe_config
     assert isinstance(gate_method, UnquantizedLinearMethod)
 
 
