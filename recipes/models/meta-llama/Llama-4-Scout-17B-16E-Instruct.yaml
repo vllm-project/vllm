@@ -82,8 +82,6 @@ variants:
     extra_args:
       - "--kv-cache-dtype"
       - "fp8"
-    extra_env:
-      VLLM_USE_FLASHINFER_MOE_FP4: "1"
 
   redhat_fp8_block:
     model_id: "RedHatAI/Llama-4-Scout-17B-16E-Instruct-FP8-block"
@@ -157,6 +155,10 @@ guide: |
   - CUDA Driver >= 575 for GPUs
   - Docker with NVIDIA Container Toolkit (recommended) for GPUs
   - License: Must agree to Meta's Llama 4 Scout Community License for GPUs
+
+  The Red Hat NVFP4 variant uses automatic MoE backend selection. Older vLLM
+  builds that require an opt-in to FlashInfer FP4 may still use
+  `VLLM_USE_FLASHINFER_MOE_FP4=1` if their version accepts it.
 
   ### AMD ROCm
 
