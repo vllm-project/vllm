@@ -11993,7 +11993,7 @@ def test_sparse_mamba_recovered_request_stores_finished_checkpoint():
         assert isinstance(connector, OffloadingConnector)
         manager = connector.scheduler.manager
         key = make_offload_key(producer.block_hashes[5], 1)
-        assert manager.lookup(key, ReqContext(req_id="probe")) is LookupResult.HIT
+        assert manager.lookup([key], ReqContext(req_id="probe"))[0] is LookupResult.HIT
     finally:
         engine.shutdown()
 
