@@ -98,6 +98,7 @@ def _ngram_finalize_kernel(
     scratch_ptr,  # *int64  [B, scratch_stride]
     scratch_stride,
     drafts_ptr,  # *int64  [B, K]  (output)
+    vocab_size,
     L,
     N_BLOCKS,
     K: tl.constexpr,
@@ -142,6 +143,8 @@ def _ngram_finalize_kernel(
         mask=slot_valid,
         other=0,
     ).to(tl.int64)
+    # Prompt history may contain input-only multimodal placeholders.
+    slot_valid &= (gathered >= 0) & (gathered < vocab_size)
     # Invalid slots fall back to the last sampled token; they are verified as
     # ordinary (rejectable) drafts, so the fill value only affects efficiency.
     out = tl.where(slot_valid, gathered, last_tok)
@@ -265,6 +268,7 @@ class NgramGPUSpeculator(BaseSpeculator):
             self.scratch,
             self.scratch.stride(0),
             self.drafts,
+            req_states.vocab_size,
             self.max_model_len,
             self.n_blocks,
             self.num_speculative_steps,

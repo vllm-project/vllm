@@ -1242,6 +1242,7 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
 
     class _Speculator(spec_module.TargetDependentARSpeculator):
         max_model_len = 4096
+        vocab_size = 32
 
         def load_draft_model(self, target_model, target_attn_layer_names):
             raise NotImplementedError
@@ -1276,7 +1277,7 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
         has_prefill=has_prefill,
         decode_graph_eligible=decode_eligible,
     )
-    monkeypatch.setattr(spec_module, "prepare_prefill_inputs", lambda *a: None)
+    monkeypatch.setattr(spec_module, "prepare_prefill_inputs", lambda *a, **kw: None)
     dispatch = spec_module.dispatch_cg_and_sync_dp
 
     class Dispatched(Exception):

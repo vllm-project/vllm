@@ -369,6 +369,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             self.last_token_indices,
             self.max_num_reqs,
             self.num_speculative_steps,
+            input_vocab_size=None if self.supports_mm_inputs else self.vocab_size,
         )
 
         # Compute the input embeddings with the MM embeddings merged in.
@@ -518,6 +519,7 @@ def _prepare_input_buffers_kernel(
     query_start_loc_ptr,
     max_num_reqs,
     num_speculative_steps,
+    INPUT_VOCAB_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
@@ -556,6 +558,11 @@ def _prepare_input_buffers_kernel(
         # Chunked prefill. Seed with the next prefill token.
         next_token = tl.load(next_prefill_tokens_ptr + req_state_idx)
 
+    if INPUT_VOCAB_SIZE is not None:
+        next_token = tl.where(
+            (next_token >= 0) & (next_token < INPUT_VOCAB_SIZE), next_token, 0
+        )
+
     # For chunked-prefilling requests, copy the future prefill tokens that
     # will later override the input token ids for the last
     # num_speculative_steps - 1 draft steps.
@@ -563,6 +570,10 @@ def _prepare_input_buffers_kernel(
         future_token = tl.load(
             next_prefill_tokens_ptr + i * next_prefill_tokens_stride0 + req_state_idx
         )
+        if INPUT_VOCAB_SIZE is not None:
+            future_token = tl.where(
+                (future_token >= 0) & (future_token < INPUT_VOCAB_SIZE), future_token, 0
+            )
         override = tl.where(num_sampled > 0, -1, future_token).to(tl.int64)
         tl.store(
             draft_input_id_overrides_ptr
@@ -578,6 +589,10 @@ def _prepare_input_buffers_kernel(
         block = i + tl.arange(0, BLOCK_SIZE)
         mask = block < num_input_tokens
         input_ids = tl.load(target_input_ids_ptr + query_start + block, mask=mask)
+        if INPUT_VOCAB_SIZE is not None:
+            input_ids = tl.where(
+                (input_ids >= 0) & (input_ids < INPUT_VOCAB_SIZE), input_ids, 0
+            )
         tl.store(
             draft_input_ids_ptr + query_start + num_reprefill_tokens - 1 + block,
             input_ids,
@@ -610,6 +625,12 @@ def _prepare_input_buffers_kernel(
             + req_state_idx * cached_draft_input_ids_stride0
             + cache_read_slot
         )
+        if INPUT_VOCAB_SIZE is not None:
+            cached_token_id = tl.where(
+                (cached_token_id >= 0) & (cached_token_id < INPUT_VOCAB_SIZE),
+                cached_token_id,
+                0,
+            )
         tl.store(draft_input_ids_ptr + query_start + i, cached_token_id)
         tl.store(
             draft_positions_ptr + query_start + i,
@@ -656,6 +677,8 @@ def prepare_input_buffers(
     last_token_indices: torch.Tensor,
     max_num_reqs: int,
     num_speculative_steps: int,
+    *,
+    input_vocab_size: int | None = None,
 ) -> None:
     _prepare_input_buffers_kernel[(num_reqs,)](
         last_token_indices,
@@ -679,6 +702,7 @@ def prepare_input_buffers(
         input_buffers.query_start_loc,
         max_num_reqs,
         num_speculative_steps,
+        INPUT_VOCAB_SIZE=input_vocab_size,
         BLOCK_SIZE=1024,
     )
 

@@ -348,10 +348,82 @@ def test_multi_module_mm_support_configured_after_model_load(monkeypatch):
     assert speculator.cached_draft_input_embeds.shape == (2, 2, 3)
 
 
-@pytest.mark.parametrize("use_input_embeds", [False, True])
+@pytest.mark.parametrize("multi_module", [False, True])
+@pytest.mark.parametrize("input_vocab_size", [None, 32])
+@pytest.mark.parametrize("sampled", [False, True])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
+def test_text_draft_inputs_mask_only_out_of_vocab_ids(
+    multi_module, input_vocab_size, sampled
+):
+    device = torch.device("cuda")
+    max_reqs, steps = 2, 4
+    batch = InputBatch.make_dummy(
+        1, 5, InputBuffers(max_reqs, 5, device), is_padding=False
+    )
+    batch.idx_mapping.fill_(1)
+    ids = [9, 0, 31, 32, -1]
+    batch.input_ids.copy_(torch.tensor(ids, device=device))
+    batch.positions.copy_(torch.arange(5, device=device))
+    buffers = InputBuffers(max_reqs, 5, device)
+    buffers.query_start_loc[: batch.num_reqs + 1].copy_(batch.query_start_loc)
+    last_indices = torch.zeros(max_reqs, dtype=torch.int64, device=device)
+    num_sampled = torch.tensor([int(sampled)], dtype=torch.int32, device=device)
+    rejected = torch.zeros(1, dtype=torch.int32, device=device)
+    last_sampled = torch.tensor([9, 7], device=device)
+    next_prefill = torch.tensor(
+        [[9, 32], [9, -1], [9, 31], [9, 0]], dtype=torch.int32, device=device
+    )
+    if multi_module:
+        overrides = torch.full((max_reqs, steps - 1), -1, device=device)
+        prepare_input_buffers(
+            1,
+            batch,
+            torch.zeros_like(overrides),
+            torch.zeros(max_reqs, dtype=torch.int32, device=device),
+            num_sampled,
+            rejected,
+            last_sampled,
+            next_prefill,
+            overrides,
+            buffers,
+            last_indices,
+            max_reqs,
+            steps,
+            input_vocab_size=input_vocab_size,
+        )
+        expected_overrides = [-1] * (steps - 1) if sampled else [-1, 31, 0]
+        if not sampled and input_vocab_size is not None:
+            expected_overrides[0] = 0
+        assert overrides[0].tolist() == expected_overrides
+    else:
+        spec_module.prepare_prefill_inputs(
+            last_indices,
+            torch.zeros((), dtype=torch.int32, device=device),
+            buffers,
+            batch,
+            num_sampled,
+            rejected,
+            last_sampled,
+            next_prefill[0],
+            max_reqs,
+            input_vocab_size=input_vocab_size,
+        )
+
+    expected = [0, 31, 32, -1, 7 if sampled else 32]
+    if input_vocab_size is not None:
+        expected = [0, 31, 0, 0, 7 if sampled else 0]
+    assert buffers.input_ids.tolist() == expected
+    assert buffers.positions.tolist() == list(range(5))
+    assert last_indices[0].item() == 4
+    assert batch.input_ids.tolist() == ids
+
+
+@pytest.mark.parametrize(
+    "use_input_embeds,input_vocab_size", [(False, None), (False, 5100), (True, None)]
+)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
 def test_multi_module_mtp_reprefill_uses_only_cached_request_history(
-    use_input_embeds,
+    use_input_embeds, input_vocab_size
 ):
     """Rejecting all drafts must not replay the previous slot occupant's data."""
     device = torch.device("cuda")
@@ -387,6 +459,7 @@ def test_multi_module_mtp_reprefill_uses_only_cached_request_history(
         last_indices,
         max_reqs,
         steps,
+        input_vocab_size=input_vocab_size,
     )
     prepare_input_hidden_states_and_embeddings(
         1,
@@ -403,7 +476,9 @@ def test_multi_module_mtp_reprefill_uses_only_cached_request_history(
         steps,
     )
 
-    assert buffers.input_ids[:3].tolist() == [5001, 5100, 5200]
+    expected_ids = [5001, 5100, 5200] if input_vocab_size is None else [5001, 0, 0]
+    assert buffers.input_ids[:3].tolist() == expected_ids
+    assert cached_ids.tolist() == [[0, 0, 0], [9005, 5001, 5100]]
     assert buffers.positions[:3].tolist() == [0, 1, 2]
     assert last_indices[0].item() == 2
     torch.testing.assert_close(

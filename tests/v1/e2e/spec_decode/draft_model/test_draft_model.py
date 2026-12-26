@@ -62,6 +62,38 @@ def some_high_acceptance_metrics() -> dict:
 
 
 @single_gpu_only
+def test_text_draft_model_with_audio_placeholders(vllm_runner, audio_assets):
+    with vllm_runner(
+        "fixie-ai/ultravox-v0_5-llama-3_2-1b",
+        trust_remote_code=True,
+        enforce_eager=True,
+        max_num_seqs=4,
+        disable_log_stats=False,
+        limit_mm_per_prompt={"audio": 1},
+        speculative_config={
+            "method": "draft_model",
+            "model": "meta-llama/Llama-3.2-1B-Instruct",
+            "num_speculative_tokens": 3,
+        },
+    ) as runner:
+        llm = runner.llm
+        prompt = llm.get_tokenizer().apply_chat_template(
+            [{"role": "user", "content": "<|audio|>\nTranscribe this into English."}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        inputs = runner.get_inputs(
+            [prompt], audios=[audio_assets[0].audio_and_sample_rate]
+        )
+        (output,) = llm.generate(inputs, SamplingParams(temperature=0, max_tokens=32))
+        vocab = llm.model_config.get_vocab_size()
+        assert output.prompt_token_ids and max(output.prompt_token_ids) >= vocab
+        assert output.outputs[0].token_ids
+        assert all(0 <= t < vocab for t in output.outputs[0].token_ids)
+        assert compute_acceptance_rate(llm.get_metrics()) > 0
+
+
+@single_gpu_only
 def test_draft_temperature_scale_handles_mixed_target_temperatures(
     vllm_runner, monkeypatch
 ):

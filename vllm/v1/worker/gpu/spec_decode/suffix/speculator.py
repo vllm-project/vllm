@@ -272,6 +272,7 @@ def _suffix_finalize_kernel(
     last_bucket_ptr,  # *int32  [max_num_reqs]  (output)
     last_valid_ptr,  # *int32  [max_num_reqs]  (output)
     conf_ptr,  # *fp32  [B, K]  (output)
+    vocab_size,
     HAS_CORPUS: tl.constexpr,
     ADAPTIVE: tl.constexpr,
     HASH_MUL: tl.constexpr,
@@ -330,8 +331,10 @@ def _suffix_finalize_kernel(
         match_len = l_len
         source = tl.zeros((), tl.int64)
 
-    draft_ok = draft_ok & (num_sampled > 0)
-    num_valid = tl.sum(draft_ok.to(tl.int32), axis=0)
+    # Only the prefix before the first out-of-vocabulary placeholder is valid.
+    draft_ok &= (num_sampled > 0) & (draft >= 0) & (draft < vocab_size)
+    num_valid = tl.min(tl.where(draft_ok, K, k_iota), axis=0)
+    draft_ok = k_iota < num_valid
     # Invalid slots fall back to the last sampled token; they are verified as
     # ordinary (rejectable) drafts, so the fill value only affects efficiency.
     out = tl.where(draft_ok, draft, last_tok)
@@ -762,6 +765,7 @@ class SuffixSpeculator(BaseSpeculator):
             self.last_bucket,
             self.last_valid,
             self.draft_token_confidence_probs,
+            self.req_states.vocab_size,
             HAS_CORPUS=self.has_corpus,
             ADAPTIVE=self.enable_adaptive_verification,
             HASH_MUL=_HASH_MUL,
