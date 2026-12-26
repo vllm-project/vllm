@@ -2068,8 +2068,9 @@ class EngineArgs:
             dest="kda_prefill_backend",
             choices=["auto", "triton", "flashkda", "flashinfer", "fused"],
             default=None,
-            help="Select KDA prefill backend. 'flashkda' is CUDA-only and "
-            "'fused' is ROCm-only; 'auto' picks a supported backend.",
+            help="Select KDA prefill backend. 'flashkda' supports SM90 CUDA, "
+            "including Kimi Linear softplus prefill with BF16 inputs and FP32 "
+            "state; 'fused' is ROCm-only; 'auto' picks a supported backend.",
         )
         parser.add_argument(
             "--kda-decode-backend",

@@ -841,6 +841,8 @@ steps:
   source_file_dependencies:
   - csrc/gdn/
   - csrc/mamba/
+  - csrc/flashkda_registration.cpp
+  - cmake/external_projects/flashkda.cmake
   - tests/kernels/mamba
   - tests/models/bailing_v3/
   - vllm/models/bailing_v3/common/kda.py
