@@ -138,6 +138,16 @@ def test_missing_claude_md_stub_is_created():
     assert Path("CLAUDE.md").read_text() == "@AGENTS.md\n"
 
 
+def test_untracked_claude_md_is_preserved():
+    files = tracked()
+    del files["CLAUDE.md"]
+    write("CLAUDE.md", "Local notes.\n")
+    errors, _ = check(files)
+    assert Path("CLAUDE.md").read_text() == "Local notes.\n"
+    assert len(errors) == 1
+    assert "untracked" in errors[0]
+
+
 def test_description_without_trigger_is_advisory():
     write(SKILL_MD, SKILL.replace(" Use when testing.", ""))
     errors, notes = check(tracked())
