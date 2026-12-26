@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from vllm.v1.kv_offload.tiering.p2p.data import nixl as nixl_module
-from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult
+from vllm.v1.kv_offload.tiering.p2p.data.base import DataTransport, PollResult
 from vllm.v1.kv_offload.tiering.p2p.data.nixl import (
     UCX_ERROR_HANDLING_MODE_KEY,
     NixlTransport,
@@ -204,6 +204,20 @@ class TestDataTransportBase:
         buf = np.zeros((num_blocks, block_len), dtype=np.uint8)
         return memoryview(buf)
 
+    def test_default_async_registration_errors(self, registration_transport):
+        transport, agent, _ = registration_transport
+        with pytest.raises(ValueError, match="num_blocks"):
+            DataTransport.add_remote_peer_async(
+                transport, "peer:1", b"peer", 0, 0, 1024
+            )
+
+        error = RuntimeError("registration failed")
+        agent.add_remote_agent.side_effect = error
+        future = DataTransport.add_remote_peer_async(
+            transport, "peer:1", b"peer", 0, 8, 1024
+        )
+        assert future.exception(timeout=5) is error
+
     def test_properties(self):
         """base_addr, num_blocks, block_len are set from memoryview shape."""
         view = self._make_view(num_blocks=4, block_len=2048)
@@ -249,6 +263,38 @@ class TestDataTransportBase:
 
 class TestNixlTransportWithMockedAgent:
     """Tests for NixlTransport logic with a mocked NIXL agent."""
+
+    @pytest.mark.parametrize(
+        "register", [NixlTransport.add_remote_peer, NixlTransport.add_remote_peer_async]
+    )
+    def test_invalid_region_rejected_synchronously(
+        self, registration_transport, register
+    ):
+        transport, agent, _ = registration_transport
+        agent.get_xfer_descs.reset_mock()
+        agent.add_remote_agent.side_effect = AssertionError("unexpected registration")
+        for num_blocks in (0, -1, transport.num_blocks + 1, 50_000_000):
+            with pytest.raises(ValueError, match="num_blocks"):
+                register(
+                    transport, "peer:1", b"peer", 0, num_blocks, transport.block_len
+                )
+        for block_len in (0, -1, transport.block_len * 2):
+            with pytest.raises(ValueError, match="block_len"):
+                register(transport, "peer:1", b"peer", 0, 1, block_len)
+        assert "peer:1" not in transport._peer_gen
+        agent.add_remote_agent.assert_not_called()
+        agent.get_xfer_descs.assert_not_called()
+
+    @pytest.mark.parametrize("fewer_blocks", [0, 1])
+    def test_register_and_write_within_local_region(
+        self, registration_transport, fewer_blocks
+    ):
+        transport, _, _ = registration_transport
+        num_blocks = transport.num_blocks - fewer_blocks
+        transport.add_remote_peer("peer:1", b"peer", 0, num_blocks, transport.block_len)
+        transfer = transport.write_blocks("peer:1", [0], [num_blocks - 1])
+        assert transfer is not None
+        assert transfer in transport.poll().done
 
     def _make_transport(self) -> NixlTransport:
         """Create a NixlTransport with mocked NIXL internals."""

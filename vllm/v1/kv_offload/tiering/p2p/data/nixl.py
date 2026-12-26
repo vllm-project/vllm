@@ -381,6 +381,22 @@ class NixlTransport(DataTransport):
         num_blocks: int,
         block_len: int,
     ) -> Future[None]:
+        if num_blocks <= 0:
+            raise ValueError(f"num_blocks: expected positive int, got {num_blocks!r}")
+        if block_len <= 0:
+            raise ValueError(f"block_len: expected positive int, got {block_len!r}")
+        if block_len != self._block_len:
+            raise ValueError(
+                f"block_len: expected {self._block_len}, got {block_len!r}"
+            )
+        peer_bytes = num_blocks * block_len
+        local_bytes = self._num_blocks * self._block_len
+        if peer_bytes > local_bytes:
+            raise ValueError(
+                f"num_blocks: got {num_blocks!r} ({peer_bytes} bytes), "
+                f"exceeds local region limit of {local_bytes} bytes"
+            )
+
         gen = self._begin_registration(peer_id)
 
         def register() -> None:

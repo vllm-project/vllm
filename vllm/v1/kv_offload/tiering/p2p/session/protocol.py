@@ -145,13 +145,21 @@ class ConnectMsg:
     TRANSPORT_COMPAT = "transport_compat"
 
     @staticmethod
-    def validate(msg: dict) -> None:
+    def validate(msg: dict, *, max_region_bytes: int | None = None) -> None:
         """Raise ValueError if any field has an invalid type or value."""
         _require(msg, ConnectMsg.PEER_ID, str)
         _require(msg, ConnectMsg.AGENT_METADATA, bytes)
         _require_non_neg_int(msg, ConnectMsg.BASE_ADDR)
         _require_pos_int(msg, ConnectMsg.NUM_BLOCKS)
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
+        if max_region_bytes is not None:
+            peer_bytes = msg[ConnectMsg.NUM_BLOCKS] * msg[ConnectMsg.BLOCK_LEN]
+            if peer_bytes > max_region_bytes:
+                raise ValueError(
+                    f"num_blocks: got {msg[ConnectMsg.NUM_BLOCKS]!r} "
+                    f"({peer_bytes} bytes), exceeds local region limit of "
+                    f"{max_region_bytes} bytes"
+                )
         _require(msg, ConnectMsg.HASH_SEED, str)
         if ConnectMsg.TRANSPORT_COMPAT in msg:
             _require(msg, ConnectMsg.TRANSPORT_COMPAT, dict)
