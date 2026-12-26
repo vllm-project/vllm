@@ -605,18 +605,20 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.handle_preemptions(cm)
 
     def get_finished_count(self) -> int | None:
+        world = int(self._vllm_config.parallel_config.world_size)
         child_counts = [
-            connector.get_finished_count() for connector in self._connectors
+            (type(c).__name__, c.get_finished_count() or world)
+            for c in self._connectors
         ]
-        if any(count is None for count in child_counts):
-            return None
-        counts = {count for count in child_counts if count is not None}
+        counts = {count for _, count in child_counts}
         if len(counts) > 1:
+            details = ", ".join(f"{name}={count}" for name, count in child_counts)
             raise ValueError(
-                "MultiConnector children returned incompatible finished counts: "
-                f"{sorted(counts)}"
+                "MultiConnector children returned incompatible finished counts "
+                f"({details}; world size {world})"
             )
-        return next(iter(counts), None)
+        count = counts.pop() if counts else None
+        return None if count == world else count
 
     def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
         metadata_list: list[KVConnectorWorkerMetadata | None] | None = None

@@ -2687,3 +2687,55 @@ def test_multi_connector_mixed_hma_disables_hybrid_kv_cache(monkeypatch):
             assert mc._all_support_hma is False
         finally:
             llm.llm_engine.engine_core.shutdown()
+
+
+class TestMultiConnectorGetFinishedCount:
+    @staticmethod
+    def _multi(child_counts: list[int | None], world_size: int) -> MultiConnector:
+        from types import SimpleNamespace
+
+        multi = object.__new__(MultiConnector)
+        multi._vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(world_size=world_size)
+        )
+        multi._connectors = [
+            SimpleNamespace(get_finished_count=lambda count=c: count)
+            for c in child_counts
+        ]
+        return multi
+
+    @pytest.mark.parametrize(
+        ("child_counts", "world_size", "expected"),
+        [
+            ([], 8, None),
+            ([None, None], 8, None),
+            ([None, 0], 8, None),
+            ([None, 8], 8, None),
+            ([0, 8], 8, None),
+            ([2, 2], 8, 2),
+            ([None, 1], 1, None),
+            ([None, 4], 4, None),
+        ],
+    )
+    def test_agrees_after_world_normalization(
+        self, child_counts: list[int | None], world_size: int, expected: int | None
+    ) -> None:
+        assert self._multi(child_counts, world_size).get_finished_count() == expected
+
+    @pytest.mark.parametrize(
+        ("child_counts", "world_size", "expected_details"),
+        [
+            ([None, 2], 8, "SimpleNamespace=8, SimpleNamespace=2"),
+            ([0, 2], 8, "SimpleNamespace=8, SimpleNamespace=2"),
+            ([2, 4], 8, "SimpleNamespace=2, SimpleNamespace=4"),
+            ([None, 2], 4, "SimpleNamespace=4, SimpleNamespace=2"),
+        ],
+    )
+    def test_disagreement_raises(
+        self,
+        child_counts: list[int | None],
+        world_size: int,
+        expected_details: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=expected_details):
+            self._multi(child_counts, world_size).get_finished_count()
