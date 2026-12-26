@@ -725,21 +725,25 @@ def kernel_unified_attention(
         M, L, P, alpha = softmax_step(S, M, L)
         acc = acc * alpha[:, None]
 
-        if SLIDING_WINDOW and not MASK_V_IN_LOAD:
+        if SLIDING_WINDOW:
             qpos_lo = q_block_local_idx * BLOCK_Q
-            dist = context_len + qpos_lo - seq_offset[:, None]
+            dist = context_len + qpos_lo - seq_offset
             if USE_PER_SEQ_CAUSAL:
                 is_causal_seq = tl.load(per_seq_causal_ptr + seq_idx)
-                sw_mask_v = tl.where(
+                sw_mask = tl.where(
                     is_causal_seq,
                     dist < SLIDING_WINDOW,
                     (dist < SLIDING_WINDOW) & (dist > -SLIDING_WINDOW),
                 )
             elif USE_CAUSAL:
-                sw_mask_v = dist < SLIDING_WINDOW
+                sw_mask = dist < SLIDING_WINDOW
             else:
-                sw_mask_v = (dist < SLIDING_WINDOW) & (dist > -SLIDING_WINDOW)
-            V = tl.where(sw_mask_v, V, 0.0)
+                sw_mask = (dist < SLIDING_WINDOW) & (dist > -SLIDING_WINDOW)
+            if not MASK_V_IN_LOAD:
+                V = tl.where(sw_mask[:, None], V, 0.0)
+            if USE_PER_TOKEN_HEAD_SCALES:
+                # V is already 0 outside the window, but P * NaN is NaN.
+                v_token_head_scales = tl.where(sw_mask, v_token_head_scales, 0.0)
         if USE_PER_TOKEN_HEAD_SCALES:
             # Per-token-head quant: apply v_scale to P instead of V.
             P_v = (P * v_token_head_scales[None, :]).to(V.dtype)

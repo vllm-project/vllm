@@ -579,6 +579,8 @@ def _attn_packed(
             sw_mask = (context_len + qpos_lo - seq_offset) < SLIDING_WINDOW
             V_s0 = tl.where(sw_mask[:, None], V_s0, 0.0)
             V_s1 = tl.where(sw_mask[:, None], V_s1, 0.0)
+            # V is already 0 outside the window, but P * NaN is NaN.
+            v_token_head_scales = tl.where(sw_mask, v_token_head_scales, 0.0)
 
         # Fuse v per-(token, head) scale into P.  INT4 also subtracts
         # the v-zero-point contribution from each stream once.
