@@ -17,7 +17,9 @@ pub mod test_utils;
 mod tiktoken;
 mod unavailable;
 
-pub use checkpoint_json::{CheckpointJsonError, parse_checkpoint_json};
+pub use checkpoint_json::{
+    CheckpointJsonError, ReadCheckpointJsonError, parse_checkpoint_json, read_checkpoint_json,
+};
 pub use error::{Result, TokenizerError};
 pub use hf::HuggingFaceTokenizer;
 pub use incremental::{DecodedText, IncrementalDecoder, TokenAnchor, TokenAttribution};
@@ -36,6 +38,16 @@ pub enum AddedTokens {
     /// None: the base vocabulary only. What [`Tokenizer::encode_ordinary`]
     /// matches.
     None,
+}
+
+/// The token IDs of `encode(text, true)` with their special tokens mask.
+#[derive(Debug, Clone)]
+pub struct EncodingWithSpecialTokensMask {
+    pub token_ids: Vec<u32>,
+    /// One entry per token: `true` for each token the tokenizer added around
+    /// the text, such as BOS, `[CLS]`, `[SEP]` or EOS, and `false` for the
+    /// text's own tokens, including special tokens spelled in it.
+    pub special_tokens_mask: Vec<bool>,
 }
 
 pub trait Tokenizer: Send + Sync {
@@ -57,6 +69,19 @@ pub trait Tokenizer: Send + Sync {
     /// special, and control-token matcher is bypassed.
     fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
         self.encode_with(text, false, AddedTokens::None)
+    }
+
+    /// Equivalent to `encode(text, true)`, also returning the special tokens
+    /// mask of the tokens the tokenizer added around the text.
+    ///
+    /// The default marks no tokens, which is right for backends that add none.
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<EncodingWithSpecialTokensMask> {
+        let token_ids = self.encode(text, true)?;
+        let special_tokens_mask = vec![false; token_ids.len()];
+        Ok(EncodingWithSpecialTokensMask {
+            token_ids,
+            special_tokens_mask,
+        })
     }
 
     /// Decode one token sequence into text.

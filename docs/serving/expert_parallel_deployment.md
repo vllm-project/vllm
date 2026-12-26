@@ -173,7 +173,8 @@ Behavior:
 - For NVFP4 experts, the checkpoint's activation input scales (the layer maximum over the EP group) set the activation and FC1-output quantization. A non-finite scale, or a layer whose scales are all zero, fails at load. MXFP4 experts have no such scales.
 - For DeepSeek-V4 routing (DeepSeek-V4 and V4.1 checkpoints), vLLM sets `FLASHINFER_SM107_MEGA_CHECK_ROUTES=0` unless it is already set, because that router can return non-finite scores on valid routes and a failed check stops the worker. This disables all of FlashInfer's SM107 route checks in the process (non-finite scores, expert ids out of range, duplicate ids), so a router bug is not caught on the device. Export `FLASHINFER_SM107_MEGA_CHECK_ROUTES=1` to enable them. Other models keep FlashInfer's default.
 - Draft and MTP expert layers use the target's `--moe-backend` unless `--speculative-config` sets `moe_backend` and the speculative method applies it; DSpark does not, so its drafts always use the target's. For example, with DeepSeek-V4.1-Flash-NVFP4 and `--speculative-config '{"method": "dspark", ...}'`, both the target's NVFP4 experts and the draft's MXFP4 experts run on this backend.
-- Not supported on SM107 with this backend: EPLB, and reloading weights (`reload_weights`). The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
+- Use `--enable-eplb` with this backend to rebalance experts across ranks. vLLM moves the packed expert weights and passes physical expert IDs to the megakernel.
+- Reloading weights (`reload_weights`) remains unsupported on SM107 with this backend. The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
 
 ## Multi-Node Deployment
 
@@ -588,6 +589,19 @@ The flag also sets the GPU timeout of `deepep_v2` and
 of masking the rank. Other backends, including `deepep_low_latency`, reject it.
 A value that is too short can treat a peer that is only slow, for example one
 compiling kernels on its first step, as failed.
+
+With fault tolerance enabled, vLLM warns at startup when a timeout that reports
+a peer fault (the all2all kernel timeout, `--cpu-distributed-timeout-seconds`,
+`VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`) is not shorter than
+`engine_recovery_timeout_sec`, or when a kernel or CPU timeout is not shorter
+than `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`. The all2all timeout is
+`--all2all-timeout-seconds` when set, otherwise the backend default.
+With a non-elastic group, the `torch_nccl` EPLB communicator uses a torch NCCL
+process group; the NCCL watchdog aborts the process on a failed collective, so
+it cannot be used with fault tolerance. Use `nixl` or, with a non-elastic group,
+`torch_gloo` instead. `pynccl` uses a raw NCCL communicator and is not subject
+to that watchdog. Elastic EP rejects `torch_gloo` and promotes `torch_nccl` to
+`pynccl`.
 
 ### Coordinating recovery
 

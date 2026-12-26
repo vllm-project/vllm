@@ -7,7 +7,6 @@ from enum import Enum
 import torch
 import torch.nn as nn
 
-from vllm import envs
 from vllm.model_executor.layers.fused_moe.fused_moe import try_get_optimal_moe_config
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
@@ -16,8 +15,6 @@ _lora_aux_cuda_stream: torch.cuda.Stream | None = None
 
 
 def _get_lora_aux_cuda_stream() -> torch.cuda.Stream | None:
-    if not envs.VLLM_LORA_ENABLE_DUAL_STREAM:
-        return None
     global _lora_aux_cuda_stream
     if _lora_aux_cuda_stream is None and current_platform.is_cuda_alike():
         _lora_aux_cuda_stream = torch.cuda.Stream()
@@ -101,8 +98,9 @@ def _fully_sharded_can_replace(can_replace):
 
 def try_get_optimal_moe_lora_config(
     op_type: str,
-    w1_shape: tuple[int, ...],
-    w2_shape: tuple[int, ...],
+    num_experts: int,
+    hidden_size: int,
+    moe_intermediate_size: int,
     rank: int,
     top_k: int,
     dtype: str | None,
@@ -116,17 +114,18 @@ def try_get_optimal_moe_lora_config(
     )
 
     if M <= FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS:
-        w13 = op_type.startswith("fused_moe_lora_w13")
+        features = (hidden_size, moe_intermediate_size)
+        if op_type.startswith("fused_moe_lora_w2"):
+            features = features[::-1]
         return dict(
             get_fused_moe_lora_two_kernel_config(
                 op_type,
                 M,
                 top_k,
-                w1_shape[0],
+                num_experts,
                 max_loras,
                 num_slices,
-                w1_shape[2] if w13 else w2_shape[2],
-                w1_shape[1] // num_slices if w13 else w2_shape[1],
+                *features,
                 rank,
             )
         )
@@ -134,11 +133,13 @@ def try_get_optimal_moe_lora_config(
     # base MoE weight's block-wise quantization, so block_shape is omitted
     # from the config lookup — the non-quantized branch in get_default_config
     # ignores it anyway.
+    w1_shape = (num_experts, num_slices * moe_intermediate_size, hidden_size)
+    w2_shape = (num_experts, hidden_size, moe_intermediate_size)
     raw_config = try_get_optimal_moe_config(w1_shape, w2_shape, top_k, dtype, M)
     config: dict[str, int | None] = dict(raw_config)
     # Tokens are bucketed per (lora, expert), so size BLOCK_SIZE_M to the
     # bucket occupancy instead of the base MoE's per-expert occupancy.
-    bucket_tokens = 2 * M * top_k // (w1_shape[0] * max_loras)
+    bucket_tokens = 2 * M * top_k // (num_experts * max_loras)
     config["BLOCK_SIZE_M"] = min(max(next_power_of_2(bucket_tokens), 16), 64)
     if op_type in [
         "fused_moe_lora_w13_shrink",

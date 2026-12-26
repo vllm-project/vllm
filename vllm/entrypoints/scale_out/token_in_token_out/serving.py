@@ -1112,7 +1112,7 @@ class ServingTokens(GenerateBaseServing):
         output_token_ids: list[list[int]] | None = (
             [[] for _ in range(sampling_params.n)]
             if processors is not None
-            and self.online_derenderer.include_reasoning_tokens_details
+            and self.online_renderer.include_reasoning_tokens_details
             else None
         )
         last_res: RequestOutput | None = None
