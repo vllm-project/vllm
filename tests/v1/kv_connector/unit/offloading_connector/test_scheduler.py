@@ -614,6 +614,39 @@ def test_chunked_local_lookup_skips_chunks_before_the_attention_chunk(before):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("hole,num_hit_tokens", [(6, 96), (5, 80), (4, 64)])
+def test_chunked_local_lookup_keeps_the_prefix_of_the_attention_chunk(
+    hole, num_hit_tokens
+):
+    """A missing chunk ends the hit there: each boundary in an attention chunk
+    reads that chunk from its start, and its first boundary reads nothing."""
+    manager, new_scheduler = _chunked_local_tier()
+    scheduler = new_scheduler()
+    # The last attention chunk is local[4:7].
+    request, full, local = _chunked_local_request(scheduler, 112)
+    _store_chunks(manager, (full, 0), (local[4:hole], 4), (local[hole + 1 :], hole + 1))
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (num_hit_tokens, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("num_local_stored,hit", [(1, (48, True)), (0, (0, False))])
+def test_chunked_local_lookup_checks_an_offload_chunk_of_two_attention_chunks(
+    num_local_stored, hit
+):
+    """The boundary before a missing 48-token chunk is in the previous 64-token
+    attention chunk, so the hit there reads chunks the first pass skipped."""
+    manager, new_scheduler = _chunked_local_tier(blocks_per_chunk=3)
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(scheduler, 112, blocks_per_chunk=3)
+    _store_chunks(
+        manager, (full, 0), (local[:num_local_stored], 0), tokens_per_chunk=48
+    )
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == hit
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("num_local_stored", [0, 4])
 def test_chunked_local_lookup_on_an_attention_chunk_boundary_needs_no_chunks(
     num_local_stored,

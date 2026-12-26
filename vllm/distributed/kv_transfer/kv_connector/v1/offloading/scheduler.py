@@ -61,6 +61,7 @@ from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     FullAttentionManager,
     MambaManager,
 )
@@ -574,8 +575,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         probe: _LookupProbe,
         results: dict[OffloadKey, LookupResult],
     ) -> int | None:
-        """End index of the hit run in `keys` from `first_needed_idx` on; chunks
-        below it are never stored. None if not converged."""
+        """End index of the hit run in `keys` from `first_needed_idx` on; a load
+        does not read the chunks below it. None if not converged."""
         if first_needed_idx >= len(keys):
             return len(keys)
         scan_keys = keys[first_needed_idx:]
@@ -897,16 +898,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Return the end index (in `keys`) of the last run of
         `sliding_window_size` consecutive hits, scanning from the end.
         The first run may need a larger window for a partial rightmost chunk.
-        A zero initial window is a full hit.
         Returns 0 on miss, None if a lookup has not converged.
 
         `fetch_gap` fetches what a run ending at an index (in `keys`,
         exclusive) needs.
         """
-        if initial_window_size == 0:
-            # A chunked-local hit that ends on an attention chunk boundary
-            # reads none of these chunks.
-            return len(keys)
         defer_lookup = False
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
@@ -1088,6 +1084,23 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         probe=probe,
                         results=results,
                     )
+                elif issubclass(group_config.manager_cls, ChunkedLocalAttentionManager):
+                    # Every hit that ends in the same attention chunk reads it
+                    # from its start; one that ends before it reads none.
+                    window = group_config.load_window_size_in_chunks(
+                        min(max_hit_size_tokens, scan.end_chunk_idx * tokens_per_chunk)
+                    )
+                    assert window is not None
+                    num_hit_chunks = self._anchored_window_lookup(
+                        scan.keys,
+                        max(len(scan.keys) - window, 0),
+                        req_context,
+                        probe=probe,
+                        results=results,
+                    )
+                    # An offload chunk can straddle two attention chunks. A hit
+                    # that ends before it reads chunks this pass skipped.
+                    looked_up_sliding_window = True
                 else:
                     required_window = sliding_window_size_in_chunks
                     candidate_end = min(
