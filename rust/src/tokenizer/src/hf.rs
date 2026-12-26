@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use fastokens::decoders::Decoder as FastokensDecoder;
 use fastokens::post_processors::ProcessedEncoding;
@@ -94,6 +94,12 @@ fn encode_hf_with_added_vocabulary(
     Ok(encoding.get_ids().to_vec())
 }
 
+struct HfFallback {
+    // The files can change after startup. Keep the merged JSON that fastokens loaded.
+    json: Box<[u8]>,
+    tokenizer: OnceLock<Option<HuggingFaceTokenizer>>,
+}
+
 /// Tokenizer from `tokenizer.json` in HuggingFace format.
 ///
 /// This tries to load with `fastokens` first for better performance, then falls
@@ -101,13 +107,18 @@ fn encode_hf_with_added_vocabulary(
 /// unsupported tokenizer features or file formats).
 pub struct HuggingFaceTokenizer {
     backend: Backend,
+    fallback: Option<Box<HfFallback>>,
     special_token_ids: Arc<[u32]>,
     added_vocab: Box<[(String, u32)]>,
     vocab_size: usize,
 }
 
 impl HuggingFaceTokenizer {
-    fn from_hf_backend(tokenizer: HfTokenizer) -> Self {
+    fn from_hf_backend(mut tokenizer: HfTokenizer, vocab_size: usize) -> Self {
+        // Like `new_fastokens`: the Python frontend never applies `tokenizer.json`'s
+        // truncation and padding.
+        tokenizer.with_truncation(None).expect("clearing truncation cannot fail");
+        tokenizer.with_padding(None);
         let added_vocab = {
             let mut vocab: Vec<_> = tokenizer
                 .get_added_tokens_decoder()
@@ -128,12 +139,11 @@ impl HuggingFaceTokenizer {
             ids.dedup();
             Arc::from(ids)
         };
-        // HF materializes the merged vocabulary to count it, so cache the result.
-        let vocab_size = tokenizer.get_vocab_size(true);
         // Clone rather than rebuild with `add_tokens`, which would reassign IDs.
         let mut non_special_added_vocabulary = tokenizer.get_added_vocabulary().clone();
         non_special_added_vocabulary.set_encode_special_tokens(true);
         Self {
+            fallback: None,
             backend: Backend::Hf {
                 tokenizer: Box::new(tokenizer),
                 non_special_added_vocabulary: Box::new(non_special_added_vocabulary),
@@ -190,6 +200,7 @@ impl HuggingFaceTokenizer {
         };
         Self {
             backend,
+            fallback: None,
             special_token_ids,
             added_vocab,
             vocab_size,
@@ -200,6 +211,7 @@ impl HuggingFaceTokenizer {
     pub fn new_fastokens(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with fastokens");
         let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
+        let json = serde_json::to_vec(&tokenizer_json).expect("a JSON value is serializable");
         let mut t = FastokensTokenizer::from_json(tokenizer_json).map_err(|error| {
             backend!(
                 "failed to load tokenizer {}: {}",
@@ -211,25 +223,59 @@ impl HuggingFaceTokenizer {
         // transformers resets both on every call, so the Python frontend never sees them.
         t.set_truncation(None);
         t.set_padding(None);
-        Ok(Self::from_fastokens_backend(t))
+        Ok(Self {
+            fallback: Some(Box::new(HfFallback {
+                json: json.into_boxed_slice(),
+                tokenizer: OnceLock::new(),
+            })),
+            ..Self::from_fastokens_backend(t)
+        })
     }
 
     /// Load from `tokenizer.json` with Hugging Face `tokenizers`.
     pub fn new_hf(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with huggingface tokenizers");
         let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
-        let mut t = serde_json::from_value::<HfTokenizer>(tokenizer_json).map_err(|error| {
+        let t = serde_json::from_value::<HfTokenizer>(tokenizer_json).map_err(|error| {
             backend!(
                 "failed to load tokenizer {}: {}",
                 path.display(),
                 error.as_report()
             )
         })?;
-        // Like `new_fastokens`: the Python frontend never applies `tokenizer.json`'s
-        // truncation and padding.
-        t.with_truncation(None).expect("clearing truncation cannot fail");
-        t.with_padding(None);
-        Ok(Self::from_hf_backend(t))
+        let vocab_size = t.get_vocab_size(true);
+        Ok(Self::from_hf_backend(t, vocab_size))
+    }
+
+    fn fallback_for(&self, error: fastokens::Error) -> Result<&Self> {
+        if let fastokens::Error::PreTokenizer(_) = error
+            && let Some(fallback) = &self.fallback
+        {
+            let cached = fallback.tokenizer.get_or_init(|| self.load_hf_fallback(&fallback.json));
+            if let Some(hf) = cached {
+                warn!("fastokens split failed, retrying with Hugging Face");
+                return Ok(hf);
+            }
+        }
+
+        Err(backend!("encoding failed: {}", error.as_report()))
+    }
+
+    fn load_hf_fallback(&self, json: &[u8]) -> Option<Self> {
+        let tokenizer = HfTokenizer::from_bytes(json)
+            .inspect_err(|error| {
+                warn!(error = %error.as_report(), "failed to load Hugging Face fallback");
+            })
+            .ok()?;
+        // Hugging Face can reassign added token IDs. Decoding still uses fastokens.
+        let vocab = tokenizer.get_vocab(true);
+        if vocab.len() != self.vocab_size
+            || vocab.iter().any(|(token, &id)| self.token_to_id(token) != Some(id))
+        {
+            warn!("Hugging Face and fastokens vocabularies differ, skipping fallback");
+            return None;
+        }
+        Some(Self::from_hf_backend(tokenizer, vocab.len()))
     }
 
     /// Load from `tokenizer.json` via fastokens or HuggingFace tokenizers.
@@ -285,8 +331,9 @@ impl Tokenizer for HuggingFaceTokenizer {
                     AddedTokens::NonSpecial => AddedTokenPolicy::SkipSpecial,
                     AddedTokens::None => AddedTokenPolicy::None,
                 };
-                t.encode_with_policy(text, add_special_tokens, policy)
-                    .map_err(|error| backend!("encoding failed: {}", error.as_report()))
+                t.encode_with_policy(text, add_special_tokens, policy).or_else(|error| {
+                    self.fallback_for(error)?.encode_with(text, add_special_tokens, added_tokens)
+                })
             }
         }
     }
@@ -303,10 +350,12 @@ impl Tokenizer for HuggingFaceTokenizer {
                 )
             }
             Backend::Fastokens(t) | Backend::FastokensByteLevel { tokenizer: t, .. } => {
-                let encoding: ProcessedEncoding = t
-                    .encode_unpadded(text, true, AddedTokenPolicy::All)
-                    .map_err(|error| backend!("encoding failed: {}", error.as_report()))?;
-                (encoding.ids, encoding.special_tokens_mask)
+                match t.encode_unpadded::<ProcessedEncoding>(text, true, AddedTokenPolicy::All) {
+                    Ok(encoding) => (encoding.ids, encoding.special_tokens_mask),
+                    Err(error) => {
+                        return self.fallback_for(error)?.encode_with_special_tokens_mask(text);
+                    }
+                }
             }
         };
         Ok(EncodingWithSpecialTokensMask {
@@ -602,6 +651,33 @@ mod tests {
     }
 
     #[test]
+    fn retries_failed_splits_with_the_original_vocabulary() {
+        let dir = tempdir().unwrap();
+        let mut value = ordinary_test_tokenizer_json(true, true);
+        // Grouping digits from the right can exhaust the PCRE2 JIT stack.
+        value["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] =
+            json!(r"\d{1,2}(?=(?:\d{2})*(?!\d))|\D+");
+        value["post_processor"] = special_token_template();
+        let path = write_tokenizer_json(dir.path(), "tokenizer.json", &value);
+        let fast = HuggingFaceTokenizer::new_fastokens(&path).unwrap();
+        let hf = HuggingFaceTokenizer::new_hf(&path).unwrap();
+        dir.close().unwrap();
+
+        let text = format!("{REGULAR_TOKEN}{}{SPECIAL_TOKEN}", "7".repeat(12_000));
+        for policy in [AddedTokens::All, AddedTokens::NonSpecial, AddedTokens::None] {
+            assert_eq!(
+                fast.encode_with(&text, false, policy).unwrap(),
+                hf.encode_with(&text, false, policy).unwrap()
+            );
+        }
+
+        let actual = fast.encode_with_special_tokens_mask(&text).unwrap();
+        let expected = hf.encode_with_special_tokens_mask(&text).unwrap();
+        assert_eq!(actual.token_ids, expected.token_ids);
+        assert_eq!(actual.special_tokens_mask, expected.special_tokens_mask);
+    }
+
+    #[test]
     fn hf_ordinary_matches_original_encode_with_added_empty() {
         for fused in [false, true] {
             assert_ordinary_matches_added_empty(HuggingFaceTokenizer::new_hf, fused);
@@ -615,6 +691,18 @@ mod tests {
         }
     }
 
+    fn special_token_template() -> Value {
+        let special = json!({"SpecialToken": {"id": SPECIAL_TOKEN, "type_id": 0}});
+        json!({
+            "type": "TemplateProcessing",
+            "single": [special, {"Sequence": {"id": "A", "type_id": 0}}, special],
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "special_tokens": {
+                SPECIAL_TOKEN: {"id": SPECIAL_TOKEN, "ids": [257], "tokens": [SPECIAL_TOKEN]}
+            }
+        })
+    }
+
     /// The mask marks the tokens a `TemplateProcessing` post-processor adds
     /// around the text, but not the same special token spelled in the text,
     /// identically on both backends.
@@ -622,15 +710,7 @@ mod tests {
     fn special_tokens_mask_marks_only_post_processor_tokens() {
         let dir = tempdir().expect("create temp dir");
         let mut json = ordinary_test_tokenizer_json(false, true);
-        let special = json!({"SpecialToken": {"id": SPECIAL_TOKEN, "type_id": 0}});
-        json["post_processor"] = json!({
-            "type": "TemplateProcessing",
-            "single": [special, {"Sequence": {"id": "A", "type_id": 0}}, special],
-            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
-            "special_tokens": {
-                SPECIAL_TOKEN: {"id": SPECIAL_TOKEN, "ids": [257], "tokens": [SPECIAL_TOKEN]}
-            }
-        });
+        json["post_processor"] = special_token_template();
         let path = write_tokenizer_json(dir.path(), "template.json", &json);
         let text = format!("hi{SPECIAL_TOKEN}");
 
