@@ -262,36 +262,46 @@ def _warmup_expert_gemms(
     workspace2 = torch.zeros(workspace2_shape, device=device, dtype=workspace_dtype)
     output = torch.zeros(output_shape, device=device, dtype=act_dtype)
 
-    for num_tokens in m_values:
-        # Match prepare(): some experts (e.g. NVFP4 emulation) quantize in apply().
-        if experts.expects_unquantized_inputs:
-            a1q, a1q_scale = hidden_states[:num_tokens], None
-        else:
-            a1q, a1q_scale = moe_kernel_quantize_input(
-                hidden_states[:num_tokens],
-                quant_config.a1_scale,
-                quant_config.quant_dtype,
-                quant_config.per_act_token_quant,
-                quant_config.block_shape,
-                quantization_emulation=experts.quantization_emulation,
+    # Mirror FusedMoEKernel.apply(): stash unquantized activations so LoRA
+    # sees correct-magnitude inputs instead of the quantized GEMM tensors.
+    lora_ctx = getattr(experts, "_lora_context", None)
+    try:
+        for num_tokens in m_values:
+            # Match prepare(): some experts (e.g. NVFP4 emulation) quantize in apply().
+            if experts.expects_unquantized_inputs:
+                a1q, a1q_scale = hidden_states[:num_tokens], None
+            else:
+                a1q, a1q_scale = moe_kernel_quantize_input(
+                    hidden_states[:num_tokens],
+                    quant_config.a1_scale,
+                    quant_config.quant_dtype,
+                    quant_config.per_act_token_quant,
+                    quant_config.block_shape,
+                    quantization_emulation=experts.quantization_emulation,
+                )
+            if lora_ctx is not None:
+                lora_ctx.original_hidden_states = hidden_states[:num_tokens]
+            experts.apply(
+                output=output[:num_tokens],
+                hidden_states=a1q,
+                w1=w13,
+                w2=w2,
+                topk_weights=topk_weights[:num_tokens],
+                topk_ids=topk_ids[:num_tokens],
+                activation=layer.activation,
+                global_num_experts=layer.global_num_experts,
+                expert_map=layer.expert_map,
+                a1q_scale=a1q_scale,
+                a2_scale=quant_config.a2_scale,
+                workspace13=workspace13,
+                workspace2=workspace2,
+                expert_tokens_meta=None,
+                apply_router_weight_on_input=False,
             )
-        experts.apply(
-            output=output[:num_tokens],
-            hidden_states=a1q,
-            w1=w13,
-            w2=w2,
-            topk_weights=topk_weights[:num_tokens],
-            topk_ids=topk_ids[:num_tokens],
-            activation=layer.activation,
-            global_num_experts=layer.global_num_experts,
-            expert_map=layer.expert_map,
-            a1q_scale=a1q_scale,
-            a2_scale=quant_config.a2_scale,
-            workspace13=workspace13,
-            workspace2=workspace2,
-            expert_tokens_meta=None,
-            apply_router_weight_on_input=False,
-        )
+    finally:
+        # Drop the warmup stash even if apply() raises (e.g. OOM).
+        if lora_ctx is not None:
+            lora_ctx.original_hidden_states = None
 
 
 def triton_moe_warmup(worker: "Worker") -> None:
