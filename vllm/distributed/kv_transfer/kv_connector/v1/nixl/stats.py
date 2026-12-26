@@ -43,6 +43,7 @@ class NixlKVConnectorStats(KVConnectorStats):
             "num_kv_expired_reqs": [],
             "num_notifications_after_expiry": [],
             "num_declined_expired_reads": [],
+            "num_missing_transfer_id_reqs": [],
         }
 
     def record_transfer(self, res: "nixlXferTelemetry | None"):
@@ -78,6 +79,10 @@ class NixlKVConnectorStats(KVConnectorStats):
         """Record a remote read declined because the remote's lease ran out."""
         self.data["num_declined_expired_reads"].append(1)
 
+    def record_missing_transfer_id_req(self):
+        """Record a push-mode request skipped because transfer_id was missing."""
+        self.data.setdefault("num_missing_transfer_id_reqs", []).append(1)
+
     def clone_and_reset(self) -> "NixlKVConnectorStats":
         old = copy.copy(self)
         self.reset()
@@ -93,12 +98,13 @@ class NixlKVConnectorStats(KVConnectorStats):
             and len(self.data["num_kv_expired_reqs"]) == 0
             and len(self.data["num_notifications_after_expiry"]) == 0
             and len(self.data["num_declined_expired_reads"]) == 0
+            and len(self.data.get("num_missing_transfer_id_reqs", ())) == 0
         )
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
             for k, v in other.data.items():
-                accumulator = self.data[k]
+                accumulator = self.data.setdefault(k, [])
                 assert isinstance(accumulator, list)
                 accumulator.extend(v)
         return self
@@ -119,6 +125,9 @@ class NixlKVConnectorStats(KVConnectorStats):
             "Num KV expired reqs": len(self.data["num_kv_expired_reqs"]),
             "Num notifs after expiry": len(self.data["num_notifications_after_expiry"]),
             "Num declined expired reads": len(self.data["num_declined_expired_reads"]),
+            "Num missing transfer_id reqs": len(
+                self.data.get("num_missing_transfer_id_reqs", ())
+            ),
         }
         if self.num_successful_transfers == 0:
             # Timing / throughput stats only cover successful transfers. If
@@ -304,6 +313,17 @@ class NixlPromMetrics(KVConnectorPromMetrics):
             counter_nixl_num_declined_expired_reads, self.per_engine_labelvalues
         )
 
+        counter_nixl_num_missing_transfer_id_reqs = self._counter_cls(
+            name="vllm:nixl_num_missing_transfer_id_reqs",
+            documentation="Number of push-mode requests that skipped KV transfer "
+            "because transfer_id was missing from kv_transfer_params. "
+            "NOTE: Tracked on both P and D instances.",
+            labelnames=labelnames,
+        )
+        self.counter_nixl_num_missing_transfer_id_reqs = create_metric_per_engine(
+            counter_nixl_num_missing_transfer_id_reqs, self.per_engine_labelvalues
+        )
+
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
         for prom_obj, list_item_key in zip(
             [
@@ -328,6 +348,7 @@ class NixlPromMetrics(KVConnectorPromMetrics):
                 self.counter_nixl_num_kv_expired_reqs,
                 self.counter_nixl_num_notifications_after_expiry,
                 self.counter_nixl_num_declined_expired_reads,
+                self.counter_nixl_num_missing_transfer_id_reqs,
             ],
             [
                 # Transfer, handshake and notification failures are grouped:
@@ -343,8 +364,9 @@ class NixlPromMetrics(KVConnectorPromMetrics):
                 ("num_kv_expired_reqs",),
                 ("num_notifications_after_expiry",),
                 ("num_declined_expired_reads",),
+                ("num_missing_transfer_id_reqs",),
             ],
         ):
             for counter_item_key in counter_item_keys:
-                for list_item in transfer_stats_data[counter_item_key]:
+                for list_item in transfer_stats_data.get(counter_item_key, ()):
                     counter_obj[engine_idx].inc(list_item)

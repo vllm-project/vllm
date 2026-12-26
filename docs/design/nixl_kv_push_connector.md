@@ -151,7 +151,10 @@ Both lookups match on the per-dispatch ``transfer_id`` the router sets in the
 Request ids can't serve as the key: the router may forward the caller's
 ``X-Request-Id`` to P and D, which repeats on a client retry.
 A request without a ``transfer_id`` skips the KV transfer: P frees its
-blocks right away while D prefills locally.
+blocks right away while D prefills locally. Each skipped request is
+counted in ``vllm:nixl_num_missing_transfer_id_reqs`` (and reported as
+``Num missing transfer_id reqs`` in periodic ``KV Transfer metrics`` logs)
+on both P and D so misconfigured routers are immediately observable.
 
 ## Wire format
 
