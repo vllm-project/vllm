@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use vllm_chat::{AllowedToolsMode, ChatTool, InputAudioFormat};
 use vllm_engine_core_client::protocol::multimodal::MmModality;
+use vllm_engine_core_client::protocol::stats::CachedTokensBySource;
 use vllm_llm::{PromptCacheUsage, TokenUsage};
 
 // ============================================================================
@@ -862,6 +863,7 @@ impl Usage {
             prompt_cache_usage:
                 PromptCacheUsage {
                     cached_token_count,
+                    cached_tokens_by_source,
                     cache_creation_token_count,
                 },
         } = usage;
@@ -871,6 +873,7 @@ impl Usage {
             completion_tokens: Some(completion_tokens),
             prompt_tokens_details: enable_prompt_tokens_details.then_some(PromptTokenUsageInfo {
                 cached_tokens: cached_token_count,
+                cached_tokens_details: cached_tokens_by_source,
                 created_cache_tokens: cache_creation_token_count,
             }),
             completion_tokens_details: reasoning_tokens
@@ -906,6 +909,12 @@ impl Usage {
             &other.prompt_tokens_details,
         ) {
             details.cached_tokens += other.cached_tokens;
+            details.cached_tokens_details += other.cached_tokens_details;
+            // A count without a split leaves the split short of the total.
+            let split = details.cached_tokens_details.counts().into_iter().sum::<u64>();
+            if split != details.cached_tokens as u64 {
+                details.cached_tokens_details = Default::default();
+            }
             details.created_cache_tokens += other.created_cache_tokens;
         }
         self.add_choice(other);
@@ -916,6 +925,11 @@ impl Usage {
 #[derive(Debug, Clone, Serialize)]
 pub struct PromptTokenUsageInfo {
     pub cached_tokens: usize,
+    /// `cached_tokens` by the cache tier that supplied them, keyed by the
+    /// `source` labels of `vllm:prompt_tokens_cached_by_source`. Omitted when
+    /// empty, like Python.
+    #[serde(skip_serializing_if = "CachedTokensBySource::is_empty")]
+    pub cached_tokens_details: CachedTokensBySource,
     /// Prompt tokens newly written to the prefix cache. Python reports it on
     /// chat only; Rust reports it wherever `cached_tokens` is reported.
     pub created_cache_tokens: usize,
@@ -932,13 +946,20 @@ mod usage_tests {
     use serde_json::json;
     use vllm_llm::{PromptCacheUsage, TokenUsage};
 
-    use super::Usage;
+    use super::{CachedTokensBySource, Usage};
 
     const USAGE: TokenUsage = TokenUsage {
         prompt_token_count: 5,
         output_token_count: 2,
         prompt_cache_usage: PromptCacheUsage {
             cached_token_count: 3,
+            cached_tokens_by_source: CachedTokensBySource {
+                device: 1,
+                host: 2,
+                p2p: 0,
+                disk: 0,
+                external_unspecified: 0,
+            },
             cache_creation_token_count: 1,
         },
     };
@@ -960,8 +981,45 @@ mod usage_tests {
         let json = serde_json::to_value(&usage).expect("usage serializes");
         assert_eq!(
             json["prompt_tokens_details"],
-            json!({"cached_tokens": 3, "created_cache_tokens": 1})
+            json!({
+                "cached_tokens": 3,
+                "cached_tokens_details": {"device": 1, "host": 2},
+                "created_cache_tokens": 1,
+            })
         );
+    }
+
+    /// The prompts of a request add up in whatever order they finish. If one
+    /// of them reports cached tokens without a split, the split is left out.
+    #[test]
+    fn prompt_tokens_details_add_up_in_any_order() {
+        let usage = |device, disk| {
+            let mut usage = USAGE;
+            usage.prompt_cache_usage.cached_tokens_by_source = CachedTokensBySource {
+                device,
+                disk,
+                ..Default::default()
+            };
+            Usage::from_token_usage(usage, true, None)
+        };
+        let cases = [
+            ((1, 2), json!({"device": 4, "disk": 2})),
+            ((0, 0), json!(null)),
+        ];
+        for ((device, disk), split) in cases {
+            for reversed in [false, true] {
+                let mut prompts = [usage(3, 0), usage(device, disk)];
+                if reversed {
+                    prompts.reverse();
+                }
+                let [mut merged, other] = prompts;
+                merged.add_prompt(&other);
+                let json = serde_json::to_value(&merged).expect("usage serializes");
+                let details = &json["prompt_tokens_details"];
+                assert_eq!(details["cached_tokens"], 6);
+                assert_eq!(details["cached_tokens_details"], split, "{reversed}");
+            }
+        }
     }
 
     #[test]
@@ -976,7 +1034,10 @@ mod usage_tests {
             None,
         );
         let json = serde_json::to_value(&usage).expect("usage serializes");
-        assert_eq!(json["prompt_tokens_details"]["cached_tokens"], 0);
+        assert_eq!(
+            json["prompt_tokens_details"],
+            json!({"cached_tokens": 0, "created_cache_tokens": 0})
+        );
     }
 
     /// Like Python's `UsageInfo`, reasoning-token details are reported only

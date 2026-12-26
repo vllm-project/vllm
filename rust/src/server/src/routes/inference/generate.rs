@@ -841,7 +841,7 @@ mod tests {
         let mut terminal = stream_output(None, vec![44], Some(FinishReason::stop_eos()));
         terminal.prompt_cache_usage = PromptCacheUsage {
             cached_token_count: 2,
-            cache_creation_token_count: 0,
+            ..Default::default()
         };
         let outputs = vec![stream_output(Some(&[11, 22]), vec![33], None), terminal];
 
@@ -1536,6 +1536,7 @@ mod tests {
         output.usage.prompt_cache_usage = PromptCacheUsage {
             cached_token_count: 3,
             cache_creation_token_count: 1,
+            ..Default::default()
         };
 
         let response = collect_generate(

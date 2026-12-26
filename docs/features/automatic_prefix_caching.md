@@ -132,7 +132,7 @@ Divide the increase in `vllm:prefix_cache_hits` by the increase in `vllm:prefix_
 
 For per-request counts, start the server with `--enable-prompt-tokens-details` to get `usage.prompt_tokens_details.cached_tokens` from `/v1/chat/completions` and `/v1/completions` (streaming needs `stream_options: {"include_usage": true}`). `/v1/responses` always reports `usage.input_tokens_details.cached_tokens`.
 
-With a KV connector, cached tokens can also come from host memory, disk or another instance. For `/v1/chat/completions` and `/v1/completions`, `cached_tokens_details` next to `cached_tokens` splits the count by source, for example `{"device": 1216, "host": 1104}`. The keys are the `source` labels of `vllm:prompt_tokens_cached_by_source`: `device`, `host`, `p2p`, `disk` and `external_unspecified` (the connector does not name the source). The field is absent when nothing was cached, and on a decode instance that reports the prefill instance's `cached_tokens`. The Rust frontend does not return it yet.
+With a KV connector, cached tokens can also come from host memory, disk or another instance. For `/v1/chat/completions` and `/v1/completions`, `cached_tokens_details` next to `cached_tokens` splits the count by source, for example `{"device": 1216, "host": 1104}`. The keys are the `source` labels of `vllm:prompt_tokens_cached_by_source`: `device`, `host`, `p2p`, `disk` and `external_unspecified` (the connector does not name the source). The field is absent when nothing was cached, and on a decode instance that reports the prefill instance's `cached_tokens`.
 
 ## Limits
 

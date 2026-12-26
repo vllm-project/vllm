@@ -11147,21 +11147,39 @@ async fn non_stream_completions_return_json_response() {
 }
 
 /// With `--enable-prompt-tokens-details`, chat and completions report the
-/// prompt tokens newly written to the prefix cache next to the cached ones.
+/// cached prompt tokens, their split by cache tier and the tokens newly written
+/// to the prefix cache, the same with and without streaming.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn prompt_tokens_details_report_created_cache_tokens() {
-    let cases = [
+async fn prompt_tokens_details_report_cache_counts() {
+    let routes = [
         (
             "/v1/chat/completions",
             json!({"messages": [{"role": "user", "content": "hello"}]}),
         ),
         ("/v1/completions", json!({"prompt": "hello"})),
     ];
-    for (uri, mut request) in cases {
+    // Tokens cached on the device and on the host, `kv_transfer_params`, and
+    // the reported cached tokens with their split.
+    let cases = [
+        (2, 0, json!(null), 2, json!({"device": 2})),
+        (1, 1, json!(null), 2, json!({"device": 1, "host": 1})),
+        (0, 2, json!(null), 2, json!({"host": 2})),
+        // The prefill instance reports a total only.
+        (
+            0,
+            2,
+            json!({"do_remote_prefill": true, "remote_prefill_cached_tokens": 4}),
+            4,
+            json!(null),
+        ),
+    ];
+    for ((uri, mut request), (device, host, kv_transfer_params, cached, split), stream) in
+        itertools::iproduct!(routes, cases, [false, true])
+    {
         let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
             b"engine-openai",
-            |request_id| {
+            move |request_id| {
                 RequestBatchOutputs {
                     // Prefill stats ride only on the first output; the counts
                     // must survive the later decode output.
@@ -11169,8 +11187,12 @@ async fn prompt_tokens_details_report_created_cache_tokens() {
                         EngineCoreOutput {
                             prefill_stats: Some(Box::new(PrefillStats {
                                 num_prompt_tokens: 5,
-                                num_cached_tokens: 2,
-                                num_local_cached_tokens: 2,
+                                num_cached_tokens: device + host,
+                                num_local_cached_tokens: device,
+                                external_tokens_by_source: vllm_metrics::CachedTokensBySource {
+                                    host: host.into(),
+                                    ..Default::default()
+                                },
                                 num_cache_creation_tokens: 3,
                                 ..Default::default()
                             })),
@@ -11199,6 +11221,11 @@ async fn prompt_tokens_details_report_created_cache_tokens() {
             ),
         ));
         request["model"] = json!("model");
+        request["kv_transfer_params"] = kv_transfer_params;
+        if stream {
+            request["stream"] = json!(true);
+            request["stream_options"] = json!({"include_usage": true});
+        }
         let response = app
             .call(
                 Request::builder()
@@ -11214,11 +11241,19 @@ async fn prompt_tokens_details_report_created_cache_tokens() {
         assert_eq!(response.status(), StatusCode::OK, "{uri}");
         let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
         engine_task.await.expect("mock engine task");
-        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+        let text = std::str::from_utf8(&body).expect("utf8 body");
+        let json = if stream {
+            sse_json_payloads(text).pop().expect("usage chunk")
+        } else {
+            serde_json::from_str(text).expect("decode json")
+        };
+        let mut expected = json!({"cached_tokens": cached, "created_cache_tokens": 3});
+        if !split.is_null() {
+            expected["cached_tokens_details"] = split;
+        }
         assert_eq!(
-            json["usage"]["prompt_tokens_details"],
-            json!({"cached_tokens": 2, "created_cache_tokens": 3}),
-            "{uri}"
+            json["usage"]["prompt_tokens_details"], expected,
+            "{uri} stream={stream}"
         );
     }
 }

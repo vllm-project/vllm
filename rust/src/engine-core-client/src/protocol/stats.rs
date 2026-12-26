@@ -45,6 +45,16 @@ pub struct PrefillStats {
     pub num_cache_creation_tokens: u32,
 }
 
+impl PrefillStats {
+    /// `num_cached_tokens` by the cache tier that supplied them.
+    pub fn cached_tokens_by_source(&self) -> CachedTokensBySource {
+        CachedTokensBySource {
+            device: self.num_local_cached_tokens.into(),
+            ..self.external_tokens_by_source
+        }
+    }
+}
+
 /// Scheduler-side details for one engine iteration, which the frontend logs
 /// one line each.
 ///

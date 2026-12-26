@@ -15,6 +15,7 @@ use vllm_engine_core_client::protocol::output::{
     AuxObject, EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, StopReason,
 };
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
+use vllm_engine_core_client::protocol::stats::CachedTokensBySource;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_engine_core_client::{
     AbortCause, EngineCoreOutputStream, EngineCoreStreamDelivery, EngineCoreStreamOutput,
@@ -44,6 +45,9 @@ pub struct TokenUsage {
 pub struct PromptCacheUsage {
     /// Number of prompt tokens served from cache.
     pub cached_token_count: usize,
+    /// `cached_token_count` by the cache tier that supplied the tokens. Empty
+    /// when the tiers are not known, as for a count another instance reports.
+    pub cached_tokens_by_source: CachedTokensBySource,
     /// Number of prompt tokens newly written to the local prefix cache.
     pub cache_creation_token_count: usize,
 }
@@ -52,9 +56,13 @@ impl PromptCacheUsage {
     /// Fold in the accounting carried by a later output of the same request.
     ///
     /// Prefill stats arrive on one output only and the other outputs carry
-    /// zero, so each count keeps the largest value seen.
+    /// zero, so each count keeps the largest value seen. The split stays with
+    /// the count it was reported for.
     pub fn merge(&mut self, later: Self) {
-        self.cached_token_count = self.cached_token_count.max(later.cached_token_count);
+        if later.cached_token_count > self.cached_token_count {
+            self.cached_token_count = later.cached_token_count;
+            self.cached_tokens_by_source = later.cached_tokens_by_source;
+        }
         self.cache_creation_token_count =
             self.cache_creation_token_count.max(later.cache_creation_token_count);
     }
@@ -432,18 +440,19 @@ impl GenerateOutputStream {
                 row_count: mask.rows.len(),
             });
         }
-        let prompt_cache_usage = PromptCacheUsage {
-            cached_token_count: self
-                .remote_prefill_cached_tokens
-                .or_else(|| {
-                    raw.prefill_stats.as_ref().map(|stats| stats.num_cached_tokens as usize)
-                })
-                .unwrap_or(0),
-            cache_creation_token_count: raw
-                .prefill_stats
-                .as_ref()
-                .map_or(0, |stats| stats.num_cache_creation_tokens as usize),
-        };
+        let mut prompt_cache_usage = raw
+            .prefill_stats
+            .map(|stats| PromptCacheUsage {
+                cached_token_count: stats.num_cached_tokens as usize,
+                cached_tokens_by_source: stats.cached_tokens_by_source(),
+                cache_creation_token_count: stats.num_cache_creation_tokens as usize,
+            })
+            .unwrap_or_default();
+        if let Some(cached_token_count) = self.remote_prefill_cached_tokens {
+            prompt_cache_usage.cached_token_count = cached_token_count;
+            // The local tiers do not add up to the prefill instance's count.
+            prompt_cache_usage.cached_tokens_by_source = Default::default();
+        }
 
         // An engine error means the request was rejected before it ran.
         let rejected = raw.error.is_some();

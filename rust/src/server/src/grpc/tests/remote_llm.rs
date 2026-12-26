@@ -173,13 +173,15 @@ where
     }))
     .await;
     let expected_request_id = request.request_id.clone();
-    let local_output = tokio::time::timeout(Duration::from_secs(10), async {
+    let mut local_output = tokio::time::timeout(Duration::from_secs(10), async {
         local.generate(request).await?.collect_output().await
     })
     .await
     .expect("local generate finishes")
     .expect("local generate");
     finish_engine(engine_task).await;
+    // The gRPC frames carry only the total.
+    local_output.usage.prompt_cache_usage.cached_tokens_by_source = Default::default();
 
     assert_eq!(
         normalize_engine_request(remote_request.await.expect("remote engine request")),
@@ -441,6 +443,8 @@ fn normalize(value: &mut serde_json::Value) {
     ];
     match value {
         serde_json::Value::Object(map) => {
+            // The gRPC frames carry only the total.
+            map.remove("cached_tokens_details");
             for (key, value) in map {
                 if GENERATED.contains(&key.as_str()) && !value.is_null() {
                     *value = json!("<placeholder>");
@@ -954,6 +958,7 @@ async fn remote_llm_request_and_finish_reason_parity_matches_local() {
                 PromptCacheUsage {
                     cached_token_count: 2,
                     cache_creation_token_count: 3,
+                    ..Default::default()
                 }
             );
         }
