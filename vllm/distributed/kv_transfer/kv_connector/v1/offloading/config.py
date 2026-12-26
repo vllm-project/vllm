@@ -225,6 +225,10 @@ def build_offloading_config(
             parallel_config.tensor_parallel_size,
             parallel_config.decode_context_parallel_size,
         )
+    if kv_cache_config.offload_bytes_per_block is not None:
+        # Model-specific transfer geometry supersedes device-pool-derived sizes,
+        # including the pipeline-stage metadata installed by the engine core.
+        worker_kv_bytes_per_block = kv_cache_config.offload_bytes_per_block
     replicated_layout = worker_kv_bytes_per_block > 0 and use_replicated_offload_layout(
         vllm_config, kv_tp_replicas
     )

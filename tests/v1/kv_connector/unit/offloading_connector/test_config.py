@@ -50,6 +50,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheStage,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -439,6 +440,21 @@ def _make_dsv3_2_kv_cache_config(num_blocks: int = 4) -> KVCacheConfig:
         ],
         kv_cache_groups=[group],
     )
+
+
+def test_worker_kv_bytes_uses_model_offload_layout():
+    config = _make_vllm_config(extra_config={"cpu_bytes_to_use": 1 << 30})
+    kv_cache_config = as_single_stage(_make_kv_cache_config())
+    # EngineCore installs at least one stage even for PP1. The explicit model
+    # geometry must not be overwritten by these device-pool-derived defaults.
+    kv_cache_config.pipeline_stages = (
+        KVCacheStage(bytes_per_block=16, layers=frozenset({"layer"})),
+    )
+    kv_cache_config.offload_bytes_per_block = 24
+
+    offloading_config = build_offloading_config(config, kv_cache_config)
+
+    assert offloading_config.worker_kv_bytes_per_block == 24
 
 
 @pytest.mark.parametrize("stage_layers", [(3, 5), (5, 3)])

@@ -775,6 +775,53 @@ def test_kv_cache_group_for_layers():
     }
 
 
+class _ModelOffloadGeometryBuilder(DefaultKVCacheConfigBuilder):
+    """Builder whose per-stage CPU tier geometry differs between stages."""
+
+    def get_kv_cache_config_from_groups(
+        self, vllm_config, kv_cache_groups, num_blocks
+    ) -> KVCacheConfig:
+        config = super().get_kv_cache_config_from_groups(
+            vllm_config, kv_cache_groups, num_blocks
+        )
+        layers = {
+            name for group in kv_cache_groups for name in group.layer_names
+        }
+        config.offload_bytes_per_block = (
+            48 if any(name.startswith("draft.") for name in layers) else 24
+        )
+        return config
+
+
+def test_plan_kv_cache_propagates_model_offload_geometry(monkeypatch):
+    """The scheduler and every worker share the largest planned CPU geometry."""
+    layer = new_kv_cache_layer()
+    stage0 = {"layer0": layer, "layer1": layer}
+    stage1 = {
+        "layer2": layer,
+        "layer3": layer,
+        "draft.layer0": replace(layer, is_draft=True),
+    }
+    layer_configs = [stage0, stage0, stage1, stage1]
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config.parallel_config.pipeline_parallel_size = 2
+    monkeypatch.setattr(
+        kv_cache_planning,
+        "get_kv_cache_config_builder",
+        lambda _config: _ModelOffloadGeometryBuilder(),
+    )
+
+    kv_cache_config, worker_configs = plan_kv_cache(
+        vllm_config, layer_configs, [2**30] * 4
+    )
+
+    assert kv_cache_config.offload_bytes_per_block == 48
+    assert len(worker_configs) == 4
+    assert [
+        config.offload_bytes_per_block for config in worker_configs
+    ] == [48, 48, 48, 48]
+
+
 def test_pipeline_stages_describe_every_stage():
     """Every worker learns each PP stage's block size in bytes, draft layers on
     the last stage included."""

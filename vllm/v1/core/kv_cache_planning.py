@@ -1420,6 +1420,14 @@ def plan_kv_cache(
         stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
         for stage in stage_configs
     )
+    # Model-specific offload geometry is planned per stage; the scheduler and
+    # every worker must size CPU chunks by the largest planned geometry.
+    offload_values = [
+        stage.offload_bytes_per_block
+        for stage in stage_configs
+        if stage.offload_bytes_per_block is not None
+    ]
+    offload_bytes_per_block = max(offload_values) if offload_values else None
     for config in (scheduler_config, *stage_configs):
         config.prefix_cache_retention_interval = (
             cache_config.prefix_cache_retention_interval
@@ -1429,6 +1437,7 @@ def plan_kv_cache(
         config.global_kv_cache_groups = global_groups
         config.pipeline_stages = pipeline_stages
         config.needs_kv_cache_zeroing = needs_zeroing
+        config.offload_bytes_per_block = offload_bytes_per_block
 
     worker_configs = [
         copy(stage) for stage in stage_configs for _ in range(workers_per_stage)
