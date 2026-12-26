@@ -29,8 +29,15 @@ from vllm.entrypoints.generate.beam_search.utils import (
     BeamSearchSequence,
 )
 from vllm.exceptions import VLLMValidationError
-from vllm.inputs import EngineInput, TokensInput
+from vllm.inputs import (
+    EngineInput,
+    TokensInput,
+    build_enc_dec_input,
+    mm_enc_dec_input,
+    mm_input,
+)
 from vllm.logprobs import Logprob, SampleLogprobs
+from vllm.multimodal.inputs import MultiModalKwargsItems
 from vllm.sampling_params import (
     MAX_LOGPROB_TOKEN_IDS,
     BeamSearchParams,
@@ -117,6 +124,25 @@ class _AsyncServing(BeamSearchOnlineMixin):
     engine_client = _EngineClient()
 
 
+@pytest.mark.parametrize("enc_dec", [False, True])
+def test_beam_steps_keep_media_out_of_ipc_cache(enc_dec):
+    media = mm_input([1], MultiModalKwargsItems(), {}, {}, cache_salt="salt")
+    if enc_dec:
+        encoder = mm_enc_dec_input(media, [1])
+        encoder["skip_mm_cache"] = True
+        prompt = build_enc_dec_input(encoder, None, decoder_start_token_id=1)
+    else:
+        media["skip_mm_cache"] = True
+        prompt = media
+
+    step = BeamSearchSequence(prompt, tokens=[1, 2], logprobs=[]).get_prompt()
+    decoder = step["decoder_prompt"] if enc_dec else step
+    assert decoder["skip_mm_cache"] is True
+    assert decoder["cache_salt"] == "salt"
+    assert decoder["prompt_token_ids"] == [1, 2]
+    assert media["prompt_token_ids"] == [1]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("penalty", "winning_length"), [(1.0, 1), (2.0, 8)])
 async def test_online_beam_search_bounds_finished_histories(
@@ -187,6 +213,8 @@ class _OfflineServing(BeamSearchOfflineMixin):
         prompts: Sequence[PromptType],
         tokenization_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
+        *,
+        skip_mm_cache: bool = False,
     ) -> Sequence[EngineInput]:
         return cast(Sequence[EngineInput], prompts)
 

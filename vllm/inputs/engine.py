@@ -367,6 +367,8 @@ def build_enc_dec_input(
             mm_hashes=enc_input["mm_hashes"],
             mm_placeholders=enc_input["mm_placeholders"],
         )
+        if enc_input.get("skip_mm_cache"):
+            dec_input_new["skip_mm_cache"] = True
     elif enc_input["type"] == "token":
         enc_input_new = tokens_input(prompt_token_ids=[])
         dec_input_new = dec_input
