@@ -5,6 +5,7 @@
 
 use std::{env, io};
 
+use anyhow::{Context as _, Result};
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -46,6 +47,11 @@ pub fn build_runtime() -> io::Result<Runtime> {
         runtime.worker_threads(worker_threads);
     }
     runtime.build()
+}
+
+/// Run `main` to completion on a new runtime.
+pub(crate) fn execute(main: impl Future<Output = Result<()>>) -> Result<()> {
+    build_runtime().context("failed to build Tokio runtime")?.block_on(main)
 }
 
 /// Cancellation token tripped by Ctrl-C or SIGTERM.
