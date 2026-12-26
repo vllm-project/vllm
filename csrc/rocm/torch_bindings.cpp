@@ -116,6 +116,15 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "Tensor w2_scale, Tensor? w2_zp) -> ()");
 #endif
 
+#ifdef VLLM_ROCM_GFX12
+  // Fused 128x128 block-scaled FP8 MoE decode for RDNA4 (gfx1200, gfx1201).
+  rocm_ops.def(
+      "moe_fp8_block_decode_rdna4(Tensor! out, Tensor x, Tensor x_scale, "
+      "Tensor topk_ids, Tensor topk_weights, Tensor? expert_map, "
+      "Tensor! workspace, Tensor w13, Tensor w13_scale, Tensor w2, "
+      "Tensor w2_scale) -> ()");
+#endif
+
 #ifdef VLLM_ROCM_RDNA_ATTN
   // RDNA decode attention (gfx1150..gfx1153, RDNA4).
   rocm_ops.def("rdna_decode_configs() -> int[]");
@@ -167,6 +176,10 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
 #endif
 #ifdef VLLM_ROCM_GFX11
   rocm_ops.impl("moe_w4a8_decode_rdna3", TORCH_BOX(&moe_w4a8_decode_rdna3));
+#endif
+#ifdef VLLM_ROCM_GFX12
+  rocm_ops.impl("moe_fp8_block_decode_rdna4",
+                TORCH_BOX(&moe_fp8_block_decode_rdna4));
 #endif
 #ifdef VLLM_ROCM_RDNA_ATTN
   rocm_ops.impl("rdna_decode_attn", TORCH_BOX(&rdna_decode_attn));

@@ -983,6 +983,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
         "csrc/rocm/moe_w4a8_decode_rdna3.cu")
     endif()
 
+    # The FP8 block-scaled MoE decode kernel uses the gfx12 FP8 dot instruction
+    # (gfx1200, gfx1201).
+    set(VLLM_ROCM_HAS_GFX12 OFF)
+    if(VLLM_GPU_ARCHES MATCHES "gfx120[01]")
+      set(VLLM_ROCM_HAS_GFX12 ON)
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/rocm/moe_fp8_block_decode_rdna4.cu")
+    endif()
+
     # RDNA attention kernels (gfx1150, gfx1151, gfx1152, gfx1153; RDNA4: gfx1200,
     # gfx1201): the registry here, the kernels in the object libraries linked
     # into _C below.
@@ -1051,6 +1060,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   endif()
   if(VLLM_ROCM_HAS_GFX11)
     target_compile_definitions(_C PRIVATE VLLM_ROCM_GFX11)
+  endif()
+  if(VLLM_ROCM_HAS_GFX12)
+    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_GFX12)
   endif()
 
   target_compile_definitions(_C PRIVATE
