@@ -85,6 +85,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_transfer_polling(self) -> bool:
         return True
 
+    @classmethod
+    def requires_layerwise_kv_hooks(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return False
+
     @property
     def has_unordered_loads(self) -> bool:
         # Loads wait for the compute stream before writing to the device.

@@ -88,6 +88,9 @@ def unsupported(vllm_config) -> str | None:
     None. Reads the config only, so every rank gets the same answer."""
     from vllm import envs
     from vllm.config import CUDAGraphMode
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
     from vllm.platforms import current_platform
 
     parallel, spec = vllm_config.parallel_config, vllm_config.speculative_config
@@ -129,7 +132,7 @@ def unsupported(vllm_config) -> str | None:
             spec is not None and spec.enable_adaptive_verification,
             "adaptive verification",
         ),
-        (vllm_config.kv_transfer_config is not None, "KV transfer"),
         (envs.VLLM_BATCH_INVARIANT, "batch-invariant mode"),
     )
-    return next((reason for failed, reason in checks if failed), None)
+    reason = next((reason for failed, reason in checks if failed), None)
+    return reason or unsupported_kv_connector_for_fused_decode(vllm_config)

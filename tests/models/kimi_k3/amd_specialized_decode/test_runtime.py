@@ -17,6 +17,9 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
+    ExampleConnector,
+)
 from vllm.models.kimi_k3.amd.specialized_decode import runtime
 from vllm.models.kimi_k3.amd.specialized_decode.runtime import (
     FFN,
@@ -275,12 +278,33 @@ def test_mooncake_consumer_is_supported(supported_vllm_config):
     assert specialized_decode_config(supported_vllm_config) == DecodeConfig(q=8)
 
 
+def test_nixl_consumer_is_supported(supported_vllm_config):
+    supported_vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_consumer",
+    )
+    assert specialized_decode_config(supported_vllm_config) == DecodeConfig(q=8)
+
+
+@pytest.mark.parametrize(
+    "connector", ["SimpleCPUOffloadConnector", "OffloadingConnector"]
+)
+def test_step_level_offloading_is_supported(supported_vllm_config, connector):
+    supported_vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector=connector,
+        kv_role="kv_both",
+    )
+    assert specialized_decode_config(supported_vllm_config) == DecodeConfig(q=8)
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"kv_connector": "NixlConnector"},
         {"kv_connector": "MultiConnector"},
-        {"kv_connector_module_path": "custom.connector"},
+        {
+            "kv_connector": ExampleConnector.__name__,
+            "kv_connector_module_path": __name__,
+        },
         {"kv_role": "kv_producer"},
         {"kv_role": "kv_both"},
         {"kv_connector": "MooncakeConnector", "kv_role": "kv_producer"},
@@ -298,7 +322,7 @@ def test_unsupported_kv_transfer_is_refused(supported_vllm_config, overrides):
             | overrides
         )
     )
-    with pytest.raises(ValueError, match="KV transfer connectors"):
+    with pytest.raises(ValueError, match="requires wait_for_layer_load"):
         specialized_decode_config(supported_vllm_config)
 
 
@@ -375,10 +399,15 @@ def test_mla_without_m1_runs_vllm_ops(on_mi355x, monkeypatch, over, env, why):
         (
             {
                 "kv_transfer_config": KVTransferConfig(
-                    kv_connector="NixlConnector", kv_role="kv_consumer"
+                    kv_connector=ExampleConnector.__name__,
+                    kv_role="kv_consumer",
+                    kv_connector_module_path=__name__,
                 )
             },
-            "KV transfer connectors",
+            (
+                "KV connector ExampleConnector requires wait_for_layer_load and "
+                "save_kv_layer, which fused decode paths do not call"
+            ),
         ),
         ({"speculative_config.num_speculative_tokens": 16}, "more than 15"),
         ({"speculative_config.enable_adaptive_verification": True}, "adaptive"),

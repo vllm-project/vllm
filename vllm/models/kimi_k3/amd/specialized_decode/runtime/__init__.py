@@ -143,6 +143,9 @@ def unsupported(vllm_config) -> list[str]:
     What only M1 needs is not refused at DCP8 (`m1_reasons`)."""
     import vllm.envs as envs
     from vllm.config import CompilationMode
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
     from vllm.model_executor.layers.mamba.mamba_utils import (
         MambaStateDtypeCalculator,
     )
@@ -153,7 +156,6 @@ def unsupported(vllm_config) -> list[str]:
         vllm_config.cache_config,
     )
     spec, oc = vllm_config.speculative_config, vllm_config.offload_config
-    kv = vllm_config.kv_transfer_config
     checks = (
         (pc.tensor_parallel_size != TP, f"TP {pc.tensor_parallel_size} (TP{TP} only)"),
         (pc.pipeline_parallel_size != 1, "pipeline parallelism"),
@@ -173,17 +175,6 @@ def unsupported(vllm_config) -> list[str]:
         (
             not (envs.VLLM_ROCM_USE_AITER and envs.VLLM_ROCM_USE_AITER_MOE),
             "AITER off (set VLLM_ROCM_USE_AITER=1, VLLM_ROCM_USE_AITER_MOE=1)",
-        ),
-        # MoRIIO and Mooncake consumers finish loads before execution, without
-        # per-layer hooks.
-        (
-            kv is not None
-            and (
-                kv.kv_connector not in ("MoRIIOConnector", "MooncakeConnector")
-                or kv.kv_connector_module_path is not None
-                or kv.kv_role != "kv_consumer"
-            ),
-            "KV transfer connectors other than a MoRIIO or Mooncake consumer",
         ),
         (
             vllm_config.aux_output_config.enable_return_routed_experts,
@@ -228,6 +219,9 @@ def unsupported(vllm_config) -> list[str]:
         ),
     )
     reasons = [why for bad, why in checks if bad]
+    connector_reason = unsupported_kv_connector_for_fused_decode(vllm_config)
+    if connector_reason is not None:
+        reasons.append(connector_reason)
     shapes = text_shapes(mc.hf_text_config)
     if shapes != K3_SHAPES:
         reasons.append(

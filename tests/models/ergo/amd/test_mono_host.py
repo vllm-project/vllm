@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono import runtime
 
@@ -94,6 +94,7 @@ def _config(**over):
     mode = over.pop("cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE)
     timeout = over.pop("watchdog_timeout", 600.0)
     transfer = over.pop("weight_transfer_config", None)
+    kv_transfer = over.pop("kv_transfer_config", None)
     assert not over, over
     return SimpleNamespace(
         parallel_config=SimpleNamespace(**par),
@@ -106,6 +107,7 @@ def _config(**over):
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
         watchdog_config=SimpleNamespace(timeout=timeout),
         weight_transfer_config=transfer,
+        kv_transfer_config=kv_transfer,
         kernel_config=SimpleNamespace(monokernel_tp_experts=False),
     )
 
@@ -127,6 +129,25 @@ def refusals(monkeypatch):
 )
 def test_the_recipe_is_served(refusals, over):
     assert refusals(**over) == []
+
+
+@pytest.mark.parametrize(
+    "connector, expected_reason",
+    [
+        ("OffloadingConnector", None),
+        (
+            "ExampleConnector",
+            (
+                "KV connector ExampleConnector requires wait_for_layer_load and "
+                "save_kv_layer, which fused decode paths do not call"
+            ),
+        ),
+    ],
+)
+def test_kv_connector_admission(refusals, connector, expected_reason):
+    config = KVTransferConfig(kv_connector=connector, kv_role="kv_both")
+    reasons = refusals(kv_transfer_config=config)
+    assert reasons == ([] if expected_reason is None else [expected_reason])
 
 
 @pytest.mark.parametrize(

@@ -122,15 +122,20 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         "no sleep mode": not vllm_config.model_config.enable_sleep_mode,
         # The replicated embedding table is copied from the shards once, at load.
         "no runtime weight updates": vllm_config.weight_transfer_config is None,
-        "no LoRA, KV transfer or batch invariance": (
-            vllm_config.lora_config is None
-            and vllm_config.kv_transfer_config is None
-            and not envs.VLLM_BATCH_INVARIANT
+        "no LoRA or batch invariance": (
+            vllm_config.lora_config is None and not envs.VLLM_BATCH_INVARIANT
         ),
         "DeepGEMM and NVLink multicast for the fused all-reduce + mHC": (
             supports_mhc_overlap(vllm_config) and supports_mhc_all_reduce(vllm_config)
         ),
     }
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
+
+    connector_reason = unsupported_kv_connector_for_fused_decode(vllm_config)
+    if connector_reason is not None:
+        requirements[connector_reason] = False
     return [need for need, ok in requirements.items() if not ok]
 
 

@@ -50,7 +50,11 @@ def config_refusal(vllm_config: VllmConfig) -> str | None:
     for ok, why in checks:
         if not ok:
             return why
-    return None
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
+
+    return unsupported_kv_connector_for_fused_decode(vllm_config)
 
 
 class DrafterDecode:

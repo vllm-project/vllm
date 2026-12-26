@@ -97,6 +97,8 @@ decode, verify and prefill steps of every size up to the bounds below, where
 their amd-kernels entry accepts the call. With `--monokernel`, the mono decode
 kernel runs the target layers of the steps it serves; the routes serve
 everything else, including the attention of those steps and the drafter.
+With a KV connector, mono decode refuses connectors that require the per-layer
+`wait_for_layer_load` or `save_kv_layer` hooks that its graph replays skip.
 Every route checks its amd-kernels entry's blocker and runs the stock path
 (logging the reason once) where it declines. The routes are declared in
 `vllm/models/ergo/amd/akr_attention.py`, `akr_glue.py`, `akr_spec.py` and
