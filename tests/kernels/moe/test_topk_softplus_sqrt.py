@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -716,3 +718,121 @@ def test_dsv4_fast_topk_bias_vl():
     assert topk_ids.dtype == torch.int64
     torch.testing.assert_close(topk_ids_ref.to(torch.int64), topk_ids, atol=0, rtol=0)
     torch.testing.assert_close(topk_weights_ref, topk_weights, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.skipif(
+    not dsv4_topk_platform_supported(),
+    reason="The DeepSeek V4 fast path runs on CUDA and gfx950.",
+)
+def test_dsv4_fast_topk_bias_alt_guard():
+    """VLLM_DSV41_NON_BOS_EXPERT_GUARD: only the BOS row keeps the pristine bias.
+
+    The forced expert would win every row on its logit alone. Masking its bias
+    takes it out of the top-k everywhere except the row whose token is the
+    sequence-start BOS (id 0).
+    """
+    torch.manual_seed(0)
+    num_tokens = 8
+    num_experts = 384
+    forced = 355  # a BOS-spine expert (layer 15)
+    gating_output = torch.randn(
+        (num_tokens, num_experts), dtype=torch.float32, device="cuda"
+    )
+    gating_output[:, forced] = 1000.0
+    correction_bias = torch.randn(num_experts, dtype=torch.float32, device="cuda")
+    masked_bias = correction_bias.clone()
+    masked_bias[forced] = -10000.0
+    input_ids = torch.full((num_tokens,), 5, dtype=torch.long, device="cuda")
+    input_ids[0] = 0
+
+    # References: no guard, pristine bias (what the BOS row must get) and
+    # masked bias (what the other rows must get).
+    weights_alt, ids_alt = dsv4_topk(gating_output, correction_bias, torch.int32, 1.5)
+    weights_masked, ids_masked = dsv4_topk(gating_output, masked_bias, torch.int32, 1.5)
+    topk_weights, topk_ids = dsv4_topk(
+        gating_output,
+        masked_bias,
+        torch.int32,
+        1.5,
+        input_ids=input_ids,
+        bias_alt=correction_bias,
+        alt_token_id=0,
+    )
+
+    assert (ids_alt == forced).any(dim=-1).all()
+    assert not (ids_masked == forced).any()
+    assert forced in topk_ids[0].tolist()
+    assert not (topk_ids[1:] == forced).any()
+    _assert_topk_matches(topk_weights[:1], topk_ids[:1], weights_alt[:1], ids_alt[:1])
+    _assert_topk_matches(
+        topk_weights[1:], topk_ids[1:], weights_masked[1:], ids_masked[1:]
+    )
+
+    # fused_topk_bias forwards both biases to the same kernel.
+    fused_weights, fused_ids = fused_topk_bias(
+        hidden_states=gating_output,
+        gating_output=gating_output,
+        scoring_func="sqrtsoftplus",
+        e_score_correction_bias=masked_bias,
+        topk=6,
+        renormalize=True,
+        routed_scaling_factor=1.5,
+        input_tokens=input_ids,
+        bias_alt=correction_bias,
+        alt_token_id=0,
+    )
+    _assert_topk_matches(fused_weights, fused_ids, topk_weights, topk_ids)
+
+
+def test_dsv4_non_bos_expert_guard_table(monkeypatch):
+    """The 1214 mask table is well formed, and the guard is a no-op off."""
+    try:
+        from vllm.models.deepseek_v41.amd import model as dsv41_model
+    except Exception as exc:  # pragma: no cover - needs a built vLLM
+        pytest.skip(f"DeepSeek-V4.1 model module is not importable here: {exc!r}")
+
+    mask = dsv41_model._DSV41_1214_NON_BOS_EXPERT_MASK
+    assert len(mask) == 19
+    assert sum(len(experts) for experts in mask.values()) == 22
+    # L36/E370 is deliberately not masked.
+    assert 36 not in mask
+    for layer_id, experts in mask.items():
+        assert 0 <= layer_id < 40
+        assert len(set(experts)) == len(experts), layer_id
+        assert all(0 <= expert < 384 for expert in experts), layer_id
+
+    class _Untouched:
+        config = SimpleNamespace(num_hidden_layers=40, n_routed_experts=384)
+        start_layer = 0
+        end_layer = 40
+
+        @property
+        def layers(self):
+            raise AssertionError("the guard read layers with the env var off")
+
+    from vllm import envs
+
+    envs.disable_envs_cache()
+    for off in (None, "", "0", "false", "off"):
+        with monkeypatch.context() as m:
+            if off is None:
+                m.delenv("VLLM_DSV41_NON_BOS_EXPERT_GUARD", raising=False)
+            else:
+                m.setenv("VLLM_DSV41_NON_BOS_EXPERT_GUARD", off)
+            assert dsv41_model._apply_dsv41_non_bos_guard(_Untouched()) is None
+
+
+def test_fused_topk_bias_alt_guard_kernel_required():
+    """Without the dsv4_topk kernel the guard must fail, never route silently."""
+    gating_output = torch.randn((4, 384), dtype=torch.float32)
+    bias = torch.randn(384, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="dsv4_topk"):
+        fused_topk_bias(
+            hidden_states=gating_output,
+            gating_output=gating_output,
+            scoring_func="sigmoid",
+            e_score_correction_bias=bias,
+            topk=6,
+            renormalize=True,
+            bias_alt=bias,
+        )

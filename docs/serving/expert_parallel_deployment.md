@@ -417,6 +417,27 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 \
 
 For multi-node deployment, add these EPLB flags to each node's command. We recommend setting `--eplb-config '{"num_redundant_experts":32}'` to 32 in large scale use cases so the most popular experts are always available.
 
+## DeepSeek-V4.1-Flash-1214 non-BOS expert guard
+
+The `DeepSeek-V4.1-Flash-1214` checkpoint routes non-BOS tokens into a fixed
+set of 22 experts spread over layers 15-37 (a "BOS spine"), which collapses the
+next-token distribution to the BOS-only prior on short prompts. This is a
+checkpoint defect, not a vLLM bug. `VLLM_DSV41_NON_BOS_EXPERT_GUARD` masks the
+routing bias of those experts so they can no longer be selected:
+
+- `0` (default): off.
+- `auto`: on only when the checkpoint path names 1214 and the config is a
+  40-layer, 384-expert V4.1 shape.
+- Any other value: on, with only the shape check.
+
+The mask applies to the correction bias of every row whose token is not the
+sequence-start BOS; the row carrying BOS keeps the pristine bias, so BOS
+routing is untouched. On ROCm this also disables the `amd_kernels` fused router
+for the guarded layers, which cannot express a per-row bias, and it needs the
+AITER MegaMoE backend. The guard is only implemented by the DeepSeek V4 fused
+top-k kernel (gfx950 on ROCm); another routing path fails fast rather than
+serving without it.
+
 ## Advanced Configuration
 
 ### Performance Optimization
