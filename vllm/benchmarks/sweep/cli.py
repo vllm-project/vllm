@@ -5,6 +5,8 @@ import argparse
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
+from .capacity import SweepCapacityArgs
+from .capacity import main as capacity_main
 from .plot import SweepPlotArgs
 from .plot import main as plot_main
 from .plot_pareto import SweepPlotParetoArgs
@@ -17,6 +19,7 @@ from .startup import SweepStartupArgs
 from .startup import main as startup_main
 
 SUBCOMMANDS = (
+    (SweepCapacityArgs, capacity_main),
     (SweepServeArgs, serve_main),
     (SweepServeWorkloadArgs, serve_workload_main),
     (SweepStartupArgs, startup_main),

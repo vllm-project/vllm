@@ -149,6 +149,30 @@ You can override the number of iterations in the algorithm by setting `--workloa
     In general, `--workload-var max_concurrency` produces more reliable results because it directly controls the workload imposed on the vLLM engine.
     Nevertheless, we default to `--workload-var request_rate` to maintain similar behavior as GuideLLM.
 
+### Find the highest tested rate meeting two latency targets
+
+Keep one model, server configuration and prompt mix fixed while sweeping
+finite request rates. Add `--save-detailed --metadata series=chat-a` to the
+streaming generation benchmark command. Give each workload and configuration
+a distinct series name. Use one series per directory.
+
+```bash
+vllm bench sweep capacity results/chat-a --runs 3 --split-at 2048 \
+  --ttft-ms 150 800 --attainment 0.99 --min-samples 100 --min-delivery 0.95
+```
+
+Each repetition must deliver at least 95% of the offered requests per second.
+At least 99% of prompts shorter than 2048 tokens must receive a first token
+within 150 ms including client queue time. Longer prompts get 800 ms.
+Each class needs at least 100 samples. Errors count as misses.
+
+The JSON report lists measured rates and per-run rejection reasons.
+`highest_passing_rate` is the largest observed passing rate. It does not
+predict capacity at untested rates. Exit code 2 means no rate qualified,
+and 1 means the input could not be assessed. Only use fixed-rate runs.
+The tool checks recorded metadata and the input length distribution but
+cannot verify that prompts or server settings were identical.
+
 ## Startup Benchmark
 
 `vllm bench sweep startup` runs `vllm bench startup` across parameter combinations to compare cold/warm startup time for different engine settings.
