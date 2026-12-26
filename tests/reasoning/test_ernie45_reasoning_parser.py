@@ -5,6 +5,8 @@ import pytest
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from tests.reasoning.utils import run_reasoning_extraction
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParser, ReasoningParserManager
 
 parser_name = "ernie45"
@@ -122,3 +124,56 @@ def test_reasoning(
 
     assert reasoning == param_dict["reasoning"]
     assert content == param_dict["content"]
+
+
+TOOL_CALL = (
+    '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Oslo"}}\n'
+    "</tool_call>\n"
+)
+
+
+@pytest.mark.parametrize(
+    "tail, content, calls",
+    [
+        (
+            f"\n\n\n{TOOL_CALL}",
+            "\nLet me check.",
+            [("get_weather", '{"city": "Oslo"}')],
+        ),
+        (
+            "\n\n\n" + TOOL_CALL.replace("Oslo", "</response>"),
+            "\nLet me check.",
+            [("get_weather", '{"city": "</response>"}')],
+        ),
+        ("\n\n\n", "\nLet me check.\n", []),
+    ],
+    ids=[
+        "tool_call_after_response",
+        "end_tag_inside_tool_arguments",
+        "whitespace_after_response",
+    ],
+)
+def test_parse_keeps_tool_call_after_response(ernie45_tokenizer, tail, content, calls):
+    # The chat template renders text plus a tool call as
+    # `<response>...</response>` followed by `<tool_call>`.
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        tools=[{"type": "function", "function": {"name": "get_weather"}}],
+    )
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="ernie45",
+        reasoning_parser_name="ernie45",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    reasoning, parsed_content, tool_calls = parser_cls(
+        ernie45_tokenizer, request.tools
+    ).parse(
+        f"abc\n</think>\n\n<response>\nLet me check.\n</response>{tail}",
+        request,
+        enable_auto_tools=True,
+    )
+    assert [(c.name, c.arguments) for c in tool_calls or []] == calls
+    assert reasoning == "abc\n"
+    assert parsed_content == content
