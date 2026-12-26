@@ -158,7 +158,7 @@ When batch invariance is enabled, vLLM:
 1. Uses deterministic kernel implementations for attention and other operations
 2. Ensures consistent numerical behavior across different batch sizes
 3. Disables certain optimizations that may introduce non-determinism
-4. Under tensor parallelism, keeps custom all-reduce on with a fixed ascending-rank fp32 reduction order (both custom kernels sum the ranks in the same order, and large inputs are reduced in fixed-size chunks), falls back to a bitwise-equivalent `all_reduce_batch_invariant` (all-gather + fixed-order fp32 sum) when custom all-reduce is disabled or inapplicable (such as non-16-byte-aligned tensors, PCIe/multi-node, or `world_size > 8`), and disables FlashInfer, AITER and QuickReduce all-reduce
+4. Under tensor parallelism, keeps custom all-reduce on with a fixed ascending-rank fp32 reduction order (both custom kernels sum the ranks in the same order, and large inputs are reduced in fixed-size chunks), falls back to a bitwise-equivalent `all_reduce_batch_invariant` (all-gather + fixed-order fp32 sum) when custom all-reduce is disabled or inapplicable (such as non-16-byte-aligned tensors, PCIe/multi-node, or `world_size > 8`), and disables FlashInfer, AITER, QuickReduce and island all-reduce
 5. On CUDA, bf16 unquantized forward linears use tuned matmul table entries where available (Ada, Hopper, Blackwell). On Hopper,
    untuned shapes use a generic M-bucket config; tuned shapes keep their per-shape configs. These paths run without `torch.compile`
    using breakable CUDA graphs so tile configs follow the runtime batch size. Set `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to opt out.
