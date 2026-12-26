@@ -38,6 +38,7 @@ from vllm.renderers.params import (
     apply_max_tokenize_tokens,
     resolve_max_tokenize_tokens,
 )
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 
@@ -146,7 +147,7 @@ def _build_harmony_online_renderer() -> OnlineRenderer:
     model_config.max_model_len = 8192
     model_config.max_tokenize_tokens = None
 
-    renderer = MagicMock(chat_template_config=None)
+    renderer = MagicMock(chat_template_config=ChatTemplateConfig())
     renderer.tokenizer = MagicMock()
     renderer.get_tokenizer.return_value = renderer.tokenizer
 
@@ -166,7 +167,7 @@ def test_harmony_tokenize_and_count_tokens_max_limit():
     model_config.max_model_len = 8192
     model_config.max_tokenize_tokens = None
 
-    renderer = MagicMock(chat_template_config=None)
+    renderer = MagicMock(chat_template_config=ChatTemplateConfig())
     renderer.tokenizer = MagicMock()
     renderer.get_tokenizer.return_value = renderer.tokenizer
 

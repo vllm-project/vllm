@@ -20,6 +20,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     DFlashSlidingWindowManager,
     RSWAManager,
     SingleTypeKVCacheManager,
@@ -88,6 +89,16 @@ class GroupOffloadConfig(NamedTuple):
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks
         config = self.manager_config
+        if isinstance(config.params, ChunkedLocalAttentionManager.Params):
+            # The next token attends only within its attention chunk, and the
+            # allocator nulls the blocks before that chunk.
+            chunk_size = config.params.attention_chunk_size
+            local_start = num_tokens // chunk_size * chunk_size
+            if local_start == num_tokens:
+                return 0
+            return cdiv(num_tokens, self.tokens_per_chunk) - (
+                local_start // self.tokens_per_chunk
+            )
         if isinstance(config.params, SlidingWindowManager.Params):
             assert window is not None
             # Lookup rounds the right edge up, but allocation retains the
@@ -337,11 +348,15 @@ class _ChunkKeys(Sequence[OffloadKey]):
         group_idx: int,
         stride: int,
         indices: range | None = None,
+        built: dict[bytes, OffloadKey] | None = None,
     ):
         self.hashes = hashes
         self.group_idx = group_idx
         self.stride = stride
         self.indices = indices
+        # Keys built so far, shared by every slice of the sequence. Keyed by
+        # hash, since a streaming turn can rewrite a suffix in place.
+        self.built = {} if built is None else built
 
     def _range(self) -> range:
         if self.indices is not None:
@@ -351,8 +366,16 @@ class _ChunkKeys(Sequence[OffloadKey]):
     def __len__(self) -> int:
         return len(self._range())
 
+    def _key(self, i: int) -> OffloadKey:
+        block_hash = self.hashes[i]
+        key = self.built.get(block_hash)
+        if key is None:
+            key = make_offload_key(block_hash, self.group_idx)
+            self.built[block_hash] = key
+        return key
+
     def __iter__(self) -> Iterator[OffloadKey]:
-        return (make_offload_key(self.hashes[i], self.group_idx) for i in self._range())
+        return (self._key(i) for i in self._range())
 
     @overload
     def __getitem__(self, idx: int) -> OffloadKey: ...
@@ -362,8 +385,10 @@ class _ChunkKeys(Sequence[OffloadKey]):
     def __getitem__(self, idx: int | slice) -> "OffloadKey | _ChunkKeys":
         index = self._range()[idx]
         if isinstance(index, range):
-            return _ChunkKeys(self.hashes, self.group_idx, self.stride, index)
-        return make_offload_key(self.hashes[index], self.group_idx)
+            return _ChunkKeys(
+                self.hashes, self.group_idx, self.stride, index, self.built
+            )
+        return self._key(index)
 
 
 class KeyBatch(NamedTuple):

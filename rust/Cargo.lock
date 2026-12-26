@@ -2301,8 +2301,9 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "llm-multimodal"
-version = "2.0.2"
-source = "git+https://github.com/smg-project/smg?rev=1ca0bd4993d1f38e59f220ebb217e7d548e76d89#1ca0bd4993d1f38e59f220ebb217e7d548e76d89"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0688c75f8dd2bc4cefa74f1d5eabf0506e1edc3e4705d521040cc53d463a426"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
