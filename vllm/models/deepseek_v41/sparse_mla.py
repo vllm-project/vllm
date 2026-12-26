@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import torch
+import torch.distributed as dist
 
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
@@ -69,6 +70,12 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
             self.no_replay_start = self.no_replay_start.new_zeros(
                 2 * self.vllm_config.scheduler_config.max_num_seqs + 1
             )
+            self.cache_positions_buffer = torch.empty(
+                self.vllm_config.scheduler_config.max_num_batched_tokens
+                * self.pcp_size,
+                dtype=torch.int64,
+                device=self.device,
+            )
         compress_ratios = getattr(
             self.vllm_config.model_config.hf_config, "compress_ratios", None
         ) or [0]
@@ -91,7 +98,16 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         if cm.pcp_partitioned:
             metadata.cache_slot_mapping = common_attn_metadata.slot_mapping
             assert cm.positions is not None
-            metadata.cache_positions = get_pcp_group().all_gather(cm.positions, dim=0)
+            # FULL graphs retain the capture-time metadata tensor addresses.
+            positions = self.cache_positions_buffer[
+                : cm.positions.numel() * self.pcp_size
+            ]
+            dist.all_gather_into_tensor(
+                positions,
+                cm.positions.contiguous(),
+                group=get_pcp_group().device_group,
+            )
+            metadata.cache_positions = positions
         return metadata
 
 
@@ -212,6 +228,12 @@ class DeepseekV4SparseMLAMetadataBuilder(
             self.compressed_slot_mapping_buffer = torch.empty(
                 max_num_batched_tokens, dtype=torch.int64, device=device
             )
+            if self.pcp_size > 1:
+                self.pcp_compressed_slot_mapping_buffer = torch.empty(
+                    max_num_batched_tokens * self.pcp_size,
+                    dtype=torch.int64,
+                    device=device,
+                )
 
     def build(
         self,
@@ -238,8 +260,14 @@ class DeepseekV4SparseMLAMetadataBuilder(
                 out=self.compressed_slot_mapping_buffer,
             )
             if cm.pcp_partitioned:
-                slot_mapping = get_pcp_group().all_gather(
-                    self.compressed_slot_mapping_buffer[: local_slots.numel()], dim=0
+                local_slots_num = local_slots.numel()
+                slot_mapping = self.pcp_compressed_slot_mapping_buffer[
+                    : local_slots_num * self.pcp_size
+                ]
+                dist.all_gather_into_tensor(
+                    slot_mapping,
+                    self.compressed_slot_mapping_buffer[:local_slots_num],
+                    group=get_pcp_group().device_group,
                 )
 
         return DeepseekV4FlashMLAMetadata(

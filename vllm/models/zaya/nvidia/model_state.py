@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -10,6 +10,9 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 
 class ZayaModelState(MambaHybridModelState):
@@ -50,9 +53,15 @@ class ZayaModelState(MambaHybridModelState):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         stream: torch.cuda.Stream | None = None,
+        pcp_manager: "PCPManager | None" = None,
     ) -> None:
         super().capture_inner_cudagraphs(
-            input_buffers, block_tables, attn_groups, kv_cache_config, stream
+            input_buffers,
+            block_tables,
+            attn_groups,
+            kv_cache_config,
+            stream,
+            pcp_manager=pcp_manager,
         )
         mixed_graphs = cast(Any, self.model).mixed_graphs
         if mixed_graphs is not None:
