@@ -146,6 +146,7 @@ class KimiMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. "
                 "Only silu and situ are supported."
             )
+        self.down_proj_fused_into_tail = False
 
     def get_input_quant_key(self) -> QuantKey | None:
         return get_input_quant_key(self.gate_up_proj)
@@ -156,7 +157,13 @@ class KimiMLP(nn.Module):
             or x.shape[-1] == self.gate_up_proj.input_size
         ):
             gate_up, _ = self.gate_up_proj(x)
+            if self.down_proj_fused_into_tail:
+                # The latent-MoE tail applies the activation and down proj.
+                return gate_up
             x = self.act_fn(gate_up)
+        elif self.down_proj_fused_into_tail:
+            # Merged front: x is already the activated shared input.
+            return x
         x, _ = self.down_proj(x)
         return x
 
@@ -1476,6 +1483,29 @@ class KimiLinearForCausalLM(
         self.after_specialized_decode_step()
         hidden_states = self.model.norm(hidden_states, None)
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def process_weights_after_loading(self) -> None:
+        from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
+
+        # The fused shared output no longer matches the MoE op's fake impl.
+        if not rocm_aiter_ops.is_enabled() or isinstance(
+            self.model, TorchCompileWithNoGuardsWrapper
+        ):
+            return
+        fused = sum(
+            m.experts.fuse_shared_down_proj_into_tail(m.shared_experts)
+            for m in self.modules()
+            if isinstance(m, KimiMoE)
+            and m.shared_experts is not None
+            and isinstance(m.experts, ROCmLatentMoERunner)
+        )
+        if fused:
+            logger.info_once(
+                "Kimi-K3 latent-MoE tail: fused the shared-expert down-projection "
+                "into the routed up-projection GEMM in %d layers.",
+                fused,
+                scope="global",
+            )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
