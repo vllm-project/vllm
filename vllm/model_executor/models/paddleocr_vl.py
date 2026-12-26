@@ -45,6 +45,7 @@ from vllm.model_executor.layers.attention import (
     MMEncoderAttention,
 )
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.interp_pos_embed import InterpolatedPosEmbed
 from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -441,6 +442,13 @@ class SiglipVisionEmbeddings(nn.Module):
         self.num_patches = (self.image_size // self.patch_size) ** 2
         self.num_positions = self.num_patches
         self.position_embedding = nn.Embedding(self.num_positions, self.embed_dim)
+        self._abs_pos_embed = InterpolatedPosEmbed(
+            mode="bilinear",
+            antialias=False,
+            align_corners=False,
+            num_prefix_tokens=0,
+            preserve_input_dtype=True,
+        )
 
         self.register_buffer(
             "position_ids",
@@ -448,19 +456,17 @@ class SiglipVisionEmbeddings(nn.Module):
             persistent=False,
         )
 
+    def process_weights_after_loading(self) -> None:
+        self._abs_pos_embed.refresh(self.position_embedding.weight)
+
     def interpolate_pos_encoding(
         self,
-        embeddings: torch.Tensor,
         height: int,
         width: int,
         is_after_patchify: bool = False,
+        *,
+        use_cache: bool = True,
     ) -> torch.Tensor:
-        num_positions = self.position_embedding.weight.shape[0]
-
-        patch_pos_embed = self.position_embedding.weight.unsqueeze(0)
-
-        dim = embeddings.shape[-1]
-
         if is_after_patchify:
             new_height = height
             new_width = width
@@ -468,21 +474,24 @@ class SiglipVisionEmbeddings(nn.Module):
             new_height = height // self.patch_size
             new_width = width // self.patch_size
 
-        sqrt_num_positions = torch_int(num_positions**0.5)
-        patch_pos_embed = patch_pos_embed.reshape(
-            1, sqrt_num_positions, sqrt_num_positions, dim
-        )
-        patch_pos_embed = patch_pos_embed.permute(0, 3, 1, 2)
+        if use_cache:
+            return self._abs_pos_embed(
+                self.position_embedding.weight, (new_height, new_width)
+            )
 
+        weight = self.position_embedding.weight
+        num_positions, dim = weight.shape
+        sqrt_num_positions = torch_int(num_positions**0.5)
+        patch_pos_embed = weight.reshape(
+            1, sqrt_num_positions, sqrt_num_positions, dim
+        ).permute(0, 3, 1, 2)
         patch_pos_embed = nn.functional.interpolate(
             patch_pos_embed,
             size=(new_height, new_width),
             mode="bilinear",
             align_corners=False,
         )
-
-        patch_pos_embed = patch_pos_embed.permute(0, 2, 3, 1).view(1, -1, dim)
-        return patch_pos_embed
+        return patch_pos_embed.permute(0, 2, 3, 1).reshape(1, -1, dim)
 
     def forward(
         self,
@@ -787,6 +796,7 @@ class SiglipVisionTransformer(nn.Module):
         max_seqlen_override: int | None = None,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
+        use_pos_embed_cache: bool = True,
     ) -> dict[str, torch.Tensor]:
         """Precompute vision positional, attention, and merge metadata."""
         if device is None:
@@ -800,12 +810,11 @@ class SiglipVisionTransformer(nn.Module):
             else image_grid_thw
         )
         grids = [(int(t), int(h), int(w)) for t, h, w in raw_grids]
-        dummy = torch.empty(
-            (1, 1, self.embeddings.embed_dim), device=device, dtype=dtype
-        )
         pos_embeds = torch.cat(
             [
-                self.embeddings.interpolate_pos_encoding(dummy, h, w, True)
+                self.embeddings.interpolate_pos_encoding(
+                    h, w, True, use_cache=use_pos_embed_cache
+                )
                 .squeeze(0)
                 .repeat(t, 1)
                 for t, h, w in grids
@@ -1293,6 +1302,9 @@ class PaddleOCRVLForConditionalGeneration(
             max_seqlen_override=token_budget * (m * m),
             device=device,
             dtype=dtype,
+            # Avoid polluting the persistent pos-embed cache with synthetic
+            # 1-D capture strips (1, m, token_budget * m).
+            use_pos_embed_cache=False,
         )
         return EncoderCudaGraphCaptureInputs(
             values=metadata | {"pixel_values": dummy_pixel_values}
