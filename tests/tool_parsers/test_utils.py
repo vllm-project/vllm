@@ -213,6 +213,37 @@ class TestCoerceToSchemaType:
         def test_list_alias(self):
             assert coerce_to_schema_type("[1]", "list") == [1]
 
+        @pytest.mark.parametrize(
+            "value",
+            [
+                ["it's", 'say "hi"', "a\nb", "C:\\new", "杭州", "None", "\x00\u200b"],
+                {"a": {"b": [True, False, None]}, "c": [-1.5, 1e-05]},
+            ],
+        )
+        def test_python_repr(self, value):
+            schema_type = "array" if isinstance(value, list) else "object"
+            assert coerce_to_schema_type(repr(value), schema_type) == value
+
+        @pytest.mark.parametrize(
+            "value, schema_type",
+            [
+                ("['it's late']", "array"),
+                ("{'a': 1}", "array"),
+                ("['a']", "object"),
+                ("{'a', 'b'}", "object"),
+                ("{1: 'a'}", "object"),
+                ("[('a', 'b')]", "array"),
+                ("[b'a']", "array"),
+                ("['a' 'b']", "array"),
+                ("['a', nan]", "array"),
+                ("['a", "array"),
+                ("['a', 1e999]", "array"),
+                (r"['\ud800']", "array"),
+            ],
+        )
+        def test_not_a_python_repr_of_the_type(self, value, schema_type):
+            assert coerce_to_schema_type(value, schema_type) == value
+
     class TestMultiType:
         def test_null_takes_priority_over_string(self):
             assert coerce_to_schema_type("null", ["string", "null"]) is None
