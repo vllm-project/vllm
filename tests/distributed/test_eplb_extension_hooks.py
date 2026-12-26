@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
 import multiprocessing
 import os
 import socket
@@ -125,6 +126,7 @@ def test_xpu_preserves_eplb_and_xccl_auto_selection():
         ("torch_gloo", True),
         ("torch_xccl", True),
         ("nixl", True),
+        ("symm_mem", True),
         ("torch_nccl", False),
         ("pynccl", False),
     ],
@@ -137,10 +139,85 @@ def test_explicit_builtin_communicator_is_preserved(communicator, use_async):
     assert config.eplb_config.communicator == communicator
 
 
+def _eplb_config_for_platform(
+    monkeypatch,
+    *,
+    platform_enum: PlatformEnum,
+    nixl_available: bool,
+    communicator: str | None,
+    rebalance: bool = True,
+):
+    import vllm.distributed.nixl_utils as nixl_utils
+
+    class TestPlatform(Platform):
+        _enum = platform_enum
+
+    monkeypatch.setattr(parallel_config_module, "current_platform", TestPlatform())
+    monkeypatch.setattr(nixl_utils, "is_nixl_available", lambda: nixl_available)
+    return ParallelConfig(
+        enable_eplb=True,
+        enable_expert_parallel=True,
+        tensor_parallel_size=2,
+        distributed_executor_backend="uni",
+        eplb_config=EPLBConfig(communicator=communicator, rebalance=rebalance),
+    )
+
+
+@pytest.mark.parametrize(
+    "platform_enum, expect_symm_mem_hint",
+    [(PlatformEnum.CUDA, True), (PlatformEnum.ROCM, False)],
+)
+def test_gloo_fallback_logs_warning(
+    monkeypatch, caplog_vllm, disable_log_dedup, platform_enum, expect_symm_mem_hint
+):
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm.platforms.interface"):
+        config = _eplb_config_for_platform(
+            monkeypatch,
+            platform_enum=platform_enum,
+            nixl_available=False,
+            communicator=None,
+        )
+    assert config.eplb_config.communicator == "torch_gloo"
+    assert "auto-selected 'torch_gloo'" in caplog_vllm.text
+    assert ("--eplb-config.communicator=symm_mem" in caplog_vllm.text) is (
+        expect_symm_mem_hint
+    )
+
+
+@pytest.mark.parametrize(
+    "nixl_available, communicator, rebalance, expected",
+    [
+        (True, None, True, "nixl"),
+        (False, "torch_gloo", True, "torch_gloo"),
+        (False, None, False, "torch_gloo"),
+    ],
+    ids=["nixl-selected", "explicit-gloo", "static-placement"],
+)
+def test_gloo_fallback_warning_suppressed(
+    monkeypatch,
+    caplog_vllm,
+    disable_log_dedup,
+    nixl_available,
+    communicator,
+    rebalance,
+    expected,
+):
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm.platforms.interface"):
+        config = _eplb_config_for_platform(
+            monkeypatch,
+            platform_enum=PlatformEnum.CUDA,
+            nixl_available=nixl_available,
+            communicator=communicator,
+            rebalance=rebalance,
+        )
+    assert config.eplb_config.communicator == expected
+    assert "auto-selected 'torch_gloo'" not in caplog_vllm.text
+
+
 @pytest.mark.parametrize("communicator", ["torch_nccl", "pynccl"])
 def test_async_nccl_restrictions_remain(communicator):
     config = ParallelConfig(eplb_config=EPLBConfig(communicator=communicator))
-    with pytest.raises(ValueError, match="incompatible with async EPLB"):
+    with pytest.raises(ValueError, match="incompatible with async EPLB.*symm_mem"):
         Platform.check_and_update_eplb_config(config)
 
 
