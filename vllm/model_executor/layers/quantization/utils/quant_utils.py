@@ -532,17 +532,32 @@ def scaled_quantize(
     # Flatten to (BLK_M, BLK_N, BLOCK_SIZE_M * BLOCK_SIZE_N)
     x_blkd_permd = x_blkd_permd.flatten(start_dim=2)
 
-    # Compute scales
+    # Compute scales in at least FP32 so FP16 inputs do not underflow
+    # clamp(min=1e-12) to 0.0 (producing inf scales and NaN outputs).
     min_val, max_val = x_blkd_permd.aminmax(dim=-1)
-    amax = torch.maximum(min_val.abs(), max_val.abs()).clamp(min=1e-12)
-    _, fp8_max = get_fp8_min_max()
-    scale = fp8_max / amax
+    amax = torch.maximum(min_val.abs(), max_val.abs())
+    if amax.dtype in (torch.float16, torch.bfloat16):
+        amax = amax.float()
+        x_blkd_permd = x_blkd_permd.float()
+    amax = amax.clamp(min=1e-12)
+
+    fp8_dtypes = (
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2fnuz,
+    )
+    if quant_dtype in fp8_dtypes and quant_dtype != current_platform.fp8_dtype():
+        qmin, qmax = finfo.min, finfo.max
+    else:
+        qmin, qmax = get_fp8_min_max()
+    scale = qmax / amax
 
     # Apply scale and convert from:
     # (BLK_M, BLK_N, BLOCK_SIZE_M * BLOCK_SIZE_N) to (M, N)
     x_scl_sat = (
         (x_blkd_permd * scale.unsqueeze(-1))
-        .clamp(min=finfo.min, max=finfo.max)
+        .clamp(min=qmin, max=qmax)
         .reshape(blk_m, blk_n, group_shape[0], group_shape[1])
         .permute(0, 2, 1, 3)
         .reshape(x.shape)
@@ -817,6 +832,7 @@ def quantize_weights(
                 abs(max_val / (max_q_val if max_q_val != 0 else torch.inf)),
                 abs(min_val / (min_q_val if min_q_val != 0 else torch.inf)),
             )
+            w_s = torch.where(w_s == 0, torch.ones_like(w_s), w_s)
 
     # Quantize
     w_q = torch.round(w / w_s).int() + (maybe_w_zp if zero_points else 0)
