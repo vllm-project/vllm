@@ -154,6 +154,8 @@ model
 
 Each group inherits the settings it shares with its parent. An explicit size on the child takes precedence. For example, the indexer inherits attention's KV cache sharding unless you set `-dcp.indexer`. Draft models use their own settings.
 
+`-pcp.attention` splits the model's TP ranks, so `tp.attention × pcp.attention = tp`. Setting either one also sets the other.
+
 Support for group overrides depends on the model and attention backend. Startup fails if no layer uses an override, or logs a warning with pipeline parallelism. A backend that cannot split a step by token, or gains nothing from it, ignores `-pcp.attention`.
 
 | Example | Effect |
@@ -162,6 +164,7 @@ Support for group overrides depends on the model and attention backend. Startup 
 | `-tp 4 -dcp 4 -dcp.indexer 1` | Shard the main KV cache and replicate the indexer's cache. |
 | `-tp 4 -dcp 2 -tp.q_proj 2` | Replicate query heads across each pair of DCP ranks. |
 | `-tp 4 -pcp.attention 2` | Split prefill tokens across pairs of ranks during attention. |
+| `-tp 8 -tp.attention 2 -pcp.attention 4` | Run attention as TP 2 × PCP 4 on the model's eight TP ranks. |
 | `-tp 4 -pcp.q_proj 4` | Split prefill tokens across four ranks starting at the query projection. |
 
 ## CLI options

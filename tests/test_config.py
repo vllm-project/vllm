@@ -2341,6 +2341,8 @@ def test_shardq_group_defaults(dcp, groups, shard_q, expected):
         ({"dcp": {"indexer": 4}}, "indexer", (4, 1, 4)),
         ({"dcp": {"attention": 4, "attention.indexer": 1}}, "indexer", (1, 1, 1)),
         ({"pcp": {"attention": 4}}, "attention", (1, 4, 1)),
+        ({"tp": {"attention": 2}}, "attention", (2, 2, 1)),
+        ({"tp": {"attention": 1}, "pcp": {"q_proj": 4}}, "attention", (1, 4, 1)),
         ({"pcp": {"attention": 4}}, "indexer", (1, 1, 1)),
     ],
 )
@@ -2359,6 +2361,7 @@ def test_parallel_group_sizes_override_model_wide_sizes(sizes, group, expected):
         ({"dcp": {"indexer": 3}}, "divisible"),
         ({"pcp": {"attention": 3}}, "pcp.attention=3 must divide tp=4"),
         ({"pcp": {"attention": 4}, "model_pcp": 2}, "requires pcp=1"),
+        ({"tp": {"attention": 1}, "pcp": {"attention": 2}}, "must equal tp"),
     ],
 )
 def test_parallel_group_sizes_validation(sizes, error):

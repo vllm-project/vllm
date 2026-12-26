@@ -1032,7 +1032,8 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             and not dcp_sizes == {qp_size} == {parallel_config.tensor_parallel_size}
         ):
             raise ValueError(
-                "With DCP, pcp.attention, dcp and dcp.indexer must all equal tp."
+                "ShardQ with DCP currently requires pcp.attention, dcp and "
+                "dcp.indexer to all equal tp."
             )
         kv_transfer_config = vllm_config.kv_transfer_config
         # A disaggregated decode instance receives its prefills' KV, so it

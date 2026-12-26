@@ -904,6 +904,10 @@ class ParallelConfig:
         # Splitting at the query projection also splits attention.
         if (q_pcp := pcp_groups.get(q_proj, 1)) > 1:
             pcp_groups.setdefault(attention, q_pcp)
+        # The attention's TP and PCP ranks are the model's TP ranks.
+        attn_tp = tp_groups.pop(attention, None)
+        if attn_tp and attn_tp * pcp_groups.setdefault(attention, tp // attn_tp) != tp:
+            raise ValueError("tp.attention x pcp.attention must equal tp.")
         for axis, groups in (("tp", tp_groups), ("pcp", pcp_groups)):
             for group, size in groups.items():
                 if tp % size:
