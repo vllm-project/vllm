@@ -507,7 +507,9 @@ def _varlen_decode_rows(
                 candidates,
                 1,
                 score_dtype=(
-                    torch.float32 if topk_backend in ("auto", "persistent") else None
+                    torch.float32
+                    if topk_backend in ("auto", "persistent", "batch_invariant")
+                    else None
                 ),
             )
         else:
@@ -682,18 +684,30 @@ def sparse_attn_indexer(
     # the DCP merge read an FP32 copy.
     fp32_decode_logits = topk_backend != "deep_select" or dcp_world_size != 1
 
+    is_sm100_or_110 = current_platform.is_device_capability_family(
+        100
+    ) or current_platform.is_device_capability_family(110)
+    bi = (
+        envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+        and dcp_world_size == 1
+        and topk_backend == "auto"
+    )
     decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
+    split_kv = 384 if is_sm100_or_110 else 256
+    row_align = math.lcm(split_kv, 1024 // logits_dtype.itemsize)
     chunk_decode = (
         decode_budget > 0
-        and (
-            current_platform.is_device_capability_family(100)
-            or current_platform.is_device_capability_family(110)
-        )
+        and is_sm100_or_110
         and not use_pcp
         and dcp_world_size == 1
         and topk_backend in ("auto", "persistent")
-        and topk_tokens in (512, 1024, 2048)
+        and (bi or topk_tokens in (512, 1024, 2048))
     )
+    if bi:
+        topk_backend = "batch_invariant"
+        fp32_decode_logits = dcp_world_size != 1
 
     # assert isinstance(attn_metadata, dict)
     if not isinstance(attn_metadata, dict):
@@ -738,20 +752,15 @@ def sparse_attn_indexer(
         # splitter caps prefill logits at the budget in FP32. DeepSelect ranks
         # BF16 logits without the copy, but the bound keeps it for chunks that
         # DeepSelect does not take (e.g. under DCP).
-        split_kv = (
-            384
-            if current_platform.is_device_capability_family(100)
-            or current_platform.is_device_capability_family(110)
-            else 256
-        )
-        row_align = math.lcm(split_kv, 1024 // logits_dtype.itemsize)
         copy_bytes = 0 if logits_dtype == torch.float32 else torch.float32.itemsize
         decode_copy_bytes = copy_bytes if fp32_decode_logits else 0
         if chunk_decode:
             # A decode chunk holds at most the budget, read in place by top-k.
+            # Narrow BI rows can fill a fraction of the last full-width row.
+            row_bytes = logits_dtype.itemsize * max_model_len
             max_decode_tokens = min(
                 max_decode_tokens,
-                decode_budget // (logits_dtype.itemsize * max_model_len),
+                cdiv(decode_budget, row_bytes) if bi else decode_budget // row_bytes,
             )
             decode_copy_bytes = 0
         decode_width = max_model_len
@@ -769,6 +778,10 @@ def sparse_attn_indexer(
             * round_up(decode_width, row_align)
             * (logits_dtype.itemsize + decode_copy_bytes),
         )
+        if bi:
+            # DeepGEMM's [SMs + 1, 2] int32 schedule and weight cast coexist.
+            slots = num_compute_units(hidden_states.get_device()) + 1
+            max_logits_bytes += round_up(slots * 8, 1024) + weights.numel() * 4
         _ = torch.empty(
             max_logits_bytes, dtype=torch.uint8, device=hidden_states.device
         )
@@ -1107,7 +1120,9 @@ def sparse_attn_indexer(
                         ).prefill_takes_bf16_logits(
                             logits, topk_tokens, prefill_dcp_world_size
                         )
-                        if not use_deep_select:
+                        if not use_deep_select and not (
+                            bi and prefill_dcp_world_size == 1
+                        ):
                             logits = as_fp32_logits(logits, row_ends)
                     num_rows = logits.shape[0]
                     if candidate_blocks is not None:
@@ -1237,6 +1252,14 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
+        if (
+            bi
+            and not torch.cuda.is_current_stream_capturing()
+            and forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
+        ):
+            # Align shorter eager rows to DeepGEMM's padded stride.
+            seq = round_up(max(1, attn_metadata_narrowed.max_seq_len), row_align)
+            max_model_len = min(max_model_len, seq)
         if chunk_decode:
             assert decode_metadata.indices is not None
             assert decode_metadata.global_seq_lens is None
@@ -1385,7 +1408,8 @@ def sparse_attn_indexer(
                     row_repeat,
                     score_dtype=(
                         torch.float32
-                        if topk_backend in ("auto", "cooperative", "persistent")
+                        if topk_backend
+                        in ("auto", "cooperative", "persistent", "batch_invariant")
                         else None
                     ),
                 )

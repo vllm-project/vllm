@@ -49,6 +49,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
     flat_kv_row_view,
     prepare_sparse_mla_safe_lengths,
+    supports_sparse_mla_bi,
     triton_convert_req_index_to_global_index,
 )
 from vllm.v1.attention.backends.utils import split_prefill_chunks
@@ -140,6 +141,10 @@ class FlashInferMLASparseTRTLLMBackend(_FlashInferMLASparseBackendBase):
         return capability.major == 10
 
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return cls is FlashInferMLASparseTRTLLMBackend and supports_sparse_mla_bi()
+
+    @classmethod
     def supports_combination(
         cls,
         head_size: int,
@@ -156,6 +161,31 @@ class FlashInferMLASparseTRTLLMBackend(_FlashInferMLASparseBackendBase):
 
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
+        if envs.VLLM_BATCH_INVARIANT:
+            if cls is not FlashInferMLASparseTRTLLMBackend:
+                return f"{cls.get_name()} does not support VLLM_BATCH_INVARIANT=1"
+            if not cls.supports_batch_invariance():
+                return (
+                    f"{cls.get_name()}: VLLM_BATCH_INVARIANT=1 needs FlashInfer >= "
+                    "0.7.7 on SM100/103/107, DCP=PCP=1, auto/off attn PCP, no HiSparse"
+                )
+            if vllm_config.kernel_config.flashinfer_sparse_mla_kernel != "auto":
+                return (
+                    "VLLM_BATCH_INVARIANT=1 needs flashinfer_sparse_mla_kernel='auto'"
+                )
+            if vllm_config.kernel_config.sparse_indexer_topk_backend != "auto":
+                return "VLLM_BATCH_INVARIANT=1 needs sparse_indexer_topk_backend='auto'"
+            caches = (None, "auto", "bfloat16", "fp8", "fp8_e4m3")
+            if dtype != torch.bfloat16 or kv_cache_dtype not in caches:
+                return "VLLM_BATCH_INVARIANT=1 needs BF16 dtype and BF16/FP8 KV"
+            if head_size not in (512, 576) or has_sink or use_mm_prefix:
+                return "VLLM_BATCH_INVARIANT=1 needs D512/D576, no sink/MM prefix"
+            if (model := vllm_config.model_config) is not None:
+                dims = model.hf_text_config
+                if dims.kv_lora_rank != 512 or dims.qk_rope_head_dim not in (0, 64):
+                    return "VLLM_BATCH_INVARIANT=1 needs rank=512, rope_dim in (0, 64)"
+                if model.get_num_attention_heads(parallel_config) > 128:
+                    return "VLLM_BATCH_INVARIANT=1 supports at most 128 heads/rank"
         if (
             parallel_config.prefill_context_parallel_size > 1
             and parallel_config.decode_context_parallel_size > 1
@@ -698,7 +728,9 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
         )
         self._nvfp4_chunk_max_kv = _nvfp4_fa4_chunk_max_kv(vllm_config)
         self._nvfp4_window_size = _nvfp4_window_size(vllm_config)
-        if not use_prims_ts(vllm_config, kv_cache_dtype):
+        if not envs.VLLM_BATCH_INVARIANT and not use_prims_ts(
+            vllm_config, kv_cache_dtype
+        ):
             num_q_heads = vllm_config.model_config.get_num_attention_heads(
                 vllm_config.parallel_config
             )
@@ -934,6 +966,12 @@ def use_prims_ts(vllm_config: VllmConfig, kv_cache_dtype: str) -> bool:
     per-tensor fp8. nvfp4_ds_mla (no trtllm-gen kernel) always uses prims_ts.
     Raises if prims_ts is required but cannot run."""
     kernel = vllm_config.kernel_config.flashinfer_sparse_mla_kernel
+    if envs.VLLM_BATCH_INVARIANT:
+        if kernel != "auto":
+            raise ValueError("VLLM_BATCH_INVARIANT=1 requires auto kernel")
+        if kv_cache_dtype == "nvfp4_ds_mla":
+            raise ValueError("VLLM_BATCH_INVARIANT=1 rejects nvfp4_ds_mla KV")
+        return False
     required = kv_cache_dtype == "nvfp4_ds_mla" or kernel == "prims_ts"
     if not required and (
         kernel == "trtllm"
@@ -1341,7 +1379,11 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             self.num_heads, 128
         ):
             register_cutedsl_warmup_provider(self)
-        if self.use_prims_ts:
+        if envs.VLLM_BATCH_INVARIANT:
+            self.supports_dense_mha_prefill = False
+            self.use_shardq = False
+            self.lse_base_on_e = True
+        elif self.use_prims_ts:
             # prims_ts returns natural-log LSE; (0, -inf) for rows without
             # entries, the DCP merge identity.
             self.lse_base_on_e = True
@@ -1353,7 +1395,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         layer: AttentionLayer,
         device: torch.device,
     ) -> None:
-        if self._workspace_buffer is None:
+        if not envs.VLLM_BATCH_INVARIANT and self._workspace_buffer is None:
             self._workspace_buffer = _get_workspace_buffer(device)
 
         if self.bmm1_scale is None:
@@ -1393,7 +1435,78 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             self._sparse_bank_widths.append(topk_width)
         return SparseMLABank(topk_width=topk_width)
 
+    def _forward_bi(
+        self,
+        q: torch.Tensor,
+        kv_rows: torch.Tensor,
+        indices: torch.Tensor,
+        lens: torch.Tensor,
+        bmm1_scale: float | None = None,
+        bmm2_scale: float | None = None,
+        *,
+        need_lse: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        from flashinfer.batch_invariant.mla import plan
+
+        if not kv_rows.is_contiguous() or kv_rows.data_ptr() % 16 != 0:
+            raise ValueError("kv_rows must be contiguous and 16-byte aligned")
+        if q.data_ptr() % 16:
+            q = q.clone(memory_format=torch.contiguous_format)
+        # Host float self.scale keeps plan key aligned with reserve_workspace warmup.
+        mla = plan(
+            q.device,
+            q.shape[1],
+            q_dtype=q.dtype,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            softmax_scale=self.scale,
+        )
+        out = q.new_empty((*q.shape[:2], self.kv_lora_rank), dtype=torch.bfloat16)
+        lse = q.new_empty(q.shape[:2], dtype=torch.float32) if need_lse else None
+        for start in range(0, q.size(0), _TRTLLM_GEN_MAX_REQUESTS):
+            rows = slice(start, start + _TRTLLM_GEN_MAX_REQUESTS)
+            # Remap packs live entries before -1 padding, so validate=False is safe.
+            mla.run(
+                q[rows].contiguous(),
+                kv_rows,
+                indices[rows].contiguous(),
+                lens[rows].contiguous(),
+                out=out[rows],
+                lse=None if lse is None else lse[rows],
+                softmax_scale=bmm1_scale,
+                output_scale=bmm2_scale,
+                validate=False,
+            )
+        return out, lse
+
     def reserve_workspace(self) -> None:
+        if envs.VLLM_BATCH_INVARIANT:
+            # Warm FlashInfer's plan and exact row buffers before graph capture.
+            cfg = get_current_vllm_config()
+            lim = _TRTLLM_GEN_MAX_REQUESTS
+            sizes = (
+                *(cfg.compilation_config.cudagraph_capture_sizes or ()),
+                cfg.scheduler_config.max_num_batched_tokens,
+            )
+            chunks = {min(lim, n - i) for n in sizes if n > 0 for i in range(0, n, lim)}
+            if not chunks:
+                return
+            dim = self.kv_lora_rank + self.qk_rope_head_dim
+            dtype = (
+                current_platform.fp8_dtype()
+                if is_quantized_kv_cache(self.kv_cache_dtype)
+                else torch.bfloat16
+            )
+            idx_dev = torch.accelerator.current_device_index()
+            dev = torch.device(current_platform.device_type, idx_dev)
+            q = torch.zeros((max(chunks), self.num_heads, dim), device=dev, dtype=dtype)
+            kv = q.new_zeros((1, dim))
+            idx = q.new_zeros((max(chunks), 1), dtype=torch.int32)
+            need_lse = bool(
+                self._sparse_bank_widths or self.need_to_return_lse_for_decode
+            )
+            for n in sorted(chunks, reverse=True):
+                self._forward_bi(q[:n], kv, idx[:n], idx[:n, 0], need_lse=need_lse)
+            return
         if not self.use_prims_ts:
             return
         heads = self.num_heads * self.dcp_world_size
@@ -1842,7 +1955,8 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
 
     def _can_use_fa4_fp8_prefill(self, heads: int, topk_width: int) -> bool:
         return (
-            self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            not envs.VLLM_BATCH_INVARIANT
+            and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
             and not self.use_prims_ts
             and not self.is_nope_mla
             and self.dcp_world_size == 1
@@ -2282,7 +2396,6 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             )
 
         self._prepare_mqa_kernel(layer, q.device)
-        assert self._workspace_buffer is not None
         assert self.bmm1_scale is not None
         assert self.bmm2_scale is not None
         bmm1_scale = self.bmm1_scale
@@ -2299,6 +2412,20 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache_mla
 
         kv_rows, _ = flat_kv_row_view(kv_cache.view(q.dtype), block_size)
+        need_lse = (
+            self.need_to_return_lse_for_decode if return_lse is None else return_lse
+        )
+        if envs.VLLM_BATCH_INVARIANT:
+            return self._forward_bi(
+                q,
+                kv_rows,
+                topk_indices,
+                seq_lens,
+                bmm1_scale,
+                bmm2_scale,
+                need_lse=need_lse,
+            )
+        assert self._workspace_buffer is not None
         # Top-k indices address flat rows, so pages need not follow blocks and
         # the kernel reads rows past the last whole page.
         page_rows = math.gcd(block_size, 64)
@@ -2328,9 +2455,6 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         # mismatches the page_table when index_kpool > 1.
         sparse_topk_capacity = topk_indices.shape[1]
 
-        need_lse = (
-            self.need_to_return_lse_for_decode if return_lse is None else return_lse
-        )
         needs_empty_query_guard = need_lse or isinstance(
             self.index_group, HiSparseMLAIndexGroup
         )

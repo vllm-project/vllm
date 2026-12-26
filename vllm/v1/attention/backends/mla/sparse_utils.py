@@ -9,7 +9,8 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm.config import VllmConfig
+import vllm.envs as envs
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.distributed import get_dcp_group
 from vllm.model_executor.warmup.jit_warmup import (
     kernel_launcher,
@@ -22,10 +23,26 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     triton_scalar_specialization_rep,
 )
 from vllm.triton_utils import tl, triton
+from vllm.utils.flashinfer import has_flashinfer_batch_invariant_sparse_mla
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import AttentionSpec, get_block_table_width
+
+
+def supports_sparse_mla_bi() -> bool:
+    if not has_flashinfer_batch_invariant_sparse_mla():
+        return False
+    cfg = get_current_vllm_config_or_none()
+    if cfg is None:
+        return True
+    pc = cfg.parallel_config
+    return (
+        pc.max_dcp_size == 1
+        and pc.prefill_context_parallel_size == 1
+        and (not pc.use_attention_pcp or pc._pcp_attention_auto)
+        and cfg.attention_config.hisparse_config is None
+    )
 
 
 class SparseMLAPrefillRoute(Enum):
@@ -556,7 +573,9 @@ def _remap_tiling(
     talk to each other, so when counting give one program the whole row: the
     count becomes an in-register reduction plus a plain store, needing neither
     atomics nor a zero-initialized counter. Pad modest non-power-of-two widths
-    (including GLM's 2176 entries) to one tile; larger widths stay tiled and atomic.
+    (including GLM's 2176 entries) to one tile. Batch invariance also uses a
+    single tile for wider rows to keep compaction in column order; otherwise
+    larger widths stay tiled and atomic.
 
     Returns:
         (single_tile, block_n, tiles_per_row, num_warps)
@@ -564,7 +583,9 @@ def _remap_tiling(
     """
     padded_width = triton.next_power_of_2(NUM_TOPK_TOKENS)
     single_tile = count_valid and (
-        padded_width == NUM_TOPK_TOKENS or padded_width <= 4096
+        padded_width == NUM_TOPK_TOKENS
+        or padded_width <= 4096
+        or envs.VLLM_BATCH_INVARIANT
     )
     if single_tile:
         return True, padded_width, 1, 8
