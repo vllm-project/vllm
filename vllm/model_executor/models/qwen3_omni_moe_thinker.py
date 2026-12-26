@@ -88,7 +88,10 @@ from vllm.multimodal.processing.processor import (
     PromptUpdate,
     PromptUpdateDetails,
 )
-from vllm.multimodal.utils import copy_mm_embedding_modality
+from vllm.multimodal.utils import (
+    copy_mm_embedding_modality,
+    get_load_audio_from_video_from_mm_kwargs,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processor import cached_processor_from_config
@@ -1628,7 +1631,9 @@ class Qwen3OmniMoeThinkerMultiModalProcessor(
             token_id = image_token_id if modality == "image" else video_token_id
             return [token_id] * (int(grid_thw.prod()) // merge_length)
 
-        use_audio_in_video = hf_processor_mm_kwargs.get("use_audio_in_video", False)
+        use_audio_in_video = get_load_audio_from_video_from_mm_kwargs(
+            self.info.ctx, hf_processor_mm_kwargs
+        )
         thinker_config = self.info.get_hf_config()
 
         def get_replacement_qwen2_use_audio_in_video(item_idx: int):

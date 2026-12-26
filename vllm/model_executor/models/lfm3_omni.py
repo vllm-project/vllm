@@ -31,6 +31,7 @@ from vllm.multimodal.processing.processor import (
     PlaceholderFeaturesInfo,
     ResolvedPromptUpdate,
 )
+from vllm.multimodal.utils import get_load_audio_from_video_from_mm_kwargs
 from vllm.transformers_utils.configs.lfm3_omni import Lfm3OmniConfig
 from vllm.transformers_utils.processors.lfm3_omni import Lfm3OmniProcessor
 
@@ -209,7 +210,9 @@ class Lfm3OmniMultiModalProcessor(Lfm3VlMultiModalProcessor):
         start, end = self._span_token_ids()
         temporal_patch_size = processor.video_processor.temporal_patch_size
         merge_length = processor.image_processor.merge_size**2
-        use_audio_in_video = bool(hf_processor_mm_kwargs.get("use_audio_in_video"))
+        use_audio_in_video = get_load_audio_from_video_from_mm_kwargs(
+            self.info.ctx, hf_processor_mm_kwargs
+        )
 
         def wrapped(token_id: int, count: int) -> PromptUpdateDetails:
             return PromptUpdateDetails.select_token_id(

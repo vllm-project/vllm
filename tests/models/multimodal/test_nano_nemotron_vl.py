@@ -39,9 +39,15 @@ from vllm.model_executor.models.nano_nemotron_vl import (
     _has_vision_final_layernorm,
 )
 from vllm.multimodal.parse import (
+    AudioProcessorItems,
     MultiModalDataItems,
     MultiModalDataParser,
     VideoProcessorItems,
+)
+from vllm.multimodal.processing import (
+    BaseMultiModalProcessor,
+    ProcessorInputs,
+    TimingContext,
 )
 from vllm.multimodal.processing.context import profiling_media
 from vllm.multimodal.utils import encode_image_url
@@ -300,6 +306,35 @@ def _make_processor(
     return NanoNemotronVLProcessor(
         config=config, tokenizer=_CharTokenizer(), max_model_len=1024, **kwargs
     )
+
+
+@pytest.mark.parametrize("via_config", [False, True])
+def test_nemotron_apply_load_audio_from_video_alias(via_config: bool):
+    mm_config = (
+        MultiModalConfig(mm_processor_kwargs={"load_audio_from_video": True})
+        if via_config
+        else MultiModalConfig()
+    )
+    processor = object.__new__(NanoNemotronVLMultiModalProcessor)
+    processor.info = SimpleNamespace(
+        ctx=SimpleNamespace(
+            get_merged_mm_kwargs=mm_config.merge_mm_processor_kwargs,
+            model_config=SimpleNamespace(get_multimodal_config=lambda: mm_config),
+        )
+    )
+    mm_items = _make_mm_items_with_video_bytes(b"")
+    mm_items["audio"] = AudioProcessorItems(data=[])
+    inputs = ProcessorInputs(
+        prompt=[1],
+        mm_data_items=mm_items,
+        hf_processor_mm_kwargs={} if via_config else {"load_audio_from_video": True},
+    )
+
+    with (
+        patch.object(BaseMultiModalProcessor, "apply", return_value=None),
+        pytest.raises(ValueError, match="use_audio_in_video requires equal number"),
+    ):
+        processor.apply(inputs, TimingContext(enabled=False))
 
 
 @pytest.mark.core_model

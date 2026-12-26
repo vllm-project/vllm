@@ -170,7 +170,11 @@ def test_image_budget_is_unchanged() -> None:
 
 @pytest.mark.parametrize(
     "mm_processor_kwargs",
-    [{"use_audio_in_video": True}, {"videos_kwargs": {"use_audio_in_video": True}}],
+    [
+        {"use_audio_in_video": True},
+        {"videos_kwargs": {"use_audio_in_video": True}},
+        {"load_audio_from_video": True},
+    ],
 )
 def test_size_hints_skip_standalone_video_with_audio_in_video(
     mm_processor_kwargs: dict[str, object],

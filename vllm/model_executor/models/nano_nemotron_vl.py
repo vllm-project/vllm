@@ -87,6 +87,7 @@ from vllm.multimodal.processing.processor import (
     PromptUpdate,
     cached_encode,
 )
+from vllm.multimodal.utils import get_load_audio_from_video_from_mm_kwargs
 from vllm.multimodal.video_prune.evs import (
     compute_retained_tokens_count,
     compute_retention_mask,
@@ -709,16 +710,14 @@ class NanoNemotronVLMultiModalProcessor(
         inputs: ProcessorInputs,
         timing_ctx: TimingContext,
     ) -> MultiModalInput:
-        mm_config = self.info.ctx.model_config.get_multimodal_config()
-        merged_kwargs = mm_config.merge_mm_processor_kwargs(
-            inputs.hf_processor_mm_kwargs
+        use_audio_in_video = get_load_audio_from_video_from_mm_kwargs(
+            self.info.ctx, inputs.hf_processor_mm_kwargs
         )
-        use_audio_in_video = bool(merged_kwargs.get("use_audio_in_video", False))
 
         inputs.hf_processor_mm_kwargs = {
             k: v
             for k, v in inputs.hf_processor_mm_kwargs.items()
-            if k != "use_audio_in_video"
+            if k not in ("load_audio_from_video", "use_audio_in_video")
         }
 
         if not (use_audio_in_video and "video" in inputs.mm_data_items):
