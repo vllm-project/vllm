@@ -73,6 +73,11 @@ def finish_reload(
 ) -> None:
     """Complete the weight update `start_reload` began."""
     global _weight_update_active
+    from vllm.model_executor.layers.fused_moe.routed_experts import (
+        flush_bf16_expert_slab_reloader,
+    )
+
+    flush_bf16_expert_slab_reloader()
     _weight_update_active = False
     if reloads_directly(model):
         finish_direct_reload(model, model_config, device, allow_partial)
