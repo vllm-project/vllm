@@ -26,10 +26,8 @@ class BaseCohereCommandReasoningParser(ReasoningParser):
         self.start_token_id = tokenizer.convert_tokens_to_ids("<|START_THINKING|>")
         self.end_token_id = tokenizer.convert_tokens_to_ids("<|END_THINKING|>")
         self.chatbot_token_id = tokenizer.convert_tokens_to_ids("<|CHATBOT_TOKEN|>")
-        # Only the end id can newly end reasoning; structured output uses this
-        # to skip scans. Exact classes only: subclasses may end differently.
         if type(self) in (CohereCommand3ReasoningParser, CohereCommand4ReasoningParser):
-            self._reasoning_end_last_token_ids = frozenset((self.end_token_id,))
+            self._reasoning_end_last_token_id = self.end_token_id
 
     @property
     def reasoning_start_str(self) -> str | None:

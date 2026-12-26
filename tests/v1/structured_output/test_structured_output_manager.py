@@ -211,10 +211,6 @@ class _AtomicOlmo3(Olmo3ReasoningParser):
     think_end_rest_split: list[str] = []
 
 
-def _allows(row, token_id: int) -> bool:
-    return bool(row.view(np.uint32)[token_id >> 5] & np.uint32(1 << (token_id & 31)))
-
-
 @pytest.mark.parametrize("boundary_parser_model", ["gpt2"], indirect=True)
 @pytest.mark.parametrize(
     ("reasoner_cls", "end", "skips_scans"),
@@ -240,18 +236,13 @@ def test_parser_extensions_keep_their_reasoning_end(
         tokenizer,
         "xgrammar",
         reasoning_ended=False,
-        num_spec_tokens=4,
         tokenizer_name=boundary_parser_model,
     )
     manager.reasoner_cls = reasoner_cls
-    rid = request.request_id
-    structured_req = request.structured_output_request
-    assert structured_req is not None
-    grammar = structured_req.grammar
-    assert grammar is not None and not isinstance(grammar, Exception)
-    end_id = tokenizer.convert_tokens_to_ids(end)
-    dot, bad, brace = (_single_token(tokenizer, t) for t in (".", "z", "{"))
+    dot, close, bad, brace = _to_token_ids(tokenizer, (".", end, "z", "{"))
     try:
+        request.append_output_token_ids(dot)
+        assert manager.accept_tokens(request, [dot])
         reasoner = manager._get_reasoner(request)
         assert type(reasoner) is reasoner_cls
         scans = 0
@@ -263,30 +254,19 @@ def test_parser_extensions_keep_their_reasoning_end(
             return check(input_ids, delta_ids)
 
         monkeypatch.setattr(reasoner, "is_reasoning_end_streaming", count_scans)
-
-        request.append_output_token_ids(dot)
-        assert manager.accept_tokens(request, [dot])
-        assert structured_req.reasoning_ended is False
-        scans = 0
         assert manager._get_constraint_bounds(request, [dot]) == (2, 2)
         assert (scans == 0) is skips_scans
 
-        draft = [end_id, bad, bad, bad]
-        assert manager._get_constraint_bounds(request, draft) == (1, 1)
-        assert manager.trim_spec_tokens(request, draft) == [end_id, bad]
-        bitmask = manager.grammar_bitmask({rid: request}, [rid], {rid: draft})
-        assert bitmask is not None
-        assert _row_pattern(bitmask[:2]) == "UC"
-        assert not _allows(bitmask[1], bad) and _allows(bitmask[1], brace)
-
-        commit = [end_id, brace]
-        request.append_output_token_ids(commit)
-        assert manager.accept_tokens(request, commit)
-        assert structured_req.reasoning_ended is True
-        assert grammar.num_processed_tokens == 1
-        bitmask = manager.grammar_bitmask({rid: request}, [rid], {})
-        assert bitmask is not None
-        assert not _allows(bitmask[0], bad) and not _allows(bitmask[0], brace)
+        assert manager.trim_spec_tokens(request, [close, bad, bad]) == [close, bad]
+        _run_real_flow(
+            manager,
+            request,
+            raw_drafts=[close, brace, bad],
+            expected_validated=[close, brace],
+            expected_row_pattern="UCCU",
+            expected_reasoning=True,
+            expect_terminated=False,
+        )
     finally:
         manager.clear_backend()
 

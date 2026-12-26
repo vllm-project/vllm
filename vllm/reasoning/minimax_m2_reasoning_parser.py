@@ -31,13 +31,8 @@ class MiniMaxM2AppendThinkReasoningParser(ReasoningParser):
         super().__init__(tokenizer, *args, **kwargs)
         self.end_token_id = self.vocab.get("</think>")
         self.start_token_id = self.vocab.get("<think>")
-        # Only the end id can newly end reasoning; structured output uses this
-        # to skip scans. Exact class only: subclasses may end differently.
-        if (
-            type(self) is MiniMaxM2AppendThinkReasoningParser
-            and self.end_token_id is not None
-        ):
-            self._reasoning_end_last_token_ids = frozenset((self.end_token_id,))
+        if type(self) is MiniMaxM2AppendThinkReasoningParser:
+            self._reasoning_end_last_token_id = self.end_token_id
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         i = rfind_tokens(input_ids, (self.end_token_id, self.start_token_id))
