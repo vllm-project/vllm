@@ -373,6 +373,50 @@ async def test_strict_tool_without_parameters(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_hermes_decodes_escaped_tool_name(
+    client: openai.AsyncOpenAI, stream: bool
+):
+    model_output = r'<tool_call>{"name":"look\u0075p","arguments":{}}</tool_call>'
+    result = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Call lookup."}],
+        tools=[{"type": "function", "function": {"name": "lookup", "strict": False}}],
+        tool_choice="auto",
+        temperature=0.0,
+        stream=stream,
+        extra_body={
+            "chat_template_kwargs": {"enable_thinking": False},
+            "structured_outputs": {"grammar": f"root ::= {json.dumps(model_output)}"},
+        },
+    )
+    if stream:
+        names = []
+        arguments = []
+        finish_reasons = []
+        async for chunk in result:
+            choice = chunk.choices[0]
+            for call in choice.delta.tool_calls or []:
+                assert call.index == 0
+                assert call.function is not None
+                if call.function.name is not None:
+                    names.append(call.function.name)
+                arguments.append(call.function.arguments or "")
+            if choice.finish_reason is not None:
+                finish_reasons.append(choice.finish_reason)
+        assert names == ["lookup"]
+        assert json.loads("".join(arguments)) == {}
+        assert finish_reasons == ["tool_calls"]
+    else:
+        choice = result.choices[0]
+        calls = choice.message.tool_calls
+        assert calls is not None and len(calls) == 1
+        assert calls[0].function.name == "lookup"
+        assert json.loads(calls[0].function.arguments) == {}
+        assert choice.finish_reason == "tool_calls"
+
+
+@pytest.mark.asyncio
 async def test_named_tool_use(
     client: openai.AsyncOpenAI,
     sample_json_schema,
