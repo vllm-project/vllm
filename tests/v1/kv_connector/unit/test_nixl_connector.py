@@ -100,6 +100,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
+from vllm.v1.worker.gpu.spec_decode.gemma4.config import Gemma4MTPSpeculatorConfig
 
 from .utils import (
     as_single_stage,
@@ -4854,6 +4855,7 @@ def _set_test_speculative_config(
     kv_cache_dtype: str | None = None,
     attention_backend: str | None = None,
     auxiliary_layer_ids: tuple[int, ...] = (2, 16, 29),
+    speculator_config_cls=None,
 ) -> None:
     draft_model_config = SimpleNamespace(
         model=model,
@@ -4862,6 +4864,7 @@ def _set_test_speculative_config(
         hf_config=SimpleNamespace(eagle_aux_hidden_state_layer_ids=auxiliary_layer_ids),
     )
     vllm_config.speculative_config = fake_speculative_config(
+        speculator_config_cls=speculator_config_cls,
         method=method,
         draft_model_config=draft_model_config,
         num_speculative_tokens=num_speculative_tokens,
@@ -4950,6 +4953,33 @@ def test_missing_speculative_config_changes_compatibility_hash():
     speculative_hash = compute_nixl_compatibility_hash(speculative_config, "FLASH_ATTN")
 
     assert regular_hash != speculative_hash
+
+
+@pytest.mark.skip_global_cleanup
+def test_target_kv_only_speculative_config_matches_plain_compatibility_hash():
+    plain_config = create_vllm_config()
+    gemma4_mtp_config = create_vllm_config()
+    standard_mtp_config = create_vllm_config()
+    _set_test_speculative_config(
+        gemma4_mtp_config,
+        method="mtp",
+        model="test/gemma4-assistant",
+        speculator_config_cls=Gemma4MTPSpeculatorConfig,
+    )
+    _set_test_speculative_config(
+        standard_mtp_config,
+        method="mtp",
+        model="test/standard-mtp-drafter",
+    )
+
+    plain_hash = compute_nixl_compatibility_hash(plain_config, "TRITON_ATTN")
+    gemma4_hash = compute_nixl_compatibility_hash(gemma4_mtp_config, "TRITON_ATTN")
+    standard_mtp_hash = compute_nixl_compatibility_hash(
+        standard_mtp_config, "TRITON_ATTN"
+    )
+
+    assert gemma4_hash == plain_hash
+    assert standard_mtp_hash != plain_hash
 
 
 @pytest.mark.skip_global_cleanup
