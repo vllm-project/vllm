@@ -148,6 +148,7 @@ def profile_graph(
     prefix: str | None,
     skip: int,
     replays: int = 3,
+    reset_graph: torch.cuda.CUDAGraph | None = None,
 ) -> dict[str, Any] | None:
     """Replay `replays` times between `cudaProfilerStart`/`Stop`, in an NVTX
     range named after the case, for `nsys --capture-range=cudaProfilerApi`.
@@ -157,20 +158,24 @@ def profile_graph(
     this (replays may contain collectives).
     """
 
+    def replay() -> None:
+        if reset_graph is not None:
+            reset_graph.replay()
+        graph.replay()
+        torch.accelerator.synchronize()
+
     def run() -> None:
         # `cudaProfilerStart`/`Stop` and NVTX ranges are CUDA-only (for
         # Nsight Systems); other accelerators just replay.
-        if current_platform.is_xpu():
-            for _ in range(replays):
-                graph.replay()
-                torch.accelerator.synchronize()
-        else:
+        if current_platform.is_cuda_alike():
             torch.cuda.profiler.start()
             with torch.cuda.nvtx.range(f"forward/{name}"):
                 for _ in range(replays):
-                    graph.replay()
-                    torch.accelerator.synchronize()
+                    replay()
             torch.cuda.profiler.stop()
+        else:
+            for _ in range(replays):
+                replay()
 
     if prefix is None:
         run()
