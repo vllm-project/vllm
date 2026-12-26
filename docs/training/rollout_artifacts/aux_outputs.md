@@ -132,12 +132,15 @@ On Mooncake: `"mode": "standalone-store"` and `"global_segment_size": 0` in the 
 
 | `AuxOutputConfig` field | Meaning |
 | --- | --- |
-| `enable_return_routed_experts` | Capture routed experts. Without it nothing is delivered. |
+| `enable_return_routed_experts` | Capture routed experts. |
+| `hidden_state_layer_ids` | Export ordered layers in `hidden_states` (`[rows, layers, hidden_size]`); nonnegative IDs use EAGLE layer-boundary indices (requires `SupportsEagle3` and `PP == 1`), optional trailing `-1` selects the final post-norm LM-head input. Requires `object_key_prefix`. |
 | `object_key_prefix` | Delivers every request's rows as objects instead of inline, scoped by `cache_salt`. Non-empty, without `/`; the first segment of every key. |
 | `object_store` | `"mooncake"` (default), or the qualified name of a class implementing `AuxObjectStore`, `create` included ([the store](#the-store)). |
 | `object_store_extra_config` | Keyword arguments of the store's `create`. Mooncake: `"config_path"`, its configuration file (default `MOONCAKE_CONFIG_PATH`); `"hard_pin"`, pin objects in memory (default `false`). |
 
 With `object_key_prefix` and `enable_return_routed_experts` set, the engine refuses to start without prefix caching, and when a KV cache group uses prefix replay (DeepSeek-V4.1 sliding-window bounded replay recomputes the window instead of hitting it; pass `--no-swa-bounded-replay`). Every other KV cache layout is accepted: sliding window, Mamba and linear attention, sink and R-SWA full attention, HiSparse, partial hash hits and hash look-ahead. The checks of routed experts themselves apply as before.
+
+When `hidden_state_layer_ids` is set, read the exported `[rows, layers, hidden_size]` tensor with `read_aux_tensors(store, output.aux_objects, "hidden_states")`; objects also record JSON `hidden_state_layer_ids` metadata. When an EAGLE3 drafter is active, nonnegative layer IDs must match its configured taps.
 
 ## Supported models
 
@@ -155,4 +158,4 @@ MoE models whose routers the capture binds run with the default configuration; D
 | A span cached but never computed | A request preempted in the same schedule that allocated and cached blocks for it (base vLLM keeps them cached with no KV) | A later request that hits them lists keys nobody wrote and is masked. | Avoid preemption, as above. |
 | Rows computed over KV that failed to load | Under `recompute`, or under `fail` for a request preempted or aborted with a step in flight before the failure was reported (asynchronous scheduling) | Objects of those positions can be written and listed, or a listing can name a key nobody writes (masked). | Keep the default `fail` policy. |
 
-Not supported: prefix replay and pipeline parallelism (refused at startup); prefill/decode disaggregation, LMCache, LMCache-MP and HF3FS (not checked at startup); and, with `object_key_prefix` set, listings on the OpenAI routes and the Rust frontend, which return none (the Rust frontend also does not reject `n > 1`).
+Not supported: prefix replay and pipeline parallelism (refused at startup); prefill/decode disaggregation, LMCache, LMCache-MP and HF3FS (not checked at startup); and, with `object_key_prefix` set, listings on the OpenAI routes, which return none (the Rust frontend does not reject `n > 1`).

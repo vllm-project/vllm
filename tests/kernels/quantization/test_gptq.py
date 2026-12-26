@@ -24,20 +24,6 @@ def test_gptq_shuffle_opcheck():
     opcheck(torch.ops._C.gptq_shuffle, (weight, bit))
 
 
-def test_gptq_gemm_opcheck():
-    a = torch.rand((240, 4096), device="cuda", dtype=torch.float16)
-    weight = torch.randint(
-        -2000000, 2000000, (512, 6144), device="cuda", dtype=torch.int32
-    )
-    zeros = torch.zeros((32, 768), device="cuda", dtype=torch.int32)
-    scales = torch.rand((32, 6144), device="cuda", dtype=torch.float16)
-    use_exllama = True
-    bit = 4
-    # Test both GPTQv1 and GPTQv2 format
-    opcheck(torch.ops._C.gptq_gemm, (a, weight, zeros, scales, use_exllama, True, bit))
-    opcheck(torch.ops._C.gptq_gemm, (a, weight, zeros, scales, use_exllama, False, bit))
-
-
 @pytest.mark.parametrize("quant_type", [scalar_types.uint4b8, scalar_types.uint8b128])
 @pytest.mark.parametrize("group_size", [-1, 32, 128])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
+
 import torch
 
 from tests.v1.kv_connector.unit.utils import MockKVConfig
@@ -39,9 +41,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheBlockSpan,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
+    KVCacheMemory,
     KVCacheSpec,
     KVQuantMode,
     MambaSpec,
@@ -71,6 +75,7 @@ def create_scheduler(
     enable_prefix_caching: bool = False,
     long_prefill_token_threshold: int = 0,
     long_prefill_token_threshold_adaptive: bool = False,
+    enable_prefill_progress: bool = False,
     disable_chunked_mm_input: bool = False,
     mm_encoder_only: bool = False,
     use_kv_connector: None | bool | str | MockKVConfig = None,
@@ -138,6 +143,12 @@ def create_scheduler(
         model_config.multimodal_config = MultiModalConfig()
     if max_model_len is None:
         max_model_len = max_num_batched_tokens
+        if not enable_chunked_prefill:
+            # Without chunked prefill a prompt has to fit one step, and the
+            # config rejects a context longer than the step budget.
+            model_config.max_model_len = min(
+                model_config.max_model_len, max_num_batched_tokens
+            )
     scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
         max_num_active_seqs=max_num_active_seqs,
@@ -145,6 +156,7 @@ def create_scheduler(
         max_model_len=max_model_len,
         long_prefill_token_threshold=long_prefill_token_threshold,
         long_prefill_token_threshold_adaptive=(long_prefill_token_threshold_adaptive),
+        enable_prefill_progress=enable_prefill_progress,
         disable_chunked_mm_input=disable_chunked_mm_input,
         encoder_cache_size=encoder_cache_size,
         enable_chunked_prefill=enable_chunked_prefill,
@@ -474,9 +486,6 @@ def new_kv_cache_group(
         layer = KVCacheLayerConfig(manager_config or manager_cls.config(), layer)
     else:
         assert manager_config is None
-    if not layer_names:
-        # A pipeline stage holding none of the group's layers.
-        kwargs.setdefault("unprojected_specs", (layer.spec,))
     return KVCacheGroup(
         dict.fromkeys(layer_names, layer.spec),
         layer.manager_config,
@@ -498,14 +507,58 @@ def new_mla_spec(cache_dtype_str=None, block_size: int = 16):
     )
 
 
-def get_kv_cache_configs(
+def plan_kv_cache(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
-) -> list[KVCacheConfig]:
-    return kv_cache_planning.get_kv_cache_configs(
+) -> tuple[KVCacheConfig, list[KVCacheConfig]]:
+    """Plan scheduler and worker configs from the workers' layer configs."""
+    return kv_cache_planning.plan_kv_cache(
         vllm_config,
         layer_configs,
         available_memory,
         kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
     )
+
+
+def element_byte_addrs(view: torch.Tensor) -> list[int]:
+    """Absolute byte addresses of every element of a (possibly strided) view."""
+    offsets = torch.zeros(view.shape, dtype=torch.int64)
+    for dim, (size, stride) in enumerate(zip(view.shape, view.stride())):
+        shape = [1] * view.ndim
+        shape[dim] = size
+        offsets = offsets + torch.arange(size, dtype=torch.int64).view(shape) * stride
+    esize = view.element_size()
+    byte_offsets = (offsets.flatten() * esize).tolist()
+    base = view.data_ptr()
+    return [base + offset + i for offset in byte_offsets for i in range(esize)]
+
+
+def span_bytes(
+    memory: KVCacheMemory, spans: tuple[KVCacheBlockSpan, ...], block: int
+) -> set[int]:
+    """Absolute byte addresses `spans` hold in `block`."""
+    return {
+        memory.address(span) + block * span.block_stride + i
+        for span in spans
+        for i in range(span.length)
+    }
+
+
+def get_kv_cache_configs(
+    vllm_config: VllmConfig,
+    layer_configs: list[dict[str, KVCacheLayerConfig]],
+    available_memory: list[int],
+) -> list[KVCacheConfig]:
+    """Each worker's config, without the layout and the whole model's groups
+    and stages, which have tests of their own."""
+    _, worker_configs = plan_kv_cache(vllm_config, layer_configs, available_memory)
+    return [
+        replace(
+            config,
+            kv_cache_layout=None,
+            global_kv_cache_groups=(),
+            pipeline_stages=(),
+        )
+        for config in worker_configs
+    ]

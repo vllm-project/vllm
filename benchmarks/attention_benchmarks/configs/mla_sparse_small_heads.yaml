@@ -1,0 +1,58 @@
+# FlashMLA sparse small-head A/B: native ETAP kernel vs the padded kernel
+# (8/16/32 heads padded to 64), measured at the attention-layer level
+# through FLASHMLA_SPARSE. The production dispatch is left unchanged.
+#
+# Run one command per arm:
+#   python benchmark.py --config configs/mla_sparse_small_heads.yaml \
+#       --flashmla-small-head-kernel native
+#   python benchmark.py --config configs/mla_sparse_small_heads.yaml \
+#       --flashmla-small-head-kernel padded
+#
+# Sweep the top-k width with --index-topk (the padded baseline requires a
+# multiple of 128).
+
+description: FlashMLA sparse small-head native vs padded A/B
+
+model:
+  name: "deepseek-v3"
+  num_layers: 10
+  num_q_heads: 128  # Base value; the sweep below overrides it.
+  num_kv_heads: 1
+  head_dim: 576
+  kv_lora_rank: 512
+  qk_nope_head_dim: 128
+  qk_rope_head_dim: 64
+  v_head_dim: 128
+  block_size: 128
+
+# 8/16/32 heads change dispatch on H20/H100/H200; 64 heads run the same
+# kernel in both arms and serve as the sanity anchor.
+model_parameter_sweep:
+  param_name: "num_q_heads"
+  values: [8, 16, 32, 64]
+  label_format: "{backend}_{value}h"
+
+index_topk: 2048
+
+batch_specs:
+  # One query token per request; the request count is the query-row count.
+  - "q1s8k"
+  - "8q1s8k"
+  - "32q1s8k"
+  - "64q1s8k"
+  - "78q1s8k"     # H20 SM count
+  - "128q1s8k"
+  - "132q1s8k"    # H100 SM count
+  - "256q1s8k"
+  - "512q1s8k"
+  - "1024q1s8k"
+
+backends:
+  - FLASHMLA_SPARSE
+
+device: "cuda:0"
+
+# Time with do_bench: the suite's CUDA-graph capture fails for
+# FLASHMLA_SPARSE in IndexGroup._convert_once, which runs the layer-0
+# index conversion on a side stream.
+cuda_graphs: false

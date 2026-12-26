@@ -11,7 +11,7 @@ use winnow::token::literal;
 use vllm_tokenizer::{DecodedText, DynTokenizer};
 use xgrammar_structural_tag::ToolChoice;
 use xgrammar_structural_tag::format::{Format, TokenFormat, TokenValue};
-use xgrammar_structural_tag::tool::ToolChoiceValue;
+use xgrammar_structural_tag::tool::{AllowedToolsMode, ToolChoiceValue};
 
 use super::{
     Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput, token_id,
@@ -185,7 +185,7 @@ impl InklingUnifiedParser {
         output: &mut UnifiedParserOutput,
     ) -> Result<()> {
         match event {
-            InklingEvent::Text => output.push_text(piece.text),
+            InklingEvent::Text => output.push_text(piece),
             InklingEvent::Reasoning => output.push_reasoning(piece),
             InklingEvent::MessageStart => {
                 self.mode = InklingMode::MessageHeader {
@@ -234,7 +234,7 @@ impl InklingUnifiedParser {
             InklingEvent::BlockEnd => {
                 let mode = std::mem::take(&mut self.mode);
                 if let InklingMode::MessageHeader { pending } = mode {
-                    output.push_text(pending.text);
+                    output.push_text(pending);
                 }
                 self.active_tool_index = None;
             }
@@ -242,14 +242,14 @@ impl InklingUnifiedParser {
         Ok(())
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         let mut uncommitted = match std::mem::take(&mut self.mode) {
-            InklingMode::MessageHeader { pending } => pending.text,
-            _ => String::new(),
+            InklingMode::MessageHeader { pending } => pending,
+            _ => DecodedText::default(),
         };
         self.active_tool_index = None;
         self.emitted_tool_count = 0;
-        uncommitted.push_str(&self.buffer.take().text);
+        uncommitted.append(self.buffer.take());
         uncommitted
     }
 
@@ -273,26 +273,29 @@ impl UnifiedParser for InklingUnifiedParser {
 
     /// Frame an Inkling2 JSON answer constraint (a `response_format`) with the
     /// block grammar: any number of free thinking blocks, then a final text
-    /// block whose payload alone matches the constraint.
+    /// block whose payload alone matches the constraint. As in the reference,
+    /// the framed answer excludes calls under an optional tool choice; any
+    /// other answer that must be composed with calls is refused, since the
+    /// parser builds no tool-call grammar.
     // TODO: constrain required and named tool choices to tool-call blocks.
     fn build_output_grammar(
         &self,
         ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
-        let Some(answer) = ctx
-            .answer
-            .filter(|answer| self.inkling2 && matches!(answer, Format::JsonSchema(_)))
-        else {
+        let framed_choice = ctx.tools.is_empty()
+            || match ctx.tool_choice {
+                ToolChoice::Value(ToolChoiceValue::Auto | ToolChoiceValue::None) => true,
+                ToolChoice::AllowedTools(choice) => {
+                    choice.allowed_tools.mode == AllowedToolsMode::Auto
+                }
+                _ => false,
+            };
+        let Some(answer) = ctx.answer.filter(|answer| {
+            self.inkling2 && matches!(answer, Format::JsonSchema(_)) && framed_choice
+        }) else {
+            output_grammar::refuse_answer_without_tool_grammar(ctx)?;
             return Ok(None);
         };
-        if !ctx.tools.is_empty()
-            && !matches!(
-                ctx.tool_choice,
-                ToolChoice::Value(ToolChoiceValue::Auto | ToolChoiceValue::None)
-            )
-        {
-            return Ok(None);
-        }
         let token = |id: u32| {
             Format::Token(TokenFormat {
                 token: TokenValue::Id(id.into()),
@@ -346,10 +349,10 @@ impl UnifiedParser for InklingUnifiedParser {
         let mut output = UnifiedParserOutput::default();
 
         match &mut self.mode {
-            InklingMode::Idle | InklingMode::Text => output.push_text(self.buffer.take().text),
+            InklingMode::Idle | InklingMode::Text => output.push_text(self.buffer.take()),
             InklingMode::MessageHeader { pending } => {
                 pending.append(self.buffer.take());
-                output.push_text(std::mem::take(pending).text);
+                output.push_text(std::mem::take(pending));
             }
             InklingMode::Reasoning => output.push_reasoning(self.buffer.take()),
             InklingMode::ToolJsonHeader
@@ -363,7 +366,7 @@ impl UnifiedParser for InklingUnifiedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         InklingUnifiedParser::reset(self)
     }
 }
@@ -615,7 +618,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(text) => Some(text.as_str()),
+                    UnifiedParserEvent::Text { text: piece, .. } => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -625,7 +628,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Reasoning(text) => Some(text.text.as_str()),
+                    UnifiedParserEvent::Reasoning(piece) => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -696,6 +699,7 @@ mod tests {
             text: text.to_string(),
             attributions: [TokenAttribution {
                 token_id,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -896,7 +900,7 @@ mod tests {
         parser.parse_chunk("plain ").unwrap();
         parser.parse_chunk("answer").unwrap();
 
-        assert_eq!(parser.reset(), "plain answer");
+        assert_eq!(parser.reset().text, "plain answer");
     }
 
     #[test]
@@ -1032,7 +1036,7 @@ mod tests {
         use xgrammar_structural_tag::tool::ToolChoiceValue;
 
         use crate::output_grammar::test_utils::outline;
-        use crate::output_grammar::{GrammarCoverage, OutputGrammarContext};
+        use crate::output_grammar::{GrammarCoverage, OutputGrammarContext, OutputGrammarError};
 
         let tools = test_tools();
         let answer = Format::json_schema(json!({"type": "object"}));
@@ -1047,28 +1051,42 @@ mod tests {
                 tool_strict_level: Default::default(),
                 parallel_tool_calls: true,
                 answer,
+                commentary: None,
             });
-            built.unwrap().map(|built| {
-                assert_eq!(built.coverage, GrammarCoverage::FromTokenZero);
-                outline(&built.format)
+            built.map(|built| {
+                built.map(|built| {
+                    assert_eq!(built.coverage, GrammarCoverage::FromTokenZero);
+                    outline(&built.format)
+                })
             })
         };
 
         let auto = ToolChoiceValue::Auto;
         assert_eq!(
-            grammar(test_inkling2_parser(), INKLING2_PROMPT, auto, None),
+            grammar(test_inkling2_parser(), INKLING2_PROMPT, auto, None).unwrap(),
             None
         );
-        // Only JSON answers are framed.
-        assert_eq!(
+        // Only JSON answers are framed; any other answer would exclude the
+        // calls `auto` allows, and the parser builds no tool-call grammar.
+        assert!(matches!(
             grammar(
                 test_inkling2_parser(),
                 INKLING2_PROMPT,
                 auto,
                 Some(&Format::regex("a+"))
             ),
-            None
-        );
+            Err(OutputGrammarError::UnsupportedRequest(_))
+        ));
+        // Nor can a forced call be composed with the answer.
+        assert!(matches!(
+            grammar(
+                test_inkling2_parser(),
+                INKLING2_PROMPT,
+                ToolChoiceValue::Required,
+                Some(&answer)
+            ),
+            Err(OutputGrammarError::UnsupportedRequest(_))
+        ));
         // Inkling leaves the answer constraint unframed.
         assert_eq!(
             grammar(
@@ -1076,7 +1094,8 @@ mod tests {
                 &[200010, 200001],
                 ToolChoiceValue::None,
                 Some(&answer)
-            ),
+            )
+            .unwrap(),
             None
         );
         // Tool calls never replace the JSON answer.
@@ -1093,7 +1112,36 @@ mod tests {
               json(object)
               token 200010
         "#]]
-        .assert_eq(&grammar(test_inkling2_parser(), INKLING2_PROMPT, auto, Some(&answer)).unwrap());
+        .assert_eq(
+            &grammar(test_inkling2_parser(), INKLING2_PROMPT, auto, Some(&answer))
+                .unwrap()
+                .unwrap(),
+        );
+        // `allowed_tools` in `auto` mode leaves calls optional like `auto`, so
+        // the answer is framed the same.
+        let framed = |tool_choice: &ToolChoice| {
+            let mut parser = test_inkling2_parser();
+            parser.initialize(INKLING2_PROMPT).unwrap();
+            parser
+                .build_output_grammar(&OutputGrammarContext {
+                    tools: &tools,
+                    tool_choice,
+                    tool_strict_level: Default::default(),
+                    parallel_tool_calls: true,
+                    answer: Some(&answer),
+                    commentary: None,
+                })
+                .unwrap()
+        };
+        let allowed_auto: ToolChoice = serde_json::from_value(json!({
+            "type": "allowed_tools",
+            "allowed_tools": {
+                "mode": "auto",
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            },
+        }))
+        .unwrap();
+        assert_eq!(framed(&allowed_auto), framed(&ToolChoice::auto()));
         // A continued text answer.
         expect![[r#"
             sequence
@@ -1107,6 +1155,7 @@ mod tests {
                 auto,
                 Some(&answer),
             )
+            .unwrap()
             .unwrap(),
         );
     }
@@ -1129,6 +1178,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: Some(&answer),
+            commentary: None,
         });
         assert!(matches!(
             result,

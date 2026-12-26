@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -9,11 +10,12 @@ from torch.testing._internal.two_tensor import TwoTensor
 
 from vllm.config import ParallelConfig
 from vllm.model_executor import parameter
+from vllm.model_executor.model_loader import weight_checksum
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
 )
-from vllm.v1.worker import gpu_worker
+from vllm.v1.worker import weight_checker as worker_weight_checker
 from vllm.v1.worker.gpu_worker import Worker
 
 pytestmark = pytest.mark.cpu_test
@@ -78,16 +80,235 @@ def test_tensor_subclass_inner_tensors_are_hashed_and_reset():
     )
 
 
-def test_dense_dp_replicas_get_distinct_key_prefixes(monkeypatch):
-    for name in ("get_tp_group", "get_pp_group", "get_pcp_group"):
-        monkeypatch.setattr(gpu_worker, name, lambda: SimpleNamespace(rank_in_group=0))
-    prefixes = []
-    for dp_rank in (0, 1):
-        worker = object.__new__(Worker)
-        worker.parallel_config = ParallelConfig(
-            data_parallel_size=2, data_parallel_rank=dp_rank
+def test_zero_weights_preserves_shared_parameters():
+    target, draft = nn.Linear(2, 2), nn.Linear(2, 2)
+    draft.weight = shared = target.weight
+    for p in (shared, target.bias, draft.bias):
+        nn.init.ones_(p)
+    address = shared.untyped_storage().data_ptr()
+
+    zero_weights(draft)
+    torch.testing.assert_close(target.weight, torch.zeros_like(shared))
+    torch.testing.assert_close(target.bias, torch.ones_like(target.bias))
+    draft_digests = compute_tensor_digests(draft)
+
+    zero_weights(target)
+    assert draft.weight is target.weight is shared
+    assert shared.untyped_storage().data_ptr() == address
+    assert compute_tensor_digests(draft) == draft_digests
+
+
+def _make_worker(
+    target: nn.Module,
+    draft: nn.Module | None = None,
+    *,
+    spec: str = "resident",
+    pp_size: int = 1,
+    draft_updates: bool = True,
+    parallel_config: ParallelConfig | None = None,
+) -> Worker:
+    worker = object.__new__(Worker)
+    worker.parallel_config = parallel_config or ParallelConfig(
+        pipeline_parallel_size=pp_size, nnodes=pp_size
+    )
+    worker.speculative_config = (
+        None
+        if spec == "none"
+        else SimpleNamespace(
+            draft_model_config=object(), prefill_context_kv_only=spec == "kv_only"
         )
+    )
+    worker.model_runner = SimpleNamespace(
+        get_model=lambda: target, get_draft_model=lambda: draft
+    )
+    worker.weight_transfer_engine = SimpleNamespace(
+        supports_draft_weight_update=draft_updates
+    )
+    worker.synchronize_device = lambda: None
+    return worker
+
+
+_RESIDENT = "resident speculative draft model"
+
+
+@pytest.mark.parametrize(
+    "model,reset,kwargs,expected",
+    [
+        ("target", True, {"spec": "none"}, None),
+        ("draft", False, {}, None),
+        ("both", True, {}, None),
+        ("draft", False, {"spec": "none"}, _RESIDENT),
+        ("both", True, {"spec": "kv_only"}, _RESIDENT),
+        ("draft", False, {"pp_size": 2}, None),
+        ("draft", True, {"pp_size": 2}, "pipeline parallelism"),
+        ("both", True, {"draft_updates": False}, "supports draft weight updates"),
+        ("draft", True, {"derived": True}, "derived weights"),
+    ],
+    ids=[
+        "target-always-ok",
+        "draft-checksum-ok",
+        "both-reset-ok",
+        "no-draft",
+        "kv-only-draft",
+        "pp-checksum-ok",
+        "pp-reset",
+        "no-draft-updates",
+        "derived-weights",
+    ],
+)
+def test_weight_checker_conflict(model, reset, kwargs, expected):
+    draft = nn.Linear(1, 1)
+    if kwargs.pop("derived", False):
+        draft.refresh_derived_weights = lambda: None
+    worker = _make_worker(nn.Linear(1, 1), draft, **kwargs)
+    conflict = worker.weight_checker_conflict(model, reset)
+    if expected is None:
+        assert conflict is None
+    else:
+        assert conflict is not None and expected in conflict
+
+
+def test_checksums_and_reset_select_models(monkeypatch):
+    group = SimpleNamespace(rank_in_group=0)
+    for name in ("get_tp_group", "get_pp_group", "get_pcp_group"):
+        monkeypatch.setattr(worker_weight_checker, name, lambda: group)
+    target, draft = nn.Linear(1, 1, bias=False), nn.Linear(1, 1, bias=False)
+    nn.init.ones_(target.weight)
+    nn.init.ones_(draft.weight)
+
+    keys = []
+    for dp_rank in (0, 1):
+        pc = ParallelConfig(data_parallel_size=2, data_parallel_rank=dp_rank)
         # Dense DP resets data_parallel_rank to 0 in each engine.
-        worker.parallel_config.reconfigure_for_independent_dp_rank()
-        prefixes.append(worker._weight_checksum_prefix())
-    assert prefixes == ["dp0:pp0:pcp0:tp0:", "dp1:pp0:pcp0:tp0:"]
+        pc.reconfigure_for_independent_dp_rank()
+        worker = _make_worker(target, draft, parallel_config=pc)
+        keys.append(sorted(worker.compute_weight_checksums("both")))
+    assert keys == [
+        [f"dp{r}:pp0:pcp0:tp0:weight", f"draft:dp{r}:pp0:pcp0:tp0:weight"]
+        for r in (0, 1)
+    ]
+
+    # A non-last PP stage holds no draft.
+    stage = _make_worker(target, None)
+    assert stage.compute_weight_checksums("both") == stage.compute_weight_checksums(
+        "target"
+    )
+
+    _make_worker(target, draft).reset_weights("draft")
+    assert draft.weight.eq(0).all() and target.weight.eq(1).all()
+
+
+_ACCEL_TYPE = (
+    accel.type
+    if torch.accelerator.is_available()
+    and (accel := torch.accelerator.current_accelerator()) is not None
+    else None
+)
+_ACCEL_COUNT = torch.accelerator.device_count() if _ACCEL_TYPE is not None else 0
+
+
+def _serial_digests(model: nn.Module) -> dict[str, str]:
+    expected = {}
+    for name, param in model.named_parameters():
+        parts = [(name, param)]
+        if isinstance(param, TwoTensor):
+            parts = [(f"{name}.{a}", getattr(param, a)) for a in ("a", "b")]
+        for key, t in parts:
+            data = t.detach().cpu().contiguous().view(-1).view(torch.uint8).numpy()
+            expected[key] = hashlib.sha256(data).hexdigest()
+    return expected
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            _ACCEL_TYPE or "cuda",
+            marks=pytest.mark.skipif(_ACCEL_TYPE is None, reason="no accelerator"),
+        ),
+    ],
+)
+def test_digests_match_serial_sha256_per_tensor(device, monkeypatch):
+    # An odd chunk size so tensors span several chunks and end in a partial one.
+    monkeypatch.setattr(weight_checksum, "_CHUNK_BYTES", 96)
+    model = _Model()
+    model.big = nn.Parameter(torch.randn(1000, dtype=torch.bfloat16))
+    # Many distinct contiguous parameters to stress threaded pinned copies.
+    model.many = nn.ParameterList(
+        nn.Parameter(torch.full((64, 2), float(i), dtype=torch.bfloat16))
+        for i in range(32)
+    )
+    model.sub = nn.Parameter(
+        TwoTensor(torch.ones(2, 2), torch.full((2, 2), 2.0)), requires_grad=False
+    )
+    model.empty = nn.Parameter(torch.empty((0, 4), dtype=torch.bfloat16))
+    model.to(device)
+    # Slice after .to(device) since cross-device copies make views contiguous.
+    model.noncontig = nn.Parameter(torch.arange(12.0, device=device).view(4, 3)[:, ::2])
+    assert not model.noncontig.is_contiguous()
+    expected = _serial_digests(model)
+    assert compute_tensor_digests(model) == expected
+    assert compute_tensor_digests(model) == expected
+
+
+@pytest.mark.skipif(_ACCEL_TYPE is None, reason="no accelerator")
+def test_accelerator_pinned_fallback_matches_serial(monkeypatch):
+    model = nn.Module()
+    model.w = nn.Parameter(torch.randn(512, dtype=torch.bfloat16, device=_ACCEL_TYPE))
+    expected = _serial_digests(model)
+
+    monkeypatch.setattr(weight_checksum, "is_pin_memory_available", lambda: False)
+    assert compute_tensor_digests(model) == expected
+
+    monkeypatch.setattr(weight_checksum, "is_pin_memory_available", lambda: True)
+    real_empty = torch.empty
+
+    def fail_pinned(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            raise RuntimeError("pinned memory unavailable")
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_pinned)
+    assert compute_tensor_digests(model) == expected
+
+
+@pytest.mark.skipif(_ACCEL_COUNT < 2, reason="requires >= 2 accelerators")
+def test_digests_multi_device_and_non_default_device(monkeypatch):
+    monkeypatch.setattr(weight_checksum, "_CHUNK_BYTES", 96)
+    dev0 = torch.device(f"{_ACCEL_TYPE}:0")
+    dev1 = torch.device(f"{_ACCEL_TYPE}:1")
+    model = nn.Module()
+    model.w0 = nn.Parameter(torch.randn(256, dtype=torch.bfloat16, device=dev0))
+    model.w1 = nn.Parameter(torch.ones(256, dtype=torch.bfloat16, device=dev1))
+    model.nc1 = nn.Parameter(torch.arange(12.0, device=dev1).view(4, 3)[:, ::2])
+    assert not model.nc1.is_contiguous()
+
+    synced: set[torch.device] = set()
+    bound: set[torch.device] = set()
+    real_sync = torch.accelerator.synchronize
+    real_set_dev = torch.accelerator.set_device_index
+
+    def track_sync(device_index=None):
+        if isinstance(device_index, torch.device):
+            synced.add(device_index)
+        return real_sync(device_index)
+
+    def track_set_dev(device_index):
+        if isinstance(device_index, torch.device):
+            bound.add(device_index)
+        return real_set_dev(device_index)
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", track_sync)
+    monkeypatch.setattr(torch.accelerator, "set_device_index", track_set_dev)
+
+    # Queue an unsynchronized write on dev1 while current device stays dev0.
+    torch.accelerator.set_device_index(dev0)
+    a = torch.randn(512, 512, device=dev1)
+    _ = a @ a
+    model.w1.data.add_(2.0)
+
+    got = compute_tensor_digests(model)
+    assert synced >= {dev0, dev1}
+    assert dev1 in bound
+    assert got == _serial_digests(model)

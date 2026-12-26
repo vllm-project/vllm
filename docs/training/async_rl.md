@@ -79,11 +79,13 @@ A typical async RL loop with weight syncing looks like this:
 4. Resume generation -- in-flight requests continue with the new weights
 5. Repeat
 
+A trainer-side weight transfer engine runs steps 2 to 4 inside `send_weights()`, pausing with the init info's `pause_mode` (default `"keep"`). Don't wrap it in your own pause: `send_weights()` resumes generation when it returns.
+
 The key insight is that requests paused with `mode="keep"` will produce tokens from the **old** weights before the pause and tokens from the **new** weights after resume. The `clear_cache` parameter controls whether the KV cache is invalidated during the pause. When `clear_cache=True`, previously cached key-value entries are discarded, so all tokens generated after resume will be computed entirely with the new weights. When `clear_cache=False`, existing KV cache entries are retained, meaning some tokens in context may still reflect the old weights (stale KV cache).
 
 ## Weight Versions in Outputs
 
-To tell which tokens came from which weights, set a weight-version label while generation is paused, after the new weights are loaded: pass `weight_version` to `finish_weight_update`, or call `update_weight_version` (`POST /update_weight_version` over HTTP). Labels are strings you choose, such as the trainer step; vLLM doesn't order or check them.
+To tell which tokens came from which weights, set a weight-version label while generation is paused, after the new weights are loaded: pass `weight_version` to `finish_weight_update`, or call `update_weight_version` (`POST /update_weight_version` over HTTP). With a trainer-side engine, bind it to the client's `finish_weight_update` before `send_weights()`, as [Weight Checker](weight_updates/weight_checker.md) does for `baseline`. Labels are strings you choose, such as the trainer step; vLLM doesn't order or check them.
 
 The final output of every sequence then carries `weight_versions`, one span per label over its output-token indexes. A request paused with `mode="keep"` across one update gets two spans:
 
