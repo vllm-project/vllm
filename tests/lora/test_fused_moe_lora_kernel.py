@@ -2351,3 +2351,240 @@ def test_moe_lora_default_config_block_size_m_matches(num_tokens):
     # Above the two-kernel threshold, BLOCK_SIZE_M follows the tokens per
     # (lora, expert) bucket: 2 * 8192 * 4 // (128 * 4) = 128, capped at 64.
     assert block_size_m == {64 if num_tokens == 8192 else 16}
+
+
+def test_moe_lora_config_batch_invariant_across_batch_sizes(monkeypatch):
+    """MoE-LoRA config selection under BI must be independent of batch size M."""
+    from vllm import envs
+    from vllm.lora.layers.utils import try_get_optimal_moe_lora_config
+    from vllm.lora.ops.triton_ops import utils
+
+    # Prime the non-BI cache first to verify BI toggling does not serve stale entries.
+    utils._fused_moe_lora_two_kernel_config.cache_clear()
+    try_get_optimal_moe_lora_config(
+        "fused_moe_lora_w2_shrink",
+        num_experts=128,
+        hidden_size=2048,
+        moe_intermediate_size=768,
+        rank=32,
+        top_k=8,
+        dtype=None,
+        M=1,
+        num_slices=1,
+        max_loras=1,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+
+    batch_sizes = (1, 2, 4, 16, 64, 256, 257, 512, 1024, 8192)
+    shapes = [
+        (128, 2048, 768, 8, 1),
+        (128, 6144, 768, 4, 4),
+    ]
+    for num_experts, hidden_size, moe_intermediate_size, top_k, max_loras in shapes:
+        configs_by_op = {}
+        for kind, num_slices in (
+            ("w13_shrink", 2),
+            ("w13_expand", 2),
+            ("w2_shrink", 1),
+            ("w2_expand", 1),
+        ):
+            op_type = f"fused_moe_lora_{kind}"
+            configs = [
+                try_get_optimal_moe_lora_config(
+                    op_type,
+                    num_experts=num_experts,
+                    hidden_size=hidden_size,
+                    moe_intermediate_size=moe_intermediate_size,
+                    rank=32,
+                    top_k=top_k,
+                    dtype=None,
+                    M=m,
+                    num_slices=num_slices,
+                    max_loras=max_loras,
+                )
+                for m in batch_sizes
+            ]
+            assert all(cfg == configs[0] for cfg in configs), (
+                f"{op_type} config varied across M={batch_sizes}: {configs}"
+            )
+            assert configs[0]["SPLIT_K"] == 1
+            configs_by_op[kind] = configs[0]
+
+        assert len({cfg["BLOCK_SIZE_M"] for cfg in configs_by_op.values()}) == 1
+
+
+@pytest.mark.parametrize("op_prefix", ["w13", "w2"])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("device", DEVICES)
+def test_fused_moe_lora_batch_invariant_selected_config(
+    monkeypatch, op_prefix, dtype, device
+):
+    """MoE-LoRA execution using selected configs must be bitwise BI across M."""
+    from vllm import envs
+    from vllm.lora.layers.utils import try_get_optimal_moe_lora_config
+    from vllm.lora.ops.triton_ops.utils import _normalize_lora_config_keys
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    torch.set_default_device(device)
+    set_random_seed(0)
+
+    num_experts, top_k, hidden, moe_inter, rank, max_loras = 128, 8, 2048, 768, 32, 1
+    is_w13 = op_prefix == "w13"
+    num_slices = 2 if is_w13 else 1
+    mul_routed_weight = not is_w13
+    in_dim = hidden if is_w13 else moe_inter
+    out_slice_dim = moe_inter if is_w13 else hidden
+
+    batches = (1, 2, 4, 256, 257, 300)
+    max_m = max(batches)
+    topk_ids_full = torch.stack(
+        [torch.randperm(num_experts)[:top_k] for _ in range(max_m)]
+    ).to(torch.int32)
+    topk_weights_full = torch.rand((max_m, top_k), dtype=torch.float32)
+    topk_weights_full = topk_weights_full / topk_weights_full.sum(dim=1, keepdim=True)
+    token_lora_full = torch.zeros(max_m, dtype=torch.int32)
+    lora_ids = torch.tensor([0, -1], dtype=torch.int32)
+    adapter_enabled = torch.ones(max_loras + 1, dtype=torch.int32)
+    num_active_loras = torch.tensor([1], dtype=torch.int32, device="cpu")
+
+    if is_w13:
+        x_full = torch.randn((max_m, in_dim), dtype=dtype) * 0.1
+        # Large cancelling terms expose non-deterministic SPLIT_K atomic_add.
+        x_full[:, 0] = 2**-13
+        x_full[:, 64] = 16384.0
+        x_full[:, 96] = -16384.0
+    else:
+        x_full = torch.randn((max_m, top_k, in_dim), dtype=dtype) * 0.1
+        x_full[:, :, 0] = 2**-13
+        x_full[:, :, 64] = 16384.0
+        x_full[:, :, 96] = -16384.0
+
+    lora_a = [
+        torch.ones((max_loras, num_experts, rank, in_dim), dtype=dtype) * 0.5
+        for _ in range(num_slices)
+    ]
+    lora_b = [
+        torch.randn((max_loras, num_experts, out_slice_dim, rank), dtype=dtype) * 0.1
+        for _ in range(num_slices)
+    ]
+    residual_full = (
+        torch.randn((max_m, top_k, num_slices * out_slice_dim), dtype=dtype) * 0.1
+    )
+
+    ref_out = None
+    ref_cfgs = None
+    for m in batches:
+        shrink_cfg = _normalize_lora_config_keys(
+            try_get_optimal_moe_lora_config(
+                f"fused_moe_lora_{op_prefix}_shrink",
+                num_experts=num_experts,
+                hidden_size=hidden,
+                moe_intermediate_size=moe_inter,
+                rank=rank,
+                top_k=top_k,
+                dtype=None,
+                M=m,
+                num_slices=num_slices,
+                max_loras=max_loras,
+            )
+        )
+        expand_cfg = _normalize_lora_config_keys(
+            try_get_optimal_moe_lora_config(
+                f"fused_moe_lora_{op_prefix}_expand",
+                num_experts=num_experts,
+                hidden_size=hidden,
+                moe_intermediate_size=moe_inter,
+                rank=rank,
+                top_k=top_k,
+                dtype=None,
+                M=m,
+                num_slices=num_slices,
+                max_loras=max_loras,
+            )
+        )
+        assert shrink_cfg.get("SPLIT_K", 1) == 1
+        if ref_cfgs is None:
+            ref_cfgs = (shrink_cfg, expand_cfg)
+        else:
+            assert (shrink_cfg, expand_cfg) == ref_cfgs
+
+        bm = int(shrink_cfg["BLOCK_SIZE_M"])
+        topk_ids = topk_ids_full[:m].contiguous()
+        topk_weights = topk_weights_full[:m].contiguous()
+        token_lora = token_lora_full[:m].contiguous()
+        x = x_full[:m].contiguous() if is_w13 else x_full[:m].reshape(m * top_k, in_dim)
+        out = residual_full[:m].clone()
+
+        naive = m * top_k * 8 <= num_experts * max_loras
+        if naive:
+            sorted_token_ids = None
+            expert_ids = topk_ids.reshape(-1)
+            num_tokens_post_padded = None
+        else:
+            max_num_tokens_padded = round_up(
+                topk_ids.numel() + num_experts * (bm - 1), bm
+            )
+            max_num_m_blocks = CEILDIV(max_num_tokens_padded, bm)
+            sorted_token_ids = torch.empty(
+                (max_loras * max_num_tokens_padded,), dtype=torch.int32
+            )
+            expert_ids = torch.empty((max_loras * max_num_m_blocks,), dtype=torch.int32)
+            num_tokens_post_padded = torch.empty((max_loras,), dtype=torch.int32)
+            ops.moe_lora_align_block_size(
+                topk_ids,
+                token_lora,
+                num_experts,
+                bm,
+                max_loras,
+                max_num_tokens_padded,
+                max_num_m_blocks,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                adapter_enabled,
+                lora_ids,
+                None,
+            )
+            sorted_token_ids = sorted_token_ids.view(max_loras, -1)
+            expert_ids = expert_ids.view(max_loras, -1)
+
+        fused_moe_lora(
+            out,
+            x,
+            lora_a,
+            lora_b,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            token_lora,
+            rank,
+            top_k,
+            lora_ids,
+            num_active_loras,
+            adapter_enabled,
+            shrink_cfg["BLOCK_SIZE_M"],
+            shrink_cfg["BLOCK_SIZE_N"],
+            shrink_cfg["BLOCK_SIZE_K"],
+            shrink_cfg["GROUP_SIZE_M"],
+            shrink_cfg.get("NUM_WARPS", 4),
+            shrink_cfg.get("NUM_STAGES", 3),
+            shrink_cfg.get("SPLIT_K", 1),
+            expand_cfg["BLOCK_SIZE_M"],
+            expand_cfg["BLOCK_SIZE_N"],
+            expand_cfg["BLOCK_SIZE_K"],
+            expand_cfg["GROUP_SIZE_M"],
+            expand_cfg.get("NUM_WARPS", 4),
+            expand_cfg.get("NUM_STAGES", 3),
+            expand_cfg.get("SPLIT_K", 1),
+            mul_routed_weight=mul_routed_weight,
+            add_inputs=True,
+        )
+        if ref_out is None:
+            ref_out = out[0].clone()
+        else:
+            torch.testing.assert_close(out[0], ref_out, atol=0, rtol=0)
+            assert torch.equal(out[0].view(torch.int16), ref_out.view(torch.int16))
