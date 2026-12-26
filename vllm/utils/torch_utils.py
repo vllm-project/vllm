@@ -961,9 +961,10 @@ def weak_ref_tensor(tensor: Any) -> Any:
     """Create a weak reference to a tensor.
     The new tensor will share the same data as the original tensor,
     but will not keep the original tensor alive.
-    This ignores 0-size tensors as those don't allocate any memory.
+    This ignores 0-size tensors as those don't allocate any memory, and
+    tensors that are not on CUDA, which have no weak-ref kernel.
     """
-    if isinstance(tensor, torch.Tensor) and tensor.numel() > 0:
+    if isinstance(tensor, torch.Tensor) and tensor.numel() > 0 and tensor.is_cuda:
         return torch.ops._C.weak_ref_tensor(tensor)
     else:
         return tensor
