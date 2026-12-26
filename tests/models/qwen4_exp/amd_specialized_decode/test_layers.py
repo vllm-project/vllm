@@ -50,7 +50,7 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L  # noq
 
 CAPTURE_WIDTHS = [1, 5, 8, 16, 48]
 # 3-layer worst-row rel L2 vs exact f64; measured on MI355X at widths 1-48:
-# TP2 <=5.6e-2, TP1 <=5.5e-2
+# <=5.6e-2 at TP1 and TP2
 T2_EXACT_RTOL = 7e-2
 T2_TWO_SIDED_SLACK = 1.05  # mono error <= 1.05x stock error vs exact f64
 T2_GRAPH_RTOL = 2e-3  # measured ~9e-4 (within 1 bf16 ulp across 3 layers)
@@ -547,6 +547,10 @@ def _dequant_moe_weights(ex) -> tuple[torch.Tensor, torch.Tensor]:
     return ref.dequant_mx(w13_u, w13s_u), ref.dequant_mx(w2_u, w2s_u)
 
 
+# Weights this copies (norm weights, A_log, dt_bias) require grad. Without no_grad
+# the output's graph keeps the dequantized experts alive, and ref.gated_delta_net's
+# in-place state writes make reference cycles that are never freed.
+@torch.no_grad()
 def _ref_model_f64(
     model,
     input_ids: torch.Tensor,
