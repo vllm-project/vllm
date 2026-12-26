@@ -905,4 +905,8 @@ def _warmup_kernels(
     model_runner.kv_connector.set_disabled(False)
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.zero_block_ids([0])
+    # No later step will post the receives needed to finish the last rank's broadcasts.
+    if not model_runner.is_last_pp_rank:
+        assert model_runner.pp_handler is not None
+        model_runner.pp_handler.flush_deferred_recvs()
     torch.accelerator.synchronize()
