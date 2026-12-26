@@ -1188,7 +1188,16 @@ class SiglipEmbeddingModel(
             return None
 
         vision_config = self.config.vision_config
-        num_input_tokens = (vision_config.image_size // vision_config.patch_size) ** 2
+        image_size = getattr(vision_config, "image_size", None)
+        patch_size = getattr(vision_config, "patch_size", None)
+        if (
+            not isinstance(image_size, int)
+            or not isinstance(patch_size, int)
+            or image_size <= 0
+            or patch_size <= 0
+        ):
+            return None
+        num_input_tokens = (image_size // patch_size) ** 2
         if (
             isinstance(self.vision_model, SiglipVisionTransformer)
             and self.vision_model.use_head
@@ -1257,8 +1266,7 @@ class SiglipEmbeddingModel(
         vllm_config: VllmConfig,
     ) -> tuple[int, int]:
         counts = self._encoder_cudagraph_token_counts()
-        assert counts is not None
-        _, output_tokens = counts
+        output_tokens = counts[1] if counts is not None else 1
         max_budget = min(
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.model_config.max_model_len,

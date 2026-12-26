@@ -246,7 +246,7 @@ def test_siglip_encoder_cudagraph_manager(
     assert model.get_encoder_cudagraph_config().modalities == ["image"]
 
     # Non-SiglipVisionTransformer (e.g. NaFlex subclass or StageMissingLayer)
-    # must disable CUDA graph capture.
+    # must disable CUDA graph capture cleanly even through manager init.
     orig_vision = model.vision_model
     model.vision_model = StageMissingLayer("vision")
     try:
@@ -258,6 +258,78 @@ def test_siglip_encoder_cudagraph_manager(
     with gpu_sync_allowed():
         model.vision_model.post_layernorm.to("cpu")  # type: ignore[union-attr]
     assert model.get_encoder_cudagraph_config().modalities == []
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+def test_siglip2_naflex_disables_encoder_cudagraph(dist_init, tmp_path):
+    """Verify Siglip2EmbeddingModel (NaFlex subclass without fixed image_size)
+    cleanly disables encoder CUDA graphs through EncoderCudaGraphManager."""
+    from vllm.config import CompilationConfig, ModelConfig, VllmConfig
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.model_executor.models.siglip2 import Siglip2EmbeddingModel
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    cfg_dir = tmp_path / "siglip2_naflex_tiny"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "siglip2",
+                "architectures": ["Siglip2Model"],
+                "text_config": {
+                    "model_type": "siglip2_text_model",
+                    "vocab_size": 32000,
+                    "hidden_size": 128,
+                    "projection_size": 128,
+                    "intermediate_size": 256,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 4,
+                    "max_position_embeddings": 64,
+                },
+                "vision_config": {
+                    "model_type": "siglip2_vision_model",
+                    "hidden_size": 128,
+                    "intermediate_size": 256,
+                    "num_attention_heads": 4,
+                    "num_hidden_layers": 1,
+                    "patch_size": 16,
+                    "num_channels": 3,
+                    "num_patches": 64,
+                },
+            }
+        )
+    )
+    device = torch.device(current_platform.device_type, 0)
+    dtype = torch.bfloat16
+    model_cfg = ModelConfig(
+        str(cfg_dir),
+        runner="pooling",
+        dtype="bfloat16",
+        max_model_len=64,
+        skip_tokenizer_init=True,
+    )
+    assert model_cfg.multimodal_config is not None
+    model_cfg.multimodal_config.mm_device_do_normalize = False
+    vllm_cfg = VllmConfig(
+        model_config=model_cfg,
+        compilation_config=CompilationConfig(cudagraph_mm_encoder=True),
+    )
+    with set_default_torch_dtype(dtype):
+        model = initialize_model(vllm_cfg)
+        assert isinstance(model, Siglip2EmbeddingModel)
+        model = model.to(device).eval()
+
+    mgr = EncoderCudaGraphManager(
+        vllm_config=vllm_cfg, device=device, dtype=dtype, model=model
+    )
+    assert mgr.config.modalities == []
+    with graph_capture(device=device):
+        mgr.capture(graph_pool=current_platform.graph_pool_handle())
+    assert not mgr.is_captured()
 
 
 @pytest.mark.skipif(
