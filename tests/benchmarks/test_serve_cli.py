@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import subprocess
 import tempfile
 import time
@@ -193,6 +194,49 @@ def test_bench_serve_insecure(ssl_server):
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
     # Probes use their own session, which must also honor --insecure.
     assert "Probe requests completed" in result.stdout
+
+
+@pytest.mark.benchmark
+def test_bench_serve_custom_image_output_len_from_rows(server, tmp_path):
+    rows = tmp_path / "rows.jsonl"
+    row = {"content": [{"type": "text", "text": "Hi"}], "output_tokens": 3}
+    rows.write_text(f"{json.dumps(row)}\n" * 2)
+    command = [
+        "vllm",
+        "bench",
+        "serve",
+        "--model",
+        MODEL_NAME,
+        "--host",
+        server.host,
+        "--port",
+        str(server.port),
+        "--endpoint",
+        "/v1/chat/completions",
+        "--backend",
+        "openai-chat",
+        "--dataset-name",
+        "custom_image",
+        "--dataset-path",
+        str(rows),
+        "--num-prompts",
+        "2",
+        "--custom-output-len",
+        "-1",
+        "--ignore-eos",
+        "--save-result",
+        "--result-dir",
+        str(tmp_path),
+        "--result-filename",
+        "result.json",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    print(result.stdout)
+    print(result.stderr)
+
+    assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
+    metrics = json.loads((tmp_path / "result.json").read_text())
+    assert (metrics["completed"], metrics["total_output_tokens"]) == (2, 6)
 
 
 @pytest.mark.benchmark
