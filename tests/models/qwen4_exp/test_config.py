@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 import torch
@@ -13,6 +14,7 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm.config import CacheConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
@@ -23,6 +25,7 @@ from vllm.model_executor.models.config import (
 from vllm.models.qwen4_exp.amd.model_state import (
     Qwen4ExpModelState as AmdQwen4ExpModelState,
 )
+from vllm.models.qwen4_exp.common.hc_aux import Qwen4ExpAuxHiddenStateMixin
 from vllm.models.qwen4_exp.common.hyperconnection import resolve_aux_hidden_state_source
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
@@ -32,7 +35,7 @@ from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
-from ...utils import spawn_new_process_for_each_test
+from ...utils import init_test_distributed_environment, spawn_new_process_for_each_test
 
 
 def _text_config(**kwargs) -> Qwen4ExpTextConfig:
@@ -119,6 +122,40 @@ def test_qwen4_training_extraction_source(
     else:
         with pytest.raises(ValueError, match="aux_hidden_state"):
             resolve_aux_hidden_state_source(spec)
+
+
+def _check_aux_pp_boundary(rank: int, rendezvous: str) -> None:
+    init_test_distributed_environment(1, 2, rank, rendezvous, local_rank=rank)
+    try:
+        # The split at layer 2 is the output of layer 1 for hc_mean, but
+        # the attention input of layer 2 for hc_mix.
+        for source, num_sent in (("hc_mean", 2), ("hc_mix", 1)):
+
+            class Decoder(Qwen4ExpAuxHiddenStateMixin):
+                start_layer = rank * 2
+                end_layer = start_layer + 2
+                _aux_hidden_state_source = source
+
+            decoder = Decoder()
+            decoder._set_aux_hidden_state_layers((1, 2))
+            keys = tuple(f"aux_hidden_states_{i}" for i in range(num_sent))
+            received, sent = decoder.aux_hidden_state_slot_keys()
+            if rank == 0:
+                assert (received, sent) == ((), keys)
+                states = [torch.full((3, 4), i) for i in range(num_sent)]
+                packed = decoder._pack_hc_aux_for_pp(states, 3, False)
+                assert tuple(packed) == keys
+                for i, key in enumerate(keys):
+                    torch.testing.assert_close(packed[key], states[i])
+            else:
+                assert (received, sent) == (keys, ())
+    finally:
+        cleanup_dist_env_and_memory(shutdown_ray=False)
+
+
+def test_qwen4_exp_aux_pp_boundary() -> None:
+    """Both ranks must agree on the slots crossing the pipeline split."""
+    torch.multiprocessing.spawn(_check_aux_pp_boundary, args=(uuid4().hex,), nprocs=2)
 
 
 def test_moe_sp_rejects_pipeline_parallel() -> None:
