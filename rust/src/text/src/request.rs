@@ -141,6 +141,8 @@ pub struct SamplingParams {
     /// addition to the sampled/scored token. Mutually exclusive with
     /// `logprobs` in practice.
     pub logprob_token_ids: Option<Vec<u32>>,
+    /// Force these decode tokens while scoring them under the model distribution.
+    pub trace_decode_token_ids: Option<Vec<u32>>,
     /// Parameters for configuring structured outputs (guided decoding).
     pub structured_outputs: Option<StructuredOutputsParams>,
     /// If true, bypass reads from the prefix cache for this request (the prompt
@@ -196,6 +198,7 @@ impl Default for SamplingParams {
             skip_reading_prefix_cache: None,
             routed_experts_prompt_start: None,
             vllm_xargs: None,
+            trace_decode_token_ids: None,
             stream_interval: None,
         }
     }

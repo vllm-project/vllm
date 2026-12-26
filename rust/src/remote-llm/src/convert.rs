@@ -19,6 +19,11 @@ pub(crate) fn to_grpc_request(
     request: GenerateRequest,
 ) -> Result<pb::GenerateRequest, LlmError> {
     let sampling_params = request.sampling_params;
+    if sampling_params.trace_decode_token_ids.is_some() {
+        return Err(LlmError::Unsupported {
+            field: "trace_decode_token_ids",
+        });
+    }
     let (stop_strings, skip_special_tokens) = request
         .stop_strings
         .map(|stop| (stop.strings, stop.skip_special_tokens))

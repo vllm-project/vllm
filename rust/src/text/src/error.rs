@@ -164,6 +164,7 @@ impl Error {
                 LlmError::PromptLogprobsUnsupported { parameter } => {
                     ErrorKind::invalid_param(parameter)
                 }
+                LlmError::TraceReplayDisabled => ErrorKind::invalid_param("trace_decode_token_ids"),
                 LlmError::Unsupported { field } => ErrorKind::invalid_param(field),
                 LlmError::MmEmbedsExceedEncoderCache { .. }
                 | LlmError::InvalidMultimodalInput { .. }
