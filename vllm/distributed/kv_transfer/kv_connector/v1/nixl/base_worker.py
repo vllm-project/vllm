@@ -333,6 +333,15 @@ class NixlBaseConnectorWorker:
             # belong. Others land as the remote stores them, `ratio` to a
             # contiguous block of ours, and are reordered after the transfer.
             ratio = view_block_size_ratio(views, remote_views)
+            if isinstance(spec, AttentionSpec) and ratio != topo.block_size_ratio(
+                nixl_agent_meta.block_size
+            ):
+                # Blocks of every cache group are paired at the engines' ratio.
+                raise NotImplementedError(
+                    f"The KV blocks of {name!r} scale differently between P and D "
+                    "than those of other layers. Use the same tensor parallel "
+                    "size and block size on P and D."
+                )
             block_len = self.block_len_per_layer[local] // ratio
             layout = nixl_agent_meta.kv_cache_layout
             if ratio != 1 or layout != self.transfer_kv_cache_layout:
