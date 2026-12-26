@@ -96,6 +96,7 @@ steps:
 
 - label: ":nvidia: (H100) MiniMax Reduce RMS Kernels"
   key: kernels-minimax-reduce-rms-test-2-gpus
+  gpu_memory_gib: 2
   automatic_shard: true
   timeout_in_minutes: 20
   num_devices: 2
@@ -135,6 +136,7 @@ steps:
 
 - label: ":nvidia: (H100) DeepSeek V4 Kernels"
   key: deepseek-v4-kernel-test-h100
+  gpu_memory_gib: 12
   automatic_shard: true
   timeout_in_minutes: 30
   device: h100
@@ -197,6 +199,7 @@ steps:
 
 - label: ":nvidia: (H100) BF16x3 Router GEMM Kernels"
   key: kernels-bf16x3-router-gemm-h100
+  gpu_memory_gib: 4
   automatic_shard: true
   timeout_in_minutes: 20
   device: h100
@@ -240,6 +243,7 @@ steps:
 
 - label: ":nvidia: (B200) DeepSeek V4 Kernels"
   key: deepseek-v4-kernel-test-b200
+  gpu_memory_gib: 8
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
@@ -310,6 +314,7 @@ steps:
 # ptxas override.
 - label: ":nvidia: (B200) mHC Kernels"
   key: kernels-mhc-test-b200
+  gpu_memory_gib: 4
   automatic_shard: true
   timeout_in_minutes: 25
   device: b200-k8s
@@ -339,6 +344,7 @@ steps:
 
 - label: ":nvidia: (B200) FLA Ops Kernels"
   key: kernels-fla-ops-test-b200
+  gpu_memory_gib: 26
   automatic_shard: true
   timeout_in_minutes: 25
   device: b200-k8s
@@ -384,6 +390,7 @@ steps:
 
 - label: ":nvidia: (B200) MiniMax M3 MegaMoE"
   key: minimax-m3-mega-moe-test-b200
+  gpu_memory_gib: 5
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
@@ -430,6 +437,7 @@ steps:
 
 - label: ":nvidia: (B200) MiniMax-M3 Model Tests"
   key: minimax-m3-model-tests-b200
+  gpu_memory_gib: 20
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
@@ -466,6 +474,7 @@ steps:
 # CuTeDSL Kernels (B200)).
 - label: ":nvidia: (B200) Miscellaneous Kernels"
   key: kernels-root-misc-test-b200
+  gpu_memory_gib: 24
   automatic_shard: true
   timeout_in_minutes: 30
   device: b200-k8s
@@ -646,6 +655,7 @@ steps:
 
 - label: ":nvidia: (H100) MLA Kernel Test"
   key: kernels-flashmla-test-h100
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 25
   device: h100
@@ -876,6 +886,7 @@ steps:
 
 - label: ":nvidia: (H100) DeepGEMM Kernels"
   key: kernels-deepgemm-test-h100
+  gpu_memory_gib: 19
   automatic_shard: true
   timeout_in_minutes: 35
   device: h100
@@ -949,6 +960,7 @@ steps:
 
 - label: ":nvidia: (B200) MiniMax-M3 Attention Kernels"
   key: kernels-minimax-m3-attention-b200
+  gpu_memory_gib: 8
   automatic_shard: true
   timeout_in_minutes: 30
   working_dir: "/vllm-workspace/"
@@ -1004,6 +1016,7 @@ steps:
 
 - label: ":nvidia: (B200) Kernels"
   key: kernels-b200
+  gpu_memory_gib: 48
   automatic_shard: true
   timeout_in_minutes: 30
   working_dir: "/vllm-workspace/"
@@ -1196,6 +1209,7 @@ steps:
 
 - label: ":nvidia: (B200) Gate Linear CuTeDSL Kernels"
   key: kernels-gate-linear-cutedsl-b200
+  gpu_memory_gib: 4
   automatic_shard: true
   timeout_in_minutes: 15
   working_dir: "/vllm-workspace/"
@@ -1324,6 +1338,7 @@ steps:
 # (fails with NVMLError_NoPermission on MIG); the other 6 files fit on 35GB MIG.
 - label: ":nvidia: (H100) [Nightly] FP8 MoE Kernels (Large Cutlass & OAI Triton)"
   key: kernels-fp8-moe-test-1xh100
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 30
   device: h100
@@ -1354,6 +1369,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] DeepEP FP8 MoE Kernels"
   key: kernels-fp8-moe-test-2xh100
+  gpu_memory_gib: 10
   automatic_shard: true
   timeout_in_minutes: 45
   device: h100
@@ -1386,6 +1402,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] FP4 MoE Kernels"
   key: kernels-fp4-moe-test-b200
+  gpu_memory_gib: 28
   automatic_shard: true
   timeout_in_minutes: 25
   device: b200-k8s
@@ -1476,6 +1493,7 @@ steps:
 
 - label: ":nvidia: (H100) FusedMoE Layer Kernels (2 GPUs)"
   key: kernels-fusedmoe-layer-test-2-h100s
+  gpu_memory_gib: 13
   automatic_shard: true
   timeout_in_minutes: 40
   device: h100
@@ -1541,6 +1559,7 @@ steps:
 
 - label: ":nvidia: (B200) FusedMoE Layer Kernels"
   key: kernels-fusedmoe-layer-test-2-b200s
+  gpu_memory_gib: 16
   automatic_shard: true
   timeout_in_minutes: 45
   device: b200-k8s

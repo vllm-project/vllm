@@ -137,6 +137,7 @@ steps:
 - label: ":nvidia: (B200) [Nightly] Weight Reload Refit Extra Cases"
   device: b200-k8s
   key: weight-reload-refit-nightly
+  gpu_memory_gib: 12
   automatic_shard: true
   optional: true
   timeout_in_minutes: 45
@@ -181,6 +182,7 @@ steps:
   device: b200-k8s
   num_devices: 2
   key: weight-reload-refit-2gpu
+  gpu_memory_gib: 44
   automatic_shard: true
   optional: true
   timeout_in_minutes: 45
