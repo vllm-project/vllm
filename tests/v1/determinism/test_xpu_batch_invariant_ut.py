@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""XPU-only batch-invariance tests for norm, collectives, and sampler behavior."""
+"""XPU-only batch-invariance tests for matmul, norm, collectives, and samplers."""
 
 import pytest
 import torch
@@ -191,3 +191,35 @@ def test_collectives_preserve_rank_order_and_partition(monkeypatch, operation, r
         actual = communicator.reduce_scatterv(inputs[rank], dim=0, sizes=sizes)
         expected = expected.split(sizes)[rank]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_descriptor_matmul_fp32_no_tf32_truncation(monkeypatch):
+    """Verify XPU descriptor matmul preserves IEEE FP32 precision."""
+    from vllm.model_executor.determinism.batch_invariant import (
+        init_batch_invariance,
+        matmul_descriptor_persistent,
+        mm_batch_invariant,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    init_batch_invariance()
+
+    device = torch.device("xpu")
+    pos = torch.arange(0, 32768, device=device, dtype=torch.float32)
+
+    # K=32 matches FP32 BLOCK_SIZE_K and satisfies descriptor stride alignment.
+    a_pos = torch.zeros((1, 32), device=device, dtype=torch.float32)
+    a_pos[0, 0] = 1.0
+    b_pos = torch.zeros((32, 32768), device=device, dtype=torch.float32)
+    b_pos[0] = pos
+    assert torch.equal(matmul_descriptor_persistent(a_pos, b_pos).view(-1), pos)
+    assert torch.equal(mm_batch_invariant(a_pos, b_pos).view(-1), pos)
+
+    torch.manual_seed(0)
+    x = torch.randn((64, 4096), device=device, dtype=torch.float32)
+    w = torch.randn((4096, 128), device=device, dtype=torch.float32) * (4096**-0.5)
+    ref = (x.cpu() @ w.cpu()).to(device)
+    torch.testing.assert_close(
+        matmul_descriptor_persistent(x, w), ref, rtol=1e-4, atol=1e-4
+    )
+    torch.testing.assert_close(mm_batch_invariant(x, w), ref, rtol=1e-4, atol=1e-4)
