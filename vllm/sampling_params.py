@@ -459,6 +459,14 @@ class SamplingParams(
     already-returned prefix to avoid duplicating routing for prompt tokens
     covered by earlier turns. Default 0 returns routing for all prompt
     tokens."""
+    aux_output_start: int | None = None
+    """First absolute token position to list from the auxiliary object store.
+    Overrides `routed_experts_prompt_start`. Rows before it are still stored
+    unless `aux_output_end` is set."""
+    aux_output_end: int | None = None
+    """Store only the auxiliary rows of `[aux_output_start or 0,
+    aux_output_end)`, in objects private to this request. `None` stores every
+    row and 0 stores none."""
     trace_decode_token_ids: list[int] | None = None
     """If provided, forces the engine to emit this predetermined sequence of
     token IDs during decoding instead of sampling randomly. Real logprobs are
@@ -501,6 +509,8 @@ class SamplingParams(
         repetition_detection: RepetitionDetectionParams | None = None,
         logprob_token_ids: list[int] | None = None,
         routed_experts_prompt_start: int = 0,
+        aux_output_start: int | None = None,
+        aux_output_end: int | None = None,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
     ) -> "SamplingParams":
@@ -569,6 +579,8 @@ class SamplingParams(
             skip_clone=skip_clone,
             repetition_detection=repetition_detection,
             routed_experts_prompt_start=routed_experts_prompt_start,
+            aux_output_start=aux_output_start,
+            aux_output_end=aux_output_end,
             trace_decode_token_ids=trace_decode_token_ids,
         )
 
@@ -676,6 +688,20 @@ class SamplingParams(
 
     def _verify_args(self) -> None:
         _verify_num_sequences(self.n, "n")
+        for name in ("aux_output_start", "aux_output_end"):
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value < 0):
+                raise VLLMValidationError(
+                    f"{name} must be a nonnegative integer or None",
+                    parameter=name,
+                )
+        if self.aux_output_end not in (None, 0) and self.aux_output_end < (
+            self.aux_output_start or 0
+        ):
+            raise VLLMValidationError(
+                "aux_output_end must be zero or at least aux_output_start",
+                parameter="aux_output_end",
+            )
         if self.extra_args:
             self._verify_extra_args()
         if not -2.0 <= self.presence_penalty <= 2.0:

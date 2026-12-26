@@ -13,10 +13,14 @@ import regex as re
 import torch
 from safetensors.numpy import save
 
+from tests.config_utils import create_test_vllm_config
 from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
 from tests.v1.core.test_async_scheduler import PipelinedEngine
-from tests.v1.core.utils import EOS_TOKEN_ID, create_scheduler
-from vllm.config import AuxOutputConfig
+from tests.v1.core.utils import (
+    EOS_TOKEN_ID,
+    create_scheduler,
+)
+from vllm.config import AuxOutputConfig, CacheConfig, KVTransferConfig, ParallelConfig
 from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
@@ -32,6 +36,11 @@ from vllm.distributed.aux_output_connector.object_store import (
     aux_salt_prefix,
     client_cache_salt,
     read_aux_rows,
+    read_aux_tensors,
+)
+from vllm.distributed.aux_output_connector.params import (
+    aux_output_window,
+    prepare_object_request,
 )
 from vllm.distributed.aux_output_connector.worker import (
     InlineAuxOutputWorkerConnector,
@@ -79,6 +88,8 @@ def _requests(
     lookahead=0,
     token=0,
     cache_salt=_SALT,
+    aux_output_start=None,
+    aux_output_end=None,
 ):
     init_none_hash(sha256)
     prompt = prompt or [token] * num_tokens
@@ -88,6 +99,8 @@ def _requests(
             max_tokens=max_tokens,
             ignore_eos=True,
             routed_experts_prompt_start=prompt_start,
+            aux_output_start=aux_output_start,
+            aux_output_end=aux_output_end,
         )
         params.update_from_generation_config({}, EOS_TOKEN_ID)
         out.append(
@@ -96,7 +109,10 @@ def _requests(
                 prompt_token_ids=prompt,
                 sampling_params=params,
                 pooling_params=None,
-                cache_salt=aux_object_cache_salt(_PREFIX, cache_salt),
+                cache_salt=aux_object_cache_salt(
+                    _PREFIX if params.aux_output_end is None else f"{_PREFIX}/windowed",
+                    cache_salt,
+                ),
                 block_hasher=get_request_block_hasher(_BLOCK, sha256, lookahead),
             )
         )
@@ -104,15 +120,17 @@ def _requests(
 
 
 def _worker(store):
-    worker = object.__new__(ObjectAuxOutputWorkerConnector)
+    worker = ObjectAuxOutputWorkerConnector(
+        vllm_config=create_test_vllm_config(
+            parallel_config=ParallelConfig(
+                pipeline_parallel_size=2,
+                distributed_executor_backend="mp",
+            ),
+        ),
+        model=torch.nn.Module(),
+    )
     worker._capturer = Mock()
     worker._writer = AuxObjectWriter(store, timeout_s=600.0)
-    worker._runs = {}
-    worker._generation = 0
-    worker._step_metadata = None
-    worker._pending_outputs = []
-    worker._lock = threading.Lock()
-    worker._max_concurrent_batches = 2
     return worker
 
 
@@ -219,6 +237,14 @@ class _Engine:
                 np.concatenate(rows)
             )
             pending = self.worker.prepare_output(_input_batch(ids, starts, counts))
+            for i, req_id in enumerate(ids):
+                window = aux_output_window(scheduled[req_id].sampling_params)
+                if window is not None and window[1] <= window[0]:
+                    assert pending.copy_slices is not None
+                    lo, hi = pending.query_start_loc[i : i + 2]
+                    assert all(
+                        s.stop <= lo or s.start >= hi for s in pending.copy_slices
+                    )
         self._in_flight[id(out)] = (pending, scheduled)
         return out
 
@@ -289,8 +315,15 @@ def _check(engine: _Engine):
             continue
         assert objects is not None
         assert req.sampling_params is not None
-        start = req.sampling_params.routed_experts_prompt_start
-        first, end = start - start % _BLOCK, num_tokens - 1
+        start = req.sampling_params.aux_output_start
+        if start is None:
+            start = req.sampling_params.routed_experts_prompt_start
+        window = aux_output_window(req.sampling_params)
+        if window is not None:
+            start, stop = window
+            first, end = start, min(stop, num_tokens - 1)
+        else:
+            first, end = start - start % engine.connector._object_size, num_tokens - 1
         assert len({k for k, _, _ in objects}) == len(objects)
         tail_re = re.compile(rf"{_PREFIX}/{re.escape(salt_dir)}/tail-[0-9a-f]{{32}}")
         cursor = first
@@ -730,10 +763,11 @@ def test_scheduler_connector_config_validation(
         hash_block_size=_BLOCK,
         enable_partial_hash_hits=partial,
         kv_cache_config=SimpleNamespace(
+            num_blocks=4,
             kv_cache_groups=[
                 SimpleNamespace(manager_cls=t, prefix_replay_tokens=replay)
                 for t in types
-            ]
+            ],
         ),
     )
     if key_prefix is None:
@@ -791,6 +825,7 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
         ("job", True, "user", [], False, None),
         ("job", True, None, [], False, None),
         (None, True, "user", [], False, None),
+        (None, False, "user", [], False, None),
         ("job", False, "user", [], False, None),
         ("job", True, "user", ["END"], False, "stop strings"),
         ("job", True, None, [], True, "streaming input"),
@@ -799,13 +834,15 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
         "objects",
         "objects-without-cache-salt",
         "inline",
+        "default-disabled",
         "aux-disabled",
         "stop-strings",
         "streaming-input",
     ],
 )
+@pytest.mark.parametrize("window", [(None, None), (10, None), (10, 20), (None, 0)])
 def test_engine_core_checks_and_salts_object_requests(
-    key_prefix, enabled, cache_salt, stop, resumable, error
+    key_prefix, enabled, cache_salt, stop, resumable, error, window
 ):
     # The engine core folds the salt of every request on an objects engine,
     # including one whose frontend hashed the prompt with the client's salt.
@@ -821,7 +858,9 @@ def test_engine_core_checks_and_salts_object_requests(
     core.mm_receiver_cache = None
     core.request_block_hasher = get_request_block_hasher(_BLOCK, sha256)
     core.prefix_hash_config = PrefixHashConfig("sha256", _BLOCK, b"")
-    params = SamplingParams(max_tokens=1)
+    params = SamplingParams(
+        max_tokens=1, aux_output_start=window[0], aux_output_end=window[1]
+    )
     params.stop = stop
     frontend_hashes = [b"frontend"] * 2
     request = EngineCoreRequest(
@@ -837,6 +876,12 @@ def test_engine_core_checks_and_salts_object_requests(
         resumable=resumable,
         block_hashes=frontend_hashes,
     )
+    if window != (None, None) and (key_prefix is None or not enabled):
+        with pytest.raises(
+            VLLMValidationError, match="aux_output_start/aux_output_end require"
+        ):
+            core.preprocess_add_request(request)
+        return
     if error is not None:
         with pytest.raises(VLLMValidationError, match=error) as exc_info:
             core.preprocess_add_request(request)
@@ -846,7 +891,14 @@ def test_engine_core_checks_and_salts_object_requests(
     if key_prefix is None or not enabled:
         assert req.cache_salt == cache_salt and req.block_hashes == frontend_hashes
         return
-    (expected,) = _requests(["r"], 40, 1, cache_salt=cache_salt)
+    (expected,) = _requests(
+        ["r"],
+        40,
+        1,
+        cache_salt=cache_salt,
+        aux_output_start=window[0],
+        aux_output_end=window[1],
+    )
     assert req.cache_salt == expected.cache_salt
     assert client_cache_salt(req.cache_salt) == cache_salt
     assert req.block_hashes == expected.block_hashes
@@ -903,3 +955,214 @@ def test_abort_outputs_carry_listings_per_client():
         (request.request_id, FinishReason.ABORT, request.aux_objects)
         for request in (listed[0], listed[2], listed[1])
     ]
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize(
+    "window",
+    [
+        (None, 0),
+        (7, 0),
+        (None, 19),
+        (0, None),
+        (0, 0),
+        (10, 10),
+        (7, 19),
+        (39, 43),
+        (100, None),
+        (47, None),
+        (7, None),
+    ],
+)
+def test_request_window_lists_only_selected_positions(async_scheduling, window):
+    """Chunked prefill and decode return only the request's absolute window."""
+    engine = _Engine(async_scheduling=async_scheduling, max_num_batched_tokens=16)
+    _add(
+        engine,
+        "window",
+        40,
+        8,
+        prompt_start=23,
+        aux_output_start=window[0],
+        aux_output_end=window[1],
+    )
+    _add(engine, "full", 40, 8)
+    PipelinedEngine(engine.scheduler, queue_size=2).run()
+    engine.pause()
+    listing = engine.listings["window"]
+    start, stop = window
+    start = start or 0
+    first = start if stop is not None else start - start % _BLOCK
+    expected = (
+        list(range(first, min(stop if stop is not None else 47, 47)))
+        if start < 47
+        else []
+    )
+    positions = [p for _, s, e in listing for p in range(s, e)]
+    assert positions == expected
+    if stop is not None:
+        assert all("/tail-" in key for key, _, _ in listing)
+        assert engine.hits["full"] == 0
+    engine.close()
+
+
+def test_window_cache_hit_recomputes_rows_missing_after_opt_out():
+    """Private windows cannot make a later listing reference unwritten objects."""
+    engine = _Engine(max_num_batched_tokens=16)
+    _turn(engine, "off", 40, aux_output_end=0)
+    _turn(engine, "window", 40, aux_output_start=19, aux_output_end=25)
+    _turn(engine, "full", 40)
+    assert engine.hits["window"] == 16
+    assert engine.hits["full"] == 0
+    assert [p for _, s, e in engine.listings["window"] for p in range(s, e)] == list(
+        range(19, 25)
+    )
+    engine.close()
+
+
+def test_window_run_trims_rejected_drafts_and_releases_completed_buffer():
+    """Optimistic async positions settle before applying the absolute window."""
+    run = _ObjectRun(4, window_start=3, window_end=7)
+    run.add(0, {"token_ids": np.arange(2)})
+    # A scheduled start of 4 follows two rejected positions; these rows belong
+    # to positions 2..6, so the retained window must contain IDs 3..6.
+    run.add(4, {"token_ids": np.arange(2, 7)})
+    run.writes = [("job/s/tail-test", 3, 7)]
+    [(key, fields, metadata)] = run.take_ready()
+    assert fields["token_ids"].tolist() == [3, 4, 5, 6]
+    assert metadata["start"] == "3"
+    assert run.blocks == {}
+    run.add(9, {"token_ids": np.arange(7, 10)})
+    assert run.blocks == {}
+
+
+@pytest.mark.parametrize("kv_connector", [None, "ExampleConnector"])
+def test_windowed_kv_namespace_isolates_missing_shared_objects(kv_connector):
+    """Windowed and opt-out KV cannot be loaded as full-collection KV."""
+    config = create_test_vllm_config(
+        kv_transfer_config=(
+            KVTransferConfig(kv_connector=kv_connector, kv_role="kv_both")
+            if kv_connector
+            else None
+        ),
+        cache_config=CacheConfig(enable_prefix_caching=True),
+        aux_output_config=AuxOutputConfig(
+            enable_return_hidden_states=True,
+            object_key_prefix=_PREFIX,
+        ),
+    )
+    init_none_hash(sha256)
+    requests = []
+    for window in [(None, None), (7, 19), (None, 0), (7, None)]:
+        request = EngineCoreRequest(
+            request_id=str(window),
+            prompt_token_ids=[0] * 40,
+            mm_features=None,
+            sampling_params=SamplingParams(
+                max_tokens=1, aux_output_start=window[0], aux_output_end=window[1]
+            ),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=_SALT,
+            data_parallel_rank=None,
+            block_hashes=[b"frontend"],
+        )
+        prepare_object_request(config, request)
+        assert request.block_hashes is None
+        requests.append(
+            Request.from_engine_core_request(
+                request,
+                get_request_block_hasher(_BLOCK, sha256),
+            )
+        )
+    full, window, off, open_ended = requests
+    assert full.block_hashes != window.block_hashes == off.block_hashes
+    assert full.block_hashes == open_ended.block_hashes
+    assert all(client_cache_salt(r.cache_salt) == _SALT for r in requests)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("first,second", [("full", "open"), ("open", "full")])
+def test_open_start_only_trims_the_listing(async_scheduling, first, second):
+    """A start without an end stores and shares every span, as full collection."""
+    engine = _Engine(async_scheduling=async_scheduling, max_num_batched_tokens=16)
+    starts = {"full": None, "open": 19}
+    _turn(engine, first, 72, aux_output_start=starts[first], version=1)
+    _turn(engine, second, 72, aux_output_start=starts[second], version=2)
+    engine.pause()
+    assert engine.hits[second] == 64
+    assert _keys(engine, "open")[:-1] == _keys(engine, "full")[1:-1]
+    assert _versions(engine, engine.listings[second])[:48] == [1] * 48
+    selected, _, positions = read_aux_tensors(
+        engine.store,
+        engine.listings["open"],
+        "routed_experts",
+        timeout_s=0,
+        token_ranges=[(19, 72)],
+    )
+    assert selected[:, 0, 0].tolist() == list(range(19, 72))
+    assert positions.tolist() == list(range(19, 72))
+    engine.close()
+
+
+def test_open_start_keeps_external_hits():
+    """Neither open starts nor a dropped object elsewhere refuse external hits."""
+    engine = _Engine(num_blocks=10, max_model_len=128)
+    remote = [
+        _requests([f"remote-{start}"], 72, 1, aux_output_start=start)[0]
+        for start in (None, 35)
+    ]
+    for token in range(1, 9):
+        other = _add(engine, str(token), 64, 1, token=token, aux_output_start=35)
+        engine.run()
+        engine.pause()
+        if token == 1:
+            engine.connector.objects_dropped(_block_keys(other, 1))
+        hits = [engine.connector.cap_external_hit(r, 0, 64) for r in remote]
+        assert hits == [64, 64]
+    assert engine.connector.cap_external_hit(remote[1], 0, 63) == 0
+    engine.close()
+
+
+def test_open_start_past_the_end_stores_every_span():
+    """Spans hashed by decoded tokens are stored though none is listed."""
+    engine = _Engine(async_scheduling=True, max_num_batched_tokens=16)
+    _turn(engine, "open", 40, max_tokens=33, aux_output_start=100)
+    _turn(engine, "full", 72)
+    assert engine.listings["open"] == []
+    assert engine.hits["full"] == 64
+    engine.close()
+
+
+@pytest.mark.parametrize("order", [("open", "full"), ("full", "open")])
+def test_open_start_siblings_share_the_prompt(order):
+    """Siblings admitted in one step hit each other's spans in either order."""
+    engine = _Engine()
+    for name in order:
+        _add(engine, name, 72, 1, aux_output_start=35 if name == "open" else None)
+    out = engine.schedule()
+    assert engine.hits[order[1]] == 64
+    engine.step(out, {"open": [0], "full": [0]})
+    engine.close()
+
+
+@pytest.mark.parametrize("end", [55, None])
+def test_window_listings_survive_preemption(end):
+    """Distinct prompts force KV pressure while window listings survive recompute."""
+    engine = _Engine(
+        async_scheduling=True,
+        num_blocks=10,
+        max_num_batched_tokens=32,
+        max_model_len=128,
+    )
+    requests = [
+        _requests([str(i)], 64, 8, token=i, aux_output_start=19, aux_output_end=end)[0]
+        for i in range(6)
+    ]
+    for request in requests:
+        engine.scheduler.add_request(request)
+    PipelinedEngine(engine.scheduler, queue_size=2).run()
+    assert any(request.num_preemptions for request in requests)
+    assert len(engine.listings) == len(requests)
+    engine.close()

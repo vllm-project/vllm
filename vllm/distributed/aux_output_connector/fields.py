@@ -34,6 +34,8 @@ class FieldCaptureContext:
     hidden_states: (
         torch.Tensor | tuple[torch.Tensor | None, list[torch.Tensor]] | None
     ) = None
+    # The rows to snapshot; None for all of them.
+    row_slices: list[slice] | None = None
 
 
 def _unpack_hidden_states(
@@ -63,10 +65,16 @@ class FieldSpec:
         return self.bind(model, vllm_config)
 
 
+def select_rows(rows: torch.Tensor, row_slices: list[slice] | None) -> torch.Tensor:
+    """The rows of a nonempty `row_slices` in one new tensor; `rows` for None."""
+    return rows if row_slices is None else torch.cat([rows[s] for s in row_slices])
+
+
 def snapshot_field_tensor(
     field: str,
     tensor: torch.Tensor,
     num_rows: int,
+    row_slices: list[slice] | None = None,
     *,
     copy: bool = True,
 ) -> tuple[torch.Tensor, dict[str, str]]:
@@ -80,7 +88,9 @@ def snapshot_field_tensor(
     dtype_name = str(rows.dtype).removeprefix("torch.")
     if rows.dtype == torch.bfloat16:
         rows = rows.view(torch.int16)
-    if copy:
+    if row_slices is not None:
+        rows = select_rows(rows, row_slices)
+    elif copy:
         rows = rows.clone(memory_format=torch.contiguous_format)
     return rows, {f"{field}_dtype": dtype_name}
 
@@ -92,7 +102,9 @@ def _snapshot_hidden_states(
     final_hidden, _ = _unpack_hidden_states(ctx)
     if final_hidden is None:
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
-    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, final_hidden, num_rows)
+    tensor, meta = snapshot_field_tensor(
+        HIDDEN_STATES, final_hidden, num_rows, ctx.row_slices
+    )
     return {HIDDEN_STATES: tensor}, meta
 
 
@@ -120,7 +132,9 @@ def _snapshot_hidden_state_layers(
         if final_hidden.ndim != 2 or final_hidden.shape[0] < num_rows:
             raise ValueError("Hidden states must cover all scheduled rows.")
         selected.append(final_hidden[:num_rows])
-    rows = torch.stack(selected, dim=1)
+    rows = torch.stack(
+        [select_rows(state, ctx.row_slices) for state in selected], dim=1
+    )
     tensor, meta = snapshot_field_tensor(HIDDEN_STATES, rows, num_rows, copy=False)
     meta["hidden_state_layer_ids"] = json.dumps(layer_ids)
     return {HIDDEN_STATES: tensor}, meta
@@ -253,12 +267,9 @@ def _bind_topk_logprobs(
         final_hidden, _ = _unpack_hidden_states(ctx)
         if final_hidden is None:
             raise ValueError("return_topk_logprobs requires LM-head hidden_states.")
-        return (
-            _compute_topk_logprobs(
-                logits_processor, lm_head, final_hidden[:num_rows], k, chunk_size
-            ),
-            {},
-        )
+        rows = select_rows(final_hidden[:num_rows], ctx.row_slices)
+        tensors = _compute_topk_logprobs(logits_processor, lm_head, rows, k, chunk_size)
+        return tensors, {}
 
     return _snapshot
 
@@ -300,6 +311,14 @@ class AuxFieldCapturer:
         metadata: dict[str, str] = {}
         for take in self._snapshots.values():
             field_tensors, meta = take(num_rows, capture_ctx)
+            if capture_ctx.row_slices is not None:
+                # Existing custom binders can keep returning full-batch tensors.
+                field_tensors = {
+                    name: select_rows(tensor, capture_ctx.row_slices)
+                    if tensor.shape[0] == num_rows
+                    else tensor
+                    for name, tensor in field_tensors.items()
+                }
             tensors.update(field_tensors)
             if meta:
                 metadata.update(meta)

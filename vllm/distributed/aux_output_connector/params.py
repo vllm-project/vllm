@@ -24,6 +24,14 @@ def check_object_request_n(vllm_config: VllmConfig, params: SamplingParams) -> N
         raise _unsupported("n > 1", "n")
 
 
+def aux_output_window(params: SamplingParams | None) -> tuple[int, int] | None:
+    """The finite window a request collects, in private objects. Without an end
+    a request writes every span, and its start only trims the listing."""
+    if params is None or params.aux_output_end is None:
+        return None
+    return params.aux_output_start or 0, params.aux_output_end
+
+
 def prepare_object_request(vllm_config: VllmConfig, request: EngineCoreRequest) -> None:
     """Check a request on an engine that delivers objects, and fold its cache
     salt with the key prefix so that its prefix-cache hits stay in its scope.
@@ -33,12 +41,21 @@ def prepare_object_request(vllm_config: VllmConfig, request: EngineCoreRequest) 
     params = request.sampling_params
     key_prefix = config.object_key_prefix
     if key_prefix is None or not config.enabled or params is None:
+        for name in ("aux_output_start", "aux_output_end"):
+            if getattr(params, name, None) is not None:
+                raise VLLMValidationError(
+                    "aux_output_start/aux_output_end require "
+                    "auxiliary object-store delivery",
+                    parameter=name,
+                )
         return
     if params.stop:
         raise _unsupported("stop strings; use stop_token_ids", "stop")
     if request.resumable:
         raise _unsupported("streaming input")
-    request.cache_salt = aux_object_cache_salt(key_prefix, request.cache_salt)
+    # KV of a finite window has no shared objects: keep it out of other requests.
+    namespace = f"{key_prefix}/windowed" if aux_output_window(params) else key_prefix
+    request.cache_salt = aux_object_cache_salt(namespace, request.cache_salt)
     request.block_hashes = None
 
 

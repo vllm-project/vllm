@@ -1336,8 +1336,7 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
-        if self.vllm_config.aux_output_config.object_key_prefix is not None:
-            prepare_object_request(self.vllm_config, request)
+        prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes

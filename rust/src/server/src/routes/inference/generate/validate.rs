@@ -104,6 +104,14 @@ pub(crate) fn reject_stop_strings_with_aux_objects(
 /// Reject request fields that are accepted for deserialization but not yet
 /// implemented in the Rust frontend.
 fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> {
+    for (name, value) in [
+        ("aux_output_start", request.sampling_params.aux_output_start),
+        ("aux_output_end", request.sampling_params.aux_output_end),
+    ] {
+        if value.is_some() {
+            bail_invalid_request!(param = name, "{name} is not supported.");
+        }
+    }
     if request.sampling_params.trace_decode_token_ids.is_some() {
         bail_invalid_request!(
             param = "trace_decode_token_ids",
@@ -175,6 +183,23 @@ mod tests {
                 accepted,
                 "{output_mode} {detokenize}"
             );
+        }
+    }
+
+    #[test]
+    fn validate_request_rejects_aux_windows() {
+        for field in ["aux_output_start", "aux_output_end"] {
+            for value in [json!(null), json!(0), json!(35), json!(-1)] {
+                let parsed = serde_json::from_value::<GenerateRequest>(json!({
+                    "token_ids": [11, 22],
+                    "sampling_params": {(field): value},
+                }));
+                if value == json!(-1) {
+                    assert!(parsed.is_err());
+                } else {
+                    assert_eq!(validate_request(&parsed.unwrap()).is_ok(), value.is_null());
+                }
+            }
         }
     }
 
