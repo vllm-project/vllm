@@ -1072,6 +1072,7 @@ steps:
     - pytest -v -s tests/v1/determinism/test_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
+    - pytest -v -s tests/v1/determinism/test_mean_softmax_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k vision_fa3
     - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
     - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN
@@ -1102,6 +1103,7 @@ steps:
       - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
       - pytest -v -s tests/v1/determinism/test_cutlass_batch_invariance.py
       - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
+      - pytest -v -s tests/v1/determinism/test_mean_softmax_batch_invariant.py
       - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k aiter
       - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
       - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_ATTN
@@ -1129,6 +1131,7 @@ steps:
     - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN
     - pytest -v -s tests/v1/determinism/test_nvfp4_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
+    - pytest -v -s tests/v1/determinism/test_mean_softmax_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_cutlass_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
     - VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s tests/v1/determinism/test_batch_invariance.py -k 'bs1_vs_bsN or ragged_chunked_prefill or gdn'
@@ -1160,6 +1163,7 @@ steps:
       - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_ATTN
       - pytest -v -s tests/v1/determinism/test_nvfp4_batch_invariant.py
       - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
+      - pytest -v -s tests/v1/determinism/test_mean_softmax_batch_invariant.py
       - pytest -v -s tests/v1/determinism/test_cutlass_batch_invariance.py
       - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
       - pytest -v -s tests/v1/determinism/test_mx_linear_batch_invariant.py
