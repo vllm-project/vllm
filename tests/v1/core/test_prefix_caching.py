@@ -8146,6 +8146,21 @@ def test_mamba_deprioritize_skips_referenced_state():
     assert pool.free_block_queue.get_all_free_blocks()[-1] is t1_blocks[0]
 
 
+def test_block_cache_offloads_resumed_decode_state():
+    """Without snapshots, hand off a shared state past the prompt too."""
+    manager = _make_hybrid_manager(
+        ["full", "mamba"], retention_interval=0, enable_snapshot_cache=False
+    )
+    request = make_request("0", list(range(46)), 16, sha256)
+    request.append_output_token_ids([1, 2, 3])
+    request.shared_prefix_boundary = 48
+    for end in (32, 48):
+        assert manager.allocate_slots(request, end - request.num_computed_tokens)
+        request.num_computed_tokens = end
+    offloads = manager.take_boundary_state_offloads()["0"]
+    assert [num_tokens for *_, num_tokens in offloads] == [32, 48]
+
+
 @pytest.mark.parametrize(
     "status", [RequestStatus.PREEMPTED, RequestStatus.FINISHED_ABORTED]
 )

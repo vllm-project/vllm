@@ -507,7 +507,11 @@ class KVCacheCoordinator(ABC):
         start = previous if scheduled_from is None else scheduled_from
         boundaries = self.get_replay_boundaries(request, start, tokens)
         # A resumed request may need to publish its own partial prompt hashes.
-        if tokens != previous or request.status != RequestStatus.RUNNING:
+        if (
+            self.block_pool.use_block_based_apc
+            or tokens != previous
+            or request.status != RequestStatus.RUNNING
+        ):
             for manager in self.single_type_managers:
                 manager.cache_blocks(
                     request,

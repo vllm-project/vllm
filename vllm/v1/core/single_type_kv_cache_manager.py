@@ -2883,7 +2883,8 @@ class MambaManager(SingleTypeKVCacheManager):
                         continue
                     # Sparse retention hands off only prompt states.
                     if (
-                        retention_interval is None
+                        self.block_pool.use_block_based_apc
+                        or retention_interval is None
                         or (idx + 1) * self.block_size <= request.num_prompt_tokens
                     ):
                         self._record_cached_boundary(request.request_id, block)
