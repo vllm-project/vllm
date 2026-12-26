@@ -5483,6 +5483,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vllm-metrics",
+ "xxhash-rust",
  "zeromq",
 ]
 
