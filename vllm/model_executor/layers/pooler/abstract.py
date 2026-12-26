@@ -25,6 +25,10 @@ class Pooler(nn.Module, ABC):
         """Construct the updated pooling parameters to use for a supported task."""
         return PoolingParamsUpdate()
 
+    def get_classifier(self) -> nn.Module | None:
+        """The module the "classify" task applies to each pooled row, if any."""
+        return None
+
     @abstractmethod
     def forward(
         self,
