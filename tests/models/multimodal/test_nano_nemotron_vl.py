@@ -3,6 +3,7 @@
 
 import json
 import math
+from functools import partial
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
@@ -18,6 +19,8 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import BatchEncoding, LlavaConfig, PreTrainedConfig, TokenizersBackend
 
+from tests.models.registry import HF_EXAMPLE_MODELS
+from tests.models.utils import dummy_hf_overrides
 from tests.quantization.utils import is_quant_method_supported
 from tests.utils import RemoteLaunchRenderServer
 from vllm import SamplingParams, envs
@@ -38,6 +41,7 @@ from vllm.model_executor.models.nano_nemotron_vl import (
     NemotronH_Nano_VL_V2,
     _has_vision_final_layernorm,
 )
+from vllm.model_executor.models.parakeet import ParakeetExtractor, ProjectedParakeet
 from vllm.multimodal.parse import (
     MultiModalDataItems,
     MultiModalDataParser,
@@ -1409,6 +1413,153 @@ def test_extract_audio_from_videos_rejects_oversized_audio():
 
     assert audio_items == []
     assert has_audio == [False]
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("bad_value", [None, float("nan"), float("inf")])
+def test_packed_audio_clips_match_padded_clips(default_vllm_config, bad_value):
+    torch.manual_seed(0)
+    config = PreTrainedConfig(
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        intermediate_size=128,
+        projection_hidden_size=64,
+        projection_bias=False,
+        sampling_rate=16000,
+    )
+    sound_encoder = ProjectedParakeet(
+        config, dtype=torch.bfloat16, llm_hidden_size=32, max_model_len=4096
+    ).eval()
+    sound_encoder.encoder.double()
+    clip_frames = torch.tensor([300, 8, 100, 30])
+    attention_mask = torch.arange(300) < clip_frames[:, None]
+    features = torch.randn(4, 300, sound_encoder.config.num_mel_bins).double()
+    clip_tokens = sound_encoder.encoder._get_subsampling_output_length(
+        clip_frames
+    ).tolist()
+    clips = list(range(4))
+    if bad_value is not None:
+        features[2, 50] = bad_value
+        clips.remove(2)
+
+    with torch.inference_mode():
+        padded = sound_encoder(features, attention_mask)
+        packed = sound_encoder.pack_clips(features, attention_mask, clip_tokens)
+        for key in ("hidden_states", "clip_ids"):
+            unused_rows = packed[key].new_zeros(8, *packed[key].shape[1:])
+            packed[key] = torch.cat([packed[key], unused_rows])
+        outputs = sound_encoder.forward_packed(**packed).split(clip_tokens)
+
+    for clip in clips:
+        assert torch.equal(outputs[clip], padded[clip, : clip_tokens[clip]])
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    ("audio_limit", "weights_device", "modalities"),
+    [(1, "meta", ["audio"]), (0, "meta", []), (1, "cpu", [])],
+)
+def test_audio_encoder_cudagraph_needs_audio_and_no_cpu_weights(
+    audio_limit, weights_device, modalities
+):
+    model = _uninitialized_model()
+    nn.Module.__init__(model)
+    model.sound_encoder = nn.Linear(1, 1, device=weights_device)
+    model.model_config = SimpleNamespace(
+        multimodal_config=MultiModalConfig(limit_per_prompt={"audio": audio_limit})
+    )
+    model.config = SimpleNamespace(text_config=SimpleNamespace(hidden_size=8))
+    assert model.get_encoder_cudagraph_config().modalities == modalities
+
+
+def _omni_audio_graph_kwargs() -> dict:
+    model_info = HF_EXAMPLE_MODELS.get_hf_info("NemotronH_Nano_Omni_Reasoning_V3")
+    model_info.check_available_online(on_fail="skip")
+    model_info.check_transformers_version(on_fail="skip")
+    return dict(
+        model_name=model_info.default,
+        trust_remote_code=model_info.trust_remote_code,
+        load_format="dummy",
+        enforce_eager=False,
+        compilation_config={"cudagraph_mode": "NONE", "cudagraph_mm_encoder": True},
+        max_model_len=4096,
+        max_num_seqs=2,
+        limit_mm_per_prompt={"image": 0, "video": 0, "audio": 2},
+        hf_overrides=partial(
+            dummy_hf_overrides,
+            exist_overrides=model_info.hf_overrides,
+            use_original_num_layers=model_info.use_original_num_layers,
+        ),
+    )
+
+
+def _reset_sound_encoder(model: NemotronH_Nano_VL_V2):
+    torch.manual_seed(0)
+    for module in model.sound_encoder.modules():
+        if hasattr(module, "reset_parameters"):
+            module.reset_parameters()
+
+
+def _random_audio_inputs(model: NemotronH_Nano_VL_V2, seconds: list[float]) -> dict:
+    rng = np.random.default_rng(0)
+    audios = [rng.normal(size=int(s * 16000)).astype(np.float32) for s in seconds]
+    extractor = ParakeetExtractor(model.config.sound_config)
+    inputs = dict(extractor(audios, device=str(_DEVICE)))
+    inputs["feature_attention_mask"] = inputs["feature_attention_mask"].cpu()
+    inputs["audio_num_clips"] = torch.tensor(inputs["audio_num_clips"])
+    return inputs
+
+
+def _get_audio_graph_hits(worker) -> int:
+    return worker.model_runner.model_state.encoder_runner.cudagraph_manager.graph_hits
+
+
+def _check_audio_encoder_graphs(worker):
+    model = worker.model_runner.model
+    manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
+    _reset_sound_encoder(model)
+
+    def run(seconds: list[float]):
+        inputs = _random_audio_inputs(model, seconds)
+        return manager.execute(inputs), model.embed_multimodal(**inputs)
+
+    with torch.inference_mode():
+        for seconds in ([3], [0.3, 12, 5], [31, 2], [5.12] * 16):
+            hits = manager.graph_hits
+            for actual, expected in zip(*run(seconds), strict=True):
+                assert actual.shape == expected.shape
+                error = (actual.float() - expected.float()).norm()
+                assert error < 0.05 * expected.float().norm()
+            assert manager.graph_hits == hits + len(seconds)
+
+        misses = manager.graph_misses
+        for actual, expected in zip(*run([30, 30, 30]), strict=True):
+            assert torch.equal(actual, expected)
+        assert manager.graph_misses == misses + 3
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_omni_audio_encoder_cudagraph(monkeypatch, vllm_runner, enable_pickle):
+    monkeypatch.setenv("VLLM_GPU_SYNC_CHECK", "error")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    rng = np.random.default_rng(0)
+    clips = [
+        (rng.normal(size=seconds * 16000).astype(np.float32), 16000)
+        for seconds in (31, 2)
+    ]
+    with vllm_runner(**_omni_audio_graph_kwargs()) as runner:
+        runner.collective_rpc(_check_audio_encoder_graphs)
+        (hits,) = runner.collective_rpc(_get_audio_graph_hits)
+        runner.llm.generate(
+            {
+                "prompt": "<so_embedding><so_embedding>Describe.",
+                "multi_modal_data": {"audio": clips},
+            },
+            SamplingParams(temperature=0, max_tokens=4),
+        )
+        assert runner.collective_rpc(_get_audio_graph_hits) == [hits + len(clips)]
 
 
 @pytest.mark.core_model
