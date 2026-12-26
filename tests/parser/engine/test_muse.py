@@ -16,6 +16,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParserManager
 
@@ -141,6 +142,91 @@ def test_arguments_follow_the_registered_tool(chunk):
     tool = _tool("echo", {"text": {"type": "string"}, "count": {"type": "integer"}})
     raw = _call("echo", "echo.echo", text="25", count="25") + EOT
     assert _parse(raw, chunk, [tool])[2] == [("echo", {"text": "25", "count": 25})]
+
+
+@MODES
+@pytest.mark.parametrize(
+    "kind",
+    ["function", "namespace", "custom", "namespace_custom", "search", "search_schema"],
+)
+@pytest.mark.parametrize(
+    "text", ['{ "a": 1.50, "b": 1e3 }', "[1, 2]", "123", "true", "null", '{"a": NaN}']
+)
+def test_responses_string_arguments_preserve_raw_text(chunk, kind, text):
+    function = {
+        **_tool("echo", {"text": {"type": "string"}, "count": {"type": "integer"}})[
+            "function"
+        ],
+        "type": "function",
+    }
+    tool = function
+    values = {"text": text, "count": "25"}
+    expected = {"text": text, "count": 25}
+    name = "echo"
+    if "custom" in kind:
+        tool = {"type": "custom", "name": name}
+        values = expected = {"input": text}
+    elif kind.startswith("search"):
+        tool = {"type": "tool_search", "execution": "client"}
+        name = "tool_search"
+        if kind == "search_schema":
+            tool["parameters"] = function["parameters"]
+        else:
+            values = expected = {"query": text}
+    tools = [tool]
+    if kind.startswith("namespace"):
+        tools = [
+            {
+                "type": "namespace",
+                "name": "mcp__files",
+                "description": "File tools",
+                "tools": [tool],
+            },
+            # The same leaf name must not override the namespace's schema.
+            {
+                **function,
+                "parameters": {
+                    "properties": {key: {"type": "object"} for key in values}
+                },
+            },
+        ]
+        name = "mcp__files__echo"
+    request = ResponsesRequest(model="muse", input="Write a file", tools=tools)
+    raw = _call(name, **values) + EOT
+    tokens = _tokens(raw)
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="muse", reasoning_parser_name="muse", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    parser = parser_cls(MockTokenizer(dict(VOCAB), tokens), request.tools)
+    if chunk is None:
+        _, _, calls = parser.parse(
+            raw,
+            request,
+            enable_auto_tools=True,
+            model_output_token_ids=[tid for tid, _ in tokens],
+        )
+        assert calls is not None and len(calls) == 1
+        parsed_name, arguments = calls[0].name, calls[0].arguments
+    else:
+        deltas = []
+        for start in range(0, len(tokens), chunk):
+            batch = tokens[start : start + chunk]
+            delta = parser.parse_delta(
+                "".join(value for _, value in batch),
+                [tid for tid, _ in batch],
+                request,
+                prompt_token_ids=[] if start == 0 else None,
+                finished=start + chunk >= len(tokens),
+            )
+            if delta is not None:
+                deltas.append(delta)
+        output = collect_output(deltas)
+        assert len(output.tool_calls) == 1
+        parsed_name = output.tool_calls[0]["name"]
+        arguments = output.tool_calls[0]["arguments"]
+    assert parsed_name == name
+    assert json.loads(arguments) == expected
 
 
 @MODES

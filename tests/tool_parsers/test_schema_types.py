@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from openai.types.responses import ToolSearchTool
 
 from vllm.tool_parsers.schema_types import convert_value, parameter_types
 
@@ -16,6 +17,11 @@ _DEFS = {
     **{f"D{i}": {"anyOf": [{"$ref": f"#/$defs/D{i + 1}"}] * 2} for i in range(60)},
     "D60": {"type": "string"},
 }
+
+
+def test_server_tool_search_is_not_a_function():
+    tool = ToolSearchTool(type="tool_search", execution="server")
+    assert parameter_types([tool]) == {}
 
 
 @pytest.mark.parametrize(

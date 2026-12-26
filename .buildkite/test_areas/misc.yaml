@@ -1022,7 +1022,10 @@ steps:
   device: cpu-small
   working_dir: "/vllm-workspace/"
   commands:
-  - pytest -v -s tests/tool_parsers
+  - >-
+    pytest -v -s
+    tests/tool_parsers
+    tests/parser/engine/test_muse.py
 
 # Key kept from the former A100 step's mirror for job history and retries.
 - label: ":amd: (MI250) Batch Invariance"
