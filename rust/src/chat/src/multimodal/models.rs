@@ -66,6 +66,29 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     registry
         .preprocess_images_separately("mistral3")
         .preprocess_images_separately("llava");
+
+    // Checked against full preprocessing by
+    // `images_expanded_by_size_match_full_preprocessing`.
+    for spec_name in [
+        "deepseek_v41",
+        "gemma4",
+        "glm53_flash",
+        "hy_v4_vl",
+        "inkling",
+        "inkling2",
+        "kimi_k25",
+        "kimi_k3",
+        "llava",
+        "llava_next",
+        "minimax_m3",
+        "muse_spark",
+        "phi3_v",
+        "qwen3_omni",
+        "qwen3_vl",
+        "qwen_vl",
+    ] {
+        registry.expand_images_by_size(spec_name);
+    }
 }
 
 /// OpenAI CLIP normalization stats, the default of HF image processors.

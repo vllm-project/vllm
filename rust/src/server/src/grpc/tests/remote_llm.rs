@@ -13,7 +13,7 @@ use expect_test::expect;
 use itertools::Itertools as _;
 use serde_json::json;
 use tower::Service as _;
-use vllm_chat::ChatMessage;
+use vllm_chat::{ChatContent, ChatContentPart};
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
 };
@@ -39,7 +39,7 @@ use crate::routes::tests::sse_json_payloads;
 /// as its engine, which reports `ready`, serving `vllm.Control` only with
 /// `serve_control`, and a `GrpcLlm` that generates on it.
 async fn remote_llm<F>(
-    worker: FakeTextBackend,
+    worker: impl ChatTextBackend + 'static,
     ready: EngineCoreReadyResponse,
     serve_control: bool,
     script: F,
@@ -53,7 +53,7 @@ where
 /// [`remote_llm`] with the worker's engine at `engine_id`.
 async fn remote_llm_on_engine<F>(
     engine_id: impl Into<EngineId>,
-    worker: FakeTextBackend,
+    worker: impl ChatTextBackend + 'static,
     ready: EngineCoreReadyResponse,
     serve_control: bool,
     script: F,
@@ -132,6 +132,7 @@ fn frontend_app(llm: impl vllm_llm::Llm) -> axum::Router {
     let state = AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
         ApiServerOptions {
             enable_prompt_tokens_details: true,
+            enable_scale_out: true,
             ..Default::default()
         },
     );
@@ -204,7 +205,7 @@ where
 /// The worker's gRPC server, with `worker` as its text backend and `script`
 /// as its engine, and an HTTP frontend that generates on it through `GrpcLlm`.
 async fn remote_llm_app<F>(
-    worker: FakeTextBackend,
+    worker: impl ChatTextBackend + 'static,
     script: F,
 ) -> (axum::Router, tokio::task::JoinHandle<()>, MockEngineTask)
 where
@@ -250,12 +251,12 @@ where
     }
 }
 
-/// The frontend's text and chat backend. Unlike `FakeTextBackend`, whose chat
-/// renderer returns an empty prompt, it renders the messages' text, so that
-/// chat-style requests have prompt tokens. The worker keeps `FakeTextBackend`:
-/// it receives token IDs.
+/// The frontend's text and chat backend. Unlike `FakeMultimodalBackend`, whose
+/// chat renderer returns an empty prompt, it renders the messages' text and
+/// images, so that chat-style requests have prompt tokens. The worker needs no
+/// such renderer: it receives token IDs.
 #[derive(Default)]
-struct FrontendBackend(FakeTextBackend);
+struct FrontendBackend(FakeMultimodalBackend);
 
 impl TextBackend for FrontendBackend {
     fn tokenizer(&self) -> DynTokenizer {
@@ -276,6 +277,10 @@ impl ChatBackend for FrontendBackend {
         Arc::new(JoinedTextRenderer)
     }
 
+    fn multimodal_model_info(&self) -> Option<&vllm_chat::multimodal::MultimodalModelInfo> {
+        self.0.multimodal_model_info()
+    }
+
     fn new_chat_output_processor(
         &self,
         request: &mut ChatRequest,
@@ -292,7 +297,16 @@ impl ChatRenderer for JoinedTextRenderer {
         let text = request
             .messages
             .iter()
-            .map(ChatMessage::text_content)
+            .map(|message| match message.content() {
+                Some(ChatContent::Parts(parts)) => parts
+                    .iter()
+                    .map(|part| match part {
+                        ChatContentPart::ImageUrl { .. } => Ok("<|image_pad|>".to_string()),
+                        part => ChatContent::Parts(vec![part.clone()]).try_flatten_to_text(),
+                    })
+                    .collect(),
+                _ => message.text_content(),
+            })
             .collect::<vllm_chat::Result<Vec<_>>>()?
             .join("\n");
         Ok(RenderedPrompt {
@@ -500,7 +514,7 @@ async fn post_matching_local(
 ) -> serde_json::Value {
     let (remote_tx, remote_request) = tokio::sync::oneshot::channel();
     let (app, server_task, engine_task) = remote_llm_app(
-        FakeTextBackend::default(),
+        FakeMultimodalBackend::default(),
         serve_request(script, |request| remote_tx.send(request).unwrap()),
     )
     .await;
@@ -1588,4 +1602,116 @@ async fn remote_llm_worker_rejection_is_a_bad_request() {
             }
           }
         ]"#]].assert_eq(&pretty(&json!(responses)));
+}
+
+/// A 112x56 PNG, which takes more tokens than `TINY_PNG_DATA_URI`.
+const WIDE_PNG_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHAAAAA4CAIAAACqiesdAAAAgElEQVR4nO3QAQkAIADAMOMY0YjGsoTgkcEDnI25ti42nh98FlCg7YACbQcUaDugQNsBBdoOKNB2QIG2Awq0HVCg7YACbQcUaDugQNsBBdoOKNB2QIG2Awq0HVCg7YACbQcUaDugQNsBBdoOKNB2QIG2Awq0HVCg7YACbQcUaLsDFgF1/yNNcDUAAAAASUVORK5CYII=";
+
+fn chat_with_content(content: serde_json::Value) -> serde_json::Value {
+    json!({
+        "model": "test-model",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": content}],
+    })
+}
+
+/// The frontend expands the images' placeholders and the worker preprocesses
+/// the images, for the engine request a local frontend sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_chat_with_images_matches_local() {
+    post_matching_local(
+        "/v1/chat/completions",
+        chat_with_content(json!([
+            {"type": "text", "text": "first:"},
+            {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI, "detail": "high"}},
+            {"type": "text", "text": " second:"},
+            {"type": "image_url", "image_url": {"url": WIDE_PNG_DATA_URI}, "uuid": "wide-image"},
+        ])),
+        hel_until_length,
+    )
+    .await;
+}
+
+/// Only the worker knows that it cannot serve images, and its rejection
+/// reaches the caller as its error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_reports_a_text_only_worker_rejecting_images() {
+    let (app, server_task, _engine_task) = remote_llm_app(FakeTextBackend::default(), |_, _| {
+        boxed_test_future(async {})
+    })
+    .await;
+    let (status, response) = post_json(
+        app,
+        "/v1/chat/completions",
+        &chat_with_content(json!([{"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}}])),
+    )
+    .await;
+    server_task.abort();
+
+    expect![[r#"
+        400 Bad Request {
+          "error": {
+            "message": "multimodal input is not supported by this chat renderer",
+            "type": "BadRequestError",
+            "param": null,
+            "code": 400
+          }
+        }"#]]
+    .assert_eq(&format!("{status} {}", pretty(&response)));
+}
+
+/// A rendered request cannot carry encoded images, so rendering one is refused
+/// rather than answered without its images, before they are fetched: this
+/// image's fetch would fail with its own error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_refuses_to_render_images() {
+    let (app, server_task, _engine_task) =
+        remote_llm_app(FakeMultimodalBackend::default(), |_, _| {
+            boxed_test_future(async {})
+        })
+        .await;
+    let (status, response) = post_json(
+        app,
+        "/v1/chat/completions/render",
+        &chat_with_content(
+            json!([{"type": "image_url", "image_url": {"url": "http://127.0.0.1:1/image.png"}}]),
+        ),
+    )
+    .await;
+    server_task.abort();
+
+    expect![[r#"
+        400 Bad Request {
+          "error": {
+            "message": "multimodal input is not supported by this chat renderer",
+            "type": "BadRequestError",
+            "param": null,
+            "code": 400
+          }
+        }"#]]
+    .assert_eq(&format!("{status} {}", pretty(&response)));
+}
+
+/// Tokenizing a chat counts its images' expanded tokens, as on a local
+/// frontend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_tokenizes_images_like_local() {
+    let (remote, server_task, _remote_engine) =
+        remote_llm_app(FakeMultimodalBackend::default(), |_, _| {
+            boxed_test_future(async {})
+        })
+        .await;
+    let (local, _local_engine) = local_app(|_, _| boxed_test_future(async {})).await;
+    let request =
+        chat_with_content(json!([{"type": "image_url", "image_url": {"url": WIDE_PNG_DATA_URI}}]));
+    let (status, remote) = post_json(remote, "/tokenize", &request).await;
+    let (_, local) = post_json(local, "/tokenize", &request).await;
+    server_task.abort();
+
+    assert_eq!(status, StatusCode::OK, "{remote}");
+    assert_eq!(remote["tokens"], local["tokens"]);
 }

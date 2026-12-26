@@ -162,7 +162,7 @@ pub(super) fn prepare_completion_request(
         request_id: request_id.clone(),
         // Set per prompt below.
         prompt: Prompt::default(),
-        mm_features: None,
+        mm_inputs: None,
         sampling_params: SamplingParams {
             temperature: request.temperature,
             watermarking: request.watermarking,

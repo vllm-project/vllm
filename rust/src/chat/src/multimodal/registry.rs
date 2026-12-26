@@ -64,6 +64,8 @@ pub struct MultimodalRegistry {
     video_wrappers: HashMap<String, (String, String)>,
     /// Checkpoint `model_type`s whose images are preprocessed one by one.
     separate_images: HashSet<String>,
+    /// Names of the specs whose image placeholders expand by image size alone.
+    pub(super) image_expansion_by_size: HashSet<&'static str>,
 }
 
 impl MultimodalRegistry {
@@ -127,6 +129,17 @@ impl MultimodalRegistry {
     /// largest image, and the model takes each image at its own size.
     pub fn preprocess_images_separately(&mut self, model_type: &str) -> &mut Self {
         self.separate_images.insert(model_type.to_string());
+        self
+    }
+
+    /// Declare that the spec named `spec_name` expands an image's placeholder
+    /// by the image's size alone: its replacements read nothing of a
+    /// preprocessed batch but `feature_token_counts` and `item_sizes`, and its
+    /// processor's token count does not depend on the request's token budget.
+    /// A frontend that leaves preprocessing to a remote worker serves the
+    /// images of only these specs.
+    pub fn expand_images_by_size(&mut self, spec_name: &'static str) -> &mut Self {
+        self.image_expansion_by_size.insert(spec_name);
         self
     }
 

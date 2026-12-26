@@ -299,6 +299,14 @@ struct FakeMultimodalBackend {
     model_info: vllm_chat::multimodal::MultimodalModelInfo,
 }
 
+impl Default for FakeMultimodalBackend {
+    fn default() -> Self {
+        Self {
+            model_info: qwen_multimodal_model_info(Default::default()),
+        }
+    }
+}
+
 impl TextBackend for FakeMultimodalBackend {
     fn tokenizer(&self) -> DynTokenizer {
         Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID))
