@@ -694,6 +694,15 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def get_kv_cache_lookup_metadata(
+        self, *, hash_block_size: int, partial_hash_hits: bool
+    ) -> dict[str, Any] | None:
+        """Public JSON metadata for KV event consumers, collected at startup.
+
+        Return None for unsupported lookups or {} for local cache hits only.
+        """
+        return None
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",

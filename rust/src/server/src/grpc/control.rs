@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
@@ -8,7 +9,7 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status};
-use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
+use vllm_engine_core_client::protocol::handshake::{EngineCoreReadyResponse, KvEventsConfig};
 use vllm_engine_core_client::protocol::utility::{PauseMode as EnginePauseMode, SleepLevel};
 use vllm_engine_core_client::{EngineCoreClient, Error as EngineCoreClientError};
 
@@ -336,9 +337,8 @@ impl pb::control_server::Control for ControlServiceImpl {
         &self,
         _request: Request<pb::GetKvEventSourcesRequest>,
     ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
-        let client = self.state.engine_core_client();
-        let sources = client.ready_responses().into_iter().flat_map(kv_event_sources).collect();
-        Ok(Response::new(pb::GetKvEventSourcesResponse { sources }))
+        let ready = self.client().ready_responses();
+        Ok(Response::new(kv_event_discovery(&ready)))
     }
 
     async fn pause_generation(
@@ -589,15 +589,96 @@ impl pb::control_server::Control for ControlServiceImpl {
     }
 }
 
+pub(super) fn kv_event_discovery(
+    ready: &[&EngineCoreReadyResponse],
+) -> pb::GetKvEventSourcesResponse {
+    use prost::Message as _;
+
+    const MAX_SIZE: usize = 4 * 1024 * 1024;
+    let mut response = pb::GetKvEventSourcesResponse {
+        sources: ready.iter().copied().flat_map(kv_event_sources).collect(),
+        cache_metadata: Some(kv_cache_metadata(ready, true).unwrap_or_default()),
+    };
+    // Keep required prefill backoff when trimming optional connector data.
+    if response.encoded_len() > MAX_SIZE {
+        response.cache_metadata = Some(kv_cache_metadata(ready, false).unwrap_or_default());
+        if response.encoded_len() > MAX_SIZE {
+            response.cache_metadata = Some(pb::KvCacheMetadata::default());
+        }
+    }
+    response
+}
+
+// Never pair incomplete metadata with the frontend's full set of publishers.
+fn kv_cache_metadata(
+    ready: &[&EngineCoreReadyResponse],
+    include_optional: bool,
+) -> Option<pb::KvCacheMetadata> {
+    let mut seen = HashSet::new();
+    let mut ranks = Vec::with_capacity(ready.len());
+    for engine in ready {
+        let rank = engine.data_parallel_rank;
+        let publisher = kv_publisher(engine)?;
+        let prefix = engine.prefix_hash_config.as_ref()?;
+        let lookup = engine.kv_cache_lookup.as_ref()?;
+        let groups = &engine.kv_cache_groups;
+        if !seen.insert(rank)
+            || publisher.topic.is_empty()
+            // Do not disclose the private root used by non-cryptographic hashes.
+            || !matches!(prefix.hash_algo.as_str(), "sha256" | "sha256_cbor")
+            || prefix.none_hash.0.len() != 32
+            || groups.is_empty()
+            || groups.len() != lookup.windows.len()
+        {
+            return None;
+        }
+        let mut metadata = Vec::with_capacity(groups.len());
+        for (group, window) in groups.iter().zip(&lookup.windows) {
+            if group.group_idx as usize != metadata.len() {
+                return None;
+            }
+            metadata.push(pb::KvCacheGroup {
+                group_idx: group.group_idx,
+                kind: group.kind.clone(),
+                block_size: group.block_size,
+                sliding_window: group.sliding_window,
+                window_reach: window.map(|(reach, _)| reach),
+                draft_window: window.is_some_and(|(_, draft)| draft),
+            });
+        }
+        ranks.push(pb::KvCacheRank {
+            rank,
+            publisher_topic: publisher.topic.clone(),
+            hash_algorithm: prefix.hash_algo.clone(),
+            root_hash: prefix.none_hash.0.clone(),
+            hash_block_size: prefix.hash_block_size.try_into().ok()?,
+            hash_lookahead_tokens: prefix.num_lookahead_tokens.try_into().ok()?,
+            scheduled_spec_tokens: lookup.scheduled_spec_tokens,
+            partial_hash_hits: lookup.partial_hash_hits,
+            groups: metadata,
+            connector_metadata_json: lookup
+                .connector_metadata
+                .as_ref()
+                .filter(|data| include_optional || data.get("prefill_backoff").is_some())
+                .map(ToString::to_string),
+        });
+    }
+    Some(pb::KvCacheMetadata { ranks })
+}
+
+fn kv_publisher(response: &EngineCoreReadyResponse) -> Option<&KvEventsConfig> {
+    response
+        .kv_events_config
+        .as_ref()
+        .filter(|config| config.enable_kv_cache_events && config.publisher == "zmq")
+}
+
 /// The engine's ZMQ publisher, and the `KvEvents` stream of this server when
 /// the engine publishes to it.
 pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::KvEventSource> {
-    let Some(config) = response.kv_events_config.as_ref() else {
+    let Some(config) = kv_publisher(response) else {
         return Vec::new();
     };
-    if !config.enable_kv_cache_events || config.publisher != "zmq" {
-        return Vec::new();
-    }
 
     let mut sources = vec![pb::KvEventSource {
         transport: "zmq".to_string(),
