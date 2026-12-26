@@ -401,6 +401,13 @@ class PreparedDsa:
         if self.fp8 and self.dcp == 1 and wide_values:
             value_rows(self.device, max(pitches), self.heads)
 
+    @torch.no_grad()
+    def process_weights_after_loading(self, attention):
+        """After a weight reload: refill the gathered "proj" W_UV in place
+        (collective, as at build)."""
+        if self.box is not None and self.uv_gathered is not None:
+            self.uv_gathered[0].copy_(self.box.gather_heads(self.layer.W_UV))
+
     @property
     def query(self):
         """This layer's query rows (FlashInfer: FP8 [B, H, 576] bytes)."""

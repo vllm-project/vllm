@@ -2777,6 +2777,88 @@ def test_prepared_dsa_run_dcp_wide_matches_stock(dcp8_group, core, batch, q, ove
 
 @pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
 @pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
+def test_prepared_dsa_reload_refills_gathered_w_uv(dcp8_group):
+    """A weight reload with new value rows (kernel format, different on every
+    rank): the "proj" exchange of DSA batches from 160 rows projects through a
+    gathered copy of every rank's W_UV, which the layer's post-load refresh (as
+    SpecializedDecode runs it) must refill with the reloaded heads, at the
+    address the captured graphs read."""
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import get_dcp_group
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.prepared import (
+        PreparedDsa,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla.dcp import (
+        PROJECTED,
+        DcpBox,
+        resolve_partials,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import (
+        pack_dsa_projection,
+    )
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
+        trtllm_gen_query_heads,
+    )
+
+    world, batch, q = dcp8_group, 160, 5  # the first "proj" batch of a DSA layer
+    group = get_dcp_group()
+    rank = group.rank_in_group
+    dev = torch.device("cuda", torch.accelerator.current_device_index())
+    bf = torch.bfloat16
+    config = layer_config("fi-trtllm", q, world)
+    with set_current_vllm_config(config):
+        topk_buffer = torch.full((LAYER_LEN, 2048), -1, dtype=torch.int32, device=dev)
+        attn = dsa_layer(config, topk_buffer, HEADS * world)
+        layer = attn.mla_attn.mla_attn
+        box = DcpBox(
+            group.device_group, dev, world, rank, HEADS, cap=batch,
+            q_heads=trtllm_gen_query_heads(world * HEADS),
+            partials=resolve_partials("default", "dsa"),
+        )  # fmt: skip
+        assert box.mailbox(batch).format == PROJECTED
+        scratch_rows = (
+            torch.zeros(batch, 64, 576, device=dev, dtype=bf),
+            torch.empty(batch, 1536, device=dev, dtype=bf),
+            torch.empty(batch, 32 * 128, device=dev, dtype=bf),
+            torch.empty(batch, 32, 128, device=dev, dtype=torch.uint8),
+            torch.empty(batch, 32, device=dev, dtype=bf),
+            fi_buffers(batch, 128),
+        )
+        pitches = {batch: pack_dsa_projection(attn).shape[0]}
+        policy = fi_policy(attn, "trtllm", "fp8")
+        prepared = PreparedDsa(
+            attn, pitches, scratch_rows, queries=(q,), dcp=box, **policy
+        )
+        assert prepared.uv_gathered is not None
+        address = prepared.uv_gathered[0].data_ptr()
+
+        model = torch.nn.ModuleList([attn])
+        name, weight = next(
+            (n, p.detach().clone())
+            for n, p in model.named_parameters()
+            if n.endswith("kv_b_proj.weight")
+        )
+        values = weight.view(HEADS, 256, -1)[:, 128:]  # [k_nope; v] rows per head
+        gen = torch.Generator(device=dev).manual_seed(1000 + rank)
+        values.copy_(torch.randn(values.shape, device=dev, generator=gen) / 512**0.5)
+        old = layer.W_UV.clone()
+        # Every rank runs the collectives before any assert (none left waiting).
+        with torch.no_grad():
+            reload_weights(
+                config, model, [(name, weight)], weights_path=None,
+                is_checkpoint_format=False,
+            )  # fmt: skip
+            prepared.process_weights_after_loading(attn)
+            fresh = box.gather_heads(layer.W_UV)
+        torch.accelerator.synchronize()
+    assert not torch.equal(layer.W_UV, old)  # the reload reached W_UV
+    assert prepared.uv_gathered[0].data_ptr() == address
+    assert torch.equal(prepared.uv_gathered[0], fresh)
+
+
+@pytest.mark.skipif(DCP_INIT is None, reason="needs an 8-rank launch (DCP8)")
+@pytest.mark.skip_global_cleanup  # the DCP8 group outlives each case
 @pytest.mark.parametrize("core", ["fi-auto", "fi-prims_ts", "fi-nvfp4"])
 def test_prepare_cache_allocates_nothing_dcp(dcp8_group, core):
     """DCP8 (the fused DCP indexer's logits and B' rows): see

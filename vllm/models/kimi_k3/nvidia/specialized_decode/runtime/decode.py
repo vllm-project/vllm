@@ -24,7 +24,6 @@ from ..cutedsl.attn_res.prepared import (
 )
 from ..cutedsl.common.embedding import PreparedEmbedding
 from ..cutedsl.common.twoshot import TwoShot
-from ..cutedsl.kda.prepared import PreparedKda
 from ..cutedsl.moe.dense import PreparedDenseMLP
 from ..cutedsl.moe.experts_runtime import PersistentExperts
 from ..cutedsl.moe.front import SharedFront
@@ -386,9 +385,7 @@ class SpecializedDecode:
                     layer.mlp
                 )
             core = self.attention[layer.layer_idx].core
-            # KDA keeps derived copies; MLA reads the backbone's tensors
-            if isinstance(core, PreparedKda):
-                core.process_weights_after_loading(layer.self_attn)
+            core.process_weights_after_loading(layer.self_attn)
 
     def prepare_kv(self):
         """Compile each layer's cores for its bound KV cache layout. The memory
