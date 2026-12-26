@@ -31,7 +31,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 import vllm.envs as envs
 from vllm.config.utils import getattr_iter
-from vllm.inputs import MultiModalDataBuiltins, MultiModalDataDict
+from vllm.inputs import MultiModalDataBuiltins, MultiModalDataDict, MultiModalHashes
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
@@ -52,7 +52,6 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdate,
     PromptUpdateDetails,
-    TimingContext,
     cached_encode,
 )
 from vllm.multimodal.processing.processor import (
@@ -1003,15 +1002,28 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             )
         return {**placeholders, "audio": audio_placeholders}
 
-    def _cached_apply_hf_processor(
-        self,
-        inputs: ProcessorInputs,
-        timing_ctx: TimingContext,
-    ) -> MultiModalProcessingResult:
-        if self.info._fuses_audio_into_video:
-            # load_audio_from_video can't make use of a cache yet
-            return self._apply_hf_processor(inputs, timing_ctx)
-        return super()._cached_apply_hf_processor(inputs, timing_ctx)
+    def _get_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
+        hashes = dict(super()._get_mm_hashes(inputs))
+        videos, audios = hashes.get("video", []), hashes.get("audio", [])
+        if self.info._fuses_audio_into_video and videos and len(videos) == len(audios):
+            hashes["video"] = self._hash_video_items(
+                videos, ({"audio": a} for a in audios)
+            )
+            hashes["audio"] = self._hash_video_items(
+                audios, ({"video": v} for v in videos)
+            )
+        return hashes
+
+    def _get_cache_missing_items(self, cache, mm_data_items, mm_hashes):
+        mm_is_cached, mm_missing_items = super()._get_cache_missing_items(
+            cache, mm_data_items, mm_hashes
+        )
+        videos, audios = mm_is_cached.get("video", []), mm_is_cached.get("audio", [])
+        if self.info._fuses_audio_into_video and videos and audios and videos != audios:
+            for modality in ("video", "audio"):
+                mm_is_cached[modality] = [False] * len(mm_is_cached[modality])
+                mm_missing_items[modality] = mm_data_items[modality]
+        return mm_is_cached, mm_missing_items
 
     def _maybe_apply_prompt_updates(
         self,
