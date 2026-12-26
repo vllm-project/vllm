@@ -1,15 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
+import enum
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from vllm import SamplingParams
+import vllm.envs as envs
+from vllm import PoolingParams, SamplingParams
 from vllm.config.diffusion import DiffusionConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.diffusion import validate_diffusion_sampling_params
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.engine.llm_engine import LLMEngine
 
 
 @dataclass(slots=True)
@@ -18,6 +26,7 @@ class MockModelConfig:
     max_logprobs: int = 20
     logits_processors: list | None = None
     return_sampling_mask: bool = False
+    max_model_len: int = 2048
 
     def get_vocab_size(self) -> int:
         return 1024
@@ -315,3 +324,153 @@ def test_extra_args_preserves_custom_objects_and_shared_containers():
     assert params.extra_args is not None
     assert params.extra_args["first"][0] is custom
     assert params.extra_args["first"] is params.extra_args["second"]
+
+
+def _input_processor(
+    *, multiprocess_mode: bool = True, generation_config: dict | None = None
+) -> InputProcessor:
+    model_config = Mock(
+        max_model_len=2048,
+        max_logprobs=20,
+        logits_processors=None,
+        is_diffusion=False,
+        return_sampling_mask=False,
+        supports_multimodal_inputs=False,
+        enable_trace_replay=False,
+    )
+    model_config.get_vocab_size.return_value = 1024
+    model_config.try_get_generation_config.return_value = generation_config or {}
+    config = Mock(
+        model_config=model_config,
+        speculative_config=None,
+        structured_outputs_config=None,
+        watermark_config=None,
+    )
+    config.aux_output_config.object_key_prefix = None
+    config.cache_config.kv_sharing_fast_prefill = False
+    config._check_supports_watermarking.return_value = False
+    renderer = Mock(tokenizer=None)
+    renderer.get_eos_token_id.return_value = None
+    return InputProcessor(
+        config, renderer, mm_registry=Mock(), multiprocess_mode=multiprocess_mode
+    )
+
+
+def _process_inputs(params: SamplingParams | PoolingParams, **kwargs):
+    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3]}
+    return _input_processor(**kwargs).process_inputs(
+        "req", prompt, params, ("generate", "plugin")
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"n": True},
+        {"max_tokens": 2.5},
+        {"max_tokens": True},
+        {"seed": 1.5},
+        {"stop_token_ids": [True]},
+        {"routed_experts_prompt_start": 1.5},
+    ],
+)
+def test_params_the_engine_cannot_decode_are_rejected(kwargs: dict):
+    """The engine decodes params with msgspec, so a value that passed
+    construction but fails that decode made LLM.generate() hang (#60998)."""
+    with pytest.raises(VLLMValidationError, match="Expected `int"):
+        _process_inputs(SamplingParams(**kwargs))
+
+
+def test_stop_token_ids_are_checked_after_eos_ids_are_merged():
+    """The model's EOS IDs are added to the request-local stop_token_ids, and
+    the engine decodes that merged list."""
+    params = SamplingParams(stop_token_ids=list(range(envs.VLLM_MAX_STOP_TOKEN_IDS)))
+    with pytest.raises(VLLMValidationError, match="Too many stop_token_ids"):
+        _process_inputs(params, generation_config={"eos_token_id": [1000, 1001]})
+
+
+def test_int_enum_values_are_accepted():
+    class Limit(enum.IntEnum):
+        TOKENS = 8
+
+    request = _process_inputs(
+        SamplingParams(max_tokens=Limit.TOKENS, top_k=Limit.TOKENS)
+    )
+    assert request.sampling_params.max_tokens == 8
+
+
+def test_prompt_logprob_token_ids_as_nested_lists_are_accepted():
+    request = _process_inputs(
+        SamplingParams(prompt_logprob_token_ids=[[1, 2], [3, -1]])
+    )
+    assert request.sampling_params.prompt_logprob_token_ids.shape == (2, 2)
+
+
+def test_params_subclass_is_checked_against_the_engine_schema():
+    """EngineCoreRequest declares SamplingParams, so a subclass field that
+    msgspec cannot build a decoder for must not fail the request."""
+
+    class TaggedParams(SamplingParams):
+        tags: list[int] | list[str] | None = None
+
+    request = _process_inputs(TaggedParams(max_tokens=4, tags=["a"]))
+    assert request.sampling_params.tags == ["a"]
+
+
+def test_in_process_engine_params_are_not_serialized():
+    """An in-process engine receives the params object itself, so values that
+    msgpack cannot encode must still reach it."""
+    doc_id = 2**127
+    request = _process_inputs(
+        PoolingParams(task="plugin", extra_kwargs={"doc_id": doc_id}),
+        multiprocess_mode=False,
+    )
+    assert request.pooling_params.extra_kwargs == {"doc_id": doc_id}
+    request = _process_inputs(
+        SamplingParams(extra_args={"custom": object()}), multiprocess_mode=False
+    )
+    assert "custom" in request.sampling_params.extra_args
+
+
+@pytest.mark.parametrize("engine_cls", [LLMEngine, AsyncLLM])
+@pytest.mark.parametrize(
+    ("pooling_params", "match"),
+    [(None, "Expected `int"), (PoolingParams(), "both")],
+    ids=["wire_params", "both_params"],
+)
+def test_prebuilt_request_params_are_checked(engine_cls, pooling_params, match):
+    """A prebuilt EngineCoreRequest skips process_inputs() but its params are
+    decoded by the engine all the same."""
+    engine = object.__new__(engine_cls)
+    engine.input_processor = _input_processor()
+    engine.vllm_config = engine.input_processor.vllm_config
+    engine.output_processor = Mock()
+    engine.output_handler = None
+    engine.engine_core = Mock(add_request_async=AsyncMock())
+    engine.engine_core.resources.engine_dead = False
+    request = EngineCoreRequest(
+        request_id="req",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier="img",
+                mm_position=PlaceholderRange(offset=0, length=1),
+            )
+        ],
+        sampling_params=SamplingParams(max_tokens=2.5),
+        pooling_params=pooling_params,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+
+    with pytest.raises(VLLMValidationError, match=match):
+        result = engine.add_request("req", request, request.params)
+        if asyncio.iscoroutine(result):
+            asyncio.run(result)
+    engine.output_processor.add_request.assert_not_called()
+    queue = engine.input_processor.renderer.queue_mm_cache_invalidations
+    queue.assert_called_once_with(["img"])

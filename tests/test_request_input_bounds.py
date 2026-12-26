@@ -61,7 +61,7 @@ def prompt_embeds_processor():
     )
     renderer = Mock(tokenizer=None)
     renderer.get_eos_token_id.return_value = None
-    return InputProcessor(config, renderer, mm_registry=Mock())
+    return InputProcessor(config, renderer, mm_registry=Mock(), multiprocess_mode=False)
 
 
 @pytest.mark.parametrize("mask_len", [0, 1, 2, 4])
@@ -139,7 +139,12 @@ def test_mm_items_must_fit_encoder_cache_together_without_chunked_prefill(
         processor._validate_model_input(prompt, prompt_type="decoder")
 
 
-def test_rejected_mm_request_invalidates_sender_cache(monkeypatch):
+@pytest.mark.parametrize(
+    ("num_images", "params"),
+    [(3, SamplingParams()), (1, SamplingParams(max_tokens=2.5))],
+    ids=["model_inputs", "wire_params"],
+)
+def test_rejected_mm_request_invalidates_sender_cache(monkeypatch, num_images, params):
     """Rendering records a request's multimodal items as sent to the engine, so
     a request rejected after rendering must have them sent again next time."""
     config = EngineArgs(
@@ -154,16 +159,18 @@ def test_rejected_mm_request_invalidates_sender_cache(monkeypatch):
         processor.renderer, "queue_mm_cache_invalidations", invalidated.extend
     )
     prompt = mm_input(
-        prompt_token_ids=[0] * 1800,
+        prompt_token_ids=[0] * 600 * num_images,
         mm_kwargs={},
-        mm_hashes={"image": ["a", "b", "c"]},
+        mm_hashes={"image": ["a", "b", "c"][:num_images]},
         mm_placeholders={
-            "image": [PlaceholderRange(offset=o, length=576) for o in (0, 600, 1200)]
+            "image": [
+                PlaceholderRange(offset=600 * i, length=576) for i in range(num_images)
+            ]
         },
     )
     with pytest.raises(VLLMValidationError):
-        processor.process_inputs("rejected", prompt, SamplingParams(), ("generate",))
-    assert invalidated == ["a", "b", "c"]
+        processor.process_inputs("rejected", prompt, params, ("generate",))
+    assert invalidated == ["a", "b", "c"][:num_images]
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 2, 3, 4, 2**127])
