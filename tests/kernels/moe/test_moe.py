@@ -41,8 +41,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     int4_w4a16_moe_quant_config,
     int8_w8a16_moe_quant_config,
+    nvfp4_w4a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
+    MarlinExperts,
     batched_fused_marlin_moe,
     fused_marlin_moe,
 )
@@ -1506,6 +1508,88 @@ class MarlinMoEWeightData:
             zeros=zeros,
             marlin_bias=marlin_bias,
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(80),
+    reason="Marlin with BF16 activations requires SM80 or newer",
+)
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize("padding", [False, True])
+def test_marlin_nvfp4_preserves_fp32_route_weights(padding):
+    """Weight unrounded FP32 routes once, even when they round to the same BF16."""
+    set_random_seed(17)
+    m, e, topk, k, n = 4, 2, 2, 256, 128
+    dtype = torch.bfloat16
+    x = torch.randn(m, k, device="cuda", dtype=dtype) / 4
+    w1 = MarlinMoEWeightData.make(
+        torch.randn(e, 2 * n, k, device="cuda", dtype=dtype) / 8,
+        scalar_types.float4_e2m1f,
+        16,
+    )
+    w2 = MarlinMoEWeightData.make(
+        torch.randn(e, k, n, device="cuda", dtype=dtype) / 8,
+        scalar_types.float4_e2m1f,
+        16,
+    )
+    assert w1.global_scale is not None and w2.global_scale is not None
+    experts = MarlinExperts(
+        make_dummy_moe_config(
+            num_experts=e, experts_per_token=topk, hidden_dim=k, intermediate_size=n
+        ),
+        nvfp4_w4a16_moe_quant_config(
+            w1.global_scale, w2.global_scale, w1.scales, w2.scales
+        ),
+    )
+    ids = torch.tensor([[0, 1], [1, 0]], device="cuda", dtype=torch.int32).repeat(2, 1)
+    if padding:
+        # Alignment skips both negative and out-of-range expert IDs.
+        ids[1, 0] = e
+        ids[2, 1] = -1
+        ids[3] = -1
+    skipped = (ids < 0) | (ids >= e)
+    weights = torch.tensor(
+        [0.5 + 2**-10, 0.5 - 2**-10], device="cuda", dtype=torch.float32
+    ).repeat(m, 1)
+    weights.masked_fill_(skipped, float("nan"))
+    shapes = experts.workspace_shapes(m, n, k, topk, e, e, None, MoEActivation.SILU)
+    w13, scratch, output = [x.new_empty(shape) for shape in shapes]
+
+    def run():
+        scratch.fill_(float("nan"))
+        output.fill_(42)
+        experts.apply(
+            output,
+            x,
+            w1.qweight,
+            w2.qweight,
+            weights,
+            ids,
+            MoEActivation.SILU,
+            e,
+            None,
+            None,
+            None,
+            w13,
+            scratch,
+            None,
+            False,
+        )
+
+    # The hook exposes the same unweighted BF16 down projections.
+    def reference(routes, out):
+        rows = routes.gemm2_permuted.view(m, topk, k)
+        products = rows.float() * weights.unsqueeze(-1)
+        products.masked_fill_(skipped.unsqueeze(-1), 0)
+        valid_rows = m - 1 if padding else m
+        out[:valid_rows].copy_(products[:valid_rows].sum(dim=1))
+
+    experts.post_gemm2_hook = reference
+    run()
+    expected = output.clone()
+    experts.post_gemm2_hook = None
+    run()
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 @pytest.mark.flaky(reruns=2)
