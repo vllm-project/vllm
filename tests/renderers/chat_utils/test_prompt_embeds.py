@@ -17,9 +17,11 @@ import regex as re
 import torch
 from transformers import AutoTokenizer
 
+from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt
+from vllm.multimodal.inputs import MultiModalKwargsItems
 from vllm.renderers import ChatParams, TokenizeParams
 from vllm.renderers.chat_utils import parse_chat_messages, parse_chat_messages_async
 from vllm.renderers.chat_utils.chat_message import (
@@ -821,3 +823,31 @@ def test_truncation_keeps_the_mixed_mask_aligned_with_the_prompt():
     assert result["prompt_is_token_ids"] == [False] * 3 + [True] * num_tail
     assert result["prompt_token_ids"] == token_ids[-keep:]
     assert torch.equal(result["prompt_embeds"], embeds[-keep:])
+
+
+def test_prompt_embeds_items_skip_the_engine_mm_cache():
+    """`prompt_embeds` are added after P0's cache step, so P1 must not cache them.
+
+    Caching them would evict an image P0 still counts as cached, and the next
+    request with that image would fail with a P0/P1 cache miss.
+    """
+    tensors = [torch.zeros(16, 16)]
+    placeholder_token_id = 7
+    mm_updates = _build_prompt_embeds_updates(tensors, placeholder_token_id)
+    engine_input = {
+        "prompt_token_ids": _expand_prompt_embeds_placeholders(
+            [1, placeholder_token_id, 2], mm_updates
+        ),
+        "mm_kwargs": MultiModalKwargsItems({}),
+        "mm_hashes": {"image": ["image"]},
+        "mm_placeholders": {},
+    }
+    renderer = SimpleNamespace(
+        model_config=SimpleNamespace(get_multimodal_config=MultiModalConfig)
+    )
+    HfRenderer._apply_prompt_embeds_to_engine_input(
+        renderer, engine_input, tensors, mm_updates
+    )
+
+    (embedding_item,) = engine_input["mm_kwargs"]["prompt_embeds"]
+    assert embedding_item["embedding"].skip_mm_cache

@@ -1656,6 +1656,8 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                         "embedding": MultiModalFieldElem(
                             data=tensor,
                             field=MultiModalSharedField(batch_size=1),
+                            # Added after P0's cache step, so P1 must not cache it.
+                            skip_mm_cache=True,
                         )
                     }
                 )
