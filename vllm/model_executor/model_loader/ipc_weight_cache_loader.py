@@ -260,9 +260,14 @@ class IpcWeightCacheLoader(BaseModelLoader):
         return self._with_startup_wait(lambda: self._request_state_once(cache_key))
 
     def _request_state_once(self, cache_key: WeightCacheKey) -> WeightCacheState:
-        with self._connect(self.state_timeout_s) as conn:
-            send_msg(conn, {"cmd": "get_state", "cache_key": cache_key})
-            response = recv_msg(conn)
+        try:
+            with self._connect(self.state_timeout_s) as conn:
+                send_msg(conn, {"cmd": "get_state", "cache_key": cache_key})
+                response = recv_msg(conn)
+        except OSError as e:
+            raise WeightCacheUnavailableError(
+                f"Weight cache daemon request failed: {e}"
+            ) from e
         status = response.get("status")
         if status == "mismatch":
             raise CacheConfigMismatchError(

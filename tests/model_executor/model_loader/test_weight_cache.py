@@ -1106,6 +1106,43 @@ def test_ipc_fallback_restores_memory_budget(vllm_runner, enable_pickle):
     assert outputs[1] == outputs[0]
 
 
+def test_ipc_fallback_on_dropped_request(vllm_runner, tmp_path):
+    """A daemon that dies while serving the weights must not fail engine startup."""
+    from vllm.preload.ipc_backends.serial_utils import recv_msg
+
+    socket_path = str(tmp_path / "daemon.sock")
+    commands = []
+
+    def drop_requests(server):
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                commands.append(recv_msg(conn)["cmd"])
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(socket_path)
+        server.listen()
+        threading.Thread(target=drop_requests, args=(server,), daemon=True).start()
+        with vllm_runner(
+            "facebook/opt-125m",
+            load_format="ipc_cache",
+            model_loader_extra_config={"socket_path": socket_path},
+            enforce_eager=True,
+            gpu_memory_utilization=0.1,
+            kv_cache_memory_bytes=64 << 20,
+            max_model_len=128,
+            max_num_seqs=1,
+        ) as llm:
+            [(_, text)] = llm.generate_greedy(["Hello, my name is"], max_tokens=8)
+        server.shutdown(socket.SHUT_RDWR)
+
+    assert "get_state" in commands
+    assert text
+
+
 def test_ipc_cache_rejects_daemon_without_vision_tower(vllm_runner):
     """A daemon started with `--language-model-only` exports no vision tower,
     so an engine serving images must load from disk instead."""
