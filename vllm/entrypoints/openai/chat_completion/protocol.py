@@ -1261,6 +1261,27 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
                 parameter="n",
                 value=n,
             )
+        messages = data.get("messages")
+        if not isinstance(messages, list) or len(messages) < 2:
+            return data
+
+        # Each conversation gets a copy of every shared field, including extras.
+        max_shared_items = envs.VLLM_MAX_BATCH_CHAT_SHARED_ITEMS
+        remaining = max_shared_items // len(messages)
+        pending: list[Any] = [{k: v for k, v in data.items() if k != "messages"}]
+        while pending:
+            item = pending.pop()
+            if not isinstance(item, (dict, list)):
+                continue
+            remaining -= len(item)
+            if remaining < 0:
+                raise VLLMValidationError(
+                    f"This batch would copy more than {max_shared_items} shared "
+                    f"items across {len(messages)} conversations. Send fewer "
+                    "conversations, reduce the shared fields, or ask the server "
+                    "operator to raise VLLM_MAX_BATCH_CHAT_SHARED_ITEMS."
+                )
+            pending.extend(item.values() if isinstance(item, dict) else item)
         return data
 
     def to_chat_completion_request(

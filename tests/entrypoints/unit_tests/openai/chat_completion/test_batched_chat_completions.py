@@ -258,6 +258,39 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"logit_bias": {"1": 0.5, "2": 1.0}},
+        {"structured_outputs": {"json": {"type": "object"}}},
+        {"response_format": {"type": "json_object"}, "temperature": 0},
+        {"extra_field": [[{}]]},
+    ],
+)
+def test_batch_shared_item_limit(monkeypatch, fields):
+    monkeypatch.setenv("VLLM_MAX_BATCH_CHAT_SHARED_ITEMS", "6")
+    # Each case has three shared items per conversation.
+    messages = [[{"role": "user", "content": "Hello"}]] * 2
+    request = BatchChatCompletionRequest(messages=messages, **fields)
+    assert request.messages == messages
+
+    with pytest.raises(VLLMValidationError, match="6 shared items"):
+        BatchChatCompletionRequest(messages=messages, max_tokens=1, **fields)
+
+
+@pytest.mark.skip_global_cleanup
+def test_batch_default_allows_shared_choices(monkeypatch):
+    monkeypatch.delenv("VLLM_MAX_BATCH_CHAT_SHARED_ITEMS", raising=False)
+    messages = [[{"role": "user", "content": "Hello"}]] * 1024
+    choices = [str(i) for i in range(1100)]
+    request = BatchChatCompletionRequest(
+        messages=messages, structured_outputs={"choice": choices}
+    )
+    assert request.structured_outputs is not None
+    assert request.structured_outputs.choice == choices
+
+
+@pytest.mark.skip_global_cleanup
 def test_batch_rejects_kv_transfer_prompt_token_ids():
     """One pre-tokenized prompt cannot stand in for every conversation."""
     with pytest.raises(

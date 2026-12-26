@@ -363,6 +363,15 @@ Certain API request parameters can have a large impact on resource consumption a
 
 To mitigate this, vLLM enforces a configurable upper bound on the `n` parameter via the `VLLM_MAX_N_SEQUENCES` environment variable (default: **16384**). Requests exceeding this limit are rejected before reaching the engine.
 
+For requests with multiple conversations, `/v1/chat/completions/batch` counts
+each JSON object member and array element outside `messages` once per
+conversation, including nested fields. The Python server returns HTTP 400 if
+the total exceeds `VLLM_MAX_BATCH_CHAT_SHARED_ITEMS` (default 4,194,304).
+For example, a batch of 1,024 conversations can have up to 4,096 shared
+items per conversation. To fit the limit, send fewer conversations or
+reduce shared fields such as the response schema. Operators can adjust
+the limit before starting the server.
+
 On the Python frontend, `/v1/responses` and `/v1/responses/render` stop validating
 the `input` list at the first invalid item and return HTTP 400. The error may
 include several details for that item.
