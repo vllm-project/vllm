@@ -2217,6 +2217,7 @@ MODELS_SUPPORT_VIT_CUDA_GRAPH = [
     "paddleocr_vl",
     "phi4_siglip",
     "eagle2_5",
+    "llava-next",
 ]
 
 

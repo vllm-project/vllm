@@ -76,6 +76,7 @@ class LoRARequest(
     base_model_name: str | None = None
     load_inplace: bool = False
     is_3d_lora_weight: bool = False
+    lora_version: str | None = None
 
 
 class EngineCoreRequest(
@@ -240,6 +241,7 @@ lora_request = EngineCoreRequest(
         base_model_name="base-model",
         load_inplace=True,
         is_3d_lora_weight=True,
+        lora_version="step-1",
     ),
 )
 inplace_lora_request = LoRARequest(

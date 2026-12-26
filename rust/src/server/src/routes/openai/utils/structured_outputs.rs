@@ -161,6 +161,40 @@ mod tests {
     }
 
     #[test]
+    fn rejects_non_object_json_schema_with_bad_request() {
+        for schema in [json!(true), json!([true]), json!(1)] {
+            let error = convert_from_response_format_value(
+                &Some(json!({
+                    "type": "json_schema",
+                    "json_schema": {"name": "answer", "schema": schema.clone()}
+                })),
+                &None,
+            )
+            .unwrap_err();
+
+            assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{schema}");
+            let error = error.to_error_response().error;
+            assert_eq!(error.param.as_deref(), Some("response_format"));
+            assert!(
+                error.message.contains("must be a JSON object or a string"),
+                "{schema}: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_object_structured_outputs_json_with_bad_request() {
+        let error =
+            convert_from_response_format_value(&None, &Some(json!({"json": []}))).unwrap_err();
+
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        let error = error.to_error_response().error;
+        assert_eq!(error.param.as_deref(), Some("structured_outputs"));
+        assert!(error.message.contains("must be a JSON object or a string"));
+    }
+
+    #[test]
     fn non_text_response_format_rejects_structured_outputs() {
         let cases = [
             // Same kind: the two schemas are two constraints, not an override.
