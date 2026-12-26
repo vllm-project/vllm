@@ -40,6 +40,7 @@ from vllm.utils.network_utils import get_open_zmq_ipc_path, make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.v1.kv_offload.base import OffloadingManager, PrepareStoreOutput
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 if TYPE_CHECKING:
@@ -49,6 +50,7 @@ logger = init_logger(__name__)
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+_ManagerT = TypeVar("_ManagerT", bound=OffloadingManager)
 
 _PROCESS_NAME = "OffloadingManager"
 # Covers importing vLLM in a new interpreter from a cold file system.
@@ -99,11 +101,13 @@ class _MethodCodec:
 
 
 def _make_codecs() -> dict[str, _MethodCodec]:
-    return {
-        name: _MethodCodec(name, method)
+    methods = {
+        name: method
         for name, method in inspect.getmembers(OffloadingManager, inspect.isfunction)
         if not name.startswith("_") and name != "shutdown"
     }
+    methods["get_load_spec"] = CPUOffloadingManager.get_load_spec
+    return {name: _MethodCodec(name, method) for name, method in methods.items()}
 
 
 class ManagerProcessClient:
@@ -174,11 +178,11 @@ class ManagerProcessClient:
 
     def submit(
         self,
-        method: Callable[Concatenate[OffloadingManager, _P], _R],
+        method: Callable[Concatenate[_ManagerT, _P], _R],
         *args: _P.args,
         **kwargs: _P.kwargs,
     ) -> Future[_R]:
-        """Send a call of an OffloadingManager method to the child.
+        """Send a call of a manager method to the child.
 
         The arguments are copied before this returns. The child holds the
         manager's lock for each call on its own, not across calls.
@@ -219,7 +223,7 @@ class ManagerProcessClient:
 
     def try_submit(
         self,
-        method: Callable[Concatenate[OffloadingManager, _P], _R],
+        method: Callable[Concatenate[_ManagerT, _P], _R],
         *args: _P.args,
         **kwargs: _P.kwargs,
     ) -> Future[_R] | None:

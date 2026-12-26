@@ -401,6 +401,14 @@ class CPUOffloadingManager(OffloadingManager):
             self._commit_pins[req_context.req_id] = set(ready)
         return CommittedHits(sources, readable=len(ready) == len(sources))
 
+    def get_load_spec(self, keys: Sequence[OffloadKey]) -> CPULoadStoreSpec | None:
+        """Return where the keys are stored, or None unless all can be read."""
+        chunks = [self._get_hit_chunk(key) for key in keys]
+        ready = [chunk for chunk in chunks if chunk is not None and chunk.is_ready]
+        if len(ready) < len(chunks):
+            return None
+        return self._get_load_store_spec(keys, ready)
+
     def _pin(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         if chunk.ref_cnt == 0:
             self._policy.mark_non_evictable(key)
