@@ -66,6 +66,7 @@ from vllm.utils.func_utils import supports_kw
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .inputs.preprocess import parse_dec_only_prompt
+from .segments import SegmentTokenizer, create_segment_tokenizer
 from .types import LiteralChatTemplate
 
 if TYPE_CHECKING:
@@ -1165,14 +1166,48 @@ _T = TypeVar("_T", bound=TokenizerLike)
 class BaseHfRenderer(BaseRenderer[_T]):
     """Shared tokenization and echo reconstruction for HF-family renderers."""
 
+    def __init__(
+        self,
+        config: VllmConfig,
+        tokenizer: _T | None,
+    ) -> None:
+        super().__init__(config, tokenizer)
+
+        self._segment_tokenizer: SegmentTokenizer | None = create_segment_tokenizer(
+            self.tokenizer,
+            envs.VLLM_SEGMENT_TOKENIZE_CACHE_TOKENS,
+        )
+
     def _tokenize_prompt(
         self, prompt: TextPrompt, params: TokenizeParams
     ) -> TokensPrompt:
+        want_offsets = self._wants_offsets(prompt, params)
+        seg_tokenizer = getattr(self, "_segment_tokenizer", None)
+        if seg_tokenizer is not None:
+            want_special_tokens_mask = (
+                params.needs_detokenization
+                and params.truncate_prompt_tokens is not None
+            )
+            kwargs = params.get_encode_kwargs()
+            truncation = bool(kwargs.get("truncation", False))
+            max_length = kwargs.get("max_length")
+            if (
+                not kwargs.get("add_special_tokens", False)
+                and not want_offsets
+                and not want_special_tokens_mask
+                and not (truncation and max_length is None)
+            ):
+                token_ids = seg_tokenizer.encode(prompt["prompt"])
+                if not truncation or (
+                    max_length is not None and len(token_ids) <= max_length
+                ):
+                    return self._build_tokens_prompt(token_ids, prompt)
+
         return tokenize_prompt(
             self.get_tokenizer(),
             prompt,
             params,
-            want_offsets=self._wants_offsets(prompt, params),
+            want_offsets=want_offsets,
         )
 
     def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:
