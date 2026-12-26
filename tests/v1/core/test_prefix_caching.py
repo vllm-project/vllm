@@ -5532,6 +5532,27 @@ def test_lookahead_checkpoint_has_available_hash(
     assert hit_tokens == expected_boundary
 
 
+def test_mamba_output_does_not_label_a_newer_state():
+    """An output can arrive after the next chunk was scheduled."""
+    config = _make_hybrid_kv_cache_config(16, 50, ["full", "mamba"])
+    _replace_group(config, 1, block_size=64)
+    manager = make_kv_cache_manager(
+        config, max_model_len=8192, enable_caching=True, hash_block_size=16
+    )
+    request = make_request("0", list(range(35)), 16, sha256)
+    for num_new_tokens in (32, 3):
+        manager.new_step_starts()
+        assert manager.allocate_slots(request, num_new_tokens) is not None
+        request.num_computed_tokens += num_new_tokens
+        request.num_in_flight_tokens += num_new_tokens
+    (state,) = manager.get_blocks(request.request_id).blocks[1]
+    assert state.block_hash is None
+
+    request.num_in_flight_tokens -= 32
+    manager.cache_blocks(request)
+    assert state.block_hash is None
+
+
 def test_hash_lookahead_hybrid_mamba_hits_partial_prompt_boundary():
     hash_block_size = 16
     mamba_block_size = 544

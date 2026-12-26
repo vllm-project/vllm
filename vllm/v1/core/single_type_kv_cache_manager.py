@@ -3068,6 +3068,9 @@ class MambaManager(SingleTypeKVCacheManager):
             and request.num_computed_tokens < num_tokens <= request.num_prompt_tokens
         ):
             return None
+        # A later scheduled chunk overwrites the state in place.
+        if request.num_computed_tokens > num_tokens:
+            return None
 
         block_idx = cdiv(num_tokens, self.block_size) - 1
         blocks = self.req_to_blocks[request.request_id]
