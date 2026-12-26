@@ -1459,7 +1459,11 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 mask_num,
             ):
                 block_index = start // db.store_layout.block_size
-                if block_index >= len(mask) or not mask[block_index]:
+                if (
+                    block_index >= len(mask)
+                    or not mask[block_index]
+                    or req_meta.block_ids[g_idx][block_index] == NULL_BLOCK_ID
+                ):
                     continue
                 boundary_tokens = (
                     tail_key_boundaries.get(g_idx) if end == token_len else None

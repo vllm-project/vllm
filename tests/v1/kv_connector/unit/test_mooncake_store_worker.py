@@ -340,7 +340,7 @@ def _make_load_req(
     return ReqMeta(
         req_id=req_id,
         token_len_chunk=token_len,
-        block_ids=(list(range(len(block_hashes))),),
+        block_ids=(list(range(1, len(block_hashes) + 1)),),
         block_hashes=block_hashes,
         load_spec=LoadSpec(
             vllm_cached_tokens=vllm_cached_tokens,
@@ -2257,7 +2257,7 @@ def test_store_recving_thread_reports_failed_block_ids():
     )
 
     assert thread.get_and_clear_finished_requests() == {"req-a"}
-    assert thread.get_and_clear_block_ids_with_load_errors() == {1, 2}
+    assert thread.get_and_clear_block_ids_with_load_errors() == {2, 3}
     assert thread.get_and_clear_block_ids_with_load_errors() == set()
 
 
@@ -2274,7 +2274,7 @@ def test_store_recving_thread_reports_failed_block_ids_after_rotation():
         )
     )
 
-    assert thread.get_and_clear_block_ids_with_load_errors() == {2}
+    assert thread.get_and_clear_block_ids_with_load_errors() == {3}
 
 
 def test_store_recving_thread_reports_all_attempted_blocks_on_exception():
@@ -2291,7 +2291,7 @@ def test_store_recving_thread_reports_all_attempted_blocks_on_exception():
     )
 
     assert thread.get_and_clear_finished_requests() == {"req-a"}
-    assert thread.get_and_clear_block_ids_with_load_errors() == {0, 1, 2}
+    assert thread.get_and_clear_block_ids_with_load_errors() == {1, 2, 3}
 
 
 def test_store_recving_thread_finishes_when_group_masks_select_no_keys(monkeypatch):
@@ -2310,6 +2310,25 @@ def test_store_recving_thread_finishes_when_group_masks_select_no_keys(monkeypat
     assert thread.get_and_clear_finished_requests() == {"req-a"}
     assert thread.get_and_clear_block_ids_with_load_errors() == set()
     store.batch_get_into_multi_buffers.assert_not_called()
+
+
+def test_store_recving_thread_skips_null_blocks_in_load_mask():
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [256, 256]
+    thread = _make_store_recving_thread(store)
+    req = _make_load_req("req-a", [b"a0", b"a1", b"a2"], token_len=48)
+    req.block_ids = ([NULL_BLOCK_ID, 2, 3],)
+
+    thread._handle_request(req)
+
+    keys, addrs, _ = store.batch_get_into_multi_buffers.call_args.args
+    assert keys == [
+        "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0@6131",
+        "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0@6132",
+    ]
+    assert addrs == [[_ADDR0 + 2 * 256], [_ADDR0 + 3 * 256]]
+    assert thread.get_and_clear_finished_requests() == {"req-a"}
+    assert thread.get_and_clear_block_ids_with_load_errors() == set()
 
 
 def test_store_worker_get_block_ids_with_load_errors_delegates_to_recv_thread():
@@ -2822,8 +2841,8 @@ def test_recv_thread_splits_disk_offload_loads_by_budget():
     assert second_keys == [
         "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0@6132",
     ]
-    assert first_addrs == [[_ADDR0], [_ADDR0 + 256]]
-    assert second_addrs == [[_ADDR0 + 2 * 256]]
+    assert first_addrs == [[_ADDR0 + 256], [_ADDR0 + 2 * 256]]
+    assert second_addrs == [[_ADDR0 + 3 * 256]]
     assert first_sizes == [[256], [256]]
     assert second_sizes == [[256]]
 
@@ -2845,7 +2864,7 @@ def test_recv_thread_stops_after_first_failing_disk_offload_sub_batch():
     thread._handle_request(req)
 
     assert store.batch_get_into_multi_buffers.call_count == 1
-    assert thread.get_and_clear_block_ids_with_load_errors() == {0, 1, 2}
+    assert thread.get_and_clear_block_ids_with_load_errors() == {1, 2, 3}
 
 
 def test_recv_thread_skips_split_when_budget_holds_all_keys():
@@ -2894,7 +2913,7 @@ def test_recv_thread_reports_unsplittable_key_larger_than_budget():
     thread._handle_request(req)
 
     assert store.batch_get_into_multi_buffers.call_count == 0
-    assert thread.get_and_clear_block_ids_with_load_errors() == {0, 1, 2}
+    assert thread.get_and_clear_block_ids_with_load_errors() == {1, 2, 3}
 
 
 def test_recv_thread_partial_load_failure_reports_block_ids_without_hma():
@@ -2905,7 +2924,7 @@ def test_recv_thread_partial_load_failure_reports_block_ids_without_hma():
 
     thread._handle_request(_make_load_req("req-a", [b"h0", b"h1"], token_len=32))
 
-    assert thread.get_and_clear_block_ids_with_load_errors() == {0}
+    assert thread.get_and_clear_block_ids_with_load_errors() == {1}
     assert thread.get_and_clear_failed_requests() == {"req-a"}
     assert thread.get_and_clear_finished_requests() == {"req-a"}
 
