@@ -27,7 +27,7 @@ from vllm.parser.mistral import MistralParser
 from vllm.parser.muse import MuseParser
 from vllm.parser.nemotron_v3 import NemotronV3Parser
 from vllm.parser.plamo3 import Plamo3Parser
-from vllm.parser.qwen3 import Qwen3Parser
+from vllm.parser.qwen3 import Qwen3Parser, Qwen3StrictParser
 from vllm.parser.qwen4 import Qwen4Parser
 from vllm.parser.ripple import RippleParser
 from vllm.parser.seed_oss import SeedOssParser
@@ -98,6 +98,8 @@ from vllm.parser.zaya import ZayaParser
     Qwen3ParserReasoningAdapter,
     Qwen3ParserToolAdapter,
 ) = make_adapters(Qwen3Parser)
+
+_, Qwen3StrictParserToolAdapter = make_adapters(Qwen3StrictParser)
 
 (
     Qwen4ParserReasoningAdapter,

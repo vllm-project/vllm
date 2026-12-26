@@ -196,6 +196,7 @@ def qwen3_config(
     tool_start: str = TOOL_CALL_START,
     tool_end: str = TOOL_CALL_END,
     turn_boundary_tokens: frozenset[str] = frozenset(),
+    allow_bare_func_prefix: bool = True,
 ) -> ParserEngineConfig:
     return ParserEngineConfig(
         name=name,
@@ -248,9 +249,15 @@ def qwen3_config(
                 (EventType.REASONING_END, EventType.TOOL_CALL_START),
             ),
             # Fallback: <function= without a preceding <tool_call>
-            (ParserState.CONTENT, "FUNC_PREFIX"): Transition(
-                ParserState.TOOL_NAME,
-                (EventType.TOOL_CALL_START,),
+            **(
+                {
+                    (ParserState.CONTENT, "FUNC_PREFIX"): Transition(
+                        ParserState.TOOL_NAME,
+                        (EventType.TOOL_CALL_START,),
+                    ),
+                }
+                if allow_bare_func_prefix
+                else {}
             ),
             (ParserState.TOOL_PREAMBLE, "TOOL_END"): Transition(
                 ParserState.CONTENT,
@@ -337,9 +344,9 @@ class Qwen3Parser(ParserEngine):
     - `<tool_call>` as implicit reasoning end (a grammar transition, so it
       also feeds `is_reasoning_end` and the structured-output gate)
 
-    Subclasses that share the grammar but differ only in the four wrapper
-    token strings (reasoning + tool-call) override the class attributes
-    below; everything else is inherited unchanged.
+    Subclasses that share the grammar but differ only in the wrapper tokens
+    or `ALLOW_BARE_FUNC_PREFIX` override the class attributes below;
+    everything else is inherited unchanged.
     """
 
     CONFIG_NAME = "qwen3"
@@ -348,15 +355,20 @@ class Qwen3Parser(ParserEngine):
     TOOL_START = TOOL_CALL_START
     TOOL_END = TOOL_CALL_END
     TURN_BOUNDARIES: frozenset[str] = CHATML_TURN_BOUNDARIES
+    ALLOW_BARE_FUNC_PREFIX: bool = True
 
     def __init__(
         self,
         tokenizer: TokenizerLike,
         tools: list[Tool] | None = None,
+        *,
+        allow_bare_func_prefix: bool | None = None,
         **kwargs,
     ) -> None:
         chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
         thinking = chat_kwargs.get("enable_thinking", True)
+        if allow_bare_func_prefix is None:
+            allow_bare_func_prefix = self.ALLOW_BARE_FUNC_PREFIX
         if "parser_engine_config" not in kwargs:
             kwargs["parser_engine_config"] = qwen3_config(
                 thinking=thinking,
@@ -366,6 +378,7 @@ class Qwen3Parser(ParserEngine):
                 tool_start=self.TOOL_START,
                 tool_end=self.TOOL_END,
                 turn_boundary_tokens=self.TURN_BOUNDARIES,
+                allow_bare_func_prefix=allow_bare_func_prefix,
             )
         self.thinking_enabled = thinking
         super().__init__(
@@ -389,3 +402,10 @@ class Qwen3Parser(ParserEngine):
         if not self.thinking_enabled:
             return None, model_output
         return super().extract_reasoning(model_output, request)
+
+
+class Qwen3StrictParser(Qwen3Parser):
+    """Qwen3 parser that requires `<tool_call>` to open tool calls."""
+
+    CONFIG_NAME = "qwen3_strict"
+    ALLOW_BARE_FUNC_PREFIX = False
