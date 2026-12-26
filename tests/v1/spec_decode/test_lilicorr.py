@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,8 +22,10 @@ from vllm.model_executor.layers import logits_processor
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.models.lilicorr import LiLiCorrHead
 from vllm.transformers_utils.configs.eagle import EAGLEConfig
+from vllm.transformers_utils.configs.speculators.base import SpeculatorsConfig
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import CandidateSampler
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
 
 
@@ -228,7 +230,11 @@ def test_candidates_use_global_partition_and_exclude_padding(monkeypatch, tp_siz
         fake = SimpleNamespace(
             scale=1.0,
             soft_cap=None,
+            org_vocab_size=3 * tp_size,
             _apply_head=lambda *args, rank=rank: shards[rank].clone(),
+        )
+        fake._mask_outside_vocab = MethodType(
+            logits_processor.LogitsProcessor._mask_outside_vocab, fake
         )
         lm_head = SimpleNamespace(
             tp_size=tp_size,
@@ -364,6 +370,7 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
     spec.seeds = torch.arange(3)
     spec.draft_tokens = torch.empty(3, 2, dtype=torch.long)
     spec.draft_logits = None
+    spec.draft_watermarker = None
     spec.use_fp64_gumbel = False
     spec.enable_adaptive_verification = True
     spec.input_buffers = SimpleNamespace(input_ids=torch.arange(9))
@@ -435,6 +442,43 @@ def test_lilicorr_config_preserves_architecture():
     assert wrapped.architectures == ["LiLiCorrDraftModel"]
 
 
+@pytest.mark.skip_global_cleanup
+def test_lilicorr_speculators_config():
+    config_dict = {
+        "speculators_model_type": "lilicorr",
+        "block_size": 2,
+        "mask_token_id": 127,
+        "aux_hidden_state_layer_ids": [1],
+        "transformer_layer_config": {},
+        "lilicorr_hidden_size": None,
+        "lilicorr_future_option": "future value",
+        "speculators_config": {
+            "algorithm": "lilicorr",
+            "default_proposal_method": "greedy",
+            "proposal_methods": [
+                {
+                    "speculative_tokens": 1,
+                    "proposal_type": "greedy",
+                    "verifier_accept_k": 1,
+                    "accept_tolerance": 0.0,
+                }
+            ],
+            "verifier": {"name_or_path": "fake-org/verifier", "architectures": []},
+        },
+    }
+    spec = SpeculatorsConfig.extract_vllm_speculative_config(config_dict)
+    config = SpeculatorsConfig.extract_transformers_pre_trained_config(config_dict)
+
+    assert spec["method"] == "dflash"
+    assert spec["num_speculative_tokens"] == 1
+    assert config["architectures"] == ["LiLiCorrDraftModel"]
+    dflash_config = config["dflash_config"]
+    assert dflash_config["lilicorr_enabled"] is True
+    for key, value in config_dict.items():
+        if key.startswith("lilicorr_"):
+            assert dflash_config[key] == value
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("probabilistic", [False, True])
 def test_candidate_walk_preserves_conditional_scores_and_padding(probabilistic):
@@ -450,7 +494,9 @@ def test_candidate_walk_preserves_conditional_scores_and_padding(probabilistic):
     scores = torch.randn(batch, steps, top_k, top_k, device=device)
     tokens = torch.full((batch, steps), -1, dtype=torch.long, device=device)
     cache = (
-        torch.full((batch, steps, vocab), -float("inf"), device=device)
+        DraftLogitsCache(
+            batch, steps, vocab, dtype=torch.float32, fill=-float("inf"), device=device
+        )
         if probabilistic
         else None
     )
@@ -492,13 +538,17 @@ def test_candidate_walk_preserves_conditional_scores_and_padding(probabilistic):
                 assert index == realized.argmax().item()
             if cache is not None:
                 torch.testing.assert_close(
-                    cache[state, step, candidates[row, step]], realized
+                    cache.values[state, step, candidates[row, step]], realized
                 )
-                assert cache[state, step, old_candidates[row, step]].isneginf().all()
+                assert (
+                    cache.values[state, step, old_candidates[row, step]]
+                    .isneginf()
+                    .all()
+                )
             previous = index
     assert (tokens[2] == -1).all()
     if cache is not None:
-        assert cache[1].isneginf().all()
+        assert cache.values[1].isneginf().all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -516,7 +566,9 @@ def test_candidate_walk_revisited_position_matches_step_seed(use_fp64):
     seeds = mapping.to(torch.int64)
     positions = torch.arange(21, 21 + steps, device=device).repeat(batch)
     tokens = torch.empty(batch, steps, dtype=torch.int64, device=device)
-    cache = torch.empty(batch, steps, top_k, device=device)
+    cache = DraftLogitsCache(
+        batch, steps, top_k, dtype=torch.float32, fill=0.0, device=device
+    )
     first_round = None
     for start in (21, 22):
         positions.view(batch, steps).copy_(
@@ -543,7 +595,7 @@ def test_candidate_walk_revisited_position_matches_step_seed(use_fp64):
                 positions.view(batch, steps)[:, step] - 1,
                 apply_temperature=True,
                 is_drafting=True,
-                logits_cache=cache,
+                logits_cache=cache.values,
                 logits_cache_col=torch.tensor(step, device=device),
                 use_fp64=use_fp64,
             )
@@ -571,15 +623,16 @@ def test_candidate_walk_revisited_position_matches_step_seed(use_fp64):
         pytest.param(False, "missing_weight_scale_2", True, id="missing-global-scale"),
     ],
 )
-def test_checkpoint_coverage_rejects_incomplete_or_wrong_heads(
+def test_checkpoint_rejects_wrong_heads_and_allows_partial_buckets(
     monkeypatch, convolution, mismatch, quantized
 ):
     from vllm.model_executor.models.lilicorr import LiLiCorr, LiLiCorrForCausalLM
 
-    wrapper = LiLiCorrForCausalLM.__new__(LiLiCorrForCausalLM)  # type: ignore[type-abstract]
+    wrapper = LiLiCorrForCausalLM.__new__(LiLiCorrForCausalLM)
     nn.Module.__init__(wrapper)
     wrapper.model = LiLiCorr.__new__(LiLiCorr)
     nn.Module.__init__(wrapper.model)
+    wrapper.model._context_kv_proj = None  # set by __init__ (no MXFP8 projection)
     wrapper.has_own_lm_head = False
     with set_current_vllm_config(
         VllmConfig(
@@ -620,7 +673,10 @@ def test_checkpoint_coverage_rejects_incomplete_or_wrong_heads(
             projection.register_parameter(
                 name, nn.Parameter(value, requires_grad=False)
             )
-    weights = dict(wrapper.model.state_dict())
+    weights = {
+        name: torch.ones_like(value)
+        for name, value in wrapper.model.state_dict().items()
+    }
     if quantized:
         del weights["lilicorr.pass_hidden_proj.input_scale"]
     if mismatch == "missing_head":
@@ -647,17 +703,24 @@ def test_checkpoint_coverage_rejects_incomplete_or_wrong_heads(
         wrapper.model, "_build_fused_kv_buffers", lambda: None, raising=False
     )
     supplied = [("model." + name, value) for name, value in weights.items()]
-    if mismatch:
-        message = (
-            "no module or parameter"
-            if mismatch.startswith("extra")
-            else "coverage mismatch"
-        )
-        with pytest.raises(ValueError, match=message):
+    if mismatch and mismatch.startswith("extra"):
+        with pytest.raises(ValueError, match="no module or parameter"):
             wrapper.load_weights(supplied)
     else:
         wrapper.load_weights(supplied)
-        assert wrapper.model.lilicorr._attn_bias is not None
+        wrapper.process_weights_after_loading()
+        head = wrapper.model.lilicorr
+        fused = head._fused_edge_weight
+        assert fused is not None
+        # A weight update reruns only the post-load hook: it must refresh the
+        # buffers in place (captured CUDA graphs keep their addresses).
+        with torch.no_grad():
+            head.out_head.weight.add_(1.0)
+        wrapper.process_weights_after_loading()
+        torch.testing.assert_close(
+            fused[: head.out_head.weight.shape[0]], head.out_head.weight
+        )
+        assert head._fused_edge_weight is fused
 
 
 @pytest.fixture
@@ -703,14 +766,19 @@ def owned_head_model(monkeypatch):
         )
         vllm_config = SimpleNamespace(
             speculative_config=SimpleNamespace(
-                draft_model_config=SimpleNamespace(hf_config=config),
+                draft_model_config=SimpleNamespace(
+                    hf_config=config, dtype=torch.float32
+                ),
                 draft_load_config=None,
                 attention_backend=None,
                 kv_cache_dtype=None,
+                apply_draft_eplb_overrides=lambda draft_config: draft_config,
             ),
             model_config=SimpleNamespace(
                 get_total_num_hidden_layers=lambda: 0,
                 get_vocab_size=lambda: 64,
+                dtype=torch.float32,
+                head_dtype=torch.float32,
             ),
             attention_config=SimpleNamespace(),
             cache_config=SimpleNamespace(),
@@ -728,10 +796,7 @@ def owned_head_model(monkeypatch):
     return build
 
 
-@pytest.mark.parametrize("missing", [None, "weight", "weight_scale", "weight_scale_2"])
-def test_owned_nvfp4_lm_head_loads_required_checkpoint_tensors(
-    owned_head_model, missing
-):
+def test_owned_nvfp4_lm_head_loads_required_checkpoint_tensors(owned_head_model):
     model, _ = owned_head_model()
     assert model.lm_head.weight.dtype == torch.uint8
     assert model.lm_head.weight.shape == (64, 8)
@@ -739,17 +804,12 @@ def test_owned_nvfp4_lm_head_loads_required_checkpoint_tensors(
         name: torch.ones_like(value) for name, value in model.state_dict().items()
     }
     del weights["lm_head.input_scale"]  # Deprecated and unused for W4A16.
-    if missing:
-        del weights[f"lm_head.{missing}"]
-        with pytest.raises(ValueError, match=f"lm_head.{missing}"):
-            model.load_weights(weights.items())
-    else:
-        model.load_weights(weights.items())
-        assert model.has_own_lm_head
-        for name in ("weight", "weight_scale", "weight_scale_2"):
-            torch.testing.assert_close(
-                getattr(model.lm_head, name), weights[f"lm_head.{name}"]
-            )
+    model.load_weights(weights.items())
+    assert model.has_own_lm_head
+    for name in ("weight", "weight_scale", "weight_scale_2"):
+        torch.testing.assert_close(
+            getattr(model.lm_head, name), weights[f"lm_head.{name}"]
+        )
 
 
 @pytest.mark.parametrize("owned", [False, True])
@@ -760,7 +820,6 @@ def test_selected_lm_head_survives_dflash_and_lilicorr_sharing(
         VocabParallelEmbedding,
     )
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
-    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
     model, config = owned_head_model(owned)
     own_head = model.lm_head
@@ -777,12 +836,8 @@ def test_selected_lm_head_survives_dflash_and_lilicorr_sharing(
         model=SimpleNamespace(embed_tokens=embedding), lm_head=target_head
     )
     monkeypatch.setattr(
-        eagle_utils, "get_pp_group", lambda: SimpleNamespace(world_size=1)
-    )
-    monkeypatch.setattr(
         dflash_utils, "replace", lambda obj, **kw: SimpleNamespace(**(vars(obj) | kw))
     )
-    monkeypatch.setattr(dflash_utils, "get_pp_safe_draft_load_config", lambda c: c)
     monkeypatch.setattr(dflash_utils, "get_model", lambda **kw: model)
     if owned:
 

@@ -3,19 +3,26 @@
 """Behavior checks for FlashInfer SM120 sparse MLA backend selection."""
 
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import torch
 
 from vllm.config import set_current_vllm_config
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
-    _required_sm120_sparse_topk,
+    required_sm120_sparse_topk,
 )
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils import flashinfer as fi_utils
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     FlashInferMLASparseSM120Backend,
 )
+from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
+    FlashInferMLASparseSM120Impl,
+)
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
 
 
 def _fake_vllm_config(model_type: str) -> SimpleNamespace:
@@ -34,11 +41,45 @@ def test_sm120_backend_uses_dedicated_backend_name() -> None:
     )
 
 
-def test_sm120_backend_uses_sparse_mqa_for_prefill() -> None:
-    impl_cls = FlashInferMLASparseSM120Backend.get_impl_cls()
+def test_sm120_dense_prefill_requires_rope_tail(monkeypatch) -> None:
+    monkeypatch.setattr(fi_utils, "has_flashinfer_sparse_mla_sm120", lambda: True)
+    vllm_config = _fake_vllm_config("deepseek_v32")
+    vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
 
-    assert impl_cls.is_sparse
-    assert not impl_cls.supports_dense_mha_prefill
+    def build_impl(qk_rope_head_dim: int):
+        def fake_common_init(self, *args, **kwargs) -> None:
+            self.qk_rope_head_dim = qk_rope_head_dim
+            self.topk_indices_buffer = kwargs["topk_indices_buffer"]
+
+        monkeypatch.setattr(
+            "vllm.model_executor.layers.attention.sparse_mla_attention."
+            "SparseMLACommonImpl.__init__",
+            fake_common_init,
+        )
+        with set_current_vllm_config(vllm_config):
+            return FlashInferMLASparseSM120Impl(
+                num_heads=64,
+                head_size=512 + qk_rope_head_dim,
+                scale=1.0,
+                num_kv_heads=1,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="fp8_ds_mla",
+                logits_soft_cap=None,
+                attn_type="decoder",
+                kv_sharing_target_layer_name=None,
+                q_lora_rank=None,
+                kv_lora_rank=512,
+                qk_nope_head_dim=128,
+                qk_rope_head_dim=qk_rope_head_dim,
+                qk_head_dim=128 + qk_rope_head_dim,
+                v_head_dim=512,
+                kv_b_proj=cast("ColumnParallelLinear", None),
+                topk_indices_buffer=torch.empty(1, dtype=torch.int32),
+            )
+
+    assert build_impl(qk_rope_head_dim=64).supports_dense_mha_prefill
+    assert not build_impl(qk_rope_head_dim=0).supports_dense_mha_prefill
 
 
 def test_v32_glm_sm120_backend_accepts_glm_block_size(
@@ -90,5 +131,5 @@ def test_sm120_dsv4_required_topk_tracks_dspark_width() -> None:
         speculative_config=SimpleNamespace(num_speculative_tokens=5),
     )
 
-    assert _required_sm120_sparse_topk(causal, 128) == 128
-    assert _required_sm120_sparse_topk(dspark, 128) == 192
+    assert required_sm120_sparse_topk(causal, 128) == 128
+    assert required_sm120_sparse_topk(dspark, 128) == 192

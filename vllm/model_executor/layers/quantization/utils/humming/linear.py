@@ -3,36 +3,122 @@
 """Prepare and execute Humming linear layers."""
 
 import json
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.utils.humming as _hm
 from vllm import envs
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+    expose_input_quant_key,
+)
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     check_and_fallback_input_schema,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    ScaleLayout,
+    kFp8DynamicTokenSym,
+    kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
+    kMxfp8Dynamic,
+    kNvfp4Dynamic,
+)
+from vllm.model_executor.utils import (
+    get_live_param,
+    kernel_parameters,
+    move_parameter,
+    replace_parameter,
+    retire_parameter,
+    set_kernel_parameter,
+)
 
 if TYPE_CHECKING:
     from vllm.utils.humming import BaseInputSchema, LayerConfig
+
+# A param the conversion leaves unused keeps its loaded data, retired, when it is
+# at most this fraction of the largest converted tensor (scalars, per-tensor and
+# per-channel scales); a larger one backs a new tensor (its data is in them).
+_KEEP_UNUSED_FRACTION = 1 / 256
+
+
+def _nbytes(t: torch.Tensor) -> int:
+    return t.numel() * t.element_size()
+
+
+def replace_layer_parameters(
+    layer: torch.nn.Module, tensors: dict[str, torch.Tensor], names: list[str]
+) -> None:
+    """Write `tensors` into `layer`, keeping existing parameter objects.
+
+    A param in `names` that gets no new tensor stays registered: an alias of a
+    replaced param follows it; one whose storage a new tensor is in, or a large
+    one, is also registered under a new name (see `move_parameter`); any other
+    keeps its data, retired."""
+    params = layer._parameters
+    replaced = {id(p) for name in tensors if (p := params.get(name)) is not None}
+    leftovers = {
+        name: p
+        for name in names
+        if name not in tensors
+        and (p := params.get(name)) is not None
+        and id(p) not in replaced
+    }
+
+    def adopt(src: str, dst: str) -> None:
+        move_parameter(layer, src, dst)
+        for name in [n for n, p in leftovers.items() if p is params[src]]:
+            del leftovers[name]
+
+    new = [name for name in tensors if name not in params]
+    for name in new:
+        ptr = tensors[name].untyped_storage().data_ptr()
+        src = next(
+            (n for n, p in leftovers.items() if p.untyped_storage().data_ptr() == ptr),
+            None,
+        )
+        if ptr and src is not None:
+            adopt(src, name)
+    limit = _KEEP_UNUSED_FRACTION * max(map(_nbytes, tensors.values()), default=0)
+    large = sorted(
+        (n for n, p in leftovers.items() if _nbytes(p) > limit),
+        key=lambda n: _nbytes(leftovers[n]),
+        reverse=True,
+    )
+    free = sorted(
+        (n for n in new if n not in params),
+        key=lambda n: _nbytes(tensors[n]),
+        reverse=True,
+    )
+    for src, dst in zip(large, free):
+        if src in leftovers:
+            adopt(src, dst)
+    for name in leftovers:
+        retire_parameter(layer, name)
+    for name, tensor in tensors.items():
+        set_kernel_parameter(layer, name, tensor)
 
 
 def convert_linear_layer_to_humming_standard(
     layer: LinearBase, name_map: dict[str, str]
 ):
     """Rename/reshape a linear layer's quantized params (the canonical MPLinear
-    layout: ``weight_packed`` int32 + ``weight_scale``) into the parameter names
-    and layout humming's weight schema expects (``weight`` / ``weight_scale``)."""
+    layout: `weight_packed` int32 + `weight_scale`) into the parameter names
+    and layout humming's weight schema expects (`weight` / `weight_scale`)."""
     for name, checkpoint_name in name_map.items():
-        tensor = getattr(layer, checkpoint_name)
-        delattr(layer, checkpoint_name)
+        param = getattr(layer, checkpoint_name)
+        tensor = param.data
 
         if name == "weight":
             # (input_dim, output_dim) after PWAL, if it transposed the weight.
             input_dim, output_dim = getattr(
                 layer,
                 "processed_weight_dims",
-                (getattr(tensor, "input_dim", 1), getattr(tensor, "output_dim", 0)),
+                (getattr(param, "input_dim", 1), getattr(param, "output_dim", 0)),
             )
 
             if input_dim == 0 and output_dim == 1:
@@ -42,29 +128,28 @@ def convert_linear_layer_to_humming_standard(
 
             tensor = tensor.view(tensor.size(0), -1).view(torch.int32)
         elif name in ["weight_scale", "zero_point"]:
-            if getattr(tensor, "output_dim", 0) == 1:
+            if getattr(param, "output_dim", 0) == 1:
                 tensor = tensor.transpose(0, 1).contiguous()
             if tensor.ndim == 1:
                 tensor = tensor.unsqueeze(1)
 
             tensor = tensor.view(torch.int32) if name == "zero_point" else tensor
 
-        if isinstance(tensor, torch.nn.Parameter):
-            param = tensor
-        else:
-            param = torch.nn.Parameter(tensor, requires_grad=False)
-
-        setattr(layer, name, param)
+        if name != checkpoint_name:
+            # One param under both names: the loader keeps its name.
+            move_parameter(layer, checkpoint_name, name)
+        replace_parameter(layer, name, tensor)
 
 
-def prepare_humming_linear_layer_config(
+def prepare_humming_linear(
     layer: LinearBase,
     quant_config: dict,
     input_quant_config: dict | None = None,
     *,
     input_schema: "BaseInputSchema | None" = None,
     allow_input_schema_fallback: bool = True,
-) -> "LayerConfig":
+    hadamard_block_size: int | None = None,
+) -> "HummingLinearForward":
     from vllm.utils.humming import (
         BaseInputSchema,
         BaseWeightSchema,
@@ -91,7 +176,7 @@ def prepare_humming_linear_layer_config(
     shape_n_stacks = layer.output_partition_sizes
 
     # Step 1: convert weight and input schemas to humming standard format
-    source_tensors = dict(layer.named_parameters(recurse=False))
+    source_tensors = kernel_parameters(layer)
     weight_schema, tensors = weight_schema.convert_humming(
         tensors=source_tensors,
         shape_n_stacks=shape_n_stacks,
@@ -118,6 +203,8 @@ def prepare_humming_linear_layer_config(
             "Use symmetric weights or a different activation bit width."
         )
 
+    if hadamard_block_size is not None:
+        weight_schema = replace(weight_schema, hadamard_block_size=hadamard_block_size)
     tensors.update(input_tensors)
     layer.weight_schema = weight_schema
     input_schema = check_and_fallback_input_schema(
@@ -148,54 +235,148 @@ def prepare_humming_linear_layer_config(
     if "bias" in tensors:
         zero_bias = torch.zeros_like(tensors["bias"])
         layer.register_buffer("zero_bias", zero_bias)
-    for name, _ in list(layer.named_parameters(recurse=False)):
-        delattr(layer, name)
-    for name, tensor in tensors.items():
-        param = torch.nn.Parameter(tensor, requires_grad=False)
-        setattr(layer, name, param)
+    replace_layer_parameters(layer, tensors, list(layer._parameters))
 
-    return config
+    return HummingLinearForward.from_layer(
+        layer, config, weight_schema.hadamard_block_size
+    )
 
 
-def get_humming_linear_compute_config() -> str:
-    return json.dumps(
-        {
-            "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
-            "use_f16_accum": envs.VLLM_HUMMING_USE_F16_ACCUM,
-            "gemm_type": "dense",
+@dataclass(frozen=True)
+class HummingLinearForward:
+    """The forward of one Humming linear layer, with its arguments resolved and
+    its pre-quantized input contract published once `process_weights_after_loading`
+    has settled the layer's parameters."""
+
+    layer_config: "LayerConfig"
+    compute_config: str
+    locks: torch.Tensor
+    tensors: dict[str, torch.Tensor | None]
+    input_scale: torch.Tensor | None
+    bias: torch.Tensor | None
+    zero_bias: torch.Tensor | None
+    hadamard_block_size: int
+    quant_key: QuantKey | None
+    scale_layout: ScaleLayout | None
+
+    def input_quant_key(self) -> QuantKey | None:
+        return self.quant_key
+
+    def input_scale_layout(self) -> ScaleLayout | None:
+        return self.scale_layout
+
+    @classmethod
+    def from_layer(
+        cls,
+        layer: torch.nn.Module,
+        layer_config: "LayerConfig",
+        hadamard_block_size: int,
+    ) -> "HummingLinearForward":
+        from vllm.utils.humming import InputQuantizationMode as Mode
+        from vllm.utils.humming import dtypes as hd
+
+        mode = layer_config.input_quant_mode
+        tensors = {
+            name: get_live_param(layer, name)
+            for name in ("weight", "weight_scale", "zero_point", "weight_scale_2")
         }
-    )
+        input_scale = (
+            get_live_param(layer, "input_scale") if mode.should_quantize else None
+        )
+        tensors["input_scale_2"] = (
+            get_live_param(layer, "input_scale_2") if mode.has_secondary_scale else None
+        )
+        # Pre-quantized inputs bypass Hadamard rotation.
+        quant_key = scale_layout = None
+        if hadamard_block_size <= 1:
+            match (
+                mode,
+                layer_config.a_dtype,
+                layer_config.input_scale_group_size,
+                layer_config.as_dtype,
+            ):
+                case (Mode.StaticTensor, hd.float8e4m3, 0, hd.float32):
+                    quant_key = kFp8StaticTensorSym
+                case (Mode.DynamicToken, hd.float8e4m3, 0, hd.float32):
+                    quant_key = kFp8DynamicTokenSym
+                case (Mode.DynamicToken, hd.int8, 0, hd.float32):
+                    quant_key = kInt8DynamicTokenSym
+                case (
+                    Mode.StaticTensorDynamicGroup,
+                    hd.float4e2m1,
+                    16,
+                    hd.float8e4m3,
+                ) if layer_config.use_block_scaled_mma:
+                    quant_key, scale_layout = kNvfp4Dynamic, ScaleLayout.ROW_MAJOR
+                case (
+                    Mode.DynamicGroup,
+                    hd.float8e4m3,
+                    32,
+                    hd.float8e8m0,
+                ) if layer_config.use_block_scaled_mma:
+                    quant_key, scale_layout = kMxfp8Dynamic, ScaleLayout.ROW_MAJOR
+        if quant_key == kNvfp4Dynamic:
+            scale2 = tensors["input_scale_2"]
+            assert scale2 is not None
+            set_kernel_parameter(
+                layer, "input_global_scale_inv", scale2.reshape(()).reciprocal()
+            )
+        fwd = cls(
+            layer_config=layer_config,
+            compute_config=json.dumps(
+                {
+                    "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
+                    "use_f16_accum": envs.VLLM_HUMMING_USE_F16_ACCUM,
+                    "gemm_type": "dense",
+                }
+            ),
+            locks=_hm.create_humming_locks(layer.weight.device),
+            tensors=tensors,
+            input_scale=input_scale,
+            bias=get_live_param(layer, "bias"),
+            zero_bias=get_live_param(layer, "zero_bias"),
+            hadamard_block_size=hadamard_block_size,
+            quant_key=quant_key,
+            scale_layout=scale_layout,
+        )
+        expose_input_quant_key(layer, fwd)
+        # Read by maybe_humming_act_quant to quantize this layer's input early.
+        layer.humming_forward = fwd
+        return fwd
 
-
-def apply_humming_linear(
-    layer: LinearBase,
-    x: torch.Tensor,
-    *,
-    skip_bias_add: bool = False,
-    layer_config: "LayerConfig",
-    compute_config: str,
-    locks: torch.Tensor,
-) -> torch.Tensor:
-    from vllm.utils.humming import humming_forward
-
-    mode = layer_config.input_quant_mode
-    input_scale = getattr(layer, "input_scale", None) if mode.should_quantize else None
-    input_scale_2 = (
-        getattr(layer, "input_scale_2", None) if mode.has_secondary_scale else None
-    )
-    flatten_inputs = x.reshape(-1, x.size(-1))
-    output = humming_forward(
-        layer_config,
-        inputs=flatten_inputs,
-        weight=layer.weight,
-        weight_scale=getattr(layer, "weight_scale", None),
-        zero_point=getattr(layer, "zero_point", None),
-        bias=getattr(layer, "zero_bias" if skip_bias_add else "bias", None),
-        weight_scale_2=getattr(layer, "weight_scale_2", None),
-        input_scale=input_scale,
-        input_scale_2=input_scale_2,
-        hadamard_block_size=layer.weight_schema.hadamard_block_size,
-        locks=locks,
-        compute_config=compute_config,
-    )
-    return output.view(*x.shape[:-1], output.size(-1))
+    def __call__(
+        self, x: torch.Tensor | QuantizedActivation, skip_bias_add: bool
+    ) -> torch.Tensor:
+        qa = as_quantized_activation(x, self.quant_key, self.scale_layout)
+        if qa is None:
+            assert isinstance(x, torch.Tensor)
+            orig_shape = x.shape
+            inputs = x.reshape(-1, x.size(-1))
+            input_scale = self.input_scale
+        else:
+            orig_shape = qa.orig_shape
+            qa = qa.flatten()
+            inputs, input_scale = qa.data, qa.scale
+            if qa.quant_key == kFp8StaticTensorSym:
+                input_scale = input_scale.reshape(1)
+            elif qa.quant_key in (kFp8DynamicTokenSym, kInt8DynamicTokenSym):
+                input_scale = input_scale.reshape(inputs.size(0), 1)
+            else:
+                # Humming reads 1-byte group scales packed into int32 words.
+                scale_bytes = input_scale.view(torch.uint8)
+                if scale_bytes.size(1) % 4:
+                    scale_bytes = torch.nn.functional.pad(
+                        scale_bytes, (0, -scale_bytes.size(1) % 4)
+                    )
+                input_scale = scale_bytes.contiguous().view(torch.int32)
+        output = _hm.humming_forward(
+            self.layer_config,
+            inputs=inputs,
+            input_scale=input_scale,
+            bias=self.zero_bias if skip_bias_add else self.bias,
+            hadamard_block_size=self.hadamard_block_size,
+            locks=self.locks,
+            compute_config=self.compute_config,
+            **self.tensors,
+        )
+        return output.view(*orig_shape[:-1], output.size(-1))

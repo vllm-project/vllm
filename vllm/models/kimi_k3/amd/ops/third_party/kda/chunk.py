@@ -36,7 +36,14 @@ NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if is_amd else [4, 8, 16, 32]
 # 4-stage pipeline over it emits a third, consumer-less async copy into LDS that
 # the `w` loop then reuses; at num_warps=4 that races on gfx950 and `u` comes
 # back with non-deterministic O(1e38) garbage once a batch reaches 4096 tokens.
+# gfx1250 separately returns wrong results at any depth above 1; root cause
+# not established.
 _RECOMPUTE_W_U_NUM_STAGES = [2, 3]
+if is_amd:
+    from vllm.platforms.rocm import on_gfx1250
+
+    if on_gfx1250():
+        _RECOMPUTE_W_U_NUM_STAGES = [1]
 
 
 @triton.heuristics(
@@ -490,6 +497,8 @@ def _chunk_kda_fwd_with_cumulative_g(
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
     chunk_size: int = FLA_CHUNK_SIZE,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
     safe_gate: bool = False,
 ):
     # `g` must already be chunk-local cumulatively-summed AND scaled by
@@ -528,6 +537,8 @@ def _chunk_kda_fwd_with_cumulative_g(
         chunk_indices=chunk_indices,
         chunk_offsets=chunk_offsets,
         use_exp2=True,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=checkpoint_offsets,
     )
     del w, u, kg
     o = chunk_gla_fwd_o_gk(
@@ -602,6 +613,8 @@ def chunk_kda_with_fused_gate_fwd(
     cu_seqlens: torch.Tensor | None = None,
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
 ):
     chunk_size = FLA_CHUNK_SIZE
     # Building chunk metadata from a device `cu_seqlens` costs a blocking
@@ -632,6 +645,8 @@ def chunk_kda_with_fused_gate_fwd(
         chunk_indices=chunk_indices,
         chunk_offsets=chunk_offsets,
         chunk_size=chunk_size,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=checkpoint_offsets,
         safe_gate=lower_bound is not None,
     )
 
@@ -686,6 +701,8 @@ def chunk_kda_with_fused_gate(
     cu_seqlens: torch.Tensor | None = None,
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
     **kwargs,
 ):
     """Run chunk KDA from raw gate and beta projections."""
@@ -711,6 +728,8 @@ def chunk_kda_with_fused_gate(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         chunk_offsets=chunk_offsets,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=checkpoint_offsets,
     )
     return o, final_state
 

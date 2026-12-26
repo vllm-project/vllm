@@ -4,9 +4,9 @@
 
 zentorch (the AMD Zen CPU optimization extra) tracks the torch release that
 vLLM depends on, differing only by an extra trailing "patch level" segment.
-Concretely, torch ``X.Y.Z`` corresponds to zentorch ``X.Y.Z.W``.
+Concretely, torch `X.Y.Z` corresponds to zentorch `X.Y.Z.W`.
 
-This test parses the raw text of ``setup.py`` and ``requirements/cpu.txt`` and
+This test parses the raw text of `setup.py` and `requirements/cpu.txt` and
 string-matches the versions.
 """
 
@@ -22,6 +22,10 @@ SETUP_PY = REPO_ROOT / "setup.py"
 # zentorch is the AMD Zen *CPU* extra, so the CPU requirement file is the
 # authoritative source for the torch version it must track.
 CPU_REQUIREMENTS = REPO_ROOT / "requirements" / "cpu.txt"
+# The zen CI image build carries its own copy of the zentorch pin (the zen5
+# runner reads setup.py); it must match setup.py so CI installs the same
+# zentorch that `vllm[zen]` would.
+CPU_PIPELINE = REPO_ROOT / ".buildkite" / "hardware_tests" / "cpu.yaml"
 
 
 def _extract_zentorch_version() -> str:
@@ -38,8 +42,8 @@ def _extract_zentorch_version() -> str:
 def _extract_torch_version() -> str:
     """Pull the pinned torch version out of requirements/cpu.txt.
 
-    The local version label (e.g. the ``+cpu`` in ``2.13.0+cpu``) is stripped
-    so only the upstream release ``X.Y.Z`` is compared.
+    The local version label (e.g. the `+cpu` in `2.13.0+cpu`) is stripped
+    so only the upstream release `X.Y.Z` is compared.
     """
     text = CPU_REQUIREMENTS.read_text()
     # Match lines like: torch==2.13.0+cpu; platform_machine == "x86_64" ...
@@ -76,4 +80,27 @@ def test_zentorch_pin_tracks_torch_release():
         f"{'.'.join(zentorch_parts[:3])}) but requirements/cpu.txt pins "
         f"torch=={torch_version}. When bumping torch, bump the first three "
         "components of the zentorch pin in setup.py to match."
+    )
+
+
+def _extract_ci_zentorch_pin() -> str:
+    """Pull the ZENTORCH_VERSION the zen-cpu-image-build step in cpu.yaml pins."""
+    matches = re.findall(
+        r"(?m)^\s*ZENTORCH_VERSION:\s*[\"']?([0-9][0-9A-Za-z.\-+]*)",
+        CPU_PIPELINE.read_text(),
+    )
+    assert matches, f"No 'ZENTORCH_VERSION:' pin found in {CPU_PIPELINE}"
+    assert len(set(matches)) == 1, (
+        f"Conflicting ZENTORCH_VERSION pins in {CPU_PIPELINE}: {matches}"
+    )
+    return matches[0]
+
+
+def test_ci_zentorch_pin_matches_setup():
+    expected = _extract_zentorch_version()
+    version = _extract_ci_zentorch_pin()
+    assert version == expected, (
+        f"{CPU_PIPELINE} pins ZENTORCH_VERSION={version} but setup.py pins "
+        f"zentorch=={expected}. Update them together, so the zen CI image "
+        "installs the zentorch that `vllm[zen]` resolves."
     )
