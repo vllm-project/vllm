@@ -50,6 +50,10 @@ class TrtLlmNvFp4ExpertsBase:
         "gemm1_alpha",
         "gemm1_beta",
         "gemm1_clamp_limit",
+        # alias the two above at construction; process_weights_after_loading
+        # folds from them
+        "_gemm1_beta_unfolded",
+        "_gemm1_clamp_limit_unfolded",
     )
 
     @staticmethod
