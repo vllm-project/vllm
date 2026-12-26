@@ -404,9 +404,6 @@ class XPUPlatformBase(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
-        # lazy import to avoid circular import
-        from vllm.config import CUDAGraphMode
-
         if envs.VLLM_BATCH_INVARIANT:
             model_config = vllm_config.model_config
             if model_config is not None and (
@@ -448,16 +445,6 @@ class XPUPlatformBase(Platform):
         compilation_config = vllm_config.compilation_config
         if compilation_config.compile_sizes is None:
             compilation_config.compile_sizes = []
-
-        if (
-            vllm_config.model_config is not None
-            and vllm_config.model_config.enable_sleep_mode
-            and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-        ):
-            compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            logger.warning_once(
-                "XPU Graph is not compatible with sleep mode, disabling cudagraph_mode."
-            )
 
         # Disable fusion passes not yet supported on XPU.
         from vllm.config.compilation import CompilationMode

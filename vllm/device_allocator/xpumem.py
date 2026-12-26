@@ -3,7 +3,7 @@
 
 import atexit
 import gc
-from collections.abc import Callable, Collection, Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any
 
@@ -13,8 +13,8 @@ from vllm.device_allocator import (
     DEFERRABLE_TAGS,
     AllocationData,
     HandleType,
-    discardable_allocations,
 )
+from vllm.device_allocator.cumem import CuMemAllocator
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -114,7 +114,7 @@ def use_memory_pool_with_allocator(
         yield mem_pool, new_alloc
 
 
-class XpuMemAllocator:
+class XpuMemAllocator(CuMemAllocator):
     """A singleton pluggable allocator helper for XPU.
 
     Note:
@@ -124,7 +124,7 @@ class XpuMemAllocator:
 
     """
 
-    instance: "XpuMemAllocator | None" = None
+    instance: CuMemAllocator | None = None
     default_tag: str = "default"
 
     @staticmethod
@@ -135,6 +135,7 @@ class XpuMemAllocator:
             # Ensure MemPool/allocator wrappers are released before interpreter
             # finalization tears down XPU runtime internals.
             atexit.register(XpuMemAllocator._shutdown_singleton)
+        assert isinstance(XpuMemAllocator.instance, XpuMemAllocator)
         return XpuMemAllocator.instance
 
     @staticmethod
@@ -148,12 +149,8 @@ class XpuMemAllocator:
             logger.exception("XpuMemAllocator singleton shutdown failed")
 
     def __init__(self):
-        self.pointer_to_data: dict[int, AllocationData] = {}
-        self.current_tag: str = XpuMemAllocator.default_tag
-        self.allocator_and_pools: dict[str, list[Any]] = {}
+        super().__init__()
         self._pending_allocators: list[Any] = []
-        self.python_malloc_callback = self._python_malloc_callback
-        self.python_free_callback = self._python_free_callback
 
     def _python_malloc_callback(self, allocation_handle: HandleType) -> None:
         ptr = allocation_handle[2]
@@ -170,54 +167,6 @@ class XpuMemAllocator:
         data.cpu_backup_tensor = None
         logger.debug("Freed %s bytes for %s at %s", data.handle[1], data.tag, ptr)
         return data.handle
-
-    def sleep(
-        self,
-        offload_tags: tuple[str, ...] | str | None = None,
-        discardable: Collection[int] = (),
-    ) -> None:
-        if offload_tags is None:
-            offload_tags = (XpuMemAllocator.default_tag,)
-        elif isinstance(offload_tags, str):
-            offload_tags = (offload_tags,)
-
-        assert isinstance(offload_tags, tuple)
-
-        total_bytes = 0
-        backup_bytes = 0
-        has_policy_conflict = False
-        discarded = discardable_allocations(self.allocator_and_pools, discardable)
-
-        for ptr, data in self.pointer_to_data.items():
-            offload = data.tag in offload_tags and ptr not in discarded
-            if data.is_asleep:
-                if offload != (data.cpu_backup_tensor is not None):
-                    has_policy_conflict = True
-                continue
-            total_bytes += data.handle[1]
-            if offload:
-                backup_bytes += data.handle[1]
-            self._put_to_sleep(ptr, data, offload)
-
-        logger.info(
-            "XpuMemAllocator: sleep freed %.2f GiB memory in total, of which "
-            "%.2f GiB is backed up in CPU and the rest %.2f GiB is discarded "
-            "directly.",
-            total_bytes / 1024**3,
-            backup_bytes / 1024**3,
-            (total_bytes - backup_bytes) / 1024**3,
-        )
-
-        if has_policy_conflict:
-            logger.warning(
-                "XpuMemAllocator: sleep cannot change the policy of "
-                "already-asleep allocations; the existing policy was kept."
-            )
-
-        gc.collect()
-        xpu_empty_cache = getattr(torch.xpu, "empty_cache", None)
-        if callable(xpu_empty_cache):
-            xpu_empty_cache()
 
     def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
         device, size_in_bytes, _, _ = data.handle
@@ -239,36 +188,6 @@ class XpuMemAllocator:
         unmap_and_release(data.handle)
         data.is_asleep = True
         data.needs_restore = False
-
-    def discard(self, tags: tuple[str, ...] | str) -> None:
-        """Discard mapped allocations with the given tags without CPU backup."""
-        if isinstance(tags, str):
-            tags = (tags,)
-
-        discarded_bytes = 0
-        has_policy_conflict = False
-        for ptr, data in self.pointer_to_data.items():
-            if data.tag not in tags:
-                continue
-            if data.is_asleep:
-                if data.cpu_backup_tensor is not None:
-                    has_policy_conflict = True
-                continue
-            torch.accelerator.synchronize(data.handle[0])
-            self._put_to_sleep(ptr, data, offload=False)
-            discarded_bytes += data.handle[1]
-
-        logger.info(
-            "XpuMemAllocator: discarded %.2f GiB for tags %s.",
-            discarded_bytes / 1024**3,
-            tags,
-        )
-
-        if has_policy_conflict:
-            logger.warning(
-                "XpuMemAllocator: discard cannot change the policy of "
-                "already-asleep allocations; the existing policy was kept."
-            )
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         for ptr, data in list(self.pointer_to_data.items()):
@@ -345,8 +264,26 @@ class XpuMemAllocator:
         finally:
             self.current_tag = old_tag
 
-    def get_current_usage(self) -> int:
-        total = 0
-        for data in self.pointer_to_data.values():
-            total += data.handle[1]
-        return total
+    def release_cudagraph_pool(self) -> None:
+        # Drop the old pool ID but keep allocators alive for deferred frees.
+        entries = self.allocator_and_pools.pop("cudagraph", [])
+        self._pending_allocators.extend(allocator for _, allocator in entries)
+        entries.clear()
+
+    @contextmanager
+    def cudagraph_pool(self) -> Generator[tuple[int, int]]:
+        """Share a sleep-managed pool across captures without changing the
+        enclosing memory pool's allocation tag after capture.
+        """
+        if "cudagraph" not in self.allocator_and_pools:
+            allocator = get_pluggable_allocator(
+                self.python_malloc_callback, self.python_free_callback
+            )
+            pool = _xpu_memory_module().MemPool(allocator._allocator)
+            self.allocator_and_pools["cudagraph"] = [(pool, allocator)]
+        old_tag = self.current_tag
+        self.current_tag = "cudagraph"
+        try:
+            yield self.allocator_and_pools["cudagraph"][0][0].id
+        finally:
+            self.current_tag = old_tag

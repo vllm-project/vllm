@@ -914,7 +914,11 @@ class VllmConfig:
 
     @property
     def use_cumem_cudagraph_pool(self) -> bool:
-        """Whether CUDA graphs go to the cuMem pool that sleep offloads."""
+        """Whether graph capture uses the platform's sleep-managed memory pool.
+
+        This controls allocation placement, not whether XPU must recapture
+        graphs after the weights or KV cache are remapped.
+        """
         model_config = self.model_config
         return (
             model_config is not None
@@ -922,7 +926,7 @@ class VllmConfig:
             and model_config.enable_sleep_mode
             and model_config.sleep_mode_backend == "cumem"
             and self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-            and current_platform.is_cuda_alike()
+            and (current_platform.is_cuda_alike() or current_platform.is_xpu())
         )
 
     def _uses_breakable_cudagraph_by_default(self) -> bool:
@@ -2696,7 +2700,7 @@ class VllmConfig:
             self.compilation_config.debug_dump_path = env_path
 
         self._verify_kv_transfer_compat()
-        if self.use_cumem_cudagraph_pool:
+        if self.use_cumem_cudagraph_pool and current_platform.is_cuda_alike():
             # NCCL graph registration pins the offloaded pool; workers inherit this.
             value = os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")
             if value != "0":
