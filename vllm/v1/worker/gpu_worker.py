@@ -2112,6 +2112,19 @@ class Worker(WorkerBase):
             unbind_model_loader(model)
             model_runner.shutdown()
 
+        if (
+            current_platform.is_cuda()
+            and self.vllm_config.compilation_config.pass_config.fuse_allreduce_rms
+        ):
+            from vllm.distributed.device_communicators.flashinfer_all_reduce import (
+                destroy_fi_ar_workspace,
+            )
+
+            try:
+                destroy_fi_ar_workspace()
+            except Exception:
+                logger.exception("Failed to destroy FlashInfer all-reduce workspaces")
+
         # Finish communicator retirement before distributed shutdown. Release
         # model-runner graphs first because live graphs can block NCCL abort.
         if (worker_sentinel := getattr(self, "worker_sentinel", None)) is not None:

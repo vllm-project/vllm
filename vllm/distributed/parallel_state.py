@@ -2875,8 +2875,20 @@ def is_local_first_rank() -> bool:
         return True
 
 
+# Node count of each torch process group. Rank placement is fixed for the
+# lifetime of a group, and computing it is collective, so only the first call
+# per group may run collectives. Later calls can come from code that not every
+# rank reaches, e.g. compile passes, which are skipped on an AOT cache hit.
+_NODE_COUNTS: "weakref.WeakKeyDictionary[ProcessGroup, int]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def _node_count(pg: ProcessGroup | StatelessProcessGroup) -> int:
     """Returns the total number of nodes in the process group.
+
+    The first call for a group is collective. For a torch `ProcessGroup`, the
+    result is cached, and later calls run no collective.
 
     Args:
         pg: The process group to analyze
@@ -2886,6 +2898,8 @@ def _node_count(pg: ProcessGroup | StatelessProcessGroup) -> int:
 
     """
     if isinstance(pg, ProcessGroup):
+        if (cached := _NODE_COUNTS.get(pg)) is not None:
+            return cached
         world_size = torch.distributed.get_world_size(group=pg)
     else:
         world_size = pg.world_size
@@ -2911,4 +2925,6 @@ def _node_count(pg: ProcessGroup | StatelessProcessGroup) -> int:
             if is_same_node and node_assignment[other_rank] == 0:
                 node_assignment[other_rank] = next_node_id
 
+    if isinstance(pg, ProcessGroup):
+        _NODE_COUNTS[pg] = next_node_id
     return next_node_id
