@@ -183,7 +183,7 @@ def test_agent_message_reaches_the_model_as_one_user_message() -> None:
         "role": "user",
         "content": [
             {
-                "type": "input_text",
+                "type": "text",
                 "text": _CODEX_TASK_HEADER + "Reply with the single word: ALPHA",
             },
         ],
