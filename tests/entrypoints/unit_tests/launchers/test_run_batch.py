@@ -4,6 +4,7 @@
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import tempfile
 import threading
@@ -28,6 +29,7 @@ from vllm.entrypoints.launchers.run_batch import (
     BatchRequestInput,
     BatchRequestOutput,
     BatchTranscriptionRequest,
+    _get_upload_headers,
     batch_output_writer,
     dispatch_batch,
     download_bytes_from_url,
@@ -1388,6 +1390,118 @@ async def test_upload_data_error_includes_awaited_response_body():
     message = str(exc_info.value)
     assert "server-error-detail" in message
     assert "coroutine" not in message
+
+
+@pytest.mark.parametrize(
+    ("output_url", "expected"),
+    [
+        (
+            "https://a.blob.core.windows.net/c/out.jsonl?sig=x",
+            {"x-ms-blob-type": "BlockBlob"},
+        ),
+        (
+            "https://a.blob.core.usgovcloudapi.net/c/out.jsonl?sig=x",
+            {"x-ms-blob-type": "BlockBlob"},
+        ),
+        (
+            "https://a.blob.core.chinacloudapi.cn/c/out.jsonl?sig=x",
+            {"x-ms-blob-type": "BlockBlob"},
+        ),
+        (
+            "https://a.z12.blob.storage.azure.net/c/out.jsonl?sig=x",
+            {"x-ms-blob-type": "BlockBlob"},
+        ),
+        ("https://s3.us-west-2.amazonaws.com/b/out.jsonl", None),
+        ("https://storage.googleapis.com/b/out.jsonl", None),
+        ("https://evil-blob.core.windows.net.example.com/c/out.jsonl", None),
+    ],
+)
+def test_get_upload_headers(output_url, expected):
+    assert _get_upload_headers(output_url) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_tmp_dir", [False, True])
+async def test_batch_output_writer_azure_blob_put_end_to_end(
+    tmp_path, monkeypatch, use_tmp_dir
+):
+    """End-to-end PUT via dispatch_batch -> batch_output_writer against a local
+    HTTP server requiring Azure's x-ms-blob-type: BlockBlob header."""
+    received: dict[str, object] = {}
+
+    class _AzureBlobHandler(BaseHTTPRequestHandler):
+        def do_PUT(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.headers.get("x-ms-blob-type") != "BlockBlob":
+                err = b"<Error><Code>MissingRequiredHeader</Code></Error>"
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            received.update(path=self.path, body=body.decode("utf-8"))
+            self.send_response(201)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _AzureBlobHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    real_getaddrinfo = socket.getaddrinfo
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, p, *a, **kw: real_getaddrinfo(
+            "127.0.0.1"
+            if host in ("testacct.blob.core.windows.net", "other.example.com")
+            else host,
+            p,
+            *a,
+            **kw,
+        ),
+    )
+    monkeypatch.setattr(
+        run_batch_module,
+        "run_one_request",
+        AsyncMock(side_effect=lambda req_json, _: _response(req_json)),
+    )
+    monkeypatch.setattr(
+        "vllm.entrypoints.launchers.run_batch.asyncio.sleep", AsyncMock()
+    )
+
+    input_path = _write_batch(tmp_path, [json.dumps(r) for r in _chat_requests(2)])
+    tmp_dir = str(tmp_path) if use_tmp_dir else None
+    azure_url = (
+        f"http://testacct.blob.core.windows.net:{port}/c/output.jsonl?sp=cw&sig=test"
+    )
+    non_azure_url = f"http://other.example.com:{port}/c/output.jsonl"
+
+    try:
+        with open(input_path, encoding="utf-8") as input_file:
+            async with batch_output_writer(azure_url, tmp_dir) as output_file:
+                await dispatch_batch(
+                    input_file, output_file, {}, BatchProgressTracker(), max_inflight=2
+                )
+
+        assert received["path"] == "/c/output.jsonl?sp=cw&sig=test"
+        lines = [
+            BatchRequestOutput.model_validate_json(line).custom_id
+            for line in str(received["body"]).strip().splitlines()
+        ]
+        assert lines == ["request-0", "request-1"]
+
+        with pytest.raises(Exception, match="MissingRequiredHeader"):
+            async with batch_output_writer(non_azure_url, tmp_dir) as output_file:
+                print('{"custom_id": "request-0"}', file=output_file)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 # ---------------------------------------------------------------------------
