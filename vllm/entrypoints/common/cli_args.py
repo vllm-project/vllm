@@ -396,6 +396,13 @@ class FrontendArgs(BaseFrontendArgs):
     add it to the server using `app.add_middleware()`."""
     enable_request_id_headers: bool = False
     """If specified, API server will add X-Request-Id header to responses."""
+    disable_endpoint_plugins: list[str] = field(default_factory=lambda: [])
+    """Python frontend only. Names of built-in endpoint plugins to disable
+    (`sagemaker` to omit `/ping`, `/invocations`, `/adapters` and the SageMaker
+    bootstrap, or `all` to disable all built-in endpoint plugins). Does not
+    affect out-of-tree plugins allowlisted via `VLLM_PLUGINS`. Unknown names
+    are rejected at startup. Can be specified multiple times or as a
+    comma-separated list."""
     disable_fastapi_docs: bool = False
     """Disable FastAPI's OpenAPI schema, Swagger UI, and ReDoc endpoint."""
     h11_max_incomplete_event_size: int = H11_MAX_INCOMPLETE_EVENT_SIZE_DEFAULT
@@ -441,12 +448,13 @@ class FrontendArgs(BaseFrontendArgs):
         del frontend_kwargs["allowed_methods"]["nargs"]
         del frontend_kwargs["allowed_headers"]["nargs"]
 
-        # Special case: Middleware needs to append action
-        frontend_kwargs["middleware"]["action"] = "append"
-        frontend_kwargs["middleware"]["type"] = str
-        if "nargs" in frontend_kwargs["middleware"]:
-            del frontend_kwargs["middleware"]["nargs"]
-        frontend_kwargs["middleware"]["default"] = []
+        # Use `append` without `nargs` so values can repeat without greedily
+        # consuming a following positional `model_tag` argument.
+        for key in ("middleware", "disable_endpoint_plugins"):
+            frontend_kwargs[key]["action"] = "append"
+            frontend_kwargs[key]["type"] = str
+            frontend_kwargs[key].pop("nargs", None)
+            frontend_kwargs[key]["default"] = []
 
         # Special case: disable_access_log_for_endpoints is a single
         # comma-separated string, not a list
@@ -620,6 +628,12 @@ def validate_parsed_serve_args(args: argparse.Namespace):
 
     validate_grpc_port_arg(args)
     validate_reasoning_effort_map(getattr(args, "reasoning_effort_map", None))
+    if disabled_plugins := getattr(args, "disable_endpoint_plugins", None):
+        from vllm.plugins.endpoint_plugins.interface import (
+            parse_disabled_builtin_endpoint_plugins,
+        )
+
+        parse_disabled_builtin_endpoint_plugins(disabled_plugins)
 
     # Enable auto tool needs a tool call parser to be valid
     if args.enable_auto_tool_choice and not args.tool_call_parser:

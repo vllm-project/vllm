@@ -441,6 +441,9 @@ class FlexibleArgumentParser(ArgumentParser):
         delete = set[int]()
         dict_args = defaultdict[str, dict[str, Any]](dict)
         duplicates = set[str]()
+        option_actions = self._resolve_target_parser(
+            processed_args
+        )._option_string_actions
         # Track regular arguments (non-dict args) for duplicate detection
         regular_args_seen = set[str]()
         for i, processed_arg in enumerate(processed_args):
@@ -448,15 +451,19 @@ class FlexibleArgumentParser(ArgumentParser):
                 continue
 
             if processed_arg.startswith("--") and "." not in processed_arg:
-                if "=" in processed_arg:
-                    arg_name = processed_arg.split("=", 1)[0]
-                else:
-                    arg_name = processed_arg
-
-                if arg_name in regular_args_seen:
-                    duplicates.add(arg_name)
-                else:
-                    regular_args_seen.add(arg_name)
+                arg_name = processed_arg.split("=", 1)[0]
+                if not isinstance(
+                    option_actions.get(arg_name),
+                    (
+                        argparse._AppendAction,
+                        argparse._AppendConstAction,
+                        argparse._CountAction,
+                    ),
+                ):
+                    if arg_name in regular_args_seen:
+                        duplicates.add(arg_name)
+                    else:
+                        regular_args_seen.add(arg_name)
                 continue
 
             if processed_arg.startswith("-") and "." in processed_arg:
@@ -513,6 +520,26 @@ class FlexibleArgumentParser(ArgumentParser):
 
         return value
 
+    def _resolve_target_parser(self, args: list[str]) -> ArgumentParser:
+        """Resolve the subcommand parser that owns the options in `args`."""
+        parser: ArgumentParser = self
+        for token in args:
+            if token.startswith("-") or parser._subparsers is None:
+                break
+            next_parser = next(
+                (
+                    choices[token]
+                    for a in parser._subparsers._group_actions
+                    if isinstance(choices := getattr(a, "choices", None), dict)
+                    and token in choices
+                ),
+                None,
+            )
+            if next_parser is None:
+                break
+            parser = next_parser
+        return parser
+
     def _pull_args_from_config(self, args: list[str]) -> list[str]:
         r"""Method to pull arguments specified in the config file
         into the command-line args variable.
@@ -558,7 +585,8 @@ class FlexibleArgumentParser(ArgumentParser):
 
         file_path = args[index + 1]
 
-        config_args = self.load_config_file(file_path)
+        target_parser = self._resolve_target_parser(args)
+        config_args = self.load_config_file(file_path, target_parser=target_parser)
 
         # 0th index might be the sub command {serve,chat,complete,...}
         # optionally followed by model_tag (serve or snapshot create)
@@ -603,7 +631,12 @@ class FlexibleArgumentParser(ArgumentParser):
 
         return args
 
-    def load_config_file(self, file_path: str) -> list[str]:
+    def load_config_file(
+        self,
+        file_path: str,
+        *,
+        target_parser: ArgumentParser | None = None,
+    ) -> list[str]:
         """Loads a yaml file and returns the key value pairs as a
         flattened list with argparse like pattern.
 
@@ -650,24 +683,34 @@ class FlexibleArgumentParser(ArgumentParser):
             )
             raise ex
 
+        option_actions = (target_parser or self)._option_string_actions
         for key, value in config.items():
+            flag = "--" + key
             if isinstance(value, bool):
                 if value:
-                    processed_args.append("--" + key)
+                    processed_args.append(flag)
                 elif (no_key := f"--no-{key}") in self._option_string_actions:
                     processed_args.append(no_key)
             elif isinstance(value, list):
                 if value:
-                    processed_args.append("--" + key)
-                    for item in value:
-                        processed_args.append(str(item))
+                    action = option_actions.get(
+                        f"--{key.replace('_', '-')}"
+                    ) or option_actions.get(flag)
+                    if (
+                        isinstance(action, argparse._AppendAction)
+                        and action.nargs is None
+                    ):
+                        for item in value:
+                            processed_args.extend((flag, str(item)))
+                    else:
+                        processed_args.extend((flag, *map(str, value)))
             elif isinstance(value, dict):
                 # Convert nested dicts to JSON strings so they can be parsed
                 # by the existing JSON argument parsing machinery.
-                processed_args.append("--" + key)
+                processed_args.append(flag)
                 processed_args.append(json.dumps(value))
             else:
-                processed_args.append("--" + key)
+                processed_args.append(flag)
                 processed_args.append(str(value))
 
         return processed_args

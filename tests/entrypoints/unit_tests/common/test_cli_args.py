@@ -53,6 +53,47 @@ def test_cors_origins_require_explicit_opt_in(serve_parser):
     ).allowed_origins == ["http://trusted.example"]
 
 
+def test_disable_endpoint_plugins_cli(serve_parser):
+    assert serve_parser.parse_args([]).disable_endpoint_plugins == []
+    args = serve_parser.parse_args(
+        [
+            "--disable-endpoint-plugins",
+            "sagemaker",
+            "--disable-endpoint-plugins",
+            "sagemaker,all",
+            "Qwen/Qwen3-0.6B",
+        ]
+    )
+    assert args.disable_endpoint_plugins == ["sagemaker", "sagemaker,all"]
+    assert args.model_tag == "Qwen/Qwen3-0.6B"
+    validate_parsed_serve_args(args)
+
+    for bad, match in (
+        ("sagemker", "unknown built-in endpoint plugin"),
+        ("sagemaker,", "must not contain empty plugin names"),
+    ):
+        bad_args = serve_parser.parse_args(
+            ["--disable-endpoint-plugins", bad, "Qwen/Qwen3-0.6B"]
+        )
+        with pytest.raises(ValueError, match=match):
+            validate_parsed_serve_args(bad_args)
+
+
+@pytest.mark.parametrize(
+    "yaml_key", ["disable-endpoint-plugins", "disable_endpoint_plugins"]
+)
+def test_disable_endpoint_plugins_yaml_list(vllm_parser, tmp_path, yaml_key):
+    cfg = tmp_path / "serve.yaml"
+    cfg.write_text(
+        f"model: demo-model\n{yaml_key}:\n  - sagemaker\n  - all\n",
+        encoding="utf-8",
+    )
+    args = vllm_parser.parse_args(["serve", "--config", str(cfg)])
+    assert (args.model, args.model_tag) == ("demo-model", None)
+    assert args.disable_endpoint_plugins == ["sagemaker", "all"]
+    validate_parsed_serve_args(args)
+
+
 ### Test config parsing
 def test_config_arg_parsing(serve_parser, cli_config_file):
     args = serve_parser.parse_args([])

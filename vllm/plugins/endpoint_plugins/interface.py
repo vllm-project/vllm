@@ -15,9 +15,9 @@ a custom stat, etc.) pair this entry point with one registered under
 `endpoint_plugins` entry exposes it over HTTP. The two are registered and
 loaded independently where neither implies the other.
 
-Plugins are opt-in. See `load_endpoint_plugins` in `vllm/plugins/__init__.py`
-for the loading/gating rules and `docs/usage/security.md` for the security
-posture of exposing plugin defined routes.
+Out-of-tree plugins are opt-in via `load_endpoint_plugins`. Built-in plugins
+are enabled by default and can be disabled with `--disable-endpoint-plugins`.
+See `docs/usage/security.md` for the security posture of plugin routes.
 
 The CPU only render server (see `build_and_serve_renderer` in
 `vllm/entrypoints/launchers/render`) has no `EngineClient`. A plugin
@@ -29,8 +29,10 @@ either exclude `"render"` from `required_tasks` or check for `None` in
 """
 
 import asyncio
+import importlib
 import inspect
 from argparse import Namespace
+from collections.abc import Iterable
 from copy import copy
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -50,6 +52,105 @@ if TYPE_CHECKING:
     from vllm.tasks import SupportedTask
 
 logger = init_logger(__name__)
+
+# Built-in endpoint plugins enabled by default for backward compatibility.
+# Resolved lazily by import path so disabled plugins are never imported.
+BUILTIN_ENDPOINT_PLUGINS: dict[str, str] = {
+    "sagemaker": "vllm.entrypoints.serve.sagemaker.plugin:SageMakerEndpointPlugin",
+}
+
+
+def parse_disabled_builtin_endpoint_plugins(
+    disabled_plugins: Iterable[str] | None,
+) -> set[str]:
+    """Parse and validate `--disable-endpoint-plugins` entries."""
+    if disabled_plugins is None:
+        return set()
+    valid_names = set(BUILTIN_ENDPOINT_PLUGINS) | {"all"}
+    normalized: set[str] = set()
+    for entry in disabled_plugins:
+        for raw_name in entry.split(","):
+            name = raw_name.strip()
+            if not name:
+                raise ValueError(
+                    "Error: --disable-endpoint-plugins must not contain empty "
+                    f"plugin names; valid values are {sorted(valid_names)}."
+                )
+            normalized.add(name)
+    if unknown := sorted(normalized - valid_names):
+        raise ValueError(
+            "Error: --disable-endpoint-plugins has unknown built-in endpoint "
+            f"plugin(s) {unknown}; valid values are {sorted(valid_names)}."
+        )
+    return normalized
+
+
+def is_builtin_endpoint_plugin_disabled(
+    name: str,
+    disabled_plugins: Iterable[str] | None,
+) -> bool:
+    disabled = parse_disabled_builtin_endpoint_plugins(disabled_plugins)
+    return "all" in disabled or name in disabled
+
+
+def filter_and_validate_endpoint_plugin(
+    plugin: "EndpointPlugin",
+    name: str,
+    supported_tasks: tuple["SupportedTask", ...] | None,
+    *,
+    kind: str = "endpoint plugin",
+) -> bool:
+    """Gate an endpoint plugin by `required_tasks` and validate its hooks."""
+    required_tasks = plugin.required_tasks
+    if required_tasks is not None and (
+        supported_tasks is None or not set(required_tasks) & set(supported_tasks)
+    ):
+        logger.info(
+            "Skipping %s %s: requires one of tasks %s, server supports %s",
+            kind,
+            name,
+            required_tasks,
+            supported_tasks,
+        )
+        return False
+
+    validate_endpoint_plugin_hooks(plugin)
+    return True
+
+
+def load_builtin_endpoint_plugins(
+    supported_tasks: tuple["SupportedTask", ...] | None = None,
+    disabled_plugins: Iterable[str] | None = None,
+) -> list["EndpointPlugin"]:
+    """Load built-in endpoint plugins that are not disabled.
+
+    Built-in plugins are enabled by default to preserve compatibility with
+    existing integrations (such as AWS SageMaker) and can be disabled by name
+    or with `"all"` via `--disable-endpoint-plugins`. Disabled plugins are not
+    imported.
+    """
+    disabled = parse_disabled_builtin_endpoint_plugins(disabled_plugins)
+    if "all" in disabled:
+        return []
+
+    plugins: list[EndpointPlugin] = []
+    for name, target in BUILTIN_ENDPOINT_PLUGINS.items():
+        if name in disabled:
+            logger.info("Skipping disabled built-in endpoint plugin %s", name)
+            continue
+
+        module_path, attr_name = target.split(":", 1)
+        module = importlib.import_module(module_path)
+        factory = getattr(module, attr_name)
+        plugin = factory()
+
+        if not filter_and_validate_endpoint_plugin(
+            plugin, name, supported_tasks, kind="built-in endpoint plugin"
+        ):
+            continue
+        plugins.append(plugin)
+
+    return plugins
 
 
 @runtime_checkable
@@ -101,6 +202,20 @@ class EndpointPlugin(Protocol):
 
 
 @runtime_checkable
+class SupportsConfigureApp(Protocol):
+    """Optional endpoint plugin post-middleware app configuration capability."""
+
+    def configure_app(self, app: FastAPI) -> None:
+        """Configure `app` in place after core middleware is installed.
+
+        Register routes in `attach_router` instead. Middleware added via
+        `app.add_middleware()` wraps core middleware (including CORS and
+        `AuthenticationMiddleware`) and runs before it on incoming requests.
+        """
+        ...
+
+
+@runtime_checkable
 class SupportsStart(Protocol):
     """Optional endpoint plugin startup capability."""
 
@@ -134,25 +249,21 @@ class SupportsStop(Protocol):
         ...
 
 
-def attach_endpoint_plugins(
-    app: FastAPI, supported_tasks: tuple["SupportedTask", ...]
-) -> None:
-    """Phase A of endpoint plugin wiring: discover, gate and attach routes.
+def reconcile_endpoint_routes(
+    all_routes: Iterable[BaseRoute],
+    existing_route_ids: set[int],
+    *,
+    log_overrides: bool = True,
+) -> list[BaseRoute]:
+    """Resolve route overrides for newly added `APIRoute` entries.
 
-    Hooks run after all core routers have been attached. Plugin HTTP routes
-    replace earlier operations with the same path template and method in both
-    routing and OpenAPI. No-ops when no plugins are discovered/allowlisted.
+    Later routes replace earlier routes with the same path template and
+    overlapping HTTP methods while preserving non-overlapping methods and
+    keeping replacements ahead of mounts.
     """
-    from vllm.plugins import load_endpoint_plugins
-
-    endpoint_plugins = load_endpoint_plugins(supported_tasks)
-    existing_routes = {id(route): route for route in app.routes}
-    for plugin in endpoint_plugins:
-        plugin.attach_router(app)
-
     routes: list[BaseRoute] = []
-    for route in app.routes:
-        if id(route) in existing_routes or not isinstance(route, APIRoute):
+    for route in all_routes:
+        if id(route) in existing_route_ids or not isinstance(route, APIRoute):
             routes.append(route)
             continue
 
@@ -164,11 +275,12 @@ def attach_endpoint_plugins(
                 and previous.path == route.path
                 and previous.methods & route.methods
             ):
-                logger.info(
-                    "Endpoint plugin overrides %s %s",
-                    ", ".join(sorted(previous.methods & route.methods)),
-                    route.path,
-                )
+                if log_overrides:
+                    logger.info(
+                        "Endpoint plugin overrides %s %s",
+                        ", ".join(sorted(previous.methods & route.methods)),
+                        route.path,
+                    )
                 # Keep replacements ahead of mounts, preserving other methods.
                 insert_at = min(insert_at, len(retained))
                 methods = previous.methods - route.methods
@@ -179,11 +291,62 @@ def attach_endpoint_plugins(
             retained.append(previous)
         retained.insert(insert_at, route)
         routes = retained
+    return routes
 
-    app.router.routes[:] = routes
+
+def attach_endpoint_plugins(
+    app: FastAPI,
+    supported_tasks: tuple["SupportedTask", ...],
+    *,
+    include_builtins: bool = False,
+) -> None:
+    """Phase A of endpoint plugin wiring: discover, gate and attach routes.
+
+    Hooks run after all core routers have been attached. Built-in plugins
+    attach before out-of-tree plugins allowlisted via `VLLM_PLUGINS`, so
+    explicitly allowlisted external plugins take precedence on conflicting
+    operations. Plugin HTTP routes replace earlier operations with the same
+    path template and method in both routing and OpenAPI. No-ops when no
+    plugins are discovered/allowlisted.
+    """
+    from vllm.plugins import load_endpoint_plugins
+
+    builtin_plugins: list[EndpointPlugin] = []
+    if include_builtins:
+        args = getattr(app.state, "args", None)
+        disabled = getattr(args, "disable_endpoint_plugins", None)
+        builtin_plugins = load_builtin_endpoint_plugins(
+            supported_tasks, disabled_plugins=disabled
+        )
+    external_plugins = load_endpoint_plugins(supported_tasks)
+    endpoint_plugins = [*builtin_plugins, *external_plugins]
+    existing_routes = {id(route) for route in app.routes}
+    for plugin in endpoint_plugins:
+        plugin.attach_router(app)
+
+    app.router.routes[:] = reconcile_endpoint_routes(app.routes, existing_routes)
     if endpoint_plugins:
         app.openapi_schema = None
     app.state.endpoint_plugins = endpoint_plugins
+    app.state.builtin_endpoint_plugin_ids = {id(p) for p in builtin_plugins}
+
+
+def configure_endpoint_plugins_app(app: FastAPI) -> None:
+    """Run optional post-middleware `configure_app(app)` hooks on plugins."""
+    plugins = getattr(app.state, "endpoint_plugins", ())
+    builtin_ids = getattr(app.state, "builtin_endpoint_plugin_ids", set())
+    # Run external plugins before built-ins so external `app.add_middleware()`
+    # calls complete before SageMaker's container-standards stack build.
+    ordered = [
+        *(p for p in plugins if id(p) not in builtin_ids),
+        *(p for p in plugins if id(p) in builtin_ids),
+    ]
+    for plugin in ordered:
+        if (
+            isinstance(plugin, SupportsConfigureApp)
+            and plugin.configure_app is not None
+        ):
+            plugin.configure_app(app)
 
 
 async def init_endpoint_plugins_state(
@@ -213,6 +376,15 @@ def validate_endpoint_plugin_hooks(plugin: EndpointPlugin) -> None:
                 f"coroutine function; any other `{name}` is not supported. "
                 "Rename the attribute if it is not a lifecycle hook."
             )
+
+    configure_app = getattr(plugin, "configure_app", None)
+    if configure_app is not None and (
+        not callable(configure_app) or inspect.iscoroutinefunction(configure_app)
+    ):
+        raise TypeError(
+            f"Endpoint plugin {plugin.name}: `configure_app` must be a synchronous "
+            "callable. Rename the attribute if it is not a lifecycle hook."
+        )
 
 
 def cancel_endpoint_plugin_startup(state: State) -> None:

@@ -39,12 +39,13 @@ def _build_sagemaker_test_client() -> TestClient:
     """
     from vllm.entrypoints.serve.sagemaker.api_router import (
         attach_router,
-        sagemaker_standards_bootstrap,
+        configure_sagemaker_middlewares,
     )
 
     app = FastAPI()
     attach_router(app, ())
-    return TestClient(sagemaker_standards_bootstrap(app))
+    configure_sagemaker_middlewares(app)
+    return TestClient(app)
 
 
 class TestHandlerOverrideIntegration:

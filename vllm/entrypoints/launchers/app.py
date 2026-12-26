@@ -8,8 +8,10 @@ from fastapi import FastAPI
 from vllm.config import ModelConfig
 from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
 from vllm.entrypoints.serve.middleware.register import init_entrypoints_middleware
-from vllm.entrypoints.serve.sagemaker.api_router import sagemaker_standards_bootstrap
-from vllm.plugins.endpoint_plugins.interface import attach_endpoint_plugins
+from vllm.plugins.endpoint_plugins.interface import (
+    attach_endpoint_plugins,
+    configure_endpoint_plugins_app,
+)
 from vllm.tasks import FALLBACK_SUPPORTED_TASKS, SupportedTask
 
 from .api_server.routers import register_api_routers
@@ -40,17 +42,20 @@ def build_app(
     else:
         app = FastAPI(lifespan=lifespan)
     app.state.args = args
+    app.state.supported_tasks = supported_tasks
+    app.state.model_config = model_config
     app.root_path = args.root_path
 
     register_api_routers(args, app, supported_tasks, model_config)
 
-    # Endpoint plugin hooks run after core routers so plugins can inspect them.
-    # This runs even for the CPU only render server. A plugin eligible for
-    # the `render` task still gets its routes registered. It receives
-    # `engine_client=None` at Phase B (see `_init_endpoint_plugins_state`).
-    attach_endpoint_plugins(app, supported_tasks)
+    # Endpoint plugin route registration runs after core routers so plugins can
+    # inspect and override them via unified route reconciliation. This runs
+    # even for the CPU only render server. A plugin eligible for the `render`
+    # task still gets its routes registered and receives `engine_client=None`
+    # at Phase B (see `init_endpoint_plugins_state`).
+    attach_endpoint_plugins(app, supported_tasks, include_builtins=True)
 
     init_exception_handler(app)
     init_entrypoints_middleware(args, app, supported_tasks)
-    app = sagemaker_standards_bootstrap(app)
+    configure_endpoint_plugins_app(app)
     return app

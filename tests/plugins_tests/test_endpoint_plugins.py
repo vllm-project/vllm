@@ -19,7 +19,9 @@ import signal
 import subprocess
 import sys
 from argparse import Namespace
+from collections import Counter
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -28,6 +30,7 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.routing import APIRoute
 from packaging.version import Version
 from starlette.datastructures import State
 from vllm_add_dummy_endpoint_plugin import DummyAdminEndpointPlugin
@@ -53,6 +56,7 @@ from vllm.plugins import (
 )
 from vllm.plugins.endpoint_plugins.interface import (
     EndpointPlugin,
+    SupportsConfigureApp,
     _PluginLifecycle,
     attach_endpoint_plugins,
     cancel_endpoint_plugin_startup,
@@ -407,7 +411,10 @@ async def test_render_server_attaches_endpoint_plugins_with_no_engine_client(
     args = _build_args()
     app = build_app(args, ("render",))
 
-    assert len(app.state.endpoint_plugins) == 1
+    assert [plugin.name for plugin in app.state.endpoint_plugins] == [
+        "sagemaker",
+        "dummy_admin_endpoint_plugin",
+    ]
     assert any(
         getattr(route, "path", None) == "/v1/admin/scheduler_config"
         for route in app.routes
@@ -427,13 +434,15 @@ async def test_render_server_attaches_endpoint_plugins_with_no_engine_client(
 @pytest.mark.asyncio
 async def test_endpoint_plugin_end_to_end(monkeypatch: pytest.MonkeyPatch):
     """Phase A (attach) + Phase B (init) wired through `build_app` then
-    exercised with a real HTTP request against the worked example plugin."""
+    exercised against an allowlisted plugin with built-in plugins disabled."""
     monkeypatch.setenv("VLLM_PLUGINS", "dummy_admin_endpoint_plugin")
 
-    args = _build_args()
+    args = _build_args("--disable-endpoint-plugins", "all")
     app = build_app(args, supported_tasks=())
 
-    assert len(app.state.endpoint_plugins) == 1
+    assert [plugin.name for plugin in app.state.endpoint_plugins] == [
+        "dummy_admin_endpoint_plugin",
+    ]
     assert any(
         getattr(route, "path", None) == "/v1/admin/scheduler_config"
         for route in app.routes
@@ -447,10 +456,234 @@ async def test_endpoint_plugin_end_to_end(monkeypatch: pytest.MonkeyPatch):
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/v1/admin/scheduler_config")
+        ping_response = await client.get("/ping")
 
     assert response.status_code == 200
     assert response.json() == {"scheduler_config": ["cfg-a", "cfg-b"]}
     assert fake_engine_client.rpc_calls == [("get_scheduler_config", (), {})]
+    assert ping_response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_endpoint_plugin_configure_app_composes_with_default_sagemaker(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """External `configure_app` middlewares compose cleanly with default-enabled
+    built-in SageMaker and wrap core `AuthenticationMiddleware` in LIFO order."""
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    observed: list[tuple[str, int]] = []
+
+    class _FirstPlugin(DummyAdminEndpointPlugin):
+        name = "first_configure_plugin"
+
+        def configure_app(self, app: FastAPI) -> None:
+            observed.append(("first", len(app.user_middleware)))
+
+            async def _tag(request, call_next):
+                resp = await call_next(request)
+                resp.headers["X-External-Configure"] = "first"
+                return resp
+
+            app.add_middleware(BaseHTTPMiddleware, dispatch=_tag)
+
+    class _SecondPlugin(DummyAdminEndpointPlugin):
+        name = "second_configure_plugin"
+
+        def configure_app(self, app: FastAPI) -> None:
+            observed.append(("second", len(app.user_middleware)))
+
+    monkeypatch.setenv("VLLM_PLUGINS", "first_plugin,second_plugin")
+    monkeypatch.setattr(
+        "vllm.plugins.load_plugins_by_group",
+        _fake_loader({"first_plugin": _FirstPlugin, "second_plugin": _SecondPlugin}),
+    )
+
+    # Default args keep built-in `sagemaker` enabled; external `add_middleware`
+    # must succeed without hitting Starlette's sealed `middleware_stack` error
+    # and must wrap `AuthenticationMiddleware` on protected `/v1/*` routes.
+    app = build_app(_build_args("--api-key", "secret-token"), supported_tasks=())
+    app.state.engine_client = None
+    assert [name for name, _ in observed] == ["first", "second"]
+    assert observed[1][1] == observed[0][1] + 1 > 1
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        unauth = await client.get("/v1/models")
+        ping = await client.get("/ping")
+
+    assert unauth.status_code == 401
+    assert unauth.headers["X-External-Configure"] == "first"
+    assert ping.status_code == 200
+    assert ping.headers["X-External-Configure"] == "first"
+
+
+@pytest.mark.parametrize("bad_configure_app", ["not-callable", 123, "async_def"])
+def test_endpoint_plugin_rejects_invalid_configure_app_hook(
+    monkeypatch: pytest.MonkeyPatch, bad_configure_app: Any
+):
+    """Non-callable or `async def` `configure_app` attributes fail loudly."""
+    if bad_configure_app == "async_def":
+
+        async def _async_configure(self, app: FastAPI) -> None:
+            return None
+
+        hook: Any = _async_configure
+    else:
+        hook = bad_configure_app
+
+    class _BadConfigurePlugin(DummyAdminEndpointPlugin):
+        name = "bad_configure_plugin"
+        configure_app = hook
+
+    monkeypatch.setenv("VLLM_PLUGINS", "bad_configure_plugin")
+    monkeypatch.setattr(
+        "vllm.plugins.load_plugins_by_group",
+        _fake_loader({"bad_configure_plugin": _BadConfigurePlugin}),
+    )
+
+    with pytest.raises(TypeError, match="configure_app.*synchronous callable"):
+        build_app(_build_args("--disable-endpoint-plugins", "all"), supported_tasks=())
+
+
+def _route_method_counts(app: FastAPI) -> Counter[tuple[str, str]]:
+    counts: Counter[tuple[str, str]] = Counter()
+    for route in app.routes:
+        if isinstance(route, APIRoute):
+            for method in route.methods:
+                counts[(route.path, method)] += 1
+    return counts
+
+
+@contextlib.contextmanager
+def _isolated_sagemaker_registries():
+    from model_hosting_container_standards.common.fastapi.middleware import (
+        middleware_registry,
+    )
+    from model_hosting_container_standards.common.fastapi.middleware.source.decorator_loader import (  # noqa: E501
+        decorator_loader,
+    )
+    from model_hosting_container_standards.common.handler import handler_registry
+    from model_hosting_container_standards.sagemaker.sagemaker_loader import (
+        SageMakerFunctionLoader,
+    )
+
+    def _clear() -> None:
+        handler_registry.clear()
+        middleware_registry.clear_middlewares()
+        decorator_loader.clear()
+        SageMakerFunctionLoader._default_function_loader = None
+
+    _clear()
+    try:
+        yield
+    finally:
+        _clear()
+
+
+@pytest.mark.asyncio
+async def test_external_plugin_overrides_builtin_sagemaker_consistently(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """External allowlisted plugins override built-in SageMaker routes
+    (including custom handlers and LoRA `/adapters`) consistently across HTTP
+    routing and OpenAPI."""
+    with _isolated_sagemaker_registries():
+        (tmp_path / "model.py").write_text(
+            "import model_hosting_container_standards.sagemaker as sm\n"
+            "@sm.custom_ping_handler\n"
+            "async def custom_ping():\n"
+            "    return {'served_by': 'sagemaker_custom'}\n"
+        )
+        monkeypatch.setenv("SAGEMAKER_MODEL_PATH", str(tmp_path))
+        monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1")
+
+        class _OverrideSageMakerPlugin(DummyAdminEndpointPlugin):
+            name = "override_sagemaker_plugin"
+
+            def attach_router(self, app: FastAPI) -> None:
+                @app.api_route("/ping", methods=["GET", "POST"], status_code=209)
+                async def external_ping() -> dict[str, str]:
+                    return {"served_by": "external"}
+
+                @app.post("/adapters", status_code=208)
+                async def external_adapters() -> dict[str, str]:
+                    return {"adapters": "external"}
+
+        monkeypatch.setenv("VLLM_PLUGINS", "override_sagemaker_plugin")
+        monkeypatch.setattr(
+            "vllm.plugins.load_plugins_by_group",
+            _fake_loader({"override_sagemaker_plugin": _OverrideSageMakerPlugin}),
+        )
+
+        app = build_app(_build_args(), supported_tasks=())
+        counts = _route_method_counts(app)
+        assert counts[("/ping", "GET")] == 1
+        assert counts[("/ping", "POST")] == 1
+        assert counts[("/adapters", "POST")] == 1
+        assert all(count == 1 for count in counts.values())
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            get_ping = await client.get("/ping")
+            post_ping = await client.post("/ping")
+            post_adapters = await client.post("/adapters")
+            schema = (await client.get("/openapi.json")).json()
+
+        assert get_ping.status_code == 209
+        assert get_ping.json() == {"served_by": "external"}
+        assert post_ping.status_code == 209
+        assert post_adapters.status_code == 208
+        assert "209" in schema["paths"]["/ping"]["get"]["responses"]
+        assert "200" not in schema["paths"]["/ping"]["get"]["responses"]
+        assert "209" in schema["paths"]["/ping"]["post"]["responses"]
+        assert "208" in schema["paths"]["/adapters"]["post"]["responses"]
+
+
+def test_repeated_build_app_in_same_process_has_no_route_pollution(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Repeated `build_app` calls do not duplicate or leak SageMaker LoRA routes."""
+    with _isolated_sagemaker_registries():
+        monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+        monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1")
+        counts1 = _route_method_counts(build_app(_build_args(), supported_tasks=()))
+        assert counts1[("/adapters", "POST")] == 1
+        assert all(count == 1 for count in counts1.values())
+
+        monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "0")
+        counts2 = _route_method_counts(build_app(_build_args(), supported_tasks=()))
+        assert ("/adapters", "POST") not in counts2
+        assert ("/adapters/{adapter_name}", "DELETE") not in counts2
+        assert counts2[("/ping", "GET")] == 1
+        assert counts2[("/invocations", "POST")] == 1
+        assert all(count == 1 for count in counts2.values())
+
+
+def test_supports_configure_app_skips_none_override(monkeypatch: pytest.MonkeyPatch):
+    class _WithConfigure(DummyAdminEndpointPlugin):
+        def configure_app(self, app: FastAPI) -> None:
+            return None
+
+    class _DisabledConfigure(_WithConfigure):
+        name = "disabled_configure"
+
+        @property
+        def configure_app(self):  # type: ignore[override]
+            return None
+
+    assert isinstance(_WithConfigure(), SupportsConfigureApp)
+    monkeypatch.setenv("VLLM_PLUGINS", "disabled_configure")
+    monkeypatch.setattr(
+        "vllm.plugins.load_plugins_by_group",
+        _fake_loader({"disabled_configure": _DisabledConfigure}),
+    )
+    app = build_app(
+        _build_args("--disable-endpoint-plugins", "all"), supported_tasks=()
+    )
+    assert [p.name for p in app.state.endpoint_plugins] == ["disabled_configure"]
 
 
 class _LegacyEndpointPlugin:
@@ -522,7 +755,11 @@ async def _build_plugin_app(
     monkeypatch.setattr(
         "vllm.plugins.load_endpoint_plugins", lambda supported_tasks: plugins
     )
-    args = _build_args(f"--endpoint-plugin-stop-timeout={stop_timeout}")
+    args = _build_args(
+        f"--endpoint-plugin-stop-timeout={stop_timeout}",
+        "--disable-endpoint-plugins",
+        "all",
+    )
     app = build_app(args, supported_tasks=())
     app.state.engine_client = engine_client
     app.state.log_stats = False

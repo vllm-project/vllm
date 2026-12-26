@@ -4,7 +4,9 @@ Endpoint plugins let out-of-tree packages add HTTP routes to the OpenAI compatib
 the **HTTP surface only** registering routes and optionally per app state used by those routes. A plugin reaches the engine the same way an in-tree serving handler does, through the `EngineClient` it is handed at startup (e.g. `engine_client.collective_rpc(...)`). No new engine access path is introduced.
 
 !!! warning "Security"
-    Endpoint plugins are **not loaded by default** and must be explicitly allowlisted. Read [Endpoint Plugins security posture](../usage/security.md#endpoint-plugins) before enabling one, especially the route shadowing warning.
+    Out-of-tree endpoint plugins must be explicitly allowlisted. Read [Endpoint Plugins security posture](../usage/security.md#endpoint-plugins) before enabling one, especially the route shadowing warning.
+
+The Python frontend also ships the built-in `sagemaker` endpoint plugin. It is enabled by default and can be disabled with `--disable-endpoint-plugins sagemaker` or `--disable-endpoint-plugins all`. `--disable-endpoint-plugins` applies only to built-in plugins (it does not affect out-of-tree plugins allowlisted via `VLLM_PLUGINS`) and fails closed at startup on empty or unknown names.
 
 ## The `EndpointPlugin` protocol
 
@@ -36,7 +38,9 @@ Routes are registered before the engine exists. This means the interface has to 
 | A. Route registration | `build_app()` | No | `attach_router(app)` add routes. Do not touch the engine here. |
 | B. State init | `init_app_state()` | Usually but `None` on the CPU only render server | `init_state(engine_client, state, args)` build a serving handler holding `engine_client` and store it on `state`. |
 
-Because `app.state` *is* the `state` object passed to `init_app_state()`, an object stored during phase A is visible in phase B and an object stored in phase B is visible to route handlers at request time via `request.app.state`. This is the same pattern in-tree endpoints already use.
+Because `app.state` *is* the `state` object passed to `init_app_state()`, an object stored during phase A is visible in phase B and an object stored in phase B is visible to route handlers at request time via `request.app.state`. This is the same pattern in-tree endpoints already use. `build_app()` populates `app.state.args`, `app.state.supported_tasks`, and `app.state.model_config` before phase A runs.
+
+Plugins that need post-middleware app configuration can implement the optional [`SupportsConfigureApp`][vllm.plugins.endpoint_plugins.interface.SupportsConfigureApp] protocol (`configure_app(app: FastAPI) -> None`). The frontend calls `configure_app` synchronously after installing core exception handlers and middleware (including `CORSMiddleware`, `AuthenticationMiddleware`, request-ID/scaling/debug middleware, and `--middleware` user middlewares) and before initializing plugin state. Register routes during Phase A (`attach_router`) so they participate in route conflict resolution and OpenAPI schema generation. External plugin `configure_app` hooks run before built-in SageMaker's container-standards stack build; middleware added via `app.add_middleware()` in `configure_app` wraps core middleware in Starlette's LIFO order — running **before** `AuthenticationMiddleware` on incoming requests and **after** it on outgoing responses (while built-in `sagemaker` places `throttle` outside and `pre_post_process` inside the stack).
 
 ### Engine less servers (the render server)
 
@@ -152,9 +156,9 @@ The entry point name (`my_admin_api` above) is independent of the plugin's `name
 
 ## Gating: `VLLM_PLUGINS` and `required_tasks`
 
-Endpoint plugins are discovered and gated by [`load_endpoint_plugins`][vllm.plugins.load_endpoint_plugins] which is stricter than the loader used for other plugin groups:
+Out-of-tree endpoint plugins are discovered and gated by [`load_endpoint_plugins`][vllm.plugins.load_endpoint_plugins]:
 
-- **Nothing loads unless `VLLM_PLUGINS` is set and names the plugin.** Other plugin groups load everything unless `VLLM_PLUGINS` narrows the set. Endpoint plugins invert that default because they add network exposed surface. See [Security](../usage/security.md#endpoint-plugins).
+- **An out-of-tree plugin loads only if `VLLM_PLUGINS` names it.** See [Security](../usage/security.md#endpoint-plugins).
 - **`required_tasks` must intersect the server's supported tasks** unless it is `None`. Use this to keep a plugin from attaching routes on a server that can't service them (e.g. a pooling only deployment).
 - A factory that raises an issue during instantiation is logged and skipped. It does not abort server startup.
 
@@ -176,7 +180,7 @@ Do not expect a single endpoint plugin to also mutate engine/worker state. If yo
 
 ## Path-prefix convention
 
-Plugin hooks run after the core routers have been registered. HTTP routes added by plugins replace earlier routes with the same path template and HTTP method, including their OpenAPI description. Methods not overridden by the plugin remain available. When multiple plugins register the same operation, the last registered route takes precedence. Different path templates are not treated as equivalent.
+Plugin hooks run after the core routers have been registered. Built-in plugins attach before out-of-tree plugins allowlisted via `VLLM_PLUGINS`, so route precedence follows a single consistent order: core routers < built-in plugins (including built-in SageMaker custom handlers resolved with env var > decorator > customer script > vLLM default) < out-of-tree allowlisted plugins. HTTP routes added by plugins replace earlier routes with the same path template and HTTP method, including their OpenAPI description. Methods not overridden by the plugin remain available. When multiple plugins register the same operation, the last registered route takes precedence. Different path templates are not treated as equivalent.
 
 There is currently no rejection of route conflicts (tracked as a follow-up to RFC [#46565](https://github.com/vllm-project/vllm/issues/46565)). To avoid surprising operators:
 
