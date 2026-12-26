@@ -190,3 +190,44 @@ and throughput depended on the arrival pattern and GPU power conditions.
 The experimental patches discussed on the PR are separate from the published
 scheduler. The original reported workload, multi-GPU performance, and model
 quality still need validation.
+
+## Local CUDA validation, December 2026 (commits `f60459d` through `14c814e`)
+
+Follow-up real-GPU benchmarking on the same single RTX PRO 500 Blackwell
+Laptop GPU under WSL2, Qwen3-0.6B, `benchmarks/adaptive_prefill/serve.py`
+against a cold-started `vllm serve` process (24 short + 4 long concurrent
+requests, no prior warmup for the long shape):
+
+| Stage | long TTFT p95, ms | short TTFT p95, ms |
+| --- | ---: | ---: |
+| Before this round of fixes | ~6891 | ~214 |
+| After scale-recovery + calibration-cap (`f60459d`) + decode-outlier rejection (`6ef93a8`) | ~2250–2365 | ~33–44 |
+| Fixed-1024 baseline, equally cold-started, same hardware/workload | ~1666 | ~56 |
+
+Root causes found and fixed by live tracing, each with its own commit message
+and test coverage: asymmetric scale recovery after a transient overshoot;
+an uncalibrated first prefill chunk sized off the bootstrap `token_ms`
+estimate; a single decode-only timing sample (observed cause: Triton kernel
+JIT compilation during inference) poisoning the learned per-step baseline
+with no averaging; escape priority claimable by a waiting request the
+scheduler's own admission loop could not reach that step; and the
+calibration cap never lifting under a workload that mixes prefill and decode
+from the very first step. A further residual gap after the decode-outlier
+fix was traced to intentional, unit-tested `scale`-crash-on-prefill-overshoot
+behavior and deliberately left unchanged.
+
+Separately, `id(scheduler_output)` - a Python object's memory address, not
+guaranteed to stay unique over an object's full lifetime once freed - was
+replaced as the scheduler's step-correlation key with a dedicated monotonic
+counter, for correctness under async scheduling (`max_concurrent_batches >
+1`) rather than for a measured performance difference.
+
+All 32 `test_adaptive_prefill.py` tests, 12 adaptive `test_scheduler.py`
+tests, and the full `test_scheduler.py` + `test_async_scheduler.py` suites
+pass (324 passed; 3 failures unrelated to this PR, needing 3 GPUs this box
+doesn't have). Ruff lint and format checks pass on every changed file.
+
+Still open: the original reported workload and speculative/hybrid-model
+configuration remain out of scope by design (see validation guard in
+`scheduler.py`); multi-GPU and model-quality validation remain undone; this
+round's fixes have not yet had independent maintainer review.
