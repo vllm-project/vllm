@@ -33,6 +33,8 @@ steps:
   - vllm/entrypoints
   - vllm/snapshot/
   - vllm/utils/flashinfer.py
+  # tests/entrypoints/unit_tests/launchers covers the Rust frontend launcher.
+  - vllm/v1/utils.py
   - tests/entrypoints/unit_tests/misc
   - tests/entrypoints/unit_tests/cli
   - tests/entrypoints/unit_tests/launchers

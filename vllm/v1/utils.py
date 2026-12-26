@@ -383,9 +383,11 @@ def rust_frontend_args(
     if (strategy := _decisions_read_strategy(model_config)) is not None:
         args_dict["decisions_read_strategy"] = strategy
 
-    # Python always uses native Harmony parsing for GPT-OSS.
-    hf_config = getattr(model_config, "hf_config", None)
-    if getattr(hf_config, "model_type", None) == "gpt_oss":
+    # Python always uses native Harmony parsing for GPT-OSS. Rust would infer
+    # it from `auto`, but the JSON bootstrap path defaults both fields to
+    # `none` (`default_py_bootstrap_parser_selection`), so name them here.
+    # Both are required: Rust refuses a pair naming two different parsers.
+    if model_config is not None and model_config.hf_config.model_type == "gpt_oss":
         args_dict.setdefault("tool_call_parser", "openai")
         args_dict.setdefault("reasoning_parser", "openai_gptoss")
 
