@@ -3155,3 +3155,74 @@ def test_static_int8_modular_matches_legacy(
                 captured = modular(x, router, ids)
             graph.replay()
             torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    (
+        "M",
+        "E",
+        "N",
+        "K",
+        "topk",
+        "dtype",
+        "expected_m",
+        "expected_n",
+        "expected_k",
+        "expected_g",
+        "expected_warps",
+    ),
+    [
+        # Memory-bound per-expert regimes (tokens_per_expert <= 24) keep compact
+        # M/N tiles, BK=128, and 4 warps across the 10 and 24 thresholds.
+        (128, 256, 512, 2048, 8, None, 16, 64, 128, 1, 4),
+        (80, 64, 1024, 2048, 8, None, 16, 64, 128, 1, 4),
+        (81, 64, 1024, 2048, 8, None, 32, 64, 128, 1, 4),
+        (128, 64, 1024, 2048, 8, None, 32, 64, 128, 1, 4),
+        (256, 128, 768, 2048, 8, None, 32, 64, 128, 1, 4),
+        (192, 64, 1024, 2048, 8, None, 32, 64, 128, 1, 4),
+        # Mid-range loads (24 < tokens_per_expert <= 48) promote to BM=64,
+        # BN=128, BK=64 (BF16/FP16), and 8 warps.
+        (193, 64, 1024, 2048, 8, None, 64, 128, 64, 1, 8),
+        (256, 64, 1024, 2048, 8, None, 64, 128, 64, 1, 8),
+        (384, 64, 1024, 2048, 8, None, 64, 128, 64, 1, 8),
+        # Compute-bound loads (> 48) promote to BM=128. Coarse-grained MoEs
+        # (E <= 32) enable L2 grouping at m_blocks_per_expert >= 2 and >= 4.
+        (385, 64, 1024, 2048, 8, None, 128, 128, 64, 1, 8),
+        (512, 8, 3584, 4096, 2, None, 128, 128, 64, 1, 8),
+        (1023, 8, 3584, 4096, 2, None, 128, 128, 64, 1, 8),
+        (1024, 8, 3584, 4096, 2, None, 128, 128, 64, 8, 8),
+        (2047, 8, 3584, 4096, 2, None, 128, 128, 64, 8, 8),
+        (2048, 8, 3584, 4096, 2, None, 128, 128, 64, 16, 8),
+        (2048, 32, 2048, 4096, 4, None, 128, 128, 64, 8, 8),
+        # Fine-grained MoEs (E > 32) defer grouping until >= 8 M-blocks/expert.
+        (4096, 64, 2048, 2048, 8, None, 128, 128, 64, 1, 8),
+        (8191, 64, 2048, 2048, 8, None, 128, 128, 64, 1, 8),
+        (8192, 64, 2048, 2048, 8, None, 128, 128, 64, 16, 8),
+        # FP8 per-tensor keeps BK=128 across all tiers.
+        (256, 64, 1024, 2048, 8, "fp8_w8a8", 64, 128, 128, 1, 8),
+        (1024, 8, 3584, 4096, 2, "fp8_w8a8", 128, 128, 128, 8, 8),
+        # Edge shapes (M=0 and E=0 guard) stay valid.
+        (0, 64, 1024, 2048, 8, None, 16, 64, 128, 1, 4),
+        (8, 0, 1024, 2048, 2, None, 32, 64, 128, 1, 4),
+    ],
+)
+def test_get_default_config_scales_with_tokens_per_expert(
+    M: int,
+    E: int,
+    N: int,
+    K: int,
+    topk: int,
+    dtype: str | None,
+    expected_m: int,
+    expected_n: int,
+    expected_k: int,
+    expected_g: int,
+    expected_warps: int,
+):
+    """Default Triton MoE tile/grouping sizes follow per-expert load (M*topk)/E."""
+    cfg = fused_moe_module.get_default_config(M, E, N, K, topk, dtype)
+    assert cfg["BLOCK_SIZE_M"] == expected_m
+    assert cfg["BLOCK_SIZE_N"] == expected_n
+    assert cfg["BLOCK_SIZE_K"] == expected_k
+    assert cfg["GROUP_SIZE_M"] == expected_g
+    assert cfg["num_warps"] == expected_warps
