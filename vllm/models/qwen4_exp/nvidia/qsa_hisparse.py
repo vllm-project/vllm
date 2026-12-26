@@ -203,7 +203,6 @@ class Qwen4ExpQSAHiSparsePrefillMetadata:
 class Qwen4ExpQSAHiSparseMetadata(Qwen4ExpQSANvidiaMetadata):
     """The batch fields `HiSparseMLAIndexGroup` reads."""
 
-    num_reqs: int
     block_size: int
     req_id_per_token: torch.Tensor
     query_start_loc: torch.Tensor
@@ -336,7 +335,6 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSANvidiaMetadataBuilder):
             )
         return Qwen4ExpQSAHiSparseMetadata(
             **vars(metadata),
-            num_reqs=cm.num_reqs,
             block_size=block_size,
             req_id_per_token=cm.token_to_req_indices(self.token_to_req_buffer),
             query_start_loc=cm.query_start_loc,

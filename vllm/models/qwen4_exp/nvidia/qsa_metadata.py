@@ -87,6 +87,7 @@ class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
     nvfp4_primts: QSAPrimTSMetadata | None = None
     seq_lens: torch.Tensor | None = None
+    num_reqs: int = 0
 
 
 class Qwen4ExpQSANvidiaMetadataBuilder(
@@ -196,6 +197,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             num_decode_tokens=num_decode_tokens,
             flashinfer_prefill=None,
             seq_lens=cm.seq_lens[: cm.num_reqs],
+            num_reqs=cm.num_reqs,
         )
         if self.is_nvfp4 and cm.num_actual_tokens:
             spec = cast(AttentionSpec, self.kv_cache_spec)
