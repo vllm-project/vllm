@@ -1248,6 +1248,8 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
 
 class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
+    requires_num_mm_tokens = True
+
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         # Skip SupportsMRoPE.__init__ and call the next class in MRO
         super(SupportsMRoPE, self).__init__(vllm_config=vllm_config, prefix=prefix)
@@ -1605,7 +1607,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         if pixel_values is None:
             return None
 
-        kwargs.pop("num_image_patches")
+        kwargs.pop("num_image_patches", None)
         # Transformers takes `None`, not an empty tensor, if no image has crops
         # TODO: Remove once the minimum Transformers version accepts an empty tensor
         crops = kwargs.get("pixel_values_local")
@@ -1624,7 +1626,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
         kwargs.pop("second_per_grid_ts", None)
         kwargs.pop("use_audio_in_video", None)
-        kwargs.pop("num_video_patches")
+        kwargs.pop("num_video_patches", None)
         return self._process_vision_input(
             "video", pixel_values_videos, kwargs.pop("num_video_tokens"), **kwargs
         )
