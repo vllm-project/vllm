@@ -555,6 +555,105 @@ def test_deepgemm_mxfp8_preserves_weight_and_scale_values(
     )
 
 
+def _process_deepgemm_linear(w: torch.Tensor, s: torch.Tensor, e8m0_used: bool):
+    from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
+        DeepGemmFp8BlockLinearKernel,
+    )
+
+    kernel = object.__new__(DeepGemmFp8BlockLinearKernel)
+    kernel.is_deep_gemm_supported = True
+    kernel.use_deep_gemm_e8m0 = e8m0_used
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+    layer.weight_scale_inv = torch.nn.Parameter(s.clone(), requires_grad=False)
+    layer.weight_block_size = [128, 128]
+    kernel.process_weights_after_loading(layer)
+    return layer
+
+
+@pytest.mark.skipif(current_platform.is_fp8_fnuz(), reason="DeepGEMM uses OCP E4M3")
+@pytest.mark.parametrize(
+    ("e8m0_used", "scale_fmt", "expect_requant"),
+    [
+        (True, "FLOAT32_CEIL_UE8M0", False),
+        (True, "UE8M0", True),
+        (False, "UE8M0", False),
+    ],
+)
+def test_deepgemm_weight_requant_gated_on_ue8m0_scale_fmt(
+    monkeypatch, e8m0_used, scale_fmt, expect_requant
+):
+    """UE8M0 weight requantization runs only when the oracle requires packed UE8M0."""
+    from vllm.model_executor.layers.quantization.utils import fp8_utils
+    from vllm.utils.deep_gemm import DeepGemmQuantScaleFMT
+
+    fmt = getattr(DeepGemmQuantScaleFMT, scale_fmt)
+    calls: list[bool] = []
+    monkeypatch.setattr(fp8_utils, "is_deep_gemm_e8m0_used", lambda: e8m0_used)
+    monkeypatch.setattr(
+        DeepGemmQuantScaleFMT, "from_oracle", classmethod(lambda _: fmt)
+    )
+    monkeypatch.setattr(
+        fp8_utils, "transform_sf_into_required_layout", lambda sf, **_: sf
+    )
+    monkeypatch.setattr(
+        fp8_utils,
+        "requant_weight_ue8m0_inplace",
+        lambda wq, ws, block_size: calls.append(True),
+    )
+
+    w = torch.zeros((2, 128, 128), dtype=torch.float8_e4m3fn)
+    s = torch.full((2, 1, 1), 0.037, dtype=torch.float32)
+    fp8_utils.prepare_fp8_moe_layer_for_deepgemm(w, w, s, s, (128, 128))
+    assert len(calls) == (2 if expect_requant else 0)
+    calls.clear()
+    _process_deepgemm_linear(w[0], s[0], e8m0_used)
+    assert len(calls) == (1 if expect_requant else 0)
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(90)
+    ),
+    reason="Requires Hopper SM90",
+)
+def test_deepgemm_sm90_preserves_fp32_block_weights():
+    """SM90 DeepGEMM consumes FP32 block scales natively without UE8M0 requant."""
+    from vllm.model_executor.layers.quantization.utils import fp8_utils
+    from vllm.utils import deep_gemm as dg
+
+    if not dg.is_deep_gemm_e8m0_used():
+        pytest.skip("Requires DeepGEMM with VLLM_USE_DEEP_GEMM_E8M0=1")
+
+    torch.manual_seed(0)
+    w_orig, s_orig = dg.per_block_cast_to_fp8(
+        torch.randn(256, 256, device="cuda") * 0.05, [128, 128], use_ue8m0=False
+    )
+    assert not torch.all(torch.frexp(s_orig).mantissa == 0.5)
+    layer = _process_deepgemm_linear(w_orig, s_orig, e8m0_used=True)
+    assert torch.equal(layer.weight.view(torch.uint8), w_orig.view(torch.uint8))
+    assert torch.equal(layer.weight_scale_inv, s_orig)
+
+    x = torch.randn(32, 256, device="cuda", dtype=torch.bfloat16)
+    qx, sx = fp8_utils.per_token_group_quant_fp8(
+        x, 128, column_major_scales=True, tma_aligned_scales=True
+    )
+    out = torch.empty(32, 256, device="cuda", dtype=torch.bfloat16)
+    dg.fp8_gemm_nt((qx, sx), (layer.weight, layer.weight_scale_inv), out)
+    x_dq = (qx.float().view(32, 2, 128) * sx.unsqueeze(-1)).view(32, 256)
+    w_dq = fp8_utils.dequant_block_fp8(w_orig, s_orig, [128, 128], torch.float32)
+    ref = x_dq @ w_dq.T
+    assert (out.float() - ref).norm() / ref.norm() < 0.005
+
+    w_e, s_e = w_orig.unsqueeze(0), s_orig.unsqueeze(0)
+    w13_p, w2_p, s13_p, s2_p = fp8_utils.prepare_fp8_moe_layer_for_deepgemm(
+        w_e.clone(), w_e.clone(), s_e.clone(), s_e.clone(), (128, 128)
+    )
+    assert torch.equal(w13_p.view(torch.uint8), w_e.view(torch.uint8))
+    assert torch.equal(w2_p.view(torch.uint8), w_e.view(torch.uint8))
+    assert torch.equal(s13_p, s_e) and torch.equal(s2_p, s_e)
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="DeepGEMM requires CUDA")
 @pytest.mark.parametrize("prequantized", [False, True])
 @pytest.mark.parametrize("config_source", ["deepseek", "mxfp8"])
