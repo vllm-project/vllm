@@ -11,7 +11,10 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
-from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_fp8_paged_mqa_logits
+from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    _decode_logits_workspace,
+    rocm_fp8_paged_mqa_logits,
+)
 
 from ..common.indexpool_cache import POOL_PAGE_SIZE, IndexPoolCache, IndexPoolMetadata
 from .indexpool_ops import (
@@ -87,11 +90,21 @@ class FlashCompressedIndexer(nn.Module):
             tail=True,
         )
 
+    def _logits_width(self, max_seq_len: int) -> int:
+        return max(
+            POOL_PAGE_SIZE,
+            cdiv(max_seq_len, self.ratio * POOL_PAGE_SIZE) * POOL_PAGE_SIZE,
+        )
+
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
         output.fill_(-1)
         metadata = get_forward_context().attn_metadata
         if metadata is None:
+            # Profiling run: reserve the largest scoring chunk at any context length.
+            width = self._logits_width(self.max_model_len)
+            max_logits = min(hidden_states.shape[0] * width, self.logits_budget)
+            _decode_logits_workspace(1, max_logits)
             return output
         if not isinstance(metadata, dict):
             raise TypeError("IndexPool requires per-layer metadata")
@@ -180,10 +193,7 @@ class FlashCompressedIndexer(nn.Module):
             if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
             else km.max_seq_len
         )
-        width = max(
-            POOL_PAGE_SIZE,
-            cdiv(max_seq_len, self.ratio * POOL_PAGE_SIZE) * POOL_PAGE_SIZE,
-        )
+        width = self._logits_width(max_seq_len)
         if self.logits_budget < width:
             raise ValueError("IndexPool logits budget cannot hold a single scoring row")
         chunk = max(1, self.logits_budget // width)
