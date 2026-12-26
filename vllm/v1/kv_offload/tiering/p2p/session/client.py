@@ -239,14 +239,20 @@ class ClientRole:
     def abort_loads(self) -> None:
         """Abort every load not already aborting, for a cache reset.
 
-        Each is reported failed at once with its release deferred, so a
-        drain waits only for the AbortAcks (or the abort-ack timeout's
-        disconnect) instead of the full load timeout. Lookup state is
-        left alone.
+        Sent loads are reported failed at once with their release deferred, so
+        a drain waits only for the AbortAcks (or the abort-ack timeout's
+        disconnect) instead of the full load timeout. Fetches still queued
+        before transport handoff are marked aborted so the next poll fails
+        them locally without sending an AbortFetch or deferring release.
+        Lookup state is left alone.
         """
         for req_id in self._active_loads:
             for round_seq, load in self._requests[req_id].loads.items():
-                if load.aborted_at is None:
+                if load.aborted_at is not None:
+                    continue
+                if load.pending_fetch is not None:
+                    load.aborted_at = time.monotonic()
+                else:
                     self._abort_load(req_id, round_seq, load)
 
     @property
