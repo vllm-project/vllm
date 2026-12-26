@@ -55,6 +55,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     find_matched_target,
     should_ignore_layer,
 )
+from vllm.model_executor.layers.quantization.humming import HummingLinearMethod
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
@@ -573,6 +574,29 @@ def test_compressed_tensors_nvfp4(args, dist_init, workspace_init):
     assert isinstance(qkv_proj.scheme, CompressedTensorsW4A4Fp4)
     assert qkv_proj.scheme.use_a16 == use_a16
     assert qkv_proj.scheme.group_size == 16
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_humming(), reason="requires Humming"
+)
+def test_compressed_tensors_nvfp4_humming(vllm_runner):
+    """`--quantization humming` on a compressed-tensors NVFP4 checkpoint must keep
+    `weight_scale_2` out of the weight's bytes, or writing it corrupts the weight."""
+
+    def check_model(model):
+        qkv_proj = model.model.layers[0].self_attn.qkv_proj
+        assert isinstance(qkv_proj.quant_method, HummingLinearMethod)
+        weight, scale = qkv_proj.weight, qkv_proj.weight_scale_2
+        end = weight.data_ptr() + weight.numel() * weight.element_size()
+        assert not weight.data_ptr() <= scale.data_ptr() < end
+
+    with vllm_runner(
+        "nm-testing/TinyLlama-1.1B-Chat-v1.0-NVFP4A16",
+        quantization="humming",
+        enforce_eager=True,
+        max_model_len=64,
+    ) as llm:
+        llm.apply_model(check_model)
 
 
 @pytest.mark.skipif(
