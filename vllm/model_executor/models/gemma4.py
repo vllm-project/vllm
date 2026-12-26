@@ -28,8 +28,14 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    CompilationMode,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.config.utils import getattr_iter
 from vllm.distributed import (
     get_pp_group,
@@ -37,6 +43,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context
+from vllm.kernels.triton.fused_qkv_norm_rope import fused_qkv_norm_rope
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import (
@@ -62,7 +69,11 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding import (
+    Gemma4RotaryEmbedding,
+    RotaryEmbedding,
+    get_rope,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -452,6 +463,29 @@ def _forward_with_kv_reader(
     )
 
 
+def _use_fused_qkv_norm_rope(rotary_emb: RotaryEmbedding) -> bool:
+    """Whether the fused QKV kernel computes what the eager BI ops would."""
+    vllm_config = get_current_vllm_config()
+    model_config = vllm_config.model_config
+    priority = vllm_config.kernel_config.ir_op_priority
+    # Bit-equality with the Triton BI norm + vllm_c RoPE is validated on Hopper.
+    return (
+        envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(90)
+        and vllm_config.compilation_config.mode == CompilationMode.NONE
+        and model_config is not None
+        and model_config.dtype == torch.bfloat16
+        and RMSNorm.enabled()
+        and type(rotary_emb).enabled()
+        and priority.rotary_embedding[:1] == ["vllm_c"]
+        and type(rotary_emb) in (RotaryEmbedding, Gemma4RotaryEmbedding)
+        and not rotary_emb.use_flashinfer
+        and rotary_emb.head_size in (256, 512)
+        and rotary_emb.rotary_dim == rotary_emb.head_size
+    )
+
+
 class Gemma4Attention(nn.Module):
     def __init__(
         self,
@@ -591,6 +625,7 @@ class Gemma4Attention(nn.Module):
             rope_parameters=rope_parameters,
             is_neox_style=True,
         )
+        self.fuse_qkv_norm_rope = _use_fused_qkv_norm_rope(self.rotary_emb)
 
         self.attn = Attention(
             self.num_heads,
@@ -669,6 +704,19 @@ class Gemma4Attention(nn.Module):
             # For k_eq_v, K weights are loaded into both K and V slots of
             # qkv_proj, so V == K automatically.
             qkv, _ = self.qkv_proj(hidden_states)
+            if self.fuse_qkv_norm_rope:
+                q, k, v = fused_qkv_norm_rope(
+                    qkv,
+                    self.q_norm.weight.data,
+                    self.k_norm.weight.data,
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    self.q_norm.variance_epsilon,
+                )
+                return self.o_proj(self.attn(q, k, v))[0]
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
             q = q.unflatten(-1, (self.num_heads, self.head_dim))
