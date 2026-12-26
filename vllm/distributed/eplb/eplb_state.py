@@ -54,7 +54,13 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
-from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
+from .policy import (
+    EPLB_POLICIES,
+    AbstractEplbPolicy,
+    EplbStats,
+    Lpt2dEplbPolicy,
+    PhasedEplbStats,
+)
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
     AsyncEplbLayerResult,
@@ -329,6 +335,15 @@ class EplbModelState:
         if PIN_MEMORY:
             src = src.pin_memory()
         dst.copy_(src, non_blocking=True)
+        self._notify_model(layer, new_physical_to_logical_map)
+
+    def _notify_model(self, layer: int, new_physical_to_logical_map: torch.Tensor):
+        """Tell a model that defines `experts_moved(layer, map)` that this
+        layer's experts are in their new slots: launches it queues on the
+        current stream run before the next forward."""
+        fn = getattr(self.model, "experts_moved", None)
+        if callable(fn):
+            fn(layer, new_physical_to_logical_map)
 
     def _commit_eplb_maps(
         self,
@@ -366,6 +381,8 @@ class EplbModelState:
         if PIN_MEMORY:
             src = src.pin_memory()
         dst.copy_(src, non_blocking=True)
+        for layer, row in enumerate(new_physical_to_logical_map):
+            self._notify_model(layer, row)
 
     def _move_to_workspace(
         self,
@@ -553,7 +570,10 @@ class EplbState:
         Async planning runs a serialized copy in a persistent CPU subprocess.
         Synchronous planning and profiling use this instance on the main thread.
         """
-        policy = self.parallel_config.eplb_config.policy
+        eplb_config = self.parallel_config.eplb_config
+        policy = eplb_config.policy
+        if eplb_config.max_moved_experts_per_layer is not None:
+            return Lpt2dEplbPolicy(max_moved=eplb_config.max_moved_experts_per_layer)
         return EPLB_POLICIES["default" if policy is None else policy]()
 
     def add_model(
@@ -901,6 +921,9 @@ class EplbState:
                     eplb_model_state.expert_load_window[
                         self.expert_load_window_step
                     ].copy_(eplb_model_state.expert_load_pass)
+                if should_record or self.should_record_tensor is None:
+                    # Without layers that check should_record_tensor, the model
+                    # counts in the steps outside the window too.
                     eplb_model_state.expert_load_pass.zero_()
 
             if should_record:

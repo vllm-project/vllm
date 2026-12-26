@@ -8,6 +8,7 @@ projection inputs. Module names follow the checkpoint.
 
 import functools
 from collections.abc import Iterable
+from typing import NamedTuple
 
 import torch
 from torch import nn
@@ -33,16 +34,14 @@ from vllm.model_executor.models.interfaces import (
     SupportsEagle3,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
-from vllm.models.common.ops.sequence_parallel import (
-    is_sequence_parallel_active,
-    sp_all_gather,
-    sp_shard,
-)
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.sequence import IntermediateTensors
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset, dbo_enabled
 
 from ..configs import ErgoConfig
 from .akr_glue import (
+    BOUNDARY_MAX_ROWS,
     ROUTES,
     check_package,
     prepared,
@@ -50,15 +49,21 @@ from .akr_glue import (
 )
 from .akr_spec import ROUTES as spec_routes
 from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
-from .attention import ErgoAttention
+from .attention import ULYSSES_MIN_TOKENS, ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
+from .ops.moe import ROUTES as moe_routes
 from .ops.norm import AllReduceBoundary, residual_norm
 
 logger = init_logger(__name__)
 
 # From this many rows the FlyDSL aux store beats a strided `copy_`.
 AUX_STORE_KERNEL_MIN_ROWS = 1024
+# Smallest step that runs fused-EP MoE on a sharded stream.
+FUSED_EP_MIN_TOKENS = 1024
+# Smallest step that shards the stream when no sharded feature serves it and
+# the stock all-reduce reduces the unsharded steps.
+SP_ALONE_MIN_TOKENS = 1024
 
 
 def sequence_parallel_supported(vllm_config: VllmConfig) -> bool:
@@ -99,12 +104,112 @@ def ulysses_prefill_enabled(vllm_config: VllmConfig) -> bool:
     return True
 
 
+def _eplb_blocker(vllm_config: VllmConfig) -> str | None:
+    """Why fused-EP prefill cannot run beside EPLB (`ErgoMoE.slot_labels`), if so."""
+    pc = vllm_config.parallel_config
+    if not pc.enable_eplb:
+        return None
+    for on, what in (
+        (pc.eplb_config.num_redundant_experts, "redundant experts"),
+        (pc.enable_fault_tolerance, "fault tolerance"),
+        (vllm_config.model_config.enable_sleep_mode, "sleep mode"),
+        # the router's ids are slots, not experts
+        (
+            vllm_config.aux_output_config.enable_return_routed_experts,
+            "returned routed experts",
+        ),
+    ):
+        if on:
+            return f"unsupported with EPLB and {what}"
+    return None
+
+
+class StepSharding(NamedTuple):
+    """How one step runs: `sharded` splits the residual stream by token across
+    the TP ranks; `fused_ep` runs a sharded step's MoE as fused EP."""
+
+    sharded: bool = False
+    fused_ep: bool = False
+
+
+NOT_SHARDED = StepSharding()
+
+
+class ErgoShardingPlan:
+    """Which steps shard the residual stream by token, and which sharded
+    features serve them.
+
+    A step shards when a feature serves it (fused-EP MoE from `fused_ep_min`
+    tokens, Ulysses attention from `ulysses_min`) or, when none does, from
+    `sp_alone_min` tokens: 1024, and above the rows the fused all-reduce
+    boundaries serve. A set `VLLM_RESIDUAL_SP_MIN_TOKENS` replaces
+    `sp_alone_min` and floors the feature minimums; 0 never shards.
+    """
+
+    def __init__(self, vllm_config: VllmConfig) -> None:
+        self.supported = sequence_parallel_supported(vllm_config)
+        self.tp = vllm_config.parallel_config.tensor_parallel_size
+        self.floor = (
+            envs.VLLM_RESIDUAL_SP_MIN_TOKENS
+            if envs.is_set("VLLM_RESIDUAL_SP_MIN_TOKENS")
+            else None
+        )
+        self.fused_ep_min = self._fused_ep_min(vllm_config)
+        self.ulysses_min = (
+            ULYSSES_MIN_TOKENS if ulysses_prefill_enabled(vllm_config) else None
+        )
+        self.sp_alone_min = SP_ALONE_MIN_TOKENS
+
+    def _fused_ep_min(self, vllm_config: VllmConfig) -> int | None:
+        akr = vllm_config.kernel_config.amd_kernels
+        if not (akr.enabled and akr.ergo_fused_ep_prefill):
+            return None
+        if not self.supported:
+            reason = (
+                "it needs the token-sharded stream (TP > 1 with expert "
+                "parallelism, VLLM_RESIDUAL_SP_MIN_TOKENS > 0, no QuickReduce "
+                "quantization, DP / PP / context parallel 1)"
+            )
+        elif eplb := _eplb_blocker(vllm_config):
+            reason = eplb
+        elif not moe_routes.on("moe_fused_ep"):
+            reason = "the moe_fused_ep route is disabled"
+        else:
+            return FUSED_EP_MIN_TOKENS
+        logger.warning("Ergo ergo_fused_ep_prefill is ignored: %s.", reason)
+        return None
+
+    def decline_fused_ep(self, reason: str) -> None:
+        if self.fused_ep_min is not None:
+            logger.warning("Ergo fused-EP prefill MoE is off: %s.", reason)
+            self.fused_ep_min = None
+
+    def disable(self, reason: str) -> None:
+        if self.supported:
+            logger.warning("Ergo sequence parallelism disabled: %s.", reason)
+        self.supported = False
+        self.fused_ep_min = self.ulysses_min = None
+
+    def for_step(self, num_tokens: int) -> StepSharding:
+        if not self.supported:
+            return NOT_SHARDED
+        floor = max(self.tp, self.floor or 0)
+
+        def runs(minimum: int | None) -> bool:
+            return minimum is not None and num_tokens >= max(minimum, floor)
+
+        fused_ep = runs(self.fused_ep_min)
+        alone = self.sp_alone_min if self.floor is None else self.floor
+        return StepSharding(fused_ep or runs(self.ulysses_min) or runs(alone), fused_ep)
+
+
 class ErgoDecoderLayer(nn.Module):
     def __init__(
         self,
         vllm_config: VllmConfig,
         layer_id: int,
         prefix: str,
+        plan: ErgoShardingPlan,
     ) -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
@@ -131,6 +236,7 @@ class ErgoDecoderLayer(nn.Module):
                 vllm_config,
                 config,
                 prefix=f"{prefix}.feed_forward",
+                plan=plan,
             )
         else:
             self.feed_forward = ErgoMLP(
@@ -174,12 +280,13 @@ class ErgoDecoderLayer(nn.Module):
         attention_input: torch.Tensor,
         next_norm: RMSNorm,
         next_input: torch.Tensor | None = None,
-        sequence_parallel: bool = False,
+        step: StepSharding = NOT_SHARDED,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head), into
-        `next_input` when given. With `sequence_parallel`, all of them hold the current
+        `next_input` when given. On a sharded `step`, all of them hold the current
         rank's tokens and the branches arrive reduce-scattered."""
+        sequence_parallel = step.sharded
         if self.mono is not None and not sequence_parallel:
             out = self.mono(self, positions, residual, attention_input)
             if out is not None:
@@ -197,7 +304,9 @@ class ErgoDecoderLayer(nn.Module):
         )
         shared = shared_scale = None
         if isinstance(self.feed_forward, ErgoMoE):
-            ffn_output, shared = self.feed_forward(ffn_input, sequence_parallel)
+            ffn_output, shared = self.feed_forward(
+                ffn_input, sequence_parallel, fused_ep=step.fused_ep
+            )
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
         else:
             ffn_output = self.feed_forward(ffn_input, sequence_parallel)
@@ -224,6 +333,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         self.dtype = vllm_config.model_config.dtype
         self.start_layer = 0
         self.end_layer = config.num_hidden_layers
+        self.plan = ErgoShardingPlan(vllm_config)
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -235,6 +345,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 vllm_config,
                 layer_id,
                 prefix=f"{prefix}.layers.{layer_id}",
+                plan=self.plan,
             )
             for layer_id in range(config.num_hidden_layers)
         )
@@ -250,16 +361,15 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         attn, ffn = (ROUTES.on(f"ergo_boundary_{r}") for r in ("attn", "ffn"))
         multi_rank = parallel_config.tensor_parallel_size > 1
-        self.sequence_parallel = sequence_parallel_supported(vllm_config)
-        if multi_rank and (attn or ffn or self.sequence_parallel):
+        sp = self.plan.supported
+        if multi_rank and (attn or ffn or sp):
             for layer in self.layers:
-                layer.defer_reductions(
-                    attn or self.sequence_parallel, ffn or self.sequence_parallel
-                )
-        self.sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
-        self.ulysses_prefill = ulysses_prefill_enabled(vllm_config)
+                layer.defer_reductions(attn or sp, ffn or sp)
+        self.ulysses_prefill = self.plan.ulysses_min is not None
         for layer in self.layers:
             layer.attention.ulysses = self.ulysses_prefill
+        # EPLB's load of this step per MoE layer and expert slot (`slot_labels`)
+        self.expert_load: torch.Tensor | None = None
         self.vocab_table = None
         self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
         if self.use_vocab_table and not replicated_vocab_table_enabled():
@@ -283,6 +393,10 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             logger.info_once(
                 "Ergo Ulysses prefill: full QKV/O weights %.2f GiB.", nbytes / 2**30
             )
+        if self.plan.fused_ep_min is None:
+            for layer in self.layers:
+                if isinstance(layer.feed_forward, ErgoMoE):
+                    layer.feed_forward.release_fused_ep()
         if self.use_vocab_table:
             self._prepare_vocab_table()
 
@@ -296,12 +410,9 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 # An experts kernel that reduces its own output has no partial.
                 if ROUTES.on("ergo_boundary_ffn"):
                     ROUTES.fail("ergo_boundary_ffn", "the experts reduce their output")
-                if self.sequence_parallel:
-                    logger.warning_once(
-                        "Ergo sequence parallelism disabled: the "
-                        "experts reduce their output"
-                    )
-                    self.sequence_parallel = self.ulysses_prefill = False
+                self.plan.disable("the experts reduce their output")
+                if self.ulysses_prefill:
+                    self.ulysses_prefill = False
                     for m in self.layers:
                         m.attention.ulysses = False
                         m.attention.ulysses_weights = None
@@ -341,6 +452,11 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             for boundary in (layer.attn_boundary, layer.ffn_boundary):
                 if boundary is not None and ROUTES.on(boundary.route):
                     boundary.comms = comms
+        # The steps the boundaries serve stay unsharded unless a feature serves
+        # them.
+        self.plan.sp_alone_min = max(
+            SP_ALONE_MIN_TOKENS, BOUNDARY_MAX_ROWS.get(self.plan.tp, 0) + 1
+        )
         self._warm_up_boundaries(layers[-1])
 
     @torch.inference_mode()
@@ -428,6 +544,24 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             None if final is None else final[rows],
         )
 
+    def count_picks(self) -> None:
+        """Count this step's fused-EP picks of every MoE layer at once: prefill
+        waits for its busiest rank, decode hardly does."""
+        moes = [ffn for m in self.layers if isinstance(ffn := m.feed_forward, ErgoMoE)]
+        picks = [m.picks for m in moes]
+        for m in moes:
+            m.picks = None
+        load = self.expert_load
+        if load is None or any(p is None for p in picks):
+            return
+        n = load.shape[1]
+        ids = torch.stack(picks).flatten(1)
+        # padding (-1) goes to a column of its own
+        ids = ids.masked_fill(ids < 0, n).long()
+        counts = load.new_zeros(load.shape[0], n + 1)
+        counts.scatter_add_(1, ids, torch.ones_like(ids, dtype=counts.dtype))
+        load.copy_(counts[:, :n])
+
     def validate_weight_reload(self) -> None:
         """Refuses a reload before any weight is written (`reload_weights`
         resets the layers before it calls `load_weights`)."""
@@ -465,9 +599,8 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             residual = inputs_embeds.float()
             hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
         aux_rows, out_rows = self._staging(num_tokens)
-        sequence_parallel = is_sequence_parallel_active(
-            self.sequence_parallel, num_tokens, self.sp_min_tokens
-        )
+        step = self.plan.for_step(num_tokens)
+        sequence_parallel = step.sharded
         if sequence_parallel:
             residual = sp_shard(residual)
             hidden_states = sp_shard(hidden_states)
@@ -498,8 +631,10 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 hidden_states,
                 next_norm,
                 out_rows if last and not sequence_parallel else None,
-                sequence_parallel,
+                step,
             )
+        if step.fused_ep and self.expert_load is not None:
+            self.count_picks()
         if sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:num_tokens]
             if out_rows is not None:
@@ -576,6 +711,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
         moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoE)]
+        self.moe_ffns = moe_ffns
         self.moe_layers = [m.experts for m in moe_ffns]
         example = moe_ffns[0]
         self.num_moe_layers = len(moe_ffns)
@@ -587,6 +723,43 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         # The shared expert is never a routed (EPLB) expert slot.
         self.num_shared_experts = 0
         self.num_redundant_experts = example.n_redundant_experts
+
+    def set_eplb_state(
+        self,
+        expert_load_view: torch.Tensor,
+        logical_to_physical_map: torch.Tensor,
+        logical_replica_count: torch.Tensor,
+    ) -> None:
+        if self.moe_ffns[0].slot_labels and self.model.plan.fused_ep_min is None:
+            for m in self.moe_ffns:
+                m.release_slot_labels()
+        if not self.moe_ffns[0].slot_labels:
+            return super().set_eplb_state(
+                expert_load_view, logical_to_physical_map, logical_replica_count
+            )
+        self.expert_weights = [m.expert_rows() for m in self.moe_ffns]
+        self.model.expert_load = expert_load_view
+        # the expert in each slot, per MoE layer (host)
+        self.slot_experts = [
+            torch.arange(self.num_physical_experts) for _ in self.moe_ffns
+        ]
+        # Compile the label moves now rather than at the first switch.
+        slot = torch.zeros(1, dtype=torch.int64, device=self.model.norm.weight.device)
+        self.moe_ffns[0].move_expert_labels(slot, slot)
+
+    def experts_moved(self, layer: int, new_map: torch.Tensor) -> None:
+        """EPLB put MoE layer `layer`'s experts into the slots of `new_map` (the
+        expert of each slot): move their labels, before the next forward."""
+        if not self.moe_ffns[0].slot_labels:
+            return
+        old_map = self.slot_experts[layer]
+        dst = (old_map != new_map).nonzero().flatten()
+        if not len(dst):
+            return
+        src = old_map.argsort()[new_map[dst]]
+        self.slot_experts[layer] = new_map.clone()
+        rows = async_tensor_h2d(torch.cat([dst, src]), self.model.norm.weight.device)
+        self.moe_ffns[layer].move_expert_labels(*rows.chunk(2))
 
     def update_physical_experts_metadata(
         self,

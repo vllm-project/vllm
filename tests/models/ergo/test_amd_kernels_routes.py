@@ -10,7 +10,8 @@ import pytest
 import torch
 
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
-from vllm.config import ModelConfig
+from vllm.config import CUDAGraphMode, ModelConfig
+from vllm.distributed import parallel_state
 from vllm.models.ergo.amd import akr_attention
 from vllm.models.ergo.amd.ops import moe as ops_moe
 from vllm.platforms import current_platform
@@ -183,6 +184,58 @@ def _relu2_norm_experts_ready() -> bool:
     return on_gfx950()
 
 
+class _FirstRankOfEight(SingleRankGroup):
+    """Rank 0 of 8 for the layer's shapes, with no collective: under expert
+    parallelism the gate spans 256 experts and this rank holds 32."""
+
+    world_size = 8
+
+    def size(self) -> int:
+        return 8
+
+
+def _moe_layer(vc, monkeypatch, tmp_path, activation: str = "unset", ep_size=1):
+    """An Ergo MoE layer with one rank's 32 MXFP4 experts at the checkpoint's
+    shapes, filled, before `process_weights_after_loading`. `ep_size` ranks of
+    expert parallelism hold 32 experts each."""
+    from tests.models.ergo.amd import mono_reference as M
+    from tests.quantization.utils import quant_config_args
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+    from vllm.models.ergo.amd.model import ErgoShardingPlan
+    from vllm.models.ergo.amd.moe import ErgoMoE
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    device = torch.device("cuda")
+    init_workspace_manager(device)
+    # the experts of one rank at EP8
+    (tmp_path / "config.json").write_text(
+        json.dumps(M.CONFIG | {"num_experts": 32 * ep_size})
+    )
+    vc.parallel_config.enable_expert_parallel = ep_size > 1
+    vc.model_config = ModelConfig(
+        str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+    )
+    if activation == "null":
+        vc.model_config.quantization_config = quant_config_args(
+            moe={"activation": None}
+        )
+    vc.quant_config = Mxfp4Config()
+    vc.kernel_config.moe_backend = "aiter"
+    config = vc.model_config.hf_config
+    with set_default_torch_dtype(torch.bfloat16), device:
+        moe = ErgoMoE(
+            vc, config, prefix="model.layers.1.feed_forward", plan=ErgoShardingPlan(vc)
+        )
+    for name, p in moe.named_parameters():
+        M._fill(name, p.data, 0)
+    return moe
+
+
 @pytest.mark.skipif(
     not _relu2_norm_experts_ready(), reason="needs gfx950, aiter, amd_kernels"
 )
@@ -197,37 +250,12 @@ def test_routed_experts_follow_the_moe_activation(
     against float64 is an order of magnitude smaller."""
     from tests.models.common.specialized_decode.reference import dequant_mxfp4
     from tests.models.ergo.amd import mono_reference as M
-    from tests.quantization.utils import quant_config_args
-    from vllm._aiter_ops import rocm_aiter_ops
     from vllm.forward_context import set_forward_context
-    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
-    from vllm.models.ergo.amd.moe import ErgoMoE
-    from vllm.utils.torch_utils import set_default_torch_dtype
-    from vllm.v1.worker.workspace import init_workspace_manager
 
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
-    rocm_aiter_ops.refresh_env_variables()
-    device = torch.device("cuda")
-    init_workspace_manager(device)
-    # the experts of one rank at EP8
-    (tmp_path / "config.json").write_text(json.dumps(M.CONFIG | {"num_experts": 32}))
     vc = default_vllm_config
-    vc.model_config = ModelConfig(
-        str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
-    )
-    if activation == "null":
-        vc.model_config.quantization_config = quant_config_args(
-            moe={"activation": None}
-        )
-    vc.quant_config = Mxfp4Config()
-    vc.kernel_config.moe_backend = "aiter"
-    config = vc.model_config.hf_config
-    with set_default_torch_dtype(torch.bfloat16), device:
-        moe = ErgoMoE(vc, config, prefix="model.layers.1.feed_forward")
-    for name, p in moe.named_parameters():
-        M._fill(name, p.data, 0)
+    moe = _moe_layer(vc, monkeypatch, tmp_path, activation)
+    config, device = vc.model_config.hf_config, torch.device("cuda")
     routed_experts = moe.experts.routed_experts
     w13, w13s, w2, w2s = (
         getattr(routed_experts, n).data.view(torch.uint8).clone()
@@ -256,3 +284,39 @@ def test_routed_experts_follow_the_moe_activation(
             rows,
             err,
         )
+
+
+@pytest.mark.skipif(
+    not _relu2_norm_experts_ready(), reason="needs gfx950, aiter, amd_kernels"
+)
+@override_parallel_groups(SingleRankGroup())
+def test_routed_experts_skip_graph_padding(default_vllm_config, monkeypatch, tmp_path):
+    """Whatever an earlier step left in a prefill graph's padding rows, the
+    `moe_router` route gives them no routed output and the prompt's rows the
+    same one."""
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+    vc = default_vllm_config
+    # the `moe_router` kernel takes the 256-expert gate only: a TP group of 8,
+    # which expert parallelism turns into 8 EP ranks
+    monkeypatch.setattr(parallel_state, "_TP", _FirstRankOfEight())
+    moe = _moe_layer(vc, monkeypatch, tmp_path, ep_size=8)
+    process_weights_after_loading(moe, vc.model_config, torch.device("cuda"))
+    rows, prompt = 256, 220
+    gen = torch.Generator().manual_seed(0)
+    x = torch.randn(rows, 8192, generator=gen).bfloat16().cuda()
+    assert moe.akr_experts.route(x) is not None
+    padding = torch.arange(rows, device="cuda") >= prompt
+    outputs = []
+    for _ in range(2):
+        x[prompt:] = torch.randn(rows - prompt, 8192, generator=gen).to(x)
+        with set_forward_context(
+            None, vc, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE, is_padding=padding
+        ):
+            outputs.append(moe(x)[0])
+    assert outputs[0][:prompt].any()
+    assert not any(out[prompt:].any() for out in outputs), "padding rows were routed"
+    torch.testing.assert_close(
+        outputs[0][:prompt], outputs[1][:prompt], rtol=1e-2, atol=1e-3
+    )

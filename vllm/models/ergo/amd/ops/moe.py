@@ -13,11 +13,12 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   sizes (`moe.expert_routing`, up to `ROUTER_MAX_ROWS`), in place of the gate
   linear and vLLM's router, on its own copy of the gate (+4 MiB per layer).
   Needs `moe_experts`, which reads its MXFP8 rows.
-- `moe_fused_ep`: on token-sharded prefill steps (`VLLM_RESIDUAL_SP_MIN_TOKENS`
-  + `kernel_config.amd_kernels.ergo_fused_ep_prefill`), runs `amd_kernels`
-  fused expert-parallel MoE (`moe.relu2_norm_expert_parallel`, BF16 combine)
-  with replicated shared-expert weights (MXFP8 on CDNA4+ or BF16), removing
-  both the TP all-gather and reduce-scatter around the MoE block.
+- `moe_fused_ep`: with `kernel_config.amd_kernels.ergo_fused_ep_prefill`, the
+  MoE of token-sharded steps from 1024 tokens (`ErgoShardingPlan`) as
+  `amd_kernels` fused expert-parallel MoE (`moe.relu2_norm_expert_parallel`,
+  BF16 combine) with replicated shared-expert weights in the shared linears'
+  format, removing both the TP all-gather and reduce-scatter around the MoE
+  block. Declined for the model when the shared expert cannot be replicated.
 - `shared_ffn` / `dense_ffn`: the shared expert's and the layer-0 dense FFN's
   ReLU² MLP shard at decode sizes (`decoder/bf16_relu2_mlp_h8192`), on a copy
   of their weights in the kernel layout, in the linears' own format (BF16 or
@@ -35,7 +36,7 @@ from typing import Any
 
 import torch
 
-from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
+from vllm.distributed import get_ep_group
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
@@ -64,9 +65,6 @@ MIN_ROWS = 1
 # Largest step of `moe_router`: above it the experts re-sort the routing launch's
 # rows, and at 2048 rows the stock gate + router are faster.
 ROUTER_MAX_ROWS = 288
-# Smallest per-rank row count where fused EP dispatch/combine beats all-gather
-# + local experts + reduce-scatter on token-sharded prefill steps.
-FUSED_EP_MIN_ROWS_PER_RANK = 64
 # Largest step of the decode ReLU² MLP routes, by intermediate size: where the
 # layer beats the stock linears (the shared expert beside the experts on the
 # aux stream), measured on TP8 + EP8 MI355X with CUDA graphs.
@@ -231,22 +229,24 @@ def ffn_packed_weights() -> bool:
     return akr is not None and akr.ergo_ffn_packed_weights
 
 
-def relu2_mlp_format(up, down) -> str | None:
-    """The weight format of the `shared_ffn` / `dense_ffn` copy: the linears'
-    own, "bf16" when unquantized or "mxfp8" under online MXFP8; None for any
-    other (or mixed) quantization."""
+def _linear_format(linear) -> str | None:
+    """`linear`'s weight format: "bf16" when unquantized, "mxfp8" under online
+    MXFP8, None for any other quantization."""
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.model_executor.layers.quantization.online.mxfp8 import (
         Mxfp8OnlineLinearMethod,
     )
 
-    for cls, fmt in (
-        (UnquantizedLinearMethod, "bf16"),
-        (Mxfp8OnlineLinearMethod, "mxfp8"),
-    ):
-        if all(type(m.quant_method) is cls for m in (up, down)):
-            return fmt
-    return None
+    return {UnquantizedLinearMethod: "bf16", Mxfp8OnlineLinearMethod: "mxfp8"}.get(
+        type(linear.quant_method)
+    )
+
+
+def relu2_mlp_format(up, down) -> str | None:
+    """The weight format of the `shared_ffn` / `dense_ffn` copy: the linears'
+    own (`_linear_format`); None for mixed formats."""
+    fmt = _linear_format(up)
+    return fmt if fmt == _linear_format(down) else None
 
 
 def _mxfp8_rows(linear) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -504,7 +504,7 @@ class AkrExperts:
 
 
 _fused_ep_runtimes: dict[tuple[int, int, int, int, int, int], Any] = {}
-_replicated_shared_warmed: set[tuple[int, tuple[int, int], tuple[int, int]]] = set()
+_replicated_shared_warmed: set[tuple[int, tuple[int, ...], tuple[int, ...]]] = set()
 
 
 class AkrFusedEp:
@@ -573,9 +573,12 @@ class AkrFusedEp:
             routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale
         )
         max_tokens = int(getattr(mod, "MAX_TOKENS", 1024))
-        norm_scale = ep.all_gather(
-            routed.expert_output_norm_scale.data.contiguous(), dim=0
-        ).contiguous()
+        # Over the CPU group: a first device collective on the EP group would
+        # create a communicator that keeps its device memory.
+        rows = routed.expert_output_norm_scale.data.contiguous().cpu()
+        gathered = [torch.empty_like(rows) for _ in range(ep.world_size)]
+        torch.distributed.all_gather(gathered, rows, group=ep.cpu_group)
+        norm_scale = torch.cat(gathered).to(dev)
         if first:
             rt.warm_up(weights, fp8_return=False)
             logger.info_once(
@@ -585,9 +588,6 @@ class AkrFusedEp:
                 max_tokens,
             )
         return cls(rt, weights, norm_scale, max_tokens)
-
-    def serves(self, num_rows: int) -> bool:
-        return num_rows >= FUSED_EP_MIN_ROWS_PER_RANK
 
     def __call__(
         self,
@@ -627,22 +627,69 @@ class AkrFusedEp:
         return out
 
 
+# A replicated weight: BF16 [N, K], or MXFP8 (preshuffled codes, E8M0 scales).
+ReplicatedWeight = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
+
+def _replicate(
+    linear: torch.nn.Module, dim: int, quantize: bool, mx: bool
+) -> ReplicatedWeight | None:
+    """`linear`'s full weight on every rank, gathered on `dim`, in its own
+    format (BF16 shards optionally quantized to MXFP8); None for any other."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        MXFP8_BLOCK_SIZE,
+        mxfp8_e4m3_quantize,
+    )
+
+    fmt = _linear_format(linear)
+    if fmt == "mxfp8":
+        rows = _mxfp8_rows(linear) if mx else None
+        if rows is None:
+            return None
+        # MXFP8 blocks run along K, and a K shard is whole blocks: the
+        # gathered codes and scales are the full weight's MXFP8 quantization.
+        codes, scales = (tensor_model_parallel_all_gather(t, dim) for t in rows)
+        q, s = codes.view(torch.float8_e4m3fn), scales
+    elif fmt == "bf16" and linear.weight.dtype == torch.bfloat16:
+        full = tensor_model_parallel_all_gather(linear.weight.data.contiguous(), dim)
+        if not (quantize and full.shape[1] % MXFP8_BLOCK_SIZE == 0):
+            return full
+        q, s = mxfp8_e4m3_quantize(full)
+        del full
+    else:
+        return None
+    return (
+        rocm_aiter_ops.shuffle_weight(q.contiguous()),
+        s.contiguous().view(torch.float8_e8m0fnu),
+    )
+
+
+def _replicated_gemm(x: torch.Tensor, w: ReplicatedWeight) -> torch.Tensor:
+    if not isinstance(w, tuple):
+        return torch.ops.vllm.rocm_unquantized_gemm(x, w, None)
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+
+    xq, xs = mxfp8_e4m3_quantize(x.contiguous())
+    return rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
+        xq, w[0], xs.view(torch.float8_e8m0fnu), w[1], torch.bfloat16
+    )
+
+
 class ReplicatedSharedExpert:
     """Full shared-expert weights held on every rank for zero-collective
-    token-sharded prefill MoE steps, stored as preshuffled MXFP8 on MX-capable
-    ROCm GPUs (when requested) or BF16 otherwise."""
+    token-sharded prefill MoE steps. Each of `up` / `down` follows its linear's
+    format: online MXFP8 linears are gathered from their MXFP8 shards; BF16
+    ones are gathered in BF16, or quantized to MXFP8 when requested on
+    MX-capable ROCm GPUs. An MXFP8 weight is (preshuffled E4M3 codes, E8M0
+    scales)."""
 
-    def __init__(
-        self,
-        up_bf16: torch.Tensor | None = None,
-        down_bf16: torch.Tensor | None = None,
-        up_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
-        down_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> None:
-        self.up_bf16 = up_bf16
-        self.down_bf16 = down_bf16
-        self.up_mxfp8 = up_mxfp8
-        self.down_mxfp8 = down_mxfp8
+    def __init__(self, up: ReplicatedWeight, down: ReplicatedWeight) -> None:
+        self.up = up
+        self.down = down
 
     @classmethod
     def prepare(
@@ -653,111 +700,42 @@ class ReplicatedSharedExpert:
         *,
         prefer_mxfp8: bool,
     ) -> "ReplicatedSharedExpert | None":
-        up_w = up_proj.weight.data
-        down_w = down_proj.weight.data
-        if {up_w.dtype, down_w.dtype} != {torch.bfloat16}:
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        mx = current_platform.supports_mx() and rocm_aiter_ops.is_linear_enabled()
+        # up is column-parallel (gathered on N), down row-parallel (on K).
+        up = _replicate(up_proj, 0, prefer_mxfp8 and mx, mx)
+        down = _replicate(down_proj, 1, prefer_mxfp8 and mx, mx)
+        if up is None or down is None:
             return None
-
-        use_mxfp8 = False
-        if prefer_mxfp8 and current_platform.supports_mx():
-            from vllm._aiter_ops import rocm_aiter_ops
-            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-                MXFP8_BLOCK_SIZE,
-            )
-
-            up_in = up_w.shape[1]
-            # down_proj is RowParallelLinear: local K is 1/TP of full intermediate.
-            down_in_full = down_w.shape[1] * get_tensor_model_parallel_world_size()
-            use_mxfp8 = (
-                rocm_aiter_ops.is_linear_enabled()
-                and up_in % MXFP8_BLOCK_SIZE == 0
-                and down_in_full % MXFP8_BLOCK_SIZE == 0
-            )
-
-        if use_mxfp8:
-            from vllm._aiter_ops import rocm_aiter_ops
-            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-                mxfp8_e4m3_quantize,
-            )
-
-            up_full = tensor_model_parallel_all_gather(up_w.contiguous(), 0)
-            up_q, up_s = mxfp8_e4m3_quantize(up_full.contiguous())
-            up_mxfp8 = (
-                rocm_aiter_ops.shuffle_weight(up_q.contiguous()),
-                up_s.contiguous().view(torch.float8_e8m0fnu),
-            )
-            del up_full, up_q, up_s
-
-            down_full = tensor_model_parallel_all_gather(down_w.contiguous(), 1)
-            down_q, down_s = mxfp8_e4m3_quantize(down_full.contiguous())
-            down_mxfp8 = (
-                rocm_aiter_ops.shuffle_weight(down_q.contiguous()),
-                down_s.contiguous().view(torch.float8_e8m0fnu),
-            )
-            del down_full, down_q, down_s
-
-            inst = cls(up_mxfp8=up_mxfp8, down_mxfp8=down_mxfp8)
-            warm_key = (
-                up_w.device.index or 0,
-                tuple(up_mxfp8[0].shape),
-                tuple(down_mxfp8[0].shape),
-            )
-            if warm_key not in _replicated_shared_warmed:
-                _replicated_shared_warmed.add(warm_key)
-                hidden_in = up_mxfp8[0].shape[1]
-                for warm_m in (64, 128, 256, 512, 1024, 2048):
-                    warm_x = torch.zeros(
-                        (warm_m, hidden_in), dtype=torch.bfloat16, device=up_w.device
-                    )
-                    inst(warm_x, act_fn)
-                    del warm_x
-                torch.accelerator.synchronize()
-                logger.info_once(
-                    "Ergo moe_fused_ep replicated shared expert: MXFP8 "
-                    "(up=%s, down=%s)",
-                    tuple(up_mxfp8[0].shape),
-                    tuple(down_mxfp8[0].shape),
-                )
-            return inst
-
-        up_bf16 = tensor_model_parallel_all_gather(up_w.contiguous(), 0)
-        down_bf16 = tensor_model_parallel_all_gather(down_w.contiguous(), 1)
-        logger.info_once(
-            "Ergo moe_fused_ep replicated shared expert: BF16 (up=%s, down=%s)",
-            tuple(up_bf16.shape),
-            tuple(down_bf16.shape),
+        inst = cls(up, down)
+        up_shape, down_shape = (
+            tuple((w[0] if isinstance(w, tuple) else w).shape) for w in (up, down)
         )
-        return cls(up_bf16=up_bf16, down_bf16=down_bf16)
+        logger.info_once(
+            "Ergo moe_fused_ep replicated shared expert: up %s %s, down %s %s",
+            "MXFP8" if isinstance(up, tuple) else "BF16",
+            up_shape,
+            "MXFP8" if isinstance(down, tuple) else "BF16",
+            down_shape,
+        )
+        warm_key = (up_proj.weight.device.index or 0, up_shape, down_shape)
+        if any(isinstance(w, tuple) for w in (up, down)) and (
+            warm_key not in _replicated_shared_warmed
+        ):
+            _replicated_shared_warmed.add(warm_key)
+            hidden = up_shape[1]
+            for rows in (64, 128, 256, 512, 1024, 2048):
+                x = torch.zeros(
+                    (rows, hidden), dtype=torch.bfloat16, device=up_proj.weight.device
+                )
+                inst(x, act_fn)
+            torch.accelerator.synchronize()
+        return inst
 
     def __call__(
         self,
         x: torch.Tensor,
         act_fn: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
-        if self.up_mxfp8 is not None:
-            assert self.down_mxfp8 is not None
-            from vllm._aiter_ops import rocm_aiter_ops
-            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-                mxfp8_e4m3_quantize,
-            )
-
-            xq, xs = mxfp8_e4m3_quantize(x.contiguous())
-            up = rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
-                xq,
-                self.up_mxfp8[0],
-                xs.view(torch.float8_e8m0fnu),
-                self.up_mxfp8[1],
-                torch.bfloat16,
-            )
-            act = act_fn(up)
-            aq, as_ = mxfp8_e4m3_quantize(act.contiguous())
-            return rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
-                aq,
-                self.down_mxfp8[0],
-                as_.view(torch.float8_e8m0fnu),
-                self.down_mxfp8[1],
-                torch.bfloat16,
-            )
-        assert self.up_bf16 is not None and self.down_bf16 is not None
-        up = torch.ops.vllm.rocm_unquantized_gemm(x, self.up_bf16, None)
-        return torch.ops.vllm.rocm_unquantized_gemm(act_fn(up), self.down_bf16, None)
+        return _replicated_gemm(act_fn(_replicated_gemm(x, self.up)), self.down)

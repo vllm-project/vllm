@@ -270,6 +270,15 @@ class Lpt2dEplbPolicy(AbstractEplbPolicy):
     min_improvement: float = 0.01
     """Relative drop of the decode-and-prefill imbalance a new placement must
     reach."""
+    min_layer_improvement: float = 0.02
+    """With `max_moved`: how much a layer's largest GPU load must fall, in units
+    of the balanced load, for the layer to move."""
+
+    def __init__(self, max_moved: int | None = None) -> None:
+        """`max_moved`: every layer moves at most so many replicas; none is
+        planned from scratch, and none moves for less than
+        `min_layer_improvement`."""
+        self.max_moved = max_moved
 
     def rebalance_experts(
         self,
@@ -310,7 +319,12 @@ class Lpt2dEplbPolicy(AbstractEplbPolicy):
                 rows.append(_plan_layer(V, num_slots, num_gpus))
                 continue
             cost = _gpu_loads(V, prev, num_gpus).max(1)
-            if cost.max() * num_gpus > self.full_replan_imbalance:
+            if self.max_moved is not None:
+                new = _improve_layer(V, prev, num_gpus, self.max_moved)
+                drop = cost.max() - _gpu_loads(V, new, num_gpus).max()
+                moves = drop * num_gpus >= self.min_layer_improvement
+                rows.append(new if moves else prev)
+            elif cost.max() * num_gpus > self.full_replan_imbalance:
                 new = _plan_layer(V, num_slots, num_gpus)
                 rows.append(_match_gpus(new, prev, num_gpus))
             else:

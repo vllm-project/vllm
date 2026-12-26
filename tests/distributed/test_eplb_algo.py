@@ -965,6 +965,31 @@ def test_lpt_2d_replans_when_decode_and_prefill_peak_on_different_gpus():
         assert (_imbalance(load, new, num_gpus) < 1.2).all()
 
 
+def test_lpt_2d_max_moved_bounds_every_layer():
+    """With `max_moved`, a layer far from balance moves step by step instead of
+    being planned from scratch, and one near balance stays as it is."""
+    num_gpus, num_experts, max_moved = 8, 256, 4
+    g = torch.Generator().manual_seed(0)
+    load = torch.empty(4, num_experts).exponential_(generator=g).pow(2) * 1000
+    load[3] = 1000  # balanced in any placement
+    old = torch.arange(num_experts).repeat(4, 1)
+    first = _imbalance(load, old, num_gpus)
+    assert (first[:3] > Lpt2dEplbPolicy.full_replan_imbalance).any()
+    policy = Lpt2dEplbPolicy(max_moved=max_moved)
+    for _ in range(20):
+        stats = PhasedEplbStats(load, num_experts, 1, 1, num_gpus, load)
+        new = policy.rebalance_experts(stats, old)
+        assert (new.sort(1).values == torch.arange(num_experts)).all()
+        moved = (new != old).sum(1)
+        assert (moved <= max_moved).all() and moved[3] == 0
+        gain = _imbalance(load, old, num_gpus) - _imbalance(load, new, num_gpus)
+        assert (gain[moved > 0] >= policy.min_layer_improvement - 1e-9).all()
+        old = new
+    assert (moved == 0).all()  # settled
+    assert (_imbalance(load, old, num_gpus)[:3] < first[:3]).all()
+    assert (_imbalance(load, old, num_gpus) < 1.06).all()
+
+
 def test_lpt_2d_relocates_when_all_underfilled_gpus_hold_expert():
     """When every underfilled GPU already holds the next expert, _plan_layer
     must relocate an expert from a full GPU instead of overflowing GPU -1."""

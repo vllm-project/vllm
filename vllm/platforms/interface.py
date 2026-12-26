@@ -1392,6 +1392,11 @@ class Platform:
             eplb_config.policy = "default"
         if eplb_config.policy not in get_args(EPLBPolicyOption):
             raise ValueError(f"Unknown EPLB policy: {eplb_config.policy}")
+        if (
+            eplb_config.max_moved_experts_per_layer is not None
+            and eplb_config.policy != "lpt_2d"
+        ):
+            raise ValueError("EPLB max_moved_experts_per_layer needs policy=lpt_2d")
         if eplb_config.communicator is None:
             # Prefer NIXL when available: zero-copy RDMA reads, compatible
             # with both async EPLB and elastic EP.

@@ -4,6 +4,7 @@
 
 import threading
 import time
+import zlib
 from typing import TYPE_CHECKING
 
 import torch
@@ -215,10 +216,23 @@ def _transfer_cycle(
                         and policy_error is None
                     ),
                     int(policy_error is not None and not stopping),
+                    # One column per rank: checksum of its move of this layer.
+                    *[0] * eplb_cpu_group.size(),
                 ],
-                dtype=torch.int32,
+                dtype=torch.int64,
                 device="cpu",
             )
+            if (
+                physical_to_logical_map_cpu is not None
+                and new_physical_to_logical_map is not None
+            ):
+                move = torch.stack(
+                    [
+                        physical_to_logical_map_cpu[layer_idx],
+                        new_physical_to_logical_map[layer_idx],
+                    ]
+                )
+                flag[2 + ep_rank] = zlib.crc32(move.numpy().tobytes())
             torch.distributed.all_reduce(flag, group=eplb_cpu_group)
             if int(flag[1].item()):
                 raise EplbPolicyProcessError(
@@ -243,6 +257,10 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
+            if len(set(flag[2:].tolist())) != 1:
+                raise RuntimeError(
+                    f"EPLB ranks planned different placements for layer {layer_idx}"
+                )
             transfer_metadata = transfer_layer(
                 old_layer_indices=physical_to_logical_map_cpu[layer_idx],
                 new_layer_indices=new_physical_to_logical_map[layer_idx],

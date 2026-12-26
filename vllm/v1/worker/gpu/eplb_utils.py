@@ -86,6 +86,10 @@ class EPLBController:
         finally:
             if should_record is not None and was_recording is not None:
                 should_record.copy_(was_recording)
+            if self.state is not None:
+                # A model may count without checking the flag.
+                for model_state in self.state.model_states.values():
+                    model_state.expert_load_pass.zero_()
             self.suppressed = was_suppressed
 
     def prepare_load(self) -> None:
