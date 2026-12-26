@@ -5,6 +5,7 @@ from copy import deepcopy
 
 import pytest
 import regex as re
+import xgrammar as xgr
 from openai.types.responses import (
     CustomTool,
     FunctionTool,
@@ -14,6 +15,7 @@ from openai.types.responses import (
     WebSearchTool,
 )
 from pydantic import TypeAdapter
+from xgrammar.testing import _is_grammar_accept_string
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedFunction,
@@ -634,6 +636,111 @@ class TestMalformedToolSchemaDefs:
 
         assert isinstance(schema, dict)
         assert schema["$defs"] == {"D": {"type": "string"}}
+
+    @staticmethod
+    def _loc_params(prop: str, key: str, ref_type: str = "string") -> dict:
+        return {
+            "type": "object",
+            "properties": {prop: {"$ref": f"#/{key}/Loc"}},
+            "required": [prop],
+            key: {
+                "Loc": {
+                    "type": "object",
+                    "properties": {"city": {"type": ref_type}},
+                    "required": ["city"],
+                    "additionalProperties": False,
+                }
+            },
+        }
+
+    @staticmethod
+    def _accepts(schema: dict, instance: list[dict]) -> bool:
+        grammar = xgr.Grammar.from_json_schema(json.dumps(schema))
+        return _is_grammar_accept_string(grammar, json.dumps(instance))
+
+    def test_draft07_definitions_hoisted_to_root(self):
+        tools = [self._tool(self._loc_params("loc", "definitions"))]
+
+        schema = get_json_schema_from_tools(tools=tools, tool_choice="required")
+
+        assert isinstance(schema, dict)
+        assert "$defs" not in schema
+        assert schema["definitions"]["Loc"]["required"] == ["city"]
+        good = [{"name": "get_weather", "parameters": {"loc": {"city": "Paris"}}}]
+        bad = [{"name": "get_weather", "parameters": {"loc": {"town": "Paris"}}}]
+        assert self._accepts(schema, good)
+        assert not self._accepts(schema, bad)
+
+    def test_mixed_defs_and_definitions_both_hoisted(self):
+        tools = [
+            self._tool(self._loc_params("loc", "$defs")),
+            self._tool(self._loc_params("place", "definitions", "integer")),
+        ]
+        tools[1].function.name = "get_place"
+
+        schema = get_json_schema_from_tools(tools=tools, tool_choice="required")
+
+        assert isinstance(schema, dict)
+        assert schema["$defs"]["Loc"]["properties"]["city"] == {"type": "string"}
+        assert schema["definitions"]["Loc"]["properties"]["city"] == {"type": "integer"}
+        good = [{"name": "get_place", "parameters": {"place": {"city": 1}}}]
+        bad = [{"name": "get_place", "parameters": {"place": {"city": "x"}}}]
+        assert self._accepts(schema, good)
+        assert not self._accepts(schema, bad)
+
+    @pytest.mark.parametrize("key", ["definitions", "$defs"])
+    def test_building_schema_twice_does_not_mutate_tools(self, key):
+        tools = [self._tool(self._loc_params("loc", key))]
+        original = deepcopy(tools[0].function.parameters)
+
+        first = get_json_schema_from_tools(tools=tools, tool_choice="required")
+        second = get_json_schema_from_tools(tools=tools, tool_choice="required")
+
+        assert tools[0].function.parameters == original
+        assert first == second
+        assert isinstance(second, dict)
+        assert second[key]["Loc"] == original[key]["Loc"]
+        good = [{"name": "get_weather", "parameters": {"loc": {"city": "Paris"}}}]
+        bad = [{"name": "get_weather", "parameters": {"loc": {"town": "Paris"}}}]
+        assert self._accepts(second, good)
+        assert not self._accepts(second, bad)
+
+    def test_identical_definitions_across_tools_allowed(self):
+        tools = [
+            self._tool(self._loc_params("a", "definitions")),
+            self._tool(self._loc_params("b", "definitions")),
+        ]
+
+        schema = get_json_schema_from_tools(tools=tools, tool_choice="required")
+
+        assert isinstance(schema, dict)
+        assert list(schema["definitions"]) == ["Loc"]
+
+    def test_conflicting_definitions_is_a_client_error(self):
+        tools = [
+            self._tool(self._loc_params("a", "definitions")),
+            self._tool(self._loc_params("b", "definitions", "integer")),
+        ]
+
+        with pytest.raises(VLLMValidationError, match="multiple schemas"):
+            get_json_schema_from_tools(tools=tools, tool_choice="required")
+
+    @pytest.mark.parametrize("defs", [[], "nope"], ids=["list", "string"])
+    def test_non_object_definitions_is_a_client_error(self, defs):
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "definitions": defs,
+                }
+            )
+        ]
+
+        with pytest.raises(VLLMValidationError, match="`definitions`") as exc_info:
+            get_json_schema_from_tools(tools=tools, tool_choice="required")
+
+        assert exc_info.value.parameter == "tools"
 
     def test_absent_defs_still_works(self):
         tools = [
