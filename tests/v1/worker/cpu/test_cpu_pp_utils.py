@@ -104,7 +104,7 @@ def test_cpu_pp_sample_mask_matches_supported_gpu_scenarios(
     assert (None if mask is None else mask.tolist()) == expected
 
 
-def _run_cpu_pp_sample_sync(rank: int, port: int) -> None:
+def _run_cpu_pp_sample_sync(rank: int, port: int, decode_stagger: int) -> None:
     try:
         os.environ["VLLM_DIST_IDENT"] = str(port)
         with set_current_vllm_config(VllmConfig()):
@@ -120,7 +120,11 @@ def _run_cpu_pp_sample_sync(rank: int, port: int) -> None:
                 pipeline_model_parallel_size=2,
                 backend="gloo",
             )
-            handler = PPHandler(max_num_reqs=4, device=torch.device("cpu"))
+            handler = PPHandler(
+                max_num_reqs=4,
+                decode_stagger=decode_stagger,
+                device=torch.device("cpu"),
+            )
             batch = _batch(
                 num_computed=[4, 10],
                 prefill_len=[4, 8],
@@ -140,7 +144,8 @@ def _run_cpu_pp_sample_sync(rank: int, port: int) -> None:
                 )
             else:
                 assert handler.receive(batch)
-                assert handler.get_prev_sampled_outputs() is None
+                for _ in range(decode_stagger - 1):
+                    assert handler.get_prev_sampled_outputs() is None
                 handler.on_req_idx_freed(0)
                 outputs = handler.get_prev_sampled_outputs()
                 assert outputs is not None
@@ -165,10 +170,13 @@ def _run_cpu_pp_sample_sync(rank: int, port: int) -> None:
         destroy_distributed_environment()
 
 
-def test_cpu_pp_synchronizes_samples_and_invalidates_reused_slots() -> None:
+@pytest.mark.parametrize("decode_stagger", [1, 2])
+def test_cpu_pp_synchronizes_samples_and_invalidates_reused_slots(
+    decode_stagger: int,
+) -> None:
     torch.multiprocessing.spawn(
         _run_cpu_pp_sample_sync,
-        args=(get_open_port(),),
+        args=(get_open_port(), decode_stagger),
         nprocs=2,
         join=True,
     )

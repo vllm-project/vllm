@@ -215,6 +215,17 @@ Lower the floor to allow smaller chunks and more overlap on light workloads.
 Set `--pp-microbatch-min-tokens 0` to disable the PP limit while keeping chunked
 prefill enabled. The same prompt then splits into `16384, 1616` tokens.
 
+#### Decode microbatching
+
+With async scheduling, vLLM splits running decodes across the pipeline stages.
+Each request decodes once every `pipeline_parallel_size` steps, so all stages
+stay busy. This helps when a smaller decode batch makes a step faster.
+
+At low concurrency, a step can take almost the same time for any batch size.
+Splitting the decodes then only makes each request wait longer. Use
+`--no-pp-decode-microbatching` to decode all running requests in every step.
+Benchmark both settings with your workload.
+
 ### Expert Parallelism (EP)
 
 Expert parallelism is a specialized form of parallelism for Mixture of Experts (MoE) models, where different expert networks are distributed across GPUs.

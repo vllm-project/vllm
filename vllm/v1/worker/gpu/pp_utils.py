@@ -9,7 +9,6 @@ from typing import cast
 import numpy as np
 import torch
 
-import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.distributed.pp_transport import BroadcastSpec, NcclBroadcast, PPBroadcast
 from vllm.platforms import current_platform
@@ -73,7 +72,7 @@ def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
 class PPHandler:
     """Runs the PP sampled-token broadcast/recv on a side stream so the
     default stream isn't gated by the matching peer call. Step T's recv is
-    consumed at step T+pp_size via `get_prev_sampled_outputs`.
+    consumed at step T+decode_stagger via `get_prev_sampled_outputs`.
 
     The broadcasts (`broadcast_specs`) use the PP transport when it carries
     them, and otherwise the PP broadcast group (`get_pp_broadcast_group`), so
@@ -81,7 +80,7 @@ class PPHandler:
     ops.
 
     With NCCL broadcasts, non-last ranks post step T's receive at the end of
-    step T+pp_size-1, not after step T's forward, where it would hold a CU
+    step T+decode_stagger-1, not after step T's forward, where it would hold a CU
     until the last rank samples step T. It must precede the next step's
     activation receive: the broadcast is relayed between non-last ranks, so
     where streams share a hardware queue (ROCm) the two can deadlock.
@@ -90,7 +89,11 @@ class PPHandler:
     """
 
     def __init__(
-        self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
+        self,
+        max_num_reqs: int,
+        num_speculative_steps: int,
+        decode_stagger: int,
+        device: torch.device,
     ):
         self.is_last_rank = get_pp_group().is_last_rank
         self.max_sample_len = num_speculative_steps + 1
@@ -100,15 +103,11 @@ class PPHandler:
         self.broadcast_stream = torch.cuda.Stream(device)
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
-        # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
-        # with pp_size None placeholders so the first pp_size consumes are no-ops.
+        # pushed by step T's `receive` is consumed decode_stagger steps later.
+        # Pre-seeded with None placeholders so the first consumes are no-ops.
         # None means no postprocess is pending for that step (broadcast skipped).
-        # Only XPU can disable microbatching via VLLM_XPU_PP_MICROBATCH.
-        ring_depth = get_pp_group().world_size
-        if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
-            ring_depth = 1
         self.queue: deque[PendingRecv | DeferredRecv | None] = (
-            deque() if self.is_last_rank else deque([None] * ring_depth)
+            deque() if self.is_last_rank else deque([None] * decode_stagger)
         )
 
         # Per req-index generation counter, incremented every time a request
@@ -342,7 +341,7 @@ class PPHandler:
     def get_prev_sampled_outputs(
         self, has_forward: bool = True
     ) -> dict[str, torch.Tensor | None] | None:
-        """Consume the entry from pp_size steps ago and wait for its recv event,
+        """Consume the entry from decode_stagger steps ago and wait for its recv event,
         then filter out entries whose request was freed since `receive`. A step
         without a forward calls no `receive`, so posts the next receive here.
         """
