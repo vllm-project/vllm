@@ -213,7 +213,18 @@ class K2HorizonToolParser(ToolParser):
         body: str,
         request: ToolParserRequest,
     ) -> tuple[str, dict[str, Any]]:
-        raw_call = json.loads(body.strip())
+        cleaned = body.strip()
+        try:
+            raw_call = json.loads(cleaned)
+        except json.JSONDecodeError:
+            # K2-Horizon frequently appends a stray </ifm|arg_value> after a
+            # complete JSON tool-call object when tool_call_format="json".
+            if not cleaned.endswith(cls._ARG_VALUE_END):
+                raise
+            trimmed = cleaned[: -len(cls._ARG_VALUE_END)].rstrip()
+            if trimmed.startswith(cls._ARG_VALUE_START):
+                trimmed = trimmed[len(cls._ARG_VALUE_START) :].lstrip()
+            raw_call = json.loads(trimmed)
         if not isinstance(raw_call, dict):
             raise ValueError("IFM JSON tool call must be an object.")
 
@@ -262,8 +273,8 @@ class K2HorizonToolParser(ToolParser):
                 explicit_type = explicit_type.strip()
             if tool_format == "xml" and explicit_type is not None:
                 raise ValueError("Unexpected type tag in IFM XML tool call.")
-            if tool_format == "xml_typed" and not explicit_type:
-                raise ValueError("IFM typed XML argument is missing a type.")
+            if tool_format == "xml_typed" and explicit_type == "":
+                raise ValueError("IFM typed XML argument has an empty type.")
             arguments[arg_name] = cls._coerce_xml_value(
                 match.group(3),
                 properties.get(arg_name),
