@@ -438,6 +438,7 @@ class FlashMLASparseMetadataBuilder(
 ):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     require_uniform_decodes: ClassVar[bool] = True
+    decode_shardq_supported: ClassVar[bool] = True
     metadata_cls = FlashMLASparseMetadata
 
     def __init__(
@@ -1016,9 +1017,15 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         else:
             cache = None
         block_table = attn_metadata.block_table
-        # req_id_per_token covers the whole batch; slice it to the MQA tokens
-        # (q may exclude prefill tokens routed to dense MHA).
-        req_id_per_token = attn_metadata.req_id_per_token[: topk_indices.shape[0]]
+        if attn_metadata.token_gather is not None:
+            # Token-sharded steps gather their request ids inside the graph.
+            req_id_per_token = attn_metadata.req_id_per_token.index_select(
+                0, attn_metadata.token_gather
+            )
+        else:
+            # req_id_per_token covers the whole batch; slice it to the MQA
+            # tokens (q may exclude prefill tokens routed to dense MHA).
+            req_id_per_token = attn_metadata.req_id_per_token[: topk_indices.shape[0]]
         decode_out: torch.Tensor | None = None
         if cache is not None:
             assert isinstance(index_group, HiSparseMLAIndexGroup)
@@ -1260,8 +1267,16 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 return_valid_counts=True,
             )
         elif num_prefill_tokens > 0:
+            if attn_metadata.token_gather is not None:
+                req_id_per_token = attn_metadata.req_id_per_token.index_select(
+                    0, attn_metadata.token_gather
+                )
+            else:
+                req_id_per_token = attn_metadata.req_id_per_token[
+                    : topk_indices.shape[0]
+                ]
             topk_indices, topk_length = triton_convert_req_index_to_global_index(
-                attn_metadata.req_id_per_token[: topk_indices.shape[0]],
+                req_id_per_token,
                 attn_metadata.block_table,
                 topk_indices,
                 BLOCK_SIZE=attn_metadata.block_size,
@@ -1430,9 +1445,15 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         assert isinstance(fp8_metadata, FlashMLASparseMetadata.FP8KernelMetadata)
 
         block_table = attn_metadata.block_table
-        # req_id_per_token covers the whole batch; slice it to the MQA tokens
-        # (q may exclude prefill tokens routed to dense MHA).
-        req_id_per_token = attn_metadata.req_id_per_token[: topk_indices.shape[0]]
+        if attn_metadata.token_gather is not None:
+            # Token-sharded steps gather their request ids inside the graph.
+            req_id_per_token = attn_metadata.req_id_per_token.index_select(
+                0, attn_metadata.token_gather
+            )
+        else:
+            # req_id_per_token covers the whole batch; slice it to the MQA
+            # tokens (q may exclude prefill tokens routed to dense MHA).
+            req_id_per_token = attn_metadata.req_id_per_token[: topk_indices.shape[0]]
         kv_pages, block_stride_rows = _fp8_kv_pages(
             kv_c_and_k_pe_cache, attn_metadata.block_size
         )
@@ -1721,10 +1742,15 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
 
         # Get topk indices
         assert self.topk_indices_buffer is not None
-        topk_start = attn_metadata.topk_start
-        topk_indices = self.topk_indices_buffer[
-            topk_start : topk_start + num_actual_toks
-        ]
+        if attn_metadata.topk_gather is not None:
+            topk_indices = self.topk_indices_buffer.index_select(
+                0, attn_metadata.topk_gather
+            )
+        else:
+            topk_start = attn_metadata.topk_start
+            topk_indices = self.topk_indices_buffer[
+                topk_start : topk_start + num_actual_toks
+            ]
 
         use_fp8_cache = self.kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS
 

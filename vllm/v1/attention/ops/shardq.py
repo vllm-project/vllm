@@ -105,6 +105,12 @@ class ShardQSplit(NamedTuple):
     token_ids: np.ndarray
     num_tokens_per_rank: np.ndarray
     sequence_parallel: bool = False
+    # Pure-decode steps have no head-sharded decode prefix; every token is
+    # sharded by token, and its id is the original batch position.
+    decode_only: bool = False
+    # Number of decode tokens at the front of the batch that this split also
+    # shards by token (mixed steps). Zero for the prefill-only split.
+    decode_prefix: int = 0
 
     @property
     def local_token_ids(self) -> np.ndarray:
@@ -147,6 +153,122 @@ def can_use_sequence_parallel_shardq(
     # padding. sp_shard and attention must agree on the per-rank chunk size.
     input_tokens = common_attn_metadata.slot_mapping.numel()
     return -(-input_tokens // tp_size) == -(-num_tokens // tp_size)
+
+
+# Decode steps run inside FULL CUDA graphs, so their exchange metadata must
+# keep its storage alive and at fixed addresses across graph replays.
+_decode_id_bases: dict[torch.device, list[torch.Tensor]] = {}
+_decode_rank_offsets: dict[tuple, torch.Tensor] = {}
+
+
+def decode_token_ids(num_tokens: int, device: torch.device) -> torch.Tensor:
+    """A view of a persistent ascending token-id buffer kept alive forever."""
+    bases = _decode_id_bases.setdefault(device, [])
+    if not bases or bases[-1].numel() < num_tokens:
+        bases.append(
+            torch.arange(max(num_tokens, 1024), dtype=torch.int64, device=device)
+        )
+    return bases[-1][:num_tokens]
+
+
+def decode_rank_offsets(
+    num_tokens_per_rank: list[int], device: torch.device
+) -> torch.Tensor:
+    """Persistent rank offsets for a decode split's per-rank token counts."""
+    key = (device, tuple(num_tokens_per_rank))
+    offsets = _decode_rank_offsets.get(key)
+    if offsets is None:
+        offsets = torch.tensor(
+            np.r_[0, np.cumsum(num_tokens_per_rank)], dtype=torch.int64, device=device
+        )
+        _decode_rank_offsets[key] = offsets
+    return offsets
+
+
+def build_decode_shardq_split(
+    common_attn_metadata: "CommonAttentionMetadata", vllm_config: "VllmConfig"
+) -> ShardQSplit | None:
+    """A contiguous split over the TP group of a pure-decode step's tokens.
+
+    None when the step has prefill requests, fewer decode tokens than
+    `sparse_mla_shard_q_decode_min_tokens`, or the sparse-MLA metadata's decode
+    boundary differs. Decode tokens are independent, so they are dealt out
+    contiguously rather than zigzag, and every token is sharded by token.
+    """
+    decode_threshold = max_decode_query_len(vllm_config)
+    num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
+        common_attn_metadata, decode_threshold=decode_threshold
+    )
+    if vllm_config.attention_config.hisparse_config is not None:
+        hs_num_decodes, _, hs_num_decode_tokens, _ = split_decodes_and_prefills(
+            common_attn_metadata,
+            decode_threshold=decode_threshold,
+            require_uniform=True,
+        )
+        if (hs_num_decodes, hs_num_decode_tokens) != (
+            num_decodes,
+            num_decode_tokens,
+        ):
+            return None
+    if (
+        num_prefills > 0
+        or num_decodes == 0
+        or num_decode_tokens
+        < vllm_config.attention_config.sparse_mla_shard_q_decode_min_tokens
+    ):
+        return None
+    world = get_tp_group().world_size
+    if num_decode_tokens < world:
+        return None
+    # Rank r owns tokens [floor(r * T / world), floor((r + 1) * T / world)).
+    bounds = np.arange(world + 1, dtype=np.int64) * num_decode_tokens // world
+    num_tokens_per_rank = np.diff(bounds).astype(np.int64)
+    return ShardQSplit(
+        0,
+        np.arange(num_decode_tokens, dtype=np.int64),
+        num_tokens_per_rank,
+        decode_only=True,
+    )
+
+
+def build_combined_shardq_split(
+    common_attn_metadata: "CommonAttentionMetadata",
+    vllm_config: "VllmConfig",
+    prefill_split: ShardQSplit,
+) -> ShardQSplit:
+    """Extend a prefill-only split to shard the step's decode tokens too.
+
+    Decode tokens keep the original token-id positions `0..D-1` and are dealt
+    out contiguously across ranks; prefill tokens follow the prefill split's
+    zigzag ownership so the indexer's compact top-k rows stay valid. A split
+    that already covers the whole step (sequence-parallel mode) is returned
+    unchanged.
+    """
+    if prefill_split.sequence_parallel:
+        return prefill_split
+    num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
+        common_attn_metadata, decode_threshold=max_decode_query_len(vllm_config)
+    )
+    if num_decodes == 0 or num_decode_tokens == 0:
+        return prefill_split
+    assert num_decode_tokens == prefill_split.num_decode_tokens
+    world = get_tp_group().world_size
+    D = num_decode_tokens
+    bounds = np.arange(world + 1, dtype=np.int64) * D // world
+    parts = []
+    counts = np.empty(world, dtype=np.int64)
+    off = 0
+    for rank in range(world):
+        n = int(prefill_split.num_tokens_per_rank[rank])
+        pre = prefill_split.token_ids[off : off + n] + D
+        off += n
+        dec = np.arange(bounds[rank], bounds[rank + 1], dtype=np.int64)
+        combined = np.concatenate((dec, pre))
+        parts.append(combined)
+        counts[rank] = combined.shape[0]
+    return ShardQSplit(
+        0, np.concatenate(parts), counts, decode_prefix=num_decode_tokens
+    )
 
 
 def build_shardq_split(
