@@ -760,7 +760,6 @@ class ElasticEPScalingExecutor:
                 skip_eplb=True,
                 randomize_inputs=self.worker.randomize_dummy_inputs,
             )
-            runner.reserve_shared_experts_aux_stream_workspaces()
             self.worker.compile_or_warm_up_model()
 
         lock_workspace()

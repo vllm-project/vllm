@@ -509,10 +509,11 @@ def test_quark_ocp_mx_forwards_shared_experts_under_mk_overlap():
     assert torch.equal(shared_experts.output, shared_in * 2.0)
 
 
-def _build_marlin_shared_experts(
+def _build_shared_experts(
     *,
     all2all_backend: str = "passthrough",
     enable_dbo: bool = False,
+    layer: nn.Module | None = None,
 ) -> tuple[nn.Module, SharedExperts]:
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
         get_marlin_workspace,
@@ -532,7 +533,7 @@ def _build_marlin_shared_experts(
         )
     )
     se = SharedExperts(
-        layer=_MarlinSharedMLP(),
+        layer=_MarlinSharedMLP() if layer is None else layer,
         moe_config=moe_config,
         enable_dbo=enable_dbo,
         mk_can_overlap_shared_experts=lambda: False,
@@ -552,8 +553,41 @@ def _run_shared_experts(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_aux_stream_marlin_workspace_fails_without_reservation(monkeypatch):
-    """Confirm post-lock small batches fail when only large batches ran."""
+def test_non_marlin_shared_experts_do_not_reserve_marlin_locks(monkeypatch):
+    import vllm.envs as envs
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        get_marlin_workspace,
+    )
+    from vllm.v1.worker.workspace import (
+        init_workspace_manager,
+        lock_workspace,
+        reset_workspace_manager,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_DISABLE_SHARED_EXPERTS_STREAM", False)
+    monkeypatch.setattr(envs, "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256)
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    reset_workspace_manager()
+    try:
+        init_workspace_manager(device)
+        _, se = _build_shared_experts(layer=nn.Identity())
+        _run_shared_experts(se, 4096, device)
+        # A routed Marlin call outside the shared MLP must stay on the main stream.
+        get_marlin_workspace(device)
+        lock_workspace()
+        assert torch.all(_run_shared_experts(se, 16, device) == 1.0)
+        with (
+            torch.cuda.stream(se._stream),
+            pytest.raises(AssertionError, match="Workspace is locked"),
+        ):
+            get_marlin_workspace(device)
+    finally:
+        reset_workspace_manager()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_large_batches_warm_aux_stream_marlin_workspace(monkeypatch):
+    """A short eager batch can use the aux stream after large-only warmup."""
     import vllm.envs as envs
     from vllm.v1.worker.workspace import (
         init_workspace_manager,
@@ -568,19 +602,18 @@ def test_aux_stream_marlin_workspace_fails_without_reservation(monkeypatch):
     reset_workspace_manager()
     try:
         init_workspace_manager(device)
-        _, se = _build_marlin_shared_experts()
+        _, se = _build_shared_experts()
         _run_shared_experts(se, 4096, device)
         _run_shared_experts(se, 512, device)
         lock_workspace()
-        with pytest.raises(AssertionError, match="Workspace is locked"):
-            _run_shared_experts(se, 16, device)
+        assert torch.all(_run_shared_experts(se, 16, device) == 2.0)
     finally:
         reset_workspace_manager()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_profile_run_reserves_aux_stream_marlin_workspace_before_lock(monkeypatch):
-    """GPUModelRunner.profile_run() reserves aux-stream Marlin locks locally.
+    """Large-batch profiling prepares aux-stream Marlin locks.
 
     The first aux-stream lookup happens only after lock_workspace() so a
     missing reservation cannot be masked by an earlier unlocked read.
@@ -600,7 +633,7 @@ def test_profile_run_reserves_aux_stream_marlin_workspace_before_lock(monkeypatc
     reset_workspace_manager()
     try:
         init_workspace_manager(device)
-        model, se = _build_marlin_shared_experts()
+        model, se = _build_shared_experts()
         dummy_calls: list[int] = []
 
         def _dummy_run(num_tokens: int, **_kw):
@@ -638,7 +671,7 @@ def test_profile_run_reserves_aux_stream_marlin_workspace_before_lock(monkeypatc
 def test_cold_capture_model_reserves_aux_stream_marlin_workspace_before_lock(
     monkeypatch,
 ):
-    """Cold capture_model() reserves aux-stream Marlin locks without _dummy_run.
+    """Cold capture preserves locks prepared by large batches.
 
     No manual reservation and no aux-stream lookup occur before locking.
     """
@@ -657,7 +690,7 @@ def test_cold_capture_model_reserves_aux_stream_marlin_workspace_before_lock(
     reset_workspace_manager()
     try:
         init_workspace_manager(device)
-        model, se = _build_marlin_shared_experts()
+        model, se = _build_shared_experts()
         _run_shared_experts(se, 4096, device)
         _run_shared_experts(se, 512, device)
 
@@ -800,11 +833,11 @@ def test_elastic_ep_scale_up_and_dbo_lanes_reserve_locally(monkeypatch):
     reset_workspace_manager()
     try:
         init_workspace_manager(device, num_ubatches=2, num_lanes=2)
-        target_model, target_se = _build_marlin_shared_experts(
+        target_model, target_se = _build_shared_experts(
             all2all_backend="allgather_reducescatter",
             enable_dbo=True,
         )
-        draft_model, draft_se = _build_marlin_shared_experts(
+        draft_model, draft_se = _build_shared_experts(
             all2all_backend="allgather_reducescatter",
             enable_dbo=False,
         )
@@ -813,6 +846,8 @@ def test_elastic_ep_scale_up_and_dbo_lanes_reserve_locally(monkeypatch):
 
         def _dummy_run(num_tokens: int, **_kw):
             dummy_calls.append(num_tokens)
+            with use_workspace_lane(1):
+                _run_shared_experts(draft_se, num_tokens, device)
             return _run_shared_experts(target_se, num_tokens, device), None
 
         runner = GPUModelRunner.__new__(GPUModelRunner)
@@ -835,8 +870,7 @@ def test_elastic_ep_scale_up_and_dbo_lanes_reserve_locally(monkeypatch):
         executor.worker_ref = lambda: worker
 
         # Start from a locked workspace, then run the real scale-up entry point.
-        # _dummy_run(4096) exceeds the aux-stream threshold so it never warms
-        # the aux stream; warm_and_capture() must reserve locally before locking.
+        # Only large batches run before the workspace is locked again.
         lock_workspace()
         executor.warm_and_capture()
         assert current_workspace_manager().is_locked()

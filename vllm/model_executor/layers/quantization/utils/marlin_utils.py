@@ -419,52 +419,19 @@ def get_marlin_workspace(device: torch.device) -> torch.Tensor:
 
     Marlin resets its locks after each call, so ordered calls can reuse them.
     """
-    from vllm.utils.torch_utils import current_stream
     from vllm.v1.worker.workspace import (
         current_workspace_manager,
         is_workspace_manager_initialized,
     )
 
-    if not is_workspace_manager_initialized():
+    def make_locks() -> torch.Tensor:
         return marlin_make_workspace_new(device, MARLIN_MAX_BLOCKS_PER_SM)
 
-    return current_workspace_manager().get_persistent(
-        ("marlin_locks", current_stream()),
-        (num_compute_units(device.index) * MARLIN_MAX_BLOCKS_PER_SM,),
-        torch.int,
-        zero_init=True,
-    )
-
-
-def reserve_marlin_workspace(
-    device: torch.device,
-    *,
-    stream: torch.cuda.Stream | None = None,
-    lane: int | None = None,
-    all_ubatches: bool = False,
-) -> None:
-    """Locally reserve fixed-size Marlin locks for `stream` before locking.
-
-    Avoids running a distributed warmup forward solely to allocate a
-    stream-keyed lock tensor when large warmup batches bypass an aux stream.
-    """
-    from vllm.utils.torch_utils import current_stream
-    from vllm.v1.worker.workspace import (
-        current_workspace_manager,
-        is_workspace_manager_initialized,
-    )
-
     if not is_workspace_manager_initialized():
-        return
+        return make_locks()
 
-    resolved_stream = current_stream() if stream is None else stream
-    current_workspace_manager().reserve_persistent(
-        ("marlin_locks", resolved_stream),
-        (num_compute_units(device.index) * MARLIN_MAX_BLOCKS_PER_SM,),
-        torch.int,
-        zero_init=True,
-        lane=lane,
-        all_ubatches=all_ubatches,
+    return current_workspace_manager().get_stream_local_resource(
+        "marlin_locks", make_locks
     )
 
 

@@ -36,6 +36,19 @@ _VIEW_ALIGNMENT = 256
 # Global workspace manager instance
 _manager: "WorkspaceManager | None" = None
 _workspace_lane: ContextVar[int] = ContextVar("vllm_workspace_lane", default=0)
+_extra_stream: ContextVar[torch.cuda.Stream | None] = ContextVar(
+    "vllm_workspace_extra_stream", default=None
+)
+
+
+@contextmanager
+def warmup_workspace_stream(stream: torch.cuda.Stream) -> Generator[None]:
+    """Also prepare stream-local resources used in this scope for another stream."""
+    token = _extra_stream.set(stream)
+    try:
+        yield
+    finally:
+        _extra_stream.reset(token)
 
 
 @contextmanager
@@ -125,11 +138,6 @@ class WorkspaceManager:
                 ],
             )
 
-    @property
-    def device(self) -> torch.device:
-        """Device backing this workspace manager."""
-        return self._device
-
     def is_locked(self) -> bool:
         """Check if workspace is locked."""
         return self._locked
@@ -164,7 +172,10 @@ class WorkspaceManager:
         With torch.compile, call this inside a runtime custom op so resource
         selection happens during execution.
         """
-        resources = self._persistent_resources[self._get_workspace_id()]
+        return self._get_resource(self._get_workspace_id(), key, factory)
+
+    def _get_resource(self, slot: int, key: Hashable, factory: Callable[[], T]) -> T:
+        resources = self._persistent_resources[slot]
         if key not in resources:
             if self._locked:
                 raise AssertionError(
@@ -173,6 +184,19 @@ class WorkspaceManager:
                 )
             resources[key] = factory()
         return cast(T, resources[key])
+
+    def get_stream_local_resource(self, key: Hashable, factory: Callable[[], T]) -> T:
+        """Cache independent resources for streams that can execute concurrently."""
+        from vllm.utils.torch_utils import current_stream
+
+        slot = self._get_workspace_id()
+        stream = current_stream()
+        if not self._locked and (extra := _extra_stream.get()) is not None:
+            # Profiling may run only microbatch zero in the active lane.
+            lane = slot % self._num_lanes
+            for peer in range(lane, len(self._persistent_resources), self._num_lanes):
+                self._get_resource(peer, (key, extra), factory)
+        return self._get_resource(slot, (key, stream), factory)
 
     def get_persistent(
         self,
@@ -194,56 +218,6 @@ class WorkspaceManager:
                 f"dtype={workspace.dtype}; requested shape={shape}, dtype={dtype}."
             )
         return workspace
-
-    def reserve_persistent(
-        self,
-        key: Hashable,
-        shape: tuple[int, ...],
-        dtype: torch.dtype,
-        *,
-        zero_init: bool = False,
-        lane: int | None = None,
-        all_ubatches: bool = False,
-    ) -> None:
-        """Reserve a fixed-shape persistent tensor before workspace locking.
-
-        Allocates `key` in every requested `(ubatch, lane)` slot without
-        running a model forward or issuing any distributed collectives.
-        Existing entries are validated for shape/dtype and reused.
-        """
-        resolved_lane = _workspace_lane.get() if lane is None else lane
-        if resolved_lane < 0 or resolved_lane >= self._num_lanes:
-            raise RuntimeError(
-                f"Workspace lane {resolved_lane} is not configured; manager "
-                f"has {self._num_lanes} lane(s)."
-            )
-        if all_ubatches:
-            ubatches = range(self._num_ubatches)
-        else:
-            ubatch = dbo_current_ubatch_id() if self._num_ubatches > 1 else 0
-            ubatches = range(ubatch, ubatch + 1)
-
-        factory = torch.zeros if zero_init else torch.empty
-        full_key = (torch.Tensor, key)
-        for ubatch in ubatches:
-            workspace_id = ubatch * self._num_lanes + resolved_lane
-            resources = self._persistent_resources[workspace_id]
-            if full_key not in resources:
-                if self._locked:
-                    raise AssertionError(
-                        f"Workspace is locked but {full_key!r} was not "
-                        "allocated during warmup for the current ubatch "
-                        "and lane."
-                    )
-                resources[full_key] = factory(shape, dtype=dtype, device=self._device)
-            else:
-                workspace = cast(torch.Tensor, resources[full_key])
-                if workspace.shape != shape or workspace.dtype != dtype:
-                    raise ValueError(
-                        f"Persistent workspace {key!r} has "
-                        f"shape={workspace.shape}, dtype={workspace.dtype}; "
-                        f"requested shape={shape}, dtype={dtype}."
-                    )
 
     def reserve_ubatch_workspaces(self, *, lane: int) -> None:
         """Grow a lane's peer microbatch slots to microbatch 0's current size.

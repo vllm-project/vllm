@@ -55,9 +55,6 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
-from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
-    reserve_shared_experts_aux_stream_workspaces,
-)
 from vllm.model_executor.layers.mamba.checkpoint import (
     align_mamba_prefill_checkpoints,
 )
@@ -1205,10 +1202,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profile=True,
             randomize_inputs=randomize_inputs,
         )
-        # Locally reserve fixed-size aux-stream persistent workspaces (e.g.
-        # Marlin locks) during memory profiling so they are counted in KV cache
-        # sizing and available even if warmup never ran a small-token batch.
-        self.reserve_shared_experts_aux_stream_workspaces()
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
         if self.is_last_pp_rank:
@@ -1258,14 +1251,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.cudagraph_manager.needs_capture()
         )
 
-    def reserve_shared_experts_aux_stream_workspaces(self) -> None:
-        reserve_shared_experts_aux_stream_workspaces(self.model)
-        if self.speculator is not None:
-            spec_model = getattr(self.speculator, "model", None)
-            if isinstance(spec_model, torch.nn.Module):
-                with self.draft_context():
-                    reserve_shared_experts_aux_stream_workspaces(spec_model)
-
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         assert self.cudagraph_manager is not None
@@ -1283,13 +1268,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return 0
 
         compilation_counter.num_gpu_runner_capture_triggers += 1
-
-        if not profile_only:
-            # Locally ensure aux-stream persistent workspaces exist before
-            # capture and locking (idempotent no-op if already reserved in
-            # profile_run; covers joining elastic-EP ranks that skip
-            # profile_run without issuing any distributed collectives).
-            self.reserve_shared_experts_aux_stream_workspaces()
 
         start_time = time.perf_counter()
         with freeze_gc_for_cudagraph_capture():

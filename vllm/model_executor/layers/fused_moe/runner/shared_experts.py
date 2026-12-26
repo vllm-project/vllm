@@ -19,6 +19,11 @@ from vllm.utils.torch_utils import (
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
 )
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+    warmup_workspace_stream,
+)
 
 logger = init_logger(__name__)
 
@@ -110,6 +115,9 @@ class SharedExperts(torch.nn.Module):
         self,
         hidden_states: torch.Tensor,
     ) -> SharedExpertsOrder:
+        return self._order_for_tokens(hidden_states.shape[0])
+
+    def _order_for_tokens(self, num_tokens: int) -> SharedExpertsOrder:
         if self._disable_shared_experts_overlap:
             return SharedExpertsOrder.NO_OVERLAP
 
@@ -119,8 +127,7 @@ class SharedExperts(torch.nn.Module):
         should_run_shared_in_aux_stream = (
             current_platform.is_cuda_alike()
             and self._stream is not None
-            and hidden_states.shape[0]
-            <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            and num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
         )
 
         if should_run_shared_in_aux_stream:
@@ -177,69 +184,17 @@ class SharedExperts(torch.nn.Module):
 
         assert self._output[self._output_idx] is None
 
-        self._output[self._output_idx] = self._layer(shared_experts_input)
+        # Large warmup batches can skip the stream used by short eager batches.
+        if (
+            order == SharedExpertsOrder.NO_OVERLAP
+            and is_workspace_manager_initialized()
+            and not current_workspace_manager().is_locked()
+            and self._order_for_tokens(1) == SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
+        ):
+            assert self._stream is not None
+            with warmup_workspace_stream(self._stream):
+                self._output[self._output_idx] = self._layer(shared_experts_input)
+        else:
+            self._output[self._output_idx] = self._layer(shared_experts_input)
 
         assert self._output[self._output_idx] is not None
-
-
-def reserve_shared_experts_aux_stream_workspaces(
-    model: torch.nn.Module,
-    *,
-    lane: int | None = None,
-) -> None:
-    """Locally reserve stream-keyed persistent workspaces for SharedExperts aux streams.
-
-    When profiling/warmup only runs batches above
-    `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD`, a later small eager batch
-    dispatches the shared MLP onto `aux_stream` after workspace locking, where
-    stream-keyed Marlin locks would fail to allocate. Reserving those fixed-size
-    locks locally on the actual aux stream(s) before locking avoids running a
-    distributed warmup forward (which would risk PP/DP collective mismatches)
-    and ensures the allocation is accounted for during memory profiling.
-    """
-    if (
-        not current_platform.is_cuda_alike()
-        or envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD <= 0
-    ):
-        return
-
-    from vllm.v1.worker.workspace import (
-        current_workspace_manager,
-        is_workspace_manager_initialized,
-    )
-
-    if not is_workspace_manager_initialized():
-        return
-    workspace_manager = current_workspace_manager()
-    if workspace_manager.is_locked():
-        return
-
-    stream_dbo: dict[torch.cuda.Stream, bool] = {}
-    for module in model.modules():
-        if not isinstance(module, SharedExperts):
-            continue
-        if (
-            module._stream is None
-            or module._disable_shared_experts_overlap
-            or module._mk_can_overlap_shared_experts()
-        ):
-            continue
-        stream_dbo[module._stream] = (
-            stream_dbo.get(module._stream, False) or module.enable_dbo
-        )
-
-    if not stream_dbo:
-        return
-
-    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-        reserve_marlin_workspace,
-    )
-
-    device = workspace_manager.device
-    for stream, uses_dbo in stream_dbo.items():
-        reserve_marlin_workspace(
-            device,
-            stream=stream,
-            lane=lane,
-            all_ubatches=uses_dbo,
-        )
