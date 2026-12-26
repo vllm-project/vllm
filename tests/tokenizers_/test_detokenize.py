@@ -13,6 +13,7 @@ from transformers.convert_slow_tokenizer import bytes_to_unicode
 
 from vllm.sampling_params import SamplingParams
 from vllm.tokenizers.detokenizer_utils import (
+    _convert_tokens_to_string_with_added_encoders,
     convert_ids_list_to_tokens,
     convert_prompt_ids_to_tokens,
     decode_token_ids_with_offsets,
@@ -587,3 +588,161 @@ def test_logprobs_count_stable_across_k():
     assert len(top4) == 4
     assert len(top10) == 10
     assert top4[" true"] == top10[" true"]
+
+
+class _CountingSlowTokenizer(PythonBackend):
+    def __init__(self, vocab: dict[str, int], **kwargs):
+        self._vocab = dict(vocab)
+        self._inv_vocab = {v: k for k, v in self._vocab.items()}
+        self.added_vocab_calls = 0
+        self.special_tokens_calls = 0
+        super().__init__(**kwargs)
+
+    @property
+    def vocab_size(self) -> int:
+        return len(self._vocab)
+
+    def get_vocab(self) -> dict[str, int]:
+        return dict(self._vocab, **self.added_tokens_encoder)
+
+    def get_added_vocab(self) -> dict[str, int]:
+        self.added_vocab_calls += 1
+        return super().get_added_vocab()
+
+    @property
+    def all_special_tokens(self) -> list[str]:
+        self.special_tokens_calls += 1
+        return super().all_special_tokens
+
+    def _tokenize(self, text: str, **kwargs) -> list[str]:
+        return text.split()
+
+    def _convert_token_to_id(self, token: str) -> int:
+        return self._vocab.get(token, 0)
+
+    def _convert_id_to_token(self, index: int) -> str:
+        return self._inv_vocab.get(index, "<unk>")
+
+    def convert_tokens_to_string(self, tokens: list[str]) -> str:
+        return "".join(tokens).replace("▁", " ")
+
+    def save_vocabulary(self, save_directory: str, filename_prefix=None):
+        return ()
+
+
+def _make_counting_slow_tokenizer(with_added: bool = True) -> _CountingSlowTokenizer:
+    tok = _CountingSlowTokenizer(
+        {"<unk>": 0, "▁hello": 1, "▁world": 2, "foo": 3},
+        unk_token="<unk>" if with_added else None,
+    )
+    if with_added:
+        tok.add_tokens([AddedToken("<|added|>", special=False)])
+        tok.add_special_tokens(
+            {
+                "bos_token": "<s>",
+                "eos_token": "</s>",
+                "extra_special_tokens": ["<|sp1|>"],
+            }
+        )
+    tok.added_vocab_calls = 0
+    tok.special_tokens_calls = 0
+    return tok
+
+
+def _step_incremental(
+    tokenizer: Any,
+    prompt_id: int,
+    gen_ids: list[int],
+    skip_special_tokens: bool = False,
+    spaces_between_special_tokens: bool = True,
+) -> str:
+    all_ids = [prompt_id]
+    prev_tokens: list[str] | None = None
+    prefix_offset = read_offset = 0
+    chunks: list[str] = []
+    for tid in gen_ids:
+        all_ids.append(tid)
+        new_tokens, delta, prefix_offset, read_offset = detokenize_incrementally(
+            tokenizer,
+            all_ids,
+            prev_tokens,
+            prefix_offset,
+            read_offset,
+            skip_special_tokens=skip_special_tokens,
+            spaces_between_special_tokens=spaces_between_special_tokens,
+        )
+        prev_tokens = new_tokens if prev_tokens is None else prev_tokens + new_tokens
+        chunks.append(delta)
+    return "".join(chunks)
+
+
+@pytest.mark.parametrize(
+    ("skip_special_tokens", "spaces_between_special_tokens", "expected"),
+    [
+        (False, False, "<s> hello<|added|><|sp1|> world</s>"),
+        (False, True, " <s>  hello <|added|> <|sp1|>  world </s>"),
+        (True, False, " hello<|added|> world"),
+        (True, True, " hello <|added|>  world"),
+    ],
+)
+@pytest.mark.parametrize("use_cached_wrapper", [False, True])
+def test_detokenizer_token_set_cache_parity(
+    skip_special_tokens: bool,
+    spaces_between_special_tokens: bool,
+    expected: str,
+    use_cached_wrapper: bool,
+):
+    tok = _make_counting_slow_tokenizer()
+    wrapped = get_cached_tokenizer(tok) if use_cached_wrapper else tok
+    seq = ["<s>", "▁hello", "<|added|>", "<|sp1|>", "▁world", "</s>"]
+    result = _step_incremental(
+        wrapped,
+        wrapped.convert_tokens_to_ids("foo"),
+        [wrapped.convert_tokens_to_ids(t) for t in seq],
+        skip_special_tokens=skip_special_tokens,
+        spaces_between_special_tokens=spaces_between_special_tokens,
+    )
+    assert result == expected
+
+
+def test_detokenizer_token_set_cache_avoids_recomputation():
+    tok = _make_counting_slow_tokenizer()
+    _step_incremental(tok, 1, [1, 2, 3, 1, 2, 3], skip_special_tokens=False)
+    assert tok.added_vocab_calls == 1
+    assert tok.special_tokens_calls == 0
+
+    for _ in range(5):
+        _convert_tokens_to_string_with_added_encoders(
+            tok, ["<s>", "▁hello", "<|added|>", "</s>"], True, True
+        )
+    assert tok.added_vocab_calls == 1
+    assert tok.special_tokens_calls == 1
+
+    empty_tok = _make_counting_slow_tokenizer(with_added=False)
+    _step_incremental(empty_tok, 1, [1, 2, 3], skip_special_tokens=False)
+    assert empty_tok.added_vocab_calls == 1
+    assert empty_tok.special_tokens_calls == 0
+
+
+def test_detokenizer_token_set_cache_skips_fast_tokenizer():
+    backend = Tokenizer(
+        models.WordLevel(vocab={"<unk>": 0, "hello": 1, "world": 2}, unk_token="<unk>")
+    )
+    tok = TokenizersBackend(tokenizer_object=backend, unk_token="<unk>")
+    tok.add_tokens([AddedToken("<|tag|>", special=False)])
+    tok.add_special_tokens({"eos_token": "</s>"})
+
+    assert (
+        _convert_tokens_to_string_with_added_encoders(
+            tok, ["hello", "<|tag|>", "</s>"], True, True
+        )
+        == "hello <|tag|>"
+    )
+    tok.add_tokens(["<|new|>"])
+    tok.add_special_tokens({"bos_token": "<s>"})
+    assert (
+        _convert_tokens_to_string_with_added_encoders(
+            tok, ["<s>", "hello", "<|new|>", "</s>"], True, True
+        )
+        == "hello <|new|>"
+    )

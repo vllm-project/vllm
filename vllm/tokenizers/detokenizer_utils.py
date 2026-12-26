@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from functools import lru_cache
 from itertools import groupby
@@ -222,11 +223,43 @@ def _replace_none_with_empty(tokens: list[str | None]):
             tokens[i] = ""
 
 
+_EMPTY_FROZENSET: frozenset[str] = frozenset()
+_CACHED_ADDED_VOCAB_KEY = "_vllm_added_vocab_set"
+_CACHED_SPECIAL_TOKENS_KEY = "_vllm_all_special_tokens_set"
+
+
+def _get_added_vocab_set(tokenizer: TokenizerLike) -> frozenset[str]:
+    if tokenizer.is_fast:
+        return frozenset(tokenizer.get_added_vocab())
+    cached = getattr(tokenizer, _CACHED_ADDED_VOCAB_KEY, None)
+    if cached is not None:
+        return cached
+    result = frozenset(tokenizer.get_added_vocab())
+    with contextlib.suppress(AttributeError, TypeError):
+        setattr(tokenizer, _CACHED_ADDED_VOCAB_KEY, result)
+    return result
+
+
+def _get_all_special_tokens_set(tokenizer: TokenizerLike) -> frozenset[str]:
+    if tokenizer.is_fast:
+        return frozenset(tokenizer.all_special_tokens)
+    cached = getattr(tokenizer, _CACHED_SPECIAL_TOKENS_KEY, None)
+    if cached is not None:
+        return cached
+    result = frozenset(tokenizer.all_special_tokens)
+    with contextlib.suppress(AttributeError, TypeError):
+        setattr(tokenizer, _CACHED_SPECIAL_TOKENS_KEY, result)
+    return result
+
+
 def _convert_tokens_to_string_with_added_encoders(
     tokenizer: TokenizerLike,
     output_tokens: list[str],
     skip_special_tokens: bool,
     spaces_between_special_tokens: bool,
+    *,
+    added_vocab_set: frozenset[str] | None = None,
+    all_special_tokens: frozenset[str] | None = None,
 ) -> str:
     # Adapted from
     # https://github.com/huggingface/transformers/blob/v4.28.0/src/transformers/tokenization_utils.py#L921
@@ -239,10 +272,12 @@ def _convert_tokens_to_string_with_added_encoders(
     sub_texts: list[str] = []
     current_sub_text: list[str] = []
     convert_tokens_to_string = tokenizer.convert_tokens_to_string
-    added_vocab_set = set(tokenizer.get_added_vocab())
-    all_special_tokens = (
-        set(tokenizer.all_special_tokens) if skip_special_tokens else ()
-    )
+    if added_vocab_set is None:
+        added_vocab_set = _get_added_vocab_set(tokenizer)
+    if not skip_special_tokens:
+        all_special_tokens = _EMPTY_FROZENSET
+    elif all_special_tokens is None:
+        all_special_tokens = _get_all_special_tokens_set(tokenizer)
 
     for token in output_tokens:
         # Use precomputed set for skip-special check
@@ -495,7 +530,7 @@ def detokenize_incrementally(
     # The prefix text is necessary only to defeat cleanup algorithms in
     # the decode which decide to add a space or not depending on the
     # surrounding ids.
-    if tokenizer.is_fast or not tokenizer.get_added_vocab():
+    if tokenizer.is_fast or not (added_vocab_set := _get_added_vocab_set(tokenizer)):
         prefix_text = tokenizer.convert_tokens_to_string(
             output_tokens[prefix_offset - window_start : read_offset - window_start]
         )
@@ -503,17 +538,26 @@ def detokenize_incrementally(
             output_tokens[prefix_offset - window_start :]
         )
     else:
+        all_special_tokens = (
+            _get_all_special_tokens_set(tokenizer)
+            if skip_special_tokens
+            else _EMPTY_FROZENSET
+        )
         prefix_text = _convert_tokens_to_string_with_added_encoders(
             tokenizer,
             output_tokens[prefix_offset - window_start : read_offset - window_start],
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=spaces_between_special_tokens,
+            added_vocab_set=added_vocab_set,
+            all_special_tokens=all_special_tokens,
         )
         new_text = _convert_tokens_to_string_with_added_encoders(
             tokenizer,
             output_tokens[prefix_offset - window_start :],
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=spaces_between_special_tokens,
+            added_vocab_set=added_vocab_set,
+            all_special_tokens=all_special_tokens,
         )
 
     if len(new_text) <= len(prefix_text) or new_text.endswith("�"):
