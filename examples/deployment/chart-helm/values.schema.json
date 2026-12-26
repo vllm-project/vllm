@@ -24,6 +24,32 @@
                 "tag"
             ]
         },
+        "imagePullSecrets": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "name"
+                ]
+            }
+        },
+        "serviceAccountName": {
+            "type": [
+                "null",
+                "string"
+            ]
+        },
+        "runtimeClassName": {
+            "type": [
+                "null",
+                "string"
+            ]
+        },
         "containerPort": {
             "type": "integer"
         },
