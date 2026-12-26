@@ -1426,7 +1426,11 @@ class RoutedExperts(PluggableLayer):
         )
 
         return [
-            weight.view(self.local_num_experts, -1)
+            (
+                weight.view(torch.uint8)
+                if weight.element_size() == 1 and weight.dtype != torch.uint8
+                else weight
+            ).view(self.local_num_experts, -1)
             for name, weight in weights
             if name not in NON_EXPERT_WEIGHTS
             and weight.shape != torch.Size([])
