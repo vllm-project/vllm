@@ -487,6 +487,10 @@ class RMSNormGated(CustomOp):
         return self.forward_cuda(x, z)
 
 
+# CUDA caps grid[1] at 65,535 blocks.
+_CUDA_MAX_GRID_DIM = 65535
+
+
 def _fla_rms_norm_gated(
     x: torch.Tensor,
     z: torch.Tensor | None,
@@ -506,7 +510,7 @@ def _fla_rms_norm_gated(
         and group_size is None
         and z is not None
         and x.ndim == 3
-        and x.shape[1] <= 65535
+        and x.shape[1] <= _CUDA_MAX_GRID_DIM
         and z.shape == x.shape
         and x.is_contiguous()
         and z.stride(-1) == 1

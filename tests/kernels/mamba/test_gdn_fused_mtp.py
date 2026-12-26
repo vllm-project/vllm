@@ -632,8 +632,6 @@ def test_strided_gated_norm_after_gate_matches_per_head_rows(monkeypatch) -> Non
         seen_z.append(z)
         return layer_norm_fwd(*args, z=z, **kwargs)
 
-    monkeypatch.setattr(layernorm_guard, "layer_norm_fwd", record_norm)
-    out = _fla_rms_norm_gated(x, gate, weight, EPS, None, False, "silu")
     ref = rmsnorm_fn(
         x.view(-1, V),
         weight,
@@ -643,9 +641,36 @@ def test_strided_gated_norm_after_gate_matches_per_head_rows(monkeypatch) -> Non
         norm_before_gate=False,
         activation="silu",
     ).view_as(x)
+    monkeypatch.setattr(layernorm_guard, "layer_norm_fwd", record_norm)
+    out = _fla_rms_norm_gated(x, gate, weight, EPS, None, False, "silu")
     assert len(seen_z) == 1
     assert seen_z[0].data_ptr() == gate.data_ptr()
     assert seen_z[0].stride(0) > HV * V
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")
+@torch.inference_mode()
+def test_strided_gated_norm_falls_back_above_cuda_grid_y_limit() -> None:
+    """Heads exceeding CUDA's grid[1] cap must fall back to `[T * H, V]` rows."""
+    from vllm.model_executor.layers.layernorm import _fla_rms_norm_gated
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    heads, dim = 65536, 16
+    x = torch.randn(1, heads, dim, dtype=torch.bfloat16, device=device)
+    z = torch.randn(1, heads, dim, dtype=torch.bfloat16, device=device)
+    weight = torch.randn(dim, dtype=torch.bfloat16, device=device) + 1.0
+    out = _fla_rms_norm_gated(x, z, weight, EPS, None, True, "silu")
+    ref = rmsnorm_fn(
+        x.view(-1, dim),
+        weight,
+        None,
+        z=z.view(-1, dim),
+        eps=EPS,
+        norm_before_gate=True,
+        activation="silu",
+    ).view_as(x)
     torch.testing.assert_close(out, ref, atol=0, rtol=0)
 
 
