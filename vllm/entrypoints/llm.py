@@ -646,6 +646,10 @@ class LLM(
             It is recommended to use this API to only pass control messages,
             and set up data-plane communication to pass data.
 
+            A worker error can be reported before other workers finish the call.
+            Those workers may still complete their work after the caller sees
+            the error.
+
         """
         return self.llm_engine.collective_rpc(method, timeout, args, kwargs)
 
