@@ -362,11 +362,14 @@ class CuMemAllocator:
         torch.accelerator.empty_cache()
 
     def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
+        if data.needs_restore:
+            torch.accelerator.synchronize(data.handle[0])
         if offload:
-            if data.cpu_backup_tensor is None:
-                data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
-            cpu_ptr = data.cpu_backup_tensor.data_ptr()
-            self._copy(ptr, cpu_ptr, data.handle[1])
+            if not data.needs_restore:
+                if data.cpu_backup_tensor is None:
+                    data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
+                cpu_ptr = data.cpu_backup_tensor.data_ptr()
+                self._copy(ptr, cpu_ptr, data.handle[1])
         elif data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
@@ -374,6 +377,7 @@ class CuMemAllocator:
             self._unmap_and_release(data.handle)
         finally:
             data.is_asleep = True
+            data.needs_restore = False
 
     def discard(self, tags: tuple[str, ...] | str) -> None:
         """Discard mapped allocations with the given tags without CPU backup."""
@@ -419,13 +423,19 @@ class CuMemAllocator:
         gc.collect()
         torch.accelerator.empty_cache()
 
-        for ptr, data in self.pointer_to_data.items():
-            if not data.is_asleep:
+        for ptr, data in list(self.pointer_to_data.items()):
+            if ptr not in self.pointer_to_data:
+                continue
+            if not (data.is_asleep or data.needs_restore):
                 continue
             if tags is None or data.tag in tags or data.tag not in DEFERRABLE_TAGS:
                 handle = data.handle
-                self._create_and_map(handle)
-                data.is_asleep = False
+                if data.is_asleep:
+                    self._create_and_map(handle)
+                    data.is_asleep = False
+                    data.needs_restore = True
+                else:
+                    torch.accelerator.synchronize(handle[0])
                 if data.cpu_backup_tensor is not None:
                     cpu_ptr = data.cpu_backup_tensor.data_ptr()
                     self._copy(cpu_ptr, ptr, handle[1])
@@ -433,6 +443,7 @@ class CuMemAllocator:
                     # amdgpu <6.14 may return stale VRAM (#44972); drop with its support
                     libcudart.cudaMemset(ptr, 0, handle[1])
                     torch.accelerator.synchronize()
+                data.needs_restore = False
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):
