@@ -391,6 +391,20 @@ class DelegatingParser(Parser):
         state.history_tool_call_cnt += 1
         return tool_call_id
 
+    @staticmethod
+    def _skips_tool_parsing(
+        request: ChatCompletionRequest | ResponsesRequest,
+    ) -> bool:
+        """Whether tool-call markup should stay verbatim in content.
+
+        `"none"` — and `None` without `tools`, the OpenAI spec default in that
+        case — returns no tool calls, so the parser must not consume tool-call
+        markup out of the generated text.
+        """
+        return request.tool_choice == "none" or (
+            request.tool_choice is None and not request.tools
+        )
+
     def _extract_tool_calls(
         self,
         content: str | None,
@@ -401,10 +415,7 @@ class DelegatingParser(Parser):
         if tool_parser is None:
             return [], content
 
-        if request.tool_choice == "none":
-            if self._engine_based:
-                result = self.extract_tool_calls(content or "", request=request)
-                return [], result.content
+        if self._skips_tool_parsing(request):
             return [], content
 
         supports_required_and_named = tool_parser.supports_required_and_named
@@ -712,20 +723,27 @@ class DelegatingParser(Parser):
         assert self._tool_parser is not None
         supports_required_and_named = self._tool_parser.supports_required_and_named
 
-        if request.tool_choice == "none":
+        if self._skips_tool_parsing(request):
             if self._engine_based:
-                # Engine-backed parsers route content extraction through
-                # extract_tool_calls_streaming, so run the full pipeline
-                # and strip tool_calls after.
-                delta_message = self.extract_tool_calls_streaming(
-                    previous_text,
-                    current_text,
-                    delta_text,
-                    previous_token_ids,
-                    current_token_ids,
-                    delta_token_ids,
-                    request,  # type: ignore[arg-type]
-                )
+                # Engine-backed parsers route content/reasoning extraction
+                # through extract_tool_calls_streaming, so run the engine
+                # with tool parsing skipped: the tool-call span is then kept
+                # as content, and no tool calls are reported.
+                tool_parser = self._tool_parser
+                saved = tool_parser.skip_tool_parsing
+                tool_parser.skip_tool_parsing = True
+                try:
+                    delta_message = self.extract_tool_calls_streaming(
+                        previous_text,
+                        current_text,
+                        delta_text,
+                        previous_token_ids,
+                        current_token_ids,
+                        delta_token_ids,
+                        request,  # type: ignore[arg-type]
+                    )
+                finally:
+                    tool_parser.skip_tool_parsing = saved
                 if delta_message:
                     delta_message.tool_calls = []
                 return delta_message, False
@@ -996,7 +1014,7 @@ class DelegatingParser(Parser):
 
         if finished:
             delta_message = self.finalize_generation(delta_message, request, state)
-            delta_message = self._flush_engine_parsers(delta_message)
+            delta_message = self._flush_engine_parsers(delta_message, request)
 
         # Suppress reasoning deltas if not requested
         if delta_message and not request.include_reasoning:
@@ -1016,10 +1034,13 @@ class DelegatingParser(Parser):
         return self._reasoning_parser.count_reasoning_tokens(token_ids)
 
     def _flush_engine_parsers(
-        self, delta_message: DeltaMessage | None
+        self,
+        delta_message: DeltaMessage | None,
+        request: ChatCompletionRequest | ResponsesRequest | None = None,
     ) -> DeltaMessage | None:
         """Flush buffered state from engine-based parsers at stream end."""
         reasoning_ended = self._stream_state.reasoning_ended
+        skip_tools = request is not None and self._skips_tool_parsing(request)
         for parser in (self._reasoning_parser, self._tool_parser):
             if not getattr(parser, "engine_based_streaming", False):
                 continue
@@ -1037,7 +1058,17 @@ class DelegatingParser(Parser):
             finish = getattr(parser, "finish_streaming", None)
             if finish is None:
                 continue
-            flush_delta = finish()
+            if parser is self._tool_parser and skip_tools:
+                saved = parser.skip_tool_parsing
+                parser.skip_tool_parsing = True
+                try:
+                    flush_delta = finish()
+                finally:
+                    parser.skip_tool_parsing = saved
+                if flush_delta is not None:
+                    flush_delta.tool_calls = []
+            else:
+                flush_delta = finish()
             if flush_delta is None:
                 continue
             if delta_message is None:

@@ -17,6 +17,7 @@ from tests.parser.engine.replay_harness import (
     replay_streaming,
     replay_with_text_holdback,
 )
+from vllm.parser.abstract_parser import DelegatingParser
 from vllm.parser.parser_manager import ParserManager
 from vllm.parser.plamo3 import (
     BEGIN_THINK,
@@ -523,12 +524,20 @@ def test_tool_choice_uses_the_plamo_format(parser_cls, mock_tokenizer, choice):
     _, content, calls = parser_cls(mock_tokenizer).parse(
         output, request, enable_auto_tools=True
     )
-    assert content == "Before tools."
+    # "none" returns no tool calls. The serving-facing DelegatingParser
+    # keeps the generated text — tool-call markup included — as content
+    # instead of dropping it; the raw engine's suppress path still
+    # consumes the tool block.
+    preserves_tool_text = choice == "none" and issubclass(parser_cls, DelegatingParser)
+    expected_content = (
+        output.removeprefix(END_THINK) if preserves_tool_text else "Before tools."
+    )
+    assert content == expected_content
     assert [c.name for c in calls or []] == ([] if choice == "none" else ["weather"])
     parser = parser_cls(mock_tokenizer)
     delta = parser.parse_delta(output, [], request, finished=True)
     result = collect_output([delta])
-    assert result.content == "Before tools."
+    assert result.content == expected_content
     assert result.tool_calls == (
         [] if choice == "none" else [{"name": "weather", "arguments": "{}"}]
     )
