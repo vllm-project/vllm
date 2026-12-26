@@ -57,9 +57,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
-    scheduler as store_scheduler,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
@@ -3078,11 +3075,12 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
     monkeypatch.delenv("MOONCAKE_MASTER", raising=False)
     monkeypatch.delenv("MC_MS_AUTO_DISC", raising=False)
     monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "False")
+    monkeypatch.setenv("VLLM_RPC_BASE_PATH", str(tmp_path))
     kv_config = replace(
         _make_qsa_hybrid_kv_cache_config(), cache_hit_alignment_tokens=400
     )
 
-    def connector(role, **extra):
+    def connector(role=KVConnectorRole.WORKER, **extra):
         engine = create_test_vllm_config(
             cache_config=CacheConfig(prefix_match_unit=400),
             kv_transfer_config=KVTransferConfig(
@@ -3091,33 +3089,26 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
                 kv_connector_extra_config=extra,
             ),
         )
+        # Construct both lookup endpoints without binding sockets or starting threads.
         with (
             set_current_vllm_config(engine),
-            patch.object(worker, "LookupKeyServer"),
-            patch.object(store_scheduler, "LookupKeyClient"),
+            patch("zmq.Context"),
+            patch.object(threading.Thread, "start"),
         ):
             return store_connector.MooncakeStoreConnector(engine, role, kv_config)
 
-    role = KVConnectorRole.WORKER
-    assert connector(role).get_handshake_metadata() is None
-    assert (
-        connector(role, advertise_store_lookup_layout="true").get_handshake_metadata()
-        is None
-    )
-    owner = connector(role, advertise_store_lookup_layout=True)
+    for extra in ({}, {"advertise_store_lookup_layout": "true"}):
+        assert connector(**extra).get_handshake_metadata() is None
+    owner = connector(advertise_store_lookup_layout=True)
     metadata = owner.get_handshake_metadata()
     assert metadata is not None
     scheduler = connector(KVConnectorRole.SCHEDULER, advertise_store_lookup_layout=True)
     scheduler.set_xfer_handshake_metadata_pp_aware({(0, 0): metadata})
 
-    def report(block_size=400, partial=True):
-        return scheduler.get_kv_cache_lookup_metadata(
-            hash_block_size=block_size, partial_hash_hits=partial
-        )
-
-    assert report(block_size=16) == {}
-    assert report(partial=False) == {}
-    lookup = report()
+    report = scheduler.get_kv_cache_lookup_metadata
+    assert report(hash_block_size=16, partial_hash_hits=True) == {}
+    assert report(hash_block_size=400, partial_hash_hits=False) == {}
+    lookup = report(hash_block_size=400, partial_hash_hits=True)
     assert lookup is not None
     layout = lookup["mooncake_store"]
     assert layout["data_master"] == config["master_server_address"]
@@ -3137,7 +3128,7 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
         for prefix in group["object_prefixes"]
     ]
     scheduler.set_xfer_handshake_metadata_pp_aware({(1, 0): metadata})
-    assert report() == {}
+    assert report(hash_block_size=400, partial_hash_hits=True) == {}
 
 
 def test_static_master():

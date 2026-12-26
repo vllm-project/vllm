@@ -1659,7 +1659,7 @@ def _component_views(
 
 
 @dataclass(repr=False)
-class _StoreLookupMetadata(KVConnectorHandshakeMetadata):
+class _StoreLookup(KVConnectorHandshakeMetadata):
     hash_block_size: int
     partial_hash_hits: bool
     layout: dict[str, Any]
@@ -1886,7 +1886,7 @@ class MooncakeStoreWorker:
 
         self._kv_cache_config = kv_cache_config
         self.token_dbs: list[ChunkedTokenDatabase] = []
-        self.lookup_metadata: _StoreLookupMetadata | None = None
+        self.lookup_metadata: _StoreLookup | None = None
         self._selective_lease: SelectiveLookupLease | None = None
 
         # a capacity-only instance does not need below utils
@@ -1956,7 +1956,7 @@ class MooncakeStoreWorker:
             and os.getenv("MC_MS_AUTO_DISC", "0") == "0"
             and _is_static_master(store_config.master_server_address)
         ):
-            self.lookup_metadata = self._lookup_metadata(store_config)
+            self.lookup_metadata = self._build_lookup_metadata(store_config)
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
             self._selective_lease = SelectiveLookupLease(
                 self.store,
@@ -2420,7 +2420,7 @@ class MooncakeStoreWorker:
             indices.append(writer_index)
         return tuple(indices)
 
-    def _lookup_metadata(self, config: MooncakeStoreConfig) -> _StoreLookupMetadata:
+    def _build_lookup_metadata(self, config: MooncakeStoreConfig) -> _StoreLookup:
         # The lookup owner has the prefixes from all pipeline stages.
         groups = [
             {
@@ -2435,17 +2435,15 @@ class MooncakeStoreWorker:
                 strict=True,
             )
         ]
-        return _StoreLookupMetadata(
-            self.hash_block_size,
-            self.coord.enable_partial_hash_hits,
-            {
-                "data_master": config.master_server_address,
-                "tenant_id": config.tenant_id,
-                "allow_mixed_media": callable(
-                    getattr(self.store, "batch_get_into_multi_buffers", None)
-                ),
-                "groups": groups,
-            },
+        multi_get = getattr(self.store, "batch_get_into_multi_buffers", None)
+        layout = {
+            "data_master": config.master_server_address,
+            "tenant_id": config.tenant_id,
+            "allow_mixed_media": callable(multi_get),
+            "groups": groups,
+        }
+        return _StoreLookup(
+            self.hash_block_size, self.coord.enable_partial_hash_hits, layout
         )
 
     def _init_lookup_key_prefixes(self) -> None:

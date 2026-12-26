@@ -53,12 +53,7 @@ from vllm.v1.request import Request
 from .data import MooncakeStoreConnectorMetadata
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
-from .worker import (
-    KVCacheMapping,
-    MooncakeStoreWorker,
-    _is_mla_group,
-    _StoreLookupMetadata,
-)
+from .worker import KVCacheMapping, MooncakeStoreWorker, _is_mla_group, _StoreLookup
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -223,7 +218,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert kv_cache_config is not None, "kv_cache_config is required"
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        self._lookup_metadata: _StoreLookupMetadata | None = None
+        self._lookup_metadata: _StoreLookup | None = None
         save_decode_cache = extra_config.get("save_decode_cache", False)
         # Capacity-only: contributes its segment to the store pool but transfers
         # no KV, so the KV-cache-shape invariants below cannot be reached.
@@ -278,7 +273,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             and self.connector_scheduler is not None
             and self.connector_scheduler.enable_lookup
             and len(metadata) == 1
-            and isinstance(owner, _StoreLookupMetadata)
+            and isinstance(owner, _StoreLookup)
         ):
             self._lookup_metadata = owner
 
