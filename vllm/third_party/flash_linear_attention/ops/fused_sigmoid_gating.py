@@ -127,7 +127,12 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_b = tl.load(p_b).to(tl.float32)
 
         # If the model is loaded in fp16, without the .float() here, A might be -inf
-        x = tl.load(p_a).to(tl.float32) + tl.load(p_dt_bias).to(tl.float32)
+        if not IS_KDA:
+            x = tl.load(p_a).to(tl.float32) + tl.load(p_dt_bias).to(tl.float32)
+        else:
+            x = tl.load(p_a, mask=mask_k, other=0).to(tl.float32) + tl.load(
+                p_dt_bias, mask=mask_k, other=0
+            ).to(tl.float32)
         softplus_x = tl.where(
             beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
         )
@@ -178,7 +183,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         p_o += HV * V
         p_v += HV * V
         p_b += HV
-        p_a += HV
+        p_a += HV * K if IS_KDA else HV
 
 
 def fused_sigmoid_gating_delta_rule_update(
