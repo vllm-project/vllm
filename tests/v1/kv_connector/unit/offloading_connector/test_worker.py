@@ -188,20 +188,6 @@ def _empty_metadata() -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
 
 
-def _watch_submit_load(worker) -> threading.Event:
-    """Signal when the background thread has called submit_load."""
-    submitted = threading.Event()
-
-    def _submit(*_args, **_kwargs):
-        try:
-            return worker.worker.submit_load.return_value
-        finally:
-            submitted.set()
-
-    worker.worker.submit_load.side_effect = _submit
-    return submitted
-
-
 def _offloading_config(rank: int = 0) -> OffloadingConfig:
     return OffloadingConfig(
         groups=(),
@@ -327,9 +313,8 @@ def test_non_writer_still_submits_load():
         rank=1,
     )
 
-    submitted = _watch_submit_load(worker)
     worker.submit_loads_in_background(_load_metadata(10))
-    assert submitted.wait(timeout=5)
+    assert worker._load_submit_idle.wait(timeout=5)
 
     assert worker.worker is not None
     worker.worker.submit_load.assert_called_once()
@@ -344,10 +329,9 @@ def test_load_completion(sync: bool):
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     )
 
-    submitted = None if sync else _watch_submit_load(worker)
     worker.submit_loads_in_background(_load_metadata(11, sync=sync))
-    if submitted is not None:
-        assert submitted.wait(timeout=5)
+    if not sync:
+        assert worker._load_submit_idle.wait(timeout=5)
 
     assert worker.worker is not None
     worker.worker.submit_load.assert_called_once()
@@ -788,9 +772,8 @@ def test_failed_load_fails_its_request():
     which the scheduler handles for any number of KV cache groups.
     """
     worker, _ = _make_worker(_kv_cache_config(1))
-    submitted = _watch_submit_load(worker)
     worker.submit_loads_in_background(_load_metadata(12))
-    assert submitted.wait(timeout=5)
+    assert worker._load_submit_idle.wait(timeout=5)
     worker.worker.get_finished.return_value = _failed(12)
 
     _, finished_recving = worker.get_finished(set())
@@ -835,9 +818,8 @@ def test_rejected_load_stays_failed_if_drained_before_the_next_poll():
     worker.worker.submit_load.return_value = False
     worker.worker.get_finished.return_value = []
 
-    submitted = _watch_submit_load(worker)
     worker.submit_loads_in_background(_load_metadata(15))
-    assert submitted.wait(timeout=5)
+    assert worker._load_submit_idle.wait(timeout=5)
     assert worker.get_block_ids_with_load_errors() == {0}
 
     _, finished_recving = worker.get_finished(set())
@@ -850,9 +832,8 @@ def test_async_load_submit_rejected_fails_its_request():
     worker.worker.submit_load.return_value = False
     worker.worker.get_finished.return_value = []
 
-    submitted = _watch_submit_load(worker)
     worker.submit_loads_in_background(_load_metadata(15))
-    assert submitted.wait(timeout=5)
+    assert worker._load_submit_idle.wait(timeout=5)
 
     _, finished_recving = worker.get_finished(set())
     assert finished_recving == {"req"}
@@ -891,9 +872,8 @@ def test_fatal_store_is_reported_as_fatal():
 
 def test_fatal_load_is_terminal():
     worker, _ = _make_worker(_kv_cache_config(1))
-    submitted = _watch_submit_load(worker)
     worker.submit_loads_in_background(_load_metadata(18))
-    assert submitted.wait(timeout=5)
+    assert worker._load_submit_idle.wait(timeout=5)
     worker.worker.get_finished.return_value = [
         TransferResult(job_id=18, success=False, fatal=True)
     ]
@@ -904,9 +884,8 @@ def test_fatal_load_is_terminal():
 
 def test_async_load_failure_with_multiple_groups_uses_failed_recving():
     worker, _ = _make_worker(_kv_cache_config(2))
-    submitted = _watch_submit_load(worker)
     worker.submit_loads_in_background(_load_metadata(20))
-    assert submitted.wait(timeout=5)
+    assert worker._load_submit_idle.wait(timeout=5)
     worker.worker.get_finished.return_value = _failed(20)
 
     _, finished_recving = worker.get_finished(set())
@@ -1512,9 +1491,8 @@ def test_no_flush_submits_the_deferred_stores_without_a_wait():
 def test_a_flushed_load_job_makes_compute_wait():
     """A cache reset and a preempted sync load put load ids in jobs_to_flush."""
     worker, _ = _make_worker(_kv_cache_config(1))
-    submitted = _watch_submit_load(worker)
     worker.submit_loads_in_background(_load_metadata(77))
-    assert submitted.wait(timeout=5)
+    assert worker._load_submit_idle.wait(timeout=5)
     metadata = _empty_metadata()
     metadata.jobs_to_flush = {77}
 
@@ -1561,9 +1539,8 @@ def test_flushed_loads_are_fenced_before_current_stores(
     )
 
     worker.submit_loads_in_background(_load_metadata(58, sync=True))
-    submitted = _watch_submit_load(worker)
     worker.submit_loads_in_background(_load_metadata(59, sync=False))
-    assert submitted.wait(timeout=5)
+    assert worker._load_submit_idle.wait(timeout=5)
     worker.prepare_store_kv(_store_metadata(60))
     worker.prepare_store_kv(_store_metadata(61))
     worker.handle_preemptions(_store_metadata(62, jobs_to_flush=jobs_to_flush))
