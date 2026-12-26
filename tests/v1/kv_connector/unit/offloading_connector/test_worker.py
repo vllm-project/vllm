@@ -426,6 +426,68 @@ def test_async_load_submit_get_finished_does_not_join():
     worker.worker.get_finished.assert_called()
 
 
+def test_background_submit_does_not_block_the_next_enqueue():
+    """A later load step must return while the previous submit is still running."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    started = threading.Event()
+    release = threading.Event()
+    submitted: list[int] = []
+
+    def _blocked_submit(job_id, *_args, **_kwargs):
+        submitted.append(job_id)
+        if job_id == 11:
+            started.set()
+            assert release.wait(timeout=5)
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = _blocked_submit
+
+    worker.submit_loads_in_background(_load_metadata(11))
+    assert started.wait(timeout=5)
+    worker.submit_loads_in_background(_load_metadata(12))
+    assert submitted == [11]
+
+    release.set()
+    worker.shutdown()
+    assert submitted == [11, 12]
+
+
+def test_handle_preemptions_without_flush_does_not_wait_for_submit():
+    """An empty preemption step must not join a background load submit."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocked_submit(*_args, **_kwargs):
+        started.set()
+        assert release.wait(timeout=5)
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = _blocked_submit
+    worker.submit_loads_in_background(_load_metadata(11))
+    assert started.wait(timeout=5)
+
+    finished = threading.Event()
+
+    def _preempt() -> None:
+        worker.handle_preemptions(_empty_metadata())
+        finished.set()
+
+    thread = threading.Thread(target=_preempt)
+    thread.start()
+    assert finished.wait(timeout=1)
+    thread.join()
+
+    release.set()
+    worker.shutdown()
+
+
 def test_start_load_kv_flushes_stores_when_there_are_no_loads():
     connector = OffloadingConnector.__new__(OffloadingConnector)
     worker = MagicMock()

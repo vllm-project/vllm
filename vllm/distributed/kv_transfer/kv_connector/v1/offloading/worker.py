@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import queue
 import threading
 from collections import defaultdict
 from typing import NamedTuple
@@ -105,6 +106,12 @@ class OffloadingConnectorWorker:
         self._load_submit_error: BaseException | None = None
         self._load_submit_lock = threading.Lock()
         self._worker_lock = threading.Lock()
+        self._load_submit_queue: queue.SimpleQueue[
+            OffloadingConnectorMetadata | None
+        ] = queue.SimpleQueue()
+        self._load_submit_pending = 0
+        self._load_submit_idle = threading.Event()
+        self._load_submit_idle.set()
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -215,8 +222,10 @@ class OffloadingConnectorWorker:
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
-        self._join_load_submit()
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
+        if jobs_to_flush:
+            # Flushed stores may reuse blocks that in-flight loads still read.
+            self._wait_for_load_submit()
 
         # Pop the flushed jobs out of store_jobs so they run in this step
         # ahead of background stores, and prepare_store_kv must not defer them.
@@ -281,54 +290,69 @@ class OffloadingConnectorWorker:
             self._submit_store(job)
         self._unsubmitted_store_jobs.clear()
 
-    def _join_load_submit(self) -> None:
-        thread = self._load_submit_thread
-        if thread is not None:
-            thread.join()
-            self._load_submit_thread = None
-        self._raise_load_submit_error()
-
-    def _reap_load_submit(self) -> None:
-        thread = self._load_submit_thread
-        if thread is None or thread.is_alive():
-            self._raise_load_submit_error()
-            return
-        thread.join()
-        self._load_submit_thread = None
-        self._raise_load_submit_error()
-
     def _raise_load_submit_error(self) -> None:
         if self._load_submit_error is not None:
             error, self._load_submit_error = self._load_submit_error, None
             raise error
 
-    def submit_loads_in_background(self, metadata: OffloadingConnectorMetadata) -> None:
-        """Submit async loads off the bind thread. Sync loads stay inline."""
-        self._join_load_submit()
-        if any(entry.sync for entry in metadata.load_jobs.values()):
-            self.submit_loads(metadata)
+    def _ensure_load_submit_thread(self) -> None:
+        thread = self._load_submit_thread
+        if thread is not None and thread.is_alive():
             return
+        self._load_submit_thread = threading.Thread(
+            target=self._load_submit_loop, name="kv-load-submit", daemon=True
+        )
+        self._load_submit_thread.start()
+
+    def _load_submit_loop(self) -> None:
         device_index = (
             torch.accelerator.current_device_index()
             if torch.cuda.is_available()
             else None
         )
-
-        def _run() -> None:
+        if device_index is not None:
+            torch.accelerator.set_device_index(device_index)
+        while True:
+            metadata = self._load_submit_queue.get()
+            if metadata is None:
+                return
             try:
-                if device_index is not None:
-                    torch.accelerator.set_device_index(device_index)
                 self._submit_loads(metadata)
             except BaseException as error:
                 self._load_submit_error = error
+            finally:
+                with self._load_submit_lock:
+                    self._load_submit_pending -= 1
+                    if self._load_submit_pending == 0:
+                        self._load_submit_idle.set()
 
-        self._load_submit_thread = threading.Thread(
-            target=_run, name="kv-load-submit", daemon=True
-        )
-        self._load_submit_thread.start()
+    def _wait_for_load_submit(self) -> None:
+        self._load_submit_idle.wait()
+        self._raise_load_submit_error()
+
+    def _stop_load_submit_thread(self) -> None:
+        thread = self._load_submit_thread
+        if thread is None:
+            return
+        self._load_submit_queue.put(None)
+        thread.join()
+        self._load_submit_thread = None
+
+    def submit_loads_in_background(self, metadata: OffloadingConnectorMetadata) -> None:
+        """Queue async loads for the submit thread. Sync loads stay inline."""
+        self._raise_load_submit_error()
+        if any(entry.sync for entry in metadata.load_jobs.values()):
+            self._wait_for_load_submit()
+            self._submit_loads(metadata)
+            return
+        self._ensure_load_submit_thread()
+        with self._load_submit_lock:
+            self._load_submit_pending += 1
+            self._load_submit_idle.clear()
+        self._load_submit_queue.put(metadata)
 
     def submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
-        self._join_load_submit()
+        self._wait_for_load_submit()
         self._submit_loads(metadata)
 
     def _submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
@@ -387,7 +411,7 @@ class OffloadingConnectorWorker:
 
         """
         assert self.worker is not None
-        self._reap_load_submit()
+        self._raise_load_submit_error()
         with self._load_submit_lock:
             finished_recving: set[str] = set()
             for req_id, load in self._rejected_loads.items():
@@ -488,7 +512,8 @@ class OffloadingConnectorWorker:
 
     def shutdown(self) -> None:
         try:
-            self._join_load_submit()
+            self._wait_for_load_submit()
+            self._stop_load_submit_thread()
         finally:
             self._unsubmitted_store_jobs.clear()
             self._load_jobs.clear()
