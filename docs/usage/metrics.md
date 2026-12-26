@@ -142,6 +142,43 @@ enabled.
     and query costs. Keep custom lists short, and only override the families
     you actively monitor.
 
+## Reducing Prometheus Ingestion
+
+`vllm serve` has no general CLI option to select which metric names appear
+at `/metrics`. To reduce the response size, use
+[fewer histogram buckets](#custom-histogram-buckets).
+
+To limit which samples Prometheus stores after scraping, add a
+`metric_relabel_configs` rule to the vLLM scrape job.
+This example keeps request counts by finish reason, queue
+depth, running requests, KV cache usage, and the samples needed for mean latency.
+
+```yaml
+scrape_configs:
+  - job_name: vllm
+    static_configs:
+      - targets: ["localhost:8000"]
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'vllm:(request_success_total|num_requests_(running|waiting)|kv_cache_usage_perc|e2e_request_latency_seconds_(sum|count))'
+        action: keep
+```
+
+The rule matches metric names, so it keeps all `finished_reason` values for
+`vllm:request_success_total`, including `abort` and `error`. Add any other metrics
+your dashboards and alerts need. For example, if you use `histogram_quantile`
+for end-to-end latency, change `(sum|count)` to `(sum|count|bucket)`.
+
+With Prometheus Operator, put the rule under `spec.endpoints[].metricRelabelings`
+on the vLLM `ServiceMonitor` endpoint and use `sourceLabels: [__name__]`.
+
+After the next successful scrape, compare `scrape_samples_scraped` with
+`scrape_samples_post_metric_relabeling` for the same job and instance in
+Prometheus. If the counts are equal, check that the rule appears in the active
+scrape configuration. If you still see unwanted series, check whether another
+job scrapes the same targets. Querying `/metrics` directly still returns the full
+response because Prometheus applies the filter after transfer.
+
 ## Deprecation Policy
 
 Note: when metrics are deprecated in version `X.Y`, they are hidden in version `X.Y+1`
