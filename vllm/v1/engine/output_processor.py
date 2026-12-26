@@ -685,6 +685,11 @@ class OutputProcessor:
                         stop_reason=None,
                         kv_transfer_params=None,
                         ec_transfer_params=None,
+                        error=RequestError(
+                            code="request_aborted",
+                            message="The request was aborted.",
+                            retryable=True,
+                        ),
                     )
                 ):
                     req_state.queue.put(request_output)

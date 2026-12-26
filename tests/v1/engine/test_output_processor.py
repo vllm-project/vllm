@@ -1917,6 +1917,37 @@ def test_abort_requests(runner: str, abort_by: str, dummy_test_vectors):
             output_processor.abort_requests([request.external_req_id], internal=False)
 
 
+def test_abort_pooling_request_sets_retryable_error():
+    # An aborted pooling request must not look like a finished result: the empty
+    # tensor would otherwise be returned to /score, /rerank and embeddings clients.
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    request = EngineCoreRequest(
+        request_id="request-int",
+        external_req_id="request",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=None,
+        pooling_params=PoolingParams(task="embed"),
+    )
+    queue = RequestOutputCollector(
+        output_kind=RequestOutputKind.FINAL_ONLY, request_id=request.request_id
+    )
+    output_processor.add_request(request, prompt=None, queue=queue)
+
+    output_processor.abort_requests([request.request_id], internal=True)
+
+    output = queue.get_nowait()
+    assert isinstance(output, PoolingRequestOutput)
+    assert output.finished
+    assert output.error is not None
+    assert output.error.code == "request_aborted"
+    assert output.error.retryable
+
+
 @pytest.mark.parametrize("runner", ["generate", "pooling"])
 @pytest.mark.parametrize(
     "error,exception_type",
