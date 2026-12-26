@@ -1210,7 +1210,8 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
         nonlocal collective_calls
         collective_calls += 1
         assert collective_calls == 1, "Draft prefill must reuse the target's DP sync"
-        tensor[:, 1] = torch.tensor(
+        # the 7 base rows (K31_LMHEAD_TP4 / IDX-RS append rows after them)
+        tensor[:7, 1] = torch.tensor(
             [
                 16,
                 CUDAGraphMode.PIECEWISE.value

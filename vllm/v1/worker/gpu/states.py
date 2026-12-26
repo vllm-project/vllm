@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import sys
+from collections.abc import Callable
+
 import numpy as np
 import torch
 
@@ -79,6 +82,9 @@ class RequestState:
             dtype=torch.int64,
             device=device,
         )
+        # K31_STEP_PREP_OVERLAP: while the step preparation runs beside the drafter,
+        # the launches that touch `draft_tokens`, to run after it.
+        self.after_drafts: list[Callable[[], object]] | None = None
 
         self.next_prefill_tokens = torch.zeros(
             num_prefill_lookahead, self.max_num_reqs, dtype=torch.int32, device=device
@@ -100,6 +106,9 @@ class RequestState:
         req_idx = self.free_indices.pop()
         self.req_id_to_index[req_id] = req_idx
         self.index_to_req_id[req_idx] = req_id
+        r2d = sys.modules.get("vllm.models.kimi_k3.nvidia.specialized_decode.runtime.r2d")
+        if r2d is not None and r2d.KFREE:  # K31_R2D_KFREE: slot -> request incarnation for the reports
+            r2d.mark_slot(req_idx, req_id)
 
         self.max_seq_len[req_idx] = prompt_len + max_tokens
         self.prompt_len.np[req_idx] = prompt_len
@@ -115,7 +124,13 @@ class RequestState:
         self.num_computed_tokens.stage_write_elem(req_idx, num_computed_tokens)
 
         if self.num_speculative_steps > 0:
-            self.draft_tokens[req_idx].zero_()
+            self.launch_after_drafts(self.draft_tokens[req_idx].zero_)
+
+    def launch_after_drafts(self, launch: Callable[[], object]) -> None:
+        if self.after_drafts is None:
+            launch()
+        else:
+            self.after_drafts.append(launch)
 
     def apply_staged_writes(self) -> None:
         self.prompt_len.copy_to_uva()
@@ -131,4 +146,7 @@ class RequestState:
             return None
         self.index_to_req_id.pop(req_idx, None)
         self.free_indices.append(req_idx)
+        r2d = sys.modules.get("vllm.models.kimi_k3.nvidia.specialized_decode.runtime.r2d")
+        if r2d is not None:  # DEP-ENG R2d: the slot's region shards and home block are dead
+            r2d.mark_removed(req_idx)
         return req_idx

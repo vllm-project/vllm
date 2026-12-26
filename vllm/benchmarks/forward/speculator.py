@@ -53,6 +53,18 @@ class DraftBench:
             else None
         )
 
+    def fork_ctx(self, output, input_batch):
+        """K31_BENCH_SE2=1: start the served side-stream context step here (end
+        of the target forward), beside the sampler, as served K31_SE2 does."""
+        fork = getattr(self.speculator, "bench_early_ctx_fork", None)
+        if fork is None or not self.runner.use_aux_hidden_state_outputs:
+            return
+        if self.runner.pcp_manager is not None:
+            return
+        _, aux = output
+        with self.runner.draft_context():
+            fork(self.batch, aux)
+
     def propose(self, output):
         runner = self.runner
         if runner.use_aux_hidden_state_outputs:

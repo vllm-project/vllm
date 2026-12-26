@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import array
+import os
 from collections.abc import Collection, Sequence
 from functools import partial
 from typing import Any, TypeAlias
@@ -143,6 +144,13 @@ class UvaBufferPool:
         return uva.clone() if out is None else out.copy_(uva, non_blocking=True)
 
 
+# Every UvaBackedTensor (weak): K31_DRS keys its composed graphs on their current
+# `.gpu` buffers, which copy_to_uva re-points round-robin.
+# K31_DRS=1 only (default off: nothing is registered).
+UVA_BACKED_LIVE: list = []
+_K31_DRS = os.environ.get("K31_DRS", "0") not in ("", "0")  # default off (drs.drs_env_on)
+
+
 class UvaBackedTensor:
     def __init__(
         self,
@@ -150,6 +158,10 @@ class UvaBackedTensor:
         dtype: torch.dtype,
         max_concurrency: int | None = None,
     ):
+        if _K31_DRS:
+            import weakref
+
+            UVA_BACKED_LIVE.append(weakref.ref(self))
         self.dtype = dtype
 
         # Source of truth

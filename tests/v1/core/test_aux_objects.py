@@ -150,6 +150,7 @@ def _async_output(
     )
     out.pending_aux_output = pending
     out._has_fault = None
+    out._k31_kf = None
     return out.get_output()
 
 

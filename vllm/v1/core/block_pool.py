@@ -169,6 +169,10 @@ class BlockPool:
         # avoid freeing it.
         self.null_block = self.free_block_queue.popleft()
         self.null_block.is_null = True
+        # Blocks taken out of the pool for the engine's lifetime (K31_R2D_KFREE
+        # scratch): like the null block, they never return, so a prefix-cache reset
+        # must not wait for them.
+        self.num_engine_reserved_blocks = 0
 
         self.enable_kv_cache_events = enable_kv_cache_events
         self.kv_event_queue: list[KVCacheEvent] = []
@@ -905,11 +909,13 @@ class BlockPool:
 
         """
         num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
-        if num_used_blocks != 1:  # The null block is always marked as used
+        # The null block and engine-lifetime reserved blocks are always used.
+        num_always_used = 1 + self.num_engine_reserved_blocks
+        if num_used_blocks != num_always_used:
             logger.warning(
                 "Failed to reset prefix cache because some "
                 "blocks (%d) are not freed yet",
-                num_used_blocks - 1,
+                num_used_blocks - num_always_used,
             )
             return False
 

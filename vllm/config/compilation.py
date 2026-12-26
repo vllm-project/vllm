@@ -4,6 +4,7 @@
 import bisect
 import enum
 import math
+import os
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
@@ -244,6 +245,9 @@ FI_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
         4: 64,  # 64MB
         8: 4,  # 4MB
         16: 64,  # 64MB (mnnvl multi-node)
+        # k31-gb300 TP32: mnnvl multi-node at 32 ranks (8 GB300 nodes); without it the
+        # embedding and drafter all-reduces fall back to the NCCL ring (K31_TP32_FIAR=0).
+        **({32: 64} if os.environ.get("K31_TP32_FIAR", "1") != "0" else {}),
     },
     107: {
         2: 64,  # 64MB
@@ -319,6 +323,8 @@ class PassConfig:
         """
         MiB = 1024 * 1024
         FI_SUPPORTED_WORLD_SIZES = [2, 4, 8, 16]
+        if os.environ.get("K31_TP32_FIAR", "1") != "0":
+            FI_SUPPORTED_WORLD_SIZES.append(32)  # k31-gb300 TP32 (compiled AR+norm pass)
         if world_size not in FI_SUPPORTED_WORLD_SIZES:
             return None
         max_size_mb = self.fi_allreduce_fusion_max_size_mb

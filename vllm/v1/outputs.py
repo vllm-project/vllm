@@ -359,6 +359,10 @@ class ModelRunnerOutput:
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
     aux_dropped_objects: list[str] | None = None
 
+    # K31_R2D_KFREE: requests whose KDA state moved into the R2d node
+    # regions in this step (their KDA pool blocks may be released).
+    k31_kfree_req_ids: list[str] | None = None
+
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
 

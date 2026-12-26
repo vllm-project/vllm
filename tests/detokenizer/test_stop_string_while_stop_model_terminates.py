@@ -204,3 +204,35 @@ def test_stop_string_trims_speculative_overflow(
     assert result.sampling_mask.token_ids == [[token] for token in expected_token_ids]
     assert result.routed_experts is not None
     assert result.routed_experts.ravel().tolist() == expected_token_ids
+
+
+def test_delta_releases_emitted_text_but_keeps_token_ids():
+    from tokenizers import Tokenizer, decoders, models
+    from transformers import TokenizersBackend
+
+    from vllm.sampling_params import RequestOutputKind
+
+    tok = Tokenizer(models.WordLevel({"a": 0, "火": 1}))
+    tok.decoder = decoders.Fuse()
+    processor = OutputProcessor(
+        tokenizer=TokenizersBackend(tokenizer_object=tok),
+        collect_stats=False,
+        stream_interval=2,
+    )
+    req = _make_request(stop=None, include_stop_str_in_output=False)
+    req.external_req_id = req.request_id
+    assert req.sampling_params is not None
+    req.sampling_params.output_kind = RequestOutputKind.DELTA
+    processor.add_request(req, prompt=None)
+    detok = processor.request_states[req.request_id].detokenizer
+    assert isinstance(detok, BaseIncrementalDetokenizer)
+    for ids, expected in [([0, 1], "a火"), ([1, 0], "火a")]:
+        result = processor.process_outputs(
+            [EngineCoreOutput(request_id=req.request_id, new_token_ids=ids)]
+        )
+        outputs = result.request_outputs[0].outputs
+        assert isinstance(outputs, list)
+        assert outputs[0].text == expected
+        assert outputs[0].token_ids == ids
+        assert detok.output_text == ""
+    assert detok.output_token_ids == [0, 1, 1, 0]

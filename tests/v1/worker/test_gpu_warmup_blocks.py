@@ -16,6 +16,7 @@ import torch
 
 from tests.v1.core.test_prefix_caching import make_kv_cache_manager
 from tests.v1.core.utils import create_requests, new_kv_cache_group
+from vllm.config.cache import CacheConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.platforms import current_platform
@@ -118,7 +119,7 @@ def _make_runner(
             num_lookahead_tokens=num_lookahead_tokens,
             num_scheduled_spec_tokens=num_spec_steps,
             is_mm_encoder_only=False,
-            cache_config=SimpleNamespace(enable_prefix_caching=False),
+            cache_config=CacheConfig(enable_prefix_caching=False),
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
         kv_block_zeroer=None,
@@ -795,6 +796,49 @@ def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
     prefill_lens, num_decodes = expected_step
     assert [len(r.prompt_token_ids) for r in step.scheduled_new_reqs] == prefill_lens
     assert len(step.scheduled_cached_reqs.req_ids) == num_decodes
+
+
+def test_sizing_warmup_spreads_prompts_over_admitted_requests_only(monkeypatch):
+    """The scheduler admits at most max_num_active_seqs requests into a step
+    (a DFlash draft pass lowers it to fit num_query_tokens rows per request in
+    the token budget), so the spread step must not hold more, even though
+    max_num_seqs has more request slots."""
+    runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
+    runner.model_config = SimpleNamespace(
+        get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
+    )
+    runner.max_num_reqs = 1024
+    runner.scheduler_config.max_num_active_seqs = 300
+    runner.speculative_config.max_num_new_slots_for_drafting = 0
+    measuring = False
+
+    @contextlib.contextmanager
+    def measure_sizing_step(runner):
+        nonlocal measuring
+        measuring = True
+        yield
+        measuring = False
+
+    monkeypatch.setattr(warmup, "_measure_sizing_step", measure_sizing_step)
+    measured_steps: list[SchedulerOutput] = []
+
+    def execute_model(scheduler_output) -> None:
+        if measuring:
+            measured_steps.append(scheduler_output)
+
+    warmup.run_kv_cache_sizing_warmup(
+        runner,
+        execute_model,
+        lambda grammar_output: None,
+    )
+
+    assert len(measured_steps) == 2
+    step = measured_steps[-1]
+    # Request slots, not tokens, limit the step: the prompts run alone.
+    assert not step.scheduled_cached_reqs.req_ids
+    assert [len(r.prompt_token_ids) for r in step.scheduled_new_reqs] == (
+        [MAX_MODEL_LEN - 1, 2048 - (MAX_MODEL_LEN - 1) - 298] + [1] * 298
+    )
 
 
 def test_pack_prefill_lens_fewest_prompts_matches_full_length_split():

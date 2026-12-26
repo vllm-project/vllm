@@ -491,6 +491,13 @@ class CuMemAllocator:
                 # pool.
                 # TODO: ask for help from PyTorch team to expose this method.
                 self._trim(data[0])
+                # Pools of exited contexts are never allocated from again, so
+                # also release what was freed in them while this context ran
+                # (e.g. weights dropped during post-load runtime init).
+                for pool_tag, pools in self.allocator_and_pools.items():
+                    if pool_tag not in (old_tag, "cudagraph"):
+                        for pool, _ in pools:
+                            self._trim(pool)
         finally:
             self.current_tag = old_tag
             if expandable_was_enabled:

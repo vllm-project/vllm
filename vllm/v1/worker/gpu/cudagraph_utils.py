@@ -46,10 +46,14 @@ from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.hisparse.binding import unbind_hisparse_caches
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu import k31_ab
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
+from vllm.v1.worker.gpu.drs import keep_graph as drs_keep_graph
+from vllm.v1.worker.gpu.drs import replay_or_splice as drs_replay_or_splice
+from vllm.v1.worker.gpu.drs import splicing as drs_splicing
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -463,6 +467,10 @@ class CudaGraphManager:
         kept, so `needs_capture()` still reports the work to redo.
         """
         self.graphs.clear()
+        if hasattr(self, "_stem_pair"):
+            self._stem_pair = None
+            self._moon_graph = None
+        self._owner_pair = None
         self._graphs_captured = False
         if self.breakable_cg_runner is not None:
             BreakableCUDAGraphWrapper.clear_all_graphs()
@@ -483,6 +491,25 @@ class CudaGraphManager:
 
     @torch.inference_mode()
     def capture(
+        self,
+        create_forward_fn: CreateForwardFn,
+        progress_bar_desc: str = "Capturing CUDA graphs",
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Capture CUDA graphs (then, under K31_AB, one set per A/B variant)."""
+        self._capture_stock(create_forward_fn, progress_bar_desc, stream)
+        if k31_ab.ENABLED and self._capture_mem_samples is None:
+            k31_ab.capture_variants(
+                self,
+                CUDAGraphMode.FULL,
+                lambda: self._capture_stock(
+                    create_forward_fn, f"{progress_bar_desc} [K31_AB]", stream
+                ),
+                k31_ab.is_target_manager(self),
+            )
+
+    @torch.inference_mode()
+    def _capture_stock(
         self,
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
@@ -546,7 +573,8 @@ class CudaGraphManager:
                         assert desc not in self.graphs, (
                             f"Graph already captured for {desc}"
                         )
-                        graph = torch.cuda.CUDAGraph()
+                        # K31_DRS splices FULL graphs into its composite step.
+                        graph = torch.cuda.CUDAGraph(keep_graph=drs_keep_graph())
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
@@ -626,7 +654,9 @@ class CudaGraphManager:
             num_ubatches=num_ubatches,
         )
 
-    def run_fullgraph(self, desc: BatchExecutionDescriptor):
+    def run_fullgraph(
+        self, desc: BatchExecutionDescriptor, *, input_batch: InputBatch | None = None
+    ):
         """Replay a captured FULL cudagraph."""
         assert desc.cg_mode == CUDAGraphMode.FULL, (
             f"Expected FULL mode, got {desc.cg_mode}"
@@ -639,7 +669,37 @@ class CudaGraphManager:
         # cannot see. Without this, replay could overwrite static buffers
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
-        self.graphs[desc].replay()
+        # A DRS splice builds a composite without replaying the target.
+        # Neither insert timing events nor query pending ones inside capture.
+        if k31_ab.ENABLED and not drs_splicing():
+            # K31_AB: the target manager ticks the step's arm on target sizes; every
+            # manager replays the arm's variant graph when it has one for `desc`.
+            target = k31_ab.is_target_manager(self)
+            if target:
+                if desc.num_tokens in k31_ab.TOKENS:
+                    k31_ab.tick(desc)
+                else:
+                    k31_ab.untick()
+            g = k31_ab.graph_for(self, desc)
+            drs_replay_or_splice(g if g is not None else self.graphs[desc])
+            if target:
+                k31_ab.after(desc)
+            return
+        graph = self.graphs[desc]
+        moon = getattr(self, "_moon_graph", None)
+        if (
+            moon is not None
+            and desc == moon[0]
+            and graph is moon[1]
+            and input_batch is not None
+            and input_batch.num_reqs == 2
+            and input_batch.num_tokens == 12
+            and input_batch.num_draft_tokens == 10
+            and not input_batch.has_prefill
+            and not drs_splicing()
+        ):
+            graph = moon[2]
+        drs_replay_or_splice(graph)
 
     def init_breakable_cg_runner(
         self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
@@ -739,6 +799,24 @@ class ModelCudaGraphManager(CudaGraphManager):
             model_config.supports_multimodal_inputs or model_config.enable_prompt_embeds
         )
 
+        parallel = self.vllm_config.parallel_config
+        spec = self.vllm_config.speculative_config
+        fuse_k31_outputs = (
+            self.use_aux_hidden_state_outputs
+            and self.is_first_pp_rank
+            and self.is_last_pp_rank
+            and parallel.tensor_parallel_size == 8
+            and parallel.decode_context_parallel_size == 8
+            and parallel.data_parallel_size == 1
+            and spec is not None
+            and spec.method == "dspark"
+            and spec.num_speculative_tokens == 5
+            and model_config.quantization == "mxfp4"
+            and model_config.architecture == "KimiK31ForConditionalGeneration"
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(103)
+        )
+
         def persistent_like(x: torch.Tensor) -> torch.Tensor:
             return x.new_empty((max(max_tokens, x.shape[0]), *x.shape[1:]))
 
@@ -747,6 +825,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         ) -> None:
             """Copy outputs to persistent buffers, allocating on first use."""
             num_tokens = desc.num_tokens
+            uniform_six = desc.uniform_token_count == 6
             if self.is_last_pp_rank:
                 # Last PP rank (common case). Under PP it may take no aux
                 # hidden states itself and return a bare tensor.
@@ -765,11 +844,22 @@ class ModelCudaGraphManager(CudaGraphManager):
                     return
                 if self.hidden_states is None:
                     self.hidden_states = persistent_like(hidden_states)
-                self.hidden_states[:num_tokens] = hidden_states
                 if self.use_aux_hidden_state_outputs and not self.aux_hidden_states:
                     self.aux_hidden_states = [
                         persistent_like(x) for x in aux_hidden_states
                     ]
+                if fuse_k31_outputs and uniform_six:
+                    from vllm.v1.worker.gpu.k31_output import copy_k31_outputs
+
+                    if copy_k31_outputs(
+                        num_tokens,
+                        hidden_states,
+                        aux_hidden_states,
+                        self.hidden_states,
+                        self.aux_hidden_states,
+                    ):
+                        return
+                self.hidden_states[:num_tokens] = hidden_states
                 for i, aux in enumerate(aux_hidden_states):
                     self.aux_hidden_states[i][:num_tokens] = aux
             else:
@@ -916,13 +1006,29 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        capture = super().capture
+        capture(create_forward_fn, progress_bar_desc)
+        language = getattr(model_state, "language_model", None)
+        runtime = getattr(language, "specialized_decode", None)
+        for name in ("stem_cache", "mla_owner"):
+            twins = getattr(runtime, name, None)
+            if twins is not None and not k31_ab.ENABLED:
+                twins.capture_alternates(
+                    self,
+                    CUDAGraphMode.FULL,
+                    lambda: capture(
+                        create_forward_fn, progress_bar_desc, stream=self.capture_stream
+                    ),
+                )
 
     def run_fullgraph(
-        self, desc: BatchExecutionDescriptor
+        self, desc: BatchExecutionDescriptor, *, input_batch: InputBatch | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         """Replay a captured FULL cudagraph and return hidden states."""
-        super().run_fullgraph(desc)
+        if input_batch is None:
+            super().run_fullgraph(desc)
+        else:
+            super().run_fullgraph(desc, input_batch=input_batch)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
             rows = self.intermediate_tensor_rows[desc]
@@ -1154,6 +1260,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # they share the global pool at runtime, so the overlap is not
             # double-counted.
             num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
+            num_full_graphs += getattr(manager, "_extra_stem_graph_count", 0)
             full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
             return max(measured - sum(mem_samples) + full_estimate, 0)
         finally:

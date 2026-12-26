@@ -1704,6 +1704,122 @@ def test_draft_only_bucket_does_not_set_the_group_size():
     assert len(groups) == 5
 
 
+def _kimi_k3_packed_specs(draft_kv_heads: int) -> dict[str, KVCacheLayerConfig]:
+    """Kimi-K3 shape: sparse MLA + indexer and KDA target layers with a 5-layer
+    DSpark drafter."""
+    block_size = 1024
+    specs = {}
+    for i in range(4):
+        specs[f"target.{i}.attn"] = new_mla_layer(block_size=block_size)
+        specs[f"target.{i}.indexer"] = new_indexer_mla_layer(block_size=block_size)
+    for i in range(12):
+        specs[f"target.{i}.kda"] = mamba_layer(
+            MambaSpec(
+                shapes=((3, 6144), (16, 128, 128)),
+                dtypes=(torch.bfloat16, torch.float32),
+                block_size=block_size,
+            ),
+            num_speculative_blocks=0,
+        )
+    draft = new_kv_cache_spec(
+        block_size=block_size, num_kv_heads=draft_kv_heads, head_size=128
+    )
+    for i in range(5):
+        specs[f"draft.{i}.attn"] = replace(
+            DFlashSlidingWindowManager.layer_config(
+                draft,
+                sliding_window=128,
+                num_speculative_tokens=3,
+                num_lookahead_tokens=3,
+            ),
+            is_draft=True,
+        )
+    return specs
+
+
+def _nixl_kv_transfer_config(
+    transfer_mode: str, connector: str = "NixlConnector", **extra_config
+) -> KVTransferConfig:
+    """NIXL inside MultiConnector, as the Kimi-K3.1 P/D recipes set it."""
+    return KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": connector,
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "transfer_mode": transfer_mode,
+                        **extra_config,
+                    },
+                },
+                {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "split_by",
+    ["pipeline_parallel", "NixlConnector", "NixlPushConnector", "producer_stages"],
+)
+@pytest.mark.parametrize("draft_kv_heads", [1, 8])
+def test_packed_windowed_draft_takes_one_group_per_layer(draft_kv_heads, split_by):
+    """Under pipeline parallelism, in NIXL push mode (whose PP prefill pairs
+    each layer's group with a decode peer without stages), or on a decode that
+    pulls from a PP prefill, each draft layer gets its own group in the
+    block-outermost layout whatever its page size, so the drafter does not set
+    the block of every group (one 5-layer group would make it 5 draft pages
+    wide)."""
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=8192))
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    if split_by == "pipeline_parallel":
+        vllm_config.parallel_config.pipeline_parallel_size = 2
+    elif split_by == "producer_stages":
+        vllm_config.kv_transfer_config = _nixl_kv_transfer_config(
+            "pull", producer_pipeline_parallel=True
+        )
+    else:
+        vllm_config.kv_transfer_config = _nixl_kv_transfer_config("push", split_by)
+    specs = _kimi_k3_packed_specs(draft_kv_heads)
+
+    groups = kv_cache_planning.get_kv_cache_groups(vllm_config, specs)
+
+    draft_groups = [g for g in groups if g.manager_cls is DFlashSlidingWindowManager]
+    assert [g.layer_names for g in draft_groups] == [
+        [f"draft.{i}.attn"] for i in range(5)
+    ]
+    kv_cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        vllm_config, groups, num_blocks=1
+    )
+    (block_stride,) = {t.block_stride for t in kv_cache_config.kv_cache_tensors}
+    # Each draft page is smaller than the target's MLA + indexer group.
+    assert block_stride == max(
+        g.page_size_bytes for g in groups if g not in draft_groups
+    )
+
+
+@pytest.mark.parametrize("kv_transfer", [None, "pull"])
+def test_packed_windowed_draft_shares_a_group_without_stages(kv_transfer):
+    """Without pipeline stages (and outside NIXL push mode) the draft's window
+    layers keep the groups the layer pattern gives, here one: each extra group
+    would hold its own blocks for every cached token."""
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=8192))
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    if kv_transfer is not None:
+        vllm_config.kv_transfer_config = _nixl_kv_transfer_config(kv_transfer)
+    specs = _kimi_k3_packed_specs(draft_kv_heads=1)
+
+    groups = kv_cache_planning.get_kv_cache_groups(vllm_config, specs)
+
+    draft_groups = [g for g in groups if g.manager_cls is DFlashSlidingWindowManager]
+    assert [g.layer_names for g in draft_groups] == [
+        [f"draft.{i}.attn" for i in range(5)]
+    ]
+    assert sum(len(g.layer_names) for g in groups) == len(specs)
+
+
 def test_full_attention_draft_only_bucket_still_sets_the_group_size():
     """A draft-only full-attention bucket (here split off by its DCP layout) is
     unbounded, so it still sizes the groups instead of being padded per token."""

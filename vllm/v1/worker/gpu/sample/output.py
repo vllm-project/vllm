@@ -22,6 +22,7 @@ class SamplerOutput:
     num_sampled: torch.Tensor
     num_rejected: torch.Tensor
     sampling_mask_tensors: SamplingMaskTensors | None = None
+    draft_counts: torch.Tensor | None = None
 
 
 @triton.jit

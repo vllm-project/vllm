@@ -882,6 +882,35 @@ def test_connector_names():
     ]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "connector_name", ["NixlConnector", "NixlPullConnector", "NixlPushConnector"]
+)
+def test_nixl_connector_push_mode_alias(nested, connector_name):
+    # `NixlConnector` with transfer_mode push is the push connector (Dynamo spelling).
+    nixl = {
+        "kv_connector": "NixlConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"transfer_mode": "push"},
+    }
+    if nested:
+        config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    nixl,
+                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+                ]
+            },
+        )
+    else:
+        config = KVTransferConfig(**nixl)
+    assert config.has_connector(connector_name) == (
+        connector_name == "NixlPushConnector"
+    )
+
+
 @pytest.mark.parametrize("explicit_interleave", [None, 1, 8, 3, 32])
 def test_pd_dcp_interleave_size_respects_explicit_settings(
     caplog, disable_log_dedup, nixl_kv_transfer_config, explicit_interleave
@@ -3263,6 +3292,23 @@ def test_nnodes_within_dp_rejects_uneven_internal_lb(nnodes):
 
     with pytest.raises(ValueError, match="Invalid data parallel configuration"):
         _ = parallel_config.nnodes_within_dp
+
+
+def test_local_gpu_index_when_local_replicas_span_nodes():
+    """Each node holds one PP stage of every local replica, so the worker of
+    local replica d sits on GPU d rather than d * world_size."""
+    parallel_config = ParallelConfig(
+        pipeline_parallel_size=2,
+        data_parallel_size=8,
+        data_parallel_size_local=8,
+        distributed_executor_backend="mp",
+        nnodes=2,
+        node_rank=1,
+    )
+
+    assert parallel_config.nnodes_within_dp == 2
+    gpus = [parallel_config.get_local_gpu_index(0, d) for d in range(8)]
+    assert gpus == list(range(8))
 
 
 def test_draft_model_enables_async_scheduling_by_default():

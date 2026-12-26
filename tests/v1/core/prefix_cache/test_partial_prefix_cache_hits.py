@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import (
+    BlockHashListWithBlockSize,
     KVCacheBlockCopy,
     get_block_hash,
     get_group_id,
@@ -26,6 +27,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     MambaManager,
     SlidingWindowManager,
 )
@@ -1198,6 +1200,47 @@ def test_boundary_state_offloads_returns_cow_target():
     manager.free(req0)
 
 
+@pytest.mark.parametrize("num_prompt_tokens", [5, 7])
+def test_same_step_grown_chunk_unkeys_its_first_end(num_prompt_tokens):
+    """The scheduler's leftover-budget fill grows a chunk past the prompt
+    boundary its first allocation keyed in the same step: a full block at 5
+    tokens, a partial tail at 7. Forward never writes that state into the
+    keyed block, so the grown chunk's checkpoint is the only block and hand-off
+    for the boundary."""
+    hash_block_size = 2
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=hash_block_size,
+        full_block_size=hash_block_size,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=hash_block_size,
+    )
+    prompt = [i // hash_block_size for i in range(num_prompt_tokens)]
+    req0 = make_request("0", prompt, hash_block_size, sha256)
+    computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
+    assert manager.allocate_slots(req0, 2, num_computed, computed_blocks) is not None
+    req0.num_computed_tokens = 2
+    manager.new_step_starts()
+
+    boundary = num_prompt_tokens - 1
+    assert manager.allocate_slots(req0, boundary - 2) is not None
+    boundary_hash = req0.block_hashes[boundary // hash_block_size - 1]
+    [keyed] = manager.block_pool.get_cached_block(boundary_hash, [1])
+    # Same step (num_computed_tokens unchanged): grow to the prompt end.
+    assert manager.allocate_slots(req0, num_prompt_tokens - 2) is not None
+
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert all(c.src_block_id != keyed.block_id for c in copies)
+    [(group_id, block_id, num_tokens)] = drain_boundary_state_offloads(manager)["0"]
+    assert (group_id, num_tokens) == (1, boundary)
+    assert block_id != keyed.block_id and keyed.block_hash is None
+    [cached] = manager.block_pool.get_cached_block(boundary_hash, [1])
+    assert cached.block_id == block_id
+
+    manager.block_pool.free_blocks(retained)
+    manager.free(req0)
+
+
 def test_finished_partial_tail_uses_table_source_once():
     """A finish without another allocation hands off the unchanged table block."""
     hash_block_size = 2
@@ -2269,6 +2312,137 @@ def test_hybrid_sliding_window_group_disables_partial_hash_hits():
     assert len(computed_blocks.blocks[0]) * hash_block_size == num_computed
 
 
+def test_hybrid_dflash_drafter_group_keeps_partial_hash_hits():
+    """A DFlash/DSpark drafter window keeps hybrid hits fine-grained. A hit
+    below the drafter's window needs no drafter KV: the block it ends in is
+    allocated, not copied, and stays out of the prefix cache."""
+    hash_block_size = 2
+    block_size = 2 * hash_block_size
+    drafter_group = 2
+
+    def attention_spec():
+        return AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["full"], attention_spec()),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=block_size, shapes=(1, 1), dtypes=(torch.float32,)
+                ),
+                MambaManager.config(enable_prefix_caching=True),
+            ),
+            new_kv_cache_group(
+                ["drafter"],
+                DFlashSlidingWindowManager.layer_config(
+                    attention_spec(), sliding_window=2, num_speculative_tokens=1
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+    )
+    assert manager.coordinator.enable_partial_hash_hits
+
+    req0 = make_request("0", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
+    computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
+    assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    manager.free(req0)
+    manager.new_step_starts()
+
+    # The first draft of the 8-token request reads only token 7.
+    req1 = make_request("1", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
+    computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
+    assert num_computed == 6
+    assert [b.is_null for b in computed_blocks.blocks[drafter_group]] == [True]
+
+    new_blocks = manager.allocate_slots(req1, 2, num_computed, computed_blocks)
+    assert new_blocks is not None
+    drafter_block_id = manager.get_blocks("1").get_block_ids()[drafter_group][1]
+    assert drafter_block_id != 0
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert all(copy.dst_block_id != drafter_block_id for copy in copies)
+    manager.block_pool.free_blocks(retained)
+
+    # Token 7 fills block 1: full attention caches it, the drafter does not.
+    full_block_hash = BlockHashListWithBlockSize(
+        req1.block_hashes, hash_block_size, block_size
+    )[1]
+    assert manager.block_pool.get_cached_block(full_block_hash, [0]) is not None
+    assert manager.block_pool.get_cached_block(full_block_hash, [drafter_group]) is None
+
+
+def test_hybrid_dflash_next_turn_shorter_than_the_window_hits_the_prompt_tail():
+    """A next turn that adds fewer tokens than the drafter window still hits
+    the previous prompt's end, where Mamba keeps its state: the drafter copies
+    the block holding its prompt-tail entry."""
+    hash_block_size = 2
+    block_size = 2 * hash_block_size
+    drafter_group = 2
+
+    def attention_spec():
+        return AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["full"], attention_spec()),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=block_size, shapes=(1, 1), dtypes=(torch.float32,)
+                ),
+                MambaManager.config(enable_prefix_caching=True),
+            ),
+            new_kv_cache_group(
+                ["drafter"],
+                DFlashSlidingWindowManager.layer_config(
+                    attention_spec(), sliding_window=6, num_speculative_tokens=1
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+    )
+
+    req0 = make_request("0", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
+    computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
+    assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    drafter_tail_id = manager.get_blocks("0").get_block_ids()[drafter_group][1]
+    manager.free(req0)
+    manager.new_step_starts()
+
+    # The first draft of the 8-token request reads tokens 3..7, below 6.
+    req1 = make_request("1", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
+    computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
+    assert num_computed == 6
+    assert computed_blocks.blocks[drafter_group][-1].block_id == drafter_tail_id
+
+    assert manager.allocate_slots(req1, 2, num_computed, computed_blocks) is not None
+    copy_id = manager.get_blocks("1").get_block_ids()[drafter_group][1]
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert (
+        KVCacheBlockCopy(src_block_id=drafter_tail_id, dst_block_id=copy_id) in copies
+    )
+    manager.block_pool.free_blocks(retained)
+
+
 @pytest.mark.parametrize("with_sliding_window", [False, True])
 def test_resolved_cache_hit_alignment_matches_coordinator(with_sliding_window):
     """Workers place Mamba checkpoints on the engine-resolved alignment, so it
@@ -3294,3 +3468,210 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
     assert set(ckpts[1]) == {peer.request_id}
     manager.block_pool.free_blocks(retained)
     manager.free(peer)
+
+
+def _fa_mamba_dflash_manager(sliding_window: int = 16):
+    """Full attention (block 8) + Mamba (block 8, prefix caching) + a DFlash
+    drafter sliding-window group (block 4), hashed at 2 tokens: the K3.1
+    hybrid decode layout (MLA + KDA + DSpark SWA groups, prefix-match unit
+    below the block) in miniature."""
+    hash_block_size = 2
+    kv_cache_config = KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=8, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaSpec(block_size=8, shapes=(1, 1), dtypes=(torch.float32,)),
+                MambaManager.config(enable_prefix_caching=True),
+            ),
+            new_kv_cache_group(
+                ["draft"],
+                DFlashSlidingWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+                    ),
+                    sliding_window=sliding_window,
+                    num_speculative_tokens=2,
+                ),
+            ),
+        ],
+    )
+    return make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+    )
+
+
+def test_partial_tail_truncation_keeps_lagging_dflash_group():
+    """P50 (k31-gb300-ht): a connector lookup whose full-attention hit ends
+    inside a block (at the previous turn's prompt-tail entry), with a DFlash
+    drafter group lagging below the block-aligned endpoint because cache
+    pressure evicted its window blocks while the full-attention blocks
+    survived. The scheduler truncates to the aligned endpoint when a longer
+    remote hit exists; the lagging drafter group must keep only what it holds
+    (the load pulls the rest) instead of tripping the full-coverage assert."""
+    manager = _fa_mamba_dflash_manager()
+    producer = make_request("producer", list(range(46)), 2, sha256)
+    blocks, num_computed, _ = manager.get_computed_blocks(producer)
+    assert (
+        manager.allocate_slots(
+            producer, 46, num_computed, blocks, full_sequence_must_fit=True
+        )
+        is not None
+    )
+    draft_ids = [b.block_id for b in manager.coordinator.get_blocks("producer")[2]]
+    manager.free(producer)
+    manager.new_step_starts()
+    # Cache pressure: the drafter blocks holding tokens 32..39 are evicted.
+    manager.block_pool.evict_blocks({draft_ids[8], draft_ids[9]})
+
+    consumer = make_request(
+        "consumer", list(range(46)) + [1000, 1001], 2, sha256
+    )
+    blocks, num_local, _, diverged = manager.get_computed_blocks_for_connector(
+        consumer
+    )
+    fa_blocks, _, draft_blocks = blocks.blocks
+    aligned = num_local - num_local % 8
+    assert num_local % 8 != 0, num_local
+    assert diverged
+    # The drafter group lags below the aligned endpoint.
+    assert len(draft_blocks) < aligned // 4, (num_local, len(draft_blocks))
+
+    truncated = manager.truncate_computed_blocks(blocks, aligned)
+    t_fa, _, t_draft = truncated.blocks
+    assert len(t_fa) == aligned // 8
+    assert [b.block_id for b in t_draft] == [b.block_id for b in draft_blocks]
+    # Pure view.
+    assert len(blocks.blocks[0]) == len(fa_blocks)
+
+    # The scheduler's async-load allocation then backs the drafter tail with
+    # fresh (unhashed) blocks for the load to fill.
+    num_external = 47 - aligned
+    new_blocks = manager.allocate_slots(
+        consumer,
+        0,
+        num_new_computed_tokens=aligned,
+        new_computed_blocks=truncated,
+        num_external_computed_tokens=num_external,
+        delay_cache_blocks=True,
+    )
+    assert new_blocks is not None
+    draft_held = manager.coordinator.get_blocks("consumer")[2]
+    assert len(draft_held) == -(-47 // 4)
+    assert all(
+        b.is_null or b.block_hash is None for b in draft_held[len(draft_blocks) :]
+    )
+
+
+def test_truncate_still_requires_full_attention_coverage():
+    """Only full attention is downward-closed: a short full-attention group
+    is still an accounting error."""
+    manager = _fa_mamba_dflash_manager()
+    producer = make_request("producer", list(range(24)), 2, sha256)
+    blocks, num_computed, _ = manager.get_computed_blocks(producer)
+    assert manager.allocate_slots(producer, 24, num_computed, blocks) is not None
+    manager.free(producer)
+    manager.new_step_starts()
+    consumer = make_request("consumer", list(range(24)) + [999], 2, sha256)
+    blocks, num_local, _ = manager.get_computed_blocks(consumer)
+    assert num_local >= 16
+    fa, mamba, draft = (list(g) for g in blocks.blocks)
+    short_fa = manager.create_kv_cache_blocks((fa[:1], mamba, draft))
+    with pytest.raises(AssertionError):
+        manager.truncate_computed_blocks(short_fa, 16)
+    short_draft = manager.create_kv_cache_blocks((fa, mamba, draft[:1]))
+    t = manager.truncate_computed_blocks(short_draft, 16)
+    assert [len(g) for g in t.blocks][0] == 2
+    assert len(t.blocks[2]) == min(1, len(draft))
+
+
+def test_lagging_group_partial_tail_trimmed_to_full_blocks():
+    """A lagging non-Mamba group's sub-block tail block (a DFlash prompt-tail
+    entry) is dropped, since copy-on-write keys on the request-level endpoint;
+    groups at the full-attention hit and Mamba groups are untouched."""
+    manager = _fa_mamba_dflash_manager()
+    pool = manager.block_pool
+    blocks = pool.get_new_blocks(20)
+    fa, mamba, draft = blocks[:6], blocks[6:8], blocks[8:20]
+    out = manager._trim_lagging_partial_tails((fa, mamba, draft), (46, 40, 42), 46)
+    assert len(out[0]) == 6  # at the FA hit: untouched (CoW handles it)
+    assert len(out[1]) == 2  # Mamba: untouched
+    assert len(out[2]) == 42 // 4  # 10 full blocks; tail block 10 dropped
+    out = manager._trim_lagging_partial_tails((fa, mamba, draft[:11]), (46, 40, 44), 46)
+    assert len(out[2]) == 11  # block-aligned lag: nothing to trim
+
+
+@pytest.mark.parametrize(
+    "num_prompt_tokens,first_end,grown_end",
+    [
+        # The first end is the prompt's reusable boundary: a full block, then a
+        # partial tail.
+        (5, 4, 5),
+        (7, 6, 7),
+        # The first end's block is neither the checkpoint nor the running block
+        # of the grown chunk, mid-prompt and at the prompt end.
+        (21, 8, 16),
+        (17, 8, 17),
+    ],
+)
+def test_same_step_grown_chunk_keys_only_written_states(
+    num_prompt_tokens, first_end, grown_end
+):
+    """The scheduler's leftover-budget fill grows a chunk past the end its first
+    allocation keyed in the same step. Forward writes the checkpoint and the
+    running state of the grown chunk only, so nothing else may stay keyed,
+    copied or handed to the connector."""
+    hash_block_size, mamba_block_size, start = 2, 4, 2
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=hash_block_size,
+        full_block_size=hash_block_size,
+        mamba_block_size=mamba_block_size,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=hash_block_size,
+    )
+    prompt = [i // hash_block_size for i in range(num_prompt_tokens)]
+    req0 = make_request("0", prompt, hash_block_size, sha256)
+    computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
+    assert manager.allocate_slots(req0, start, num_computed, computed_blocks)
+    req0.num_computed_tokens = start
+    manager.new_step_starts()
+    drain_boundary_state_offloads(manager)
+
+    assert manager.allocate_slots(req0, first_end - start) is not None
+    # Same step (num_computed_tokens unchanged).
+    assert manager.allocate_slots(req0, grown_end - start) is not None
+
+    ckpts, ckpt_blocks = manager.take_mamba_prefill_checkpoints()
+    blocks = manager.get_blocks("0").blocks[1]
+    checkpoints = {
+        (block_id, start + offset) for offset, block_id in ckpts.get(1, {}).values()
+    }
+    written = checkpoints | {(blocks[-1].block_id, grown_end)}
+    keyed = {
+        (block.block_id, block.block_hash_num_tokens)
+        for block in manager.block_pool.blocks
+        if (block.block_hash_num_tokens or 0) > start
+        and block.block_hash is not None
+        and get_group_id(block.block_hash) == 1
+    }
+    assert keyed and keyed <= written
+    if grown_end == num_prompt_tokens:
+        assert checkpoints <= keyed
+    offloads = drain_boundary_state_offloads(manager)["0"]
+    assert {(block_id, num_tokens) for _, block_id, num_tokens in offloads} == keyed
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert not {c.src_block_id for c in copies} & {b for b, _ in written}
+
+    manager.block_pool.free_blocks(retained + ckpt_blocks)
+    manager.free(req0)

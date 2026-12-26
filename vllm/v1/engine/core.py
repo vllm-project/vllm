@@ -1387,6 +1387,8 @@ class EngineCoreProc(EngineCore):
     """ZMQ-wrapper for running EngineCore in background process."""
 
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
+    # K31_ACCEPT_SWITCH (k31_accept_switch.py); None = off.
+    _k31_accept_switch = None
     addresses: EngineZmqAddresses
     # Whether _report_idle() last reported the engine as idle.
     _reported_idle = False
@@ -1530,6 +1532,12 @@ class EngineCoreProc(EngineCore):
                 self.output_queue.put_nowait(
                     (0, EngineCoreOutputs(scheduler_stats=stats))
                 )
+
+            # K31_ACCEPT_SWITCH=<file> (default off): runtime synthetic <-> real
+            # verification flip, driven by a watched file (measurement only).
+            from vllm.v1.engine.k31_accept_switch import AcceptSwitch
+
+            self._k31_accept_switch = AcceptSwitch.create(self)
 
             # Completes once the drain does, which for DP happens in the busy loop.
             if vllm_config.model_config.checkpoint_prepare_on_startup and (
@@ -1921,6 +1929,10 @@ class EngineCoreProc(EngineCore):
 
         waited = False
         while not self.has_work() and self.is_running():
+            # Between steps, idle: apply a pending K31_ACCEPT_SWITCH flip (its
+            # watcher posts WAKEUP to unblock the get below).
+            if self._k31_accept_switch is not None:
+                self._k31_accept_switch.poll()
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
             self._report_idle(True)
@@ -1951,6 +1963,10 @@ class EngineCoreProc(EngineCore):
 
         if self._reported_idle and self.has_work():
             self._report_idle(False)
+
+        # Between steps (DP dummy waves keep has_work() true while idle).
+        if self._k31_accept_switch is not None:
+            self._k31_accept_switch.poll()
 
     def _report_idle(self, idle: bool) -> None:
         """Send stat loggers the scheduler stats when the engine stops or

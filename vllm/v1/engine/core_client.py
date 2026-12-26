@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import queue
 import sys
+import time
 import uuid
 import weakref
 from abc import ABC, abstractmethod
@@ -32,6 +33,7 @@ from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer
+from vllm.sampling_params import SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
 from vllm.utils.async_utils import in_loop
@@ -59,6 +61,8 @@ from vllm.v1.engine import (
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.engine.k31_dp_lb import K31DpLb
+from vllm.v1.engine.k31_dp_lb import env_enabled as k31_dp_lb_env_enabled
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
 from vllm.v1.engine.utils import (
     CoreEngineActorManager,
@@ -83,6 +87,50 @@ AnyFuture: TypeAlias = asyncio.Future[Any] | Future[Any]
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 EngineIdentity = bytes
+
+
+def _k31_routes(request: EngineCoreRequest) -> bool:
+    """K31 DPLB / D-GATE route generation requests; not pooling requests or
+    pre-aborted KV-transfer notifications (`abort_immediately`)."""
+    return request.pooling_params is None and not request.abort_immediately
+
+
+def _k31_prompt_len(request: EngineCoreRequest) -> int:
+    """The only request input of the K31 admission policies (length-blind)."""
+    ids = request.prompt_token_ids
+    return len(ids) if ids is not None else 0
+
+
+def _k31_remote_prefill_release(
+    request: EngineCoreRequest,
+) -> EngineCoreRequest | None:
+    """Pre-aborted twin of a D request dropped at the K31 D-GATE whose prefill
+    ran remotely (``do_remote_prefill``), or None. Same shape as
+    `AsyncLLM.notify_kv_transfer_request_rejected`: the engine adds and aborts
+    it at once, so the KV connector's `request_finished` frees P's blocks
+    (push: an empty recv whose notif lets P release them)."""
+    params = request.sampling_params
+    extra = params.extra_args if params is not None else None
+    kv_params = extra.get("kv_transfer_params") if extra else None
+    if not isinstance(kv_params, dict) or not kv_params.get("do_remote_prefill"):
+        return None
+    return EngineCoreRequest(
+        request_id=request.request_id,
+        prompt_token_ids=[0],
+        mm_features=None,
+        sampling_params=SamplingParams(
+            max_tokens=1,
+            extra_args={"kv_transfer_params": dict(kv_params)},
+            watermarking=False,
+        ),
+        pooling_params=None,
+        arrival_time=time.time(),
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        external_req_id=request.external_req_id,
+        abort_immediately=True,
+    )
 
 
 def _with_packed_prompt(request: EngineCoreRequest) -> EngineCoreRequest:
@@ -830,6 +878,9 @@ class MPClient(EngineCoreClient):
                 identity, payload = sync_input_socket.recv_multipart()
                 identities.remove(identity)
                 self._apply_ready_response(payload)
+                # K31 DPLB (DPLBAsyncMPClient opt-in): per-engine pool sizes.
+                if (k31_ready := getattr(self, "_k31_ready", None)) is not None:
+                    k31_ready[identity] = payload
 
             self.core_engine: EngineIdentity = self.core_engines[0]
             self.utility_results: dict[int, AnyFuture] = {}
@@ -1870,6 +1921,15 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # Exact per-engine count of this client's unfinished requests.
         self.engine_inflight: Counter[EngineIdentity] = Counter()
 
+        # K31 DPLB3 / D-GATE (opt-in, k31_dp_lb.py): ready payloads per engine.
+        self._k31: K31DpLb | None = None
+        self._k31_ready: dict[bytes, bytes] | None = (
+            {}
+            if k31_dp_lb_env_enabled()
+            and not vllm_config.parallel_config.enable_elastic_ep
+            else None
+        )
+
         super().__init__(
             vllm_config,
             executor_class,
@@ -1887,6 +1947,29 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             len(self.core_engines) * self.client_index
         ) // client_count
 
+        if self._k31_ready is not None:
+            pools = []
+            for engine in self.core_engines:
+                payload = self._k31_ready.get(engine)
+                ready = (
+                    msgspec.msgpack.decode(payload, type=EngineCoreReadyResponse)
+                    if payload
+                    else None
+                )
+                pools.append(
+                    (ready.num_gpu_blocks, ready.block_size) if ready else (0, 0)
+                )
+            self._k31_ready = None
+            self._k31 = K31DpLb.from_env(pools)
+            self._k31_rank_index = {
+                rank: i for i, rank in enumerate(self.engine_ranks_managed)
+            }
+            if self._k31 is not None and not collect_stats:
+                logger.warning(
+                    "k31 DPLB / D-GATE: stats collection is off, so engine KV "
+                    "snapshots never arrive; routing sees request counts only"
+                )
+
     def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
         if request.resumable:
             self.streaming_reqs.add(request.request_id)
@@ -1897,6 +1980,18 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         if (engine := self.reqs_in_flight.get(request.request_id)) is not None:
             # This is for streaming-input session affinity.
             return engine
+
+        if (k31 := self._k31) is not None and _k31_routes(request):
+            # K31 DPLB3 / D-GATE: length-blind (prompt token count only).
+            eng_index = k31.admit(
+                request.request_id,
+                _k31_prompt_len(request),
+                pinned=request.data_parallel_rank,
+            )
+            chosen_engine = self.core_engines[eng_index]
+            self.reqs_in_flight[request.request_id] = chosen_engine
+            self.engine_inflight[chosen_engine] += 1
+            return chosen_engine
 
         # Engines are in rank order.
         if (eng_index := request.data_parallel_rank) is None and (
@@ -1977,6 +2072,45 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             for req_id in outputs.finished_requests:
                 if (engine := self.reqs_in_flight.pop(req_id, None)) is not None:
                     self.engine_inflight[engine] -= 1
+        if (k31 := self._k31) is not None:
+            # Same order as the Rust frontend: outputs, finishes, snapshot.
+            index = self._k31_rank_index.get(outputs.engine_index)
+            if index is not None and outputs.outputs and k31.wants_outputs(index):
+                for out in outputs.outputs:
+                    if out.finish_reason is None:
+                        k31.on_output(index, out.request_id)
+            for req_id in outputs.finished_requests or ():
+                k31.remove(req_id)
+            if index is not None and outputs.scheduler_stats is not None:
+                k31.apply_stats(index, outputs.scheduler_stats)
+            k31.wake()
+
+    async def add_request_async(self, request: EngineCoreRequest) -> None:
+        # K31 D-GATE: wait (FIFO) for KV room under the reserve before routing.
+        if (
+            (k31 := self._k31) is not None
+            and k31.gate is not None
+            and request.data_parallel_rank is None
+            and request.request_id not in self.reqs_in_flight
+            and _k31_routes(request)
+        ):
+            self._ensure_output_queue_task()
+            if not await k31.wait_gate(request.request_id, _k31_prompt_len(request)):
+                # Aborted while waiting: the output processor already
+                # finished it and no engine saw it. If P holds (or is
+                # pushing) its prefill blocks, run the connector's release
+                # path now, as the stock pre-admission rejection does
+                # (AsyncLLM.notify_kv_transfer_request_rejected), instead of
+                # leaving them to P's KV lease.
+                if (release := _k31_remote_prefill_release(request)) is not None:
+                    await super().add_request_async(release)
+                return
+            try:
+                await super().add_request_async(request)
+            finally:
+                k31.released_done(request.request_id)
+            return
+        await super().add_request_async(request)
 
     @staticmethod
     async def eep_process_engine_core_notification(
@@ -2028,6 +2162,12 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         if not request_ids or self.resources.engine_dead:
             return
+
+        if (k31 := self._k31) is not None and k31.gate is not None:
+            # Requests still waiting at the D-GATE are dropped there.
+            request_ids = [r for r in request_ids if not k31.cancel(r)]
+            if not request_ids:
+                return
 
         if (
             len(request_ids) == 1

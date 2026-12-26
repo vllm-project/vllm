@@ -1314,7 +1314,7 @@ class SimpleCPUOffloadScheduler:
         """Find retained checkpoints and prompt tails missing from CPU.
 
         For positionally stable attention groups, mirrors
-        `FullAttentionManager._cache_partial_tail_block`: attention block
+        `SingleTypeKVCacheManager._cache_prompt_tail_block`: attention block
         tables are append-only, so the final prompt hash boundary is located
         positionally (`tail_idx`), and boundaries on a physical block edge are
         already covered by the positional scan. Behind the eager cursor, only

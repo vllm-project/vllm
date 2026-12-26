@@ -158,6 +158,7 @@ from .gpu.cudagraph_utils import has_compiled_submodule
 from .gpu.warmup import (
     preserve_serving_state,
     run_kv_cache_sizing_warmup,
+    run_np1_warmup,
     warmup_kernels,
 )
 from .utils import request_memory
@@ -447,6 +448,13 @@ class Worker(WorkerBase):
         return {prefix + name: digest for name, digest in digests.items()}
 
     def reset_weights(self) -> None:
+        state = getattr(self.model_runner, "model_state", None)
+        language = getattr(state, "language_model", None)
+        runtime = getattr(language, "specialized_decode", None)
+        if getattr(runtime, "stem_cache", None) is not None:
+            if self.model_runner.execute_model_state is not None:
+                raise RuntimeError("Cannot reset weights between forward and sampling")
+            runtime.stem_cache.invalidate()
         zero_weights(self.model_runner.get_model())
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
@@ -843,6 +851,12 @@ class Worker(WorkerBase):
 
         """
         maybe_apply_startup_plan(self)
+        # prims_ts precompile helpers hold a CUDA context on this GPU while they
+        # run: let them finish before the memory profile so they are not counted
+        # as this worker's non-torch memory.
+        from vllm.v1.attention.backends.mla import prims_ts_jit
+
+        prims_ts_jit.wait_precompile()
 
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for
@@ -1367,6 +1381,14 @@ class Worker(WorkerBase):
                 self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
             del sample_hidden_states
 
+        if getattr(self.model_runner, "_drs", None) is not None:
+            # K31_DRS: capture the served composite before the first request.
+            from vllm.v1.worker.gpu.drs import run_drs_warmup
+
+            run_drs_warmup(self)
+        elif getattr(self.model_runner, "_np1", None) is not None:
+            run_np1_warmup(self)
+
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(
@@ -1458,6 +1480,43 @@ class Worker(WorkerBase):
 
     def reset_encoder_cache(self) -> None:
         self.model_runner.reset_encoder_cache()
+
+    def k31_set_accept_mode(
+        self,
+        mode: str,
+        rates: list[float] | None = None,
+        real_method: str | None = None,
+    ) -> dict:
+        """K31_ACCEPT_SWITCH worker side (vllm/v1/engine/k31_accept_switch.py).
+
+        Called by the engine core between steps on an idle engine. Flips the
+        rejection sampler's verifier and drops K31_DRS composites (they captured
+        the sampler's launches with the old verifier baked in). Never raises:
+        the engine core reads the result."""
+        runner = self.model_runner
+        rs = getattr(runner, "rejection_sampler", None)
+        if rs is None or not hasattr(rs, "set_accept_mode"):
+            return {"ok": False, "skip": "no rejection sampler on this worker"}
+        try:
+            torch.accelerator.synchronize()
+            out = rs.set_accept_mode(mode, rates, real_method)
+        except Exception as e:  # reported back to the engine core
+            return {"ok": False, "error": repr(e)}
+        drs = getattr(runner, "_drs", None)
+        dropped = 0
+        if drs is not None:
+            dropped = len(drs.cache)
+            drs.cache.clear()
+            # The dropped graphs release drs.pool (use_count -> 0) while some of its
+            # blocks can outlive them (step outputs still referenced): the next
+            # capture_begin on the same pool id then asserts "use_count > 0" and
+            # DRS turns off for the rest of the server. Recapture into a fresh pool.
+            drs.pool = None
+            drs.failed.clear()
+            drs.req_mode.clear()
+        out.update(ok=True, drs_dropped=dropped)
+        logger.info("K31_ACCEPT_SWITCH worker: %s", out)
+        return out
 
     def get_model(self) -> nn.Module:
         return self.model_runner.get_model()

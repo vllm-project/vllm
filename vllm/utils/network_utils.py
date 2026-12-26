@@ -19,7 +19,6 @@ from uuid import uuid4
 import psutil
 import zmq
 import zmq.asyncio
-from urllib3.util import parse_url
 
 import vllm.envs as envs
 from vllm.logger import init_logger
@@ -246,20 +245,13 @@ def find_process_using_port(port: int) -> psutil.Process | None:
 
 def split_zmq_path(path: str) -> tuple[str, str, str]:
     """Split a zmq path into its parts."""
-    parsed = parse_url(path)
+    parsed = urlsplit(path)
     if not parsed.scheme:
         raise ValueError(f"Invalid zmq path: {path}")
 
     scheme = parsed.scheme
     host = parsed.hostname or ""
     port = "" if parsed.port is None else str(parsed.port)
-    if scheme == "tcp" and not port and urlsplit(path).port == 0:
-        # urllib3 < 2 parses port 0 (used by the tcp://host:0 placeholders)
-        # as no port. urlsplit reads the port from the authority, so a ":0"
-        # in the path stays part of the path.
-        port = "0"
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]  # Remove brackets for IPv6 address
 
     if scheme == "tcp" and not all((host, port)):
         # The host and port fields are required for tcp

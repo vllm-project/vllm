@@ -49,6 +49,16 @@ pub enum ListenerAddr {
     Unix(tokio::net::unix::SocketAddr),
 }
 
+/// Accept-queue length requested for inherited listeners (`VLLM_RS_LISTEN_BACKLOG`, default 65535;
+/// the kernel clamps it to `net.core.somaxconn`).
+fn listen_backlog() -> i32 {
+    std::env::var("VLLM_RS_LISTEN_BACKLOG")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(65535)
+}
+
 impl Listener {
     /// Bind or adopt the `role` listener described by the frontend
     /// configuration.
@@ -87,7 +97,13 @@ impl Listener {
         // The Python supervisor pre-binds the socket to reserve the endpoint early, but
         // Rust is responsible for transitioning inherited stream sockets into
         // the listening state before accepting connections.
-        socket.listen(libc::SOMAXCONN)?;
+        //
+        // Backlog: libc::SOMAXCONN (4096) caps the accept queue below what P/D proxies open in a
+        // warmup burst (k31mt A6 12-11: ~1.9k simultaneous decode-hop connects with one TCP
+        // connection per request; the D head logged TcpExtListenOverflows and two connects were
+        // refused -> 502 -> client abort). Default to a large backlog (the kernel clamps it to
+        // net.core.somaxconn, 16384 on GB300 nodes); VLLM_RS_LISTEN_BACKLOG overrides it.
+        socket.listen(listen_backlog())?;
         socket.set_nonblocking(true)?;
 
         if socket.local_addr()?.is_unix() {

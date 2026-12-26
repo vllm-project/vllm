@@ -350,6 +350,15 @@ class SchedulerOutput:
     # KV blocks the workers checksum this step, when KV checksums are enabled.
     kv_checksum_scheduled: KVChecksumScheduled | None = None
 
+    # With deferred block frees (Scheduler.defer_block_free), the sequence
+    # number among the steps that schedule tokens of this step (None if it
+    # schedules none), and of the oldest such step whose output was not yet
+    # processed when this one was scheduled (the next one if none was). Blocks
+    # handed out in this step were last used by an earlier, processed step, so
+    # all their earlier GPU work was enqueued before that oldest step.
+    step_seq: int | None = None
+    oldest_unprocessed_step_seq: int | None = None
+
     # Execution-auxiliary output control metadata consumed by the worker connector.
     aux_output_connector_metadata: AuxOutputConnectorMetadata | None = None
 
@@ -383,6 +392,11 @@ class SchedulerOutput:
     # (non-final prefill chunks, or requests sure to reach max_tokens), so the
     # drafter can skip proposing them.
     skip_drafts: bool = False
+
+    # K31_R2D_KFREE: the scheduler's reserved scratch block ids (one per
+    # worker request slot, or the K31_R2D_KFREE_SCRATCH floor), bound by the
+    # worker once. None: off.
+    k31_kfree_scratch: list[int] | None = None
 
     # Publish these events once this step's worker output is processed, even
     # when the step schedules no tokens but frees encoder cache entries.

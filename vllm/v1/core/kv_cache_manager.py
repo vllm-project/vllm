@@ -38,6 +38,15 @@ from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
+_K31_COUNTS: dict[str, int] = {}
+
+
+def _k31_count(what: str) -> None:
+    """Engagement marker for the lagging-group hit fixes (log at 1/10/100/...)."""
+    n = _K31_COUNTS[what] = _K31_COUNTS.get(what, 0) + 1
+    if n in (1, 10, 100, 1000, 10000):
+        logger.info("K31 tailhit: %s (%d times)", what, n)
+
 
 @dataclass
 class KVCacheBlocks:
@@ -249,6 +258,10 @@ class KVCacheManager:
         # admitting waiting/preempted requests, to avoid frequent preemptions.
         assert watermark >= 0.0, "watermark must be non-negative"
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
+        # VLLM_K31_ADMIT_HEADROOM (sched/k31_admission.py): an
+        # admission that needs no new block (a finished async KV load being
+        # promoted) is not held back by the watermark.
+        self.k31_watermark_skip_zero = False
         self.kv_cache_event_metadata = tuple(
             (
                 get_kv_cache_kind(
@@ -512,9 +525,40 @@ class KVCacheManager:
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
         num_local = per_group_hits[fa_group_id]
+        computed = self._trim_lagging_partial_tails(computed, per_group_hits, num_local)
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
+
+    def _trim_lagging_partial_tails(
+        self,
+        computed: tuple[list[KVCacheBlock], ...],
+        per_group_hits: Sequence[int],
+        num_local: int,
+    ) -> tuple[list[KVCacheBlock], ...]:
+        """Drop the sub-block tail of a lagging non-Mamba group's hit.
+
+        A group whose hit stops short of the full-attention hit (e.g. a DFlash
+        drafter sliding-window group whose cached run ends at a prompt-tail
+        entry) only takes part when an external load covers the rest. That
+        load pulls every block the group does not hold as computed, so a
+        partially valid tail block kept as computed would never be written
+        past its hit: the allocator's copy-on-write keys on the request-level
+        local endpoint, not on this group's hit. Keep only the group's full
+        blocks; the load supplies the tail block. With no external tokens the
+        scheduler reconciles a diverged hit through `get_computed_blocks`.
+        """
+        trimmed = list(computed)
+        for gid, (manager, group_hit) in enumerate(
+            zip(self.coordinator.single_type_managers, per_group_hits, strict=True)
+        ):
+            if group_hit >= num_local or isinstance(manager, MambaManager):
+                continue
+            num_full = group_hit // manager.block_size
+            if len(trimmed[gid]) > num_full:
+                trimmed[gid] = trimmed[gid][:num_full]
+                _k31_count("lagging-group partial tail trimmed")
+        return tuple(trimmed)
 
     def allocate_slots(
         self,
@@ -738,6 +782,8 @@ class KVCacheManager:
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
+        if self.k31_watermark_skip_zero and num_blocks_to_allocate == 0:
+            watermark_blocks = 0
         required_blocks = num_blocks_to_allocate + watermark_blocks
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
@@ -769,6 +815,11 @@ class KVCacheManager:
                 skip_zeroing_group_ids=skip_zeroing_group_ids,
             )
 
+        for mgr in self.coordinator.single_type_managers:
+            if isinstance(mgr, MambaManager):
+                mgr.unkey_uncomputed_states(
+                    request.request_id, total_computed_tokens, prefill_end
+                )
         new_blocks = self.coordinator.allocate_new_blocks(
             request.request_id,
             num_tokens_need_slot,
@@ -805,6 +856,40 @@ class KVCacheManager:
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
         return self.create_kv_cache_blocks(new_blocks)
+
+    def k31_ring_release(self, request_id: str) -> int:
+        """VLLM_K31_SWA_RING: hand the request's drafter SWA window to the
+        worker ring (free its staging blocks). Returns the blocks freed."""
+        freed = 0
+        for manager in self.coordinator.single_type_managers:
+            release = getattr(manager, "k31_ring_release", None)
+            if release is not None and getattr(manager, "k31_ring", False):
+                freed += release(request_id)
+        return freed
+
+    # --- K31_R2D_KFREE ----------------------------------------
+    def k31_kfree_release(self, request_id: str) -> list[KVCacheBlock]:
+        """K31_R2D_KFREE: null the request's Mamba (KDA) group blocks and return
+        them (allocation order per group) for the caller to free, fenced on the
+        in-flight step. The request then allocates no Mamba blocks."""
+        out: list[KVCacheBlock] = []
+        for manager in self.coordinator.single_type_managers:
+            release = getattr(manager, "k31_kfree_release", None)
+            if release is not None:
+                out.extend(release(request_id))
+        return out
+
+    def k31_kfree_reserve(self, num_blocks: int) -> list[KVCacheBlock]:
+        """K31_R2D_KFREE: take `num_blocks` blocks out of the pool for good (the
+        worker's scratch blocks for non-R2d steps). Never freed."""
+        assert self.block_pool.get_num_free_blocks() >= num_blocks, num_blocks
+        blocks = self.block_pool.get_new_blocks(num_blocks)
+        # Never freed: a prefix-cache reset must not count them as in use (the
+        # reset refused forever on every KFREE decode engine).
+        self.block_pool.num_engine_reserved_blocks += len(blocks)
+        return blocks
+
+    # --- end ---------------------------------------------------------
 
     def cache_retained_blocks(self, request: Request) -> None:
         """Publish retained checkpoint keys before a connector stores them."""
@@ -1049,7 +1134,12 @@ class KVCacheManager:
         """Return a lookup-result view truncated at an aligned token endpoint.
 
         An external hit can supply the final Mamba state even when the local
-        Mamba group ends before this endpoint. Other groups must cover it.
+        Mamba group ends before this endpoint. Likewise a lagging non-full-
+        attention group (a divergent per-group hit from
+        `get_computed_blocks_for_connector`, e.g. a DFlash drafter
+        sliding-window group) keeps only the blocks it holds: the external
+        load pulls every block it does not hold as computed. Full-attention
+        groups are downward-closed and must cover the endpoint.
         Pure slicing: refcounts are untouched and `blocks` is not mutated.
         """
         truncated: list[list[KVCacheBlock]] = []
@@ -1069,10 +1159,12 @@ class KVCacheManager:
                 continue
             assert num_computed_tokens % manager.block_size == 0
             num_blocks = num_computed_tokens // manager.block_size
-            if issubclass(group.manager_cls, MambaManager):
-                num_blocks = min(num_blocks, len(group_blocks))
-            else:
+            if issubclass(group.manager_cls, FullAttentionManager):
                 assert num_blocks <= len(group_blocks)
+            elif num_blocks > len(group_blocks):
+                if not issubclass(group.manager_cls, MambaManager):
+                    _k31_count("truncate kept a lagging group's hit")
+                num_blocks = len(group_blocks)
             truncated.append(list(group_blocks[:num_blocks]))
         return self.create_kv_cache_blocks(tuple(truncated))
 

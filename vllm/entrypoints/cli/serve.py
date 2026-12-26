@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import argparse
+import multiprocessing.connection
 import signal
 import time
 
@@ -204,6 +205,17 @@ def cmd_init() -> list[CLISubcommand]:
     return [ServeSubcommand()]
 
 
+def _run_headless_workers(vllm_config, local_dp_rank: int | None = None) -> None:
+    """Run this node's workers of a replica that spans nodes."""
+    if local_dp_rank is not None:
+        parallel_config = vllm_config.parallel_config
+        parallel_config.data_parallel_rank += local_dp_rank
+        parallel_config.data_parallel_index = parallel_config.data_parallel_rank
+        parallel_config.data_parallel_rank_local = local_dp_rank
+    executor = MultiprocExecutor(vllm_config, monitor_workers=False)
+    executor.start_worker_monitor(inline=True)
+
+
 def _supports_direct_launch(args: argparse.Namespace, config: VllmConfig) -> bool:
     parallel = config.parallel_config
     return (
@@ -276,8 +288,29 @@ def run_headless(args: argparse.Namespace):
             head_node_address,
         )
 
-        executor = MultiprocExecutor(vllm_config, monitor_workers=False)
-        executor.start_worker_monitor(inline=True)
+        if local_engine_count == 1:
+            _run_headless_workers(vllm_config)
+            return
+        # Each local replica spans these nodes: run this node's workers of
+        # every one in a process of its own.
+        context = get_mp_context()
+        procs = [
+            context.Process(
+                target=_run_headless_workers,
+                args=(vllm_config, i),
+                name=f"HeadlessWorkers_DP{parallel_config.data_parallel_rank + i}",
+            )
+            for i in range(local_engine_count)
+        ]
+        for proc in procs:
+            proc.start()
+        try:
+            multiprocessing.connection.wait([proc.sentinel for proc in procs])
+        finally:
+            for proc in procs:
+                proc.terminate()
+            for proc in procs:
+                proc.join()
         return
 
     host = parallel_config.data_parallel_master_ip
@@ -293,7 +326,8 @@ def run_headless(args: argparse.Namespace):
 
     # A colocated frontend that serves only these engines (the Rust frontend in
     # hybrid or external DP LB) also handshakes with them for their I/O.
-    client_handshake_address = args.headless_client_handshake_address
+    # Launchers that build `args` themselves (e.g. Dynamo) may not set it.
+    client_handshake_address = getattr(args, "headless_client_handshake_address", None)
 
     # Tracing reads the collected stats without enabling stat logging.
     collect_stats = (

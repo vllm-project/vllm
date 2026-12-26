@@ -454,6 +454,19 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def finalize_loaded_kv(self, metadata: KVConnectorMetadata) -> None:
+        """Worker side: finish, in place and on the current stream, loads that
+        completed in earlier steps (e.g. a post-transfer rewrite of the loaded
+        blocks). The V2 model runner calls it at the top of every non-dummy
+        step, before it zeroes new blocks, applies copy-on-write copies and
+        runs the forward. Default: no-op.
+
+        Args:
+            metadata: This step's connector metadata.
+
+        """
+        return
+
     @abstractmethod
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         """Start loading the KV cache from the connector to vLLM's paged
@@ -805,6 +818,21 @@ class KVConnectorBase_V1(ABC):
         bookkeeping. The default implementation is a no-op.
         """
         return
+
+    def peek_num_external_hit_tokens(self, request: "Request") -> int | None:
+        """Tokens of `request` this connector already knows it can load,
+        without blocking or starting a lookup; None while that is not known
+        yet (e.g. a lookup started in `on_new_request` is still in flight).
+        Only an estimate for ordering admissions."""
+        return 0
+
+    def take_deferred_recving(self) -> set[str]:
+        """Scheduler side, at the start of each `schedule()`: requests whose
+        finished loads this connector withheld from an earlier
+        `update_connector_output` and now reports finished (e.g. once a
+        post-transfer step of the load has been queued). They are handled like
+        `finished_recving` of a worker output. Default: none."""
+        return set()
 
     def may_load_async(self, request: "Request") -> bool:
         """Whether `get_num_new_matched_tokens` may return

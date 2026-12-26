@@ -31,6 +31,7 @@ use crate::transport::{self, ConnectedEngine};
 
 mod health;
 pub(crate) mod imp;
+mod k31_dlb;
 mod output_channel;
 mod readiness;
 mod state;
@@ -832,13 +833,30 @@ impl EngineCoreClient {
             .unwrap_or(NonZeroU32::MIN);
         let sample_logprobs_width =
             (req.sampling_params.as_ref()).and_then(|params| params.sample_logprobs_width());
-        let (engine_id, rx) = self.inner.register_request(
-            request_id.clone(),
-            lora_name,
-            data_parallel_rank,
-            stream_interval,
-            observer,
-        )?;
+        // K31 D-ROUTE / DPLB: prompt length only (never `max_tokens`).
+        let prompt_len = k31_dlb::routing_prompt_len(&req);
+        // K31 D-GATE (VLLM_K31_DP_LB_GATE): wait at the admission reserve
+        // unless the request names its DP rank. Length-blind: prompt length.
+        let (engine_id, rx) = if data_parallel_rank.is_none() && self.inner.gate_enabled() {
+            self.inner
+                .register_request_gated(
+                    request_id.clone(),
+                    lora_name,
+                    stream_interval,
+                    observer,
+                    prompt_len,
+                )
+                .await?
+        } else {
+            self.inner.register_request(
+                request_id.clone(),
+                lora_name,
+                data_parallel_rank,
+                stream_interval,
+                observer,
+                prompt_len,
+            )?
+        };
 
         // Construct the output stream first before actually sending the request to the engine.
         // This ensures that cancelling the future will properly clean up the request registration

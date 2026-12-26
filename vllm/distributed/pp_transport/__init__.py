@@ -244,7 +244,7 @@ def create_pp_transport(
             ranks), which received tensors are copied into.
         pp_handler: The model runner's PP handler, which knows which of them are
             sequence parallel, and whose broadcasts are moved to the transport
-            where it can carry them.
+            where it can carry them, except on a prefill engine.
 
     """
     from vllm.distributed.parallel_state import get_pp_group
@@ -263,6 +263,7 @@ def create_pp_transport(
         CopyEngineTransport,
         CopyEngineUnavailable,
     )
+    from vllm.k31_served_defaults import pd_role
     from vllm.platforms import current_platform
 
     if mode == "auto" and current_platform.is_rocm():
@@ -272,13 +273,14 @@ def create_pp_transport(
         )
         return NcclTransport(pp_group, specs)
 
+    # A prefill engine's requests end at their first sampled token, so no stage
+    # needs its broadcasts: they stay on NCCL, unused, and map no peer buffers.
+    broadcast_specs = {}
+    if pd_role(vllm_config) != "prefill":
+        broadcast_specs = getattr(pp_handler, "broadcast_specs", {})
     try:
         transport = CopyEngineTransport(
-            vllm_config,
-            pp_group,
-            persistent,
-            specs,
-            getattr(pp_handler, "broadcast_specs", {}),
+            vllm_config, pp_group, persistent, specs, broadcast_specs
         )
     except CopyEngineUnavailable as e:
         if mode == "copy_engine":

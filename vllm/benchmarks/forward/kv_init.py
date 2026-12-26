@@ -61,6 +61,14 @@ def zero_kv_blocks(
             dim, factor = _block_dim(tensor, num_blocks)
             for begin, end in ranges:
                 tensor.narrow(dim, begin * factor, (end - begin) * factor).zero_()
+    # k31-gb300 DSA-6: the hybrid DSA replicated latent pools follow the zeroed MLA caches.
+    import sys
+
+    hyb = sys.modules.get(
+        "vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.sparse_dcp_tp16"
+    )
+    if hyb is not None and hasattr(hyb, "zero_pools"):
+        hyb.zero_pools()
 
 
 def touched_kv_views(

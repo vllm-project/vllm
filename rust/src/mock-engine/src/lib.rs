@@ -45,6 +45,48 @@ pub struct Opt {
     /// Log a summary line for each request.
     #[arg(long)]
     pub log_requests: bool,
+
+    /// K31 DPLB smoke: report a KV pool of this many blocks (handshake
+    /// `num_gpu_blocks` = N + 1 for the null block) and per-step scheduler
+    /// stats whose `kv_cache_usage` is 1 - free / N, with each active request
+    /// holding ceil((prompt + generated) / block size) + land blocks. 0 = off
+    /// (no scheduler stats, as before).
+    #[arg(long, default_value_t = 0)]
+    pub k31_kv_blocks: u64,
+
+    /// K31 DPLB smoke: block size in tokens for `--k31-kv-blocks`.
+    #[arg(long, default_value_t = 11264)]
+    pub k31_kv_block_size: u64,
+
+    /// K31 DPLB smoke: fixed blocks per active request for `--k31-kv-blocks`.
+    #[arg(long, default_value_t = 8)]
+    pub k31_kv_land: u64,
+
+    /// K31 DPLB smoke: pace engine steps at this many milliseconds (0 = as
+    /// fast as the loop runs, as before).
+    #[arg(long, default_value_t = 0)]
+    pub k31_step_ms: u64,
+
+    /// K31 D-GATE smoke: a request's KV blocks are allocated this long after
+    /// it arrives (before that it holds no blocks and emits no output; its
+    /// first output comes the step after the allocation), as a PD decode
+    /// engine waiting on a remote KV push.
+    #[arg(long, default_value_t = 0)]
+    pub k31_alloc_delay_ms: u64,
+
+    /// K31 D-GATE smoke: every n-th request (by its seed) is allocated after
+    /// `--k31-alloc-slow-ms` instead (0 = never): the late-allocation tail that
+    /// a time-hold ledger leaks on.
+    #[arg(long, default_value_t = 0)]
+    pub k31_alloc_slow_every: u64,
+
+    #[arg(long, default_value_t = 0)]
+    pub k31_alloc_slow_ms: u64,
+
+    /// K31 D-GATE smoke: list newly allocated request ids in each step's
+    /// scheduler stats (`k31_alloc_ids`), as the engine's VLLM_K31_DGATE_ACK=1.
+    #[arg(long, default_value_t = false)]
+    pub k31_alloc_ack: bool,
 }
 
 /// Run one mock engine until shutdown or transport failure.
@@ -52,13 +94,15 @@ async fn run_engine(engine_index: usize, opt: Opt, shutdown: CancellationToken) 
     let engine_index =
         u16::try_from(engine_index).context("mock engine index exceeds two-byte identity limit")?;
     let engine_id = EngineId::from_engine_index(engine_index);
-    let MockEngineSockets { data_sockets, .. } = connect_to_frontend(
-        &opt.handshake_address,
-        engine_id,
-        MockEngineConfig::default(),
-    )
-    .await
-    .with_context(|| format!("mock engine {engine_index} failed to connect to frontend"))?;
+    let mut config = MockEngineConfig::default();
+    if opt.k31_kv_blocks > 0 {
+        config.ready_response.num_gpu_blocks = opt.k31_kv_blocks + 1;
+        config.ready_response.block_size = opt.k31_kv_block_size;
+    }
+    let MockEngineSockets { data_sockets, .. } =
+        connect_to_frontend(&opt.handshake_address, engine_id, config)
+            .await
+            .with_context(|| format!("mock engine {engine_index} failed to connect to frontend"))?;
 
     info!(engine_index, "mock engine connected to frontend");
 

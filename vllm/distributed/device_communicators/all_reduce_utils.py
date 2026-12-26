@@ -100,6 +100,8 @@ FI_MNNVL_ALLREDUCE_MAX_SIZE_MB: dict[tuple[int, int, int], float] = {
     (103, 8, 1): 128,
     (103, 8, 2): 128,
     (103, 16, 4): 8,
+    # k31-gb300 TP32 (K31_TP32_FIAR=0 restores the NCCL ring fallback)
+    **({(103, 32, 8): 8} if os.environ.get("K31_TP32_FIAR", "1") != "0" else {}),
 }
 
 # NCCL symmetric memory allreduce configuration based on H100 and GB200 benchmarks.

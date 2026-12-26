@@ -158,6 +158,9 @@ def test_kernel_warmup_restores_uncalibrated_adaptive_manager(monkeypatch, fail_
             raise RuntimeError("warmup failed")
 
     monkeypatch.setattr(warmup, "_warmup_kernels", run_steps)
+    monkeypatch.setattr(
+        warmup, "run_mamba_checkpoint_prefill_warmup", lambda *args: False
+    )
     if fail_warmup:
         with pytest.raises(RuntimeError, match="warmup failed"):
             warmup.warmup_kernels(runner, _fail, _fail)
@@ -178,6 +181,9 @@ def test_kernel_warmup_runs_same_rounds_on_every_pp_stage(monkeypatch, speculati
         warmup,
         "_warmup_kernels",
         lambda runner, execute, sample, greedy=False: rounds.append(greedy),
+    )
+    monkeypatch.setattr(
+        warmup, "run_mamba_checkpoint_prefill_warmup", lambda *args: False
     )
     for is_last_pp_rank in (False, True):
         rounds.clear()

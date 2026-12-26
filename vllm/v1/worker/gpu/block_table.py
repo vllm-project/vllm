@@ -7,6 +7,8 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+import os as _os
+
 from vllm.v1.worker.gpu.buffer_utils import (
     FusedStagedWriter,
     StagedWriteTensor,
@@ -29,6 +31,19 @@ def make_slot_mappings(
         num_groups, round_up(num_tokens, 16), dtype=torch.int64, device=device
     )
     return buffer[:, :num_tokens]
+
+
+# k31-gb300 DSA-6 (K31DSA_HYB=2, Kimi K3.1 hybrid DSA layout): besides the DCP-local slot
+# mappings, every token's VIRTUAL slot (block * block_size * CP + offset in the virtual
+# block = its row of the replicated latent pool) per group, into a persistent buffer the
+# DSA layers find through HYB_REP = (slot_mappings, rep_slot_mappings).
+# DSAK 12-11: two switches so a resident server can flip the hybrid per arm without an engine rebuild:
+# K31DSA_HYB_REP=1 (or K31DSA_HYB=2), read at import: allocate the rep buffer and register HYB_REP (no kernel runs);
+# HYB_REP_ON, a module flag the hybrid DSA decode sets at run time: launch the rep slot-mapping kernel each step.
+# Both off (default): bitwise today's behaviour (no buffer, no kernel).
+_HYB_REP = _os.environ.get("K31DSA_HYB", "0") == "2" or _os.environ.get("K31DSA_HYB_REP", "0") == "1"
+HYB_REP = None
+HYB_REP_ON = False
 
 
 class BlockTables:
@@ -106,8 +121,16 @@ class BlockTables:
         self.slot_mappings = make_slot_mappings(
             self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
         )
+        self.rep_slot_mappings = None
 
         self.init_block_table_layout_tensors()
+        if _HYB_REP and self.cp_size > 1 and self.cp_interleave == 1:
+            global HYB_REP
+            self.rep_slot_mappings = make_slot_mappings(
+                self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
+            )
+            self.rep_slot_mappings.fill_(PAD_SLOT_ID)
+            HYB_REP = (self.slot_mappings, self.rep_slot_mappings)
 
     def _make_ptr_tensor(self, x: Iterable[torch.Tensor]) -> torch.Tensor:
         # NOTE(woosuk): Use uint64 instead of int64 to cover all possible addresses.
@@ -127,6 +150,7 @@ class BlockTables:
         self.block_sizes_tensor = torch.tensor(
             self.block_sizes, dtype=torch.int32, device=self.device
         )
+        self.virtual_block_sizes_tensor = self.block_sizes_tensor * self.cp_size
         self.slot_mapping_enabled = torch.tensor(
             self._slot_mapping_enabled, dtype=torch.bool, device=self.device
         )
@@ -270,6 +294,26 @@ class BlockTables:
             PAD_ID=PAD_SLOT_ID,
             TRITON_BLOCK_SIZE=1024,
         )
+        if self.rep_slot_mappings is not None and out is None and HYB_REP_ON:
+            # the virtual slots: the same kernel without CP over the virtual blocks
+            _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
+                self.rep_slot_mappings.shape[1],
+                idx_mapping,
+                query_start_loc,
+                positions,
+                self.block_table_ptrs,
+                self.block_table_strides,
+                self.virtual_block_sizes_tensor,
+                self.slot_mapping_enabled,
+                self.dcp_sharded,
+                self.rep_slot_mappings,
+                self.rep_slot_mappings.stride(0),
+                0,
+                CP_SIZE=1,
+                CP_INTERLEAVE=1,
+                PAD_ID=PAD_SLOT_ID,
+                TRITON_BLOCK_SIZE=1024,  # type: ignore
+            )
         return slot_mappings[:, :num_tokens_padded]
 
     def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
@@ -277,6 +321,8 @@ class BlockTables:
         # This is because the padding logic is complex and kernels may access beyond
         # the requested range.
         self.slot_mappings.fill_(PAD_SLOT_ID)
+        if self.rep_slot_mappings is not None:
+            self.rep_slot_mappings.fill_(PAD_SLOT_ID)
         # NOTE(woosuk): The output may be used for CUDA graph capture.
         # Therefore, this method must return the persistent tensor
         # with the same memory address as that used during the model's forward pass,

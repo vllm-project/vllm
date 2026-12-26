@@ -421,9 +421,9 @@ class RequestState:
             if self.output_kind == RequestOutputKind.DELTA:
                 # Send tokens from the offset in DELTA mode, otherwise all
                 # tokens are sent.
-                new_token_ids = self.detokenizer.output_token_ids[
-                    self.sent_tokens_offset :
-                ]
+                new_token_ids = self.detokenizer.output_token_ids_since(
+                    self.sent_tokens_offset
+                )
                 self.sent_tokens_offset = self.detokenizer.num_output_tokens()
 
         external_req_id = self.external_req_id
@@ -521,7 +521,9 @@ class RequestState:
         delta = self.output_kind == RequestOutputKind.DELTA
 
         # Prepare text and token_ids, based on delta mode
-        text = self.detokenizer.get_next_output_text(finished, delta)
+        text = self.detokenizer.get_next_output_text(
+            finished, delta, discard_emitted=delta
+        )
         if not delta:
             token_ids = self.detokenizer.output_token_ids
 

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash as _, Hasher as _};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use rand::rngs::StdRng;
@@ -20,7 +20,7 @@ use vllm_engine_core_client::protocol::output::{
     UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
-use vllm_engine_core_client::protocol::stats::PrefillStats;
+use vllm_engine_core_client::protocol::stats::{PrefillStats, SchedulerStats};
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_engine_core_client::protocol::utility::{
     EngineCoreUtilityRequest, UtilityOutput, UtilityResultEnvelope,
@@ -189,6 +189,11 @@ struct ActiveRequest {
     /// Prompt logprobs to send with the first output, if the request asked for
     /// them.
     prompt_logprobs: Option<MaybeWireLogprobs>,
+    /// K31 D-GATE smoke: when the KV blocks are allocated.
+    alloc_at: Instant,
+    /// K31 D-GATE smoke: 0 = not allocated, 1 = allocated this step (no
+    /// output yet), 2 = running.
+    alloc_state: u8,
 }
 
 impl ActiveRequest {
@@ -230,7 +235,8 @@ impl ActiveRequest {
             return Err(EngineCoreFinishReason::Length);
         }
 
-        let mut rng = StdRng::seed_from_u64(request_seed(opt.seed, engine_index, &request_id));
+        let seed = request_seed(opt.seed, engine_index, &request_id);
+        let mut rng = StdRng::seed_from_u64(seed);
         // Prompt logprobs score each prompt token after the first, from
         // `prompt_logprob_start` on.
         let prompt_logprobs = sampling_params.prompt_logprobs.and_then(|requested| {
@@ -251,7 +257,15 @@ impl ActiveRequest {
             ))
         });
 
+        let delay_ms = if opt.k31_alloc_slow_every > 0 && seed % opt.k31_alloc_slow_every == 0 {
+            opt.k31_alloc_slow_ms
+        } else {
+            opt.k31_alloc_delay_ms
+        };
+        let delayed = opt.k31_alloc_delay_ms > 0 || opt.k31_alloc_slow_every > 0;
         Ok(ActiveRequest {
+            alloc_at: Instant::now() + Duration::from_millis(delay_ms),
+            alloc_state: if delayed { 0 } else { 2 },
             rng,
             request_id,
             client_index,
@@ -304,6 +318,9 @@ struct Engine {
     engine_index: u32,
     opt: Opt,
     active_requests: HashMap<String, ActiveRequest>,
+    /// K31 D-GATE smoke: peak true used blocks, and steps over the pool.
+    k31_max_used: u64,
+    k31_overflow_steps: u64,
 }
 
 impl Engine {
@@ -428,7 +445,21 @@ impl Engine {
             .filter_map(|request| request.num_top_logprobs)
             .max()
             .unwrap_or(0);
+        let now = Instant::now();
+        let mut newly_allocated = Vec::new();
         for request in self.active_requests.values_mut() {
+            // K31 D-GATE smoke: no blocks and no output before the allocation;
+            // the first output comes the step after it.
+            match request.alloc_state {
+                0 if now >= request.alloc_at => {
+                    request.alloc_state = 1;
+                    newly_allocated.push(request.request_id.clone());
+                    continue;
+                }
+                0 => continue,
+                1 => request.alloc_state = 2,
+                _ => {}
+            }
             let client_index = request.client_index;
             let output = request.step(&self.opt, step_num_top);
             let request_id = request.request_id.clone();
@@ -458,7 +489,8 @@ impl Engine {
             self.active_requests.remove(request_id);
         }
 
-        outputs_by_client
+        let scheduler_stats = self.k31_kv_stats(newly_allocated);
+        let mut outputs: Vec<EngineOutput> = outputs_by_client
             .into_iter()
             .filter_map(|(client_index, (outputs, finished_requests))| {
                 (!outputs.is_empty()).then(|| EngineOutput {
@@ -474,7 +506,65 @@ impl Engine {
                     .into(),
                 })
             })
-            .collect()
+            .collect();
+        // K31 D-GATE smoke: as the real engine, a step with no request output
+        // still publishes its snapshot (on an empty batch for the client of an
+        // active request), so allocation acks are never dropped.
+        if scheduler_stats.is_some()
+            && outputs.is_empty()
+            && let Some(client_index) = self.active_requests.values().map(|r| r.client_index).min()
+        {
+            outputs.push(EngineOutput {
+                client_index,
+                outputs: RequestBatchOutputs {
+                    engine_index: self.engine_index,
+                    outputs: Vec::new(),
+                    timestamp: now_secs(),
+                    ..Default::default()
+                }
+                .into(),
+            });
+        }
+        // K31 DPLB smoke: one scheduler snapshot per step, on the first client's batch.
+        if let Some(stats) = scheduler_stats
+            && let Some(EngineCoreOutputs::RequestBatch(batch)) =
+                outputs.first_mut().map(|output| &mut output.outputs)
+        {
+            batch.scheduler_stats = Some(Box::new(stats));
+        }
+        outputs
+    }
+
+    /// K31 DPLB smoke: the scheduler stats of the active requests' KV holding
+    /// (`--k31-kv-blocks`), with the engine's own usage formula.
+    fn k31_kv_stats(&mut self, newly_allocated: Vec<String>) -> Option<SchedulerStats> {
+        let total = self.opt.k31_kv_blocks;
+        if total == 0 {
+            return None;
+        }
+        let bs = self.opt.k31_kv_block_size.max(1);
+        let used: u64 = self
+            .active_requests
+            .values()
+            .filter(|r| r.alloc_state > 0)
+            .map(|r| ((r.prompt_len + r.generated) as u64).div_ceil(bs) + self.opt.k31_kv_land)
+            .sum::<u64>();
+        // K31 D-GATE smoke: the true peak and the steps over the pool.
+        if used > self.k31_max_used {
+            self.k31_max_used = used;
+            info!(engine_index = self.engine_index, max_used = used, total, "mock k31 kv peak");
+        }
+        if used > total {
+            self.k31_overflow_steps += 1;
+            warn!(engine_index = self.engine_index, used, total, steps = self.k31_overflow_steps, "mock k31 kv overflow");
+        }
+        let used = used.min(total);
+        Some(SchedulerStats {
+            num_running_reqs: self.active_requests.len() as u64,
+            kv_cache_usage: 1.0 - ((total - used) as f64 / total as f64),
+            k31_alloc_ids: self.opt.k31_alloc_ack.then_some(newly_allocated),
+            ..Default::default()
+        })
     }
 }
 
@@ -491,6 +581,8 @@ pub(crate) async fn run_engine_loop(
         engine_index,
         opt,
         active_requests: HashMap::new(),
+        k31_max_used: 0,
+        k31_overflow_steps: 0,
     };
 
     loop {
@@ -506,7 +598,12 @@ pub(crate) async fn run_engine_loop(
 
             // If there are active requests, step them once after yielding to the scheduler to
             // avoid blocking the engine loop while still making steady progress on request outputs.
-            _ = yield_now(), if !engine.active_requests.is_empty() => {
+            _ = yield_now(), if !engine.active_requests.is_empty() && engine.opt.k31_step_ms == 0 => {
+                engine.step()
+            }
+
+            _ = tokio::time::sleep(std::time::Duration::from_millis(engine.opt.k31_step_ms)),
+                if !engine.active_requests.is_empty() && engine.opt.k31_step_ms > 0 => {
                 engine.step()
             }
         };

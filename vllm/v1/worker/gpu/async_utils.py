@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import sys
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_checksum.worker import PendingKVChecksums
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
+
+_R2D = "vllm.models.kimi_k3.nvidia.specialized_decode.runtime.r2d"
 
 @dataclass(frozen=True, slots=True)
 class StepTimingSample:
@@ -147,9 +150,22 @@ class AsyncOutput(AsyncModelRunnerOutput):
         if check_ep_fault:
             # Computed on the main stream: the copy stream only carries copies.
             self._has_fault_gpu = get_ep_all2all_manager().query_fault()
+        # K31_R2D_KFREE: this step's kfree flags, snapshotted on
+        # the main stream (ordered after the forward, before the next step's kernels).
+        self._k31_kf = None
+        self._k31_kf_cpu = None
+        r2d = sys.modules.get(_R2D)
+        if r2d is not None and r2d.KFREE:
+            with torch.cuda.stream(main_stream):
+                self._k31_kf = r2d.kfree_snapshot()
+            # kfree_report (output thread) issues its K31_R2D_KFREE_POISON fill here,
+            # ordered with the runner's step kernels (as the reference tree).
+            self._k31_main = main_stream
 
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
+            if self._k31_kf is not None:
+                self._k31_kf_cpu = self._k31_kf[0].to("cpu", non_blocking=True)
 
             self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)
             self.logprobs_tensors: LogprobsTensors | None = None
@@ -161,16 +177,24 @@ class AsyncOutput(AsyncModelRunnerOutput):
             if sampler_output.num_nans is not None:
                 self.num_nans = async_copy_to_np(sampler_output.num_nans)
             self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
-            self.num_drafted_tokens_per_req_np = (
-                async_copy_to_np(num_drafted_tokens_per_req)
-                if num_drafted_tokens_per_req is not None
-                else None
-            )
-            self.num_verified_tokens_per_req_np = (
-                async_copy_to_np(num_verified_tokens_per_req)
-                if num_verified_tokens_per_req is not None
-                else None
-            )
+            packed_counts = getattr(sampler_output, "draft_counts", None)
+            if packed_counts is not None:
+                # NumPy views retain their pinned base and self.sampler_output
+                # retains the producer buffer until copy_event completes.
+                copied = async_copy_to_np(packed_counts)
+                self.num_drafted_tokens_per_req_np = copied[0]
+                self.num_verified_tokens_per_req_np = copied[1]
+            else:
+                self.num_drafted_tokens_per_req_np = (
+                    async_copy_to_np(num_drafted_tokens_per_req)
+                    if num_drafted_tokens_per_req is not None
+                    else None
+                )
+                self.num_verified_tokens_per_req_np = (
+                    async_copy_to_np(num_verified_tokens_per_req)
+                    if num_verified_tokens_per_req is not None
+                    else None
+                )
             self.sampling_mask_tensors: SamplingMaskTensors | None = None
             if sampler_output.sampling_mask_tensors is not None:
                 self.sampling_mask_tensors = (
@@ -206,6 +230,12 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 # Include transfers that finished while the GPU ran this step.
                 # On failure, they are reported with the step's KV output.
                 self.take_kv_transfer_results(self.model_runner_output)
+        if self._k31_kf is not None:
+            r2d = sys.modules[_R2D]
+            with torch.cuda.stream(self._k31_main):
+                self.model_runner_output.k31_kfree_req_ids = r2d.kfree_report(
+                    self._k31_kf_cpu, self._k31_kf[1]
+                )
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.

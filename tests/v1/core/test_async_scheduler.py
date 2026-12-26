@@ -327,6 +327,10 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.return_sampling_mask = False
     scheduler.recompute_kv_load_failures = False
     scheduler.defer_block_free = False
+    # VLLM_K31_SWA_RING state read by update_from_output (off here).
+    scheduler._k31_ring_pending = {}
+    # K31_R2D_KFREE state read by update_from_output (off here).
+    scheduler._k31_kfree_scratch = None
     scheduler.num_spec_tokens = 0
     scheduler.make_stats = Mock(return_value=None)  # type: ignore[method-assign]
     scheduler.max_model_len = 128

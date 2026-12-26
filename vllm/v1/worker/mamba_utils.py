@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -421,6 +422,11 @@ def postprocess_mamba_fused_kernel(
     # 3D grid (num_reqs, total_states, TEMPORAL_TILES). Default 1 preserves
     # the existing 2D-grid contract.
     TEMPORAL_TILES: tl.constexpr = 1,
+    # K31_R2D_KFREE: [max_reqs] int32 per req-state slot;
+    # nonzero = the slot's state lives outside the pool (R2d regions), skip its
+    # copy (the decision side effects still apply).
+    skip_ptr=None,
+    HAS_SKIP: tl.constexpr = False,
 ):
     """Fused GPU kernel for postprocess_mamba that computes decisions AND performs
     mamba state copies without any CPU-GPU synchronization.
@@ -480,6 +486,10 @@ def postprocess_mamba_fused_kernel(
     # Skip no-op self-copy.
     if src_block_idx == dest_block_idx and accept_token_bias == 0:
         return
+
+    if HAS_SKIP:
+        if tl.load(skip_ptr + req_idx) != 0:
+            return
 
     if SKIP_TEMPORAL_STATE_COPY:
         # The flattened metadata interleaves convolution and temporal states.
@@ -593,6 +603,11 @@ def precopy_mamba_align_fused_kernel(
     # TEMPORAL_TILES: see postprocess_mamba_fused_kernel. Default 1 preserves
     # the 2D-grid contract; > 1 requires a 3D grid.
     TEMPORAL_TILES: tl.constexpr = 1,
+    # K31_R2D_KFREE: [max_reqs] int32 per req-state slot;
+    # nonzero = the slot's state lives outside the pool (R2d regions), skip its
+    # copy (the decision side effects still apply).
+    skip_ptr=None,
+    HAS_SKIP: tl.constexpr = False,
 ):
     """Pre-copy mamba state across block boundaries.
 
@@ -626,6 +641,9 @@ def precopy_mamba_align_fused_kernel(
     # so there is nothing to copy.
     if src_col < 0 or src_col == dst_col:
         return
+    if HAS_SKIP:
+        if tl.load(skip_ptr + req_idx) != 0:
+            return
 
     token_bias = tl.load(token_bias_ptr + req_idx)
     if ZERO_TEMPORAL_TOKEN_BIAS:
@@ -806,6 +824,9 @@ class MambaSpecDecodeGPUContext:
     # Persistent all-layer ReplaySSM descriptors, populated with the cache
     # addresses on first real forward. None without ReplaySSM trackers.
     replayssm: ReplaySSMModelContext | None = None
+    # K31_R2D_KFREE: [max_reqs] int32 skip mask of the align copies (the R2d
+    # kfree flags; their pool pages may be released). None: off.
+    k31_skip: torch.Tensor | None = None
 
     @classmethod
     def create(
@@ -1159,6 +1180,13 @@ class MambaSpecDecodeGPUContext:
         )
         return self.aligned_state_indices[:, :num_reqs]
 
+    def _copy_tiles(self) -> int:
+        """Programs per temporal state of the block copies. With `k31_skip` nearly
+        every request skips its copy, and its programs only take dispatch time."""
+        if self.k31_skip is None:
+            return _TEMPORAL_TILES
+        return envs.K31_KFREE_COPY_TILES
+
     def run_fused_precopy(
         self,
         num_reqs: int,
@@ -1182,7 +1210,8 @@ class MambaSpecDecodeGPUContext:
         if num_reqs == 0 or not self.is_initialized:
             return
         total_states = self.num_states
-        grid = (num_reqs, total_states, _TEMPORAL_TILES)
+        tiles = self._copy_tiles()
+        grid = (num_reqs, total_states, tiles)
         precopy_mamba_align_fused_kernel[grid](
             state_idx_gpu,
             src_col_gpu,
@@ -1203,7 +1232,9 @@ class MambaSpecDecodeGPUContext:
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=idx_mapping is not None,
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
-            TEMPORAL_TILES=_TEMPORAL_TILES,
+            TEMPORAL_TILES=tiles,
+            skip_ptr=self.k31_skip,
+            HAS_SKIP=self.k31_skip is not None,
         )
 
     def run_fused_postprocess_align(
@@ -1233,7 +1264,8 @@ class MambaSpecDecodeGPUContext:
         accepted_snapshot.copy_(num_accepted_tokens_gpu)
 
         total_states = self.num_states
-        grid = (num_reqs, total_states, _TEMPORAL_TILES)
+        tiles = self._copy_tiles()
+        grid = (num_reqs, total_states, tiles)
         postprocess_mamba_fused_kernel[grid](
             accepted_snapshot,
             state_idx_gpu,
@@ -1259,5 +1291,7 @@ class MambaSpecDecodeGPUContext:
             HAS_IDX_MAPPING=True,
             PRECOMPUTED_NEW_COMPUTED=True,
             SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,
-            TEMPORAL_TILES=_TEMPORAL_TILES,
+            TEMPORAL_TILES=tiles,
+            skip_ptr=self.k31_skip,
+            HAS_SKIP=self.k31_skip is not None,
         )

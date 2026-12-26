@@ -76,6 +76,7 @@ def _config(tp_size: int = 1) -> SimpleNamespace:
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp_size, prefill_context_parallel_size=1
         ),
+        kv_transfer_config=None,
     )
 
 
@@ -259,6 +260,43 @@ class PPTransportWorker:
                 os.environ["VLLM_PP_TRANSPORT"] = transport_env
             self._teardown()
 
+    def run_prefill_broadcasts(self, pp_size: int, port: int, tp_size: int) -> None:
+        """A prefill engine keeps its PP handler's broadcasts on NCCL; any other
+        engine moves them to the copy engines (CUDA only)."""
+        pp_group = self._init(pp_size, port, tp_size)
+        saved = {k: os.environ.get(k) for k in ("VLLM_PP_TRANSPORT", "VLLM_PD_ROLE")}
+        try:
+            persistent = None
+            if not pp_group.is_first_rank:
+                persistent = IntermediateTensors(
+                    {
+                        k: torch.zeros(
+                            MAX_ROWS, WIDTH, dtype=torch.bfloat16, device="cuda"
+                        )
+                        for k in KEYS
+                    }
+                )
+            moved = set(BROADCASTS) if current_platform.is_cuda() else set()
+            os.environ["VLLM_PP_TRANSPORT"] = "copy_engine"
+            for role, expected in (("prefill", set()), ("", moved)):
+                os.environ["VLLM_PD_ROLE"] = role
+                handler = SimpleNamespace(
+                    broadcast_specs=BROADCASTS,
+                    broadcasts={},
+                    sequence_parallel=frozenset(),
+                )
+                transport = create_pp_transport(_config(tp_size), persistent, handler)
+                assert isinstance(transport, CopyEngineTransport)
+                assert set(handler.broadcasts) == expected, role
+            torch.distributed.barrier(group=pp_group.cpu_group)
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            self._teardown()
+
     def run_copy_received(self, pp_size: int, port: int, tp_size: int) -> None:
         """Each TP rank ends up with its rows of this stage's padded batch in
         the persistent sequence-parallel tensor, whatever size the previous
@@ -438,6 +476,11 @@ def test_one_rank_failing_setup_gives_the_same_choice_everywhere():
     `copy_engine` every rank raises, under `auto` every rank falls back to
     NCCL, and nothing stays allocated."""
     _run_scenario("run_one_rank_failing", 4)
+
+
+@_multi_gpu(num_gpus=4)
+def test_prefill_engine_keeps_broadcasts_on_nccl():
+    _run_scenario("run_prefill_broadcasts", 4)
 
 
 @_multi_gpu(num_gpus=4)

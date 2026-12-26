@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 import torch
 import torch.distributed as dist
 
+from vllm import envs
 from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.fault_tolerance import ft_tp_barrier_required
@@ -17,6 +18,19 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     CudaGraphManager,
 )
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
+
+
+# K31_LMHEAD_TP4=1 (models/kimi_k3/nvidia/specialized_decode/runtime/
+# lmhead_tp4.py): one extra all-reduce row per sync, this rank's real token count
+# (0 for a dummy batch), so every rank agrees on whether, and at how many rows, the
+# step's target lm_head runs vocab-parallel over each node's DP ranks.
+_K31_LMT_VOTE = envs.K31_LMHEAD_TP4
+
+
+def _k31_real_tokens_max(vote: torch.Tensor | None) -> int:
+    if vote is None or not bool(torch.all(vote > 0)):
+        return 0
+    return int(vote.max())
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +58,11 @@ class DPSyncState:
     # Whether every rank's scheduler found that none of its requests can use this
     # step's drafts, so all ranks skip drafting together.
     skip_drafts: bool = False
+    # K31_LMHEAD_TP4: the largest real (unpadded) token count over the DP
+    # ranks if EVERY rank runs a real step (one that samples; DP dummy batches do
+    # not), else 0. Always 0 unless K31_LMHEAD_TP4=1 (the vote row is only
+    # all-reduced then).
+    real_tokens_max: int = 0
 
 
 def sync_cudagraph_and_dp_padding(
@@ -60,13 +79,35 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    k31_rs_desc=None,
+    real_step: bool = True,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
+
+    real_step: False for a DP dummy batch (it runs no sampler); voted
+    into `DPSyncState.real_tokens_max` when K31_LMHEAD_TP4=1.
+
+    k31_rs_desc: this rank's IDX-RS descriptor column (PF-IDX2,
+    vllm/v1/attention/ops/k31_idx_rs.py); the target model's sync passes it and
+    sets the step's plan. With VLLM_K31_IDX_RS set every sync carries the rows,
+    so all ranks all-reduce the same shape.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    # IDX-RS rows (7 + DESC_ROWS) when VLLM_K31_IDX_RS is set.
+    from vllm.v1.attention.ops import k31_idx_rs as _k31_rs
+
+    k31_rs_rows = _k31_rs.DESC_ROWS if _k31_rs.ENV_SET else 0
+    # K31_LMHEAD_TP4 vote: the last row (after the IDX-RS rows).
+    k31_lmt_row = 7 + k31_rs_rows if _K31_LMT_VOTE else None
+    tensor = torch.zeros(
+        7 + k31_rs_rows + int(_K31_LMT_VOTE), dp_size, dtype=torch.int32, device="cpu"
+    )
+    if k31_rs_rows and k31_rs_desc is not None:
+        tensor[7 : 7 + k31_rs_rows, dp_rank] = torch.from_numpy(k31_rs_desc)
+    if k31_lmt_row is not None:
+        tensor[k31_lmt_row][dp_rank] = num_tokens if real_step else 0
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -74,7 +115,8 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
-    if should_skip_dp_coordination():
+    skip_coordination = should_skip_dp_coordination()
+    if skip_coordination:
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
         get_dp_group().cpu_all_reduce_(tensor)
@@ -82,6 +124,13 @@ def sync_cudagraph_and_dp_padding(
     # Full width, dead slots included: returned in DPSyncState, whose
     # consumers index it by original dp_rank.
     num_tokens_across_dp_full = tensor[0]
+    if k31_rs_rows and k31_rs_desc is not None:
+        # IDX-RS: every rank derives the same plan from the agreed
+        # descriptors (full width, original rank order).
+        _k31_rs.set_plan(
+            None if should_skip_dp_coordination() else tensor[7 : 7 + k31_rs_rows].clone(),
+            dp_rank,
+        )
 
     if parallel_config is not None and parallel_config.enable_fault_tolerance:
         # Per-step barrier over the TP cpu group: a faulted sibling stops
@@ -105,6 +154,11 @@ def sync_cudagraph_and_dp_padding(
     num_reqs_across_dp = tensor[5]
     allow_skip_drafts_across_dp = tensor[6]
     skip_drafts = bool(torch.all(allow_skip_drafts_across_dp == 1))
+    # Only an all-reduced vote is an agreement (a rank running uncoordinated, e.g.
+    # elastic EP's kernel reuse, must never enter a node exchange).
+    real_tokens_max = _k31_real_tokens_max(
+        None if k31_lmt_row is None or skip_coordination else tensor[k31_lmt_row]
+    )
 
     # If ranks disagree on the uniform token count, or its 0 (means None) set to None
     synced_uniform_token_count: int | None = int(uniform_token_counts_across_dp[0])
@@ -208,6 +262,7 @@ def sync_cudagraph_and_dp_padding(
                 eager=False,
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
+                real_tokens_max=real_tokens_max,
             )
 
     # An eager vote or a missing shared graph leaves each rank's batch unpadded.
@@ -225,6 +280,7 @@ def sync_cudagraph_and_dp_padding(
             eager=True,
             num_reqs=synced_num_reqs,
             skip_drafts=skip_drafts,
+            real_tokens_max=real_tokens_max,
         ),
     )
 
@@ -244,6 +300,8 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    k31_rs_desc=None,
+    real_step: bool = True,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -279,6 +337,8 @@ def dispatch_cg_and_sync_dp(
         allow_skip_drafts: Whether this rank allows skipping drafts, because
             none of its requests can use this step's drafts. Agreed across ranks
             (all must allow it) into `DPSyncState.skip_drafts`.
+        real_step: False for a DP dummy batch (it never samples); see
+            `DPSyncState.real_tokens_max`.
         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
             Must come from a batch with this same padded `num_tokens` and the
             same `uniform_token_count`; `num_reqs` may differ, as neither
@@ -366,4 +426,6 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        k31_rs_desc=k31_rs_desc,
+        real_step=real_step,
     )

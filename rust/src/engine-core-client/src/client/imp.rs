@@ -12,7 +12,7 @@ use futures::future::join_all;
 use parking_lot::Mutex;
 use thiserror_ext::AsReport as _;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 use vllm_metrics::{LoraInfoExporter, METRICS};
 use zeromq::RouterSendHalf;
@@ -57,6 +57,10 @@ pub(crate) struct ClientInner {
     scheduler_stats_recorder: Option<SchedulerStatsRecorder>,
     iteration_metrics: BTreeMap<u32, IterationMetricHandles>,
     request_reg: Mutex<RequestRegistry>,
+    /// K31 D-GATE: woken on every snapshot / finish / abort / rollback while
+    /// the gate is on, so the FIFO head re-checks for room.
+    gate_notify: Notify,
+    gate_on: bool,
     utility_reg: Mutex<UtilityRegistry>,
     health_error: ArcSwapOption<Error>,
     health_tx: watch::Sender<bool>,
@@ -94,6 +98,7 @@ impl ClientInner {
         // Every engine reports the same `max_loras`, validated before the
         // client is built.
         let max_loras = engines[0].ready_response.max_loras;
+        let request_reg = RequestRegistry::new(engines);
         Self {
             input_send,
             handle,
@@ -105,7 +110,9 @@ impl ClientInner {
             max_loras,
             scheduler_stats_recorder,
             iteration_metrics,
-            request_reg: Mutex::new(RequestRegistry::new(engines)),
+            gate_on: request_reg.gate_enabled(),
+            request_reg: Mutex::new(request_reg),
+            gate_notify: Notify::new(),
             utility_reg: Mutex::new(UtilityRegistry::default()),
             health_error: ArcSwapOption::empty(),
             health_tx: watch::Sender::new(true),
@@ -134,6 +141,8 @@ impl ClientInner {
     /// When `data_parallel_rank` is provided, the request is routed to that
     /// specific engine rank, bypassing load balancing. `lora_name` is the
     /// request's LoRA adapter, tracked for `vllm:lora_requests_info`.
+    /// `prompt_len` seeds the request's resident context for the opt-in K31
+    /// D-ROUTE admission policy (`VLLM_K31_DLB_COST`).
     pub fn register_request(
         &self,
         request_id: String,
@@ -141,16 +150,18 @@ impl ClientInner {
         data_parallel_rank: Option<u32>,
         stream_interval: NonZeroU32,
         observer: Option<Box<dyn RequestObserver>>,
+        prompt_len: u64,
     ) -> Result<(EngineId, OutputReceiver)> {
         let mut registry = self.request_reg.lock();
         if registry.is_closed() {
             return Err(self.closed_error());
         }
-        let registered = registry.register(
+        let registered = registry.register_with_prompt_len(
             request_id.clone(),
             lora_name,
             data_parallel_rank,
             stream_interval,
+            prompt_len,
         )?;
         if let Some(observer) = observer {
             registry.observe(&request_id, observer);
@@ -182,6 +193,7 @@ impl ClientInner {
     /// Undo a request registration when `add_request()` fails.
     pub fn rollback_request(&self, request_id: &str) {
         let _ = self.request_reg.lock().remove(request_id);
+        self.gate_wake();
     }
 
     /// Filter the given request IDs to the subset that are still tracked as
@@ -206,7 +218,10 @@ impl ClientInner {
         outputs: impl IntoIterator<Item = EngineCoreStreamOutput>,
     ) -> Vec<EngineCoreStreamOutput> {
         let mut registry = self.request_reg.lock();
-        outputs.into_iter().filter_map(|output| registry.send_output(output)).collect()
+        let dropped = outputs.into_iter().filter_map(|output| registry.send_output(output)).collect();
+        drop(registry);
+        self.gate_wake();
+        dropped
     }
 
     /// Remove a batch of requests that have finished or aborted, returning
@@ -215,7 +230,9 @@ impl ClientInner {
         &self,
         request_ids: impl IntoIterator<Item = &'a String>,
     ) -> Vec<OutputSender> {
-        self.request_reg.lock().finish_many(request_ids)
+        let senders = self.request_reg.lock().finish_many(request_ids);
+        self.gate_wake();
+        senders
     }
 
     /// Finalize client-initiated aborts by pushing a terminal `Abort` output
@@ -229,14 +246,114 @@ impl ClientInner {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        self.request_reg.lock().abort_many(request_ids, timestamp)
+        let ids = self.request_reg.lock().abort_many(request_ids, timestamp);
+        self.gate_wake();
+        ids
     }
 
     /// Apply one scheduler stats update for the given engine to the local
     /// routing state. Returns `false` if the engine is unknown to the
     /// client.
     pub fn apply_scheduler_stats(&self, engine_index: u32, stats: &SchedulerStats) -> bool {
-        self.request_reg.lock().apply_scheduler_stats(engine_index, stats)
+        let known = self.request_reg.lock().apply_scheduler_stats(engine_index, stats);
+        self.gate_wake();
+        known
+    }
+
+    /// K31 D-GATE: whether admissions go through the gate.
+    pub fn gate_enabled(&self) -> bool {
+        self.gate_on
+    }
+
+    /// K31 D-GATE: wake the requests waiting at the gate (no-op when off).
+    fn gate_wake(&self) {
+        if self.gate_on {
+            self.gate_notify.notify_waiters();
+        }
+    }
+
+    /// K31 D-GATE: [`Self::register_request`] through the admission reserve.
+    /// Waits (FIFO) until some engine has room for this prompt under the
+    /// reserve, re-checking on every snapshot / finish (and at least every
+    /// `GATE_POLL`), or until the gate's max wait (then admits ungated).
+    /// Cancelling the future leaves the FIFO.
+    pub async fn register_request_gated(
+        &self,
+        request_id: String,
+        lora_name: Option<String>,
+        stream_interval: NonZeroU32,
+        observer: Option<Box<dyn RequestObserver>>,
+        prompt_len: u64,
+    ) -> Result<(EngineId, OutputReceiver)> {
+        let mut observer = observer;
+        const GATE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+        struct Ticket<'a> {
+            inner: &'a ClientInner,
+            ticket: u64,
+            done: bool,
+        }
+        impl Drop for Ticket<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    self.inner.request_reg.lock().gate_cancel(self.ticket);
+                    self.inner.gate_wake();
+                }
+            }
+        }
+        let start = std::time::Instant::now();
+        let ticket = {
+            let mut registry = self.request_reg.lock();
+            if registry.is_closed() {
+                return Err(self.closed_error());
+            }
+            registry.gate_enqueue()
+        };
+        let mut guard = Ticket { inner: self, ticket, done: false };
+        let mut first = true;
+        loop {
+            let notified = self.gate_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let routed = {
+                let mut registry = self.request_reg.lock();
+                if registry.is_closed() {
+                    return Err(self.closed_error());
+                }
+                let waited = if first { std::time::Duration::ZERO } else { start.elapsed() };
+                let routed = registry.try_register_gated(
+                    ticket,
+                    request_id.clone(),
+                    lora_name.clone(),
+                    stream_interval,
+                    prompt_len,
+                    waited,
+                );
+                // Attach the observer under the same lock, as `register_request` does.
+                if let Ok(Some(_)) = &routed
+                    && let Some(observer) = observer.take()
+                {
+                    registry.observe(&request_id, observer);
+                }
+                routed
+            };
+            first = false;
+            match routed {
+                Ok(Some(registered)) => {
+                    guard.done = true;
+                    // The next request in the FIFO may fit too.
+                    self.gate_wake();
+                    return Ok(registered);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    // The ticket left the FIFO with the attempt.
+                    guard.done = true;
+                    self.gate_wake();
+                    return Err(error);
+                }
+            }
+            let _ = tokio::time::timeout(GATE_POLL, notified).await;
+        }
     }
 
     /// Snapshot the adapter names of tracked LoRA requests as

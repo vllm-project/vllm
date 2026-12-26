@@ -270,6 +270,10 @@ class SchedulerStats:
 
     perf_stats: PerfStats | None = None
 
+    # D-GATE (VLLM_K31_DGATE_ACK=1): ids of the waiting requests whose KV
+    # blocks were allocated since the previous stats (None = not reported).
+    k31_alloc_ids: list[str] | None = None
+
 
 @dataclass(slots=True)
 class RequestStateStats:

@@ -595,6 +595,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c, cm in zip(self._connectors, kv_connector_metadata.metadata):
             c.handle_preemptions(cm)
 
+    def finalize_loaded_kv(self, metadata: KVConnectorMetadata) -> None:
+        assert isinstance(metadata, MultiKVConnectorMetadata)
+        for c, cm in zip(self._connectors, metadata.metadata):
+            c.finalize_loaded_kv(cm)
+
     def get_finished_count(self) -> int | None:
         child_counts = [
             connector.get_finished_count() for connector in self._connectors
@@ -773,6 +778,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 f"{connector_alignment} for {connector.__class__.__name__}"
             )
         return lcm(self._scheduler_block_size, connector_alignment)
+
+    def recompute_load_failure(self, request_id: str) -> bool:
+        """Per-leg failure policy: True if the sub-connector chosen to load this
+        request declares kv_load_failure_policy 'recompute'. The scheduler ORs
+        this with the top-level policy (upgrade-only), so e.g. a decode can keep
+        'fail' for the P->D push leg and recompute a lost store-segment load."""
+        i = self._requests_to_connector.get(request_id)
+        if i is None:
+            return False
+        return self._ktc_kv_transfer_config[i].kv_load_failure_policy == "recompute"
 
     def get_num_new_matched_tokens(
         self,
@@ -954,6 +969,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def on_new_request(self, request: "Request") -> None:
         for c in self._connectors:
             c.on_new_request(request)
+
+    def peek_num_external_hit_tokens(self, request: "Request") -> int | None:
+        hits = [c.peek_num_external_hit_tokens(request) for c in self._connectors]
+        known = [h for h in hits if h is not None]
+        return max(known, default=0) if len(known) == len(hits) else None
+
+    def take_deferred_recving(self) -> set[str]:
+        ready: set[str] = set()
+        for c in self._connectors:
+            ready |= c.take_deferred_recving()
+        return ready
 
     def may_load_async(self, request: "Request") -> bool:
         return any(c.may_load_async(request) for c in self._connectors)

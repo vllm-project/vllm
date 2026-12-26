@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -1132,6 +1133,67 @@ def dcp_a2a_lse_reduce(
     return out
 
 
+# Rows per All-to-All when a batch overflows the direct symmetric-memory
+# workspace: 2 x 202 MB of send/receive buffers at TP8 x DCP8, 96 heads.
+_DCP_A2A_ROW_CHUNK = 2048
+
+
+def dcp_a2a_lse_reduce_row_chunks(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    cp_group: GroupCoordinator,
+    chunk_rows: int,
+    is_lse_base_on_e: bool = True,
+    seq_lens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """`dcp_a2a_lse_reduce` over at most `chunk_rows` rows per All-to-All.
+
+    Each row's combine reads only that row's partials and empty-shard bit, so
+    the output is bitwise that of one call over the whole batch, while the
+    send and receive buffers hold `chunk_rows` rows. A sparse-MLA prefill step
+    of many short requests (all within the indexer top-k, so ShardQ leaves it
+    on the DCP path) sends every token here: at 15.3k tokens the whole-batch
+    buffers are 2 x 1.41 GiB, allocated mid-step after the KV cache took the
+    memory, and a fragmented caching allocator could not place them.
+    """
+    num_tokens, num_heads, head_dim = cp_attn_out.shape
+    if num_tokens <= chunk_rows:
+        return cast(
+            torch.Tensor,
+            dcp_a2a_lse_reduce(
+                cp_attn_out,
+                cp_attn_lse,
+                cp_group=cp_group,
+                is_lse_base_on_e=is_lse_base_on_e,
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+            ),
+        )
+    has_mask = _validate_dcp_empty_shard_args(seq_lens, query_start_loc)
+    out = cp_attn_out.new_empty(
+        (num_tokens, num_heads // cp_group.world_size, head_dim)
+    )
+    for start in range(0, num_tokens, chunk_rows):
+        end = min(start + chunk_rows, num_tokens)
+        chunk_query_start_loc = None
+        if has_mask:
+            assert query_start_loc is not None
+            # Rows renumbered from `start`: a request boundary before the
+            # chunk counts for every row, one after it for none.
+            chunk_query_start_loc = (query_start_loc - start).clamp_(0, end - start)
+        dcp_a2a_lse_reduce(
+            cp_attn_out[start:end],
+            cp_attn_lse[start:end],
+            cp_group=cp_group,
+            is_lse_base_on_e=is_lse_base_on_e,
+            seq_lens=seq_lens,
+            query_start_loc=chunk_query_start_loc,
+            out=out[start:end],
+        )
+    return out
+
+
 # Below this many tokens, reading every head's W_UV costs more than the smaller
 # All-to-All saves (measured on MI355X, DCP8).
 _V_UP_PROJ_FIRST_MIN_TOKENS = 8
@@ -1200,19 +1262,30 @@ def dcp_a2a_v_up_proj_lse_reduce(
     )
 
 
+# K31_DCPWS=N > 0 (opt-in): cap the DCP workspace rows (direct A2A, query gather,
+# top-k merge rescue) at max(N, one decode batch) instead of letting them grow with
+# the largest CUDA-graph capture size. Steps on the DCP path with more rows than the
+# cap take the existing larger-batch fallbacks. Off by default.
+_K31_DCPWS = int(os.environ.get("K31_DCPWS", "0") or 0)
+
+
 def get_dcp_workspace_max_num_tokens(vllm_config: VllmConfig) -> int:
     scheduler_config = vllm_config.scheduler_config
     # num_speculative_tokens also counts a diffusion canvas.
     tokens_per_seq = max(
         1 + vllm_config.num_speculative_tokens, max_decode_query_len(vllm_config)
     )
-    return min(
+    decode_rows = scheduler_config.max_num_seqs * tokens_per_seq
+    rows = min(
         scheduler_config.max_num_batched_tokens,
         max(
-            scheduler_config.max_num_seqs * tokens_per_seq,
+            decode_rows,
             vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         ),
     )
+    if _K31_DCPWS > 0:
+        rows = min(rows, max(_K31_DCPWS, decode_rows))
+    return rows
 
 
 def reserve_query_head_storage(
@@ -1843,7 +1916,8 @@ class MLADCPManager:
     ) -> torch.Tensor:
         # Forced MQA path pass all batch tokens (including prefill) into combine,
         # which may exceed the direct symmetric-memory workspace. Fall back to
-        # the nccl a2a combine for those cases.
+        # the nccl a2a combine for those cases, a bounded number of rows at a
+        # time: these batches run eagerly, after the KV cache took the memory.
         if partial_output.shape[0] <= direct_workspace.max_num_tokens:
             return direct_workspace.lse_reduce(
                 partial_output,
@@ -1852,10 +1926,11 @@ class MLADCPManager:
                 seq_lens,
                 query_start_loc,
             )
-        return dcp_a2a_lse_reduce(
+        return dcp_a2a_lse_reduce_row_chunks(
             partial_output,
             partial_lse,
             cp_group=self.group,
+            chunk_rows=_DCP_A2A_ROW_CHUNK,
             is_lse_base_on_e=is_lse_base_on_e,
             seq_lens=seq_lens,
             query_start_loc=query_start_loc,

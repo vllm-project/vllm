@@ -1703,6 +1703,52 @@ def test_cache_aware_admission_keeps_blocked_and_started_requests_in_place():
     assert after == ["warm", "blocked", "started", "cold", "tail"]
 
 
+@pytest.mark.parametrize("short_prefill_first", ["", "256:0.25"])
+def test_short_prefill_first_reserves_budget_behind_long_prefills(
+    monkeypatch, short_prefill_first: str
+):
+    """Long RUNNING prefills that fill the step budget leave room for a short
+    WAITING prefill (e.g. a cache hit), which otherwise waits for them."""
+    monkeypatch.setenv("VLLM_SHORT_PREFILL_FIRST", short_prefill_first)
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024, long_prefill_token_threshold=512
+    )
+    for request in create_requests(
+        num_requests=2, num_tokens=4096, req_ids=["long0", "long1"]
+    ):
+        scheduler.add_request(request)
+    scheduler.schedule()
+    scheduler.add_request(
+        create_requests(num_requests=1, num_tokens=100, req_ids=["short"])[0]
+    )
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens.get("short", 0) == (
+        100 if short_prefill_first else 0
+    )
+    assert sum(output.num_scheduled_tokens.values()) == 1024
+
+
+@pytest.mark.parametrize("short_prefill_first", ["", "256"])
+def test_short_prefill_first_admits_short_prefill_first(
+    monkeypatch, short_prefill_first: str
+):
+    monkeypatch.setenv("VLLM_SHORT_PREFILL_FIRST", short_prefill_first)
+    scheduler = create_scheduler()
+    scheduler.add_request(
+        create_requests(num_requests=1, num_tokens=1000, req_ids=["long"])[0]
+    )
+    scheduler.add_request(
+        create_requests(num_requests=1, num_tokens=100, req_ids=["short"])[0]
+    )
+
+    output = scheduler.schedule()
+
+    order = [r.req_id for r in output.scheduled_new_reqs]
+    assert order == (["short", "long"] if short_prefill_first else ["long", "short"])
+
+
 def test_cache_aware_admission_does_not_look_past_the_window():
     """The window bounds how far a cached request can be promoted from, so a
     request outside it keeps its place in arrival order.
@@ -5910,6 +5956,10 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.return_sampling_mask = False
     scheduler.recompute_kv_load_failures = False
     scheduler.defer_block_free = False
+    # VLLM_K31_SWA_RING state read by update_from_output (off here).
+    scheduler._k31_ring_pending = {}
+    # K31_R2D_KFREE state read by update_from_output (off here).
+    scheduler._k31_kfree_scratch = None
     scheduler.num_spec_tokens = 0
     scheduler.has_mamba_layers = False
     scheduler.make_stats = Mock(return_value=None)  # type: ignore[method-assign]
@@ -7651,6 +7701,7 @@ def test_prepend_skipped_requests_order():
 def test_remote_kv_promotion_drains_before_grammar_prefix():
     scheduler = create_scheduler(max_num_seqs=1)
     scheduler.connector = Mock()
+    scheduler.connector.take_deferred_recving.return_value = set()
     scheduler.connector.get_num_new_matched_tokens.return_value = (0, False)
 
     requests = create_requests(num_requests=4)
@@ -8915,7 +8966,7 @@ def test_waiting_skip_releases_encoder_cache_hits_on_lookahead_zero():
     """Skipping a waiting request after an encoder hit must release its pin.
 
     When `_try_schedule_encoder_inputs` pulls a cached item out of `freeable`
-    and `_reserve_prefill_lookahead` then shrinks `num_new_tokens` to 0, the
+    and `_clip_prefill_chunk_end` then shrinks `num_new_tokens` to 0, the
     requeued waiting request must not hold the encoder cache entry pinned and
     starve later requests from evicting it.
     """
@@ -8952,7 +9003,7 @@ def test_waiting_skip_releases_encoder_cache_hits_on_lookahead_zero():
 
     # `blocked` has 3 remaining prompt tokens (`num_computed_tokens=575` of 578)
     # and `num_prefill_lookahead=3`: _try_schedule_encoder_inputs hits `img_cached`
-    # first and _reserve_prefill_lookahead then shrinks num_new_tokens to 0.
+    # first and _clip_prefill_chunk_end then shrinks num_new_tokens to 0.
     blocked = create_requests(
         num_requests=1,
         num_tokens=578,
@@ -11231,53 +11282,26 @@ def _skip_drafts_per_step(
 
 
 def test_skip_drafts_only_when_no_request_can_use_them():
-    # A non-final chunk drafts nothing; a final chunk that samples the last of
-    # max_tokens finishes the request.
-    assert _skip_drafts_per_step(1, num_tokens=100, max_tokens=1) == [True, True]
-    # The final chunk's drafts are verified by the next decode step.
-    assert _skip_drafts_per_step(1, num_tokens=100, max_tokens=2) == [True, False]
+    # A non-final chunk drafts nothing. A final chunk drafts whatever max_tokens
+    # is: the scheduler never uses the output length.
+    for max_tokens in (1, 2):
+        steps = _skip_drafts_per_step(1, num_tokens=100, max_tokens=max_tokens)
+        assert steps == [True, False]
     # One request finishes its prompt next to the other's non-final chunk.
     assert _skip_drafts_per_step(2, num_tokens=40, max_tokens=2, num_steps=1) == [False]
 
 
-def test_drafts_unused_with_async_placeholders():
-    """The predicate must assume that all in-flight drafts are rejected."""
+def test_drafts_unused_ignores_max_tokens():
     scheduler = create_scheduler(num_speculative_tokens=2)
-    (request,) = create_requests(num_requests=1, num_tokens=16, max_tokens=3)
+    (request,) = create_requests(num_requests=1, num_tokens=16, max_tokens=1)
 
     # Non-final prefill chunk: no sample, drafts unusable.
     assert scheduler._drafts_unused(request, 0, 8)
-    # Final prefill chunk with max_tokens=3: drafts usable.
+    # The final chunk samples the last of max_tokens and still drafts.
     assert not scheduler._drafts_unused(request, 0, 16)
-
-    # Sync decode: 2 of 3 output tokens verified; this step must finish.
-    request.append_output_token_ids(100)
-    request.append_output_token_ids(101)
-    assert scheduler._drafts_unused(request, 17, 1)
-    # Only 1 verified output: this step may or may not finish.
-    (request,) = create_requests(num_requests=1, num_tokens=16, max_tokens=3)
-    request.append_output_token_ids(100)
-    assert not scheduler._drafts_unused(request, 16, 1)
-
-    # Async decode, 1 verified output and one in-flight step (1 sample +
-    # 1 draft placeholder): worst case still reaches 3 = max_tokens.
-    request.num_output_placeholders = 2
-    assert scheduler._drafts_unused(request, 18, 3)
-    # 0 verified outputs: worst case gives only 2 tokens, not guaranteed.
-    (request,) = create_requests(num_requests=1, num_tokens=16, max_tokens=3)
-    request.num_output_placeholders = 2
-    assert not scheduler._drafts_unused(request, 17, 3)
-
-    # Depth > 2: 1 verified + 2 in-flight steps + this step = max_tokens.
-    (request,) = create_requests(num_requests=1, num_tokens=16, max_tokens=4)
-    request.append_output_token_ids(100)
-    request.num_output_placeholders = 4
-    request.num_output_placeholder_steps = 2
-    assert scheduler._drafts_unused(request, 21, 3)
-    # With one of them in flight, it may not.
-    request.num_output_placeholders = 2
-    request.num_output_placeholder_steps = 1
-    assert not scheduler._drafts_unused(request, 19, 3)
+    # A disaggregated prefill is decoded on another instance.
+    request.kv_transfer_params = {"do_remote_decode": True}
+    assert scheduler._drafts_unused(request, 0, 16)
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])

@@ -181,6 +181,8 @@ class ForwardBench:
                     inputs["intermediate_tensors"], output
                 )
             else:
+                if self.drafter is not None:
+                    self.drafter.fork_ctx(output, self._input_batch)
                 if sample:
                     self._sample(output)
                 if self.drafter is not None:

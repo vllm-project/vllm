@@ -82,6 +82,9 @@ class IncrementalDetokenizer:
     def output_token_ids(self) -> list[int]:
         return self.token_ids
 
+    def output_token_ids_since(self, offset: int) -> list[int]:
+        return self.token_ids[offset:]
+
     def num_output_tokens(self) -> int:
         return len(self.token_ids)
 
@@ -89,7 +92,9 @@ class IncrementalDetokenizer:
         self.token_ids.extend(new_token_ids)
         return None
 
-    def get_next_output_text(self, finished: bool, delta: bool) -> str:
+    def get_next_output_text(
+        self, finished: bool, delta: bool, *, discard_emitted: bool = False
+    ) -> str:
         return ""
 
     @classmethod
@@ -204,7 +209,9 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
     def decode_next(self, next_token_id: int) -> str:
         raise NotImplementedError
 
-    def get_next_output_text(self, finished: bool, delta: bool) -> str:
+    def get_next_output_text(
+        self, finished: bool, delta: bool, *, discard_emitted: bool = False
+    ) -> str:
         """If delta is True, only new text since the last call to
         this method is returned"""
         # We return the full output text if the sequence is finished.
@@ -213,6 +220,14 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
             if not buffer_length:
                 return self.output_text
             return self.output_text[:-buffer_length]
+
+        # A DELTA-only consumer never needs the emitted prefix again.
+        # Stop matching can span updates, so retain its original buffer.
+        if discard_emitted and not self.stop:
+            text = self.output_text[self._last_output_text_offset :]
+            self.output_text = ""
+            self._last_output_text_offset = 0
+            return text
 
         length = len(self.output_text) - buffer_length
         last_offset = self._last_output_text_offset
@@ -346,6 +361,9 @@ class SlowIncrementalDetokenizer(BaseIncrementalDetokenizer):
         if self.prompt_len:
             return self.token_ids[self.prompt_len :]
         return self.token_ids
+
+    def output_token_ids_since(self, offset: int) -> list[int]:
+        return self.token_ids[self.prompt_len + offset :]
 
     def num_output_tokens(self) -> int:
         return len(self.token_ids) - self.prompt_len

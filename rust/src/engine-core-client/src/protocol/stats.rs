@@ -117,6 +117,12 @@ pub struct SchedulerStats {
     pub cudagraph_stats: Option<CudagraphStats>,
     /// Estimated MFU/performance stats, when enabled.
     pub perf_stats: Option<PerfStats>,
+    /// K31 D-GATE (`VLLM_K31_DGATE_ACK=1` on the engine): ids of the requests
+    /// whose KV blocks the scheduler allocated since its previous stats, so
+    /// `kv_cache_usage` in this same snapshot already includes them. `None` =
+    /// the engine does not report allocations.
+    #[serde(default)]
+    pub k31_alloc_ids: Option<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -201,6 +207,34 @@ mod tests {
                     ..Default::default()
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn scheduler_stats_k31_alloc_ids_default_null_and_list() {
+        let mut payload = serde_json::json!({
+            "num_running_reqs": 1, "num_waiting_reqs": 2,
+            "step_counter": 0, "current_wave": 0, "kv_cache_usage": 0.5,
+            "prefix_cache_stats": {
+                "reset": false, "requests": 0, "queries": 0, "hits": 0,
+                "preempted_requests": 0, "preempted_queries": 0, "preempted_hits": 0
+            },
+            "kv_cache_eviction_events": [],
+            "ec_connector_stats": null
+        });
+        // Engines without VLLM_K31_DGATE_ACK omit it (older trees) or send None.
+        let decode = |payload: &serde_json::Value| -> SchedulerStats {
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(payload).unwrap()).unwrap()
+        };
+        assert_eq!(decode(&payload).k31_alloc_ids, None);
+        payload["k31_alloc_ids"] = serde_json::Value::Null;
+        assert_eq!(decode(&payload).k31_alloc_ids, None);
+        payload["k31_alloc_ids"] = serde_json::json!([]);
+        assert_eq!(decode(&payload).k31_alloc_ids, Some(vec![]));
+        payload["k31_alloc_ids"] = serde_json::json!(["cmpl-a-0", "cmpl-b-1"]);
+        assert_eq!(
+            decode(&payload).k31_alloc_ids,
+            Some(vec!["cmpl-a-0".to_string(), "cmpl-b-1".to_string()])
         );
     }
 }
