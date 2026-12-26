@@ -23,6 +23,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     fi_chunk_gated_delta_rule,
 )  # noqa: E402
 from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
+    dense_flashinfer_checkpoint_rows,
     plan_flashinfer_checkpoints,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
@@ -73,16 +74,19 @@ def test_flashinfer_gdn_prefill_passes_cu_seqlens_through(monkeypatch):
     reason="FlashInfer GDN prefill checkpoints need SM8.x, SM90, SM100 or SM120.",
 )
 @pytest.mark.parametrize(
-    ("offsets", "query_lens"),
+    ("offsets", "query_lens", "use_slots"),
     [
-        ([0, 128, 0, 192], [200, 50, 300]),  # 2 of 7 states used: slots
-        ([0, 128, 0, 128], [200, 50, 200]),  # all used: no slots
+        # 2 of 7 states used: slots, or all 7 written densely.
+        ([0, 128, 0, 192], [200, 50, 300], True),
+        ([0, 128, 0, 192], [200, 50, 300], False),
+        ([0, 128, 0, 128], [200, 50, 200], False),  # all used: no slots
     ],
+    ids=["slots", "dense", "all-used"],
 )
 @pytest.mark.parametrize("use_cp", [True, False])
 @pytest.mark.parametrize("ssm_dtype", [torch.float32, torch.bfloat16])
 def test_flashinfer_checkpoints_export_the_state_at_each_offset(
-    use_cp, ssm_dtype, offsets, query_lens
+    use_cp, ssm_dtype, offsets, query_lens, use_slots
 ):
     """Each exported checkpoint is the state of the prefill stopped there, and
     each prefill leaves its final state in its slot of the cache.
@@ -93,8 +97,9 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(
     row -1 (its slot holds a stale state). The leading decode row is outside
     the prefill kernel and the second prefill, here fresh, takes no
     checkpoint. Both FlashInfer routes are covered because `use_cp="auto"`
-    may take either (slots: non-CP only). The conv cache has MTP's spec slots
-    after the window, which the conv kernels leave alone.
+    may take either (slots: non-CP only), and without slots every emitted state
+    is written. The conv cache has MTP's spec slots after the window, which the
+    conv kernels leave alone.
     """
     torch.manual_seed(0)
     device = "cuda"
@@ -136,11 +141,20 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(
     every_n_tokens, cu_starts, rows, slots = plan_flashinfer_checkpoints(
         offsets, query_lens
     )
+    if not use_slots and slots is not None:
+        rows = dense_flashinfer_checkpoint_rows(offsets, every_n_tokens, cu_starts)
+        slots = None
     if slots is not None and use_cp:
         pytest.skip("FlashInfer takes checkpoint slots on the non-CP route only.")
+    if (
+        current_platform.is_device_capability_family(100)
+        and current_platform.get_cuda_runtime_major() < 13
+    ):
+        pytest.skip("FlashInfer's GDN prefill on SM100 needs CUDA 13.")
     # NaN, so a missing write fails.
+    num_rows = 2 if slots is not None else cu_starts[-1]
     state_checkpoints = torch.full(
-        (2, num_v_heads, head_dim, head_dim), float("nan"), device=device
+        (num_rows, num_v_heads, head_dim, head_dim), float("nan"), device=device
     ).to(ssm_dtype)
     fi_chunk_gated_delta_rule(
         q=q,
