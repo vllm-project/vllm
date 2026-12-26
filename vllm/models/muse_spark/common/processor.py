@@ -22,9 +22,18 @@ from vllm.config.multimodal import (
     ImageDummyOptions,
     VideoDummyOptions,
 )
-from vllm.inputs import MultiModalDataDict
-from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
-from vllm.multimodal.parse import MultiModalDataItems, MultiModalDataParser
+from vllm.inputs import ModalityData, MultiModalDataDict
+from vllm.multimodal.inputs import (
+    ImageItem,
+    MultiModalFieldConfig,
+    MultiModalKwargsItems,
+)
+from vllm.multimodal.parse import (
+    DictEmbeddingItems,
+    ModalityDataItems,
+    MultiModalDataItems,
+    MultiModalDataParser,
+)
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
@@ -484,6 +493,41 @@ class MuseSparkOmniVideoBackend(VideoBackend):
         return np.linspace(0, total - 1, n, dtype=int).tolist()
 
 
+def _image_field_config(
+    hf_inputs: Mapping[str, object],
+) -> dict[str, MultiModalFieldConfig]:
+    return {
+        "images": MultiModalFieldConfig.batched("image"),
+        "image_patch_counts": MultiModalFieldConfig.batched("image", keep_on_cpu=True),
+    }
+
+
+class MuseSparkOmniMultiModalDataParser(MultiModalDataParser):
+    """Also accepts images already run through `preprocess_image`.
+
+    Pass `{"images": [...], "image_patch_counts": [...]}` as a prompt's
+    `multi_modal_data["image"]`: the fp32 `[C, H, W]` tensors and token counts
+    that `preprocess_image` returns. The processor then uses them as they are,
+    so a caller can preprocess the images of many prompts in parallel ahead of
+    `LLM.generate`, which renders prompts one at a time. Needs
+    `enable_mm_embeds=True`.
+    """
+
+    def _parse_image_data(
+        self,
+        data: dict[str, Any] | ModalityData[ImageItem],
+    ) -> ModalityDataItems[Any, Any] | None:
+        if isinstance(data, dict):
+            return DictEmbeddingItems(
+                data,
+                modality="image",
+                required_fields={"images", "image_patch_counts"},
+                fields_factory=_image_field_config,
+            )
+
+        return super()._parse_image_data(data)
+
+
 class MuseSparkOmniProcessingInfo(BaseProcessingInfo):
     def get_placeholder(self, modality: str) -> str:
         if modality == "image":
@@ -563,7 +607,7 @@ class MuseSparkOmniProcessingInfo(BaseProcessingInfo):
         return modality_max
 
     def get_data_parser(self) -> MultiModalDataParser:
-        return MultiModalDataParser(
+        return MuseSparkOmniMultiModalDataParser(
             target_sr=self.audio_sample_rate,
             video_needs_metadata=True,
             expected_hidden_size=self._get_expected_hidden_size(),
@@ -725,10 +769,7 @@ class MuseSparkOmniMultiModalProcessor(
     ) -> Mapping[str, MultiModalFieldConfig]:
         config: dict[str, MultiModalFieldConfig] = {}
         if hf_inputs.get("images") is not None:
-            config["images"] = MultiModalFieldConfig.batched("image")
-            config["image_patch_counts"] = MultiModalFieldConfig.batched(
-                "image", keep_on_cpu=True
-            )
+            config.update(_image_field_config(hf_inputs))
         if hf_inputs.get("videos") is not None:
             config["videos"] = MultiModalFieldConfig.batched("video")
             config["video_patch_counts"] = MultiModalFieldConfig.batched(
