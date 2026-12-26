@@ -26,8 +26,8 @@ logger = init_logger(__name__)
 class GateLinear(ReplicatedLinear):
     """MoE gate linear layer with multi-tier GEMM dispatch:
 
-    1. cuteDSL ll_bf16_gemm (SM90+, M<=16, bf16 in, fp32 out,
-       any shape w/ K divisible by 8)
+    1. cuteDSL ll_bf16_gemm (SM90+; bf16 in, fp32 out, K divisible by 8;
+       M<=16, or M<=32 on SM12x)
     2. fp32 specialized kernel (bf16/fp32 in, fp32 out; SM90+
        model-specific shapes and batch limits, gfx950 any shape with M<=32)
     3. cuteDSL ll_fp32w_gemm (SM90+; bf16/fp16/fp32 in, fp32 out, any shape;
@@ -62,6 +62,9 @@ class GateLinear(ReplicatedLinear):
     # Largest batch for which tier 1 beats the cuBLAS epilogue. Subclasses
     # whose router shape stays ahead further up the range may raise it.
     LL_BF16_MAX_TOKENS = 16
+    # On SM12x, ll_bf16 with the SM12x default split-K config beats cuBLAS
+    # for every router shape measured up to M=32.
+    SM120_LL_BF16_MAX_TOKENS = 32
     # Largest batch for which tier 3 (ll_fp32w) beats cuBLAS.
     LL_FP32W_MAX_TOKENS = 32
     # On SM12x, ll_fp32w beats cuBLAS across measured router shapes up to
@@ -102,9 +105,20 @@ class GateLinear(ReplicatedLinear):
             and not batch_invariant
         )
 
+        sm120_ll_bf16_router = is_sm120 and not bias and not batch_invariant
+        if sm120_ll_bf16_router:
+            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+                is_available as is_ll_bf16_gemm_available,
+            )
+
+            sm120_ll_bf16_router = is_ll_bf16_gemm_available()
+
         # If fp32 compute is required and no specialized kernel is available,
         # store weights in fp32 so the fallback linear path computes in fp32.
-        if force_fp32_compute and not can_use_specialized_kernels:
+        # The bf16 kernels accumulate in fp32, so they keep the bf16 weight.
+        if force_fp32_compute and not (
+            can_use_specialized_kernels or sm120_ll_bf16_router
+        ):
             params_dtype = torch.float32
 
         super().__init__(
@@ -127,6 +141,7 @@ class GateLinear(ReplicatedLinear):
         can_use_specialized_kernels &= self.is_unquantized
 
         self.allow_specialized_router_gemm = can_use_specialized_kernels
+        self._sm120_ll_bf16_router = sm120_ll_bf16_router and self.is_unquantized
         self._sm120_ll_fp32w_router = (
             is_sm120 and self.is_unquantized and not bias and not batch_invariant
         )
@@ -208,9 +223,11 @@ class GateLinear(ReplicatedLinear):
         # SM90+ required because:
         # 1. PDL support. Both dot-product and split-K kernels.
         # 2. Thread Block Clusters. Split-K kernel for cross-CTA reduction.
-        # SM12x supports ll_fp32w_gemm (dot-product only, no clusters) for any
-        # fp32-weight router shape up to SM120_LL_FP32W_MAX_TOKENS (bf16/fp16)
-        # and SM120_LL_FP32W_FP32_MAX_TOKENS (fp32).
+        # SM12x supports ll_bf16_gemm for bf16 router weights and ll_fp32w_gemm
+        # (dot-product only, no clusters) for fp32 router weights, any router
+        # shape. Batch limits: SM120_LL_BF16_MAX_TOKENS,
+        # SM120_LL_FP32W_MAX_TOKENS (bf16/fp16 activations) and
+        # SM120_LL_FP32W_FP32_MAX_TOKENS (fp32 activations).
         self.allow_ll_bf16_gemm = False
         self.allow_ll_fp32w_gemm = False
         self._ll_fp32w_max_tokens = self.LL_FP32W_MAX_TOKENS
@@ -233,7 +250,12 @@ class GateLinear(ReplicatedLinear):
                 and self.weight.dtype == torch.float32
                 and self.out_dtype == torch.float32
             )
-        elif self._sm120_ll_fp32w_router:
+        if self._sm120_ll_bf16_router:
+            self.allow_ll_bf16_gemm = (
+                self.weight.dtype == torch.bfloat16 and self.out_dtype == torch.float32
+            )
+            self.LL_BF16_MAX_TOKENS = self.SM120_LL_BF16_MAX_TOKENS
+        if self._sm120_ll_fp32w_router:
             from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
                 is_available as is_ll_fp32w_gemm_available,
             )
@@ -324,7 +346,7 @@ class GateLinear(ReplicatedLinear):
             self._rocm_bf16x3_weight_eligible and out_dtype == torch.float32
         )
 
-        if self.allow_specialized_router_gemm:
+        if self.allow_specialized_router_gemm or self._sm120_ll_bf16_router:
             from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
                 is_available as is_ll_bf16_gemm_available,
             )
@@ -354,18 +376,13 @@ class GateLinear(ReplicatedLinear):
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
-        # Tier 1: cuteDSL ll_bf16_gemm (SM90+, bf16 in, fp32 out,
-        # any dims w/ K divisible by 8)
-        if (
-            self.allow_ll_bf16_gemm
-            and x.shape[0] <= self.LL_BF16_MAX_TOKENS
-            and x.dtype == torch.bfloat16
-        ):
-            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-                ll_bf16_gemm,
+        # Tier 1: cuteDSL ll_bf16_gemm (SM90+ and SM12x; bf16 in, fp32 out,
+        # K divisible by 8). Wrapped in a custom op so torch.compile / CUDA-graph
+        # capture does not freeze the runtime num_tokens branch.
+        if self.allow_ll_bf16_gemm and x.dtype == torch.bfloat16:
+            output = torch.ops.vllm.ll_bf16_router_gemm_dispatch(
+                x, self.weight, self.LL_BF16_MAX_TOKENS
             )
-
-            output = ll_bf16_gemm(x, self.weight)
             return self._return(output)
 
         # Tier 5: ROCm bf16x3 router GEMM. Checked before tier 2 because both
@@ -660,6 +677,42 @@ direct_register_custom_op(
     op_name="fp32_router_gemm_dispatch",
     op_func=fp32_router_gemm_dispatch_impl,
     fake_impl=fp32_router_gemm_dispatch_fake,
+)
+
+
+def ll_bf16_router_gemm_dispatch_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    max_tokens: int,
+) -> torch.Tensor:
+    """Run cuteDSL ll_bf16 for small batches, falling back to cuBLAS bf16->fp32.
+
+    A custom op for the same reason as `ll_fp32w_router_gemm_dispatch`. Every
+    router that allows ll_bf16 also meets the conditions of the cuBLAS tier.
+    """
+    if x.numel() == 0:
+        return x.new_empty((*x.shape[:-1], weight.shape[0]), dtype=torch.float32)
+
+    if x.shape[0] <= max_tokens:
+        from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import ll_bf16_gemm
+
+        return ll_bf16_gemm(x.contiguous(), weight)
+
+    return torch.mm(x, weight.T, out_dtype=torch.float32)
+
+
+def ll_bf16_router_gemm_dispatch_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    max_tokens: int,
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[0]), dtype=torch.float32)
+
+
+direct_register_custom_op(
+    op_name="ll_bf16_router_gemm_dispatch",
+    op_func=ll_bf16_router_gemm_dispatch_impl,
+    fake_impl=ll_bf16_router_gemm_dispatch_fake,
 )
 
 

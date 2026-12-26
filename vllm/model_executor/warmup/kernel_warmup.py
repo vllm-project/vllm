@@ -157,6 +157,7 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
         is_available as is_ll_bf16_gemm_available,
     )
     from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+        ll_bf16_gemm_c1_pdl_kernel,
         ll_bf16_gemm_kernel,
     )
 
@@ -175,6 +176,8 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
         shapes=shapes,
         m_values=_LL_BF16_WARMUP_M_RANGE,
     )
+    # M=1 dispatches to the PDL-prefetch variant, which has its own cache.
+    ll_bf16_gemm_c1_pdl_kernel.warmup(shapes=shapes, m_values=(1,))
 
 
 def _warmup_skinny_gemm(model: torch.nn.Module) -> None:

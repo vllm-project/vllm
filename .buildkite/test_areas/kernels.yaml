@@ -1209,12 +1209,14 @@ steps:
   - vllm/model_executor/kernels/linear/cute_dsl/_ll_bf16_dotprod.py
   - vllm/model_executor/kernels/linear/cute_dsl/_ll_bf16_splitk.py
   - tests/kernels/test_ll_bf16_gemm.py
+  - tests/kernels/test_ll_bf16_router_dispatch.py
   - vllm/model_executor/kernels/linear/cute_dsl/ll_fp32w.py
   - vllm/model_executor/kernels/linear/cute_dsl/_ll_fp32w_dotprod.py
   - tests/kernels/test_ll_fp32w_gemm.py
   commands:
     - nvidia-smi
     - pytest -v -s tests/kernels/test_ll_bf16_gemm.py
+    - pytest -v -s tests/kernels/test_ll_bf16_router_dispatch.py
     - pytest -v -s tests/kernels/test_ll_fp32w_gemm.py
   mirror:
     amd:
