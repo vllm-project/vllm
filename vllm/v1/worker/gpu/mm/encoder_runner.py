@@ -23,6 +23,7 @@ from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.utils import (
     EncoderTimingStats,
+    build_dummy_profile_mm_embeddings,
     reserve_encoder_cache_residency,
     sanity_check_mm_encoder_outputs,
 )
@@ -56,6 +57,8 @@ class EncoderRunner:
         self.enable_timing = enable_timing
         self.encoder_timing_registry: dict[str, EncoderTimingStats] = {}
         self._timing_lock = threading.Lock()
+        self._dummy_profile_modality: str | None = None
+        self._dummy_profile_num_items: int = 0
 
         self.inputs_embeds = torch.zeros(
             max_num_tokens, hidden_size, dtype=dtype, device=device
@@ -168,6 +171,8 @@ class EncoderRunner:
         self.encoder_cache.encoder_outputs.update(
             (f"tmp_{i}", output) for i, output in enumerate(dummy_encoder_outputs)
         )
+        self._dummy_profile_modality = dummy_modality
+        self._dummy_profile_num_items = len(dummy_encoder_outputs)
         cache_bytes = reserve_encoder_cache_residency(
             self.encoder_cache.encoder_outputs,
             dummy_encoder_outputs,
@@ -347,3 +352,21 @@ class EncoderRunner:
         # Copy to the pre-allocated buffer for CUDA graphs.
         self.inputs_embeds[: x.shape[0]] = x
         return self.inputs_embeds
+
+    @torch.inference_mode()
+    def profile_inputs_embeds(
+        self,
+        input_ids: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Exercise the serving embedding merge with cached dummy encoder outputs."""
+        dummy_mm = build_dummy_profile_mm_embeddings(
+            self.encoder_cache.encoder_outputs,
+            self._dummy_profile_num_items,
+            self._dummy_profile_modality,
+            input_ids.shape[0],
+            pin_memory=PIN_MEMORY,
+        )
+        if dummy_mm is None:
+            return None
+        mm_embeds, is_mm_embed = dummy_mm
+        return self.get_inputs_embeds(input_ids, mm_embeds, is_mm_embed)
