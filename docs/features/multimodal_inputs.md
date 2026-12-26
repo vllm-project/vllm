@@ -371,6 +371,39 @@ When `mm_device_do_normalize` is enabled (the default for models that support it
 
 Full example: [examples/generate/multimodal/vision_language_offline.py](../../examples/generate/multimodal/vision_language_offline.py)
 
+#### EmbeddingGemma2 video embeddings
+
+Use `LLM.embed` with a `<|video|>` placeholder to embed a video with
+`google/embeddinggemma-2`. For example:
+
+```python
+from transformers.video_utils import load_video
+from vllm import LLM
+
+if __name__ == "__main__":
+    frames, metadata = load_video("path/to/video.mp4", backend="opencv")
+    llm = LLM(
+        model="google/embeddinggemma-2",
+        runner="pooling",
+        max_model_len=8192,
+        enforce_eager=True,
+        gpu_memory_utilization=0.6,
+        limit_mm_per_prompt={"image": 0, "audio": 0, "video": 1},
+        mm_processor_kwargs={"videos_kwargs": {"fps": 1, "max_frames": 8}},
+    )
+    outputs = llm.embed([{
+        "prompt": "Describe this video: <|video|>",
+        "multi_modal_data": {"video": (frames, metadata)},
+    }])
+    print(outputs[0].outputs.embedding)
+```
+
+EmbeddingGemma2 accepts only `None` or `-1` as the effective `num_frames` value
+in `mm_processor_kwargs`, whether supplied directly or inside `videos_kwargs`.
+Use `fps` and `max_frames` to control sampling instead. When vLLM loads a video
+from a file or URL, set these options under `media_io_kwargs["video"]` instead,
+because sampling occurs during decoding.
+
 #### Video Token Pruning
 
 For supported models, vLLM can prune video tokens after the vision encoder to

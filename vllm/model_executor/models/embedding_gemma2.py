@@ -766,9 +766,27 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
 
         processor = self.info.get_hf_processor()
         video_outputs: dict[str, Any] = {}
+        video_options = self.info._get_effective_mm_processor_kwargs(hf_kwargs)[
+            "videos_kwargs"
+        ]
+        request_video_kwargs = hf_kwargs.get("videos_kwargs")
+        normalized_video_kwargs = {
+            **(
+                request_video_kwargs
+                if isinstance(request_video_kwargs, Mapping)
+                else {}
+            ),
+            "num_frames": None,
+        }
+        processor_kwargs = dict(hf_kwargs)
+        if video_options.get("num_frames") == -1:
+            processor_kwargs["videos_kwargs"] = normalized_video_kwargs
 
         if videos := hf_data.pop("videos", []):
             assert isinstance(videos, list)
+
+            base_video_mm_kwargs = dict(processor_kwargs)
+            base_video_mm_kwargs["return_metadata"] = True
 
             all_video_pixel_values: list[torch.Tensor] = []
             all_video_position_ids: list[torch.Tensor] = []
@@ -777,17 +795,9 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
             video_timestamps_per_video: list[list[float]] = []
             video_frame_counts: list[int] = []
 
-            add_ts = self.info._get_effective_mm_processor_kwargs(hf_kwargs)[
-                "videos_kwargs"
-            ]["add_timestamps"]
+            add_ts = video_options["add_timestamps"]
             for item in videos:
                 video_array, metadata = item
-
-                if hf_kwargs.get("num_frames") not in (-1, None):
-                    raise ValueError(
-                        "EmbeddingGemma2 does not accept num_frames; "
-                        "use max_frames/fps."
-                    )
 
                 if isinstance(metadata, dict):
                     if not metadata.get("do_sample_frames", True) and any(
@@ -822,9 +832,7 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
                         )
                     metadata_obj = metadata
 
-                video_mm_kwargs = dict(hf_kwargs)
-                video_mm_kwargs.pop("num_frames", None)
-                video_mm_kwargs["return_metadata"] = True
+                video_mm_kwargs = dict(base_video_mm_kwargs)
                 if isinstance(metadata, dict) and "do_sample_frames" in metadata:
                     video_mm_kwargs["do_sample_frames"] = metadata["do_sample_frames"]
                 elif hasattr(metadata, "do_sample_frames"):
@@ -834,6 +842,15 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
                 video_kwargs = self.info.ctx.get_hf_processor_kwargs(
                     hf_processor, video_mm_kwargs, scope="videos_kwargs"
                 )
+                num_frames = video_kwargs.get("num_frames")
+                if num_frames not in (-1, None):
+                    raise ValueError(
+                        "EmbeddingGemma2 does not accept num_frames; "
+                        "use max_frames/fps."
+                    )
+                if num_frames == -1:
+                    video_mm_kwargs["videos_kwargs"] = normalized_video_kwargs
+                    video_kwargs["num_frames"] = None
                 video_processor = hf_processor.video_processor
                 frame_count = self._get_video_frame_count(
                     len(video_array), metadata_obj, video_processor, video_kwargs
@@ -947,7 +964,7 @@ class EmbeddingGemma2MultiModalProcessor(Gemma4MultiModalProcessor):
                 )
             remaining_prompt_text = self.dummy_inputs.get_dummy_text(remaining_counts)
 
-            call_kwargs = dict(hf_kwargs)
+            call_kwargs = dict(processor_kwargs)
             call_kwargs.pop("num_frames", None)
             processed_data = self.info.ctx.call_hf_processor(
                 self.info.get_hf_processor(**call_kwargs),
