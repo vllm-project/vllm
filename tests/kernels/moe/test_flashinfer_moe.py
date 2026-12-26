@@ -121,6 +121,97 @@ def test_flashinfer_swigluoai_params_are_forwarded(activation, monkeypatch):
         )
 
 
+@pytest.mark.parametrize("num_experts", [1, 4])
+@pytest.mark.parametrize("prequantized", [False, True])
+def test_flashinfer_nvfp4_fc1_scale_argument(num_experts, prequantized, monkeypatch):
+    from vllm.model_executor.layers.fused_moe.config import nvfp4_moe_quant_config
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+        NvFp4MoeBackend,
+        make_nvfp4_moe_quant_config,
+    )
+
+    a13 = (
+        torch.full((num_experts,), 4.0)
+        if prequantized
+        else torch.arange(1, num_experts + 1, dtype=torch.float32)
+    )
+    a2 = torch.arange(2, num_experts + 2, dtype=torch.float32)
+    w1_scale = torch.zeros((num_experts, 256, 8), dtype=torch.float8_e4m3fn)
+    w2_scale = torch.zeros((num_experts, 128, 8), dtype=torch.float8_e4m3fn)
+    g1 = torch.ones(num_experts)
+    g2 = torch.full((num_experts,), 2.0)
+    if prequantized:
+        quant_config = make_nvfp4_moe_quant_config(
+            NvFp4MoeBackend.FLASHINFER_CUTLASS,
+            w1_scale,
+            w2_scale,
+            g1,
+            g2,
+            a13,
+            a2,
+        )
+    else:
+        quant_config = nvfp4_moe_quant_config(
+            g1,
+            g2,
+            1.0 / a13,
+            1.0 / a2,
+            w1_scale,
+            w2_scale,
+        )
+    experts = FlashInferExperts(
+        moe_config=FusedMoEConfig(
+            num_experts=num_experts,
+            num_local_experts=num_experts,
+            num_logical_experts=num_experts,
+            experts_per_token=1,
+            hidden_dim=128,
+            intermediate_size=128,
+            activation=MoEActivation.SILU,
+            device="cpu",
+            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            in_dtype=torch.bfloat16,
+            routing_method=RoutingMethodType.TopK,
+        ),
+        quant_config=quant_config,
+    )
+    call_args = {}
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.experts."
+        "flashinfer_cutlass_moe.flashinfer_cutlass_fused_moe",
+        lambda **kwargs: call_args.update(kwargs),
+    )
+    experts.apply(
+        output=torch.empty((1, 128), dtype=torch.bfloat16),
+        hidden_states=torch.zeros(
+            (1, 64 if prequantized else 128),
+            dtype=torch.uint8 if prequantized else torch.bfloat16,
+        ),
+        w1=torch.zeros((num_experts, 256, 64), dtype=torch.uint8),
+        w2=torch.zeros((num_experts, 128, 64), dtype=torch.uint8),
+        topk_weights=torch.ones((1, 1)),
+        topk_ids=torch.zeros((1, 1), dtype=torch.int64),
+        activation=MoEActivation.SILU,
+        global_num_experts=num_experts,
+        expert_map=None,
+        a1q_scale=torch.ones((1, 8)) if prequantized else None,
+        a2_scale=None,
+        workspace13=None,
+        workspace2=None,
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    scales = call_args["quant_scales"]
+    expected = (1.0 / a13)[0] if prequantized else 1.0 / a13
+    torch.testing.assert_close(scales[0], expected, rtol=0, atol=0)
+    assert scales[0].device == a13.device and scales[0].dtype == a13.dtype
+    assert scales[2] is g1 and scales[5] is g2
+    assert scales[3] is quant_config.a2_gscale
+    torch.testing.assert_close(scales[3], 1.0 / a2, rtol=0, atol=0)
+    assert torch.equal(scales[1], w1_scale.view(torch.int32))
+    assert torch.equal(scales[4], w2_scale.view(torch.int32))
+
+
 @pytest.mark.parametrize("m,n,k", MNK_FACTORS)
 @pytest.mark.parametrize("e", [40, 64, 256])
 @pytest.mark.parametrize("topk", [1, 6, 8])
