@@ -25,6 +25,7 @@ class DmaCopyBackend:
     def __init__(self) -> None:
         self._store_params: BatchMemcpyParams | None = None
         self._load_params: BatchMemcpyParams | None = None
+        self._overlapped_load_params: BatchMemcpyParams | None = None
         self._load_stream: torch.cuda.Stream | None = None
         self._store_stream: torch.cuda.Stream | None = None
         self._queue: queue.SimpleQueue | None = None
@@ -57,6 +58,14 @@ class DmaCopyBackend:
             src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
         )
 
+        self._overlapped_load_params = self._load_params
+        if current_platform.is_cuda() and self._load_params.bpb.size:
+            # Bound the DMA work queued ahead of the next forward's metadata.
+            largest = max(1, int(self._load_params.bpb.max()))
+            self._overlapped_load_params = self._load_params._replace(
+                restore_max_descriptors=max(1, (32 << 20) // largest)
+            )
+
         self._queue = queue.SimpleQueue()
         self._thread = threading.Thread(
             target=self._copy_loop,
@@ -73,8 +82,12 @@ class DmaCopyBackend:
         event_idx: int,
         events_list: list[tuple[int, torch.Event]],
         wait_event: torch.Event | None = None,
+        *,
+        overlap_compute: bool = False,
     ) -> None:
         params = self._store_params if is_store else self._load_params
+        if overlap_compute and not is_store:
+            params = self._overlapped_load_params
         assert params is not None and self._queue is not None
         self._queue.put(
             (
