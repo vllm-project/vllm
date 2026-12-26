@@ -2161,6 +2161,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 if context_len:
                     if self.extensible_kv_cache is not None:
                         num_blocks = self.extensible_kv_cache.num_committed_blocks
+                        if num_blocks == self.extensible_kv_cache.min_committed_blocks:
+                            # A second block may only be mapped as guard padding.
+                            num_blocks = 1
                     else:
                         num_blocks = self.kv_cache_config.num_blocks
                     set_dummy_context(
@@ -2170,6 +2173,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.kv_cache_config.num_blocks_per_group(num_blocks),
                         self.max_model_len,
                         input_block_tables=block_tables,
+                        kv_cache_config=self.kv_cache_config,
                     )
 
         if self.dcp_size > 1 and not (dummy_run and skip_attn_for_dummy_run):

@@ -12,6 +12,7 @@ from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
     from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata
@@ -272,6 +273,8 @@ def set_dummy_context(
     num_kv_blocks_per_group: Sequence[int],
     max_model_len: int,
     input_block_tables: Sequence[torch.Tensor] | None = None,
+    *,
+    kv_cache_config: "KVCacheConfig | None" = None,
 ) -> None:
     """Give each dummy request context_len of context, for profiling step cost
     and for DCP FULL cudagraph capture."""
@@ -299,10 +302,37 @@ def set_dummy_context(
         torch.from_numpy(local_pos + context_len)
     )
 
+    # Circular buffers derive write slots from the block table. Block 0
+    # disables writes, and wrapping would let requests overwrite each other.
+    # Reserve the tail of each pool before assigning synthetic KV reads.
+    ring_groups: set[int] = set()
+    read_limits: dict[int, int] = {}
+    if kv_cache_config is not None:
+        from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+
+        for i, group in enumerate(kv_cache_config.kv_cache_groups):
+            if not issubclass(group.manager_cls, CircularBufferManager):
+                continue
+            ring_groups.add(i)
+            pool = kv_cache_config.block_pool_ids[i]
+            end = read_limits.get(pool, num_kv_blocks_per_group[i])
+            state_blocks = input_block_tables[i][:num_reqs, 0]
+            if end <= num_reqs:
+                # Keep writes disabled if the group cannot fit.
+                state_blocks.zero_()
+                continue
+            read_limits[pool] = end - num_reqs
+            torch.arange(end - num_reqs, end, out=state_blocks)
+
     seq_len = context_len + query_len
-    for block_table, block_size, num_kv_blocks in zip(
-        input_block_tables, block_tables.block_sizes, num_kv_blocks_per_group
+    for i, (block_table, block_size, num_kv_blocks) in enumerate(
+        zip(input_block_tables, block_tables.block_sizes, num_kv_blocks_per_group)
     ):
+        if i in ring_groups:
+            continue
+        if kv_cache_config is not None:
+            pool = kv_cache_config.block_pool_ids[i]
+            num_kv_blocks = read_limits.get(pool, num_kv_blocks)
         num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
         # Spans are disjoint until the pool runs out, then they wrap and share
         # blocks: profiling only needs the reads to be realistic, not distinct.
