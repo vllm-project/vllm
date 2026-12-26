@@ -8,11 +8,13 @@ import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.config.speculative import (
+    SpeculativeConfig,
     build_dynamic_kv_schedule_lookup,
     build_dynamic_sd_schedule_lookup,
     get_dynamic_sd_k_to_max_batch_size,
     lookup_dynamic_kv_k,
 )
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -328,6 +330,9 @@ def test_dynamic_kv_schedule_excludes_shadowed_caps():
         ([(0.0, 1.2, 4)], r"within \[0.0, 1.0\]"),
         ([(0.0, 0.7, 8), (0.65, 1.0, 0)], "non-overlapping and sorted"),
         ([(0.0, 1.0, -1)], "values must be >= 0"),
+        ([(0.0, 1.0, True)], "must be integers"),
+        ([(0.0, 1.0, 3.5)], "must be integers"),
+        ([(0.0, None, 4)], "must be numeric"),
         ([(0.0, float("nan"), 4)], "must be finite"),
     ],
 )
@@ -403,6 +408,34 @@ def test_scheduler_switches_at_exact_eleven_sixteenths_kv_usage(
 
 
 @pytest.mark.parametrize(
+    "cutoff,num_requests,expected_k",
+    [
+        (0.1, 1, 0),
+        (0.2, 1, 4),
+        (0.2, 2, 0),
+        (0.3, 2, 4),
+        (0.3, 3, 0),
+    ],
+)
+def test_scheduler_switches_at_exact_decimal_kv_usage(
+    cutoff, num_requests, expected_k
+):
+    # 11 blocks (10 usable after the null block) hit exact tenths where
+    # `1.0 - free / total` drifts below 0.1 and 0.2 in IEEE-754 float.
+    scheduler = create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=1024,
+        num_blocks=11,
+        block_size=16,
+        num_speculative_tokens=4,
+        num_speculative_tokens_per_kv_usage=[(0.0, cutoff, 4), (cutoff, 1.0, 0)],
+    )
+    output = _add_requests_and_schedule(scheduler, num_requests, num_tokens=16)
+    assert scheduler.kv_cache_manager.usage == num_requests / 10
+    assert output.num_spec_tokens_to_schedule == expected_k
+
+
+@pytest.mark.parametrize(
     "num_requests,num_tokens,expected_k",
     [
         (3, 16, 4),  # 3/19 blocks in use, so the batch cap wins.
@@ -444,3 +477,28 @@ def test_dynamic_kv_sd_disabled_for_moe_data_parallel():
         is None
     )
     assert scheduler.dynamic_sd_kv_lookup is None
+
+
+def test_block_pool_get_usage_exact_tenths():
+    empty_pool = BlockPool(num_gpu_blocks=1, enable_caching=False, hash_block_size=16)
+    assert empty_pool.get_usage() == 0
+
+    pool = BlockPool(num_gpu_blocks=11, enable_caching=False, hash_block_size=16)
+    allocated = []
+    assert pool.get_usage() == 0.0
+    for used in range(1, 11):
+        allocated.extend(pool.get_new_blocks(1))
+        assert pool.get_usage() == used / 10
+    pool.free_blocks(allocated)
+    assert pool.get_usage() == 0.0
+
+
+def test_dynamic_kv_sd_disabled_when_prefill_skips_verification():
+    config = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=4,
+        prefill_skip_draft_verification=True,
+        num_speculative_tokens_per_kv_usage=[(0.0, 0.5, 4), (0.5, 1.0, 0)],
+    )
+    assert config.num_speculative_tokens_per_kv_usage is None
+    assert not config.uses_dynamic_speculative_decoding()

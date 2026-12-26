@@ -2457,9 +2457,18 @@ def validate_and_normalize_dynamic_kv_schedule(
             raise ValueError(
                 "KV-usage range endpoints must be numeric values in [0.0, 1.0]."
             )
-        usage_start = float(raw_start)
-        usage_end = float(raw_end)
-        num_speculative_tokens = int(raw_k)
+        if isinstance(raw_k, bool) or not isinstance(raw_k, int):
+            raise ValueError(
+                "num_speculative_tokens_per_kv_usage values must be integers."
+            )
+        try:
+            usage_start = float(raw_start)
+            usage_end = float(raw_end)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "KV-usage range endpoints must be numeric values in [0.0, 1.0]."
+            ) from exc
+        num_speculative_tokens = raw_k
 
         if not (math.isfinite(usage_start) and math.isfinite(usage_end)):
             raise ValueError(
