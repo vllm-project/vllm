@@ -17,7 +17,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from tests.v1.core.utils import full_layer, new_kv_cache_group, sliding_window_layer
+from tests.v1.core.utils import (
+    chunked_local_layer,
+    full_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+)
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     create_worker_offload_region,
 )
@@ -88,6 +93,10 @@ def _groups(layout):
         "full/swa3": lambda: [
             full_layer(AttentionSpec(**kw)),
             sliding_window_layer(AttentionSpec(**kw), sliding_window=3 * BS),
+        ],
+        "full/local4": lambda: [
+            full_layer(AttentionSpec(**kw)),
+            chunked_local_layer(AttentionSpec(**kw), attention_chunk_size=4 * BS),
         ],
     }[layout]()
     return [new_kv_cache_group([f"layer{i}"], s) for i, s in enumerate(specs)]
@@ -221,7 +230,7 @@ def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
 
 @pytest.mark.parametrize(
     "layout,expected_hit_tokens",
-    [("full", 48), ("full/full", 24), ("full/swa2", 40)],
+    [("full", 48), ("full/full", 24), ("full/swa2", 40), ("full/local4", 48)],
 )
 def test_oversized_hit_is_looked_up_only_to_the_cpu_tier_capacity(
     layout, expected_hit_tokens

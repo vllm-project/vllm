@@ -634,14 +634,27 @@ class OffloadingConnectorScheduler(OffloadingParent):
         max_load_keys = req_status.offloading_context.max_load_keys
         if (
             max_load_keys is not None
-            and self._num_keys_to_commit(req_status, max_hit_size_tokens)
+            and sum(self._num_keys_to_commit(req_status, max_hit_size_tokens))
             > max_load_keys
         ):
             unit = self._load_boundary_unit()
-            max_hit_size_tokens = unit * bisect_right(
-                range(unit, max_hit_size_tokens + 1, unit),
-                max_load_keys,
-                key=lambda num_tokens: self._num_keys_to_commit(req_status, num_tokens),
+            boundaries = range(unit, max_hit_size_tokens + 1, unit)
+
+            def num_full_attention_keys(num_tokens: int) -> int:
+                num_keys = self._num_keys_to_commit(req_status, num_tokens)
+                return sum(num_keys[i] for i in self._full_attention_groups)
+
+            # A sparse group can read fewer keys at a longer boundary, so only
+            # the full attention count is sorted. Search down from its limit.
+            fits = bisect_right(boundaries, max_load_keys, key=num_full_attention_keys)
+            max_hit_size_tokens = next(
+                (
+                    num_tokens
+                    for num_tokens in reversed(boundaries[:fits])
+                    if sum(self._num_keys_to_commit(req_status, num_tokens))
+                    <= max_load_keys
+                ),
+                0,
             )
         if self._sliding_window_groups and self._mamba_align_size is not None:
             # Constrain hit-window to the mamba block size.
@@ -1940,14 +1953,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def _num_keys_to_commit(
         self, req_status: RequestOffloadState, num_cached_tokens: int
-    ) -> int:
-        """Return how many keys a load to num_cached_tokens reads."""
-        return sum(
+    ) -> list[int]:
+        """Return how many keys of each group a load to num_cached_tokens reads."""
+        return [
             max(cdiv(num_cached_tokens, config.tokens_per_chunk) - start_chunk_idx, 0)
             for config, _, start_chunk_idx in self._load_ranges(
                 req_status, num_cached_tokens
             )
-        )
+        ]
 
     def _keys_to_commit(
         self, req_status: RequestOffloadState, num_cached_tokens: int
