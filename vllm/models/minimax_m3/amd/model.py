@@ -35,7 +35,11 @@ from vllm.config import (
     VllmConfig,
     get_current_vllm_config,
 )
-from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.mxfp8.aiter import (
@@ -180,6 +184,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 if TYPE_CHECKING:
+    from .gfx1250_mono.launches import Gfx1250Launches
     from .mono.dispatch import MonoDecode
     from .specialized_decode.runtime.decode import SpecializedDecode
 
@@ -593,6 +598,33 @@ class MiniMaxM3MoE(nn.Module):
 
         return final_hidden_states.view(num_tokens, hidden_dim)
 
+    def forward_routed(
+        self,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        x_mxfp4: tuple[torch.Tensor, torch.Tensor],
+        expert_map: torch.Tensor,
+        shared_output: torch.Tensor,
+    ) -> torch.Tensor:
+        """`forward` with the routes, the routed input (MXFP4) and the shared
+        expert's output already computed (the gfx1250 MoE-front launch), on
+        AITER's MXFP4 W4A4 experts without expert parallelism."""
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import triton_weight
+
+        routed = self.experts.routed_experts
+        fused = routed.quant_method.moe_kernel.fused_experts.apply_routes(
+            *x_mxfp4,
+            triton_weight(routed, "w13_weight"),
+            triton_weight(routed, "w2_weight"),
+            topk_weights,
+            topk_ids,
+            expert_map,
+            routed.activation,
+        )
+        if self.routed_scaling_factor != 1.0:
+            fused *= self.routed_scaling_factor
+        return tensor_model_parallel_all_reduce(shared_output + fused)
+
 
 class MiniMaxM3Attention(nn.Module):
     """Dense attention with per-head QK norm and partial RoPE."""
@@ -731,6 +763,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     projections (`sparse_disable_index_value` set for every sparse layer), so
     `index_{v,o}_proj` are never created.
     """
+
+    # set on the backbone's layers by `--monokernel` on gfx1250 (gfx1250_mono/)
+    _gfx1250_launches: "Gfx1250Launches | None" = None
 
     def __init__(
         self,
@@ -1132,9 +1167,18 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor | QuantizedActivation,
-    ) -> torch.Tensor:
+        skip_o_proj: bool = False,
+    ) -> torch.Tensor | QuantizedActivation:
+        """`skip_o_proj`: return o_proj's input (the attention output) instead,
+        for a fused launch that runs o_proj itself."""
+        fused = None
+        if self._gfx1250_launches is not None:
+            fused = self._gfx1250_launches.qkv_chain(self, positions, hidden_states)
         fwd_slot_mapping = get_forward_context().slot_mapping
-        if (
+        attn_output: torch.Tensor | QuantizedActivation
+        if fused is not None:
+            attn_output = self._attend_nvfp4(*fused)
+        elif (
             self.akr_qkv_insert
             and isinstance(fwd_slot_mapping, dict)
             and self.layer_name in fwd_slot_mapping
@@ -1154,6 +1198,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             # Single fused projection emitting [q | k | v | index_q | index_k].
             qkv, _ = self.qkv_proj(hidden_states)
             attn_output = self.attend(positions, qkv)
+        if skip_o_proj:
+            return attn_output
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -1563,6 +1609,8 @@ def _can_fuse_input_norm_mxfp8(qkv_proj: nn.Module) -> bool:
 class MiniMaxM3DecoderLayer(nn.Module):
     # set on the backbone's MoE layers when a glue path is on (glue/runtime.py)
     _m3_glue: M3Glue | None = None
+    # set on the backbone's layers by `--monokernel` on gfx1250 (gfx1250_mono/)
+    _gfx1250_launches: "Gfx1250Launches | None" = None
 
     def __init__(
         self,
@@ -1706,6 +1754,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
         else:
             attn_input, residual = self.input_layernorm(hidden_states, residual)
+        launches = self._gfx1250_launches
+        if launches is not None and launches.front_takes(self, residual):
+            # one launch from o_proj through the router and the shared expert
+            attn_output = self.self_attn(positions, attn_input, skip_o_proj=True)
+            return launches.front_run(self, attn_output, residual)
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=attn_input,
@@ -1909,6 +1962,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             ["hidden_states", "residual"], config.hidden_size
         )
         self._mono: MonoDecode | None = None
+        self.gfx1250_launches: Gfx1250Launches | None = None
         if vllm_config.kernel_config.monokernel:
             self._init_monokernel(vllm_config)
         self.akr_arnorm = False
@@ -1955,7 +2009,18 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
     def _init_mono_decode(self, vllm_config: VllmConfig) -> str | None:
         """Set up the whole-layer mono decode if the deployment fits it, else the
-        FFN-only specialized decode. Returns why neither fits, or None."""
+        FFN-only specialized decode; on gfx1250, the TP4 decode launches
+        (`gfx1250_mono/`). Returns why none fits, or None."""
+        from vllm.platforms.rocm import on_gfx1250
+
+        if on_gfx1250():
+            from .gfx1250_mono.launches import Gfx1250Launches, config_refusal
+
+            if (why := config_refusal(vllm_config)) is not None:
+                return f"MiniMax-M3 gfx1250 decode launches unsupported: {why}"
+            logger.info("MiniMax-M3 --monokernel: gfx1250 TP4 decode launches")
+            self.gfx1250_launches = Gfx1250Launches(self)
+            return None
         why: str | None
         try:
             from vllm.models.minimax_m3.amd.mono.dispatch import (
@@ -2020,6 +2085,26 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         # after every layer's own processing (children first)
         if self.akr_arnorm:
             akr_arnorm.init(self)
+
+    def _maybe_add_hidden_state(
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        layer_idx: int,
+        hidden_states: torch.Tensor | Mxfp8Carry,
+        residual: torch.Tensor | None,
+    ) -> list[torch.Tensor]:
+        if not isinstance(hidden_states, Mxfp8Carry):
+            return super()._maybe_add_hidden_state(
+                aux_hidden_states, layer_idx, hidden_states, residual
+            )
+        # a gfx1250 MoE-tail launch's carry: its residual is the layer's
+        # output stream (hidden + residual)
+        if (
+            layer_idx >= self._aux_first_local_layer
+            and layer_idx in self.aux_hidden_state_layers
+        ):
+            aux_hidden_states.append(hidden_states.res_local.clone())
+        return aux_hidden_states
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -2177,6 +2262,10 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
+            if self.model.gfx1250_launches is not None:
+                from .gfx1250_mono import lm_head_stream
+
+                lm_head_stream.install(self.lm_head)
         else:
             self.lm_head = PPMissingLayer()
         if (
