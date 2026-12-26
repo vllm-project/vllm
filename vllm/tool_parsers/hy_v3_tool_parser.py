@@ -422,22 +422,13 @@ class HYV3ToolParser(ToolParser):
         if self.tool_calls_start_token_id not in current_token_ids:
             return DeltaMessage(content=delta_text)
 
-        # Encountered tool_calls start tag; extract preceding content and buffer
+        # A delta can close one tool block and open the next.
         content_delta: str | None = None
-        if self.tool_calls_start_token in delta_text:
-            text_parts = delta_text.split(self.tool_calls_start_token)
-            self._buffer += text_parts[-1]
-            content_delta = text_parts[0] or None
-        else:
-            self._buffer += delta_text
-
-        # Encountered finish, extract valid arguments
-        if (
-            current_text.find(self.tool_call_end_token + self.tool_calls_end_token)
-            != -1
-            and self._buffer.find(self.tool_call_end_token) == -1
-        ):
-            self._buffer += self.tool_call_end_token + self.tool_calls_end_token
+        before, marker, after = delta_text.partition(self.tool_calls_start_token)
+        if marker and self.tool_calls_end_token not in before:
+            content_delta = before or None
+            delta_text = after
+        self._buffer += delta_text
 
         cur_text = self._buffer
 
