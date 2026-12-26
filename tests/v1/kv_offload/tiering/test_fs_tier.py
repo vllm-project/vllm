@@ -907,6 +907,10 @@ def test_fs_tier_rejects_invalid_thread_counts(
         (0, "root_dir must be a path, got 0"),
         (123, "root_dir must be a path, got 123"),
         ([], r"root_dir must be a path, got \[\]"),
+        (
+            np.array(["a", "b"]),
+            r"root_dir must be a path, got array\(\['a', 'b'\], dtype='<U1'\)",
+        ),
         ("/tmp/kv\x00x", r"root_dir must be a path, got '/tmp/kv\\x00x'"),
     ],
 )

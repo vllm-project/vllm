@@ -7,6 +7,7 @@ until explicitly released, allowing precise control over when the manager
 observes store completions and their apparent latency.
 """
 
+import sys
 import threading
 import time
 from collections.abc import Iterable
@@ -833,6 +834,19 @@ class TestStoreFailures:
         assert bp.is_under_pressure() is True
         with patch("time.monotonic") as mock_time:
             mock_time.return_value = bp._last_update + 60.0
+            assert bp.is_under_pressure() is False
+
+    def test_failure_pressure_with_huge_high_water_mark_decays(self):
+        """A huge but finite high-water mark must not push the EMA to inf,
+        which idle decay could never bring back below the low-water mark."""
+        bp = self._make_detector(
+            high_water_s=1e308, low_water_s=1.0, failure_threshold=1
+        )
+        bp.on_store_failed()
+        assert bp._ema <= sys.float_info.max
+        assert bp.is_under_pressure() is True
+        with patch("time.monotonic") as mock_time:
+            mock_time.return_value = bp._last_update + 1e6
             assert bp.is_under_pressure() is False
 
     @pytest.mark.parametrize("probe_succeeds", [False, True])

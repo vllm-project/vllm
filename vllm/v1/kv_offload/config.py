@@ -25,7 +25,7 @@ def get_bool_option(extra_config: Mapping[str, Any], key: str, default: bool) ->
 
 def check_path_option(key: str, value: Any) -> str:
     """Return a non-empty string path, rejecting None, empty, or non-path values."""
-    if value is None or value == "":
+    if value is None or (isinstance(value, str) and not value):
         raise ValueError(f"{key} must be specified")
     if not isinstance(value, (str, os.PathLike)):
         raise ValueError(f"{key} must be a path, got {value!r}")

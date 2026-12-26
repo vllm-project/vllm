@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import sys
 import time
 from abc import ABC, abstractmethod
 
@@ -419,7 +420,9 @@ class EMABackpressureDetector(BackpressureDetector):
         self._healthy_streak = 0
         if self._consecutive_failures < self._failure_threshold:
             return
-        self._ema = max(self._ema, self._high * self._FAILURE_EMA_FACTOR)
+        self._ema = max(
+            self._ema, min(self._high * self._FAILURE_EMA_FACTOR, sys.float_info.max)
+        )
         self._last_update = time.monotonic()
         self._under_pressure = True
         self._failure_tripped = True
