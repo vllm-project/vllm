@@ -213,3 +213,16 @@ def test_onednn_gemm(
             use_stride=use_stride,
             dtype=dtype,
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_static_int8_quant_rounds_to_nearest(dtype: torch.dtype):
+    """Values between two steps go to the nearest one, not toward zero."""
+    # A power-of-two scale keeps input / scale exact, so equality is exact too.
+    scale = torch.tensor(0.25)
+    x = (torch.arange(-512, 512) / 16).to(dtype).view(8, 128)
+
+    out, _, _ = ops.onednn_scaled_int8_quant(x, scale)
+
+    expected = (x.float() / scale).round().clamp(-128, 127).to(torch.int8)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
