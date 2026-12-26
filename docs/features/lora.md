@@ -564,6 +564,16 @@ vllm serve model --enable-lora --lora-target-modules o_proj qkv_proj down_proj
 
 `--lora-target-modules` is an explicit allowlist for module names or suffixes such as `o_proj`, `qkv_proj`, and `gate_proj`. When set, this list takes precedence over `--enable-lora-embedding-modules`.
 
+An entry of the form `re:<pattern>` matches full module names with Python's `re.fullmatch`. Use it when your adapters train only some layers, so that the other layers get no LoRA wrapper and run no LoRA kernels:
+
+```bash
+# Apply LoRA only to the attention projections of layers 24-39
+vllm serve model --enable-lora \
+    --lora-target-modules 're:.*[.]layers[.](2[4-9]|3[0-9])[.]self_attn[.](qkv_proj|o_proj)'
+```
+
+Regex entries match vLLM's runtime module names, which may differ from the names in the adapter checkpoint (for example the packed `qkv_proj` instead of `q_proj`, `k_proj` and `v_proj`).
+
 ### Embedding Modules
 
 By default, LoRA skips embedding modules (input embeddings and `lm_head`), so vLLM allocates no LoRA buffers for them.
