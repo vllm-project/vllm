@@ -16,14 +16,12 @@
 
 #pragma once
 
-// Only the ATen/c10 surface is needed here (at::Tensor, the CUDA stream/guard
-// helpers and TORCH_CHECK). <torch/all.h> also drags in autograd, nn and jit,
-// which is ~7 s of the ~9.5 s frontend of every attention translation unit.
-#include <ATen/DeviceGuard.h>
-#include <ATen/core/Tensor.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/util/Exception.h>
+// These kernels link into _C and use only the LibTorch stable ABI.
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/util/Exception.h>
+
+#include "torch_utils.h"
 
 #include <optional>
 #include <hip/hip_fp8.h>
@@ -98,6 +96,12 @@ __device__ __forceinline__ Vec mask_v_cache_padding(Vec values,
   }
   return values;
 }
+
+// gfx1170 and gfx1171 predefine __GFX11__ but their WMMA hardware is
+// RDNA4-class, so they take the __GFX12__ path below instead of the RDNA3 one.
+#if defined(__gfx1170__) || defined(__gfx1171__)
+  #define __HIP__GFX117X__
+#endif
 
 #if defined(__HIP__GFX9__)
 
@@ -1804,7 +1808,7 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_reduce_kernel(
   }
 }
 
-#elif defined(__GFX11__)
+#elif defined(__GFX11__) && !defined(__HIP__GFX117X__)
 
 using floatx8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
@@ -2582,7 +2586,7 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_reduce_kernel(
   out_ptr[threadIdx.x] = from_float<scalar_t>(acc);
 }
 
-#elif defined(__GFX12__)
+#elif defined(__GFX12__) || defined(__HIP__GFX117X__)
 
 using floatx8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
@@ -2604,20 +2608,78 @@ typedef struct _B8x16 {
   _B8x8 xy[2];
 } _B8x16;
 
+  #if defined(__gfx1250__)
+// gfx1250 has no 16x16x16 WMMA; its 16 bit WMMA is 16x16x32:
+// D(16x16) += A(16x32) * B(32x16), with per lane l
+//   A: row l%16,    elements 16*(l/16) + [0, 16)
+//   B: column l%16, elements 16*(l/16) + [0, 16)
+//   D: column l%16, rows 8*(l/16) + [0, 8)
+using bit16x16 =
+    __attribute__((__vector_size__(16 * sizeof(uint16_t)))) uint16_t;
+union b16x16_u {
+  bit16x16 u16x16;
+  _B16x8 xy[2];
+};
+typedef b16x16_u _B16x16;
+
+template <typename T>
+__device__ __forceinline__ T load_unaligned(const void* ptr) {
+  T ret;
+  __builtin_memcpy(&ret, ptr, sizeof(T));
+  return ret;
+}
+
+template <typename T>
+__device__ __forceinline__ floatx8 gcn_wmma16x16x32_instr(const bit16x16& inpA,
+                                                          const bit16x16& inpB,
+                                                          const floatx8& inpC) {
+  if constexpr (std::is_same<T, _Float16>::value) {
+    using f16x16 =
+        __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+    return __builtin_amdgcn_wmma_f32_16x16x32_f16(
+        false, __builtin_bit_cast(f16x16, inpA), false,
+        __builtin_bit_cast(f16x16, inpB), (short)0, inpC, false, false);
+  } else if constexpr (std::is_same<T, __hip_bfloat16>::value) {
+    using bf16x16 =
+        __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16;
+    return __builtin_amdgcn_wmma_f32_16x16x32_bf16(
+        false, __builtin_bit_cast(bf16x16, inpA), false,
+        __builtin_bit_cast(bf16x16, inpB), (short)0, inpC, false, false);
+  } else {
+    static_assert(false, "unsupported 16b dtype");
+  }
+}
+
+// fp8 to the 16 bit dtype T, which holds every fp8 value exactly
+template <typename T>
+__device__ __forceinline__ bit16x16 to_wmma_operand(const _B16x8& inp) {
+  const auto words = __builtin_bit_cast(
+      __attribute__((__vector_size__(4 * sizeof(int32_t)))) int32_t, inp);
+  bit16x16 ret;
+  for (int i = 0; i < 4; i++) {
+    const auto lo = __builtin_amdgcn_cvt_pk_f32_fp8(words[i], false);
+    const auto hi = __builtin_amdgcn_cvt_pk_f32_fp8(words[i], true);
+    const float f[4] = {lo[0], lo[1], hi[0], hi[1]};
+    for (int j = 0; j < 4; j++) {
+      if constexpr (std::is_same<T, _Float16>::value) {
+        ret[4 * i + j] = __builtin_bit_cast(uint16_t, (_Float16)f[j]);
+      } else {
+        ret[4 * i + j] = uint16_t(__builtin_bit_cast(uint32_t, f[j]) >> 16);
+      }
+    }
+  }
+  return ret;
+}
+
+template <typename T>
+__device__ __forceinline__ bit16x16 to_wmma_operand(const _B16x16& inp) {
+  return inp.u16x16;
+}
+  #else
 template <typename T, int absz, int cbid, int blgp>
 __device__ __forceinline__ floatx8 gcn_wmma16x16x16_instr(const bit16x8& inpA,
                                                           const bit16x8& inpB,
                                                           const floatx8& inpC) {
-  #if defined(__gfx1250__)
-  // gfx1250 (gfx12 family) does not provide the gfx12 WMMA variant used by
-  // gfx1200/1201 (needs wmma-128b-insts). This custom-attention WMMA path is
-  // unsupported on gfx1250; trap if ever launched (fail loud, not
-  // silent-wrong).
-  (void)inpA;
-  (void)inpB;
-  __builtin_trap();
-  return inpC;
-  #else
   if constexpr (std::is_same<T, _Float16>::value) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(inpA, inpB, inpC);
   } else if constexpr (std::is_same<T, __hip_bfloat16>::value) {
@@ -2625,8 +2687,8 @@ __device__ __forceinline__ floatx8 gcn_wmma16x16x16_instr(const bit16x8& inpA,
   } else {
     static_assert(false, "unsupported 16b dtype");
   }
-  #endif
 }
+  #endif
 
 template <typename T>
 __device__ __forceinline__ float to_float(const T& inp) {
@@ -2679,6 +2741,389 @@ __device__ __forceinline__ _B16x8 from_floatx8(const floatx8& inp) {
   }
 }
 
+  #if defined(__gfx1250__)
+template <typename scalar_t, typename cache_t,
+          vllm::Fp8KVCacheDataType KV_DTYPE, typename OUTT, int BLOCK_SIZE,
+          int HEAD_SIZE, int NUM_THREADS, bool ALIBI_ENABLED, int GQA_RATIO,
+          MFMAType MFMA_TYPE, bool USE_INTERLEAVED_V_CACHE>
+__global__
+__launch_bounds__(NUM_THREADS, 3) void paged_attention_ll4mi_QKV_mfma16_kernel(
+    const scalar_t* __restrict__ q, const cache_t* __restrict__ k_cache,
+    const cache_t* __restrict__ v_cache, const int num_kv_heads,
+    const float scale, const int* __restrict__ block_tables,
+    const int* __restrict__ seq_lens,
+    const int* __restrict__ query_start_loc_ptr,
+    const int max_num_blocks_per_seq, const float* __restrict__ alibi_slopes,
+    const int q_stride, const int kv_block_stride, const int kv_head_stride,
+    float* __restrict__ exp_sums, float* __restrict__ max_logits,
+    scalar_t* __restrict__ out, OUTT* __restrict__ final_out,
+    int max_ctx_blocks, const float* k_scale, const float* v_scale) {
+  constexpr int NWARPS = NUM_THREADS / WARP_SIZE;
+  const int warpid = threadIdx.x / WARP_SIZE;
+  const int laneid = threadIdx.x % WARP_SIZE;
+  const int lane16id = laneid % 16;
+  const int rowid = laneid / 16;
+
+  const int seq_idx = blockIdx.x;
+  // prefill queries are handled by another kernel
+  if (query_start_loc_ptr != nullptr &&
+      (query_start_loc_ptr[seq_idx + 1] - query_start_loc_ptr[seq_idx] != 1)) {
+    return;
+  }
+  const int partition_idx = blockIdx.y;
+
+  constexpr int T_PAR_SIZE = 256;
+
+  const int max_num_partitions = gridDim.y;
+
+  const int seq_len = seq_lens[seq_idx];
+
+  const int partition_start_token_idx = partition_idx * T_PAR_SIZE;
+  if (partition_start_token_idx >= seq_len) {
+    return;
+  }
+
+  constexpr int GQA_RATIO2 = DIVIDE_ROUND_UP(GQA_RATIO, 2);
+
+  __shared__ float shared_qk_max[NWARPS][16 + 1];
+  __shared__ float shared_exp_sum[NWARPS][16 + 1];
+  // holds Q, then the logits, then the output
+  __shared__ _B16x8 shared_logits[NWARPS][2][16][2];
+
+  constexpr int ROWS_PER_WARP = WARP_SIZE / 16;
+  constexpr int KX = 16 / sizeof(cache_t);
+  constexpr int HE_PER_LANE = 16;
+  constexpr int HE_PER_WMMA = HE_PER_LANE * ROWS_PER_WARP;
+  constexpr int QKHELOOP = HEAD_SIZE / HE_PER_WMMA;
+
+  _B16x16 Qlocal[QKHELOOP];
+
+  constexpr int TOKENS_PER_WARP = T_PAR_SIZE / NWARPS;
+  constexpr int TLOOP = TOKENS_PER_WARP / 16;
+
+  // K and V stay in the cache dtype until they feed a wmma: an fp8 cache
+  // holds the 16 elements of a lane in one 16 byte chunk, a 16 bit cache in
+  // two chunks `stride` elements apart.
+  constexpr bool FP8_KV = KV_DTYPE != vllm::Fp8KVCacheDataType::kAuto;
+  using kv_fetch_t = std::conditional_t<FP8_KV, _B16x8, _B16x16>;
+  const auto fetch_chunks = [](const cache_t* ptr, const int stride) {
+    kv_fetch_t ret;
+    if constexpr (FP8_KV) {
+      ret = load_unaligned<_B16x8>(ptr);
+    } else {
+      ret.xy[0] = load_unaligned<_B16x8>(ptr);
+      ret.xy[1] = load_unaligned<_B16x8>(ptr + stride);
+    }
+    return ret;
+  };
+
+  kv_fetch_t Klocal[TLOOP][QKHELOOP];
+
+  const int wg_start_head_idx = blockIdx.z * GQA_RATIO;
+  const int wg_start_kv_head_idx = blockIdx.z;
+  const int total_num_heads = gridDim.z * GQA_RATIO;
+
+  // QK wmma: K is operand A (16 tokens across lanes), Q is operand B (16
+  // qheads across lanes). The output has the qheads across lanes and the
+  // tokens as 8 per lane x 2 rows.
+
+  const int64_t query_start_off = static_cast<int64_t>(
+      query_start_loc_ptr ? query_start_loc_ptr[seq_idx] : seq_idx);
+
+  if (GQA_RATIO == 1) {
+    const int global_qhead_idx = wg_start_head_idx;
+    const scalar_t* q_ptr = q + query_start_off * q_stride +
+                            global_qhead_idx * HEAD_SIZE + rowid * HE_PER_LANE;
+    if (lane16id < GQA_RATIO) {
+      for (int qkhe_depth = 0; qkhe_depth < QKHELOOP; qkhe_depth++) {
+        Qlocal[qkhe_depth] =
+            load_unaligned<_B16x16>(q_ptr + qkhe_depth * HE_PER_WMMA);
+      }
+    }
+  } else {
+    // each lane fetches 8 head elements of a qhead into shared memory
+    const int local_qhead_idx = 2 * warpid + rowid;
+    const int global_qhead_idx = wg_start_head_idx + local_qhead_idx;
+    const scalar_t* q_ptr =
+        q + query_start_off * q_stride + global_qhead_idx * HEAD_SIZE;
+
+    const int qhead_element = lane16id * 8;
+    if ((local_qhead_idx < GQA_RATIO) && (qhead_element < HEAD_SIZE)) {
+      shared_logits[lane16id / 4][(lane16id / 2) % 2][local_qhead_idx]
+                   [lane16id % 2] =
+                       load_unaligned<_B16x8>(q_ptr + qhead_element);
+    }
+
+    __syncthreads();
+
+    for (int qkhe_depth = 0; qkhe_depth < QKHELOOP; qkhe_depth++) {
+      Qlocal[qkhe_depth].xy[0] =
+          shared_logits[qkhe_depth][rowid][lane16id % GQA_RATIO][0];
+      Qlocal[qkhe_depth].xy[1] =
+          shared_logits[qkhe_depth][rowid][lane16id % GQA_RATIO][1];
+    }
+  }
+
+  const int num_seq_blocks = DIVIDE_ROUND_UP(seq_len, BLOCK_SIZE);
+  const int last_seq_block = num_seq_blocks - 1;
+
+  const int* block_table_seq = block_tables + seq_idx * max_num_blocks_per_seq;
+
+  int kphysical_block_number[TLOOP];
+
+  for (int token_depth = 0; token_depth < TLOOP; token_depth++) {
+    const int klocal_token_idx =
+        TOKENS_PER_WARP * warpid + token_depth * 16 + lane16id;
+    const int kglobal_token_idx = partition_start_token_idx + klocal_token_idx;
+    const int kblock_idx = (kglobal_token_idx < seq_len)
+                               ? kglobal_token_idx / BLOCK_SIZE
+                               : last_seq_block;
+    kphysical_block_number[token_depth] = block_table_seq[kblock_idx];
+  }
+
+  const cache_t* k_ptr = k_cache + wg_start_kv_head_idx * kv_head_stride;
+
+  for (int token_depth = 0; token_depth < TLOOP; token_depth++) {
+    const int64_t kblock_number =
+        static_cast<int64_t>(kphysical_block_number[token_depth]);
+    const cache_t* k_ptr2 = k_ptr + kblock_number * kv_block_stride;
+    const int klocal_token_idx =
+        TOKENS_PER_WARP * warpid + token_depth * 16 + lane16id;
+    const int kphysical_block_offset = klocal_token_idx % BLOCK_SIZE;
+    const cache_t* k_ptr3 = k_ptr2 + kphysical_block_offset * KX;
+
+    for (int qkhe_depth = 0; qkhe_depth < QKHELOOP; qkhe_depth++) {
+      const int head_elem = qkhe_depth * HE_PER_WMMA + rowid * HE_PER_LANE;
+      Klocal[token_depth][qkhe_depth] = fetch_chunks(
+          k_ptr3 + (head_elem / KX) * BLOCK_SIZE * KX, BLOCK_SIZE * KX);
+    }
+  }
+
+  // SV wmma: V is operand A (16 head elements across lanes, 16 tokens per
+  // lane), the logits are operand B. One instruction covers the
+  // TOKENS_PER_WARP tokens a warp produced logits for.
+  constexpr int VTOKENS_PER_LANE = TOKENS_PER_WARP / ROWS_PER_WARP;
+  static_assert(BLOCK_SIZE % VTOKENS_PER_LANE == 0);
+  constexpr int VTLOOP = NWARPS;
+  constexpr int VHELOOP = DIVIDE_ROUND_UP((HEAD_SIZE / 16), NWARPS);
+
+  int vphysical_block_number[VTLOOP];
+
+  for (int vtoken_depth = 0; vtoken_depth < VTLOOP; vtoken_depth++) {
+    const int vlocal_token_idx =
+        vtoken_depth * TOKENS_PER_WARP + rowid * VTOKENS_PER_LANE;
+    const int vglobal_token_idx = partition_start_token_idx + vlocal_token_idx;
+    const int vblock_idx = (vglobal_token_idx < seq_len)
+                               ? vglobal_token_idx / BLOCK_SIZE
+                               : last_seq_block;
+    vphysical_block_number[vtoken_depth] = block_table_seq[vblock_idx];
+  }
+
+  kv_fetch_t Vlocal[VTLOOP][VHELOOP];
+
+  const cache_t* v_ptr = v_cache + wg_start_kv_head_idx * kv_head_stride;
+  const int vblock_offset = (rowid * VTOKENS_PER_LANE) % BLOCK_SIZE;
+
+  for (int vhe_depth = 0; vhe_depth < VHELOOP; vhe_depth++) {
+    const int vhead_elem = vhe_depth * NWARPS * 16 + warpid * 16 + lane16id;
+    // warps past the head size have no head elements to produce
+    if (vhead_elem >= HEAD_SIZE) {
+      continue;
+    }
+
+    for (int vtoken_depth = 0; vtoken_depth < VTLOOP; vtoken_depth++) {
+      const int64_t vblock_number =
+          static_cast<int64_t>(vphysical_block_number[vtoken_depth]);
+      const cache_t* v_block_ptr = v_ptr + vblock_number * kv_block_stride;
+      if constexpr (USE_INTERLEAVED_V_CACHE) {
+        // [num_blocks, num_kv_heads, block_size/KX, head_size, KX]
+        Vlocal[vtoken_depth][vhe_depth] = fetch_chunks(
+            v_block_ptr + ((vblock_offset / KX) * HEAD_SIZE + vhead_elem) * KX,
+            HEAD_SIZE * KX);
+      } else {
+        Vlocal[vtoken_depth][vhe_depth] = load_unaligned<kv_fetch_t>(
+            v_block_ptr + vhead_elem * BLOCK_SIZE + vblock_offset);
+      }
+    }
+  }
+
+  if (partition_start_token_idx + T_PAR_SIZE > seq_len) {
+    for (int vhe_depth = 0; vhe_depth < VHELOOP; vhe_depth++) {
+      for (int vtoken_depth = 0; vtoken_depth < VTLOOP; vtoken_depth++) {
+        const int vglobal_fetch_start = partition_start_token_idx +
+                                        vtoken_depth * TOKENS_PER_WARP +
+                                        rowid * VTOKENS_PER_LANE;
+        Vlocal[vtoken_depth][vhe_depth] = mask_v_cache_padding<cache_t>(
+            Vlocal[vtoken_depth][vhe_depth], vglobal_fetch_start, seq_len);
+      }
+    }
+  }
+
+  // an fp8 cache stores K / k_scale
+  const float qk_scale = FP8_KV ? scale * *k_scale : scale;
+
+  floatx8 dout[TLOOP];
+  for (int token_depth = 0; token_depth < TLOOP; token_depth++) {
+    dout[token_depth] = {0};
+    for (int qkhe_depth = 0; qkhe_depth < QKHELOOP; qkhe_depth++) {
+      dout[token_depth] = gcn_wmma16x16x32_instr<scalar_t>(
+          to_wmma_operand<scalar_t>(Klocal[token_depth][qkhe_depth]),
+          Qlocal[qkhe_depth].u16x16, dout[token_depth]);
+    }
+    dout[token_depth] *= qk_scale;
+  }
+
+  float qk_max = -FLT_MAX;
+  float exp_sum = 0.0f;
+  const int qkout_token_idx =
+      partition_start_token_idx + TOKENS_PER_WARP * warpid + rowid * 8;
+
+  if constexpr (ALIBI_ENABLED) {
+    const float alibi_slope = (lane16id < GQA_RATIO)
+                                  ? alibi_slopes[wg_start_head_idx + lane16id]
+                                  : 0.f;
+    for (int token_depth = 0; token_depth < TLOOP; token_depth++) {
+      const int alibi_offset = qkout_token_idx + token_depth * 16 - seq_len + 1;
+      for (int i = 0; i < 8; i++) {
+        dout[token_depth][i] += alibi_slope * (alibi_offset + i);
+      }
+    }
+  }
+  for (int token_depth = 0; token_depth < TLOOP; token_depth++) {
+    const int local_token_idx = qkout_token_idx + token_depth * 16;
+    for (int i = 0; i < 8; i++) {
+      const float tmp =
+          (local_token_idx + i < seq_len) ? dout[token_depth][i] : -FLT_MAX;
+      qk_max = fmaxf(qk_max, tmp);
+    }
+  }
+
+  qk_max = fmaxf(qk_max, __shfl_xor(qk_max, 16));
+
+  for (int token_depth = 0; token_depth < TLOOP; token_depth++) {
+    const int local_token_idx = qkout_token_idx + token_depth * 16;
+    for (int i = 0; i < 8; i++) {
+      const float tmp = (local_token_idx + i < seq_len)
+                            ? __expf(dout[token_depth][i] - qk_max)
+                            : 0.0f;
+      dout[token_depth][i] = tmp;
+      exp_sum += tmp;
+    }
+  }
+
+  exp_sum += __shfl_xor(exp_sum, 16);
+
+  __syncthreads();
+
+  if (laneid < 16) {
+    shared_qk_max[warpid][lane16id] = qk_max;
+    shared_exp_sum[warpid][lane16id] = exp_sum;
+  }
+
+  __syncthreads();
+
+  float partition_qk_max = -FLT_MAX;
+  float warp_qk_max_exp[NWARPS];
+  float partition_exp_sum = 0.0f;
+
+  for (int w = 0; w < NWARPS; w++) {
+    warp_qk_max_exp[w] = shared_qk_max[w][lane16id];
+    partition_qk_max = fmaxf(partition_qk_max, warp_qk_max_exp[w]);
+  }
+
+  for (int w = 0; w < NWARPS; w++) {
+    warp_qk_max_exp[w] = __expf(warp_qk_max_exp[w] - partition_qk_max);
+    partition_exp_sum += shared_exp_sum[w][lane16id] * warp_qk_max_exp[w];
+  }
+
+  const float inv_sum_scale =
+      __fdividef(1.f, partition_exp_sum + 1e-6f) * warp_qk_max_exp[warpid];
+
+  __syncthreads();
+
+  // logits in shared memory: [warp][16 tokens][qhead][8 tokens]
+  for (int token_depth = 0; token_depth < TLOOP; token_depth++) {
+    dout[token_depth] *= inv_sum_scale;
+    shared_logits[warpid][token_depth][lane16id][rowid] =
+        from_floatx8<scalar_t>(dout[token_depth]);
+  }
+
+  if (threadIdx.x < GQA_RATIO) {
+    const int qhead_idx = lane16id;
+    const int offset = seq_idx * total_num_heads * max_num_partitions +
+                       (wg_start_head_idx + qhead_idx) * max_num_partitions +
+                       partition_idx;
+    max_logits[offset] = partition_qk_max;
+    exp_sums[offset] = partition_exp_sum;
+  }
+
+  __syncthreads();
+
+  _B16x8 outelems[VHELOOP];
+  for (int vhe_depth = 0; vhe_depth < VHELOOP; vhe_depth++) {
+    if (vhe_depth * NWARPS * 16 + warpid * 16 >= HEAD_SIZE) {
+      continue;
+    }
+    floatx8 tmp_out = {0};
+
+    for (int vtoken_depth = 0; vtoken_depth < VTLOOP; vtoken_depth++) {
+      _B16x16 logits;
+      logits.xy[0] = shared_logits[vtoken_depth][rowid][lane16id][0];
+      logits.xy[1] = shared_logits[vtoken_depth][rowid][lane16id][1];
+      tmp_out = gcn_wmma16x16x32_instr<scalar_t>(
+          to_wmma_operand<scalar_t>(Vlocal[vtoken_depth][vhe_depth]),
+          logits.u16x16, tmp_out);
+    }
+    if constexpr (FP8_KV) {
+      tmp_out *= *v_scale;
+    }
+    outelems[vhe_depth] = from_floatx8<scalar_t>(tmp_out);
+  }
+
+  __syncthreads();
+
+  // output in shared memory: [warp][vhe_depth][qhead][8 head elements]
+  for (int vhe_depth = 0; vhe_depth < VHELOOP; vhe_depth++) {
+    if (vhe_depth * NWARPS * 16 + warpid * 16 >= HEAD_SIZE) {
+      continue;
+    }
+    shared_logits[warpid][vhe_depth][lane16id][rowid] = outelems[vhe_depth];
+  }
+
+  __syncthreads();
+
+  // warp 0 writes it out, 16 bytes per lane
+  if (warpid == 0) {
+    _B16x8 vout[GQA_RATIO2];
+    const int head_elem_idx = lane16id * 8;
+    if (head_elem_idx < HEAD_SIZE) {
+      for (int h = 0; h < GQA_RATIO2; h++) {
+        const int local_head_idx = 2 * h + rowid;
+        const int offset1 = (head_elem_idx / 16) % NWARPS;
+        const int offset2 = head_elem_idx / 16 / NWARPS;
+        const int offset3 = (head_elem_idx / 8) % 2;
+        vout[h] = shared_logits[offset1][offset2][local_head_idx][offset3];
+      }
+
+      const int64_t hsz_maxp_mult =
+          static_cast<int64_t>(HEAD_SIZE * max_num_partitions);
+      scalar_t* out_ptr = out + seq_idx * total_num_heads * hsz_maxp_mult +
+                          partition_idx * HEAD_SIZE;
+      for (int h = 0; h < GQA_RATIO2; h++) {
+        const int local_head_idx = 2 * h + rowid;
+        if (local_head_idx < GQA_RATIO) {
+          const int64_t out_head_idx =
+              static_cast<int64_t>(wg_start_head_idx + local_head_idx);
+          scalar_t* out_ptr2 = out_ptr + out_head_idx * hsz_maxp_mult;
+          scalar_t* out_ptr3 = out_ptr2 + head_elem_idx;
+          _B16x8* out_ptr_B16x8 = reinterpret_cast<_B16x8*>(out_ptr3);
+          *out_ptr_B16x8 = vout[h];
+        }
+      }
+    }
+  }
+}
+  #else
 // clang-format off
 template <typename scalar_t, typename cache_t,
           vllm::Fp8KVCacheDataType KV_DTYPE, typename OUTT, int BLOCK_SIZE,
@@ -2790,7 +3235,7 @@ __launch_bounds__(NUM_THREADS, 3) void paged_attention_ll4mi_QKV_mfma16_kernel(
                             global_qhead_idx * HEAD_SIZE +
                             rowid * CONTIGUOUS_KV_ELEMS_16B_LOAD;
     if (lane16id < GQA_RATIO) {
-  #pragma unroll
+    #pragma unroll
       for (int qkhe_depth = 0; qkhe_depth < QKHELOOP; qkhe_depth++) {
         const scalar_t* q_fetch_ptr = q_ptr + qkhe_depth * QKHE_PER_FETCH;
         const _B16x8* q_fetch_ptr_16B =
@@ -2820,7 +3265,7 @@ __launch_bounds__(NUM_THREADS, 3) void paged_attention_ll4mi_QKV_mfma16_kernel(
 
     __syncthreads();
 
-  #pragma unroll
+    #pragma unroll
     for (int qkhe_depth = 0; qkhe_depth < QKHELOOP; qkhe_depth++) {
       Qlocal[qkhe_depth] =
           shared_logits[qkhe_depth][rowid][lane16id % GQA_RATIO][0];
@@ -3001,7 +3446,7 @@ __launch_bounds__(NUM_THREADS, 3) void paged_attention_ll4mi_QKV_mfma16_kernel(
   float warp_qk_max_exp[NWARPS];
   float partition_exp_sum = 0.0f;
 
-  #pragma unroll
+    #pragma unroll
   for (int w = 0; w < NWARPS; w++) {
     warp_qk_max_exp[w] = shared_qk_max[w][lane16id];
     partition_qk_max = fmaxf(partition_qk_max, warp_qk_max_exp[w]);
@@ -3017,8 +3462,8 @@ __launch_bounds__(NUM_THREADS, 3) void paged_attention_ll4mi_QKV_mfma16_kernel(
 
   __syncthreads();
 
-  // write logits to shared mem
-  #pragma unroll
+    // write logits to shared mem
+    #pragma unroll
   for (int token_depth = 0; token_depth < TLOOP; token_depth++) {
     dout[token_depth] *= inv_sum_scale;
     shared_logits[warpid][token_depth][lane16id][rowid] =
@@ -3061,7 +3506,7 @@ __launch_bounds__(NUM_THREADS, 3) void paged_attention_ll4mi_QKV_mfma16_kernel(
 
   __syncthreads();
 
-  #pragma unroll
+    #pragma unroll
   for (int vhe_depth = 0; vhe_depth < VHELOOP; vhe_depth++) {
     shared_logits[warpid][vhe_depth][lane16id][rowid] =
         outelems[vhe_depth];  // lane16 id head dimension; rowid head element
@@ -3100,6 +3545,7 @@ __launch_bounds__(NUM_THREADS, 3) void paged_attention_ll4mi_QKV_mfma16_kernel(
     }
   }
 }
+  #endif
 
 template <typename scalar_t, typename cache_t,
           vllm::Fp8KVCacheDataType KV_DTYPE, typename OUTT, int BLOCK_SIZE,
@@ -3319,13 +3765,21 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_reduce_kernel(
 
   const float inv_global_exp_sum =
       __fdividef(1.0f, shared_global_exp_sum + 1e-6f);
+  const float out_scale =
+      (fp8_out_scale_ptr != nullptr) ? 1.0f / (*fp8_out_scale_ptr) : 1.0f;
   acc *= inv_global_exp_sum;
-
+  acc *= out_scale;
   const int64_t query_start_off = static_cast<int64_t>(
       query_start_loc_ptr ? query_start_loc_ptr[seq_idx] : seq_idx);
   OUTT* out_ptr = out + query_start_off * num_heads * HEAD_SIZE +
                   static_cast<int64_t>(head_idx) * HEAD_SIZE;
-  out_ptr[threadIdx.x] = from_float<scalar_t>(acc);
+  if constexpr (std::is_same<OUTT, bit8_t>::value) {
+    out_ptr[threadIdx.x] =
+        __hip_cvt_float_to_fp8(acc, vllm::fp8::fp8_type::__default_saturation,
+                               vllm::fp8::fp8_type::__default_interpret);
+  } else {
+    out_ptr[threadIdx.x] = from_float<scalar_t>(acc);
+  }
 }
 
 #else
@@ -3440,13 +3894,15 @@ template <typename T, typename KVT, vllm::Fp8KVCacheDataType KV_DTYPE,
           int BLOCK_SIZE, int HEAD_SIZE, typename OUTT, int PARTITION_SIZE_OLD,
           bool ALIBI_ENABLED, MFMAType MFMA_TYPE, bool USE_INTERLEAVED_V_CACHE>
 void paged_attention_custom_launcher(
-    at::Tensor& out, at::Tensor& exp_sums, at::Tensor& max_logits,
-    at::Tensor& tmp_out, at::Tensor& query, at::Tensor& key_cache,
-    at::Tensor& value_cache, const int num_kv_heads, float scale,
-    at::Tensor& block_tables, at::Tensor& seq_lens,
-    const std::optional<at::Tensor>& query_start_loc, int max_seq_len,
-    const std::optional<at::Tensor>& alibi_slopes, at::Tensor& k_scale,
-    at::Tensor& v_scale, const std::optional<at::Tensor>& fp8_out_scale) {
+    torch::stable::Tensor& out, torch::stable::Tensor& exp_sums,
+    torch::stable::Tensor& max_logits, torch::stable::Tensor& tmp_out,
+    torch::stable::Tensor& query, torch::stable::Tensor& key_cache,
+    torch::stable::Tensor& value_cache, const int num_kv_heads, float scale,
+    torch::stable::Tensor& block_tables, torch::stable::Tensor& seq_lens,
+    const std::optional<torch::stable::Tensor>& query_start_loc,
+    int max_seq_len, const std::optional<torch::stable::Tensor>& alibi_slopes,
+    torch::stable::Tensor& k_scale, torch::stable::Tensor& v_scale,
+    const std::optional<torch::stable::Tensor>& fp8_out_scale) {
   int num_seqs = block_tables.size(0);
   int num_heads = query.size(1);
   int head_size = query.size(2);
@@ -3474,8 +3930,8 @@ void paged_attention_custom_launcher(
   T* query_ptr = reinterpret_cast<T*>(query.data_ptr());
   KVT* key_cache_ptr = reinterpret_cast<KVT*>(key_cache.data_ptr());
   KVT* value_cache_ptr = reinterpret_cast<KVT*>(value_cache.data_ptr());
-  int* block_tables_ptr = block_tables.data_ptr<int>();
-  int* seq_lens_ptr = seq_lens.data_ptr<int>();
+  const int* block_tables_ptr = block_tables.const_data_ptr<int>();
+  const int* seq_lens_ptr = seq_lens.const_data_ptr<int>();
   const float* k_scale_ptr = reinterpret_cast<const float*>(k_scale.data_ptr());
   const float* v_scale_ptr = reinterpret_cast<const float*>(v_scale.data_ptr());
   // NOTE: fp8_out_scale is optional.
@@ -3498,8 +3954,9 @@ void paged_attention_custom_launcher(
   constexpr int NTHR = 256;
   dim3 grid(num_seqs, max_num_partitions, num_kv_heads);
   dim3 block(NTHR);
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(query));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      query.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
 
   // mfma4 kernel is faster than mfma16 for gqa_ratio <= 4
   switch (gqa_ratio) {
@@ -3552,7 +4009,7 @@ void paged_attention_custom_launcher(
       LAUNCH_CUSTOM_ATTENTION_MFMA16(16);
       break;
     default:
-      TORCH_CHECK(false, "Unsupported gqa ratio: ", gqa_ratio);
+      STD_TORCH_CHECK(false, "Unsupported gqa ratio: ", gqa_ratio);
       break;
   }
 
@@ -3587,7 +4044,7 @@ void paged_attention_custom_launcher(
       LAUNCH_CUSTOM_REDUCTION(8);
       break;
     default:
-      TORCH_CHECK(false, "Unsupported npar_loops: ", npar_loops);
+      STD_TORCH_CHECK(false, "Unsupported npar_loops: ", npar_loops);
       break;
   }
 }
@@ -3596,13 +4053,15 @@ template <typename T, typename KVT, vllm::Fp8KVCacheDataType KV_DTYPE,
           int BLOCK_SIZE, int HEAD_SIZE, typename OUTT, int PARTITION_SIZE_OLD,
           bool ALIBI_ENABLED, MFMAType MFMA_TYPE, bool USE_INTERLEAVED_V_CACHE>
 void paged_attention_custom_launcher_navi(
-    at::Tensor& out, at::Tensor& exp_sums, at::Tensor& max_logits,
-    at::Tensor& tmp_out, at::Tensor& query, at::Tensor& key_cache,
-    at::Tensor& value_cache, const int num_kv_heads, float scale,
-    at::Tensor& block_tables, at::Tensor& seq_lens,
-    const std::optional<at::Tensor>& query_start_loc, int max_seq_len,
-    const std::optional<at::Tensor>& alibi_slopes, at::Tensor& k_scale,
-    at::Tensor& v_scale) {
+    torch::stable::Tensor& out, torch::stable::Tensor& exp_sums,
+    torch::stable::Tensor& max_logits, torch::stable::Tensor& tmp_out,
+    torch::stable::Tensor& query, torch::stable::Tensor& key_cache,
+    torch::stable::Tensor& value_cache, const int num_kv_heads, float scale,
+    torch::stable::Tensor& block_tables, torch::stable::Tensor& seq_lens,
+    const std::optional<torch::stable::Tensor>& query_start_loc,
+    int max_seq_len, const std::optional<torch::stable::Tensor>& alibi_slopes,
+    torch::stable::Tensor& k_scale, torch::stable::Tensor& v_scale,
+    const std::optional<torch::stable::Tensor>& fp8_out_scale) {
   int num_seqs = block_tables.size(0);
   int num_heads = query.size(1);
   int head_size = query.size(2);
@@ -3618,8 +4077,11 @@ void paged_attention_custom_launcher_navi(
           ? reinterpret_cast<const int*>(query_start_loc.value().data_ptr())
           : nullptr;
 
-  // NOTE: Navi does not support alibi_slopes.
-  const float* alibi_slopes_ptr = nullptr;
+  // NOTE: only the gfx1250 kernel reads alibi_slopes.
+  const float* alibi_slopes_ptr =
+      alibi_slopes
+          ? reinterpret_cast<const float*>(alibi_slopes.value().data_ptr())
+          : nullptr;
 
   float* exp_sums_ptr = reinterpret_cast<float*>(exp_sums.data_ptr());
   float* max_logits_ptr = reinterpret_cast<float*>(max_logits.data_ptr());
@@ -3627,13 +4089,16 @@ void paged_attention_custom_launcher_navi(
   T* query_ptr = reinterpret_cast<T*>(query.data_ptr());
   KVT* key_cache_ptr = reinterpret_cast<KVT*>(key_cache.data_ptr());
   KVT* value_cache_ptr = reinterpret_cast<KVT*>(value_cache.data_ptr());
-  int* block_tables_ptr = block_tables.data_ptr<int>();
-  int* seq_lens_ptr = seq_lens.data_ptr<int>();
+  const int* block_tables_ptr = block_tables.const_data_ptr<int>();
+  const int* seq_lens_ptr = seq_lens.const_data_ptr<int>();
 
   const float* k_scale_ptr = reinterpret_cast<const float*>(k_scale.data_ptr());
   const float* v_scale_ptr = reinterpret_cast<const float*>(v_scale.data_ptr());
-  // NOTE: Navi does not support fp8.
-  const auto fp8_out_scale_ptr = nullptr;
+  // NOTE: fp8_out_scale is optional.
+  const auto fp8_out_scale_ptr =
+      fp8_out_scale
+          ? static_cast<const float*>(fp8_out_scale.value().data_ptr())
+          : nullptr;
   OUTT* out_ptr = reinterpret_cast<OUTT*>(out.data_ptr());
 
   const int max_ctx_blocks = DIVIDE_ROUND_UP(max_seq_len, BLOCK_SIZE);
@@ -3647,8 +4112,9 @@ void paged_attention_custom_launcher_navi(
   constexpr int NTHR = 256;
   dim3 grid(num_seqs, max_num_partitions, num_kv_heads);
   dim3 block(NTHR);
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(query));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      query.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
 
   switch (gqa_ratio) {
     case 1:
@@ -3700,7 +4166,7 @@ void paged_attention_custom_launcher_navi(
       LAUNCH_CUSTOM_ATTENTION_MFMA16(16);
       break;
     default:
-      TORCH_CHECK(false, "Unsupported gqa ratio: ", gqa_ratio);
+      STD_TORCH_CHECK(false, "Unsupported gqa ratio: ", gqa_ratio);
       break;
   }
 
@@ -3760,18 +4226,18 @@ void paged_attention_custom_launcher_navi(
       LAUNCH_CUSTOM_REDUCTION(16);
       break;
     default:
-      TORCH_CHECK(false, "Unsupported npar_loops: ", npar_loops);
+      STD_TORCH_CHECK(false, "Unsupported npar_loops: ", npar_loops);
       break;
   }
 }
 
 // USE_INTERLEAVED_V_CACHE gates the V-cache read path at compile time.
-// Currently only the GFX9 kernels (MI300x/MI325x/MI350x/MI355x) have the
-// actual interleaved V-fetch logic implemented.  The GFX11 (RDNA 3) and
-// GFX12 (RDNA 4) mfma16 kernels do NOT support interleaved V-cache addressing.
+// The GFX9 kernels (MI300x/MI325x/MI350x/MI355x) and the gfx1250 kernel have
+// the interleaved V-fetch logic implemented.  The GFX11 (RDNA 3) and GFX12
+// (RDNA 4) mfma16 kernels do NOT support interleaved V-cache addressing.
 // The template parameter is carried on all variants for compilation
-// compatibility; a TORCH_CHECK prevents dispatch to NAVI with interleaved V.
-// TODO: implement interleaved V-cache support in the NAVI (GFX11/GFX12)
+// compatibility; paged_attention() rejects interleaved V on those GPUs.
+// TODO: implement interleaved V-cache support in the RDNA (GFX11/GFX12)
 // kernels if shuffle KV cache layout is needed on RDNA GPUs.
 //
 // BLK_SIZE/HEAD_SIZE are baked into the generated entry points (see
@@ -3781,52 +4247,46 @@ void paged_attention_custom_launcher_navi(
 #define CALL_CUSTOM_LAUNCHER(T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE, OUTT,  \
                              PSIZE, ALIBI_ENABLED, MFMA_TYPE)              \
   if (use_interleaved_v_cache) {                                           \
-    TORCH_CHECK(!is_navi,                                                  \
-                "Reading interleaved V-cache layout from paged decode "    \
-                "attention not supported on NAVI GPUs");                   \
-    paged_attention_custom_launcher<T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE, \
-                                    OUTT, PSIZE, ALIBI_ENABLED, MFMA_TYPE, \
-                                    true>(                                 \
-        out, exp_sums, max_logits, tmp_out, query, key_cache, value_cache, \
-        num_kv_heads, scale, block_tables, seq_lens, query_start_loc,      \
-        max_seq_len, alibi_slopes, k_scale, v_scale, fp8_out_scale);       \
+    ATTN_CALL_LAUNCHER(T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE, OUTT, PSIZE, \
+                       ALIBI_ENABLED, MFMA_TYPE, true)                     \
   } else {                                                                 \
-    ATTN_CALL_NON_INTERLEAVED(T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE, OUTT, \
-                              PSIZE, ALIBI_ENABLED, MFMA_TYPE)             \
+    ATTN_CALL_LAUNCHER(T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE, OUTT, PSIZE, \
+                       ALIBI_ENABLED, MFMA_TYPE, false)                    \
   }
 
-// The non-interleaved path picks the CDNA or the Navi launcher at runtime. With
-// no gfx11/gfx12 arch CMake defines VLLM_ROCM_ATTN_NO_NAVI: is_navi_gpu() can
-// then never be true, so the Navi set is dead weight and is not instantiated.
+// The CDNA or the Navi launcher is picked at runtime. With no gfx11/gfx12 arch
+// CMake defines VLLM_ROCM_ATTN_NO_NAVI: is_navi_gpu() can then never be true,
+// so the Navi set is dead weight and is not instantiated.
 #ifdef VLLM_ROCM_ATTN_NO_NAVI
-  #define ATTN_CALL_NON_INTERLEAVED(T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE,  \
-                                    OUTT, PSIZE, ALIBI_ENABLED, MFMA_TYPE)  \
-    TORCH_CHECK(!is_navi,                                                   \
-                "Navi (gfx11/gfx12) GPUs are not supported by this build: " \
-                "its arch list has no Navi code objects");                  \
-    paged_attention_custom_launcher<T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE,  \
-                                    OUTT, PSIZE, ALIBI_ENABLED, MFMA_TYPE,  \
-                                    false>(                                 \
-        out, exp_sums, max_logits, tmp_out, query, key_cache, value_cache,  \
-        num_kv_heads, scale, block_tables, seq_lens, query_start_loc,       \
+  #define ATTN_CALL_LAUNCHER(T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE, OUTT,    \
+                             PSIZE, ALIBI_ENABLED, MFMA_TYPE, INTERLEAVED_V) \
+    STD_TORCH_CHECK(                                                         \
+        !is_navi,                                                            \
+        "Navi (gfx11/gfx12) GPUs are not supported by this build: "          \
+        "its arch list has no Navi code objects");                           \
+    paged_attention_custom_launcher<T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE,   \
+                                    OUTT, PSIZE, ALIBI_ENABLED, MFMA_TYPE,   \
+                                    INTERLEAVED_V>(                          \
+        out, exp_sums, max_logits, tmp_out, query, key_cache, value_cache,   \
+        num_kv_heads, scale, block_tables, seq_lens, query_start_loc,        \
         max_seq_len, alibi_slopes, k_scale, v_scale, fp8_out_scale);
 #else
-  #define ATTN_CALL_NON_INTERLEAVED(T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE,   \
-                                    OUTT, PSIZE, ALIBI_ENABLED, MFMA_TYPE)   \
+  #define ATTN_CALL_LAUNCHER(T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE, OUTT,    \
+                             PSIZE, ALIBI_ENABLED, MFMA_TYPE, INTERLEAVED_V) \
     if (!is_navi) {                                                          \
       paged_attention_custom_launcher<T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE, \
                                       OUTT, PSIZE, ALIBI_ENABLED, MFMA_TYPE, \
-                                      false>(                                \
+                                      INTERLEAVED_V>(                        \
           out, exp_sums, max_logits, tmp_out, query, key_cache, value_cache, \
           num_kv_heads, scale, block_tables, seq_lens, query_start_loc,      \
           max_seq_len, alibi_slopes, k_scale, v_scale, fp8_out_scale);       \
     } else {                                                                 \
-      paged_attention_custom_launcher_navi<T, KVT, KV_DTYPE, BLK_SIZE,       \
-                                           HEAD_SIZE, OUTT, PSIZE,           \
-                                           ALIBI_ENABLED, MFMA_TYPE, false>( \
+      paged_attention_custom_launcher_navi<                                  \
+          T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE, OUTT, PSIZE, ALIBI_ENABLED, \
+          MFMA_TYPE, INTERLEAVED_V>(                                         \
           out, exp_sums, max_logits, tmp_out, query, key_cache, value_cache, \
           num_kv_heads, scale, block_tables, seq_lens, query_start_loc,      \
-          max_seq_len, alibi_slopes, k_scale, v_scale);                      \
+          max_seq_len, alibi_slopes, k_scale, v_scale, fp8_out_scale);       \
     }
 #endif
 
@@ -3844,7 +4304,7 @@ void paged_attention_custom_launcher_navi(
   #define CALL_CUSTOM_LAUNCHER_OUT(T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE,  \
                                    MFMA_TYPE)                              \
     if (fp8_out_scale) {                                                   \
-      TORCH_CHECK(false, "fp8 out scale unsupported for gfx90a");          \
+      STD_TORCH_CHECK(false, "fp8 out scale unsupported for gfx90a");      \
     } else {                                                               \
       CALL_CUSTOM_LAUNCHER_ALIBI(T, KVT, KV_DTYPE, BLK_SIZE, HEAD_SIZE, T, \
                                  256, MFMA_TYPE);                          \
@@ -3886,15 +4346,18 @@ void paged_attention_custom_launcher_navi(
 // it is part of the entry point name, so that each translation unit only
 // instantiates the kernels of one block size and paged_attention() switches on
 // it.
-#define ATTN_PARAMS                                                         \
-  at::Tensor &out, at::Tensor &exp_sums, at::Tensor &max_logits,            \
-      at::Tensor &tmp_out, at::Tensor &query, at::Tensor &key_cache,        \
-      at::Tensor &value_cache, int64_t num_kv_heads, double scale,          \
-      at::Tensor &block_tables, at::Tensor &seq_lens,                       \
-      const std::optional<at::Tensor>&query_start_loc, int64_t max_seq_len, \
-      const std::optional<at::Tensor>&alibi_slopes, at::Tensor &k_scale,    \
-      at::Tensor &v_scale, const std::optional<at::Tensor>&fp8_out_scale,   \
-      bool is_navi, bool use_interleaved_v_cache
+#define ATTN_PARAMS                                                           \
+  torch::stable::Tensor &out, torch::stable::Tensor &exp_sums,                \
+      torch::stable::Tensor &max_logits, torch::stable::Tensor &tmp_out,      \
+      torch::stable::Tensor &query, torch::stable::Tensor &key_cache,         \
+      torch::stable::Tensor &value_cache, int64_t num_kv_heads, double scale, \
+      torch::stable::Tensor &block_tables, torch::stable::Tensor &seq_lens,   \
+      const std::optional<torch::stable::Tensor>&query_start_loc,             \
+      int64_t max_seq_len,                                                    \
+      const std::optional<torch::stable::Tensor>&alibi_slopes,                \
+      torch::stable::Tensor &k_scale, torch::stable::Tensor &v_scale,         \
+      const std::optional<torch::stable::Tensor>&fp8_out_scale, bool is_navi, \
+      bool use_interleaved_v_cache
 
 #define ATTN_FWD                                                           \
   out, exp_sums, max_logits, tmp_out, query, key_cache, value_cache,       \

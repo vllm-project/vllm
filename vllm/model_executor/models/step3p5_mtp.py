@@ -7,16 +7,12 @@ import torch.nn as nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
-)
-from vllm.model_executor.model_loader.mtp_validation import (
-    is_mtp_completeness_check_enabled,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.sequence import IntermediateTensors
@@ -27,8 +23,6 @@ from .utils import (
     get_spec_layer_idx_from_weight_name,
     maybe_prefix,
 )
-
-logger = init_logger(__name__)
 
 
 class SharedHead(nn.Module):
@@ -101,6 +95,7 @@ class Step3p5AMultiTokenPredictor(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
         self.mtp_start_layer_idx = config.num_hidden_layers
         self.num_mtp_layers = config.num_nextn_predict_layers
@@ -209,14 +204,10 @@ class Step3p5MTP(nn.Module):
             ("gate_up_proj", "up_proj", 1),
         ]
         params_dict = dict(self.named_parameters())
-        base_layer = (
-            "base_layer." if any(".base_layer." in name for name in params_dict) else ""
-        )
-
         expert_params_mapping = [
-            (f".moe.experts.{base_layer}w13_weight", ".moe.gate_proj.weight", "w1"),
-            (f".moe.experts.{base_layer}w13_weight", ".moe.up_proj.weight", "w3"),
-            (f".moe.experts.{base_layer}w2_weight", ".moe.down_proj.weight", "w2"),
+            (".moe.experts.w13_weight", ".moe.gate_proj.weight", "w1"),
+            (".moe.experts.w13_weight", ".moe.up_proj.weight", "w3"),
+            (".moe.experts.w2_weight", ".moe.down_proj.weight", "w2"),
         ]
 
         loaded_params: set[str] = set()
@@ -299,25 +290,6 @@ class Step3p5MTP(nn.Module):
                     )
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)
-        params_need_to_load = set(params_dict.keys())
-        # Some KV cache scales are optional: checkpoints may omit them and vLLM
-        # will fall back to default scales during initialization.
-        optional_params = {
-            name
-            for name, param in params_dict.items()
-            if name.endswith((".k_scale", ".v_scale", ".q_scale", ".prob_scale"))
-            and getattr(param, "numel", lambda: 0)() == 1
-            and getattr(param, "requires_grad", False) is False
-        }
-        params_need_to_load -= optional_params
-        if params_need_to_load != loaded_params and is_mtp_completeness_check_enabled():
-            missing_params = list(params_need_to_load - loaded_params)
-            param_name_example = missing_params[0]
-            raise RuntimeError(
-                "Some parameters like "
-                f"{param_name_example} are not in the checkpoint and will falsely "
-                "use random initialization"
-            )
         return loaded_params
 
     def _rewrite_spec_layer_name(self, spec_layer: int | None, name: str) -> str:

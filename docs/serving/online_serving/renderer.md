@@ -23,6 +23,8 @@ vllm serve <model> --enable-scale-out
     - Render completion requests
 - [Chat Completions Render API](renderer.md) (`/v1/chat/completions/render`)
     - Render chat completions
+- [Messages Render API](renderer.md) (`/v1/messages/render`)
+    - Render an Anthropic Messages request
 - [Responses Render API](renderer.md) (`/v1/responses/render`)
     - Render a self-contained Responses request
 
@@ -155,6 +157,10 @@ exposes placeholder-metadata or `keep_on_cpu` fields (for example
 `mm_metadata` entry is a base64-encoded `MultiModalKwargsItem` containing
 only those fields, not encoder inputs such as `pixel_values`.
 
+The Python generate endpoint delegates validation of preprocessed features to
+the active model's multimodal processor before sending them to the engine.
+Forward the field layouts as returned by render.
+
 The arrays in `mm_hashes`, `mm_placeholders`, `kwargs_data`, and
 `mm_metadata` use the same per-modality item order. Downstream workers
 should split those fields:
@@ -162,20 +168,140 @@ should split those fields:
 - Encode requests keep `kwargs_data`.
 - Prefill requests may omit `kwargs_data` and send `mm_metadata` only when
   `ec_transfer_params` is also set, so embeddings are loaded by the EC
-  connector. Omitting `kwargs_data` without `ec_transfer_params` is rejected.
+  connector.
+- A separate decode worker can receive the same `token_ids` and
+  `mm_metadata` with the prefill response's
+  `kv_transfer_params` (`do_remote_prefill: true`) instead. The worker must
+  be a multimodal KV consumer. Do not forward EC parameters or media tensors
+  to it for this handoff. If remote KV does not cover an item and its encoder
+  input is missing, the request fails instead of attempting to encode metadata.
 - Legacy clients that ignore `mm_metadata` and keep sending `kwargs_data`
   continue to work.
 
-Callers that need only the token layout and item hashes, such as cache-aware
-routers, can set `"mm_payload": "none"` on the render request. The response
-then keeps `mm_hashes` and `mm_placeholders` and sets `kwargs_data` and
-`mm_metadata` to null, so the processed tensors are neither serialized nor sent.
-Do not forward such a response to `/inference/v1/generate`, which reads a null
-`kwargs_data` as every item being cached. The default, `"tensors"`, returns
-both fields.
+### `mm_payload` modes
+
+`mm_payload` on the render request sets which fields the response carries:
+
+| `mm_payload` | `mm_hashes`, `mm_placeholders` | `mm_metadata` | `kwargs_data` | Use it when |
+| --- | --- | --- | --- | --- |
+| `"tensors"` (default) | Yes | When available | Yes | The processed tensors should go to a worker. |
+| `"metadata"` | Yes | Yes | Null | The encode worker gets the media another way, and prefill loads embeddings through the EC connector. |
+| `"none"` | Yes | Null | Null | Only the token layout and item hashes are needed, such as in a cache-aware router. |
 
 `"return_mm_kwargs": false` is a deprecated alias for `"mm_payload": "none"`
 and is ignored when `mm_payload` is set.
+
+Choose the mode by where the media goes after render: through the render
+response to the workers (`"tensors"`), straight from the client to the encode
+worker (`"metadata"`), or to whichever worker a router picks (`"none"`).
+
+In the diagrams, `features` also carries `mm_hashes` and `mm_placeholders`.
+
+#### `"tensors"`
+
+Use case: render once and let the workers run without reprocessing the media,
+for example a single worker at `/inference/v1/generate`, or an encode worker
+that should not load or process the media itself. The cost is response size:
+`kwargs_data` holds the processed tensors, about 12 MiB for one 1920x1080
+image and 86 MiB for a 32-frame 1280x720 video on Qwen2-VL.
+
+Render serializes the processed tensors, and the client forwards them to the
+encode worker:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant R as Render
+    participant E as Encode worker
+    participant P as Prefill worker
+
+    Client->>R: POST /v1/chat/completions/render
+    note over R: process media, serialize tensors
+    R-->>Client: token_ids, features (kwargs_data, mm_metadata)
+    Client->>E: POST /inference/v1/generate (kwargs_data)
+    note over E: run encoder
+    E-->>Client: ec_transfer_params
+    Client->>P: POST /inference/v1/generate (mm_metadata, ec_transfer_params)
+    P-->E: EC connector read (P pulls embeddings from E)
+    note over P: prefill
+    P-->>Client: generated output
+```
+
+A single worker can instead take the full response at
+`/inference/v1/generate`.
+
+#### `"metadata"`
+
+Use case: encode/prefill disaggregation where the client sends the original
+media to the encode worker and the embeddings reach prefill through the EC
+connector. Prefill still needs the token layout and the per-item metadata (for
+example `image_grid_thw` for M-RoPE positions), which is a few integers per
+item, so the processed tensors never pass through the client.
+
+Render does not serialize the tensors, so the encode worker needs the media from
+the client:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant R as Render
+    participant E as Encode worker
+    participant P as Prefill worker
+
+    Client->>R: POST /v1/chat/completions/render
+    note over R: process media
+    R-->>Client: token_ids, features (mm_metadata)
+    Client->>E: Request with media
+    note over E: process media, run encoder
+    E-->>Client: ec_transfer_params
+    Client->>P: POST /inference/v1/generate (mm_metadata, ec_transfer_params)
+    P-->E: EC connector read (P pulls embeddings from E)
+    note over P: prefill
+    P-->>Client: generated output
+```
+
+`mm_metadata` is always set in this response. Include the relevant EC or
+remote prefill transfer parameters when forwarding it to a worker, as
+described above.
+
+#### `"none"`
+
+Use case: routing. A cache-aware router reads `token_ids` and `mm_hashes` to
+send the request to the worker that already holds its prefix or encoder cache,
+then forwards the original request with its media. This is the smallest
+response.
+
+The response is for routing only:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant R as Render
+    participant W as Worker
+
+    Client->>R: POST /v1/chat/completions/render
+    note over R: process media
+    R-->>Client: token_ids, features (no kwargs_data or mm_metadata)
+    note over Client: choose a worker
+    Client->>W: Original request with media
+    W-->>Client: generated output
+```
+
+Do not forward this response to `/inference/v1/generate`, which reads a null
+`kwargs_data` as every item being cached.
+
+#### Null `mm_metadata`
+
+`mm_metadata` is null if any modality in the request has no metadata fields,
+for example an image and a video on LLaVA-OneVision, which has them only for
+images. Do not use the prefill form for such a request.
+
+With `"metadata"`, the response would then have both fields null, which
+`/inference/v1/generate` reads as every item being cached. Render returns a
+400 error instead, so render that request with `"tensors"`.
 
 ## Example
 
@@ -250,8 +376,20 @@ print(prefill_response["choices"][0]["token_ids"])
 ```
 
 Single-process clients can keep passing the full render response to
-`/inference/v1/generate` unchanged; `mm_metadata` is optional and ignored
-when `kwargs_data` is present.
+`/inference/v1/generate` unchanged. If both payloads contain the same field,
+`mm_metadata` supplies the effective value. For Qwen2-VL and Qwen2.5-VL images,
+the Python frontend rejects malformed decoded tensors or grid and placeholder
+mismatches with HTTP 400 before engine submission. Image grids must describe
+exactly one frame. Both frontends return HTTP 400 for a reserved `self` field
+in `kwargs_data` or `mm_metadata` for any model or modality.
+
+### Return the handoff from the encoder
+
+For tokenized prompts with unexpanded media markers, send `content_parts`
+and `return_prompt_features: true` to E's non-streaming Generate endpoint.
+Forward its `prompt_token_ids` as `token_ids`, layout-only `features`, and
+`ec_transfer_params` to P/PD.
+See [Token-level HTTP handoff](../../features/disagg_encoder.md#token-level-http-handoff).
 
 ### Payload shape
 
@@ -300,3 +438,42 @@ Prefill omits `kwargs_data` and sends `mm_metadata` with
   "sampling_params": {"max_tokens": 64}
 }
 ```
+
+## Render fingerprint
+
+A worker that accepts token IDs from a separate render server must be
+configured the same way, or it runs a prompt it would not have produced.
+`GET /inference/v1/render_fingerprint` reports a digest of the server's render
+inputs. Like the other `/inference` routes, `--api-key` protects it:
+
+```json
+{
+  "render_fingerprint": "rf1:<sha256>:vllm-py/<version>;renderer=hf;tokenizer=tokenizers/<version>",
+  "presence": "hub",
+  "manifest": {"schema": 1, "files": {"tokenizer.json": "<sha256>"}, "flags": {"tokenizer_mode": "auto"}}
+}
+```
+
+- The digest is the SHA-256 of the manifest, serialized as canonical JSON
+  ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)). `files` lists a fixed
+  set of tokenizer, template and config files by the hash of their bytes
+  (`null` when absent), and `flags` holds the flags that change rendering.
+  Two servers with the same files and flags report the same digest.
+- `reasoning_parser` is the parser the operator set. A parser a model selects
+  by default (`openai_gptoss` for gpt-oss) is left out, so it is `null` there.
+- The renderer tag after the digest names the implementation, the renderer
+  that ran and the tokenizer library. It is outside the digest.
+- `presence` is `hub` when the file list came from the Hugging Face Hub, and
+  `local` for a local path or offline mode.
+
+`vllm launch render` always serves the route. `vllm serve` serves it when the
+scale-out endpoints are enabled. To find why two servers differ, compare
+their manifests.
+
+The route returns `501` when the server has no fingerprint:
+
+- `VLLM_USE_MODELSCOPE` is set.
+- The server has no tokenizer (`--skip-tokenizer-init`, `--tokens-only`).
+- A source cannot be fetched, or a flag value has no canonical encoding (an
+  integer above 2^53 in `--default-chat-template-kwargs`, for example). The
+  server logs a warning and starts without a fingerprint.

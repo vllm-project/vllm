@@ -20,6 +20,8 @@ from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
 
 class CutlassW4A8LinearKernel(MPLinearKernel):
+    backend = "cutlass"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # dynamic per-tok fp8 activation quantization
@@ -46,8 +48,10 @@ class CutlassW4A8LinearKernel(MPLinearKernel):
         if c.weight_type != scalar_types.int4:
             return (
                 False,
-                f"Quant type ({c.weight_type}) not supported by "
-                "CUTLASS W4A8, only supported int4",
+                (
+                    f"Quant type ({c.weight_type}) not supported by "
+                    "CUTLASS W4A8, only supported int4"
+                ),
             )
 
         if c.group_size != 128:

@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from transformers import AutoConfig
 
+from tests.config_utils import create_test_model_config
 from vllm.transformers_utils.config import get_config, uses_mrope
 from vllm.transformers_utils.configs.bailing_moe_v3_vl import (
     BailingMoeV3TextConfig,
@@ -39,9 +40,14 @@ def _write_config(path: Path, config: dict[str, Any]) -> None:
     (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
 
 
-def test_bailing_v3_vl_config_loads_without_remote_code(tmp_path: Path):
+@pytest.mark.parametrize("disable_merger_proj", [False, True])
+def test_bailing_v3_vl_config_loads_without_remote_code(
+    tmp_path: Path, disable_merger_proj: bool
+):
     model_path = tmp_path / "model"
-    _write_config(model_path, _bailing_v3_vl_config())
+    config_dict = _bailing_v3_vl_config()
+    config_dict["vision_config"]["disable_merger_proj"] = disable_merger_proj
+    _write_config(model_path, config_dict)
 
     config = get_config(model_path, trust_remote_code=False)
 
@@ -66,7 +72,13 @@ def test_bailing_v3_vl_config_loads_without_remote_code(tmp_path: Path):
         for layer_idx, layer_type in enumerate(text_config.layer_types)
         if layer_type == "full_attention"
     ] == [5, 11, 17, 23, 29, 35, 41]
-    assert config.vision_config.disable_merger_proj is True
+    assert config.vision_config.disable_merger_proj is disable_merger_proj
+    assert config.vision_config.out_hidden_size == (
+        4608 if disable_merger_proj else 3584
+    )
+    assert config.vision_config.deepstack_visual_indexes == (
+        [] if disable_merger_proj else [8, 16, 24]
+    )
 
     normalized = config.to_dict()
     restored = BailingMoeV3VLConfig.from_dict(normalized)
@@ -99,16 +111,46 @@ def test_bailing_v3_vl_config_preserves_explicit_nested_values():
     assert config.text_config.rope_parameters["mrope_section"] == [8, 12, 12]
 
 
-def test_bailing_v3_vl_config_normalizes_config_instance():
-    text_config = BailingMoeV3TextConfig()
-
-    config = BailingMoeV3VLConfig(
-        text_config=text_config,
-        mrope_section=[8, 12, 12],
-    )
+@pytest.mark.parametrize(
+    ("top_sections", "text_sections"),
+    [([8, 12, 12], None), (None, [8, 12, 12])],
+    ids=["top-level", "inherited"],
+)
+def test_bailing_v3_vl_config_normalizes_config_instance(top_sections, text_sections):
+    text_config = BailingMoeV3TextConfig(mrope_section=text_sections)
+    config = BailingMoeV3VLConfig(text_config=text_config, mrope_section=top_sections)
 
     assert config.text_config is text_config
+    assert config.mrope_section == [8, 12, 12]
     assert text_config.rope_parameters["mrope_section"] == [8, 12, 12]
+
+
+@pytest.mark.parametrize("field", ["mrope_section", "rope_parameters"])
+def test_bailing_v3_vl_config_loads_nested_mrope_section(tmp_path: Path, field: str):
+    config_dict = _bailing_v3_vl_config()
+    sections = config_dict.pop("mrope_section")
+    config_dict["text_config"][field] = (
+        sections if field == "mrope_section" else {"mrope_section": sections}
+    )
+    model_path = tmp_path / "model"
+    _write_config(model_path, config_dict)
+
+    config = get_config(model_path, trust_remote_code=False)
+
+    assert config.mrope_section == sections
+    assert config.text_config.rope_parameters["mrope_section"] == sections
+
+
+def test_bailing_v3_legacy_text_checkpoint_without_layer_types():
+    config = create_test_model_config(
+        hf_overrides={
+            "architectures": ["BailingMoeV3ForCausalLM"],
+            "num_hidden_layers": 42,
+            "layer_group_size": 6,
+        }
+    )
+    group = ["linear_attention"] * 5 + ["full_attention"]
+    assert config.hf_text_config.layer_types == group * 7
 
 
 def test_bailing_v3_text_config_trailing_and_legacy_layers():
@@ -123,17 +165,16 @@ def test_bailing_v3_text_config_trailing_and_legacy_layers():
 
     text_config = BailingMoeV3TextConfig(
         num_hidden_layers=8,
+        layer_group_size=[1] * 7 + [0],
+    )
+    assert text_config.layer_types == ["linear_attention"] * 7 + ["full_attention"]
+
+    text_config = BailingMoeV3TextConfig(
+        num_hidden_layers=8,
         layer_group_size=3,
         layers_block_type=["mamba", "mamba", "attention"] * 2 + ["attention"] * 2,
     )
     assert text_config.layer_types == expected
-
-
-def test_bailing_v3_text_config_accepts_legacy_rope_type():
-    text_config = BailingMoeV3TextConfig(rope_scaling={"type": "linear", "factor": 2.0})
-
-    assert text_config.rope_parameters["type"] == "linear"
-    assert text_config.rope_parameters["rope_type"] == "linear"
 
 
 def test_bailing_v3_vl_config_rejects_invalid_values():
@@ -147,13 +188,11 @@ def test_bailing_v3_vl_config_rejects_invalid_values():
             layer_types=["full_attention"] * 8,
         )
 
-    with pytest.raises(ValueError, match="conflicting M-RoPE sections"):
-        BailingMoeV3VLConfig(
-            text_config={
-                "rope_parameters": {
-                    "rope_type": "default",
-                    "mrope_section": [4, 14, 14],
-                }
-            },
-            mrope_section=[8, 12, 12],
-        )
+    for field in ("mrope_section", "rope_parameters"):
+        sections = [4, 14, 14]
+        value = sections if field == "mrope_section" else {"mrope_section": sections}
+        with pytest.raises(ValueError, match="conflicting M-RoPE sections"):
+            BailingMoeV3VLConfig(
+                text_config={field: value},
+                mrope_section=[8, 12, 12],
+            )

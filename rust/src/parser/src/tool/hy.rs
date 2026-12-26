@@ -3,20 +3,19 @@
 
 mod structural_tag;
 
-use std::sync::Arc;
-
-use vllm_tokenizer::{DecodedText, DynTokenizer};
+use vllm_tokenizer::DecodedText;
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
 use winnow::prelude::*;
 use winnow::stream::Partial;
 use winnow::token::{literal, rest, take_until};
+use xgrammar_structural_tag::format::Format;
 
-use self::structural_tag::HyStructuralTagBuilder;
 use super::parameters::ToolSchemas;
 use super::utils::{MarkerScanState, parse_buffered_event, safe_text_len, take_until_marker};
-use super::{Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
-use crate::tool::{StructuralTagBuilder, Tool};
+use super::{JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
+use crate::output_grammar::{self, OutputGrammarContext};
+use crate::tool::Tool;
 
 /// Wire-level HY tool-call dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,27 +124,24 @@ enum HyEvent {
 /// HY marker tokens are added-vocabulary tokens rather than tokenizer special
 /// tokens, so the default `preserve_special_tokens() == false` is sufficient.
 pub(crate) struct HyToolParser {
-    buffer: String,
+    buffer: DecodedText,
     mode: HyMode,
     emitted_tool_count: usize,
     tool_parameters: ToolSchemas,
     dialect: HyDialect,
-    markers: Arc<HyToolMarkers>,
-    structural_tag_builder: HyStructuralTagBuilder,
+    markers: HyToolMarkers,
 }
 
 impl HyToolParser {
     /// Create a HY tool parser for one wire dialect.
     pub(crate) fn new(tools: &[Tool], suffix: &str, dialect: HyDialect) -> Self {
-        let markers = Arc::new(HyToolMarkers::new(suffix, dialect));
         Self {
-            buffer: String::new(),
+            buffer: DecodedText::default(),
             mode: HyMode::Text,
             emitted_tool_count: 0,
             tool_parameters: ToolSchemas::from_tools(tools),
             dialect,
-            markers: Arc::clone(&markers),
-            structural_tag_builder: HyStructuralTagBuilder::new(markers, dialect),
+            markers: HyToolMarkers::new(suffix, dialect),
         }
     }
 
@@ -153,7 +149,7 @@ impl HyToolParser {
     fn apply_event(&mut self, event: HyEvent, output: &mut ToolParserOutput) -> Result<()> {
         match event {
             HyEvent::Text { len: consumed_len } => {
-                output.push_text(&self.buffer[..consumed_len]);
+                output.push_text_prefix(&self.buffer, consumed_len);
             }
             HyEvent::ToolBlockStart => {
                 self.mode = HyMode::ToolBlock {
@@ -162,7 +158,9 @@ impl HyToolParser {
             }
             HyEvent::ToolCall { name, raw_params } => {
                 let arguments = self.tool_parameters.convert_params_with_schema(&name, raw_params);
-                let arguments = serde_json::to_string(&arguments)
+                // The template renders JSON values with Python separators.
+                let arguments = JsonStyle::Spaced
+                    .to_string(&arguments)
                     .map_err(|error| parsing_failed!("failed to serialize arguments: {}", error))?;
 
                 output.push_call(ToolCallDelta {
@@ -179,30 +177,24 @@ impl HyToolParser {
     }
 }
 
+// No `create`: suffix discovery belongs to the unified HY parser so its
+// reasoning and tool delimiters always use the same tokenizer-derived value.
 impl ToolParser for HyToolParser {
-    // Suffix discovery belongs to the unified HY parser so its reasoning and
-    // tool delimiters always use the same tokenizer-derived value.
-    fn create(_tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Err(ToolParserError::DummyUnifiedParser {
-            name: "hy".to_string(),
-        })
-    }
-
-    fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
-        Some(&self.structural_tag_builder)
+    fn build_call_format(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+    ) -> output_grammar::Result<Option<Format>> {
+        structural_tag::call_format(&self.markers, self.dialect, ctx)
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
-        self.buffer.push_str(&chunk.text);
+        self.buffer.append(chunk);
 
-        while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer, |input| {
+        while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer.text, |input| {
             parse_next_hy_event(input, &mut self.mode, &self.markers, self.dialect)
         })? {
             self.apply_event(event, output)?;
-            self.buffer.drain(..consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -211,12 +203,11 @@ impl ToolParser for HyToolParser {
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
         match self.mode {
-            HyMode::Text => output.push_text(&self.buffer),
+            HyMode::Text => output.push_text(self.buffer.take()),
             HyMode::ToolBlock { .. } => {
-                return Err(parsing_failed!(
-                    "incomplete {} tool call",
-                    self.dialect.label()
-                ));
+                return Err(ToolParserError::IncompleteToolCall {
+                    parser: self.dialect.label(),
+                });
             }
             HyMode::Done => {}
         }
@@ -224,7 +215,7 @@ impl ToolParser for HyToolParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = HyMode::Text;
         self.emitted_tool_count = 0;
         std::mem::take(&mut self.buffer)
@@ -376,7 +367,8 @@ fn parameter(input: &mut &str, markers: &HyToolMarkers) -> ModalResult<(String, 
     )
     .parse_next(input)?;
 
-    Ok((name.trim().to_string(), value.to_string()))
+    // Argument names are exact schema keys, including surrounding whitespace.
+    Ok((name.to_string(), value.to_string()))
 }
 
 /// Parse ignored rest after the HY tool block ends.
@@ -393,7 +385,7 @@ mod tests {
 
     use super::{HyDialect, HyToolParser, ToolParser};
     use crate::tool::test_utils::{collect_stream, split_by_chars, test_tools};
-    use crate::tool::{ToolParserOutput, ToolParserTestExt as _};
+    use crate::tool::{Tool, ToolParserOutput, ToolParserTestExt as _};
 
     fn build_tool_call(function_name: &str, params: &[(&str, &str)]) -> String {
         let params = params
@@ -526,7 +518,7 @@ mod tests {
                             name: Some(
                                 "get_weather",
                             ),
-                            arguments: "{\"city\":\"Beijing\",\"date\":\"2026-03-30\"}",
+                            arguments: "{\"city\": \"Beijing\", \"date\": \"2026-03-30\"}",
                         },
                     ),
                     ToolCall(
@@ -535,7 +527,7 @@ mod tests {
                             name: Some(
                                 "get_weather",
                             ),
-                            arguments: "{\"city\":\"Hangzhou\",\"date\":\"2026-03-30\"}",
+                            arguments: "{\"city\": \"Hangzhou\", \"date\": \"2026-03-30\"}",
                         },
                     ),
                 ],
@@ -568,6 +560,27 @@ mod tests {
                 "items": [1, 2]
             })
         );
+    }
+
+    #[test]
+    fn hy_v4_parse_complete_converts_undeclared_keys_by_additional_properties() {
+        let tools = [Tool {
+            name: "tally".to_string(),
+            description: None,
+            parameters: json!({
+                "type": "object",
+                "additionalProperties": { "type": "integer" }
+            }),
+            strict: None,
+            defer_loading: None,
+        }];
+        let output = HyToolParser::new(&tools, "", HyDialect::V4)
+            .parse_complete(
+                "<tool_calls><tool_call>tally<arg_key>b-c</arg_key><arg_value>2</arg_value></tool_call></tool_calls>",
+            )
+            .unwrap();
+
+        assert_eq!(parsed_arguments(&output, 0), json!({ "b-c": 2 }));
     }
 
     #[test]
@@ -711,8 +724,7 @@ mod tests {
 
         let error = parser.finish().unwrap_err();
 
-        expect!["tool parser parsing failed: incomplete HY3 tool call"]
-            .assert_eq(&error.to_report_string());
+        expect!["incomplete HY3 tool call"].assert_eq(&error.to_report_string());
     }
 
     #[test]
@@ -745,7 +757,7 @@ mod tests {
                             name: Some(
                                 "get_weather",
                             ),
-                            arguments: "{\"city\":\"Beijing\",\"date\":\"2026-03-30\"}",
+                            arguments: "{\"city\": \"Beijing\", \"date\": \"2026-03-30\"}",
                         },
                     ),
                     ToolCall(
@@ -785,8 +797,7 @@ mod tests {
 
         let error = parser.finish().unwrap_err();
 
-        expect!["tool parser parsing failed: incomplete HY4 tool call"]
-            .assert_eq(&error.to_report_string());
+        expect!["incomplete HY4 tool call"].assert_eq(&error.to_report_string());
     }
 
     #[test]
@@ -799,5 +810,51 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_report_string().starts_with("tool parser parsing failed:"));
+    }
+
+    #[test]
+    fn whitespace_distinguishes_argument_names() {
+        let tools = [Tool {
+            name: "record".to_string(),
+            description: None,
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "count": { "type": "string" },
+                    " count ": { "type": "integer" }
+                }
+            }),
+            strict: None,
+            defer_loading: None,
+        }];
+        let cases = [
+            (
+                HyDialect::V3,
+                "<tool_calls>\n<tool_call>record<tool_sep>\n<arg_key>count</arg_key><arg_value>2</arg_value>\n<arg_key> count </arg_key><arg_value>7</arg_value>\n</tool_call>\n</tool_calls>",
+            ),
+            (
+                HyDialect::V4,
+                "<tool_calls><tool_call>record<arg_key>count</arg_key><arg_value>2</arg_value><arg_key> count </arg_key><arg_value>7</arg_value></tool_call></tool_calls>",
+            ),
+        ];
+
+        for (dialect, input) in cases {
+            let expected = json!({ "count": "2", " count ": 7 });
+
+            let output = HyToolParser::new(&tools, "", dialect).parse_complete(input).unwrap();
+            assert_eq!(
+                parsed_arguments(&output, 0),
+                expected,
+                "{dialect:?} complete"
+            );
+
+            let mut parser = HyToolParser::new(&tools, "", dialect);
+            let output = collect_stream(&mut parser, &split_by_chars(input, 1));
+            assert_eq!(
+                parsed_arguments(&output, 0),
+                expected,
+                "{dialect:?} streaming"
+            );
+        }
     }
 }

@@ -7,16 +7,20 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from transformers import BatchFeature
 
-from vllm.config import VllmConfig
+from vllm.config import MultiModalConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
+from vllm.model_executor.layers.interp_pos_embed import InterpolatedPosEmbed
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -41,6 +45,8 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.step3_vl import Step3VisionEncoderConfig
 from vllm.transformers_utils.processors.step3_vl import (
     MAX_IMAGE_SIZE,
+    STEP3_IMAGE_MEAN,
+    STEP3_IMAGE_STD,
     Step3VLImageProcessor,
     Step3VLProcessor,
 )
@@ -59,7 +65,11 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import is_vit_use_data_parallel, run_dp_sharded_vision_model
+from .vision import (
+    interpolate_cls_abs_pos,
+    is_vit_use_data_parallel,
+    run_dp_sharded_vision_model,
+)
 
 
 class Step3VLImagePixelInputs(TensorSchema):
@@ -206,36 +216,12 @@ class Step3VLMultiModalProcessor(BaseMultiModalProcessor[Step3VLProcessingInfo])
         )
 
 
-def get_abs_pos(abs_pos, tgt_size):
-    dim = abs_pos.size(-1)
-    abs_pos_new = abs_pos.squeeze(0)
-    cls_token, old_pos_embed = abs_pos_new[:1], abs_pos_new[1:]
-
-    src_size = int(math.sqrt(abs_pos_new.shape[0] - 1))
-    tgt_size = int(math.sqrt(tgt_size))
-    dtype = abs_pos.dtype
-
-    if src_size != tgt_size:
-        old_pos_embed = (
-            old_pos_embed.view(1, src_size, src_size, dim)
-            .permute(0, 3, 1, 2)
-            .contiguous()
-        )
-        old_pos_embed = old_pos_embed.to(torch.float32)
-        new_pos_embed = F.interpolate(
-            old_pos_embed,
-            size=(tgt_size, tgt_size),
-            mode="bicubic",
-            antialias=True,
-            align_corners=False,
-        ).to(dtype)
-        new_pos_embed = new_pos_embed.permute(0, 2, 3, 1)
-        new_pos_embed = new_pos_embed.view(tgt_size * tgt_size, dim)
-        vision_pos_embed = torch.cat([cls_token, new_pos_embed], dim=0)
-        vision_pos_embed = vision_pos_embed.view(1, tgt_size * tgt_size + 1, dim)
-        return vision_pos_embed
-    else:
-        return abs_pos
+def get_abs_pos(abs_pos: torch.Tensor, tgt_size: int) -> torch.Tensor:
+    src_size = int(math.sqrt(abs_pos.squeeze(0).shape[0] - 1))
+    tgt_grid = int(math.sqrt(tgt_size))
+    if src_size != tgt_grid:
+        return interpolate_cls_abs_pos(abs_pos, tgt_grid)
+    return abs_pos
 
 
 class Step3VisionEmbeddings(nn.Module):
@@ -267,6 +253,15 @@ class Step3VisionEmbeddings(nn.Module):
             torch.arange(self.num_patches + 1).expand((1, -1)),
             persistent=False,
         )
+        self._abs_pos_embed = InterpolatedPosEmbed(num_prefix_tokens=1)
+
+    def _get_pos_embed(self, tgt_size: int) -> torch.Tensor:
+        return self._abs_pos_embed(
+            self.position_embedding.weight, int(math.sqrt(tgt_size))
+        )
+
+    def process_weights_after_loading(self) -> None:
+        self._abs_pos_embed.refresh(self.position_embedding.weight)
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         batch_size = pixel_values.shape[0]
@@ -278,9 +273,7 @@ class Step3VisionEmbeddings(nn.Module):
         # pad
         class_embeds = self.class_embedding.expand(batch_size, 1, -1)
         embeddings = torch.cat([class_embeds, patch_embeds], dim=1)
-        embeddings = embeddings + get_abs_pos(
-            self.position_embedding(self.position_ids), patch_embeds.size(1)
-        )
+        embeddings = embeddings + self._get_pos_embed(patch_embeds.size(1))
         embeddings = torch.cat(
             [
                 embeddings[:, 0, :].unsqueeze(1).repeat(1, self.pad_tp_size - 1, 1),
@@ -456,17 +449,32 @@ class Step3VisionEncoder(nn.Module):
         return hidden_states
 
 
+def build_step3_input_norm(
+    multimodal_config: MultiModalConfig | None,
+) -> FusedMMInputNorm | IdentityInputNorm:
+    if multimodal_config is not None and multimodal_config.mm_device_do_normalize:
+        return FusedMMInputNorm(
+            image_mean=STEP3_IMAGE_MEAN,
+            image_std=STEP3_IMAGE_STD,
+            rescale_factor=1 / 255,
+            layout="bchw",
+        )
+    return IdentityInputNorm()
+
+
 class Step3VisionTransformer(nn.Module):
     def __init__(
         self,
         config: Step3VisionEncoderConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        input_norm: FusedMMInputNorm | IdentityInputNorm | None = None,
     ):
         super().__init__()
         self.config = config
         self.use_data_parallel = is_vit_use_data_parallel()
         self.image_size = config.image_size
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         self.embeddings = Step3VisionEmbeddings(config)
         self.transformer = Step3VisionEncoder(
             config,
@@ -478,6 +486,9 @@ class Step3VisionTransformer(nn.Module):
         self,
         pixel_values: torch.Tensor,
     ):
+        pixel_values = self.input_norm(
+            pixel_values, self.embeddings.patch_embedding.weight.dtype
+        )
         hidden_states = self.embeddings(pixel_values)
         if self.use_data_parallel:
             hidden_states = run_dp_sharded_vision_model(hidden_states, self.transformer)
@@ -494,6 +505,8 @@ class Step3VisionTransformer(nn.Module):
 class Step3VLForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsEncoderCudaGraph
 ):
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.": "language_model.model.",
@@ -538,6 +551,7 @@ class Step3VLForConditionalGeneration(
                 config.vision_config,
                 None,
                 prefix=maybe_prefix(prefix, "vision_model"),
+                input_norm=build_step3_input_norm(multimodal_config),
             )
             self.vit_downsampler = Conv2dLayer(
                 config.vision_config.hidden_size,
@@ -632,8 +646,8 @@ class Step3VLForConditionalGeneration(
             assert isinstance(num_patches, torch.Tensor)
             return Step3VLImagePixelInputs(
                 type="pixel_values",
-                pixel_values=pixel_values.to(self.dtype),
-                patch_pixel_values=patch_pixel_values.to(self.dtype),
+                pixel_values=pixel_values,
+                patch_pixel_values=patch_pixel_values,
                 num_patches=num_patches,
             )
 
@@ -842,27 +856,28 @@ class Step3VLForConditionalGeneration(
         )
 
         assert path in ("global", "local")
+        input_dtype = self.vision_model.input_norm.input_dtype or dtype
         if path == "global":
             max_num_images = token_budget // self.img_output_tokens
             max_batch_size = min(max_batch_size, max_num_images)
-            dummy_pixel_values = torch.randn(
+            dummy_pixel_values = torch.zeros(
                 max_batch_size,
                 3,
                 self.config.vision_config.image_size,
                 self.config.vision_config.image_size,
                 device=device,
-                dtype=dtype,
+                dtype=input_dtype,
             )
             values = {"pixel_values": dummy_pixel_values}
         else:
             max_num_patches = token_budget // self.patch_output_tokens
-            dummy_patch_pixel_values = torch.randn(
+            dummy_patch_pixel_values = torch.zeros(
                 max_num_patches,
                 3,
                 504,
                 504,
                 device=device,
-                dtype=dtype,
+                dtype=input_dtype,
             )
             values = {"patch_pixel_values": dummy_patch_pixel_values}
 
@@ -903,8 +918,8 @@ class Step3VLForConditionalGeneration(
     ):
         """CPU-side per-item merge after dual-path graph replay.
 
-        ``outputs['global']`` contains global-image features and ``outputs['local']``
-        contains local-patch features (or ``None`` when there are no patches).
+        `outputs['global']` contains global-image features and `outputs['local']`
+        contains local-patch features (or `None` when there are no patches).
         """
         output = outputs["global"]
         local_output = outputs.get("local")
@@ -935,7 +950,11 @@ class Step3VLForConditionalGeneration(
                 parts.append(patch_part[cur_patch : cur_patch + np].reshape(-1, hidden))
                 cur_patch += np
             parts.append(global_part[i].reshape(-1, hidden))
-            merged[idx] = torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]
+            if len(parts) > 1:
+                merged[idx] = torch.cat(parts, dim=0)
+            else:
+                # A view of the graph output, which later replays overwrite.
+                merged[idx] = parts[0].clone() if clone else parts[0]
 
         out = [merged[i] for i in indices]
         for i, idx in enumerate(indices):

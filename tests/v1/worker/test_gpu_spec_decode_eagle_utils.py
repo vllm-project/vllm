@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import pytest
 import torch
 
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import _should_share
@@ -44,10 +46,18 @@ def test_quantized_draft_head_is_not_shared():
     assert shared is False
 
 
-def test_quantized_target_head_is_not_shared():
-    weight = torch.ones(4, 8)
+@pytest.mark.parametrize(
+    "target_head",
+    [
+        _QuantizedHead(torch.ones(4, 8)),
+        # FP8 per-channel keeps `weight`; torch.equal cannot promote it.
+        _UnquantizedHead(torch.ones(4, 8).to(torch.float8_e4m3fn)),
+    ],
+    ids=["packed", "fp8"],
+)
+def test_quantized_target_head_is_not_shared(target_head):
     shared = _should_share(
-        _eagle(), "has_own_lm_head", _UnquantizedHead(weight), _QuantizedHead(weight)
+        _eagle(), "has_own_lm_head", _UnquantizedHead(torch.ones(4, 8)), target_head
     )
     assert shared is False
 
@@ -79,3 +89,44 @@ def test_draft_without_own_head_is_shared():
         _UnquantizedHead(torch.ones(4, 8)),
     )
     assert shared is True
+
+
+def _record_equal_device(monkeypatch, draft_w, target_w):
+    """Run `_should_share` and report which device torch.equal compared on."""
+    seen = []
+
+    def fake_equal(a, b):
+        seen.append(a.device.type)
+        return True
+
+    monkeypatch.setattr(torch, "equal", fake_equal)
+    shared = _should_share(
+        _eagle(),
+        "has_own_lm_head",
+        _UnquantizedHead(draft_w),
+        _UnquantizedHead(target_w),
+    )
+    assert shared is True
+    return seen
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_should_share_compares_on_gpu_with_plenty_of_headroom(monkeypatch):
+    weight = torch.ones(4, 8, device="cuda")
+    with patch(
+        "vllm.v1.worker.gpu.spec_decode.eagle.utils.device_memory_info",
+        return_value=(1 << 40, 1 << 40),
+    ):
+        assert _record_equal_device(monkeypatch, weight, weight) == ["cuda"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_should_share_compares_on_cpu_when_headroom_is_low(monkeypatch):
+    """On UMA the raw `cudaMemGetInfo` free figure understates headroom, so the
+    check has to read the corrected one instead of falling back to CPU."""
+    weight = torch.ones(4, 8, device="cuda")
+    with patch(
+        "vllm.v1.worker.gpu.spec_decode.eagle.utils.device_memory_info",
+        return_value=(0, 0),
+    ):
+        assert _record_equal_device(monkeypatch, weight, weight) == ["cpu"]

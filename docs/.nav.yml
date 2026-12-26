@@ -42,6 +42,7 @@ nav:
       - contributing/model/basic.md
       - contributing/model/registration.md
       - contributing/model/tests.md
+      - contributing/model/weight_reload.md
       - contributing/model/multimodal.md
       - contributing/model/transcription.md
     - CI: contributing/ci

@@ -7,7 +7,7 @@ from vllm.config import ModelConfig
 from vllm.model_executor.models.interfaces import supports_multimodal_pruning
 from vllm.multimodal.utils import (
     copy_mm_embedding_modality,
-    get_mm_features_in_window,
+    get_mm_embedding_ranges,
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -70,11 +70,13 @@ class MultiModalPruner:
         for batch_idx, req_id in enumerate(input_batch.req_ids):
             num_computed = num_computed_list[batch_idx]
             query_end = num_computed + num_scheduled_list[batch_idx]
-            num_req_embeds = self._num_window_embeds(req_id, num_computed, query_end)
-            if num_req_embeds == 0:
+            ranges = get_mm_embedding_ranges(
+                self.encoder_cache.mm_features[req_id], num_computed, query_end
+            )
+            if not ranges:
                 continue
-            req_embeds = mm_embeds[pos : pos + num_req_embeds]
-            pos += num_req_embeds
+            req_embeds = mm_embeds[pos : pos + len(ranges)]
+            pos += len(ranges)
 
             req_idx = req_idx_list[batch_idx]
             prefill_len = prefill_lens_list[batch_idx]
@@ -87,6 +89,7 @@ class MultiModalPruner:
                 multimodal_embeddings=req_embeds,
                 mrope_positions=mrope_positions,
                 num_computed_tokens=num_computed,
+                multimodal_ranges=ranges,
             )
             self.rope_state.update_prefill_positions(req_idx, new_positions, delta)
             cleaned.extend(
@@ -97,30 +100,14 @@ class MultiModalPruner:
         assert pos == len(mm_embeds)
         return cleaned
 
-    def _num_window_embeds(self, req_id: str, query_start: int, query_end: int) -> int:
-        """Count the media items contributing embeddings to [query_start,
-        query_end), mirroring EncoderRunner.gather_mm_embeddings' per-request
-        windowing so the flat mm_embeds list can be re-segmented per request.
 
-        Note: This logic is intentionally duplicated here rather than being emitted
-        from gather_mm_embeddings, to keep the main path cleaner, since this is a niche
-        feature.
-        """
-        mm_features = self.encoder_cache.mm_features[req_id]
-        lo, hi = get_mm_features_in_window(
-            mm_features, start=query_start, end=query_end
-        )
-        count = 0
-        for mm_feature in mm_features[lo:hi]:
-            pos_info = mm_feature.mm_position
-            start_idx = max(query_start - pos_info.offset, 0)
-            end_idx = min(query_end - pos_info.offset, pos_info.length)
-            embeds_start, embeds_end = pos_info.get_embeds_indices_in_range(
-                start_idx, end_idx
-            )
-            if embeds_start != embeds_end:
-                count += 1
-        return count
+def uses_multimodal_pruning(model_config: ModelConfig, model: nn.Module) -> bool:
+    """Whether the model prunes multimodal embeddings (e.g. EVS)."""
+    return (
+        model_config.multimodal_config is not None
+        and model_config.multimodal_config.is_multimodal_pruning_enabled()
+        and supports_multimodal_pruning(model)
+    )
 
 
 def maybe_create_mm_pruner(
@@ -133,9 +120,7 @@ def maybe_create_mm_pruner(
     if (
         rope_state is None
         or encoder_cache is None
-        or model_config.multimodal_config is None
-        or not model_config.multimodal_config.is_multimodal_pruning_enabled()
-        or not supports_multimodal_pruning(model)
+        or not uses_multimodal_pruning(model_config, model)
     ):
         return None
 

@@ -14,7 +14,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 
 
 def _model_output(kv_connector_output: KVConnectorOutput | None) -> ModelRunnerOutput:
-    output = ModelRunnerOutput(req_ids=[], req_id_to_index={})
+    output = ModelRunnerOutput(req_ids=[])
     output.kv_connector_output = kv_connector_output
     return output
 
@@ -31,7 +31,9 @@ def _done_future(result=None, exception=None) -> Future:
 def _make_sentinel(batch_queue: deque) -> tuple[EngineCoreSentinel, MagicMock]:
     scheduler = MagicMock()
     sentinel = EngineCoreSentinel.__new__(EngineCoreSentinel)
-    sentinel.engine = SimpleNamespace(batch_queue=batch_queue, scheduler=scheduler)
+    sentinel.engine = SimpleNamespace(
+        batch_queue=batch_queue, scheduler=scheduler, deferred_step=None
+    )
     return sentinel, scheduler
 
 
@@ -66,3 +68,34 @@ def test_drain_batch_queue_drops_failures_and_empty_outputs():
 
     assert not batch_queue
     scheduler.update_from_output.assert_not_called()
+
+
+def test_drain_batch_queue_clears_deferred_step():
+    """A step deferred before the fault would block all further scheduling."""
+    sentinel, _ = _make_sentinel(deque())
+    sentinel.engine.deferred_step = (SchedulerOutput.make_empty(), Future())
+
+    sentinel._drain_batch_queue()
+
+    assert sentinel.engine.deferred_step is None
+
+
+def test_clear_contaminated_blocks_evicts_in_flight_range():
+    """Contaminated non-null in-flight blocks are evicted via KVCacheManager."""
+    kv_cache_manager = MagicMock()
+    kv_cache_manager.get_block_ids.return_value = ([1, 2, 3, 4], [0, 5])
+    kv_cache_manager.group_block_sizes = (16, 32)
+    req_in_flight = SimpleNamespace(
+        request_id="req1", num_in_flight_tokens=16, num_computed_tokens=48
+    )
+    req_idle = SimpleNamespace(
+        request_id="req2", num_in_flight_tokens=0, num_computed_tokens=32
+    )
+    sentinel, scheduler = _make_sentinel(deque())
+    scheduler.kv_cache_manager = kv_cache_manager
+    scheduler.running = [req_in_flight, req_idle]
+
+    sentinel._clear_contaminated_blocks()
+
+    kv_cache_manager.get_block_ids.assert_called_once_with("req1")
+    kv_cache_manager.evict_blocks.assert_called_once_with({3, 5})

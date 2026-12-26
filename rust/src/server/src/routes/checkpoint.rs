@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -12,6 +11,7 @@ use vllm_engine_core_client::protocol::utility::{CheckpointState, PauseMode};
 
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::utils::Json;
 use crate::utils::utility_call_error;
 
 #[derive(Debug, Deserialize)]
@@ -56,8 +56,7 @@ pub async fn prepare(
     State(state): State<Arc<AppState>>,
     params: Result<Query<PrepareParams>, QueryRejection>,
 ) -> CheckpointResult {
-    let Query(params) =
-        params.map_err(|error| ApiError::invalid_request(error.body_text(), Some("mode")))?;
+    let Query(params) = params?;
     let (mut checkpoint_state, mut error) = current_state(&state).await?;
     match checkpoint_state {
         CheckpointState::Running => {

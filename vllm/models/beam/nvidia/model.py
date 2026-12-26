@@ -5,7 +5,7 @@
 Beam is a decoder-only sparse MoE causal LM. Its config-gated features
 are NoPE layers with SSMax query scaling, hybrid sliding-window attention,
 per-head Q/K RMSNorm, sandwich norm, depth-scaled residuals, and sigmoid
-attention output gating. The MoE router uses grouped sigmoid ``noaux_tc``
+attention output gating. The MoE router uses grouped sigmoid `noaux_tc`
 selection.
 """
 
@@ -34,6 +34,7 @@ from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
     SupportsEagle3,
+    SupportsLoRA,
     SupportsPP,
     SupportsQuant,
 )
@@ -61,11 +62,11 @@ from .moe import BeamMLP, BeamSparseMoeBlock
 
 
 def _depth_scaled_coeffs(layer_id: int, is_attention: bool) -> tuple[float, float]:
-    """Depth-scaled residual coefficients ``(x_scale, r_scale)`` for one sublayer.
+    """Depth-scaled residual coefficients `(x_scale, r_scale)` for one sublayer.
 
-    ``num_adds`` counts residual adds up to and including this one, with a
-    1-based layer index ``L = layer_id + 1``: ``2L`` for the attention add,
-    ``2L + 1`` for the MLP add.
+    `num_adds` counts residual adds up to and including this one, with a
+    1-based layer index `L = layer_id + 1`: `2L` for the attention add,
+    `2L + 1` for the MLP add.
     """
     one_based = layer_id + 1
     num_adds = 2 * one_based if is_attention else 2 * one_based + 1
@@ -96,6 +97,7 @@ class BeamDecoderLayer(nn.Module):
             quant_config,
             prefix=f"{prefix}.self_attn",
             reduce_results=not fuse_attention_reduce,
+            lora_enabled=vllm_config.lora_config is not None,
         )
 
         if config.mlp_layer_types[self.layer_id] == "dense":
@@ -343,8 +345,9 @@ class BeamForCausalLM(
     MixtureOfExperts,
     SupportsQuant,
     SupportsEagle3,
+    SupportsLoRA,
 ):
-    """Beam causal LM. LoRA support is deferred to a follow-up change."""
+    """Beam causal LM."""
 
     hf_to_vllm_mapper = BeamModel.hf_to_vllm_mapper
     packed_modules_mapping = {
@@ -353,11 +356,6 @@ class BeamForCausalLM(
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
     fall_back_to_pt_during_load = False
-
-    def process_weights_after_loading(self) -> None:
-        for module in self.model.modules():
-            if isinstance(module, BeamAttention):
-                module.warmup_projection()
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()

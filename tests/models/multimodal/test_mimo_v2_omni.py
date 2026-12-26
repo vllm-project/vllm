@@ -29,7 +29,7 @@ def vision_attn_env(dist_init):
 
 
 def _reference(q, k, v, cu_seqlens, sinks, scale):
-    """Dense windowed softmax with the sink added to each sequence's key 0."""
+    """Dense windowed softmax with the sink as an extra null logit."""
     groups = q.shape[1] // k.shape[1]
     out = torch.empty_like(q, dtype=torch.float32)
     for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist()):
@@ -37,15 +37,18 @@ def _reference(q, k, v, cu_seqlens, sinks, scale):
         ks = k[start:end].float().repeat_interleave(groups, dim=1)
         vs = v[start:end].float().repeat_interleave(groups, dim=1)
         scores = torch.einsum("qhd,khd->hqk", qs, ks) * scale
-        scores[..., 0] += sinks.float().view(-1, 1)
         pos = torch.arange(end - start, device=q.device)
         outside = (pos.view(-1, 1) - pos.view(1, -1)).abs() > WINDOW
         scores.masked_fill_(outside, -torch.inf)
-        out[start:end] = torch.einsum("hqk,khd->qhd", scores.softmax(-1), vs)
+        sink = sinks.float().view(-1, 1, 1).expand(-1, end - start, 1)
+        probs = torch.cat([scores, sink], dim=-1).softmax(-1)[..., :-1]
+        out[start:end] = torch.einsum("hqk,khd->qhd", probs, vs)
     return out
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires flash-attn")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="requires CUDA or ROCm"
+)
 @pytest.mark.parametrize("num_kv_heads", [NUM_HEADS, NUM_HEADS // 2])
 def test_window_attention_applies_sinks(vision_attn_env, num_kv_heads):
     from vllm.model_executor.models.mimo_v2_omni import MiMoVisionAttention

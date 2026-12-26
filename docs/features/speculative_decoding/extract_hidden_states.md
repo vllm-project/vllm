@@ -5,6 +5,12 @@ The Hidden State Extraction feature allows vLLM to save intermediate layer activ
 !!! note
     It is possible to save the last-layer's output hidden states by passing `num_hidden_layers` as a layer id. Note that these are _not_ normalized using the output norm.
 
+For Qwen4Exp, set `aux_hidden_state` alongside `eagle_aux_hidden_state_layer_ids`
+in `speculative_config.draft_model_config.hf_config`. Use `"hc_mean"` for the
+mean across Hyper-Connection streams or `"hc_mix"` for the mixed block input.
+At the last layer boundary, `"hc_mix"` uses the final mixer output. Use the
+same setting when serving the trained draft.
+
 ## Offline Example
 
 ```python
@@ -57,8 +63,8 @@ For improved performance, it is recommended to use a RAM-mounted file system suc
 
 ```bash
 vllm serve Qwen/Qwen3-8B \
-    --speculative_config '{"method": "extract_hidden_states", "num_speculative_tokens": 1, "draft_model_config": {"hf_config": {"eagle_aux_hidden_state_layer_ids": [1, 2, 3, 4]}}}' \
-    --kv_transfer_config '{"kv_connector": "ExampleHiddenStatesConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"shared_storage_path": "/dev/shm/hidden_states"}}'
+    --speculative-config '{"method": "extract_hidden_states", "num_speculative_tokens": 1, "draft_model_config": {"hf_config": {"eagle_aux_hidden_state_layer_ids": [1, 2, 3, 4]}}}' \
+    --kv-transfer-config '{"kv_connector": "ExampleHiddenStatesConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"shared_storage_path": "/dev/shm/hidden_states"}}'
 ```
 
 ## Per-Request Options
@@ -67,7 +73,7 @@ Both offline and online modes support per-request options via `kv_transfer_param
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `hidden_states_path` | Auto-generated | Custom file path for saving hidden states. If not set, files are saved to `<shared_storage_path>/<request_id>.safetensors`. Requires `allow_custom_save_path` to be enabled in the server config. |
+| `hidden_states_path` | Auto-generated | Custom file path for saving hidden states. Requires `allow_custom_save_path` to be enabled in the server config. By default, files have an opaque name under `shared_storage_path`. Use the path returned in the response to read the file. |
 | `include_output_tokens` | `False` | When `True`, save hidden states for both prompt and generated output tokens. When `False`, only prompt token hidden states are saved. |
 
 ### Offline usage
@@ -122,5 +128,8 @@ Each request produces a `.safetensors` file containing:
 
 The file path is returned in `output.kv_transfer_params["hidden_states_path"]`. Use `load_hidden_states()` from the connector module to read the file with proper synchronization.
 
-!!! note
-    Chunked prefill is not compatible with this feature and must be disabled.
+## Specific Models
+
+### Nemotron 3.5 Parse
+
+To extract hidden states from `nvidia/Nemotron-3.5-Parse`, serve it with `--trust-remote-code` and the flags in the [online example](#online-example). Send the page image and Parse task prompt together as shown in [NVIDIA's serving example](https://huggingface.co/nvidia/Nemotron-3.5-Parse/blob/main/docs/serving.md). The exported states include the model's image prefix tokens.

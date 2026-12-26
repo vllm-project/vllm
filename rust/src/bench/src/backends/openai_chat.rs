@@ -3,10 +3,13 @@
 
 use std::time::Instant;
 
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 
-use super::streaming::StreamedResponseHandler;
-use super::{ChatChunk, RequestFuncInput, RequestFuncOutput, build_headers, update_server_metrics};
+use super::streaming::{StreamedResponseHandler, sse_data};
+use super::{
+    ChatChunk, RequestFuncInput, RequestFuncOutput, build_headers, finish_stream,
+    update_server_metrics,
+};
 use crate::error::Result;
 
 /// Backend for OpenAI Chat Completions API (/v1/chat/completions).
@@ -31,10 +34,6 @@ impl OpenAIChatBackend {
 
         let st = Instant::now();
 
-        let mut most_recent_timestamp = st;
-        let mut generated_text = String::new();
-        let mut first_token_received = false;
-
         // Build request: use zero-copy raw JSON for multimodal, serde_json for text-only
         let mut request =
             if input.multi_modal_content.is_some() || input.chat_messages_json.is_some() {
@@ -54,80 +53,7 @@ impl OpenAIChatBackend {
         match request.send().await {
             Ok(response) => {
                 if response.status().is_success() {
-                    let mut handler = StreamedResponseHandler::new();
-                    let mut stream = response.bytes_stream();
-
-                    while let Some(chunk_result) = stream.next().await {
-                        let chunk_bytes = match chunk_result {
-                            Ok(b) => b,
-                            Err(e) => {
-                                output.success = false;
-                                output.error = format!("Stream error: {e}");
-                                return Ok(output);
-                            }
-                        };
-
-                        let messages = handler.add_chunk(&chunk_bytes);
-                        for message in messages {
-                            // Take the data: line of each event, which may carry other
-                            // fields (Dynamo sends "event: message\ndata: {...}").
-                            // Comments and other events without data are skipped.
-                            let Some(chunk) =
-                                message.lines().find_map(|l| l.strip_prefix("data: "))
-                            else {
-                                continue;
-                            };
-
-                            if chunk == "[DONE]" {
-                                continue;
-                            }
-
-                            let timestamp = Instant::now();
-
-                            let data: ChatChunk = match serde_json::from_str(chunk) {
-                                Ok(d) => d,
-                                Err(_) => continue,
-                            };
-
-                            update_server_metrics(&mut output, data.metrics.as_ref());
-
-                            // The opening role chunk and empty deltas carry no
-                            // token, so they set neither TTFT nor an ITL sample.
-                            if let Some(delta) = data
-                                .choices
-                                .first()
-                                .and_then(|c| c.delta.as_ref())
-                                .filter(|d| d.has_streamed_output())
-                            {
-                                let content = delta.content.as_deref().unwrap_or("");
-
-                                if !first_token_received {
-                                    first_token_received = true;
-                                    output.ttft = timestamp.duration_since(st).as_secs_f64();
-                                } else {
-                                    output.itl.push(
-                                        timestamp
-                                            .duration_since(most_recent_timestamp)
-                                            .as_secs_f64(),
-                                    );
-                                }
-
-                                generated_text.push_str(content);
-                                // Only token chunks advance the request end;
-                                // the trailing usage chunk carries no token.
-                                most_recent_timestamp = timestamp;
-                            }
-                            // Separate `if` (not `else if`) — Dynamo may send
-                            // both choices and usage in the same chunk.
-                            if let Some(usage) = &data.usage {
-                                usage.apply(&mut output);
-                            }
-                        }
-                    }
-
-                    output.generated_text = generated_text;
-                    output.success = true;
-                    output.latency = most_recent_timestamp.duration_since(st).as_secs_f64();
+                    read_stream(response.bytes_stream(), &mut output, st).await;
                 } else {
                     let status = response.status();
                     let body = response.text().await.unwrap_or_default();
@@ -147,6 +73,95 @@ impl OpenAIChatBackend {
 
         Ok(output)
     }
+}
+
+/// Read a chat completions SSE body into `output`, one `add_chunk` call per
+/// stream item. `send_request` passes the response body; tests pass recorded
+/// chunks directly.
+pub(super) async fn read_stream<S, B, E>(mut stream: S, output: &mut RequestFuncOutput, st: Instant)
+where
+    S: Stream<Item = std::result::Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let mut handler = StreamedResponseHandler::new();
+    let mut most_recent_timestamp = st;
+    let mut generated_text = String::new();
+    let mut first_token_received = false;
+    let mut saw_done = false;
+    let mut error = None;
+
+    while let Some(chunk_result) = stream.next().await {
+        let chunk_bytes = match chunk_result {
+            Ok(b) => b,
+            Err(e) => {
+                output.success = false;
+                output.error = format!("Stream error: {e}");
+                return;
+            }
+        };
+
+        let messages = handler.add_chunk(chunk_bytes.as_ref());
+        for message in messages {
+            // Take the data: line of each event, which may carry other
+            // fields (Dynamo sends "event: message\ndata: {...}").
+            // Comments and other events without data are skipped.
+            let Some(chunk) = sse_data(message) else {
+                continue;
+            };
+
+            if chunk == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+
+            let timestamp = Instant::now();
+
+            let data: ChatChunk = match serde_json::from_str(&chunk) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+
+            if let Some(e) = data.stream_error.message(chunk) {
+                error = Some(e);
+                continue;
+            }
+
+            update_server_metrics(output, data.metrics.as_ref());
+
+            // The opening role chunk and empty deltas carry no
+            // token, so they set neither TTFT nor an ITL sample.
+            if let Some(delta) = data
+                .choices
+                .first()
+                .and_then(|c| c.delta.as_ref())
+                .filter(|d| d.has_streamed_output())
+            {
+                let content = delta.content.as_deref().unwrap_or("");
+
+                if !first_token_received {
+                    first_token_received = true;
+                    output.ttft = timestamp.duration_since(st).as_secs_f64();
+                } else {
+                    output.itl.push(timestamp.duration_since(most_recent_timestamp).as_secs_f64());
+                }
+
+                generated_text.push_str(content);
+                // Only token chunks advance the request end;
+                // the trailing usage chunk carries no token.
+                most_recent_timestamp = timestamp;
+            }
+            // Separate `if` (not `else if`) — Dynamo may send
+            // both choices and usage in the same chunk.
+            if let Some(usage) = &data.usage {
+                usage.apply(output);
+            }
+        }
+    }
+
+    output.generated_text = generated_text;
+    finish_stream(output, error, first_token_received, saw_done);
+    output.latency = most_recent_timestamp.duration_since(st).as_secs_f64();
 }
 
 /// Build a JSON payload for text-only (non-multimodal) requests using serde_json.
@@ -297,6 +312,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::backends::NO_VALID_CHUNK_ERROR;
 
     fn mm_input() -> RequestFuncInput {
         let frag: Arc<str> =
@@ -609,6 +625,33 @@ mod tests {
             (decode_time - itl_sum).abs() < 1e-6,
             "latency - ttft ({decode_time}s) != sum(itl) ({itl_sum}s)"
         );
+    }
+
+    /// A clean 200 stream that never carries a token must fail, as in the
+    /// completions backend and Python; otherwise it counts as a success with
+    /// zero TTFT and E2EL.
+    #[tokio::test]
+    async fn test_tokenless_stream_is_failed() {
+        let input = RequestFuncInput {
+            api_url: spawn_sse_server(0, std::time::Duration::ZERO, None),
+            model: "test-model".to_string(),
+            output_len: 3,
+            ..Default::default()
+        };
+
+        let output = OpenAIChatBackend.send_request(&input, &reqwest::Client::new()).await.unwrap();
+
+        assert!(!output.success);
+        assert_eq!(output.error, NO_VALID_CHUNK_ERROR);
+    }
+
+    /// What vLLM actually streams when it generates nothing: the opening role
+    /// chunk, then usage. The role chunk carries no token, so this must fail too.
+    #[tokio::test]
+    async fn test_role_only_stream_is_failed() {
+        let output = run_chat(&[ROLE, USAGE]).await;
+        assert!(!output.success);
+        assert_eq!(output.error, NO_VALID_CHUNK_ERROR);
     }
 
     /// ignore_eos and extra_body must survive the raw-splice path.

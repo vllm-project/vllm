@@ -26,8 +26,8 @@ COUNTS = [2, 3, 1, 5]
 
 
 def reference_logits(head, hidden, token_ids, embedding, question_spans, spans):
-    """``JointSchemaHead.forward`` of the checkpoint's joint_schema_model.py
-    for one record, with ``spans`` the option spans of each question."""
+    """`JointSchemaHead.forward` of the checkpoint's joint_schema_model.py
+    for one record, with `spans` the option spans of each question."""
     hidden = head.hidden_norm(hidden)
     memory = head.memory_projection(hidden).unsqueeze(0)
     global_vector = hidden[-1]
@@ -88,7 +88,8 @@ def pooler():
         layers=2,
         heads=4,
         feedforward=48,
-    ).eval()
+        dropout=0.1,
+    )
     with torch.no_grad():
         for p in head.parameters():
             p.add_(torch.randn_like(p) * 0.2)

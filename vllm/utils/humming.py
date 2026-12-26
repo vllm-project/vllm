@@ -1,19 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Lazy facade for the optional ``humming`` package.
+"""Lazy facade for the optional `humming` package.
 
-vLLM code should import humming symbols from here so that ``import humming``
+vLLM code should import humming symbols from here so that `import humming`
 (which has import-time side effects) is deferred until first use. Add new
-symbols to both the ``TYPE_CHECKING`` imports and ``_EXPORTS``, using
-``"module.path:attr"`` or ``"module.path"`` for a whole-module re-export.
+symbols to both the `TYPE_CHECKING` imports and `_EXPORTS`, using
+`"module.path:attr"` or `"module.path"` for a whole-module re-export.
 """
 
 import importlib
 from typing import TYPE_CHECKING, Any
 
 import torch
-
-from vllm.utils.platform_utils import num_compute_units
 
 if TYPE_CHECKING:
     from humming import dtypes as dtypes
@@ -98,15 +96,11 @@ _EXPORTS: dict[str, str] = {
 
 
 def create_humming_locks(device: torch.device | str) -> torch.Tensor:
+    from humming.ops import get_stream_k_locks_numel
+
     device = torch.device(device)
-    device_index = device.index
-    if device_index is None:
-        device_index = torch.accelerator.current_device_index()
-    return torch.zeros(
-        num_compute_units(device_index) * 8,
-        dtype=torch.int32,
-        device=device,
-    )
+    numel = get_stream_k_locks_numel(device)
+    return torch.zeros(numel, dtype=torch.int32, device=device)
 
 
 def __getattr__(name: str) -> Any:

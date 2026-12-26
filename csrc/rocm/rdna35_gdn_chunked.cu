@@ -40,16 +40,20 @@
 // g is the raw per-token log decay: the cumsum is taken here, over this
 // kernel's own chunk.
 
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
 
 #include <hip/hip_runtime.h>
 
 #include <bit>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <type_traits>
+
+#include "torch_utils.h"
 
 #if defined(__HIPCC__) && (defined(__gfx1150__) || defined(__gfx1151__) || \
                            defined(__gfx1152__) || defined(__gfx1153__))
@@ -567,47 +571,53 @@ __global__ void rdna35_gdn_chunked_kernel_cu(const uint16_t*, const uint16_t*,
 
 }  // namespace
 
-void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
-                        torch::Tensor& g, torch::Tensor& beta,
-                        std::optional<torch::Tensor> initial_state,
-                        torch::Tensor& cu_seqlens, torch::Tensor& out,
-                        torch::Tensor& final_state, double scale) {
+void rdna35_gdn_chunked(torch::stable::Tensor& q, torch::stable::Tensor& k,
+                        torch::stable::Tensor& v, torch::stable::Tensor& g,
+                        torch::stable::Tensor& beta,
+                        std::optional<torch::stable::Tensor> initial_state,
+                        torch::stable::Tensor& cu_seqlens,
+                        torch::stable::Tensor& out,
+                        torch::stable::Tensor& final_state, double scale) {
+  using torch::headeronly::ScalarType;
   // bf16 and fp16 are both 16 bits wide and the kernel works in fp32
   // throughout, so the element type only picks the conversion at the load and
   // the store.  All four tensors must agree: the kernel reads one type.
   const auto dtype = q.scalar_type();
-  TORCH_CHECK(dtype == at::kBFloat16 || dtype == at::kHalf,
-              "q must be bf16 or fp16, got ", dtype);
-  TORCH_CHECK(k.scalar_type() == dtype, "k must match q's dtype");
-  TORCH_CHECK(v.scalar_type() == dtype, "v must match q's dtype");
-  TORCH_CHECK(out.scalar_type() == dtype, "out must match q's dtype");
-  TORCH_CHECK(g.scalar_type() == at::kFloat, "g must be fp32");
-  TORCH_CHECK(beta.scalar_type() == at::kFloat, "beta must be fp32");
-  TORCH_CHECK(final_state.scalar_type() == at::kFloat, "state must be fp32");
-  TORCH_CHECK(q.size(-1) == GDN_HEAD_DIM && v.size(-1) == GDN_HEAD_DIM,
-              "this path handles head_dim 128 only");
+  STD_TORCH_CHECK(dtype == ScalarType::BFloat16 || dtype == ScalarType::Half,
+                  "q must be bf16 or fp16, got ", dtype);
+  STD_TORCH_CHECK(k.scalar_type() == dtype, "k must match q's dtype");
+  STD_TORCH_CHECK(v.scalar_type() == dtype, "v must match q's dtype");
+  STD_TORCH_CHECK(out.scalar_type() == dtype, "out must match q's dtype");
+  STD_TORCH_CHECK(g.scalar_type() == ScalarType::Float, "g must be fp32");
+  STD_TORCH_CHECK(beta.scalar_type() == ScalarType::Float, "beta must be fp32");
+  STD_TORCH_CHECK(final_state.scalar_type() == ScalarType::Float,
+                  "state must be fp32");
+  STD_TORCH_CHECK(q.size(-1) == GDN_HEAD_DIM && v.size(-1) == GDN_HEAD_DIM,
+                  "this path handles head_dim 128 only");
 
   const int Hg = q.size(-2);
   const int H = v.size(-2);
-  TORCH_CHECK(H % Hg == 0, "value heads must be a multiple of key heads");
+  STD_TORCH_CHECK(H % Hg == 0, "value heads must be a multiple of key heads");
   const int n_seqs = cu_seqlens.size(0) - 1;
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const auto* props = at::cuda::getCurrentDeviceProperties();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      q.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream(q.get_device_index());
+  const auto* props = get_device_prop();
 
   // The block layout assumes wave32 throughout: GDN_CHUNK is the wave width, a
   // column pair maps to 16 lanes, and the inversion gives one column to each
   // wave. Other architectures get the empty stubs, so without this check
   // another device would launch them and return an untouched output.
   const std::string arch(props->gcnArchName);  // e.g. "gfx1151:xnack-"
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       arch.rfind("gfx1150", 0) == 0 || arch.rfind("gfx1151", 0) == 0 ||
           arch.rfind("gfx1152", 0) == 0 || arch.rfind("gfx1153", 0) == 0,
       "rdna35_gdn_chunked is RDNA3.5-only (wave32 + DPP); device is ", arch);
-  TORCH_CHECK(props->warpSize == GDN_WAVE,
-              "rdna35_gdn_chunked requires wave32; device reports warpSize ",
-              props->warpSize);
+  STD_TORCH_CHECK(
+      props->warpSize == GDN_WAVE,
+      "rdna35_gdn_chunked requires wave32; device reports warpSize ",
+      props->warpSize);
 
   const dim3 grid(H, n_seqs, 1);
   const dim3 block(GDN_BLOCK_SIZE, 1, 1);
@@ -618,7 +628,7 @@ void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
   // the op; above it every CU is busy either way and CU mode is worth ~10%.
   const int nsm = props->multiProcessorCount;
   const bool cu_mode = H * n_seqs > nsm;
-  const bool is_fp16 = dtype == at::kHalf;
+  const bool is_fp16 = dtype == ScalarType::Half;
   const auto kernel =
       is_fp16 ? (cu_mode ? rdna35_gdn_chunked_kernel_cu</*IS_FP16=*/true>
                          : rdna35_gdn_chunked_kernel_wgp</*IS_FP16=*/true>)
@@ -626,12 +636,14 @@ void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
                          : rdna35_gdn_chunked_kernel_wgp</*IS_FP16=*/false>);
 
   kernel<<<grid, block, 0, stream>>>(
-      reinterpret_cast<const uint16_t*>(q.data_ptr()),
-      reinterpret_cast<const uint16_t*>(k.data_ptr()),
-      reinterpret_cast<const uint16_t*>(v.data_ptr()), g.data_ptr<float>(),
-      beta.data_ptr<float>(),
-      initial_state.has_value() ? initial_state->data_ptr<float>() : nullptr,
-      reinterpret_cast<uint16_t*>(out.data_ptr()),
-      final_state.data_ptr<float>(), cu_seqlens.data_ptr<int32_t>(), H, Hg,
-      H / Hg, static_cast<float>(scale));
+      reinterpret_cast<const uint16_t*>(q.const_data_ptr()),
+      reinterpret_cast<const uint16_t*>(k.const_data_ptr()),
+      reinterpret_cast<const uint16_t*>(v.const_data_ptr()),
+      g.const_data_ptr<float>(), beta.const_data_ptr<float>(),
+      initial_state.has_value() ? initial_state->const_data_ptr<float>()
+                                : nullptr,
+      reinterpret_cast<uint16_t*>(out.mutable_data_ptr()),
+      final_state.mutable_data_ptr<float>(),
+      cu_seqlens.const_data_ptr<int32_t>(), H, Hg, H / Hg,
+      static_cast<float>(scale));
 }

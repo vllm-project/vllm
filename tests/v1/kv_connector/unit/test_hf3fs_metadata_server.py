@@ -7,12 +7,34 @@
 """
 
 import pytest
+from fastapi.testclient import TestClient
 
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_metadata_server import (
     GlobalMetadataState,
+    Hf3fsMetadataServer,
     KeyMetadata,
     RankFileMetadata,
 )
+
+
+def test_metadata_http_response_encoding():
+    with TestClient(Hf3fsMetadataServer().app) as client:
+        response = client.post("/rank/0/initialize", json={"num_pages": 1})
+        assert response.status_code == 200
+
+        response = client.post(
+            "/keys/batch_allocate", json={"rank": 0, "keys": [["café", ""]]}
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/json"
+        assert response.content == '{"rank":0,"results":[["café",0]]}'.encode()
+
+        response = client.post(
+            "/keys/confirm_write", json={"rank": 0, "confirmations": [["café", 0]]}
+        )
+        assert response.status_code == 204
+        assert response.content == b""
+
 
 # ===========================================================================
 # TestRankFileMetadata

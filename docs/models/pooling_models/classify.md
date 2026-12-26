@@ -33,6 +33,7 @@ The most fundamental application of classification models is to categorize input
 | ------------ | ------ | ----------------- | ------------------------------ | ------------------------------------------ |
 | `GPT2ForSequenceClassification` | GPT2 | `nie3e/sentiment-polish-gpt2-small` | | |
 | `Qwen2ForSequenceClassification`<sup>C</sup> | Qwen2-based | `jason9693/Qwen2.5-1.5B-apeach` | | |
+| `Qwen3_5TextForSequenceClassification`<sup>C</sup>, `Qwen3_5ForSequenceClassification`<sup>C</sup> | Qwen3.5-based | `rishanthrajendhran/IdeaLens-Qwen3.5-9B`, `ulises-c/socrates-state-classifier-qwen3.5-lora`, etc. | | |
 | `*Model`<sup>C</sup>, `*ForCausalLM`<sup>C</sup>, etc. | Generative models | N/A | \* | \* |
 
 ### Multimodal Models
@@ -43,6 +44,7 @@ The most fundamental application of classification models is to categorize input
 | Architecture | Models | Inputs | Example HF Models | [LoRA](../../features/lora.md) | [PP](../../serving/parallelism_scaling.md) |
 | ------------ | ------ | ------ | ----------------- | ------------------------------ | ------------------------------------------ |
 | `Qwen2_5_VLForSequenceClassification`<sup>C</sup> | Qwen2_5_VL-based | T + I<sup>E+</sup> + V<sup>E+</sup> | `muziyongshixin/Qwen2.5-VL-7B-for-VideoCls` | | |
+| `ShieldGemma2ForImageClassification` | ShieldGemma 2 | T + I<sup>E+</sup> | `google/shieldgemma-2-4b-it` | | |
 | `*ForConditionalGeneration`<sup>C</sup>, `*ForCausalLM`<sup>C</sup>, etc. | Generative models | \* | N/A | \* | \* |
 
 <sup>C</sup> Automatically converted into a classification model via `--convert classify`. ([details](./README.md#model-conversion))  
@@ -130,6 +132,7 @@ The following extra parameters are supported:
 
     ```python
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:pooling-common-extra-params"
+    --8<-- "vllm/entrypoints/pooling/base/protocol.py:multimodal-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:completion-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:classify-extra-params"
     ```
@@ -152,6 +155,7 @@ these extra parameters are supported instead:
 
     ```python
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:pooling-common-extra-params"
+    --8<-- "vllm/entrypoints/pooling/base/protocol.py:multimodal-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:chat-extra-params"
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:classify-extra-params"
     ```
