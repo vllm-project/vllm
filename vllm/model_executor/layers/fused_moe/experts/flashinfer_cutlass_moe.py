@@ -380,6 +380,10 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool | None,
     ):
+        if apply_router_weight_on_input:
+            # The weights are already applied to the input.
+            topk_weights = torch.ones_like(topk_weights)
+
         quant_scales = None
         fc1_expert_weights = None
         fc2_expert_weights = None
