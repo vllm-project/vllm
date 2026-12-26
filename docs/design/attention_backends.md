@@ -246,6 +246,19 @@ hardware and configuration.
 MLA decode backends are selected using the standard
 `-ac.backend=<BACKEND>` argument (e.g., `FLASHMLA`, `TRITON_MLA`).
 
+For `FLASHINFER_MLA`, select FlashInfer's CuTe DSL decode kernel explicitly with:
+
+```bash
+vllm serve MODEL --attention-backend FLASHINFER_MLA \
+    --attention-config.flashinfer_mla_decode_backend cute-dsl
+```
+
+The default `auto` preserves automatic kernel selection, including the CuTe DSL
+fallback for unsupported TRTLLM query-head counts. Native decode context
+parallelism always selects CuTe DSL. Explicit selection delegates hardware and
+shape validation to FlashInfer; benchmark your workload before choosing a kernel.
+This setting does not change MLA prefill or MoE kernels.
+
 --8<-- "gen:table-mla-decode"
 
 > **Note:** `nvfp4` on `FLASHINFER_MLA` also needs BF16 activations, head size 576, SM100/SM103, FlashInfer 0.7.4 or newer with its experimental kernel sources (its Cake NVFP4 MLA decode) and a CUDA 13.4+ toolkit; see [NVFP4 KV Cache for Dense MLA](../features/quantization/quantized_kvcache.md#nvfp4-kv-cache-for-dense-mla).
