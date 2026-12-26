@@ -1693,6 +1693,28 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
 
     @classmethod
+    def backed_chunk_rows(
+        cls, config: ManagerConfig, block_size: int
+    ) -> tuple[int, int]:
+        """`(head, tail)`: any row of a prefill chunk that has a slot is one of
+        the chunk's first `head` rows, in blocks earlier allocations backed, or of
+        its last `tail` rows (`_num_unbacked_leading_blocks`). Later requests can
+        hit both.
+
+        Earlier allocations reach past the chunk's start by their lookahead slots
+        and, when a streaming session's next turn resumes from the settled tokens,
+        by what each step in flight scheduled: its drafts and one more token.
+        """
+        params = config.params
+        assert isinstance(params, DFlashSlidingWindowManager.Params)
+        rollback = (params.num_speculative_tokens + 1) * params.max_in_flight_steps
+        # A block that starts below the bound is backed whole.
+        return (
+            rollback + params.num_lookahead_tokens + block_size - 1,
+            params.tail_tokens + block_size - 1,
+        )
+
+    @classmethod
     def find_longest_cache_hit(
         cls,
         block_hashes: BlockHashList,

@@ -540,6 +540,36 @@ def test_dflash_window_admission_cap_covers_lookahead_slots(
     assert cap_without_lookahead < max_held <= cap
 
 
+@pytest.mark.parametrize("num_steps", [1, 2])
+@pytest.mark.parametrize("lookahead", [0, 3, 6])
+def test_dflash_window_backs_only_a_chunks_first_and_last_rows(lookahead, num_steps):
+    """The drafter projects only the rows `backed_chunk_rows` names, so every
+    row of a chunk with a backed block must be among them, also where the chunk
+    starts below what the verify steps before it scheduled: a streaming session's
+    next turn resumes from the settled tokens."""
+    layer = new_dflash_window_layer(
+        num_lookahead_tokens=lookahead, max_in_flight_steps=num_steps
+    )
+    head, tail = DFlashSlidingWindowManager.backed_chunk_rows(layer.manager_config, 4)
+    # Of each step's 2 drafts and one token, only the first step's token settles.
+    rollback = 3 * num_steps - 1
+    for first in range(37, 45):
+        manager = new_dflash_window_manager(layer, num_gpu_blocks=64)
+        chunks = [(0, first), (first, first + 41)]
+        chunks += [
+            (end - 3, end) for end in range(first + 44, first + 45 + rollback, 3)
+        ]
+        resumed = chunks[-1][1] - rollback
+        chunks += [(resumed, resumed + 50)]
+        for start, end in chunks:
+            manager.remove_skipped_blocks("r", start)
+            manager.allocate_new_blocks("r", end + lookahead, end)
+            blocks = manager.req_to_blocks["r"]
+            backed = [p for p in range(start, end) if not blocks[p // 4].is_null]
+            assert backed[-1] == end - 1
+            assert all(p < start + head or p >= end - tail for p in backed)
+
+
 @pytest.mark.parametrize(
     ("cached", "max_length", "num_hit_blocks"),
     [
