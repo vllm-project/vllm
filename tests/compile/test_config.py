@@ -1754,3 +1754,83 @@ def test_batch_invariant_pins_inductor_kernel_configs(
     assert config.inductor_compile_config.get("batch_invariant") is batch_invariant
     assert config.inductor_compile_config["combo_kernels"] is True
     assert config.inductor_compile_config["benchmark_combo_kernel"] is benchmark_combo
+
+
+def _pdl_platform(supports_pdl: bool):
+    """Use the CUDA configuration policy even on CPU-only test hosts."""
+    from vllm.platforms.cuda import CudaPlatformBase
+    from vllm.platforms.interface import DeviceCapability
+
+    class PDLPlatform(CudaPlatformBase):
+        @classmethod
+        def get_device_capability(cls, device_id=0):
+            return DeviceCapability(9 if supports_pdl else 8, 0)
+
+    return patch("vllm.config.vllm.current_platform", PDLPlatform())
+
+
+@pytest.mark.parametrize(
+    "performance_mode,supports_pdl,expected",
+    [
+        ("interactivity", True, True),
+        ("interactivity", False, None),
+        ("balanced", True, None),
+        ("throughput", True, None),
+    ],
+)
+def test_interactivity_mode_enables_inductor_pdl(
+    monkeypatch: pytest.MonkeyPatch,
+    performance_mode: str,
+    supports_pdl: bool,
+    expected: bool | None,
+):
+    """'interactivity' turns on PDL for Inductor's Triton kernels only on
+    GPUs that support it; the other modes leave the option untouched. The
+    default CompilationConfig (mode resolved from the optimization level)
+    is the path users hit."""
+    monkeypatch.delenv("TORCHINDUCTOR_ENABLE_PDL", raising=False)
+    with _pdl_platform(supports_pdl):
+        config = VllmConfig(performance_mode=performance_mode)
+    assert config.compilation_config.mode == CompilationMode.VLLM_COMPILE
+    assert (
+        config.compilation_config.inductor_compile_config.get("triton.enable_pdl")
+        is expected
+    )
+
+
+def test_interactivity_mode_keeps_explicit_inductor_pdl(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An explicit inductor_compile_config value is not overridden."""
+    monkeypatch.delenv("TORCHINDUCTOR_ENABLE_PDL", raising=False)
+    with _pdl_platform(True):
+        config = VllmConfig(
+            performance_mode="interactivity",
+            compilation_config=CompilationConfig(
+                inductor_compile_config={"triton.enable_pdl": False},
+            ),
+        )
+    assert (
+        config.compilation_config.inductor_compile_config["triton.enable_pdl"] is False
+    )
+
+
+def test_interactivity_mode_keeps_inductor_pdl_env(monkeypatch: pytest.MonkeyPatch):
+    """TORCHINDUCTOR_ENABLE_PDL, Inductor's own switch, is left in charge."""
+    monkeypatch.setenv("TORCHINDUCTOR_ENABLE_PDL", "0")
+    with _pdl_platform(True):
+        config = VllmConfig(performance_mode="interactivity")
+    assert "triton.enable_pdl" not in config.compilation_config.inductor_compile_config
+
+
+def test_interactivity_mode_no_inductor_pdl_without_inductor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Eager / non-VLLM_COMPILE modes do not get the Inductor option."""
+    monkeypatch.delenv("TORCHINDUCTOR_ENABLE_PDL", raising=False)
+    with _pdl_platform(True):
+        config = VllmConfig(
+            performance_mode="interactivity",
+            compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+        )
+    assert "triton.enable_pdl" not in config.compilation_config.inductor_compile_config
