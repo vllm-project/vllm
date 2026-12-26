@@ -5,12 +5,18 @@ from collections.abc import Callable
 from unittest.mock import Mock
 
 import pytest
+import torch
 
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
 from vllm.v1.utils import ConstantList
 
@@ -850,6 +856,197 @@ def test_resumable_request_handoff():
 
     engine._process_oldest_step()
     assert len(request.output_token_ids) == 1
+
+
+@pytest.mark.parametrize(
+    "enable_prefix_caching,queued_continuation,defer_block_free",
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+    ],
+)
+def test_mamba_resumable_async_stop_resets_dirty_state(
+    enable_prefix_caching: bool,
+    queued_continuation: bool,
+    defer_block_free: bool,
+):
+    """When a resumable Mamba turn stops with an in-flight async step, the
+    resident Mamba state block is mutated in place by the stale GPU step.
+    The scheduler must release the dirty blocks (deferring them when
+    defer_block_free is enabled), reset the request so Turn 2 recomputes
+    the tail cleanly (while still reusing earlier cached prefix blocks),
+    and never resume from the mutated mid-block frontier.
+    """
+    init_none_hash(sha256)
+    block_size = 16
+    mamba_spec = MambaSpec(
+        shapes=((2, 4),), dtypes=(torch.float32,), block_size=block_size
+    )
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        enable_prefix_caching=enable_prefix_caching,
+        max_num_batched_tokens=block_size,
+        block_size=block_size,
+        num_blocks=64,
+        mamba_layer_config=MambaManager.layer_config(
+            mamba_spec, enable_prefix_caching=enable_prefix_caching
+        ),
+    )
+    scheduler.defer_block_free = defer_block_free
+    block_hasher = get_request_block_hasher(block_size, sha256)
+    stop_token = 777
+    turn1_tokens = list(range(1, 21))
+    turn2_tokens = list(range(101, 117))
+
+    req1 = Request(
+        request_id="r1",
+        prompt_token_ids=list(turn1_tokens),
+        sampling_params=SamplingParams(max_tokens=10, stop_token_ids=[stop_token]),
+        pooling_params=None,
+        block_hasher=block_hasher,
+        resumable=True,
+    )
+    scheduler.add_request(req1)
+
+    so1 = scheduler.schedule()  # chunk 1: tokens 0..16
+    so2 = scheduler.schedule()  # chunk 2: tokens 16..20 -> allocates tail Mamba block
+    scheduler.update_from_output(
+        so1, ModelRunnerOutput(req_ids=["r1"], sampled_token_ids=[[]])
+    )
+    # In-flight speculative decode step that mutates the tail Mamba block in place.
+    so3 = scheduler.schedule()
+    assert so3.num_scheduled_tokens == {"r1": 1}
+    dirty_mamba_blk = scheduler.kv_cache_manager.get_block_ids("r1")[1][1]
+
+    if queued_continuation:
+        scheduler.add_request(
+            Request(
+                request_id="r1",
+                prompt_token_ids=list(turn2_tokens),
+                sampling_params=SamplingParams(max_tokens=2),
+                pooling_params=None,
+                block_hasher=block_hasher,
+                resumable=True,
+            )
+        )
+
+    # Step 2 returns the stop token while Step 3 is still in flight on GPU.
+    scheduler.update_from_output(
+        so2, ModelRunnerOutput(req_ids=["r1"], sampled_token_ids=[[stop_token]])
+    )
+    assert req1.num_computed_tokens == 0
+    assert req1.num_stale_output_tokens == 1
+    assert "r1" in scheduler.reset_preempted_req_ids
+    assert scheduler.kv_cache_manager.get_block_ids("r1") == ([], [])
+    if defer_block_free:
+        deferred_ids = {
+            b.block_id for _, blks in scheduler.deferred_frees for b in blks
+        }
+        assert dirty_mamba_blk in deferred_ids
+
+    if not queued_continuation:
+        assert req1.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        scheduler.add_request(
+            Request(
+                request_id="r1",
+                prompt_token_ids=list(turn2_tokens),
+                sampling_params=SamplingParams(max_tokens=2),
+                pooling_params=None,
+                block_hasher=block_hasher,
+                resumable=True,
+            )
+        )
+    else:
+        assert req1.status == RequestStatus.WAITING
+
+    # Turn 2 resumes from the last clean cached boundary (not mid-block 20)
+    # so the tail Mamba block is recomputed from scratch.
+    so4 = scheduler.schedule()
+    [nrd] = so4.scheduled_new_reqs
+    assert nrd.req_id == "r1"
+    expected_cached = block_size if enable_prefix_caching else 0
+    assert nrd.num_computed_tokens == expected_cached
+    if defer_block_free:
+        assert dirty_mamba_blk not in nrd.block_ids[1]
+
+    # Drain the stale Step 3 and finish Turn 2 prefill past block boundary 32.
+    scheduler.update_from_output(
+        so3, ModelRunnerOutput(req_ids=["r1"], sampled_token_ids=[[888]])
+    )
+    scheduler.update_from_output(
+        so4, ModelRunnerOutput(req_ids=["r1"], sampled_token_ids=[[]])
+    )
+    while req1.num_computed_tokens < 32:
+        so_next = scheduler.schedule()
+        scheduler.update_from_output(
+            so_next, ModelRunnerOutput(req_ids=["r1"], sampled_token_ids=[[]])
+        )
+
+    if enable_prefix_caching:
+        # An unrelated non-streaming request hitting the 32-token prefix gets
+        # the cleanly recomputed block (and under defer_block_free, never the
+        # stale mutated block ID).
+        req2 = Request(
+            request_id="r2",
+            prompt_token_ids=list(turn1_tokens) + list(turn2_tokens) + [201, 202],
+            sampling_params=SamplingParams(max_tokens=2),
+            pooling_params=None,
+            block_hasher=block_hasher,
+        )
+        scheduler.add_request(req2)
+        so_v = scheduler.schedule()
+        nrd2 = next(n for n in so_v.scheduled_new_reqs if n.req_id == "r2")
+        assert nrd2.num_computed_tokens == 32
+        if defer_block_free:
+            assert nrd2.block_ids[1][1] != dirty_mamba_blk
+
+
+def test_mamba_resumable_sync_stop_preserves_resident_state():
+    """Without an in-flight async step, stopping a resumable Mamba turn does
+    not mutate state past the frontier and should keep its resident blocks.
+    """
+    init_none_hash(sha256)
+    block_size = 16
+    mamba_spec = MambaSpec(
+        shapes=((2, 4),), dtypes=(torch.float32,), block_size=block_size
+    )
+    scheduler = create_scheduler(
+        async_scheduling=False,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=64,
+        block_size=block_size,
+        num_blocks=64,
+        mamba_layer_config=MambaManager.layer_config(
+            mamba_spec, enable_prefix_caching=True
+        ),
+    )
+    block_hasher = get_request_block_hasher(block_size, sha256)
+    stop_token = 777
+    req1 = Request(
+        request_id="r1",
+        prompt_token_ids=list(range(1, 21)),
+        sampling_params=SamplingParams(max_tokens=10, stop_token_ids=[stop_token]),
+        pooling_params=None,
+        block_hasher=block_hasher,
+        resumable=True,
+    )
+    scheduler.add_request(req1)
+    # Aligned Mamba prefill splits at block_size=16, then prefills tail 16..20.
+    so1 = scheduler.schedule()
+    scheduler.update_from_output(
+        so1, ModelRunnerOutput(req_ids=["r1"], sampled_token_ids=[[]])
+    )
+    so2 = scheduler.schedule()
+    mamba_blk = scheduler.kv_cache_manager.get_block_ids("r1")[1][1]
+    scheduler.update_from_output(
+        so2, ModelRunnerOutput(req_ids=["r1"], sampled_token_ids=[[stop_token]])
+    )
+    assert req1.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert req1.num_computed_tokens == 20
+    assert "r1" not in scheduler.reset_preempted_req_ids
+    assert scheduler.kv_cache_manager.get_block_ids("r1")[1][1] == mamba_blk
 
 
 @pytest.mark.parametrize("max_tokens", [1, 4])
