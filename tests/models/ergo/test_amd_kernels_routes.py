@@ -11,9 +11,33 @@ import torch
 
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.config import ModelConfig
-from vllm.models.ergo.amd import akr_attention
+from vllm.models.ergo.amd import akr_attention, akr_glue
 from vllm.models.ergo.amd.ops import moe as ops_moe
 from vllm.platforms import current_platform
+
+
+@pytest.mark.parametrize(
+    "rows,shared,served",
+    [
+        (1, True, True),
+        (16384, True, True),
+        (16385, True, True),
+        (24576, True, True),
+        (32768, True, True),
+        (32769, True, False),
+        (112, False, True),
+        (144, False, False),
+        (4096, False, True),
+        (16385, False, True),
+        (32768, False, True),
+        (32769, False, False),
+    ],
+)
+def test_boundary_step_rows(rows, shared, served):
+    """The boundary routes take prefill chunks up to the fused kernel's 32768
+    rows (`max_num_batched_tokens` 32768), with and without the shared
+    expert's partial."""
+    assert akr_glue.step_rows(rows, shared) is served
 
 
 def _relu2_mlp_ready() -> bool:
