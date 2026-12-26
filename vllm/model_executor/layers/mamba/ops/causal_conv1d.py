@@ -13,6 +13,23 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 
+@triton.jit
+def _load_conv_input(
+    ptrs, mask, b_off, HAS_GATES: tl.constexpr, CACHE_ALL: tl.constexpr = False
+):
+    # Conv input: x, or with gates B * x computed in fp32 and rounded to x's
+    # dtype, as torch's (B * x) does. B sits b_off elements from x.
+    if CACHE_ALL:
+        v = tl.load(ptrs, mask, other=0.0, cache_modifier=".ca")
+    else:
+        v = tl.load(ptrs, mask, other=0.0)
+    if HAS_GATES:
+        v = (
+            v.to(tl.float32) * tl.load(ptrs + b_off, mask, other=0.0).to(tl.float32)
+        ).to(v.dtype)
+    return v
+
+
 @triton.jit(do_not_specialize_on_alignment=["num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
     # Pointers to matrices
@@ -25,7 +42,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     query_start_loc_ptr,
     batch_ptr,
     token_chunk_offset_ptr,
-    o_ptr,  # (dim, seqlen) - actually pointing to x_ptr
+    o_ptr,  # (dim, seqlen) output
     # Matrix dimensions
     dim: tl.constexpr,
     num_cache_lines,  # added to support vLLM larger cache lines
@@ -40,11 +57,14 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     stride_cache_indices: tl.constexpr,
     stride_o_dim: tl.constexpr,
     stride_o_token: tl.int64,
+    b_off,  # gate offsets from x, in elements (HAS_GATES)
+    c_off,
     # others
     pad_slot_id: tl.constexpr,
     null_block_id: tl.constexpr,
     # Meta-parameters
     HAS_BIAS: tl.constexpr,
+    HAS_GATES: tl.constexpr,
     KERNEL_WIDTH: tl.constexpr,
     SILU_ACTIVATION: tl.constexpr,
     HAS_NULL_BLOCK: tl.constexpr,
@@ -84,6 +104,8 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     sequence_end_index = tl.load(query_start_loc_ptr + idx_seq + 1)
     # find the actual sequence length
     seqlen = sequence_end_index - sequence_start_index
+    # int64: offsets with a packed token stride (3 * dim) can pass 2**31
+    sequence_start_index = sequence_start_index.to(tl.int64)
 
     token_offset = BLOCK_M * chunk_offset
     segment_len = min(BLOCK_M, seqlen - token_offset)
@@ -207,7 +229,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 & (idx_tokens_last < seqlen)[:, None]
                 & (idx_feats < dim)[None, :]
             )  # token-index  # token-index  # feature-index
-            loaded_x = tl.load(x_ptrs, mask_x, 0.0)
+            loaded_x = _load_conv_input(x_ptrs, mask_x, b_off, HAS_GATES)
             idx_tokens_conv = tl.arange(0, NP2_STATELEN)  # [BLOCK_M]
 
             conv_states_ptrs_target = (
@@ -249,7 +271,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                     & (idx_tokens_conv - VAL < seqlen)[:, None]
                     & (idx_feats < dim)[None, :]
                 )  # token-index  # token-index  # feature-index
-                loaded_x = tl.load(x_ptrs, mask_x, 0.0)
+                loaded_x = _load_conv_input(x_ptrs, mask_x, b_off, HAS_GATES)
 
                 tl.debug_barrier()  # need this due to the bug in tl.where not enforcing this when data is the result of another tl.load
                 new_conv_state = tl.where(
@@ -280,7 +302,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                     & (idx_tokens_conv - VAL < seqlen)[:, None]
                     & (idx_feats < dim)[None, :]
                 )  # token-index  # token-index  # feature-index
-                new_conv_state = tl.load(x_ptrs, mask_x, 0.0)
+                new_conv_state = _load_conv_input(x_ptrs, mask_x, b_off, HAS_GATES)
 
                 conv_states_ptrs_target = (
                     conv_states_base
@@ -298,53 +320,95 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         mask_w = idx_feats < dim
         if KERNEL_WIDTH == 2:
             conv_states_ptrs = prior_tokens  # [BLOCK_N]
-            col0 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col0 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
         if KERNEL_WIDTH == 3:
             conv_states_ptrs = prior_tokens  # [BLOCK_N]
-            col1 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col1 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 1 * stride_x_token  # [BLOCK_N]
-            col0 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col0 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
         if KERNEL_WIDTH == 4:
             conv_states_ptrs = prior_tokens  # [BLOCK_N]
-            col2 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col2 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 1 * stride_x_token  # [BLOCK_N]
-            col1 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col1 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 2 * stride_x_token  # [BLOCK_N]
-            col0 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col0 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
         if KERNEL_WIDTH == 5:
             # ruff: noqa: F841
             conv_states_ptrs = prior_tokens  # [BLOCK_N]
-            col3 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col3 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 1 * stride_x_token  # [BLOCK_N]
-            col2 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col2 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 2 * stride_x_token  # [BLOCK_N]
-            col1 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col1 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 3 * stride_x_token  # [BLOCK_N]
-            col0 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col0 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
         if KERNEL_WIDTH == 6:
             conv_states_ptrs = prior_tokens  # [BLOCK_N]
-            col4 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col4 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 1 * stride_x_token  # [BLOCK_N]
-            col3 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col3 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 2 * stride_x_token  # [BLOCK_N]
-            col2 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col2 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 3 * stride_x_token  # [BLOCK_N]
-            col1 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col1 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 4 * stride_x_token  # [BLOCK_N]
-            col0 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col0 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
         if KERNEL_WIDTH == 7:
             conv_states_ptrs = prior_tokens  # [BLOCK_N]
-            col5 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col5 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 1 * stride_x_token  # [BLOCK_N]
-            col4 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col4 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 2 * stride_x_token  # [BLOCK_N]
-            col3 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col3 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 3 * stride_x_token  # [BLOCK_N]
-            col2 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col2 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 4 * stride_x_token  # [BLOCK_N]
-            col1 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col1 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
             conv_states_ptrs = prior_tokens - 5 * stride_x_token  # [BLOCK_N]
-            col0 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
+            col0 = _load_conv_input(
+                conv_states_ptrs, mask_w, b_off, HAS_GATES, CACHE_ALL=True
+            )
 
     if HAS_BIAS:
         bias = bias_ptr + idx_feats
@@ -394,7 +458,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 if j == 1:  # KERNEL_WIDTH-1:
                     matrix_w = w_col1
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                    matrix_x = _load_conv_input(x_ptrs_1d, mask_x_1d, b_off, HAS_GATES)
             elif KERNEL_WIDTH == 3:
                 if j == 1:
                     matrix_w = w_col1
@@ -402,7 +466,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 elif j == 2:
                     matrix_w = w_col2
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                    matrix_x = _load_conv_input(x_ptrs_1d, mask_x_1d, b_off, HAS_GATES)
             elif KERNEL_WIDTH == 4:
                 if j == 1:
                     matrix_w = w_col1
@@ -413,7 +477,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 elif j == 3:
                     matrix_w = w_col3
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                    matrix_x = _load_conv_input(x_ptrs_1d, mask_x_1d, b_off, HAS_GATES)
             elif KERNEL_WIDTH == 5:
                 if j == 1:
                     matrix_w = w_col1
@@ -427,7 +491,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 elif j == 4:
                     matrix_w = w_col4
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                    matrix_x = _load_conv_input(x_ptrs_1d, mask_x_1d, b_off, HAS_GATES)
             elif KERNEL_WIDTH == 6:
                 if j == 1:
                     matrix_w = w_col1
@@ -444,7 +508,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 elif j == 5:
                     matrix_w = w_col5
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                    matrix_x = _load_conv_input(x_ptrs_1d, mask_x_1d, b_off, HAS_GATES)
             elif KERNEL_WIDTH == 7:
                 if j == 1:
                     matrix_w = w_col1
@@ -464,7 +528,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 elif j == 6:
                     matrix_w = w_col6
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                    matrix_x = _load_conv_input(x_ptrs_1d, mask_x_1d, b_off, HAS_GATES)
 
             acc += matrix_x * matrix_w  # [BLOCK_N]
 
@@ -507,7 +571,39 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             + (idx_feats * stride_o_dim)
         )
 
+        if HAS_GATES:
+            c_val = tl.load(
+                x_base_1d + idx_token * stride_x_token + c_off, mask=mask_1d, other=0.0
+            )
+            acc = acc.to(o_ptr.dtype.element_ty).to(tl.float32) * c_val.to(tl.float32)
         tl.store(o_ptrs, acc, mask=mask_1d)
+
+
+def causal_conv1d_gates_supported(
+    x: torch.Tensor,
+    gate_b: torch.Tensor,
+    gate_c: torch.Tensor,
+    conv_states: torch.Tensor,
+) -> bool:
+    """Whether causal_conv1d_fn can take gate_b / gate_c for these tensors.
+
+    The kernel reads B and C at fixed element offsets from x, so x, gate_b
+    and gate_c must be views of one storage with equal shapes and strides
+    (ShortConv's in_proj(h).chunk(3, -1), transposed). x must be a
+    feature-contiguous (dim, T) view; x, gates and conv_states bf16.
+    """
+    return (
+        x.dtype == conv_states.dtype == torch.bfloat16
+        and x.dim() == 2
+        and x.stride(0) == 1
+        and all(
+            g.dtype == x.dtype
+            and g.shape == x.shape
+            and g.stride() == x.stride()
+            and g.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
+            for g in (gate_b, gate_c)
+        )
+    )
 
 
 def causal_conv1d_fn(
@@ -523,6 +619,8 @@ def causal_conv1d_fn(
     null_block_id: int = NULL_BLOCK_ID,
     metadata=None,
     validate_data=False,
+    gate_b: torch.Tensor | None = None,
+    gate_c: torch.Tensor | None = None,
 ):
     """Support varlen + continuous batching when x is 2D tensor.
 
@@ -563,6 +661,11 @@ def causal_conv1d_fn(
         for example: cache_indices = [pad_slot_id, 1, 20, pad_slot_id]
         in this case, the kernel will not process entries at
         indices 0 and 3
+    gate_b, gate_c: optional, given together (ShortConv's B and C), with
+        activation=None, for tensors causal_conv1d_gates_supported accepts.
+        The kernel then convolves B * x, writes B * x to conv_states and
+        returns C * conv(B * x) as (dim, T) with a token-major layout. Each
+        product is rounded as torch rounds (B * x), (conv) and C * conv.
     out: same shape as `x`
     """
     if isinstance(activation, bool) and activation:
@@ -571,8 +674,27 @@ def causal_conv1d_fn(
     args = None
     # Store original dtype to cast back at the end
     original_x_dtype = x.dtype
+    has_gates = gate_b is not None or gate_c is not None
+    b_off = c_off = 0
+    if has_gates:
+        if (
+            gate_b is None
+            or gate_c is None
+            or activation is not None
+            or not causal_conv1d_gates_supported(x, gate_b, gate_c, conv_states)
+        ):
+            raise ValueError(
+                "gate_b and gate_c need each other, activation=None and tensors "
+                "causal_conv1d_gates_supported accepts"
+            )
+        b_off = int(gate_b.storage_offset() - x.storage_offset())
+        c_off = int(gate_c.storage_offset() - x.storage_offset())
     x = x.to(conv_states.dtype)
-    out = torch.empty_like(x)
+    if has_gates:
+        # token-major like the gates
+        out = torch.empty(x.shape[1], x.shape[0], dtype=x.dtype, device=x.device).t()
+    else:
+        out = torch.empty_like(x)
     if metadata is not None:
         nums_dict = metadata.nums_dict
         args = nums_dict
@@ -748,19 +870,23 @@ def causal_conv1d_fn(
         stride_cache_indices,
         stride_o_dim,
         stride_o_token,
+        b_off,
+        c_off,
         # others
         pad_slot_id,
         null_block_id,
         # META
         HAS_BIAS=bias is not None,
+        HAS_GATES=has_gates,
         KERNEL_WIDTH=width,
         SILU_ACTIVATION=activation in ["silu", "swish"],
         HAS_NULL_BLOCK=null_block_id is not None,
         NP2_STATELEN=np2_statelen,
         # launch_cooperative_grid=True
         BLOCK_M=BLOCK_M,
-        BLOCK_N=256,
+        BLOCK_N=512 if has_gates else 256,
         num_stages=2,
+        num_warps=2 if has_gates else 4,
         launch_pdl=current_platform.is_arch_support_pdl(),
     )
     return out.to(original_x_dtype)
