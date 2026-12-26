@@ -49,7 +49,7 @@ Send the header `X-data-parallel-rank: <int>` to pin a request to one data-paral
 
 ## Request priority (`X-Vllm-Priority`)
 
-Send the header `X-Vllm-Priority: <int>` to set the request's priority. It overrides the body `priority`; a non-integer value is ignored. A header value or body `priority` outside `[-2**31, 2**31 - 1]` is rejected. Non-zero priorities require the server to use priority scheduling (`--scheduling-policy priority`).
+Send the header `X-Vllm-Priority: <int>` to set the request's priority. It overrides the body `priority`; a non-integer value is ignored. A header value or body `priority` outside `[-2**31, 2**31 - 1]` is rejected. Non-zero priorities require the server to use priority scheduling (`--scheduling-policy priority`). To prevent starvation of lower-priority requests under sustained high-priority traffic, pass `--priority-aging-time <seconds>` to boost a waiting request's effective priority by 1 unit every `<seconds>` of wait time.
 
 ## Output modes
 
