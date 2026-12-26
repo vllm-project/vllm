@@ -269,7 +269,7 @@ class BlockPool:
         )
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
-        # Same-module access to the map's single-block entries (see insert()).
+        # Keep the first block per key; let insert() track duplicate IDs.
         primary = self.cached_block_hash_to_block._cache
         for i, blk in enumerate(new_full_blocks):
             # Some blocks may be null or masked out when enabling sparse attention
@@ -280,44 +280,26 @@ class BlockPool:
             block_hash = new_block_hashes[i]
             num_hash_tokens = (num_cached_blocks + i + 1) * block_size
 
-            # Update and added the full block to the cache.
-            # (Plain concatenation: BlockHashWithGroupId is a NewType over bytes.)
-            block_hash_with_group_id: BlockHashWithGroupId = (
-                block_hash + group_suffix  # type: ignore[assignment]
-            )
-            if blk.block_hash is None:
-                # Common case, inlined `_insert_block_hash`: a block without a
-                # hash has no entries yet, so it becomes the primary hash.
-                assert blk.block_hash_num_tokens is None, (
-                    "The block already has a hash. This should not happen."
+            block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
+            if blk.block_hash is not None:
+                # The only valid case where a "new full block" already has a
+                # hash is partial->full promotion of the same cache block.
+                assert (
+                    blk.block_hash_num_tokens is not None
+                    and blk.block_hash_num_tokens < num_hash_tokens
                 )
-                blk.block_hash = block_hash_with_group_id
-                blk.block_hash_num_tokens = num_hash_tokens
-                block_id = blk.block_id
-                if primary.setdefault(block_hash_with_group_id, block_id) != block_id:
-                    self.cached_block_hash_to_block.insert(
-                        block_hash_with_group_id, blk
-                    )
-                if not materialized:
-                    self._unmaterialized_block_ids.add(block_id)
-                if new_hashes is not None:
-                    new_hashes.append(maybe_convert_block_hash(block_hash))
-                continue
-            # The only valid case where a "new full block" already has a
-            # hash is partial->full promotion of the same cache block.
-            assert (
-                blk.block_hash_num_tokens is not None
-                and blk.block_hash_num_tokens < num_hash_tokens
-            )
-            removed_hashes = self._remove_cached_block_hashes(blk)
-            self._emit_block_removed_events(removed_hashes)
-            self._insert_block_hash(
-                block_hash_with_group_id,
-                blk,
-                num_tokens=num_hash_tokens,
-            )
+                removed_hashes = self._remove_cached_block_hashes(blk)
+                self._emit_block_removed_events(removed_hashes)
+
+            # Fresh and promoted blocks both start without any cache entries.
+            assert blk.block_hash_num_tokens is None
+            blk.block_hash = block_hash_with_group_id
+            blk.block_hash_num_tokens = num_hash_tokens
+            block_id = blk.block_id
+            if primary.setdefault(block_hash_with_group_id, block_id) != block_id:
+                self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
             if not materialized:
-                self._unmaterialized_block_ids.add(blk.block_id)
+                self._unmaterialized_block_ids.add(block_id)
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 
