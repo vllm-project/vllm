@@ -144,7 +144,20 @@ def _check_replayssm_parity(
     )
 
 
-@pytest.mark.parametrize("model_name", MODELS)
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        *MODELS,
+        pytest.param(
+            "tiiuae/Falcon-H1-0.5B-Base",
+            marks=pytest.mark.skipif(
+                not current_platform.is_cuda_alike()
+                or current_platform.device_count() < 1,
+                reason="Requires a CUDA or ROCm GPU",
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     ("speculative_config", "prompts"),
     [
