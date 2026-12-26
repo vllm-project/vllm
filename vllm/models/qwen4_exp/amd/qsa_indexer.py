@@ -309,7 +309,18 @@ class QSAIndexer(nn.Module):
             dtype=self.indexer_dtype,
         )
         main_kv_cache = attn.kv_cache.transpose(1, 2)
-        if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+        main_slots = slot_mapping[:num_tokens]
+        packed = attn.impl.octave_fmt is not None
+        if packed:
+            # An Octave cache is packed by the backend's writer: stage the
+            # normalized, rotated K/V one row per token, then pack them.
+            main_kv_cache = qkv.new_empty(
+                num_tokens, 1, attn.num_kv_heads, 2 * attn.head_dim
+            )
+            main_slots = torch.arange(
+                num_tokens, device=qkv.device, dtype=slot_mapping.dtype
+            )
+        elif attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
             # Reinterpret the uint8 cache in the platform's native fp8 flavor,
             # matching the C++ cache-update op and the attention backend's
             # read-side views.
@@ -344,11 +355,21 @@ class QSAIndexer(nn.Module):
             main_k_norm_weight=attn.k_norm.weight,
             main_eps=attn.q_norm.variance_epsilon,
             main_kv_cache=main_kv_cache,
-            main_slot_mapping=slot_mapping[:num_tokens],
+            main_slot_mapping=main_slots,
             main_k_scale=attn._k_scale_float,
             main_v_scale=attn._v_scale_float,
             main_gate_out=None if gate_out is None else gate_out[:num_tokens],
         )
+        if packed:
+            staged = main_kv_cache[:, 0]
+            attn.impl.do_kv_cache_update(
+                attn,
+                staged[..., : attn.head_dim],
+                staged[..., attn.head_dim :],
+                attn.kv_cache,
+                slot_mapping[:num_tokens],
+                positions=raw_metadata.logical_positions,
+            )
         return q, main_outputs
 
     def _select(
