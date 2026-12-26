@@ -136,6 +136,8 @@ class InputBatch:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
+    is_dummy: bool = False
+
     @classmethod
     def make_dummy(
         cls,
@@ -229,6 +231,7 @@ class InputBatch:
             decode_graph_eligible = True
 
         return cls(
+            is_dummy=True,
             req_ids=req_ids,
             num_reqs=num_reqs,
             num_reqs_after_padding=num_reqs_after_padding,
