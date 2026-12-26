@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import os
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -140,8 +142,53 @@ class ExampleConnector(KVConnectorBase_V1):
         self._storage_path = self._kv_transfer_config.get_from_extra_config(
             "shared_storage_path", "/tmp"
         )
+        self._num_layers = (
+            sum(len(group.layer_names) for group in kv_cache_config.kv_cache_groups)
+            if kv_cache_config is not None
+            else None
+        )
         logger.info(self._kv_transfer_config)
         logger.info("Shared storage path is %s", self._storage_path)
+
+    @staticmethod
+    def _atomic_save_file(tensors: dict[str, torch.Tensor], filename: str) -> None:
+        """Write a snapshot file via a unique temp file and atomic replace."""
+        tmp = f"{filename}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        try:
+            safetensors.torch.save_file(tensors, tmp)
+            try:
+                os.replace(tmp, filename)
+            except OSError:
+                # Only a lost race is tolerable: another writer already
+                # published an identical snapshot, or a reader holds the
+                # destination open (Windows). Any other I/O failure must
+                # surface instead of silently dropping the write.
+                if not os.path.exists(filename):
+                    raise
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+    def _mark_snapshot_complete(self, folder: str) -> None:
+        """Record the expected layer count for a prompt's snapshot folder."""
+        if self._num_layers is None:
+            return
+        manifest = os.path.join(folder, "manifest.json")
+        if os.path.exists(manifest):
+            return
+        tmp = f"{manifest}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"num_layers": self._num_layers}, f)
+            try:
+                os.replace(tmp, manifest)
+            except OSError:
+                # Same rule as the layer files: tolerate a lost race only.
+                if not os.path.exists(manifest):
+                    raise
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         """Start loading the KV cache from the connector buffer to vLLM's
@@ -284,15 +331,19 @@ class ExampleConnector(KVConnectorBase_V1):
 
         connector_metadata = self._get_connector_metadata()
         assert isinstance(connector_metadata, ExampleConnectorMetadata)
+        folders: set[str] = set()
         for request in connector_metadata.requests:
             if request.is_store:
                 filename = self._generate_filename_debug(
                     layer_name, request.token_ids, request.mm_hashes
                 )
+                folders.add(os.path.dirname(filename))
                 kv_cache = extract_kv_from_layer(kv_layer, request.slot_mapping)
                 with gpu_sync_allowed():
                     tensors = {"kv_cache": kv_cache.detach().cpu()}
-                safetensors.torch.save_file(tensors, filename)
+                self._atomic_save_file(tensors, filename)
+        for folder in folders:
+            self._mark_snapshot_complete(folder)
 
     def wait_for_save(self):
         return
@@ -427,7 +478,20 @@ class ExampleConnector(KVConnectorBase_V1):
             mm_hashes,
             create_folder=False,
         )
-        return os.path.exists(foldername)
+        if not os.path.isdir(foldername):
+            return False
+        manifest = os.path.join(foldername, "manifest.json")
+        if not os.path.isfile(manifest):
+            return False
+        try:
+            with open(manifest, encoding="utf-8") as f:
+                expected_layers = int(json.load(f)["num_layers"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        if expected_layers <= 0:
+            return False
+        layer_files = [e for e in os.listdir(foldername) if e.endswith(".safetensors")]
+        return len(layer_files) >= expected_layers
 
     def _generate_foldername_debug(
         self,

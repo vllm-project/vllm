@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
+import os
 from typing import NamedTuple
 
 import pytest
+import safetensors.torch
+import torch
 from PIL import Image
 
 from vllm import LLM, SamplingParams
@@ -264,10 +268,19 @@ def test_hit_key_covers_lookahead_tokens(tmp_path, num_stored_tokens, lookahead)
     connector._block_size = block_size
     connector._num_hash_lookahead_tokens = lookahead
     connector._storage_path = str(tmp_path)
+    connector._num_layers = 1
 
     stored = list(range(num_stored_tokens))
     store = ReqMeta.make_meta(stored, [0, 1, 2], block_size, True, [], lookahead)
-    connector._generate_foldername_debug(store.token_ids, [], create_folder=True)
+    folder = connector._generate_foldername_debug(
+        store.token_ids, [], create_folder=True
+    )
+    # A hit now requires a complete snapshot: manifest + one layer file.
+    with open(os.path.join(folder, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump({"num_layers": 1}, f)
+    safetensors.torch.save_file(
+        {"kv_cache": torch.zeros(1)}, os.path.join(folder, "layer0.safetensors")
+    )
 
     # The cached prompt plus one generated token loads under the stored key.
     extension = stored + [-1]
