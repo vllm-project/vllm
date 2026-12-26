@@ -75,6 +75,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_inverse_rope_mxfp8_rows,
     rocm_inverse_rope_rows_,
     rocm_mxfp8_wo_a_bmm,
+    rocm_pack_small_m_wo_a,
     rocm_sparse_attn_decode,
     rocm_sparse_attn_prefill,
 )
@@ -842,6 +843,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
     def _uses_fp8_ds_mla_layout(self) -> bool:
         return get_current_vllm_config().cache_config.cache_dtype != "fp8_e4m3"
+
+    def process_weights_after_loading(self) -> None:
+        rocm_pack_small_m_wo_a(self.wo_a, self.n_local_groups)
 
     def prepare_attn_preshuffle(self) -> None:
         from vllm._aiter_ops import rocm_aiter_ops
