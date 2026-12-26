@@ -36,6 +36,7 @@ fn run_frontend(logging_config: Value, mut args: Value, envs: &[(&str, &str)]) -
         .env_remove("VLLM_LOGGING_LEVEL")
         .env_remove("VLLM_LOGGING_STREAM")
         .env_remove("VLLM_LOGGING_PREFIX")
+        .env("NO_COLOR", "1")
         .envs(envs.iter().copied())
         .output()
         .expect("run vllm-rs");
