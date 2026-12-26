@@ -590,6 +590,35 @@ def test_pooling(
     )
 
 
+def test_transformers_sequence_pooler_applies_hf_pooler():
+    from vllm.model_executor.models.transformers.pooling import (
+        TransformersSequencePooler,
+    )
+
+    class BertLikePooler(nn.Module):
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            assert hidden_states.ndim == 3
+            return torch.tanh(hidden_states[:, 0])
+
+    hidden_states = torch.tensor(
+        [[0.0, 1.0, 2.0, 3.0], [9.0, 9.0, 9.0, 9.0], [4.0, 5.0, 6.0, 7.0]]
+    )
+    cursor = SimpleNamespace(
+        first_token_indices_gpu=torch.tensor([0, 2]),
+        is_partial_prefill=lambda: False,
+    )
+    metadata = SimpleNamespace(get_pooling_cursor=lambda: cursor)
+
+    pooling = TransformersSequencePooler(BertLikePooler())
+    pooled = pooling(hidden_states, metadata)
+
+    torch.testing.assert_close(pooled, torch.tanh(hidden_states[torch.tensor([0, 2])]))
+
+    cursor.is_partial_prefill = lambda: True
+    with pytest.raises(RuntimeError, match="partial prefill"):
+        pooling(hidden_states, metadata)
+
+
 VOCAB_SIZE = 64
 PER_LAYER_VOCAB_SIZE = 32
 NUM_POSITIONS = 16
