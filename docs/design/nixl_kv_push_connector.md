@@ -341,30 +341,19 @@ Two per-request timers are armed on the scheduler:
 
 ## Failure handling
 
-* **D-side handshake failure (P→D handshake before sending PUSH_REG)** —
-  the future's done-callback calls ``_handle_failed_transfer(rid, None)``,
-  which marks D's pre-allocated blocks invalid and enqueues onto
-  ``_failed_recv_reqs`` so the next ``get_finished`` reports the
-  request as a failed recv. Same recv-side accounting as pull mode.
-* **D-side ``send_notif`` failure when shipping the PUSH_REG to P** —
-  identical handling: ``_handle_failed_transfer`` marks the recv as
-  failed.
-* **P-side handshake failure (P→D handshake before a WRITE)** — the
-  future's done-callback logs ``push_handshake_failed`` and drops the
-  request without re-queuing. It deliberately does *not* call
-  ``_handle_failed_transfer`` (there is no ``_recving_metadata`` entry to
-  invalidate on the producer side, same reasoning as the WRITE-submission
-  failure below). P's blocks are reclaimed by the ``_kv_lease_duration``
-  lease and D's stale registration by its watchdog.
-* **P-side WRITE submission failure** — the WRITE handle (if any) is
-  released and ``xfer_stats.record_failed_transfer()`` bumps the
-  failure counter. We deliberately do not call
-  ``_handle_failed_transfer`` here: ``req_id`` on the P side has no
-  entry in ``_recving_metadata`` (P is not the receiver), so the
-  helper would put a P-local request id into ``_failed_recv_reqs``
-  and trip the assertion in the base worker's ``get_finished``. The
-  outbound WRITE is dropped on the floor; D's lease watchdog handles
-  the missing completion.
+* **Registration (D → P)** — D reports a failed receive if the handshake
+  fails or no producer agents are available. If `send_notif` raises while
+  sending `PUSH_REG`, D records the error and keeps the receive pending.
+  Other producer ranks may already be writing to those blocks.
+* **Handshake before a WRITE (P → D)** — P logs `push_handshake_failed`
+  and drops the match.
+* **WRITE preparation** — if `make_prepped_xfer` raises `nixlBackendError`,
+  P retries preparation once for that rank. P checks the lease and shutdown
+  flag before the retry and again before posting. Two failed attempts count
+  as one transfer failure.
+* **WRITE submission** — `transfer` can raise after posting data, so P
+  never retries it. P retains the blocks until outstanding WRITEs drain
+  and the failed request's lease expires.
 
 ## Summary
 
