@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import multiprocessing
-from collections.abc import Iterable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+import time
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import chain
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -31,11 +32,14 @@ if TYPE_CHECKING:
 
     from vllm.reasoning import ReasoningParser
     from vllm.v1.request import Request
+    from vllm.v1.structured_output.request import StructuredOutputRequest
 else:
     torch = LazyLoader("torch", globals(), "torch")
 
 
 logger = init_logger(__name__)
+
+_BitmaskRow = tuple[StructuredOutputGrammar, int, bool, tuple[int, ...]]
 
 
 class ConstraintBounds(NamedTuple):
@@ -74,15 +78,18 @@ class StructuredOutputManager:
         self._grammar_bitmask: torch.Tensor | None = None
         self._full_mask = torch.tensor(-1, dtype=torch.int32)
 
-        max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
         self.fill_bitmask_parallel_threshold = 128
-        if self.fill_bitmask_parallel_threshold < max_batch_size:
-            self.fill_bitmask_parallel_batch_size = 16
-            # Use:
-            # - at least 1 CPU
-            # - at most half the number of CPUs or 8, whichever is less
-            max_workers = max(1, min(multiprocessing.cpu_count() // 2, 8))
-            self.executor_for_fillmask = ThreadPoolExecutor(max_workers=max_workers)
+        self.fill_bitmask_parallel_batch_size = 16
+        # Up to the threshold, only rows of requests whose last row cost at
+        # least this much (the grammar walked the vocabulary) use the pool.
+        self.fill_bitmask_parallel_min_row_cost_s = 100e-6
+        # Use:
+        # - at least 1 CPU
+        # - at most half the number of CPUs or 8, whichever is less
+        self.fill_bitmask_max_workers = max(1, min(multiprocessing.cpu_count() // 2, 8))
+        self.executor_for_fillmask = ThreadPoolExecutor(
+            max_workers=self.fill_bitmask_max_workers
+        )
 
         if not self.vllm_config.model_config.skip_tokenizer_init:
             # The default max_workers if not specified is the number of
@@ -236,6 +243,51 @@ class StructuredOutputManager:
         self, batch: list[tuple[StructuredOutputGrammar, int, bool, tuple[int, ...]]]
     ) -> Future:
         return self.executor_for_fillmask.submit(self._fill_bitmasks, batch)
+
+    def _fill_bitmasks_timed(
+        self,
+        batch: Iterable[tuple["StructuredOutputRequest", _BitmaskRow]],
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        """Fill one bitmask row per entry and record what each row cost."""
+        for structured_output_request, row in batch:
+            start = clock()
+            self._fill_bitmasks((row,))
+            structured_output_request.bitmask_fill_cost_s = clock() - start
+
+    def _fill_bitmasks_by_cost(
+        self, batch: list[tuple["StructuredOutputRequest", _BitmaskRow]]
+    ) -> None:
+        """Fill one bitmask row per entry, costly rows in the thread pool.
+
+        A row is costly if the last row of its request was. The other rows
+        are filled on the calling thread while the pool works. Each row is
+        written by exactly one thread.
+        """
+        min_cost = self.fill_bitmask_parallel_min_row_cost_s
+        costly, cheap = [], []
+        for entry in batch:
+            cost = entry[0].bitmask_fill_cost_s
+            (costly if cost >= min_cost else cheap).append(entry)
+        num_tasks = min(self.fill_bitmask_max_workers, len(costly))
+        futures: list[Future] = []
+        try:
+            for i in range(num_tasks):
+                # CPU time in the workers: waiting for the GIL is not a cost
+                # of the row.
+                futures.append(
+                    self.executor_for_fillmask.submit(
+                        self._fill_bitmasks_timed,
+                        costly[i::num_tasks],
+                        time.thread_time,
+                    )
+                )
+            self._fill_bitmasks_timed(cheap)
+        finally:
+            # No task may still write to the bitmask when this returns.
+            wait(futures)
+        for future in futures:
+            future.result()
 
     def _masked_reasoning_ends(self, request: "Request") -> tuple[int, ...]:
         """Implicit reasoning-end tokens the grammar rejects as first content.
@@ -418,8 +470,30 @@ class StructuredOutputManager:
             # Wait for all bitmask filling tasks to complete.
             for promise in promises:
                 promise.result()
+        elif max_num_spec_tokens == 0:
+            # One row per request; the rows are independent.
+            batch_by_cost = []
+            for req_id in structured_output_request_ids:
+                request = requests[req_id]
+                structured_output_request = request.structured_output_request
+                if TYPE_CHECKING:
+                    assert structured_output_request is not None
+                grammar = structured_output_request.grammar
+                if TYPE_CHECKING:
+                    assert isinstance(grammar, StructuredOutputGrammar)
+
+                apply_bitmask = (
+                    self._get_constraint_bounds(request, ()).constraint_start == 0
+                )
+                masked_ids = (
+                    () if apply_bitmask else self._masked_reasoning_ends(request)
+                )
+                row = (grammar, cumulative_index, apply_bitmask, masked_ids)
+                batch_by_cost.append((structured_output_request, row))
+                cumulative_index += 1
+            self._fill_bitmasks_by_cost(batch_by_cost)
         else:
-            # Fallback to serial filling of bitmasks for small-batch-size cases
+            # Speculative positions of a request depend on each other: serial.
             for grammar_idx, req_id in enumerate(structured_output_request_ids):
                 base_index = grammar_idx * mask_stride
                 request = requests[req_id]
@@ -509,11 +583,7 @@ class StructuredOutputManager:
         # Finish tasks that can still use the backend before releasing it.
         if not self.vllm_config.model_config.skip_tokenizer_init:
             self.executor.shutdown(wait=True, cancel_futures=True)
-        if (
-            self.fill_bitmask_parallel_threshold
-            < self.vllm_config.scheduler_config.max_num_seqs
-        ):
-            self.executor_for_fillmask.shutdown(wait=True, cancel_futures=True)
+        self.executor_for_fillmask.shutdown(wait=True, cancel_futures=True)
         for backend in self.backends.values():
             backend.destroy()
         self.backends.clear()
