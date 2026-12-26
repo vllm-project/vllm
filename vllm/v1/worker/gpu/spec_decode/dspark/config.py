@@ -9,7 +9,10 @@ from vllm.config.speculative import (
     _validate_qwen3_omni_dspark,
 )
 from vllm.platforms import current_platform
-from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dflash.config import (
+    DFlashSpeculatorConfig,
+    resolve_sample_from_anchor,
+)
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
@@ -230,9 +233,10 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     @property
     def sample_from_anchor(self) -> bool:
         # DSpark checkpoints default to anchor-first; speculators-format
-        # checkpoints set the flag explicitly.
-        hf_config = self.spec_config.draft_model_config.hf_config
-        return bool(getattr(hf_config, "sample_from_anchor", True))
+        # checkpoints set the flag explicitly, in `dflash_config` or at the top
+        # level. Resolved by the shared helper so the nested entry and the
+        # conflict check behave exactly as they do for dflash.
+        return resolve_sample_from_anchor(self.spec_config, True)
 
     def hash_factors(self) -> list[Any]:
         # Adaptive verification and draft TP both change the draft graph.
