@@ -195,6 +195,15 @@ See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration
     - On, D recomputes the tail past the checkpoint, up to one checkpoint stride, as a prefill chunk inside its decode steps. Turn it on when follow-up turns go straight to D.
     - P and D must use the same value; in push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"mamba_checkpoint_backoff": true}}'`
+- `mamba_handoff` in `kv_connector_extra_config` defaults to `"default"`.
+  With checkpoint backoff enabled, `"retain"` lets an eligible pull producer
+  process one real token beyond a checkpoint and transfer the checkpoint itself.
+  The decoder processes that token again. This can reduce repeated producer work
+  at the cost of a longer cold prefill and an extra retained boundary.
+  Requires single-rank text requests, chunked prefill, one placeholder output,
+  aligned recurrent states and at least two trailing tokens. Other layouts
+  keep the usual cut. If the detached state is lost, the producer reports the
+  actual later state and the decoder may lose a local cache entry.
 
 ## Bidirectional KV Transfer (Multi-turn)
 
