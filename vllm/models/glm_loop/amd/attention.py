@@ -29,6 +29,8 @@ from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 
+from .pcp_exchange import PCPExchange
+
 _SHARED_PROJECTIONS = (
     "fused_qkv_a_proj",
     "q_a_layernorm",
@@ -82,6 +84,8 @@ class GlmLoopROCmAttention(DeepseekV32MLAAttention):
         self._dense_mha_metadata_layer_name = ""
         self._vllm_config = vllm_config
         self.loop_step_cache: GlmLoopROCmStepCache | None = None
+        # Set by the model under PCP.
+        self.pcp_exchange: PCPExchange | None = None
 
         sections = config.rope_parameters.get("mrope_section")
         if sections is not None:
@@ -180,7 +184,12 @@ class GlmLoopROCmAttention(DeepseekV32MLAAttention):
 
         slot_mapping = forward_context.slot_mapping
         assert isinstance(slot_mapping, dict)
-        mla_slot = slot_mapping.get(self.layer_name)
+        mla_slot = all_slots = slot_mapping.get(self.layer_name)
+        exchange = self.pcp_exchange
+        if attn_metadata is None or all_slots is None:
+            exchange = None
+        if exchange is not None:
+            mla_slot = exchange.local_slots(all_slots, positions.shape[-1])
 
         if self.indexer is not None and not self.skip_topk:
             has_indexer = True
@@ -239,6 +248,9 @@ class GlmLoopROCmAttention(DeepseekV32MLAAttention):
             index_rope_interleave=self._index_rope_interleave,
         )
 
+        if exchange is not None:
+            exchange.exchange_layer(self.layer_name, all_slots, positions.shape[-1])
+
         ql_nope, q_pe = self._compute_ql_nope(q_c)
 
         if self.indexer is not None and not self.skip_topk:
@@ -271,6 +283,9 @@ class GlmLoopROCmAttention(DeepseekV32MLAAttention):
             return
 
         self._attend_mqa(ql_nope, mqa_q, attn_metadata, output)
+        num_actual = attn_metadata.num_actual_tokens
+        if self.use_pcp and num_actual < output.shape[0]:
+            output[num_actual:].zero_()
 
 
 class GlmLoopROCmLaterCycleAttention(GlmLoopROCmAttention):

@@ -1603,7 +1603,8 @@ class SparseAttnIndexer(CustomOp):
                 self.max_model_len,
                 self.max_total_seq_len,
                 self.topk_indices_buffer,
-                skip_k_cache_insert=self.skip_k_cache_insert,
+                # Without `k`, the caller has written the cache.
+                skip_k_cache_insert=self.skip_k_cache_insert or k is None,
                 compress_ratio=self.compress_ratio,
                 candidate_blocks=self.candidate_blocks,
                 candidate_block_size=self.candidate_block_size,

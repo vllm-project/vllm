@@ -49,6 +49,7 @@ from .attention import (
     GlmLoopROCmLaterCycleAttention,
     GlmLoopROCmStepCache,
 )
+from .pcp_exchange import pcp_exchange
 
 
 class GlmLoopROCmDecoderLayer(DeepseekV32DecoderLayer):
@@ -259,6 +260,14 @@ class GlmLoopROCmModel(DeepseekV32Model):
         for layer in self.layers:
             if isinstance(getattr(layer, "self_attn", None), GlmLoopROCmAttention):
                 layer.self_attn.loop_step_cache = step_cache
+        self.pcp_exchange = pcp_exchange(
+            vllm_config,
+            [
+                layer.self_attn
+                for layer in self.layers
+                if isinstance(getattr(layer, "self_attn", None), GlmLoopROCmAttention)
+            ],
+        )
 
         self.fused_shared_expert_layers = get_fused_shared_expert_layers(
             self,
@@ -312,6 +321,8 @@ class GlmLoopROCmModel(DeepseekV32Model):
             )
         if self.end_layer in aux_layers:
             aux_hidden_states.append(self._stream(hidden_states, residual))
+        if self.pcp_exchange is not None:
+            self.pcp_exchange.exchange_step(positions.shape[-1])
 
         if residual is None:
             out = cast(torch.Tensor, self.norm(hidden_states))

@@ -415,17 +415,12 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
                     parallel_config.pipeline_parallel_size,
                     "pipeline parallelism for GLM LoopLM is not implemented on ROCm",
                 )
-            if (
-                parallel_config.prefill_context_parallel_size > 1
-                or parallel_config.decode_context_parallel_size > 1
-            ):
+            if parallel_config.decode_context_parallel_size > 1:
                 reject(
-                    "context parallelism",
-                    (
-                        parallel_config.prefill_context_parallel_size,
-                        parallel_config.decode_context_parallel_size,
-                    ),
-                    "context parallelism for GLM LoopLM is not implemented on ROCm",
+                    "--decode-context-parallel-size",
+                    parallel_config.decode_context_parallel_size,
+                    "decode context parallelism for GLM LoopLM is not implemented "
+                    "on ROCm",
                 )
         if parallel_config.enable_eplb:
             allow_eplb = False

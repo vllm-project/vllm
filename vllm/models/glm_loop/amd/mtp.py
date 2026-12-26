@@ -28,6 +28,7 @@ from vllm.platforms import current_platform
 
 from .attention import GlmLoopROCmStepCache
 from .model import GlmLoopROCmDecoderLayer
+from .pcp_exchange import pcp_exchange
 
 
 class GlmLoopROCmMultiTokenPredictorLayer(DeepseekV32MultiTokenPredictorLayer):
@@ -58,6 +59,7 @@ class GlmLoopROCmMultiTokenPredictorLayer(DeepseekV32MultiTokenPredictorLayer):
             topk_indices_buffer=topk_indices_buffer,
         )
         self.mtp_block.self_attn.loop_step_cache = GlmLoopROCmStepCache()
+        self.pcp_exchange = pcp_exchange(vllm_config, [self.mtp_block.self_attn])
 
     def forward(
         self,
@@ -85,6 +87,8 @@ class GlmLoopROCmMultiTokenPredictorLayer(DeepseekV32MultiTokenPredictorLayer):
         )
         hidden_states = tensor_model_parallel_all_reduce(hidden_states)
         hidden_states = residual + hidden_states
+        if self.pcp_exchange is not None:
+            self.pcp_exchange.exchange_step(positions.shape[-1])
         hidden_states = self.shared_head.norm(hidden_states)
         return hidden_states, hidden_states
 

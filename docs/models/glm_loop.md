@@ -207,8 +207,11 @@ layers' names on both stages, so NIXL pushes cycle-0 KV from each of them
 per stage. Pipeline parallelism runs without the specialized decode and does
 not support KV layer sharding.
 
-Sequence and context parallelism, DBO, EPLB (except with MegaMoE above),
-HiSparse, and speculative methods other than MTP are currently unsupported. Start with eager execution when validating a new checkpoint.
+On ROCm, `--prefill-context-parallel-size` splits a prefill over several GPUs.
+Each of them keeps a full KV cache replica, so the ranks of a PCP group hold no
+more tokens than one GPU. Decode context parallelism is not supported.
+
+Sequence parallelism, DBO, EPLB (except with MegaMoE above), HiSparse, and speculative methods other than MTP are currently unsupported. Start with eager execution when validating a new checkpoint.
 
 TP query sharding (`sparse_mla_shard_q`) is disabled for GLM-5.4 because
 later-cycle attention reuses token-aligned top-k indices across its KV banks.
