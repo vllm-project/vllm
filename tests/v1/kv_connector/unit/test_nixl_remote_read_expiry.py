@@ -61,7 +61,7 @@ def _make_connector(kv_lease_duration: int = _LEASE):
         block_size=block_size,
         kv_connector_extra_config={"kv_lease_duration": kv_lease_duration},
     )
-    kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=2)
+    kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=32)
     connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
     connector.connector_worker = FakeNixlConnectorWorker(
         vllm_config,
