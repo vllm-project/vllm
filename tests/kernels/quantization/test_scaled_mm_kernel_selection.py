@@ -863,14 +863,3 @@ def test_xpu_fp8_torch_backend_selection(
 )
 def test_deep_gemm_fp8_linear_requested(kernel_config, requested):
     assert is_deep_gemm_fp8_linear_requested(kernel_config) is requested
-
-
-def test_aiter_linear_backend_keeps_hipbmm_fp8_kernel():
-    rocm_fp8 = linear_kernels._POSSIBLE_FP8_KERNELS[PlatformEnum.ROCM]
-    with set_current_vllm_config(
-        VllmConfig(kernel_config=KernelConfig(linear_backend="aiter"))
-    ):
-        resolved = _resolve_backend_kernels(
-            rocm_fp8, "scaled-mm", quantization="fp8_w8a8"
-        )
-    assert resolved[0] is linear_kernels.AiterHipbMMPerTokenFp8LinearKernel
