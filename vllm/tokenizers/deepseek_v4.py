@@ -3,11 +3,18 @@
 import copy
 from typing import Any
 
+import tokenizers
 from transformers import TokenizersBackend
 
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
 from .deepseek_v4_encoding import encode_messages
+from .deepseek_v41 import (
+    _can_batch_with_kwargs,
+    _compile_added_tokens_pattern,
+    _encode_prompt_spans,
+    _make_plain_tokenizer,
+)
 from .hf import HfTokenizer, get_cached_tokenizer
 from .protocol import TokenizerLike
 
@@ -17,6 +24,8 @@ def get_deepseek_v4_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
     dsv4_tokenizer = copy.copy(tokenizer)
 
     added_vocab = tokenizer.get_added_vocab()
+    added_tokens_re = _compile_added_tokens_pattern(list(added_vocab))
+    get_plain_tokenizer = _make_plain_tokenizer(tokenizer)
 
     class _DeepseekV4Tokenizer(tokenizer.__class__):
         def apply_chat_template(
@@ -73,6 +82,23 @@ def get_deepseek_v4_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 tokenizer_kwargs = {
                     k: kwargs[k] for k in ("truncation", "max_length") if k in kwargs
                 }
+                if (
+                    added_tokens_re is not None
+                    and _can_batch_with_kwargs(tokenizer_kwargs)
+                    and isinstance(
+                        getattr(tokenizer, "_tokenizer", None), tokenizers.Tokenizer
+                    )
+                ):
+                    plain_backend, can_batch_clean = get_plain_tokenizer()
+                    if can_batch_clean:
+                        return _encode_prompt_spans(
+                            [prompt_str],
+                            added_tokens_re,
+                            added_vocab,
+                            plain_backend,
+                            tokenizer_kwargs,
+                            getattr(self, "truncation_side", "right"),
+                        )
                 return self.encode(
                     prompt_str,
                     add_special_tokens=False,
