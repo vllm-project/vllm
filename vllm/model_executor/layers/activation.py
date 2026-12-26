@@ -39,8 +39,10 @@ def _swiglustep_and_mul_kernel(
     up = tl.load(x_row_ptr + offsets + d, mask=mask).to(tl.float32)
 
     gate_silu = tl.sigmoid(gate) * gate
-    gate_clamped = tl.minimum(gate_silu, limit)
-    up_clamped = tl.minimum(tl.maximum(up, -limit), limit)
+    # Ordered comparisons preserve NaNs, including SiLU(-inf).
+    gate_clamped = tl.where(gate_silu > limit, limit, gate_silu)
+    up_clamped = tl.where(up < -limit, -limit, up)
+    up_clamped = tl.where(up_clamped > limit, limit, up_clamped)
 
     result = gate_clamped * up_clamped
     result = result.to(x_ptr.dtype.element_ty)
