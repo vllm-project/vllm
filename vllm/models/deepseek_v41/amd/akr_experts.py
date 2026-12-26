@@ -140,9 +140,6 @@ def post_load(model, draft: bool) -> None:
             inter=experts.intermediate_size,
             shuffled=True,
         )
-        if experts.akr is None:
-            experts.akr = FusedEp8(ctx, weights)
-        else:
-            refill_derived(experts.akr, "weights", weights)
+        refill_derived(experts, "akr", FusedEp8(ctx, weights))
     ctx.warm_up(first.akr.weights)
     logger.info("amd_kernels fused_ep8 on %d layers", len(layers))

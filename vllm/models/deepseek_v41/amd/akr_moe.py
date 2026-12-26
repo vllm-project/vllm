@@ -283,10 +283,7 @@ def post_load(model, draft: bool) -> None:
         elif isinstance(mod, DeepseekV4MLP) and ROUTES.on("shared_expert"):
             gate_up = prepared("shared_expert", _shared_gate_up(mod))
             if gate_up is not None:
-                if mod.akr is None:
-                    mod.akr = SharedExpert(mod, gate_up)
-                else:
-                    refill_derived(mod.akr, "gate_up", gate_up)
+                refill_derived(mod, "akr", SharedExpert(mod, gate_up))
                 shared += 1
                 first_shared = first_shared or mod
     if first_shared is not None:

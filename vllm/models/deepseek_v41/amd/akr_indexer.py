@@ -191,11 +191,10 @@ def post_load(model, draft: bool) -> None:
         and m.akr is not None
         and m.indexer is not None
     ]
-    if any(layer.akr.indexer is not None for layer in layers):
-        # Static workspaces stay bound in place across direct weight reloads.
-        return
     on: list[Any] = []
     for layer in layers:
+        if layer.akr.indexer is not None:
+            continue
         indexer = layer.indexer
         why: str | None
         bound = indexer_bound(mml, layer.compress_ratio, override)
