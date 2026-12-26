@@ -9,6 +9,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint32, Uint64
 
+from ..common import watchdog as wd
 from ..common.primitives import (
     bits_float,
     copy_evict,
@@ -49,6 +50,7 @@ def gather_x(xmoe, par, cta, dst, first_chunk, active, tokens=1, h2=None):
     if cutlass.const_expr(h2 is not None):
         h2_words = zeros((tokens, 4, 4), Uint32)
     ready = False
+    wd_t31 = wd.start()
     while not ready:
         valid = True
         for token in cutlass.range_constexpr(tokens):
@@ -65,6 +67,8 @@ def gather_x(xmoe, par, cta, dst, first_chunk, active, tokens=1, h2=None):
                         pointer = base + (32 * warp + lane + 224 * chunk) * 8
                         valid = poll_words(h2_words[token, chunk, None], pointer, valid)
         ready = cute.arch.vote_all_sync(valid)
+        wd.check(wd_t31, "moe.routing.xpoll", src=par)
+    wd.passed("moe.routing.xpoll")
     if active:
         for token in cutlass.range_constexpr(tokens):
             for chunk in cutlass.range_constexpr(2):
@@ -160,6 +164,7 @@ class Top16Fast:
         for i in cutlass.range_constexpr(4):
             if warp + 8 * i < 28:
                 pending |= Uint32(1 << i)
+        wd_t32 = wd.start()
         while pending != 0:
             for i in cutlass.range_constexpr(4):
                 if (pending & Uint32(1 << i)) != 0:
@@ -171,6 +176,8 @@ class Top16Fast:
                 done = (pending & Uint32(1 << i)) != 0
                 if published((records[i, j] for j in range(2)), done):
                     pending &= Uint32(0xFFFFFFFF ^ (1 << i))
+            wd.check(wd_t32, "moe.routing.scores", src=token, want=pending, seen=records[0, 0])
+        wd.passed("moe.routing.scores")
         cute.arch.barrier(barrier_id=1, number_of_threads=256)
         ids = ids.iterator + token * 16
         arrays = self.arrays(storage)

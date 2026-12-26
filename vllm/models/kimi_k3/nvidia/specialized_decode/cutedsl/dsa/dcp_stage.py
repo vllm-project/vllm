@@ -49,6 +49,8 @@ def compile_dcp_value(
     partials,
     cap=64,
     pushed=False,
+    ax08_default=False,
+    pair_merge=False,
 ):
     """DcpValue of one batch (DSA layout over the `q_heads`-padded mailbox of
     `cap` rows; `partials`: the DcpBox's; `pushed`: the sparse decode pushed
@@ -69,12 +71,19 @@ def compile_dcp_value(
         partials=partials,
         preprojected=partials == PROJECTED,
         pushed=pushed,
+        ax08_default=ax08_default,
+        pair_merge=pair_merge,
     )
 
 
 def publish_args(box, parity):
     """The query's publish arguments: this parity's q mailbox, its multicast address
     and this rank."""
+    wire = box.q_wire
+    if wire is not None:
+        offset = parity * wire[0].numel() * wire.element_size()
+        mc = cutlass.Int64(box.q_wire_mc + offset)
+        return to_cute(wire[parity].view(torch.uint8)), mc, cutlass.Int32(box.rank)
     mailbox = to_cute(box.q[parity].view(torch.uint8))
     return mailbox, box.mc(parity), cutlass.Int32(box.rank)
 
@@ -120,6 +129,10 @@ def run_value(
     latent = latent.as_strided((batch, 1, gathered, 512), (padded * 512, 0, 512, 1))
     lse = lse.as_strided((batch, 1, gathered), (padded, 0, 1))
     mailbox, _, rank = publish
+    if box.q_wire is not None:
+        # The bridge already re-armed the BF16 wire. DcpValue only owns the
+        # local FI bytes, just like the fused TP16 W2 implementation.
+        mailbox = to_cute(box.q[parity])
     if mail.format == PROJECTED:
         assert w_uv is not None
         rows = projected_rows(out.device, box.cap, gathered)

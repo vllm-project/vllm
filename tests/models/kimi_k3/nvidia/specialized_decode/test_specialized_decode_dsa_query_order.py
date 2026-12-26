@@ -40,6 +40,7 @@ def test_run_dcp_query_order(after, monkeypatch):
     dsa.kernels = {(batch, q): ("query", "index", "value")}
     dsa.query_stage = SimpleNamespace(views=(None, None, None, None, "uv"))
     dsa.after_front = {(batch, q)} if after else set()
+    dsa.first_fork, dsa.cores_ab = False, {}
 
     def run_index(kernel, projected, index_slots, q):
         calls.append(("index", kernel, index_slots))
@@ -48,7 +49,8 @@ def test_run_dcp_query_order(after, monkeypatch):
         calls.append(("query", slots, publish))
         return "join"
 
-    def dcp_core(cache, topk, metadata, batch, projected, join, q):
+    def dcp_core(cache, topk, metadata, batch, projected, join, q, kernel=None):
+        assert kernel is None
         calls.append(("core", join))
         return "core"
 

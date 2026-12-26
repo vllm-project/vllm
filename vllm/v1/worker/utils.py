@@ -145,6 +145,10 @@ class KVBlockZeroer:
 
         if runner_only_attn_layers is None:
             runner_only_attn_layers = set()
+        # VLLM_K31_SWA_RING: ring-bound drafter layers are not block-addressed.
+        from vllm.v1.worker.gpu.k31_swa_ring import ring_layer_names
+
+        runner_only_attn_layers = set(runner_only_attn_layers) | ring_layer_names()
         # Overlaid layers (packed layouts) share a base address but may have
         # different page sizes; keep the widest span per address so newly
         # allocated blocks are fully zeroed for every overlaying group.
@@ -384,6 +388,17 @@ class AttentionGroup:
         blocks_per_kv_block = self.kv_cache_spec.block_size // self.kernel_block_size
         rows, cols = block_table.shape
         out = self.kernel_block_table[ubatch_idx, :rows, : cols * blocks_per_kv_block]
+        from vllm.v1.worker.gpu.input_batch import np1_claim
+
+        if np1_claim(
+            ("kbt", out.data_ptr()),
+            block_table.data_ptr(),
+            rows,
+            cols,
+            blocks_per_kv_block,
+            self.kernel_block_stride or blocks_per_kv_block,
+        ):
+            return out  # K31_NP1 mapped them.
         torch.add(
             self.kernel_block_offsets,
             block_table.unsqueeze(-1),

@@ -21,7 +21,11 @@ from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
 from vllm.triton_utils import triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from .kernels import _defer_commit_kernel, _prepare_flush_plan_kernel
+from .kernels import (
+    _defer_commit_kernel,
+    _defer_sparse_kernel,
+    _prepare_flush_plan_kernel,
+)
 
 FP32_DEFERRED = "fp32_deferred"
 
@@ -64,15 +68,51 @@ class KDARecoverSSMDeferred:
     context: "KDADeferredCommitContext" = field(repr=False, compare=False)
     state_indices: torch.Tensor = field(repr=False, compare=False)
     flushed: bool = False
+    # K31_S24FM: the step's deferred RecoverSSM of every KDA cache group (this one
+    # included), flushed together by the first flush of the step.
+    peers: list | None = field(default=None, repr=False, compare=False)
+    tap_plan: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    tap_ready: torch.Tensor | None = field(default=None, repr=False, compare=False)
 
-    def flush(self) -> None:
+    def flush(self) -> bool:
         """Fold the step's pending replays into the checkpoints (every KDA layer,
-        once per step) before a verify that does not replay them."""
+        once per step) before a verify that does not replay them. True when this
+        call launched the flush (the caller's core is the one launched right after
+        it), False when the step's flush already ran."""
         if self.flushed:
-            return
+            return False
+        if self.peers and len(self.peers) > 1 and self._flush_peers():
+            return True
         self.flushed = True
         rows = self.state_indices.shape[0]
         self.context.flush(self.state_indices, self.record_rows[:rows], self.pending)
+        return True
+
+    def _flush_peers(self) -> bool:
+        """Every peer's flush in one launch (`commit.KdaFlushF32`, the same values as
+        each group's flush); measured faster in A/B (sol24 chain, 68 layers with the
+        step's flushes). False (nothing launched) if the peers cannot merge."""
+        from ..cutedsl.kda import commit as sdec_commit
+
+        peers = self.peers
+        if any(p.flushed for p in peers):
+            return False
+        rows = self.state_indices.shape[0]
+        if any(
+            p.state_indices.shape[0] != rows or p.pending is not self.pending
+            for p in peers
+        ):
+            return False
+        contexts = [p.context for p in peers]
+        slots = [p.state_indices for p in peers]
+        if not sdec_commit.flush_merged(
+            contexts, slots, self.record_rows, self.pending, window=self.tap_plan
+        ):
+            return False
+        for p in peers:
+            p.flushed = True
+            p.tap_ready = self.tap_plan
+        return True
 
 
 @dataclass
@@ -89,6 +129,7 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
         spec_query_len: int,
         max_num_reqs: int,
         backend: str = FP32_DEFERRED,
+        prepare_single: bool = False,
     ) -> "KDADeferredCommitContext":
         assert backend == FP32_DEFERRED
         context = super().create(
@@ -108,7 +149,38 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
                         state_ref, spec_query_len, layers[0].A_log.dtype, align, indexed
                     )
             context.backend = FP32_DEFERRED  # type: ignore[assignment]
+            if (
+                prepare_single and spec_query_len in (6, 8)
+                and max_num_reqs >= 2 and state_ref.shape[1] == 12
+                and context.conv_states[0].dtype == torch.bfloat16
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                context._prepare_single(sdec_commit)
         return context
+
+    def _prepare_single(self, commit):
+        # The defer kernel writes the first column only. Use aligned views for
+        # the same indexed, align-mode executable as commit.commit_f32.
+        state = self.checkpoints[0]
+        self._single_buf = torch.empty((6, 16), dtype=torch.int32, device=state.device)
+        src, lengths, dst, boundary, recovery, records = self._single_buf[:, :1].unbind()
+        eye = torch.eye(16, dtype=torch.int32, device=state.device)
+        self._single_masks = {n: eye[:n, :n].unbind() for n in range(2, min(16, self.commit_lens.shape[0]) + 1)}
+        # Retain the actual objects. Copies, externally supplied tensors, and
+        # views owned by a different context must use the ordinary fold.
+        self._single_views = {
+            id(mask): mask for row in self._single_masks.values() for mask in row
+        }
+        self._single_exec = commit._compiled(
+            state.shape[1], self.spec_query_len, commit.architecture(state.device),
+            self.A_log.dtype, True, True,
+        )
+        self._single_args = (
+            self.state_base_addrs, self.correction_cache_base_addrs, self.kg_cache_base_addrs,
+            self.state_block_strides, self.correction_cache_block_strides,
+            self.kg_cache_block_strides, self.A_log, self.dt_bias,
+            src, lengths, dst, boundary, recovery, self.lower_bound, NULL_BLOCK_ID, records,
+        )
 
     def commit(
         self,
@@ -210,6 +282,21 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
         )
         if pending is not None:
             assert record_rows is not None
+            if (
+                eager is not None and block_table is not None
+                and mamba_block_size in (1280, 1408)
+                and request_indices is None and batch == eager.numel()
+                and hasattr(self, "_single_views") and self._single_views.get(id(eager)) is eager
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                _defer_sparse_kernel[(batch,)](
+                    state_indices, self.commit_lens, record_rows, pending, eager,
+                    NULL_BLOCK_ID, state_indices.stride(0), self.final_state_indices,
+                    self.boundary_state_indices, self.boundary_recovery_lens, self._single_buf,
+                    num_warps=1,
+                )
+                self._fold(self._single_args[8], 1, True, self._single_args[15], single=True)
+                return
             _defer_commit_kernel[(batch,)](
                 state_indices,
                 self.commit_lens,
@@ -262,6 +349,7 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
         batch: int,
         align: bool,
         record_rows: torch.Tensor | None = None,
+        single: bool = False,
     ) -> None:
         """Run a prepared plan: the conv state compaction and the state commit."""
         num_layers = len(self.checkpoints)
@@ -269,6 +357,12 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
         conv_dim = conv_ref.shape[1]
         block_history = triton.next_power_of_2(self.conv_history_len)
         block_table = True if align else None
+        if single:
+            args = self._single_args
+            lengths, dst, boundary, recovery = args[9], args[10], args[11], args[12]
+        else:
+            lengths, dst = self.commit_lens, self.final_state_indices
+            boundary, recovery = self.boundary_state_indices, self.boundary_recovery_lens
         _compact_conv_state_kernel[(triton.cdiv(conv_dim, 256), batch, num_layers)](
             conv_ref,
             self.conv_state_base_addrs,
@@ -276,10 +370,10 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
             self.conv_state_dim_strides,
             self.conv_state_token_strides,
             state_indices,
-            self.commit_lens,
-            self.final_state_indices,
-            self.boundary_state_indices,
-            self.boundary_recovery_lens,
+            lengths,
+            dst,
+            boundary,
+            recovery,
             NULL_BLOCK_ID,
             conv_dim,
             self.conv_history_len,
@@ -290,6 +384,9 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
             num_warps=4,
         )
 
+        if single:
+            self._single_exec(*self._single_args)
+            return
         from ..cutedsl.kda import commit as sdec_commit
 
         # Indexed records: only the FP32 commit reads them (deferred steps).

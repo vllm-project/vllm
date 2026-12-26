@@ -273,7 +273,13 @@ class ClusterAttnRes:
         else:
             cur.fill(0)
             base = delta.iterator + token * 7168 + col
-            got = poll(base, delta.shape[1] * 7168, self.slots)
+            got = poll(base, delta.shape[1] * 7168, self.slots, site="attn_res.poll")
+            # Reconverge after the per-lane Lamport spin before any warp collective (facts 53.1: a
+            # split warp pays ~0.11 us per later shfl.sync; the exchange's scatter_reduce has 6/pass).
+            # A CTA barrier reconverges too and also aligns the 4 warps (facts 53.13: ~0.9 us faster
+            # than sync_warp in the ArNorm2 shape); every thread of the CTA polls here. Here, not in
+            # common/mailbox.poll: RouteSitu calls poll with a partial warp. Bitwise.
+            cute.arch.sync_threads()
             for slot in cutlass.range_constexpr(self.slots):
                 part = cute.make_rmem_tensor((1, 8), Float32)
                 unpack(tuple(got[slot, k] for k in range(4)), part, 0)

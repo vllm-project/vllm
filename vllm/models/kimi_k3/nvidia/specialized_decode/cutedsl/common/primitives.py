@@ -557,11 +557,13 @@ def load_words(
     mutable=False,
     volatile=False,
     scope=None,
+    acquire=False,
     cache_policy="cg",
     word_type="b32",
     result_type=Uint32,
 ):
-    """`count` words (a tuple); `scope` is a relaxed load at that scope.
+    """`count` words (a tuple); `scope` is a relaxed (`acquire`: acquire) load at
+    that scope.
     `mutable` (a side-effecting load) for data written during the step (activations,
     tables, refills). Only static weights use `evict_first`."""
     space = "global" + (f".{cache_policy}" if cache_policy else "")
@@ -570,7 +572,7 @@ def load_words(
     if volatile:
         space = "volatile.global"
     if scope:
-        space = f"relaxed.{scope}.global"
+        space = f"{'acquire' if acquire else 'relaxed'}.{scope}.global"
     policy = hint = tail = ""
     if evict_first:
         assert not shared
@@ -703,6 +705,11 @@ def push_float(pointer, value, barrier, peer, when=None):
     return code, constraints + ",~{memory}", operands
 
 
+# K31_CTX_UNICAST=1 (tools/ctx/ctxbench.py only, default off): multimem stores become plain
+# relaxed stores to the same address (a 1-GPU harness without a multicast object).
+_CTX_UNICAST = __import__("os").environ.get("K31_CTX_UNICAST") == "1"
+
+
 @asm()
 def multicast_words(address, words, *, kind="f32"):
     """Relaxed multimem store of FP32 ("f32") or integer ("b32", "bf16x2") words."""
@@ -711,6 +718,8 @@ def multicast_words(address, words, *, kind="f32"):
     values = (bits_float(v) if f32 else Uint32(v) for v in words)
     constraints = "l" + (",f" if f32 else ",r") * len(words) + ",~{memory}"
     code = f"multimem.st.relaxed.sys.global{vector}.{kind} [$0],{registers};"
+    if _CTX_UNICAST:  # CTXBENCH 1-GPU emulation: the multicast address is a local buffer
+        code = f"st.relaxed.sys.global{vector}.{'f32' if f32 else 'b32'} [$0],{registers};"
     return code, constraints, (Int64(address), *values)
 
 
@@ -778,10 +787,13 @@ def load_tma2(dst, descriptor, barrier, column, row):
 
 
 @asm()
-def load_tma3(dst, descriptor, barrier, row, chunk):
-    code = "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol,1.0; "
-    code += "cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier"
-    code += "::complete_tx::bytes.L2::cache_hint [$0],[$1,{0,$3,$4}],[$2],pol; }"
+def load_tma3(dst, descriptor, barrier, row, chunk, *, evict=True):
+    head = "cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier"
+    head += "::complete_tx::bytes"
+    code = f"{head} [$0],[$1,{{0,$3,$4}}],[$2];"
+    if evict:
+        code = "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol,1.0; "
+        code += f"{head}.L2::cache_hint [$0],[$1,{{0,$3,$4}}],[$2],pol; }}"
     return code, "r,l,r,r,r", (dst, descriptor, barrier, Int32(row), Int32(chunk))
 
 
@@ -836,8 +848,11 @@ def try_wait(barrier, phase=0, *, test=False, scope="cluster"):
 @cute.jit
 def wait(barrier, phase=0, test: cutlass.Constexpr[bool] = False, scope="cluster"):
     done = try_wait(barrier, phase, test=test, scope=scope)
+    wd_t1 = wd.start()
     while done == 0:
         done = try_wait(barrier, phase, test=test, scope=scope)
+        wd.check(wd_t1, "mbar.wait", src=phase, seen=done, address=wd.addr(barrier))
+    wd.passed("mbar.wait")
 
 
 @asm(Int32)
@@ -850,8 +865,11 @@ def try_wait_phase_zero(barrier):
 @cute.jit
 def wait_phase_zero_cluster(barrier: cute.Pointer):
     done = try_wait_phase_zero(barrier)
+    wd_t2 = wd.start()
     while done == 0:
         done = try_wait_phase_zero(barrier)
+        wd.check(wd_t2, "mbar.wait_phase0", seen=done, address=wd.addr(barrier))
+    wd.passed("mbar.wait_phase0")
 
 
 def init_barriers(barriers, count, *, async_proxy=False):
@@ -1044,3 +1062,7 @@ def scatter_reduce(values, lane, count: cutlass.Constexpr[int]):
         else:
             values[0] += cute.arch.shuffle_sync_bfly(values[0], offset)
     return values[0], selected
+
+
+# The poll-loop watchdog (K31_WATCHDOG=1; it imports `asm` from here).
+from . import watchdog as wd  # noqa: E402

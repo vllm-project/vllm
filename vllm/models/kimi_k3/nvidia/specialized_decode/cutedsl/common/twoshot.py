@@ -26,8 +26,11 @@ import torch
 import torch.distributed._symmetric_memory as symm_mem
 from cutlass import Float32, Int32, Int64, Uint32
 
+import vllm.envs as envs
+
 from ....specialized_decode.symm import multicast_rendezvous, peer_rendezvous
 from .mailbox import rearm
+from . import watchdog as wd
 from .primitives import (
     add_rn,
     at,
@@ -67,6 +70,21 @@ class TwoShot:
             raise RuntimeError("Kimi K3 two-shot all-reduce needs multicast memory")
         for t in (self.recv, self.gather):
             t.view(torch.int32).fill_(SENTINEL)
+        # K31_TP32_OPROJ_NVLS (NVLS32 prototype): FP32 partial rows [parity, cap, width] in
+        # multicast memory, NaN-armed; nvls_peers[parity] = (local base, multicast address).
+        self.nvls_peers = None
+        import os
+
+        if (os.environ.get("K31_TP32_OPROJ_NVLS", "0") == "1" or os.environ.get("K31_TP32_OPROJ_NVLS_ALLOC", "0") == "1") and tp == 32 and width == 7168 and parities == 2:
+            self.part = symm_mem.empty((parities, cap, width), dtype=torch.float32, device=device)
+            self.part.view(torch.int32).fill_(-1)
+            _, part_mc = multicast_rendezvous(self.part, group, "Kimi K3 NVLS o-proj partials")
+            if not part_mc:
+                raise RuntimeError("K31_TP32_OPROJ_NVLS needs multicast memory")
+            psize = self.part[0].numel() * 4
+            base = self.part.data_ptr()
+            rows = [[base + p * psize, part_mc + p * psize] + [0] * (tp - 2) for p in range(parities)]
+            self.nvls_peers = torch.tensor(rows, dtype=torch.int64, device=device)
         torch.accelerator.synchronize(device)
         torch.distributed.barrier(group=group)
 
@@ -94,15 +112,33 @@ def reduce(recv, gather, gather_mc, rank, token, column):
     tp: cutlass.Constexpr = recv.shape[0]
     local = column - rank * recv.shape[2]
     raw = zeros((tp, 4), Uint32)
-    pending = Int32((1 << tp) - 1)
-    while pending != 0:
+    # Uint32 bit mask: TP32 fills all 32 bits (an Int32 (1 << 32) - 1 overflows).
+    pending = Uint32((1 << tp) - 1)
+    if cutlass.const_expr(tp == 16 and envs.VLLM_KIMI_K3_TP16_WIDE_VERIFY):
+        # The first pass below checks each slot before it loads the next one:
+        # tp load latencies in a row. Here every load is in flight before the
+        # first check, and a slot that has landed is final until this thread
+        # re-arms it.
+        while pending != Uint32(0):
+            for slot in cutlass.range_constexpr(tp):
+                words = load_vector(at(recv, slot, token, local), cache="volatile")
+                for j in cutlass.range_constexpr(4):
+                    raw[slot, j] = words[j]
+            pending = Uint32(0)
+            for slot in cutlass.range_constexpr(tp):
+                if not published(raw[slot, j] for j in range(4)):
+                    pending |= Uint32(1 << slot)
+    wd_t3 = wd.start()
+    while pending != Uint32(0):
         for slot in cutlass.range_constexpr(tp):
-            if (pending & (1 << slot)) != 0:
+            if (pending & Uint32(1 << slot)) != Uint32(0):
                 words = load_vector(at(recv, slot, token, local), cache="volatile")
                 for j in cutlass.range_constexpr(4):
                     raw[slot, j] = words[j]
                 if published(words):
-                    pending &= ~(1 << slot)
+                    pending &= Uint32(~(1 << slot) & 0xFFFFFFFF)
+        wd.check(wd_t3, "common.twoshot.reduce", src=tp, want=pending, address=wd.addr(at(recv, 0, token, local)))
+    wd.passed("common.twoshot.reduce")
     values = cute.make_rmem_tensor(8, Float32)
     for j in cutlass.range_constexpr(4):
         low, high = unpack_bf16(raw[0, j])

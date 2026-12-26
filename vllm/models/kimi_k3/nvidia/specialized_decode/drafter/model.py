@@ -28,6 +28,8 @@ replicated one is allocated and freed once, at load).
 
 from functools import cache
 
+import os
+
 import torch
 
 from vllm.config import VllmConfig
@@ -102,6 +104,11 @@ class SpecializedK3DSparkForCausalLM(K3DSparkForCausalLM):
         from .linears import draft_logits
 
         return draft_logits(self, hidden_states)
+
+    def prepare_markov_cache(self, spec, target_model) -> None:
+        from .publication import prepare
+
+        prepare(spec, target_model, self)
 
     def sample_sequential(self, speculator, num_reqs, head_hidden) -> bool:
         """The speculator asks the model for its own Markov sampling first."""
@@ -320,6 +327,47 @@ def _prepared_embedding(backbone, tp):
         return None
 
 
+_REPL_EMBED: dict = {}
+
+
+def replicated_embed(comm, embed, input_ids, first_norm):
+    """TP32-NONLAYER prototype (K31_DRF_REPL_EMB=1; K31_DRF_REPL_EMB_RT=0 is the
+    runtime off switch, read per call): the draft embedding from a full replicated
+    copy of the vocab-parallel table (built once, eagerly, by an all-gather over the
+    drafter TP group): local row gather + the first RMSNorm, no all-reduce. The
+    all-reduce it replaces sums one owner row with zeros (exact), so the residual is
+    bit-identical; the norm is vLLM's RMSNorm (reduction order only). Returns
+    (hidden, residual) or None (the ArNorm path)."""
+    import os
+
+    if (
+        os.environ.get("K31_DRF_REPL_EMB") != "1"
+        or os.environ.get("K31_DRF_REPL_EMB_RT", "1") == "0"
+    ):
+        return None
+    shard = embed.weight
+    full = _REPL_EMBED.get(id(shard))
+    if full is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        if embed.start != comm.rank * shard.shape[0]:
+            _REPL_EMBED[id(shard)] = False
+            return None
+        full = torch.empty(
+            (shard.shape[0] * comm.tp, shard.shape[1]),
+            dtype=shard.dtype,
+            device=shard.device,
+        )
+        torch.distributed.all_gather_into_tensor(
+            full, shard.contiguous(), group=comm.group
+        )
+        _REPL_EMBED[id(shard)] = full
+    if full is False:
+        return None
+    residual = full.index_select(0, input_ids.reshape(-1))
+    return first_norm(residual), residual
+
+
 # Rows up to which the embedding's all-reduce + first RMSNorm run fused (ArNorm,
 # ~8.4 us at 16 rows) instead of the stock lookup + all-reduce + RMSNorm (~14 us);
 # above it the fused one-shot trails (13.7 us at 48 rows).
@@ -348,11 +396,26 @@ def forward(backbone, comm, dcp, embed, input_ids, positions, inputs_embeds):
 
     site = [1]  # the embedding's ArNorm takes parity 0
 
+    # DRAFT32 bench knob (read per forward, i.e. per capture): ArNorm at the
+    # layer sites up to this many rows.
+    # Read through K31_AB (hybrid_drafter, same-boot arms; note "drf_arrows").
+    from vllm.v1.worker.gpu import k31_ab
+
+    layer_ar_rows = int(k31_ab.env("K31_DRF_LAYER_AR_ROWS", str(LAYER_AR_ROWS)) or 0)
+
+    two_shot = k31_ab.env("K31_DRF_AR2", "0") == "1"
+
     def reduce(x, residual, norm):
-        if rows <= LAYER_AR_ROWS:
+        if two_shot:
+            out = comm.ar_norm2(x, residual, norm, site[0] % 2)
+            site[0] += 1
+            if out is not None:
+                return out
+        if rows <= layer_ar_rows:
             out = comm.ar_norm(x, residual, norm, site[0] % 2)
             site[0] += 1
             if out is not None:
+                k31_ab.note("drf_arrows")
                 return out
         return fused_allreduce_rms_norm(x, residual, norm)
 
@@ -368,10 +431,12 @@ def forward(backbone, comm, dcp, embed, input_ids, positions, inputs_embeds):
             dtype=embed.weight.dtype,
             device=input_ids.device,
         )
-        embed.kernels[input_ids.dtype](
-            input_ids, embed.weight, partial, embed.start, embed.vocab
-        )
-        out = comm.ar_norm(partial, None, first_norm, 0)
+        out = replicated_embed(comm, embed, input_ids, first_norm)
+        if out is None:
+            embed.kernels[input_ids.dtype](
+                input_ids, embed.weight, partial, embed.start, embed.vocab
+            )
+            out = comm.ar_norm(partial, None, first_norm, 0)
         assert out is not None, (tuple(partial.shape), partial.dtype)  # BF16 checked
         hidden, residual = out
     else:

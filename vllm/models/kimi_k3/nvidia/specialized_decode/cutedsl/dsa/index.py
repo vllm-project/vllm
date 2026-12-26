@@ -5,7 +5,8 @@
 - the indexer query [32, 128] (the BF16 wq_b projection of the normalized q_c) in FP8
   with one power-of-two scale per head, the scale folded into the head weights
   wv * scale / sqrt(32 * 128) as indexer_q_quant_fold_weights computes them, in the
-  BF16 SM100's MQA logits take (mqa_logits_mx_inputs);
+  output's dtype: BF16 as SM100's BF16 MQA logits take (mqa_logits_mx_inputs), or
+  FP32 for FP32 indexer logits;
 - the shared indexer key: LayerNorm (FP32) of the wk projection, BF16, then FP8 with
   a power-of-two scale into the indexer cache, as indexer_k_norm_quant_insert writes
   it: per block, the FP8 keys of its tokens, then their scales: FP32, or (`mx`: the
@@ -148,13 +149,16 @@ class DsaIndex:
     """`key`/`weight`: column offsets of the wk and wv projections in the packed
     projection row; `mx`: key scales as packed UE8M0 (MX) bytes."""
 
-    def __init__(self, key: int, weight: int, mx: bool = False):
+    def __init__(self, key: int, weight: int, mx: bool = False, *, parallel=False):
+        self.parallel = parallel
+        self.threads = 544 if parallel else 256
+        self.rounds = 1 if parallel else 2
         self.key, self.weight, self.mx = key, weight, mx
 
     @cute.jit
     def __call__(self, *args):
         batch = args[1].shape[0]
-        launch(self.kernel, args, (batch, 1, 1), 256)
+        launch(self.kernel, args, (batch, 1, 1), self.threads)
 
     @cute.kernel
     def kernel(self, args):
@@ -165,25 +169,38 @@ class DsaIndex:
         half, column = lane // 16, (lane % 16) * 8
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
-        if cutlass.const_expr(is_fp4_cache(cache)):
-            row = at(q_out, token, 0, 0)
-            for p in cutlass.range_constexpr(2):
-                head = p * 16 + warp * 2 + half
-                values = load_bf16x8(at(iq, token, head * DIM + column), mutable=True)
-                quantize_fp4_query(values, 8, row, head, lane % 16, lane)
-                if lane % 16 == 0:
-                    wv = Float32(projected[token, self.weight + head])
-                    w_out[token, head] = BFloat16(wv * Float32(FP4_WEIGHT))
+        # Sixteen FP8 query warps and a separate insertion warp per token.
+        if cutlass.const_expr(self.parallel):
+            if warp < 16:
+                self.fp8_query(projected, iq, q_out, w_out, token, warp, lane)
+            else:
+                key_row = token
+                key = projected, self.key, norm_w, norm_b, cache, slots, key_row, eps
+                insert_key(*key, self.mx, lane)
         else:
-            self.fp8_query(projected, iq, q_out, w_out, token, warp, lane)
-        if warp == 0:
-            key = projected, self.key, norm_w, norm_b, cache, slots, token, eps
-            insert_key(*key, self.mx, lane)
+            if cutlass.const_expr(is_fp4_cache(cache)):
+                row = at(q_out, token, 0, 0)
+                for p in cutlass.range_constexpr(2):
+                    head = p * 16 + warp * 2 + half
+                    values = load_bf16x8(
+                        at(iq, token, head * DIM + column), mutable=True
+                    )
+                    quantize_fp4_query(values, 8, row, head, lane % 16, lane)
+                    if lane % 16 == 0:
+                        wv = Float32(projected[token, self.weight + head])
+                        w_out[token, head] = w_out.element_type(
+                            wv * Float32(FP4_WEIGHT)
+                        )
+            else:
+                self.fp8_query(projected, iq, q_out, w_out, token, warp, lane)
+            if warp == 0:
+                key = projected, self.key, norm_w, norm_b, cache, slots, token, eps
+                insert_key(*key, self.mx, lane)
 
     @cute.jit
     def fp8_query(self, projected, iq, q_out, w_out, token, warp, lane):
         half, column = lane // 16, (lane % 16) * 8
-        for p in cutlass.range_constexpr(2):
+        for p in cutlass.range_constexpr(self.rounds):
             head = p * 16 + warp * 2 + half
             values = load_bf16x8(at(iq, token, head * DIM + column), mutable=True)
             amax = Float32(1e-10)
@@ -200,7 +217,7 @@ class DsaIndex:
             if lane % 16 == 0:
                 wv = Float32(projected[token, self.weight + head])
                 fold = (wv * scale) * Float32((HEADS * DIM) ** -0.5)
-                w_out[token, head] = BFloat16(fold)
+                w_out[token, head] = w_out.element_type(fold)
 
 
 @cute.jit

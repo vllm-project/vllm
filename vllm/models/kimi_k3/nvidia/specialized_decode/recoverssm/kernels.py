@@ -13,6 +13,8 @@ from vllm.models.kimi_k3.nvidia.ops.recoverssm import _kda_recurrent_step
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+from . import staged_verify
+
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
 
@@ -335,6 +337,46 @@ def kda_recoverssm_verify(
     block_k = triton.next_power_of_2(key_dim)
     block_v = min(triton.next_power_of_2(value_dim), 32)
     grid = (triton.cdiv(value_dim, block_v), batch, num_heads)
+    if batch in (100, 112, 128, 148, 210, 228) and spec_query_len == 6:
+        prepared = staged_verify.prepare(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            dt_bias,
+            lower_bound,
+            checkpoint_state,
+            correction_cache,
+            kg_cache,
+            out,
+            query_start_loc,
+            state_indices,
+            record_indices,
+        )
+        if prepared is not None:
+            # One warp per eight values. A full CTA handles one 32-value
+            # tile in a single head, with four tiles for each 128-wide head.
+            assert record_indices is not None
+            staged_verify.verify_kernel[(4, 12, batch)](
+                v,
+                checkpoint_state,
+                correction_cache,
+                out,
+                query_start_loc,
+                state_indices,
+                record_indices,
+                prepared,
+                checkpoint_state.stride(0),
+                state_indices.stride(0),
+                v.stride(1),
+                out.stride(1),
+                num_warps=4,
+                num_stages=2,
+                enable_fp_fusion=False,
+            )
+            return out
     _kda_recoverssm_verify_kernel[grid](
         q,
         k,
@@ -382,3 +424,42 @@ def kda_recoverssm_verify(
         num_stages=2,
     )
     return out
+
+@triton.jit
+def _defer_sparse_kernel(
+    state_indices_ptr,
+    commit_lens_ptr,
+    record_rows_ptr,
+    pending_ptr,
+    eager_ptr,
+    null_block_id,
+    stride_state_indices,
+    final_ptr,
+    boundary_ptr,
+    recovery_ptr,
+    packed_ptr,
+):
+    """Same pending writes as _defer_commit_kernel, plus a dense plan.
+
+    Include a slot for every host candidate, even if it is null or rejected.
+    Do not remove candidates based on GPU state or change replay timing.
+    """
+    row = tl.program_id(0)
+    record = tl.load(record_rows_ptr + row)
+    source = tl.load(state_indices_ptr + row * stride_state_indices)
+    count = tl.load(commit_lens_ptr + row)
+    target = tl.load(eager_ptr + row) - 1
+    if target >= 0:
+        tl.store(packed_ptr + target, source)
+        tl.store(packed_ptr + 16 + target, count)
+        tl.store(packed_ptr + 32 + target, tl.load(final_ptr + row))
+        tl.store(packed_ptr + 48 + target, tl.load(boundary_ptr + row))
+        tl.store(packed_ptr + 64 + target, tl.load(recovery_ptr + row))
+        tl.store(packed_ptr + 80 + target, record)
+    if (record < 0) | (source <= null_block_id):
+        return
+    if target >= 0:
+        tl.store(pending_ptr + record, 0)
+    else:
+        tl.store(pending_ptr + record, count)
+        tl.store(commit_lens_ptr + row, 0)

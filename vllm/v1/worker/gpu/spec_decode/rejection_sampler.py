@@ -204,6 +204,92 @@ class RejectionSampler:
         elif rejection_sample_method == "fly":
             assert spec_config.fly_window_size is not None
             self.fly_window_size = spec_config.fly_window_size
+        # K31_ACCEPT_SWITCH (vllm/v1/engine/k31_accept_switch.py): the boot verifier,
+        # restored by set_accept_mode("synthetic") without rates / ("real").
+        self._boot_method = rejection_sample_method
+        self._boot_rates = self.synthetic_conditional_rates
+        self._boot_fly_window_size = self.fly_window_size
+        self.accept_mode = (
+            "synthetic" if rejection_sample_method == "synthetic" else "real"
+        )
+        self.real_method = (
+            rejection_sample_method
+            if rejection_sample_method in ("standard", "block")
+            else None
+        )
+
+    def set_accept_mode(
+        self,
+        mode: str,
+        rates: list[float] | None = None,
+        real_method: str | None = None,
+    ) -> dict:
+        """K31_ACCEPT_SWITCH: flip verification between forced (synthetic)
+        acceptance and real verification without a restart.
+
+        Only the per-call inputs of rejection_sample change (the rates tensor
+        and the block-verification flag), so the next eager verify launches the
+        other kernel variant. Callers flip between steps on an idle engine and
+        drop every captured graph that contains this sampler (K31_DRS).
+        mode "synthetic": `rates` are unconditional per-position rates (None =
+        the boot rates). mode "real": `real_method` is "standard" or "block"
+        (None = the boot method, if the server booted with real verification).
+        """
+        if self._boot_method == "fly":
+            raise ValueError("accept switch: refused on a FLy (lossy) verifier")
+        if mode == "synthetic":
+            if self.watermark_key is not None:
+                raise ValueError("accept switch: synthetic refused with watermarking")
+            if rates is None:
+                if self._boot_rates is None:
+                    raise ValueError(
+                        "accept switch: synthetic needs an AL (booted without one)"
+                    )
+                cond = self._boot_rates
+            else:
+                if len(rates) != self.num_speculative_steps:
+                    raise ValueError(
+                        f"accept switch: {len(rates)} rates for "
+                        f"{self.num_speculative_steps} draft tokens"
+                    )
+                cond = torch.tensor(
+                    unconditional_to_conditional_rates(list(rates)),
+                    dtype=torch.float32,
+                    device=self.sampler.sampling_states.temperature.gpu.device,
+                )
+            self.synthetic_conditional_rates = cond
+            self.use_block_verification = False
+            # The FLy cost overlay only rides on the synthetic boot (it never
+            # defers there); never enable it on a flip.
+            self.fly_window_size = (
+                self._boot_fly_window_size if self._boot_method == "synthetic" else 0
+            )
+        elif mode == "real":
+            method = real_method or self.real_method
+            if method not in ("standard", "block"):
+                raise ValueError(
+                    "accept switch: real needs a method (standard|block); "
+                    f"boot method {self._boot_method!r}"
+                )
+            self.synthetic_conditional_rates = None
+            self.use_block_verification = method == "block"
+            # FLy is lossy: real verification never carries the overlay.
+            self.fly_window_size = 0
+            self.real_method = method
+        else:
+            raise ValueError(f"accept switch: unknown mode {mode!r}")
+        self.accept_mode = mode
+        rates_now = (
+            None
+            if self.synthetic_conditional_rates is None
+            else [round(float(x), 6) for x in self.synthetic_conditional_rates.tolist()]
+        )
+        return {
+            "mode": mode,
+            "conditional_rates": rates_now,
+            "block": self.use_block_verification,
+            "fly_window_size": self.fly_window_size,
+        }
 
     def _get_logprobs_tensors(
         self,
@@ -472,6 +558,8 @@ class RejectionSampler:
         input_batch: InputBatch,
         draft_logits: DraftLogitsCache | None = None,
         num_drafts: torch.Tensor | None = None,
+        *,
+        count_bank: torch.Tensor | None = None,
     ) -> SamplerOutput:
         """`num_drafts`: per request state, the drafts its drafter made, if it
         can stop before filling every draft slot. Verification treats the slots
@@ -490,6 +578,13 @@ class RejectionSampler:
             num_drafts,
         )
 
+        from vllm.v1.worker.gpu import drs as _drs
+
+        if _drs.DUMP is not None:  # K31_DRS_DUMP diagnostic (default off)
+            _drs.DUMP.put("raw_logits", logits, True)
+            _drs.DUMP.put("input_ids", input_batch.input_ids)
+            _drs.DUMP.put("positions", input_batch.positions)
+            _drs.DUMP.put("logits_indices", input_batch.logits_indices)
         logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
         chunk_logit_limit = get_max_chunk_logits(logits.shape[1])
         (
@@ -507,15 +602,23 @@ class RejectionSampler:
             logprobs_dims,
         )
 
+        counts = (
+            count_bank.new_empty((2, input_batch.num_reqs))
+            if count_bank is not None
+            else None
+        )
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             num_sampled,
             input_batch.seq_lens,
             input_batch.cu_num_logits,
             input_batch.idx_mapping,
             self.sampler.req_states.prefill_len.gpu,
+            count_bank,
+            counts,
         )
 
         return SamplerOutput(
+            draft_counts=counts,
             sampled_token_ids=sampled,
             logprobs_tensors=logprobs_tensors,
             num_nans=num_nans,

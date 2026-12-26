@@ -1007,10 +1007,19 @@ class DFlashQwen3Model(nn.Module):
         if v_scale is not None:
             all_v.mul_(v_scale)
 
-        # --- Per-layer cache insert ---
-        all_k_final = all_k_normed.view(L, num_ctx, nkv, hd)
+        self._store_context_kv(
+            all_k_normed.view(L, num_ctx, nkv, hd), all_v, context_slot_mapping
+        )
+
+    def _store_context_kv(
+        self,
+        all_k_final: torch.Tensor,
+        all_v: torch.Tensor,
+        context_slot_mapping: torch.Tensor | list[torch.Tensor | None],
+    ) -> None:
+        """Write each layer's context K/V (`[L, num_ctx, nkv, hd]`) to its cache."""
         per_layer = isinstance(context_slot_mapping, (list, tuple))
-        for i in range(L):
+        for i in range(self._num_attn_layers):
             slot_mapping = (
                 context_slot_mapping[i] if per_layer else context_slot_mapping
             )

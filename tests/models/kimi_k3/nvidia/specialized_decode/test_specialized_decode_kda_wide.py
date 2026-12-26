@@ -402,7 +402,11 @@ def test_stream_matches_wide_bitwise(
 )
 def test_policy_picks_core(monkeypatch, heads, requests, q, record, expected):
     """The per-batch policy (no compile): which core a step shape gets."""
-    picked = lambda specs, h, mode, bias, device, tokens=1, record=False, fused=False: (
+    # The policy without the hybrid decode's dispatch (its kernels: test_qin, test_qout
+    # and the KdaSplitOwned tests).
+    monkeypatch.setenv("K31_HYB_KDA_DISPATCH", "0")
+    monkeypatch.setenv("K31_HYB_KDA_FUSE", "0")
+    picked = lambda specs, h, mode, bias, device, tokens, record, fused, *_, **__: (
         type(
             prepared.core(specs, h, mode, bias, device, tokens, record, fused)
         ).__name__
@@ -467,6 +471,7 @@ def test_lean_prologue_bitwise(
     )  # fmt: skip
     if record:
         accepted.fill_(1)  # the commit rolled the window and the checkpoint
+    monkeypatch.setenv("K31_HYB_KDA_DISPATCH", "0")  # KdaSplit at every shape
     base = prepared.batch_table(prepared.SPEC_SCHEDULE[heads])[requests][:4]
     built, split = [], prepared.KdaSplit
 
@@ -526,7 +531,11 @@ def test_lean_prologue_bitwise(
 def test_lean_prologue_policy(monkeypatch, heads, requests, q, lean):
     """The installed policy (no compile): KdaSplit's lean prologue at TP16 verify
     steps of one request only; never at q = 1, whatever the schedule says."""
-    picked = lambda specs, h, mode, bias, device, tokens=1, record=False, fused=False: (
+    # The policy without the hybrid decode's dispatch (its kernels: test_qin, test_qout
+    # and the KdaSplitOwned tests).
+    monkeypatch.setenv("K31_HYB_KDA_DISPATCH", "0")
+    monkeypatch.setenv("K31_HYB_KDA_FUSE", "0")
+    picked = lambda specs, h, mode, bias, device, tokens, record, fused, *_, **__: (
         prepared.core(specs, h, mode, bias, device, tokens, record, fused)
     )
     monkeypatch.setattr(prepared, "executable", picked)

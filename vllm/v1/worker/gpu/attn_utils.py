@@ -34,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheViews,
     MambaSpec,
 )
+from vllm.v1.worker.gpu.input_batch import np1_current
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.utils import (
@@ -475,6 +476,12 @@ def bind_kv_caches(
         {name: cache for name, cache in kv_caches.items() if name in forward_context},
         attn_groups,
     )
+    # VLLM_K31_SWA_RING: drafter SWA layers attend over their decode-local rings;
+    # the returned pool views (connectors, staging copies) stay unchanged.
+    from vllm.v1.worker.gpu import k31_swa_ring
+
+    if k31_swa_ring.ACTIVE is not None:
+        k31_swa_ring.ACTIVE.override_bindings(bindable_caches)
     bind_kv_cache_to_layers(bindable_caches, forward_context)
     return kv_caches
 
@@ -488,6 +495,22 @@ def build_slot_mappings_by_layer(
         for layer_name in kv_cache_group.layer_names:
             slot_mappings_by_layer[layer_name] = slot_mapping
     return slot_mappings_by_layer
+
+
+def _share_num_computed_enabled() -> bool:
+    """K31_HP_NC (default 1 = on): the KV cache groups of one build share the
+    device `seq_lens - query_lens` (CommonAttentionMetadata's num_computed_tokens
+    cache): every group's seq_lens and query_start_loc are the same tensors, so
+    each group's own computation gives the same values."""
+    import os
+
+    try:
+        return int(os.environ.get("K31_HP_NC", "1") or 0) > 0
+    except ValueError:
+        return False
+
+
+_SHARE_NUM_COMPUTED = _share_num_computed_enabled()
 
 
 def build_attn_metadata(
@@ -535,6 +558,16 @@ def build_attn_metadata(
 
     attn_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None
+    # The first group's num_computed_tokens, shared (K31_HP_NC).
+    num_computed_tokens: torch.Tensor | None = None
+    # K31_NP1 wrote this step's num_computed_tokens (seq_lens - query_lens).
+    np1 = np1_current()
+    np1_ncomp = np1 is not None and np1.claim(
+        ("ncomp",),
+        (num_reqs, seq_lens.data_ptr(), query_start_loc_gpu.data_ptr()),
+    )
+    if np1_ncomp:
+        num_computed_tokens = np1.tensors["ncomp"]
     # Mamba groups with the same spec and builder differ only in their state
     # indices (when no detached prefill checkpoints are attached), so later
     # groups re-gather those from the first group's metadata. Also at capture,
@@ -591,6 +624,8 @@ def build_attn_metadata(
             _token_to_req_indices_cache=token_to_req_indices,
             **common_attn_metadata_extra_kwargs,
         )
+        if (_SHARE_NUM_COMPUTED or np1_ncomp) and num_computed_tokens is not None:
+            common_attn_metadata._num_computed_tokens_cache = num_computed_tokens
 
         for attn_group in groups:
             attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
@@ -626,4 +661,12 @@ def build_attn_metadata(
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
         token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
+        if _SHARE_NUM_COMPUTED:
+            num_computed_tokens = common_attn_metadata._num_computed_tokens_cache
+        if (
+            np1 is not None
+            and not np1_ncomp
+            and common_attn_metadata._num_computed_tokens_cache is not None
+        ):
+            np1.observe(("ncomp",), common_attn_metadata._num_computed_tokens_cache)
     return attn_metadata

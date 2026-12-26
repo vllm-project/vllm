@@ -14,7 +14,8 @@ K quarter (384 columns) in shared memory, bulk-loaded before the PDL wait. After
 - the partial [B, 128] sums go (one bulk copy per owner) to the CTA owning each
   row (a quarter of the rows each), which adds the four in order, rounds to BF16
   (the projection's output) and quantizes the head as DsaIndex does: FP8 with a
-  power-of-two scale, folded into the BF16 head weight;
+  power-of-two scale, folded into the head weight (the output's dtype: BF16, or
+  FP32 for FP32 indexer logits);
 - CTA head * 4 + part (< B) also inserts that row's indexer key (DsaIndex's code)."""
 
 import cutlass
@@ -65,7 +66,18 @@ class IndexFront:
     """`batch` rows; `key`/`weight`: the wk and wv column offsets in the
     packed projection row; `mx`: key scales as packed UE8M0 (MX) bytes."""
 
-    def __init__(self, batch: int, key: int, weight: int, mx: bool = False):
+    def __init__(
+        self,
+        batch: int,
+        key: int,
+        weight: int,
+        mx: bool = False,
+        *,
+        early_key=False,
+        warp_norm=False,
+    ):
+        self.early_key = early_key
+        self.warp_norm = warp_norm
         self.batch, self.key, self.weight, self.mx = batch, key, weight, mx
         self.mt = -(-batch // 16)  # M16 tiles
         self.rows = 16 * self.mt
@@ -117,6 +129,10 @@ class IndexFront:
         for c in range(tid, (RP - B) * CHUNKS, 256):  # the M tile's padding rows
             b, j = B + c // CHUNKS, c % CHUNKS
             store_shared_words(x.iterator + b * KS + j * 8, (Uint32(0),) * 4)
+        if cutlass.const_expr(self.warp_norm):
+            # Only lanes 0–15 consume the second vector. Keep all loads in bounds.
+            gamma0 = load_bf16x8(w_qa.iterator + k0 + lane * 8)
+            gamma1 = load_bf16x8(w_qa.iterator + k0 + (32 + (lane % 16)) * 8)
         wait(bar_x)
         cute.arch.cluster_wait()  # the peers' barriers are initialized
         # Each row's sum of squares of this quarter, one row per warp, to every CTA.
@@ -135,23 +151,45 @@ class IndexFront:
                     destination, float_bits(total), bar_ss, lane
                 )
         wait(bar_ss)
-        if tid < B:
-            total = ((ss[0, tid] + ss[1, tid]) + ss[2, tid]) + ss[3, tid]
-            rrs[tid] = query_norm_rsqrt(total, eps)
-        cute.arch.sync_threads()
-        for c in range(tid, B * CHUNKS, 256):  # the RMSNorm in place
-            b, j = c // CHUNKS, c % CHUNKS
-            rr = rrs[b]
-            gamma = load_bf16x8(w_qa.iterator + k0 + j * 8)
-            source = x.iterator + b * KS + j * 8
-            values: list = []
-            for word in smem_words(source):
-                values += list(unpack_bf16(word))
-            words = [
-                bf16x2(values[i] * rr * gamma[i], values[i + 1] * rr * gamma[i + 1])
-                for i in range(0, 8, 2)
-            ]
-            store_shared_words(source, tuple(words))
+        if cutlass.const_expr(self.warp_norm):
+            # This warp owns the same rows it read for the partial sum.
+            for b in range(warp, B, 8):
+                total = ((ss[0, b] + ss[1, b]) + ss[2, b]) + ss[3, b]
+                rr = query_norm_rsqrt(total, eps)
+                for h in cutlass.range_constexpr(2):
+                    j = lane + h * 32
+                    if j < CHUNKS:
+                        gamma = gamma0 if cutlass.const_expr(h == 0) else gamma1
+                        source = x.iterator + b * KS + j * 8
+                        row_values: list = []
+                        for word in smem_words(source):
+                            row_values += list(unpack_bf16(word))
+                        words = [
+                            bf16x2(
+                                row_values[i] * rr * gamma[i],
+                                row_values[i + 1] * rr * gamma[i + 1],
+                            )
+                            for i in range(0, 8, 2)
+                        ]
+                        store_shared_words(source, tuple(words))
+        else:
+            if tid < B:
+                total = ((ss[0, tid] + ss[1, tid]) + ss[2, tid]) + ss[3, tid]
+                rrs[tid] = query_norm_rsqrt(total, eps)
+            cute.arch.sync_threads()
+            for c in range(tid, B * CHUNKS, 256):  # the RMSNorm in place
+                b, j = c // CHUNKS, c % CHUNKS
+                rr = rrs[b]
+                gamma = load_bf16x8(w_qa.iterator + k0 + j * 8)
+                source = x.iterator + b * KS + j * 8
+                values: list = []
+                for word in smem_words(source):
+                    values += list(unpack_bf16(word))
+                words = [
+                    bf16x2(values[i] * rr * gamma[i], values[i + 1] * rr * gamma[i + 1])
+                    for i in range(0, 8, 2)
+                ]
+                store_shared_words(source, tuple(words))
         wait(bar_w)
         cute.arch.sync_threads()
         # [RP, 384] x [384, 16] per warp. The lanes' K fragments are 8 contiguous
@@ -199,6 +237,13 @@ class IndexFront:
                         r,
                         size=rows * 512,
                     )
+        # Warp 0 issued the cluster copies. Warp 7 can insert the independent
+        # index key while partial sums arrive, before reducing its own rows.
+        if cutlass.const_expr(self.early_key):
+            token = head * CLUSTER + part
+            if (warp == 7) & (token < B):
+                key = projected, self.key, norm_w, norm_b, cache, slots, token, key_eps
+                insert_key(*key, self.mx, lane)
         wait(bar_red)
         cute.arch.cluster_arrive_relaxed()  # the copies into this CTA have landed
         # The owned rows: one per warp, 4 columns per lane (the head's 128).
@@ -222,13 +267,14 @@ class IndexFront:
                 quantize_fp4_query(values, 4, at(q_out, b, 0, 0), head, lane, lane)
                 if lane == 0:
                     wv = Float32(projected[b, self.weight + head])
-                    w_out[b, head] = BFloat16(wv * Float32(FP4_WEIGHT))
+                    w_out[b, head] = w_out.element_type(wv * Float32(FP4_WEIGHT))
             else:
                 self.fp8_head(values, projected, q_out, w_out, b, head, lane)
-        token = head * CLUSTER + part
-        if (warp == 0) & (token < B):
-            key = projected, self.key, norm_w, norm_b, cache, slots, token, key_eps
-            insert_key(*key, self.mx, lane)
+        if cutlass.const_expr(not self.early_key):
+            token = head * CLUSTER + part
+            if (warp == 0) & (token < B):
+                key = projected, self.key, norm_w, norm_b, cache, slots, token, key_eps
+                insert_key(*key, self.mx, lane)
         cute.arch.cluster_wait()  # no CTA exits while a peer may read or write it
 
     @cute.jit
@@ -247,4 +293,4 @@ class IndexFront:
         if lane == 0:
             wv = Float32(projected[b, self.weight + head])
             fold = (wv * scale) * Float32((HEADS * DIM) ** -0.5)
-            w_out[b, head] = BFloat16(fold)
+            w_out[b, head] = w_out.element_type(fold)

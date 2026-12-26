@@ -98,6 +98,10 @@ class DSparkSpeculator(DFlashSpeculator):
         ):
             self._try_enable_sharded_sequential_sampling()
 
+        prepare = getattr(self.model, "prepare_markov_cache", None)
+        if prepare is not None:
+            prepare(self, target_model)
+
         self._fuse_markov_bias = (
             self.draft_logits is not None
             and self._d2t_scatter_index is None
@@ -521,6 +525,7 @@ class DSparkSpeculator(DFlashSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
+        self.mark_inputs_read()
         if self._sharded_sequential_comm is None:
             self._sample_sequential(num_reqs, head_hidden)
         elif not self._model_sample_sequential(num_reqs, head_hidden):

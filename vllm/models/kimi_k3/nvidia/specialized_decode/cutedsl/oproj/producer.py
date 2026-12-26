@@ -19,6 +19,7 @@ from cutlass import Constexpr, Float32, Int64, Uint8, Uint32, Uint64
 from ..common.primitives import (
     add_rn,
     alloc,
+    asm,
     at,
     bits_float,
     copy_g2s,
@@ -44,6 +45,11 @@ from ..common.primitives import (
 from ..common.twoshot import push
 
 
+@asm()
+def activation_rendezvous(index):
+    return "barrier.sync $0, 64;", "r,~{memory}", (index,)
+
+
 def pack8(values, policy="plain"):
     """Four BF16x2 words of `values[0:8]`."""
     return tuple(
@@ -60,7 +66,10 @@ def tree_reduce(values, op):
 
 
 class OprojProducer:
-    def __init__(self, k, *, staged_blocks, rows=1, group_tiles=0, twoshot=False):
+    def __init__(
+        self, k, *, staged_blocks, rows=1, group_tiles=0, twoshot=False, paired=False
+    ):
+        self.paired = paired
         self.k, self.staged, self.rows = k, staged_blocks, rows
         self.twoshot = twoshot
         self.parts = 4 * rows
@@ -69,7 +78,9 @@ class OprojProducer:
         self.group_tiles = group_tiles
         # Single pass: TP8 copies the batch to shared memory, TP16 loads registers.
         self.shared_x = self.staged > 0 and not group_tiles
-        self.register_x = k == 768 and not group_tiles
+        # TP16 (k 768) and TP32 (k 384, k31-gb300 TP32-D): x in registers. Before,
+        # k == 768 only: TP32 read x from a 1-word shared buffer (out-of-range address).
+        self.register_x = not self.shared_x and not group_tiles
         self.x_stride = k // 8 + 4
         self.chains = max(1, 4 // (rows * max(1, group_tiles)))
 
@@ -135,6 +146,30 @@ class OprojProducer:
             else:
                 if chunk < count * chunks:  # noqa: SIM102
                     copy_g2s(dst, at(x, first + token, col * 8))
+        cute.arch.cp_async_commit_group()
+
+    @cute.jit
+    def stage_paired(self, x, xs):
+        """Warps i and i + 8 stage just their shared 192-channel K slice."""
+        tid, _, _ = cute.arch.thread_idx()
+        assert self.k == 1536 and self.parts == 8 and self.group_tiles == 2
+        assert x.shape[0] == 12
+        rank = (tid >> 5) & 7
+        sublane = (tid & 31) + (tid >> 8) * 32
+        # First 16 vectors per row in three passes, then the other eight
+        # in two passes. The last four rows only need the first warp.
+        for i in cutlass.range_constexpr(3):
+            token = (sublane >> 4) + i * 4
+            col = rank * 24 + (sublane & 15)
+            copy_g2s(
+                xs.iterator + (token * self.x_stride + col) * 4, at(x, token, col * 8)
+            )
+        token = sublane >> 3
+        col = rank * 24 + 16 + (sublane & 7)
+        copy_g2s(xs.iterator + (token * self.x_stride + col) * 4, at(x, token, col * 8))
+        if sublane < 32:
+            dst = xs.iterator + ((token + 8) * self.x_stride + col) * 4
+            copy_g2s(dst, at(x, token + 8, col * 8))
         cute.arch.cp_async_commit_group()
 
     def x_words(self, xs, row, kofs, j):
@@ -253,7 +288,10 @@ class OprojProducer:
             cute.arch.griddepcontrol_launch_dependents()
         xr = cute.make_rmem_tensor((NT, self.kblocks, 4), Uint32)
         if cutlass.const_expr(self.group_tiles):
-            self.stage_x(x, xs, 0, 0)
+            if cutlass.const_expr(self.paired):
+                self.stage_paired(x, xs)
+            else:
+                self.stage_x(x, xs, 0, 0)
         if cutlass.const_expr(self.shared_x):
             for chunk in range(tid, M * (self.k // 8), 512):
                 token, col = chunk // (self.k // 8), chunk % (self.k // 8)
@@ -277,13 +315,18 @@ class OprojProducer:
             if cutlass.const_expr(self.group_tiles):
                 # x(g) and group g - 1's partials are visible: stage x(g + 1), publish.
                 cute.arch.cp_async_wait_group(0)
-                cute.arch.sync_threads()
+                if cutlass.const_expr(self.paired):
+                    activation_rendezvous(1 + (warp & 7))
+                else:
+                    cute.arch.sync_threads()
                 if cutlass.const_expr(g + 1 < NG):
                     self.stage_x(x, xs, (g + 1) * GT * 8, (g + 1) % 2)
                 if cutlass.const_expr(g > 0):
                     self.publish(args, red, cta, (g - 1) * GT * 8)
             acc = self.multiply(smem, wr, xr, g * GT * 8, g % 2, M)
-            if cutlass.const_expr(self.group_tiles):
+            # With one group no prior publication can still be reading red.
+            # Keep the final CTA barrier before reducing across all K parts.
+            if cutlass.const_expr(self.group_tiles and not self.paired):
                 cute.arch.sync_threads()
             self.store_partials(red, acc, min(GT, NT - g * GT))
         cute.arch.sync_threads()
@@ -308,9 +351,10 @@ class OprojUmma(OprojProducer):
     warp accumulates D [64, N] FP32 in TMEM with M=64 kind::f16 MMAs, and the loader
     warps round D to BF16 and publish it like `OprojProducer`."""
 
-    def __init__(self, k, *, twoshot=False, budget=184 * 1024):
+    def __init__(self, k, *, twoshot=False, budget=184 * 1024, prefetched=False):
         super().__init__(k, staged_blocks=0, twoshot=twoshot)
         self.blocks, self.budget = k // 64, budget
+        self.prefetched = prefetched
 
     def geometry(self, batches):
         """(N, ring stage bytes, stages, TMEM columns)."""
@@ -415,7 +459,11 @@ class OprojUmma(OprojProducer):
         tmem = tmem_slot[0]
         row0 = cta * 64
         if warp < 4:  # weights do not depend on the previous kernel
-            if cutlass.const_expr(stages < self.blocks) and tid < 64:
+            # The KDA side stream already requests the whole matrix for B3.
+            if (
+                cutlass.const_expr(not self.prefetched and stages < self.blocks)
+                and tid < 64
+            ):
                 rest = at(weight, row0 + tid, stages * 64)
                 prefetch_bytes(rest, (self.blocks - stages) * 128)
             for s in cutlass.range_constexpr(stages):

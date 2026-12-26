@@ -52,6 +52,7 @@ Rows of count 0 (padded rows; a rank owning none of a row's keys) write zeros an
 LSE -inf (pushed: only the LSE EMPTY_LSE)."""
 
 import math
+import os
 from functools import cache
 
 import cutlass
@@ -96,6 +97,7 @@ from ..mla.dcp import (
     TCS_PAIR_OWN,
     TCS_ROWS,
     TCS_WIDE_ROWS,
+    lse_release,
 )
 
 ROW = 576  # FP8 bytes per cache / query row (512 latent + 64 rope)
@@ -133,6 +135,11 @@ SPARSE_BULK = {16: "7-8:1", 8: "5-15:1"}
 # columns. Same results bit for bit. DCP16 at 7-8 rows: set by a one-GPU A/B of the
 # decode and a 16-rank decode-step A/B.
 SPARSE_PX = {16: "7-8:1"}
+# K31_TP32_DSA_TABLES=1 (k31-gb300 TP32PORT-B, default off): DCP32 7-8 rows take the
+# DCP16 entries (two-tile CTAs + bulk exchange in the P-exchange form, one wave) instead
+# of the one-tile two-wave default. Same results bit for bit (as at DCP16).
+if os.environ.get("K31_TP32_DSA_TABLES", "0") == "1":
+    SPARSE_TILES[32], SPARSE_BULK[32], SPARSE_PX[32] = "7-8:2", "7-8:1", "7-8:1"
 PX_VPITCH = COLS + 16  # another split's V columns of this CTA, per key
 LOG2_P_SCALE = math.log2(448.0)  # E4M3 P at 448 of the row max (FlashInfer's)
 LN2 = math.log(2.0)
@@ -241,6 +248,9 @@ class SparseDcpDecode:
         # Nothing above reads the inputs: the kernel before may launch this early.
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.push is not None):  # noqa: SIM102 (compile time)
+            if (split == 0) & (lane == 0):  # it pushes LSEs (merge)
+                lse_release()
         chunks16 = ROW // 16
         q_loads: cutlass.Constexpr = -(-CH * chunks16 // THREADS)
         q_words = []
@@ -460,7 +470,7 @@ class SparseDcpDecode:
                     q_row, q_chunk = i // chunks16, i % chunks16
                     sentinel = (Uint32(Q_SENT),) * 4
                     q_dst = at(query, b, tile * CH + q_row, 16 * q_chunk)
-                    store_words(q_dst, sentinel)
+                    store_relaxed(q_dst, sentinel)
         if cutlass.const_expr(self.bulk):
             cute.arch.cluster_wait()  # this CTA's ``staged`` is no longer read
 
@@ -628,6 +638,9 @@ class SparseDcpDecodePx(SparseDcpDecode):
         # Nothing above reads the inputs: the kernel before may launch this early.
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.push is not None):  # noqa: SIM102 (compile time)
+            if (split == 0) & (lane == 0):  # it pushes LSEs (merge)
+                lse_release()
         chunks16 = ROW // 16
         q_loads: cutlass.Constexpr = -(-CH * chunks16 // THREADS)
         q_words = []
@@ -876,7 +889,7 @@ class SparseDcpDecodePx(SparseDcpDecode):
             q_row, q_chunk = flat // chunks16, flat % chunks16
             sentinel = (Uint32(Q_SENT),) * 4
             q_dst = at(query, b, tile * self.cta_heads + q_row, 16 * q_chunk)
-            store_words(q_dst, sentinel)
+            store_relaxed(q_dst, sentinel)
 
 
 # ---- Tensor-core sparse decode (VLLM_KIMI_K3_LOW_LATENCY_DECODE)
@@ -1014,6 +1027,7 @@ class TcsDecode:
         assert push is None or push[1] <= 16
         self.batch, self.heads, self.padded, self.width = batch, heads, padded, width
         self.push, self.groups = push, groups
+        self.share_v = False
         # `carry`: from the second pass on, a CTA's P anchor (its exchanged maximum)
         # is the larger of its own maximum and the running maximum of the passes
         # before (the same value in every CTA of the row), as a running-max split
@@ -1039,7 +1053,9 @@ class TcsDecode:
         buf = alloc(smem, Uint8, TCS_SMEM, 1024)
         # k_full (loads), s_full (QK), p_local (this CTA's P written), p_src[j] (CTA
         # j's P block, maximum and sum in; j != g), o_full (PV)
-        bars = alloc(smem, cutlass.Uint64, 8, 8)
+        bars = alloc(
+            smem, cutlass.Uint64, 9 if cutlass.const_expr(self.share_v) else 8, 8
+        )
         tslot = alloc(smem, Uint32, 1)
         tid, _, _ = cute.arch.thread_idx()
         g, b, _ = cute.arch.block_idx()
@@ -1053,7 +1069,13 @@ class TcsDecode:
             for j in cutlass.range_constexpr(TCS_GROUP):
                 cute.arch.mbarrier_init(bar + 3 + j, 1)
             cute.arch.mbarrier_init(bar + 7, 1)
+            if cutlass.const_expr(self.share_v):
+                cute.arch.mbarrier_init(bar + 8, 1)
             cute.arch.mbarrier_init_fence()
+            if cutlass.const_expr(self.share_v):
+                # Single-pass rows only. The last PV and the existing final cluster
+                # rendezvous guarantee all V reads have retired before CTA exit.
+                cute.arch.mbarrier_arrive_and_expect_tx(bar + 8, 3 * TCS_REGION)
             p_bytes: cutlass.Constexpr = self.heads * (128 + 8)
             for j in cutlass.range_constexpr(TCS_GROUP):
                 if j != g:
@@ -1080,6 +1102,9 @@ class TcsDecode:
         # Nothing above reads the inputs: the kernel before may launch this early.
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.push is not None):  # noqa: SIM102 (compile time)
+            if (g == 0) & (tid < self.heads):  # it pushes LSEs (epilogue)
+                lse_release()
         if warp < 8:  # the flat rows of the first pass, alongside the count
             self.load_rows(ba, args[2], b, 0, tid)
         n = valid_in[b]
@@ -1110,7 +1135,7 @@ class TcsDecode:
             flat = g * part + i
             q_row, q_chunk = flat // (ROW // 16), flat % (ROW // 16)
             sentinel = (Uint32(Q_SENT),) * 4
-            store_words(at(query, b, q_row, 16 * q_chunk), sentinel)
+            store_relaxed(at(query, b, q_row, 16 * q_chunk), sentinel)
 
     @cute.jit
     def issue(self, tmem, ba, bar, n, passes, g, leader):
@@ -1150,6 +1175,9 @@ class TcsDecode:
                     wait(bar + 2, p % 2, scope="cta")
                     v_at = ba + TCS_K + g * TCS_REGION
                 else:
+                    if cutlass.const_expr(self.share_v and d == 1):  # noqa: SIM102 - static DSL branch
+                        if passes == 1:
+                            wait(bar + 8, 0)
                     wait(bar + 3 + j, p % 2)
                     v_at = ba + TCS_V + (j - Int32(j > g)) * TCS_REGION
                 fence_tmem()
@@ -1195,13 +1223,28 @@ class TcsDecode:
                         dst = tcs_key_address(ba + TCS_Q, h, 32 + lane)
                         copy_g2s(dst, src + 512 + lane * 16)
             named_barrier(1, 256)  # the pass's row indices
-            self.gather(ba, kv_base, cnt, g, warp, lane)
+            self.gather(ba, kv_base, cnt, g, warp, lane, passes)
             tcs_cp_commit_wait()
             cute.arch.fence_proxy("async.shared", space="cta")
             fence_tmem(before=True)  # the last fold's TMEM loads precede this QK
             cute.arch.mbarrier_arrive(bar)
             if p == 0:
                 cute.arch.cluster_wait()  # every peer's barriers are armed
+            if cutlass.const_expr(self.share_v):  # noqa: SIM102 - static DSL branch
+                if passes == 1:
+                    # Cross-warp K load completion before the three outgoing copies.
+                    named_barrier(1, 256)
+                    if (warp < 3) & (lane < 3):
+                        peer = warp + Int32(warp >= g)
+                        dst = ba + TCS_V + (g - Int32(g > peer)) * TCS_REGION
+                        src = ba + TCS_K + peer * TCS_REGION
+                        copy_s2cluster(
+                            dst + lane * 4096,
+                            src + lane * 4096,
+                            bar + 8,
+                            peer,
+                            size=4096,
+                        )
             top, total = self.softmax(
                 args, ba, bar, lane_tmem, p, passes, cnt, g, m_run
             )
@@ -1225,7 +1268,7 @@ class TcsDecode:
                 store_shared_words(ba + TCS_RW + 4 * k, (Uint32(row),))
 
     @cute.jit
-    def gather(self, ba, kv_base, cnt, g, warp, lane):
+    def gather(self, ba, kv_base, cnt, g, warp, lane, passes):
         """cp.async of this pass: the CTA's own key rows (warp w: keys w, w + 8, ..),
         then the other CTAs' keys' 128-byte V blocks of this CTA's columns (4 keys
         per warp instruction); V rows past a count up to its 32-key step zeroed."""
@@ -1242,9 +1285,18 @@ class TcsDecode:
                 if lane < 4:
                     dst = tcs_key_address(ba + TCS_K, i, 32 + lane)
                     copy_g2s(dst, src + 512 + lane * 16)
-            elif (i < span) & (lane // 8 == g):
+            elif (
+                (passes == 1) | ((i < span) & (lane // 8 == g))
+                if cutlass.const_expr(self.share_v)
+                else (i < span) & (lane // 8 == g)
+            ):
                 dst = tcs_key_address(ba + TCS_K, i, lane)
                 store_shared_words(dst, (Uint32(0),) * 4)
+        if cutlass.const_expr(not self.share_v) or passes > 1:
+            self.gather_v(ba, kv_base, cnt, g, warp, lane)
+
+    @cute.jit
+    def gather_v(self, ba, kv_base, cnt, g, warp, lane):
         chunk = lane % 8
         for it in cutlass.range_constexpr(TCS_OTHERS):
             t = 4 * (warp + 8 * it) + lane // 8
@@ -1417,7 +1469,8 @@ class TcsDecode:
         h = 32 * (warp % 4) + lane
         half = warp // 4
         pitch: cutlass.Constexpr = 2 * TCS_COLS + 16
-        stage = ba + TCS_K
+        # Do not overwrite K until all outgoing DSMEM copies retire.
+        stage = ba + (TCS_Q if cutlass.const_expr(self.share_v) else TCS_K)
         if (passes > 0) & (32 * (warp % 4) < self.heads):
             inverse = out_scale / l_run
             for q in cutlass.range_constexpr(TCS_COLS // 16):
@@ -1621,6 +1674,9 @@ class TcsDecodePair:
         cute.arch.cluster_arrive_relaxed()
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.push is not None):  # noqa: SIM102 (compile time)
+            if (g == 0) & (tid < self.heads):  # it pushes LSEs (epilogue)
+                lse_release()
         if warp < 8:
             self.load_rows(ba, args[2], b, 0, tid)
         n = valid_in[b]
@@ -1649,7 +1705,7 @@ class TcsDecodePair:
             flat = g * part + i
             q_row, q_chunk = flat // (ROW // 16), flat % (ROW // 16)
             sentinel = (Uint32(Q_SENT),) * 4
-            store_words(at(query, b, q_row, 16 * q_chunk), sentinel)
+            store_relaxed(at(query, b, q_row, 16 * q_chunk), sentinel)
 
     @cute.jit
     def issue(self, tmem, ba, bar, n, passes, g, leader):
@@ -2014,6 +2070,9 @@ class TcsDecodePair:
                 store_relaxed(laddr + Int64(slot) * 4, (float_bits(value),))
 
 
+TCS_SHARE_ROWS = (12, 18, 24)
+
+
 def tcs_groups(batch, dcp):
     """CTAs per row of TcsDecode for the pushing decode of `batch` rows under DCP
     `dcp` (TCS_ROWS, VLLM_KIMI_K3_LOW_LATENCY_DECODE=1), else 0."""
@@ -2092,6 +2151,8 @@ def compile_sparse(
     bulk=None,
     px=None,
     groups=None,
+    *,
+    verify_rows=0,
 ):
     """SparseDcpDecode of `batch` rows (the q mailbox of `cap` rows; `push`:
     (owner heads, DCP) to push into the DcpValue mailbox; `tiles` / `bulk`:
@@ -2116,6 +2177,12 @@ def compile_sparse(
             )
         else:
             tcs = TcsDecode(batch, heads, padded, width, owners, groups, carry)
+            tcs.share_v = (
+                verify_rows == 6
+                and push == (12, 8)
+                and (heads, padded, width, groups) == (96, 128, 2048, 4)
+                and batch in TCS_SHARE_ROWS
+            )
         tcs_args: tuple = (query, kv, rows, valid, latent, lse)
         tcs_args += (Float32(1.0), Float32(1.0))
         if push is not None:

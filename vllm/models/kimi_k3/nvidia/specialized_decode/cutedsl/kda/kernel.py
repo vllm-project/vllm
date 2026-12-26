@@ -5,6 +5,8 @@ decays while the main warps run the convolution and query/key normalization."""
 
 from functools import partial
 
+import os
+
 import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
@@ -30,6 +32,7 @@ from ..common.primitives import (
     warp_sum,
     zeros,
 )
+from .outquant import emit_mx
 
 load_bf16x4 = partial(load_words, count=2, cache_policy="nc", word_type="u32")
 load_weight_bf16x8 = partial(load_words, count=4, cache_policy="nc", word_type="u32")
@@ -150,6 +153,10 @@ class KdaSplit:
     (x / (1 + exp(-x)), q / sqrt(|q|^2 + eps) * scale, 1 / sqrt(var + eps)) and
     instructions."""
 
+    PACK_SMALL = False
+    gate_output = False
+    tap_window = False
+
     def __init__(
         self,
         heads,
@@ -172,6 +179,12 @@ class KdaSplit:
         self.lean = bool(lean) and tokens > 1
         assert not self.lean or 2 * tokens <= 32  # one lane per token's q and k norm
         self.early, self.staged = bool(early), early >= 2
+        # KDA-SOL-9 FLUSHWAIT (DETDIV-1 12-12): a core launched right after the deferred RecoverSSM flush
+        # (KdaFlushF32 writes this step's state/conv) must not read state or conv before its grid
+        # dependency wait (a PDL trigger orders launch, not memory). Compile-time, set by PreparedKda.run
+        # for flush keys only; scheduling only, bitwise.
+        self.entry_wait = os.environ.get("K31_KDA_ENTRY_WAIT", "0") == "1"
+        self.fast_scale = heads == 12 and tokens == 6 and batch == 4
         self.gate_staged, self.tokens = early == 3, tokens
         assert gate_mode != 2 or not (early or cluster)
         assert tokens == 1 or not (self.staged or gate_mode == 2 or cluster == 16)
@@ -205,7 +218,7 @@ class KdaSplit:
             9:17
         ]
         T: cutlass.Constexpr = self.tokens
-        if cutlass.const_expr(not self.early):
+        if cutlass.const_expr((not self.early) or self.entry_wait):
             cute.arch.griddepcontrol_wait()
         thread, _, _ = cute.arch.thread_idx()
         partition, head, token = cute.arch.block_idx()
@@ -214,15 +227,28 @@ class KdaSplit:
             conv_slot, offset, writes = slot, 0, [slot]
         else:
             request, token = token, token * T
-            offset = args[17][request] - 1
-            slot, conv_slot = slots[request, offset], slots[request, 0]
+            if cutlass.const_expr(self.tap_window):
+                offset = args[17][request]
+                slot, conv_slot = slots[request, 0], slots[request, 0]
+            else:
+                offset = args[17][request] - 1
+                slot, conv_slot = slots[request, offset], slots[request, 0]
             if cutlass.const_expr(not self.record):
                 writes = [slots[request, t] for t in range(T)]
         if slot <= 0:
             cute.arch.griddepcontrol_wait()
             if (partition == 0) & (thread < 128):
                 for t in cutlass.range_constexpr(T):
-                    output[advance(token, t), head * 128 + thread] = BFloat16(0)
+                    if cutlass.const_expr(self.PACK_SMALL):
+                        emit_mx(
+                            args,
+                            advance(token, t),
+                            head * 128 + thread,
+                            Float32(0),
+                            self.fast_scale,
+                        )
+                    else:
+                        output[advance(token, t), head * 128 + thread] = BFloat16(Float32(0))
             cute.arch.griddepcontrol_launch_dependents()
         else:
             lane, warp = thread % 32, thread // 32
@@ -258,6 +284,38 @@ class KdaSplit:
                     cute.arch.cluster_arrive_relaxed()
                 coords = (head, token, value_base, lane)
                 self.gate_warp(args, shared_decay, gate_barrier, coords, gate_rows)
+                if cutlass.const_expr(self.gate_output):
+                    # Reuse the gate warp for early output tokens after it publishes
+                    # every decay. A barrier still orders all per-token DSMEM writes.
+                    for t in cutlass.range_constexpr(6):
+                        if partition == t % self.cluster:
+                            norm4 = [norm_weight[lane + 32 * z] for z in range(4)]
+                            gates4 = [
+                                gate[advance(token, t), head * 128 + lane + 32 * z]
+                                for z in range(4)
+                            ]
+                            wait(advance(barrier, t // self.cluster))
+                            sums = cute.make_rmem_tensor(4, Float32)
+                            for g in cutlass.range_constexpr(4):
+                                base = lane % 8 * 16 + g * 4
+                                o_row = advance(shared_o.iterator, 128 * t)
+                                o4 = load_f32x4(o_row + base, shared=True)
+                                s0, s1, s2, s3 = (o * o for o in o4)
+                                sums[g] = warp_sum((s0 + s2) + (s1 + s3), 8)
+                            sumsq = (sums[0] + sums[2]) + (sums[1] + sums[3])
+                            variance = sumsq * (1.0 / 128) + eps
+                            rstd = reciprocal(sqrt_approx(variance))
+                            for z in cutlass.range_constexpr(4):
+                                channel_z = lane + 32 * z
+                                addr_z = advance(
+                                    self.output_position(channel_z), 128 * t
+                                )
+                                value_z = shared_o[addr_z]
+                                scale_z = self.sigmoid(Float32(gates4[z]))
+                                out_z = value_z * rstd * norm4[z] * scale_z
+                                output[advance(token, t), head * 128 + channel_z] = (
+                                    BFloat16(out_z)
+                                )
 
             if thread < 128:
                 if cutlass.const_expr(self.early):  # thread 0 arms; barrier 1 orders it
@@ -300,7 +358,8 @@ class KdaSplit:
                             accum[s] = bias[s * dim + channel]
                             for t in cutlass.range_constexpr(1, T):
                                 accum[3 * t + s] = accum[s]
-                nw = norm_weight[thread]
+                if cutlass.const_expr(not self.gate_output):
+                    nw = norm_weight[thread]
 
                 cute.arch.griddepcontrol_wait()
                 hoisted_row = None  # tuned: the record slot, read once
@@ -322,7 +381,8 @@ class KdaSplit:
                                 inputs[3 * u + 2] = x[advance(token, u), channel]
                     if cutlass.const_expr(self.early):  # converted at first use
                         betas.append(beta[row, head])
-                        gates.append(gate[row, qk_channel])
+                        if cutlass.const_expr(not self.gate_output):
+                            gates.append(gate[row, qk_channel])
                     else:
                         betas.append(Float32(beta[row, head]))
                         gates.append(Float32(gate[row, qk_channel]))
@@ -490,22 +550,34 @@ class KdaSplit:
                 for t in cutlass.range_constexpr(T):
                     if partition == t % self.cluster:
                         wait(advance(barrier, t // self.cluster))
-                        raw_o = shared_o[advance(self.output_position(thread), 128 * t)]
-                        sums = cute.make_rmem_tensor(4, Float32)
-                        for g in cutlass.range_constexpr(4):
-                            base = lane % 8 * 16 + g * 4
-                            o_row = advance(shared_o.iterator, 128 * t)
-                            o4 = load_f32x4(o_row + base, shared=True)
-                            s0, s1, s2, s3 = (o * o for o in o4)
-                            sums[g] = warp_sum((s0 + s2) + (s1 + s3), 8)
-                        sumsq = (sums[0] + sums[2]) + (sums[1] + sums[3])
-                        variance = sumsq * (1.0 / 128) + eps
-                        rstd = reciprocal(sqrt_approx(variance))
-                        gate_t = gates[t]
-                        if cutlass.const_expr(self.lean):
-                            gate_t = self.sigmoid(Float32(gate_t))
-                        result = raw_o * rstd * nw * gate_t
-                        output[advance(token, t), qk_channel] = BFloat16(result)
+                        if cutlass.const_expr(not self.gate_output):
+                            raw_o = shared_o[
+                                advance(self.output_position(thread), 128 * t)
+                            ]
+                            sums = cute.make_rmem_tensor(4, Float32)
+                            for g in cutlass.range_constexpr(4):
+                                base = lane % 8 * 16 + g * 4
+                                o_row = advance(shared_o.iterator, 128 * t)
+                                o4 = load_f32x4(o_row + base, shared=True)
+                                s0, s1, s2, s3 = (o * o for o in o4)
+                                sums[g] = warp_sum((s0 + s2) + (s1 + s3), 8)
+                            sumsq = (sums[0] + sums[2]) + (sums[1] + sums[3])
+                            variance = sumsq * (1.0 / 128) + eps
+                            rstd = reciprocal(sqrt_approx(variance))
+                            gate_t = gates[t]
+                            if cutlass.const_expr(self.lean):
+                                gate_t = self.sigmoid(Float32(gate_t))
+                            result = raw_o * rstd * nw * gate_t
+                            if cutlass.const_expr(self.PACK_SMALL):
+                                emit_mx(
+                                    args,
+                                    advance(token, t),
+                                    qk_channel,
+                                    result,
+                                    self.fast_scale,
+                                )
+                            else:
+                                output[advance(token, t), qk_channel] = BFloat16(result)
                         if cutlass.const_expr(self.tuned and t < self.cluster):
                             # Owner t writes the warp slices w (section * 4 + warp)
                             # with w % owners == t, after its output barrier (every

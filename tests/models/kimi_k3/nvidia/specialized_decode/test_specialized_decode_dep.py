@@ -266,6 +266,26 @@ def test_tp1_policies():
         overlap_for(5, "late_front", wide=True)
 
 
+def test_dep_kda_input_tile(monkeypatch):
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.gemm import k7
+
+    shape = (49376, 7168)
+    monkeypatch.setattr(k7.envs, "VLLM_KIMI_K3_DEP_SPLITK_GEMMS", True)
+    assert k7.bf_entry(*shape, 168) is None
+    with k7.dep_gemms():
+        for rows in range(1, 321):
+            tactic = k7.bf_policy(*shape, rows)
+            if 161 <= rows <= 192:
+                assert tactic is not None
+                assert (tactic.mma_m, tactic.mma_n, tactic.split_k) == (128, 192, 1)
+            else:
+                assert tactic is None
+        assert k7.bf_entry(7168, 12288, 168) == (192, "k7", 2)
+    monkeypatch.setattr(k7.envs, "VLLM_KIMI_K3_DEP_SPLITK_GEMMS", False)
+    with k7.dep_gemms():
+        assert k7.bf_policy(*shape, 168) is None
+
+
 def test_dep_linear_policies():
     """The DEP projection / o_proj tables: split-K per batch bin, cuBLAS past the
     split-K crossover; the per-cache-dtype row caps."""
@@ -282,7 +302,8 @@ def test_dep_linear_policies():
     assert set(projection) == {1, 5, 20, 80, 160}  # 240 / 320: cuBLAS
     # One batch tile per weight stream up to 160 rows.
     assert all(t[1] >= min(b, 160) for b, t in projection.items() if b > 64)
-    assert set(dep_policies(DEP_OPROJ, rows)) == {1, 5, 20, 80}
+    # 160: the DEP split-K GEMMs (on by default) serve o_proj up to 192 rows.
+    assert set(dep_policies(DEP_OPROJ, rows)) == {1, 5, 20, 80, 160}
     assert DEP_ROWS["fp8"] == DEP_ROWS["nvfp4_ds_mla"] == DEP_MAX_ROWS
 
 

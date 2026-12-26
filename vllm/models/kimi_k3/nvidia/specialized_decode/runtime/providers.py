@@ -12,26 +12,33 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     trtllm_gen_query_heads,
 )
 
+from ..cutedsl.common.policy import W112, W112_ROWS
 from ..cutedsl.dsa.attn_ds import TOPK
 from ..cutedsl.dsa.index import DIM, HEADS
 from ..cutedsl.dsa.prepared import QUERY_HEADS, PreparedDsa, dsa_on_flashinfer
-from ..cutedsl.gemm.decode import DecodeProjection
+from ..cutedsl.gemm.decode import DecodeProjection, _warp_operands
 from ..cutedsl.kda.prepared import PreparedKda
 from ..cutedsl.mla.balanced import BalancedMla
 from ..cutedsl.mla.dcp import DcpBox, resolve_partials
 from ..cutedsl.mla.prepared import PreparedMla
+from ..cutedsl.mla.query import bf16_dsa_exchange
 from ..cutedsl.oproj.prepared import PreparedOproj
+from . import FI_CACHE_DTYPES
 
 # Decode batches (tokens) prepared when the CUDA-graph capture sizes are unknown;
 # otherwise the captured sizes up to PREPARED_MAX are (`runtime.decode`).
 BATCHES = (*range(1, 9), 16, 32, 64)
 PREPARED_MAX = BATCHES[-1]
 # Rows the attention cores (MLA, DSA, their DCP mailboxes and scratch) can prepare:
-# 96 requests x 5 DSpark verify tokens. Captured steps of more than PREPARED_MAX
-# requests and up to this many rows run the wide step (specialized attention, stock
-# o-projection, AttnRes and dense MLP); wider steps run the stock layers. The scratch,
-# mailboxes and fused indexer buffers are sized from it when the runtime is built.
-ATTENTION_MAX = 480  # at most moe.experts.WIDE_ROWS (1024)
+# 128 requests x 6 DSpark verify tokens (q6: K5). Captured steps of more than
+# PREPARED_MAX requests and up to this many rows run the wide step (specialized
+# attention, stock o-projection, AttnRes and dense MLP); wider steps run the stock
+# layers. The scratch, mailboxes and fused indexer buffers are sized from the widest
+# captured step it covers (`attention_rows`) when the runtime is built, so captures
+# that stay below 480 rows allocate as before. Past 480 rows (80 q6 requests) the
+# stock layers cost a step cliff on B300 TP8 x DCP8 NVFP4 decode: serving steps at
+# 85 / 95 running requests 76 / 87 ms vs 68 / 73 ms on the wide step's slope.
+ATTENTION_MAX = 768  # at most moe.experts.WIDE_ROWS (1024)
 # Rows up to which the specialized attention layer beats the stock one at every measured
 # context (8K, 32K, 128K, AgentX; GB300, DSpark q5, fp8 KV, input projection through
 # o_proj, us per layer), per (layer kind, DCP):
@@ -86,12 +93,17 @@ WIDE_ROWS = {
 }
 
 
-def step_cap(dsa: bool, dcp: bool) -> int:
+def step_cap(dsa: bool, dcp: bool, tp: int = 0, present=None) -> int:
     """The most rows a specialized decode step takes: the crossover of every
     attention layer kind of the model (K3: MLA; K3.1: MLA and DSA), within what the
-    step's providers serve (PREPARED_MAX)."""
-    kinds = ("mla", "dsa") if dsa else ("mla",)
-    return min(PREPARED_MAX, *(SPECIALIZED_ROWS[kind, dcp] for kind in kinds))
+    step's providers serve (PREPARED_MAX). `policy.W112`: a TP8 model
+    whose layers (`present`: their attention kinds) include no MLA-kind layer serves
+    up to W112_ROWS."""
+    kinds: tuple[str, ...] = ("mla", "dsa") if dsa else ("mla",)
+    cap = PREPARED_MAX
+    if W112 and tp == 8 and present is not None and "mla" not in present:
+        kinds, cap = tuple(k for k in kinds if k in present), W112_ROWS
+    return min((cap, *(SPECIALIZED_ROWS[kind, dcp] for kind in kinds)))
 
 
 def wide_caps(dcp: bool, recoverssm: bool = False) -> dict[str, int]:
@@ -152,6 +164,31 @@ def attention_kind(attention):
     return "dsa" if hasattr(attention, "dsa_indexer") else "mla"
 
 
+def _reserve_tp16_trtllm(runtime, core):
+    # The backend can choose prims_ts and skip its trtllm-gen reservations
+    # while the specialized decode still uses trtllm-gen for some widths.
+    # First-use zero initialization must happen outside CUDA graph capture.
+    if not (runtime.tp == runtime.dcp == 16 and runtime.q == 6):
+        return
+    fi = core.fi
+    if runtime.hybrid is not None or fi is None or not fi.impl.use_prims_ts:
+        return
+    rows = [n for n, kernel in fi.kernels.items() if kernel == "trtllm"]
+    if not rows:
+        return
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
+        _get_workspace_buffer,
+        _required_workspace_bytes,
+        _reserve_kv_counters,
+    )
+
+    n = max(rows)
+    _get_workspace_buffer(
+        fi.device, _required_workspace_bytes(runtime.dcp, core.heads, n)
+    )
+    _reserve_kv_counters(fi.device, n, fi.heads)
+
+
 class Attention:
     """Input projection -> KDA/MLA/DSA core -> o-projection with its fused AttnRes."""
 
@@ -169,11 +206,21 @@ class Attention:
         batches = (*runtime.batches, *self.wide)
         policies = projection_policies(tp, pitch, batches)
         self.projection = DecodeProjection(weight, batches, policies)
+        self.verify_projection = {}
+        self.verify_warp = None
+        self.verify_kda = {}
+        self.verify_kda30 = None
+        self.standalone_gb300 = (
+            tp == runtime.dcp == 8
+            and torch.cuda.get_device_capability(weight.device) == (10, 3)
+        )
         self.core: Any  # PreparedKda, PreparedMla or PreparedDsa
         if kind == "dsa":
             pitches = {b: pitch for b in batches}
             rows = dsa_scratch(runtime, max(batches))
             policy = dict(queries=runtime.queries)
+            if self.standalone_gb300:
+                policy["standalone_tp8"] = True
             policy.update(kernels=runtime.fi_kernels or None)
             policy.update(prims_ts_rows=runtime.prims_ts_rows or None)
             if runtime.dcp > 1:
@@ -184,18 +231,30 @@ class Attention:
                         heads,
                         dsa=True,
                         flashinfer=dsa_on_flashinfer(attention),
+                        kv_cache_dtype=attention.mla_attn.mla_attn.kv_cache_dtype,
                     ),
                     parity=runtime.dsa_layers % 2,
                 )
             runtime.dsa_layers += 1
             self.core = PreparedDsa(attention, pitches, rows, **policy)
+            _reserve_tp16_trtllm(runtime, self.core)
         elif kind == "kda":
             mode = lambda b: (1 if b == 1 else 2 if b <= 8 else 0) if tp == 8 else 0
-            policies = {b: (pitch, mode(b)) for b in runtime.batches}
+            # Plain decode steps (q = 1) take the full step up to PREPARED_MAX rows.
+            policies = {
+                b: (pitch, mode(b)) for b in runtime.batches if b <= PREPARED_MAX
+            }
             q = runtime.q  # verify steps: B requests x q tokens (wide steps: verify)
             verify = [b // q for b in batches if q > 1 and b % q == 0]
             policies.update({(b, q): (pitch, int(tp == 8)) for b in verify})
             self.core = PreparedKda(attention, policies, is_conv_state_dim_first())
+            self.core.standalone_gb300 = (
+                self.standalone_gb300
+                and torch.cuda.get_device_properties(
+                    weight.device
+                ).multi_processor_count
+                == 152
+            )
         else:
             heads = attention.num_local_heads
             rows = (max(batches), heads, 576)
@@ -218,7 +277,13 @@ class Attention:
             front = small_batch.front_views[parity], small_batch.hint_views[parity]
             front += (small_batch.batches,)
         self.output = PreparedOproj(
-            decoder, mailbox, runtime.batches, kind != "kda", front, twoshot
+            decoder,
+            mailbox,
+            runtime.batches,
+            kind != "kda",
+            front,
+            twoshot,
+            standalone=tp == runtime.dcp == 8,
         )
         cap = max(batches)
         projected = scratch(runtime, kind + ".projected", (cap, pitch))
@@ -258,13 +323,106 @@ class Attention:
         )
         self.prefetch.fork("attention_moe", self.layer.layer_idx, projected.shape[0])
 
+    def prepare_verify_projection(self, rows):
+        """Specialize input projections for selected six-token verification widths."""
+        from ..cutedsl.gemm.projection import PreparedProjection
+
+        weight = self.projection.weight
+        if (
+            30 in rows
+            and self.kind == "kda"
+            and self.core.standalone_gb300
+            and weight.shape == (6288, 7168)
+            and weight.dtype == torch.bfloat16
+            and weight.stride() == (7168, 1)
+            and weight.data_ptr() % 32 == 0
+            and self.projection.engine(30) == "split_k"
+            and self.projection.split is not None
+            and self.projection.split.policies.get(30) == (128, 32, 2, 5)
+            and 30 not in self.projection.split.vendor
+        ):
+            # Keep the B5 prefetch schedule independent of B3/B4.
+            self.verify_kda30 = PreparedProjection(
+                weight, {30: (64, 32, 1, 9)}
+            ).prepare(prime_stages=True, serial_kda=True)
+            assert 30 not in self.verify_kda30.vendor
+            assert 64 in self.verify_kda30.maps and 128 in self.projection.split.maps
+        # Both widths can reuse the stock 64-row weight map. At 42 rows,
+        # preload the first seven stages while waiting for activations.
+        for size, policy, prime in (
+            (36, (64, 40, 1, 8), False),
+            (42, (64, 64, 1, 7), True),
+        ):
+            if (
+                size in rows
+                and self.kind == "kda"
+                and self.core.standalone_gb300
+                and weight.shape == (6288, 7168)
+                and weight.dtype == torch.bfloat16
+                and weight.stride() == (7168, 1)
+                and weight.data_ptr() % 32 == 0
+                and self.projection.engine(size) == "split_k"
+                and self.projection.split is not None
+                and self.projection.split.policies.get(size) == (64, 64, 1, 6)
+                and size not in self.projection.split.vendor
+                and self.projection.split.output_dtype == torch.bfloat16
+            ):
+                stock = self.projection.split
+                alt = PreparedProjection(weight, {size: policy})
+                alt.maps[64] = stock.maps[64]
+                alt.prepare(prime_stages=prime)
+                assert size not in alt.vendor and alt.maps[64] is stock.maps[64]
+                assert alt.kernels[size] is not stock.kernels[size]
+                self.verify_kda[size] = alt
+        if (
+            12 in rows
+            and self.kind == "kda"
+            and weight.shape == (6288, 7168)
+            and self.projection.engine(12) == "warp"
+        ):
+            from ..cutedsl.gemm.warp_splitk import PreparedWarpSplitK, WarpSplitKTactic
+
+            # Twelve active rows let three CTAs fit with five stages per SM.
+            tactic12 = WarpSplitKTactic(16, 16, 256, 5, 2, compact12=True)
+            self.verify_warp = PreparedWarpSplitK(weight, {12: tactic12})
+        tactic = {6288: (128, 24, 2, 5), 3808: (64, 24, 2, 8)}.get(weight.shape[0])
+        if tactic:
+            policies = {
+                b: tactic
+                for b in rows
+                if b in (18, 24) and self.projection.engine(b) == "split_k"
+            }
+            if policies:
+                serial_kda = (
+                    self.kind == "kda"
+                    and self.core.standalone_gb300
+                    and weight.shape == (6288, 7168)
+                    and weight.dtype == torch.bfloat16
+                    and weight.stride() == (7168, 1)
+                    and weight.data_ptr() % 32 == 0
+                )
+                prepared = PreparedProjection(weight, policies).prepare(
+                    prime_stages=True, serial_kda=serial_kda
+                )
+                self.verify_projection = dict.fromkeys(policies, prepared)
+                key = ("attention_moe", self.layer.layer_idx, 6)
+                if (
+                    self.kind == "kda"
+                    and self.core.standalone_gb300
+                    and self.layer.self_attn.o_proj.weight.shape == (7168, 1536)
+                    and key in self.prefetch.tables
+                ):
+                    self.output.prepare_prefetched_kda(policies)
+
     def run_core(self, projected, local, caches, metadata, slot_mapping, q):
         """The KDA / MLA / DSA core of the projected rows into `local`."""
         b = projected.shape[0]
         if self.kind == "dsa":
             self.run_dsa(projected, local, caches, metadata, slot_mapping, q)
         elif self.kind == "kda":
-            self.prefetch.fork("attention_moe", self.layer.layer_idx, b)
+            # Reuse the prepared KDA prefetch ranges for these verify graphs.
+            prefetch_b = 6 if q == 6 and b in self.verify_projection else b
+            self.prefetch.fork("attention_moe", self.layer.layer_idx, prefetch_b)
             if q > 1:  # uniform q-token verify rows
                 slots = metadata.spec_state_indices_tensor
                 accepted = metadata.num_accepted_tokens
@@ -298,10 +456,30 @@ class Attention:
     def run(self, x, out, prefix, blocks, caches, metadata, slot_mapping, q=1):
         b = x.shape[0]
         projected, local = self.storage[b]
-        projected = self.projection.run(x, projected)
+        projection = self.projection
+        if q == 6 and b in self.verify_projection:
+            projection = self.verify_projection[b]
+        elif q == 6 and b == 30 and self.verify_kda30 is not None:
+            projection = self.verify_kda30
+        elif q == 6 and b in self.verify_kda:
+            projection = self.verify_kda[b]
+        elif (
+            q == 6
+            and b == 12
+            and self.verify_warp is not None
+            and _warp_operands(x, projected)
+        ):
+            projection = self.verify_warp
+        projected = projection.run(x, projected)
         self.run_core(projected, local, caches, metadata, slot_mapping, q)
-        self.output.run(local, prefix, blocks, out)
-        self.prefetch.fork("oproj_down", self.layer.layer_idx, b)
+        # At k5 B1, KDA already fetched the packed down weights during
+        # attention. DSA can start fetching them before the output projection.
+        early = self.standalone_gb300 and b == q == 6 and self.kind in ("kda", "dsa")
+        if early and self.kind == "dsa":
+            self.prefetch.fork("oproj_down", self.layer.layer_idx, b)
+        self.output.run(local, prefix, blocks, out, verify6=q == 6)
+        if not early:
+            self.prefetch.fork("oproj_down", self.layer.layer_idx, b)
         return out
 
     def run_wide(self, x, caches, metadata, slot_mapping, q):
@@ -318,11 +496,18 @@ class Attention:
         return attention.o_proj(local)[0]
 
 
-def dsa_scratch(runtime, cap):
+def dsa_scratch(runtime, cap, attention=None):
     """The DSA layers' shared rows (`cap`: one per prepared batch row): the BF16
     query (heads past the local ones stay zero), the normalized q_c, the indexer
     projection, FP8 query and head weights, and FlashInfer's flat top-k rows,
-    their counts, latent (up to 128 heads) and LSE."""
+    their counts, latent (up to 128 heads) and LSE. The head weights are FP32 when
+    `attention` is given and its indexer serves FP32 logits (`logits_dtype`, from
+    indexer_logits_dtype), as stock's FP32 MQA logits take them; else BF16. The
+    prepared indexer then computes the logits in that dtype (PreparedDsa)."""
+    indexer = getattr(attention, "dsa_indexer", None)
+    w_dtype = torch.bfloat16
+    if getattr(indexer, "logits_dtype", torch.bfloat16) == torch.float32:
+        w_dtype = torch.float32
     if "dsa.query" not in runtime.buffers:
         shape = (cap, QUERY_HEADS, 576)
         runtime.buffers["dsa.query"] = torch.zeros(
@@ -333,7 +518,7 @@ def dsa_scratch(runtime, cap):
         scratch(runtime, "dsa.qc", (cap, 1536)),
         scratch(runtime, "dsa.iq", (cap, HEADS * DIM)),
         scratch(runtime, "dsa.q_fp8", (cap, HEADS, DIM), torch.uint8),
-        scratch(runtime, "dsa.weights", (cap, HEADS)),
+        scratch(runtime, "dsa.weights", (cap, HEADS), w_dtype),
         (
             scratch(runtime, "dsa.fi_slots", (cap, TOPK), torch.int32),
             scratch(runtime, "dsa.fi_valid", (cap,), torch.int32),
@@ -353,15 +538,31 @@ def mla_balanced(runtime, heads):
     return runtime.buffers["mla.balanced"]
 
 
-def dcp_box(runtime, heads, dsa=False, flashinfer=False, partials="default"):
+def dcp_box(
+    runtime,
+    heads,
+    dsa=False,
+    flashinfer=False,
+    partials="default",
+    *,
+    kv_cache_dtype=None,
+):
     """The model's DCP mailboxes (one set for every MLA layer, one for every DSA
-    layer: a q mailbox padded to the sparse decode's heads, BF16 for FlashMLA
-    sparse's 64 or 128, FP8 for FlashInfer's trtllm-gen / prims_ts query heads),
+    layer: a padded query buffer, BF16 for FlashMLA and FP8 for FlashInfer,
+    with a separate BF16 wire on eligible per-tensor FP8 KV paths),
     one slot per prepared batch row (at least 64). The partial rows DcpValue
     exchanges: `partials` ("default": the layer kind's, see
     mla.dcp.PARTIALS_DEFAULT)."""
+    if dsa and flashinfer and kv_cache_dtype not in FI_CACHE_DTYPES:
+        raise ValueError("FlashInfer DSA needs the layer's explicit KV cache dtype")
+    use_wire = dsa and bf16_dsa_exchange(
+        heads, runtime.dcp, flashinfer, nvfp4_kv=kv_cache_dtype == "nvfp4_ds_mla"
+    )
     name = "dsa_dcp_box" if dsa else "dcp_box"
-    if getattr(runtime, name) is None:
+    box = getattr(runtime, name)
+    if box is not None and (box.q_wire is not None) != use_wire:
+        raise ValueError("Cannot reuse a DSA query wire across incompatible KV caches")
+    if box is None:
         from vllm.distributed import get_dcp_group
 
         group = get_dcp_group()
@@ -380,7 +581,7 @@ def dcp_box(runtime, heads, dsa=False, flashinfer=False, partials="default"):
         # if WIDE_ROWS ever widens MLA).
         kind = "dsa" if dsa else "mla"
         wide = runtime.wide_batches(kind)
-        cap = max(PREPARED_MAX, *runtime.batches, *wide)
+        cap = max((PREPARED_MAX, *runtime.batches, *wide))
         if cap > ATTENTION_MAX:
             raise ValueError(f"DCP mailboxes of {cap} rows: at most {ATTENTION_MAX}")
         box = DcpBox(
@@ -390,6 +591,7 @@ def dcp_box(runtime, heads, dsa=False, flashinfer=False, partials="default"):
             interleave=interleave,
             q_heads=q_heads,
             q_bf16=dsa and not flashinfer,
+            q_wire_bf16=use_wire,
             partials=resolve_partials(partials, kind),
         )
         setattr(runtime, name, box)

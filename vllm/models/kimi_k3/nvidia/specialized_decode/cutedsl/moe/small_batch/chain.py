@@ -75,7 +75,8 @@ class SmallBatchBox:
         self.latent = zeros(3584, dtype=torch.bfloat16)
         self.hg, self.counter = zeros(6144), zeros(1)
         self.tables = {}
-        self.batches = (1,) if tp == 8 else (1, 2)
+        # TP32 (k31-gb300 TP32-D): no small-batch chain (its kernels are TP8/TP16).
+        self.batches = (1,) if tp == 8 else (1, 2) if tp == 16 else ()
         if tp == 16:  # resident-SM placement mask plus per-batch route/gate scratch
             self.designated = zeros(self.sms + 16)
             initialize_designated(self.designated)
@@ -109,6 +110,8 @@ class SmallBatchChain:
         self.prefetch, self.layer_idx = prefetch, layer_idx
         self.parity, self.slot = layer_idx % 2, int(tail.tail_weights.parity)
         self.batches, shared = box.batches, moe.shared_experts
+        if not self.batches:  # TP32: B1/B2 steps are not prepared
+            return
         router, bias = moe.gate.weight, moe.gate.e_score_correction_bias
         gate_up, shared_down = shared.gate_up_proj.weight, shared.down_proj.weight
         rows = 3584 // box.tp

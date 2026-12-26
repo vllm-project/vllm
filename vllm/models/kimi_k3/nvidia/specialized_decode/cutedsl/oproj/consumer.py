@@ -24,6 +24,7 @@ from cutlass import Float32, Int32, Uint32
 
 from ..attn_res.kernel import ClusterAttnRes, arm_exchanges, unpack
 from ..common.mailbox import rearm
+from ..common import watchdog as wd
 from ..common.primitives import (
     add_rn,
     alloc,
@@ -138,6 +139,7 @@ class OprojConsumer:
         twoshot=False,
         ahead=False,
         ordered=False,
+        helper=False,
     ):
         if not 0 <= nb <= 8:
             raise ValueError("Output-projection AttnRes supports zero to eight blocks")
@@ -145,6 +147,11 @@ class OprojConsumer:
             raise ValueError("Statistics ahead need saved blocks and a second group")
         self.nb, self.has_delta = nb, has_delta
         self.groups, self.twoshot = groups, twoshot
+        # Group 4 can poll slots 0 and 1 while group 0 computes AttnRes.
+        # The four partial sums still enter the reduction in the same order.
+        assert not helper or (groups == 4 and not (ordered or twoshot or ahead))
+        self.helper = helper
+        self.threads = 128 * (groups + int(helper))
         # Two slots per group (raw words of each), one rank-order chain in group 0.
         self.ordered = ordered and groups > 1
         assert not self.ordered or not twoshot
@@ -167,7 +174,8 @@ class OprojConsumer:
         post = alloc(smem, Float32, (7, 4, 4))
         total = alloc(smem, Float32, 4)
         bars = alloc(smem, cutlass.Uint64, len(self.exchanges), 8)
-        parts = alloc(smem, Float32, (max(1, self.groups - 1), 2, 128, 4))
+        partials = 4 if self.helper else max(1, self.groups - 1)
+        parts = alloc(smem, Float32, (partials, 2, 128, 4))
         lean = self.groups == 1  # above B8: rows for this nb only (co-residency)
         pf = alloc(smem, Uint32, (4 + self.nb if lean else 12, 128, 4))
         return wpre, pre, blk, post, total, bars, parts, pf
@@ -293,29 +301,34 @@ class OprojConsumer:
             scal_out[token, 1] = scal[1]
 
     def slots(self, tp):
-        """Rank slots each group polls (at least four)."""
+        """Rank slots each group polls."""
+        if self.helper:
+            return 2
         return max(4, (tp + self.groups - 1) // self.groups)
 
     @cute.jit
     def poll_sum(self, mailbox, token, h, first, count):
         n: cutlass.Constexpr = self.slots(mailbox.shape[0])
         raw = zeros((n, 4), Uint32)
-        pending = Int32(0)
+        pending = Uint32(0)  # 32 rank slots at TP32: bit 31
         for rank in cutlass.range_constexpr(n):
             if rank < count:
                 fetch(raw, rank, at(mailbox, first + rank, token, h))
         for rank in cutlass.range_constexpr(n):
             if rank < count:  # noqa: SIM102
                 if not published(raw[rank, j] for j in range(4)):
-                    pending |= 1 << rank
-        while pending != 0:
+                    pending |= Uint32(1 << rank)
+        wd_t42 = wd.start()
+        while pending != Uint32(0):
             for rank in cutlass.range_constexpr(n):
-                if (pending & (1 << rank)) != 0:
+                if (pending & Uint32(1 << rank)) != Uint32(0):
                     fetch(raw, rank, at(mailbox, first + rank, token, h))
             for rank in cutlass.range_constexpr(n):
-                if (pending & (1 << rank)) != 0:  # noqa: SIM102
+                if (pending & Uint32(1 << rank)) != Uint32(0):  # noqa: SIM102
                     if published(raw[rank, j] for j in range(4)):
-                        pending &= ~(1 << rank)
+                        pending &= Uint32(~(1 << rank) & 0xFFFFFFFF)
+            wd.check(wd_t42, "oproj.consumer.poll_sum", src=first, want=pending, seen=raw[0, 0], address=wd.addr(at(mailbox, first, token, h)))
+        wd.passed("oproj.consumer.poll_sum")
         values = cute.make_rmem_tensor(8, Float32)
         for j in cutlass.range_constexpr(4):
             pair = unpack_bf16(raw[0, j])
@@ -330,22 +343,25 @@ class OprojConsumer:
         """`ordered`: the words of slots first, first + 1 (count <= 2), polled as
         `poll_sum` polls them."""
         raw = zeros((2, 4), Uint32)
-        pending = Int32(0)
+        pending = Uint32(0)  # 32 rank slots at TP32: bit 31
         for rank in cutlass.range_constexpr(2):
             if rank < count:
                 fetch(raw, rank, at(mailbox, first + rank, token, h))
         for rank in cutlass.range_constexpr(2):
             if rank < count:  # noqa: SIM102
                 if not published(raw[rank, j] for j in range(4)):
-                    pending |= 1 << rank
-        while pending != 0:
+                    pending |= Uint32(1 << rank)
+        wd_t43 = wd.start()
+        while pending != Uint32(0):
             for rank in cutlass.range_constexpr(2):
-                if (pending & (1 << rank)) != 0:
+                if (pending & Uint32(1 << rank)) != Uint32(0):
                     fetch(raw, rank, at(mailbox, first + rank, token, h))
             for rank in cutlass.range_constexpr(2):
-                if (pending & (1 << rank)) != 0:  # noqa: SIM102
+                if (pending & Uint32(1 << rank)) != Uint32(0):  # noqa: SIM102
                     if published(raw[rank, j] for j in range(4)):
-                        pending &= ~(1 << rank)
+                        pending &= Uint32(~(1 << rank) & 0xFFFFFFFF)
+            wd.check(wd_t43, "oproj.consumer.poll_raw", src=first, want=pending, seen=raw[0, 0], address=wd.addr(at(mailbox, first, token, h)))
+        wd.passed("oproj.consumer.poll_raw")
         return raw
 
     @cute.jit
@@ -371,10 +387,14 @@ class OprojConsumer:
         warp, lane = tid // 32, tid % 32
         h = (rank * 128 + tid) * 8
         S: cutlass.Constexpr = (mailbox.shape[0] + self.groups - 1) // self.groups
-        everyone: cutlass.Constexpr = 128 * self.groups
+        everyone: cutlass.Constexpr = self.threads
         if group > 0:
-            first = group * S
-            count = min(S, mailbox.shape[0] - first)
+            if cutlass.const_expr(self.helper):
+                first = (group % 4) * S
+                count = 2
+            else:
+                first = group * S
+                count = min(S, mailbox.shape[0] - first)
             if cutlass.const_expr(self.ordered):
                 raw = self.poll_raw(mailbox, token, h, first, count)
                 for slot in cutlass.range_constexpr(2):
@@ -396,9 +416,17 @@ class OprojConsumer:
                     reduce(recv, mailbox, gather_mc, me, token, h)
             if cutlass.const_expr(self.has_delta):
                 old = self.fragment(pf, 3, tid)
-            attn = self.poll_sum(mailbox, token, h, 0, min(S, mailbox.shape[0]))
-            if cutlass.const_expr(self.groups > 1):
+            if cutlass.const_expr(self.helper):
+                attn = cute.make_rmem_tensor(8, Float32)
                 named_barrier(2, everyone)
+                for half in cutlass.range_constexpr(2):
+                    words = smem_words(at(parts, 3, half, tid, 0))
+                    for i in cutlass.range_constexpr(4):
+                        attn[half * 4 + i] = bits_float(words[i])
+            else:
+                attn = self.poll_sum(mailbox, token, h, 0, min(S, mailbox.shape[0]))
+                if cutlass.const_expr(self.groups > 1):
+                    named_barrier(2, everyone)
             for other in cutlass.range_constexpr(self.groups - 1):
                 if cutlass.const_expr(self.ordered):
                     for slot in cutlass.range_constexpr(2):  # the next ranks, in order
@@ -435,8 +463,9 @@ class OprojConsumer:
                     push_float(dst, partial[0], bars.iterator + 1, peer)
             words = pack8(prefix_value)
             store_words(at(prefix, token, h), words)
-            for r in cutlass.range_constexpr(min(S, mailbox.shape[0])):
-                rearm(at(mailbox, r, token, h))
+            if cutlass.const_expr(not self.helper):
+                for r in cutlass.range_constexpr(min(S, mailbox.shape[0])):
+                    rearm(at(mailbox, r, token, h))
             if cutlass.const_expr(xmoe is not None):
                 cute.arch.fence_acq_rel_gpu()
             self.wait_exchange(bars.iterator + 1)
@@ -473,7 +502,7 @@ class OprojConsumer:
 
     @cute.jit
     def __call__(self, *args):
-        launch(self.kernel, args, (7, args[1].shape[0], 1), 128 * self.groups, 7)
+        launch(self.kernel, args, (7, args[1].shape[0], 1), self.threads, 7)
 
     @cute.kernel
     def kernel(self, args):

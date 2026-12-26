@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Adapted from FlashInfer 0.7.3.dev20261030 (Apache-2.0):
+# Adapted from FlashInfer 0.7.3.dev20261030 (Apache-2.0), with the
+# synchronization fixes of flashinfer-ai/flashinfer#8081:
 # flashinfer/gemm/kernels/dense_bf16_gemm_warp_splitk.py
 """FlashInfer's cp.async-pipelined BF16 GEMM for M <= 32 whose four compute warps hold
-split-K partials (warp split-K), kernel unchanged; the autotune heuristics are dropped
-for per-shape tactics chosen by `decode.py` and compiled before capture.
+split-K partials (warp split-K); the autotune heuristics are dropped for per-shape
+tactics chosen by `decode.py` and compiled before capture.
 
 The weight streams through two cp.async loader warps with an L2 evict_first hint
 (one tile is issued before the PDL wait), the activations through one or two loader
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import os as _os
 import math
 
 import cuda.bindings.driver as _cuda
@@ -45,7 +47,7 @@ _MAX_STAGES = 16
 _MAX_K_TILES = 64
 _SUPPORTED_OUTPUT_TILES = (16, 32)
 _SUPPORTED_TOKEN_TILES = (8, 16, 32)
-_SUPPORTED_K_TILES = (128, 256)
+_SUPPORTED_K_TILES = (128, 256, 512)  # 512: the KDA TP32 in-proj (decode.warp_tactic)
 _SUPPORTED_B_LOADER_WARPS = (1, 2)
 _SMEM_CAPACITY = cutlass.utils.get_smem_capacity_in_bytes("sm_100")
 # Per-SM shared memory is the per-CTA maximum plus the 1 KB the driver reserves
@@ -74,11 +76,17 @@ def _a_fragment_offset(lane, compute_warp, m_iter, phase, k_tile):
     return row * k_tile + (col ^ ((row % 8) * 8))
 
 
-def _b_pair_offset(lane, compute_warp, n_iter, pair, token_tile, k_tile):
+def _b_pair_offset(
+    lane, compute_warp, n_iter, pair, token_tile, k_tile, compact12=False
+):
     """Element offset of one lane's B `ldmatrix.x4` address within a stage."""
     b_atom = lane % 8 + ((lane % 32) // 8) * (token_tile * 8)
     linear = b_atom + pair * 2 * token_tile * 16 + n_iter * 8
     row = linear % token_tile
+    if compact12 and n_iter == 1:
+        # The last four MMA outputs are discarded. Reuse in-bounds rows
+        # 8..11 for those lanes instead of reading beyond the compact stage.
+        row = (row & 3) + 8
     col = linear // token_tile + compute_warp * (k_tile // _COMPUTE_WARPS)
     return row * k_tile + (col ^ ((row % 8) * 8))
 
@@ -96,11 +104,41 @@ def _ldmatrix_x4(smem, offset, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _send_pair(ptr, value, lane, *, loc=None, ip=None):
+    # All 32 lanes of one reduce warp execute the same instruction.
+    llvm.inline_asm(
+        None,
+        [x.ir_value(loc=loc, ip=ip) for x in (ptr, value, lane)],
+        r"""
+    {
+      .reg .pred p;
+      .reg .b16 h;
+      .reg .b32 lo, hi, tmp;
+      cvt.rn.bf16.f32 h, $1;
+      cvt.u32.u16 lo, h;
+      setp.eq.u32 p, lo, 0x8000;
+      selp.b32 lo, 0, lo, p;
+      shfl.sync.bfly.b32 hi, lo, 1, 31, 0xffffffff;
+      shl.b32 hi, hi, 16;
+      or.b32 tmp, hi, lo;
+      and.b32 hi, $2, 1;
+      setp.eq.u32 p, hi, 0;
+      @p multimem.st.relaxed.sys.global.b32 [$0], tmp;
+    }
+    """,
+        "l,f,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
 def _l2_policy_evict_first(*, loc=None, ip=None):
     """64-bit L2 evict_first policy (fraction 1.0).
 
-    Must stay a runtime `createpolicy`: with the equivalent constant, ptxas
-    13.0 emits the invalid `LDGSTS ... [R+UR], desc[UR1]` encoding.
+    Must stay a runtime `createpolicy`: ptxas 13.0 miscompiles the equivalent
+    constant.
     """
     return cutlass.Int64(
         llvm.inline_asm(
@@ -134,6 +172,21 @@ def _cp_async_16_with_policy(dst, src, policy, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _cp_async_wait_all(*, loc=None, ip=None):
+    """Wait for this thread's cp.async copies: the PTX ISA does not define a thread
+    exiting with copies in flight."""
+    llvm.inline_asm(
+        None,
+        [],
+        "cp.async.wait_all;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
 def _issue_weight_tile(
     smem,
     weight,
@@ -153,8 +206,8 @@ def _issue_weight_tile(
 
     Plain Python control flow only: this helper is not preprocessed by the DSL.
     `with_policy` selects the `.L2::cache_hint` form; the pre-barrier
-    prologue tile must use the plain form because ptxas 13.0 misencodes the
-    hinted copy in that position (`LDGSTS ... [R+UR], desc[UR<odd>]`).
+    prologue tile must use the plain form because ptxas 13.0 miscompiles the
+    hinted copy in that position.
     """
     copy_count = output_tile * k_tile_size // (8 * _A_LOADER_THREADS)
     for copy_idx in range(copy_count):
@@ -193,6 +246,61 @@ def _issue_weight_tile(
             )
 
 
+def _stage_mma_sets(
+    sA, sB, a_base, b_base, a_offsets, b_offsets, accx, acc_regs, k_phases, m_iters,
+    n_iters, acc_sets,
+):
+    """One stage's ldmatrix + mma.sync with phase p accumulating into set p % acc_sets
+    (independent dependency chains; plain Python loops, unrolled at trace time)."""
+    a_registers = tuple(
+        tuple(_ldmatrix_x4(sA, a_base + a_offsets[m][p]) for p in range(k_phases))
+        for m in range(m_iters)
+    )
+    b_registers = tuple(
+        tuple(_ldmatrix_x4(sB, b_base + b_offsets[n][q]) for q in range(k_phases // 2))
+        for n in range(n_iters)
+    )
+    for phase in range(k_phases):
+        base_set = (phase % acc_sets) * acc_regs
+        for n_iter in range(n_iters):
+            packed_b = b_registers[n_iter][phase // 2]
+            b_offset = (phase % 2) * 2
+            for m_iter in range(m_iters):
+                acc_base = base_set + (m_iter * n_iters + n_iter) * 4
+                result = prims.mma_sync(
+                    llvm.StructType.get_literal([cutlass.Float32.mlir_type] * 4),
+                    shape=_MMA_SHAPE,
+                    layout_a=prims.MMALayout.ROW,
+                    layout_b=prims.MMALayout.COL,
+                    operand_a=[a_registers[m_iter][phase][i].ir_value() for i in range(4)],
+                    operand_b=[packed_b[b_offset + i].ir_value() for i in range(2)],
+                    operand_c=[accx[acc_base + i].ir_value() for i in range(4)],
+                    multiplicand_a_ptx_type=prims.MMAType.BF16,
+                    multiplicand_b_ptx_type=prims.MMAType.BF16,
+                )
+                for i in range(4):
+                    accx[acc_base + i] = cutlass.Float32(
+                        llvm.extractvalue(cutlass.Float32.mlir_type, result, [i])
+                    )
+
+
+from cutlass import Int32 as _Int32, Uint32 as _Uint32  # noqa: E402
+from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.primitives import asm as _asm  # noqa: E402
+
+
+@_asm(_Uint32)
+def _mapa_shared(pointer, peer):
+    """Peer CTA's shared::cluster address of a local shared pointer."""
+    return "mapa.shared::cluster.u32 $0, $1, $2;", "=r,r,r", (pointer, _Int32(peer))
+
+
+@_asm()
+def _st_async_f32(dst, value, barrier):
+    """One 4-byte st.async to a mapped peer address, completing on the mapped barrier."""
+    code = "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [$0], $1, [$2];"
+    return code, "r,f,r,~{memory}", (_Uint32(dst), cutlass.Float32(value), _Uint32(barrier))
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class WarpSplitKTactic:
     output_tile: int
@@ -200,6 +308,7 @@ class WarpSplitKTactic:
     k_tile: int
     stages: int
     b_loader_warps: int
+    compact12: bool = False
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -209,7 +318,8 @@ def _align_up(value: int, alignment: int) -> int:
 def _smem_bytes(tactic: WarpSplitKTactic) -> int:
     cursor = tactic.output_tile * tactic.k_tile * 2 * tactic.stages
     cursor = _align_up(cursor, 1024)
-    cursor += tactic.token_tile * tactic.k_tile * 2 * tactic.stages
+    rows = 12 if tactic.compact12 else tactic.token_tile
+    cursor += rows * tactic.k_tile * 2 * tactic.stages
     cursor = _align_up(cursor, 16)
     partial_stride = (
         tactic.output_tile * tactic.token_tile // _MAILBOX_GROUP_VALUES
@@ -241,9 +351,44 @@ def _make_smem_layout(dtype, rows: int, cols: int, stages: int):
 
 
 class CpAsyncWarpSplitKKernel:
-    def __init__(self, tactic: WarpSplitKTactic, use_pdl: bool, has_bias: bool) -> None:
+    def __init__(
+        self,
+        tactic: WarpSplitKTactic,
+        use_pdl: bool,
+        has_bias: bool,
+        variant: int = 0,
+        *,
+        draft_publish: int = 0,
+    ) -> None:
+        # variant: measurement / engine arms (0 = the served kernel, unchanged):
+        #   1 weight loads off after tile 0 (MMA engine on stale SMEM); 2 ldmatrix + MMA off
+        #   (delivery only); 3 / 4 two / four independent accumulator sets per warp, summed
+        #   at the end (FP32 reorder of each warp's K sum).
+        self.draft_publish = draft_publish
+        if draft_publish and (
+            draft_publish not in (10, 15)
+            or variant
+            or has_bias
+            or not use_pdl
+            or tactic.output_tile != 32
+            or tactic.token_tile != 16
+        ):
+            raise ValueError("TP8 draft publication requires a 32x16 PDL projection")
+        self.variant = variant
+        self.acc_sets = 2 if variant == 3 else 4 if variant == 4 else 1
+        #   5-8: byte-balanced CEILING arm: 152 / 304 / 456 / 608 CTAs deal the flattened (tile, K tile) units
+        #   evenly (each CTA a contiguous run, one accumulator, no cross-CTA reduce: wrong output,
+        #   timing only).
+        self.deal_ctas = {5: 152, 6: 304, 7: 456, 8: 608}.get(variant, 0)
+        #   9 / 10 (KDA32, exact up to FP32 reorder): cluster split-K, each output tile's K split over
+        #   4 / 2 CTAs of one cluster (contiguous K ranges); the non-leaders st.async their FP32 tile
+        #   partial into the leader's SMEM, the leader adds them in split order, rounds once, stores.
+        self.ksplit = {9: 4, 10: 2, 11: 8}.get(variant, 1)
+        assert self.ksplit == 1 or not has_bias
         self.output_tile = tactic.output_tile
         self.token_tile = tactic.token_tile
+        self.compact12 = tactic.compact12
+        self.activation_rows = 12 if tactic.compact12 else tactic.token_tile
         self.k_tile = tactic.k_tile
         self.stages = tactic.stages
         self.b_loader_warps = tactic.b_loader_warps
@@ -253,15 +398,26 @@ class CpAsyncWarpSplitKKernel:
         self.use_pdl = use_pdl
         self.has_bias = has_bias
         self.smem_bytes = _smem_bytes(tactic)
+        if self.ksplit > 1:  # mailbox (FP32 partials of the non-leaders) + its mbarrier
+            vals = tactic.output_tile * tactic.token_tile
+            self.smem_bytes = _align_up(self.smem_bytes, 16) + (self.ksplit - 1) * vals * 4
+            self.smem_bytes = _align_up(self.smem_bytes, 8) + 8
 
     @cute.experimental.jit
     def __call__(self, weight, activation, bias, output, stream: _cuda.CUstream):
         sA_layout = _make_smem_layout(
             weight.element_type, self.output_tile, self.k_tile, self.stages
         )
-        sB_layout = _make_smem_layout(
-            activation.element_type, self.token_tile, self.k_tile, self.stages
-        )
+        # Only raw pointers are used for B. Three 8x128 allocation units
+        # hold a 12x256 stage while retaining the eight-row layout atom.
+        if const_expr(self.compact12):
+            sB_layout = _make_smem_layout(
+                activation.element_type, 8, 128, self.stages * 3
+            )
+        else:
+            sB_layout = _make_smem_layout(
+                activation.element_type, self.token_tile, self.k_tile, self.stages
+            )
         tiled_mma = cute.make_tiled_mma(
             warp.MmaF16BF16Op(weight.element_type, cutlass.Float32, _MMA_SHAPE),
             cute.make_layout((1, 1, _COMPUTE_WARPS)),
@@ -271,11 +427,14 @@ class CpAsyncWarpSplitKKernel:
             weight, activation, bias, output, sA_layout, sB_layout, tiled_mma
         ).launch(
             grid=(
-                cute.ceil_div(weight.shape[0], self.output_tile),
+                self.deal_ctas
+                if const_expr(self.deal_ctas)
+                else cute.ceil_div(weight.shape[0], self.output_tile) * self.ksplit,
                 cute.ceil_div(activation.shape[0], self.token_tile),
                 1,
             ),
             block=(self.threads, 1, 1),
+            **({"cluster": (self.ksplit, 1, 1)} if self.ksplit > 1 else {}),
             smem=cute.Int64(self.smem_bytes),
             stream=stream,
             use_pdl=self.use_pdl,
@@ -334,18 +493,52 @@ class CpAsyncWarpSplitKKernel:
         )
         bar_full = bar_full_arr.iterator
         bar_empty = bar_empty_arr.iterator
+        mail_count = (self.ksplit - 1) * values_per_lane * cute.arch.WARP_SIZE
+        mail, mail_bar = None, None
+        if const_expr(self.ksplit > 1):
+            mail = cute_ext.allocate(
+                cutlass.Float32,
+                cute.AddressSpace.smem,
+                cute.make_layout(mail_count),
+                alignment=16,
+            )
+            mail_bar_arr = cute_ext.allocate(
+                cutlass.Int64,
+                cute.AddressSpace.smem,
+                cute.make_layout(1),
+                alignment=8,
+            )
+            mail_bar = mail_bar_arr.iterator
 
         k_tile_count = cute.size(weight, mode=[1]) // self.k_tile
+        k_tiles_full = k_tile_count
+        split, k0 = 0, 0  # Python ints: the served kernel (ksplit 1) traces unchanged
+        if const_expr(self.ksplit > 1):
+            split = output_tile_idx % self.ksplit
+            output_tile_idx = output_tile_idx // self.ksplit
+            k_tile_count = k_tile_count // self.ksplit
+            k0 = split * k_tile_count
+        unit0 = cutlass.Int32(0)
+        units = 0
+        if const_expr(self.deal_ctas):
+            units = (cute.size(weight, mode=[0]) // self.output_tile) * k_tiles_full
+            k_tile_count = -(-units // self.deal_ctas)
+            unit0 = (output_tile_idx * (units - k_tile_count)) // (self.deal_ctas - 1)
+            output_tile_idx = (unit0 + k_tile_count - 1) // k_tiles_full
 
         if warp_idx < _A_LOADER_WARPS:
             # Tile 0 has no mbarrier dependency: issue it before the init handshake
             # so its DRAM latency overlaps init and the CTA barrier.
+            first_tile, first_k = output_tile_idx, cutlass.Int32(k0)
+            if const_expr(self.deal_ctas):
+                first_tile = unit0 // k_tiles_full
+                first_k = unit0 - first_tile * k_tiles_full
             _issue_weight_tile(
                 sA,
                 weight,
                 tidx,
-                output_tile_idx,
-                0,
+                first_tile,
+                first_k,
                 0,
                 cutlass.Int64(0),
                 self.output_tile,
@@ -359,9 +552,20 @@ class CpAsyncWarpSplitKKernel:
             if lane_idx < self.stages:
                 cute.arch.mbarrier_init(bar_full + lane_idx, self.load_threads)
                 if const_expr(reuse_stages):
-                    cute.arch.mbarrier_init(bar_empty + lane_idx, _COMPUTE_WARPS)
+                    # Every compute lane releases the stage it read (see the K loop).
+                    cute.arch.mbarrier_init(
+                        bar_empty + lane_idx, _COMPUTE_WARPS * cute.arch.WARP_SIZE
+                    )
+            if const_expr(self.ksplit > 1):
+                if lane_idx == 0:
+                    cute.arch.mbarrier_init(mail_bar, 1)
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
+        if const_expr(self.ksplit > 1):
+            if tidx == 0:
+                if split == 0:
+                    cute.arch.mbarrier_arrive_and_expect_tx(mail_bar, mail_count * 4)
+            cute.arch.cluster_arrive_relaxed()
 
         if warp_idx < _A_LOADER_WARPS:
             # Weights stream through L2 evict_first so the activation rows every
@@ -373,58 +577,81 @@ class CpAsyncWarpSplitKKernel:
                 stage = k_tile % self.stages
                 if const_expr(reuse_stages):
                     cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
-                _issue_weight_tile(
-                    sA,
-                    weight,
-                    tidx,
-                    output_tile_idx,
-                    k_tile,
-                    stage,
-                    weight_policy,
-                    self.output_tile,
-                    self.k_tile,
-                    True,
-                )
+                unit_tile, unit_k = output_tile_idx, k0 + k_tile
+                if const_expr(self.deal_ctas):
+                    unit = unit0 + k_tile
+                    unit_tile = unit // k_tiles_full
+                    unit_k = unit - unit_tile * k_tiles_full
+                if const_expr(self.variant != 1):
+                    _issue_weight_tile(
+                        sA,
+                        weight,
+                        tidx,
+                        unit_tile,
+                        unit_k,
+                        stage,
+                        weight_policy,
+                        self.output_tile,
+                        self.k_tile,
+                        True,
+                    )
                 prims.cp_async_mbarrier_arrive((bar_full + stage).llvm_ptr, noinc=True)
                 if stage == self.stages - 1:
                     empty_phase = empty_phase ^ 1
+            _cp_async_wait_all()
         elif warp_idx < self.compute_warp_base:
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
             b_loader_threads = self.b_loader_warps * 32
             local_tid = tidx - _A_LOADER_WARPS * 32
-            copy_count = self.token_tile * self.k_tile // (8 * b_loader_threads)
+            copy_count = self.activation_rows * self.k_tile // (8 * b_loader_threads)
             empty_phase = cutlass.Int32(1)
             for k_tile in cutlass.range(k_tile_count, unroll=1):
                 stage = k_tile % self.stages
                 if const_expr(reuse_stages):
                     cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
+                # For TP8 k5 B2, let the KDA core launch before the last
+                # activation loads. The consumer still waits for completion.
+                if const_expr(self.use_pdl and self.compact12 and self.variant == 0):  # noqa: SIM102
+                    if k_tile == 23:
+                        cute.arch.griddepcontrol_launch_dependents()
+                x_k = k0 + k_tile
+                if const_expr(self.deal_ctas):
+                    x_unit = unit0 + k_tile
+                    x_k = x_unit - (x_unit // k_tiles_full) * k_tiles_full
                 for copy_idx in cutlass.range_constexpr(copy_count):
                     linear = local_tid * 8 + copy_idx * b_loader_threads * 8
                     row = linear // self.k_tile
                     col = linear % self.k_tile
                     global_row = token_tile_idx * self.token_tile + row
                     # Out-of-range token rows are discarded by the output predicate.
-                    if global_row < cute.size(activation, mode=[0]):
+                    if const_expr(self.compact12):
+                        active = True
+                    else:
+                        active = global_row < cute.size(activation, mode=[0])
+                    if active:
                         dst = (
                             sB.iterator.raw_ptr()
-                            + stage * self.token_tile * self.k_tile
+                            + stage * self.activation_rows * self.k_tile
                             + row * self.k_tile
                             + (col ^ ((row % 8) * 8))
                         )
                         src = activation.iterator.raw_ptr() + activation.layout(
                             (
                                 global_row,
-                                k_tile * self.k_tile + col,
+                                x_k * self.k_tile + col,
                             )
                         )
                         prims.cp_async_shared_global(dst, src, 16, "cg")
                 prims.cp_async_mbarrier_arrive((bar_full + stage).llvm_ptr, noinc=True)
                 if stage == self.stages - 1:
                     empty_phase = empty_phase ^ 1
-            if const_expr(self.use_pdl):
+            if const_expr(
+                self.use_pdl and not (self.compact12 and self.variant == 0)
+            ):
                 # This grid-level hint is idempotent across B-loader warps.
                 cute.arch.griddepcontrol_launch_dependents()
+            _cp_async_wait_all()
         else:
             if const_expr(self.has_bias):
                 # Each reduce lane owns one output feature (32 % output_tile == 0).
@@ -442,6 +669,11 @@ class CpAsyncWarpSplitKKernel:
                 cutlass.Float32,
             )
             acc.fill(0.0)
+            acc_regs = cute.size(acc)
+            accx = cute.make_rmem_tensor(
+                cute.make_layout(acc_regs * self.acc_sets), cutlass.Float32
+            )
+            accx.fill(0.0)
             k_phases = self.k_tile // (_COMPUTE_WARPS * _MMA_SHAPE[2])
             m_iters = self.output_tile // _MMA_SHAPE[0]
             n_iters = self.token_tile // _MMA_SHAPE[1]
@@ -465,13 +697,14 @@ class CpAsyncWarpSplitKKernel:
                         pair,
                         self.token_tile,
                         self.k_tile,
+                        self.compact12,
                     )
                     for pair in range(k_phases // 2)
                 )
                 for n_iter in range(n_iters)
             )
             a_stage_elems = self.output_tile * self.k_tile
-            b_stage_elems = self.token_tile * self.k_tile
+            b_stage_elems = self.activation_rows * self.k_tile
             full_phase = cutlass.Int32(0)
             # The K-tile count is static: unrolling fully folds `stage`, barrier
             # addresses and phases to constants, so every ldmatrix is
@@ -481,59 +714,72 @@ class CpAsyncWarpSplitKKernel:
                 cute.arch.mbarrier_wait(bar_full + stage, full_phase)
                 a_base = stage * a_stage_elems
                 b_base = stage * b_stage_elems
-                a_registers = tuple(
-                    tuple(
-                        _ldmatrix_x4(sA, a_base + a_offsets[m_iter][phase])
-                        for phase in range(k_phases)
+                if const_expr(self.variant == 0):
+                    a_registers = tuple(
+                        tuple(
+                            _ldmatrix_x4(sA, a_base + a_offsets[m_iter][phase])
+                            for phase in range(k_phases)
+                        )
+                        for m_iter in range(m_iters)
                     )
-                    for m_iter in range(m_iters)
-                )
-                b_registers = tuple(
-                    tuple(
-                        _ldmatrix_x4(sB, b_base + b_offsets[n_iter][pair])
-                        for pair in range(k_phases // 2)
+                    b_registers = tuple(
+                        tuple(
+                            _ldmatrix_x4(sB, b_base + b_offsets[n_iter][pair])
+                            for pair in range(k_phases // 2)
+                        )
+                        for n_iter in range(n_iters)
                     )
-                    for n_iter in range(n_iters)
-                )
-                for phase in cutlass.range_constexpr(k_phases):
-                    for n_iter in cutlass.range_constexpr(n_iters):
-                        packed_b = b_registers[n_iter][phase // 2]
-                        b_offset = (phase % 2) * 2
-                        for m_iter in cutlass.range_constexpr(m_iters):
-                            acc_base = (m_iter * n_iters + n_iter) * 4
-                            result = prims.mma_sync(
-                                llvm.StructType.get_literal(
-                                    [cutlass.Float32.mlir_type] * 4
-                                ),
-                                shape=_MMA_SHAPE,
-                                layout_a=prims.MMALayout.ROW,
-                                layout_b=prims.MMALayout.COL,
-                                operand_a=[
-                                    a_registers[m_iter][phase][i].ir_value()
-                                    for i in range(4)
-                                ],
-                                operand_b=[
-                                    packed_b[b_offset + i].ir_value() for i in range(2)
-                                ],
-                                operand_c=[
-                                    acc[acc_base + i].ir_value() for i in range(4)
-                                ],
-                                multiplicand_a_ptx_type=prims.MMAType.BF16,
-                                multiplicand_b_ptx_type=prims.MMAType.BF16,
-                            )
-                            for i in cutlass.range_constexpr(4):
-                                acc[acc_base + i] = cutlass.Float32(
-                                    llvm.extractvalue(
-                                        cutlass.Float32.mlir_type,
-                                        result,
-                                        [i],
-                                    )
+                    for phase in cutlass.range_constexpr(k_phases):
+                        for n_iter in cutlass.range_constexpr(n_iters):
+                            packed_b = b_registers[n_iter][phase // 2]
+                            b_offset = (phase % 2) * 2
+                            for m_iter in cutlass.range_constexpr(m_iters):
+                                acc_base = (m_iter * n_iters + n_iter) * 4
+                                result = prims.mma_sync(
+                                    llvm.StructType.get_literal(
+                                        [cutlass.Float32.mlir_type] * 4
+                                    ),
+                                    shape=_MMA_SHAPE,
+                                    layout_a=prims.MMALayout.ROW,
+                                    layout_b=prims.MMALayout.COL,
+                                    operand_a=[
+                                        a_registers[m_iter][phase][i].ir_value()
+                                        for i in range(4)
+                                    ],
+                                    operand_b=[
+                                        packed_b[b_offset + i].ir_value() for i in range(2)
+                                    ],
+                                    operand_c=[
+                                        acc[acc_base + i].ir_value() for i in range(4)
+                                    ],
+                                    multiplicand_a_ptx_type=prims.MMAType.BF16,
+                                    multiplicand_b_ptx_type=prims.MMAType.BF16,
                                 )
+                                for i in cutlass.range_constexpr(4):
+                                    acc[acc_base + i] = cutlass.Float32(
+                                        llvm.extractvalue(
+                                            cutlass.Float32.mlir_type,
+                                            result,
+                                            [i],
+                                        )
+                                    )
+                if const_expr(self.variant >= 3):
+                    _stage_mma_sets(
+                        sA, sB, a_base, b_base, a_offsets, b_offsets, accx,
+                        acc_regs, k_phases, m_iters, n_iters, self.acc_sets,
+                    )
                 if const_expr(reuse_stages):
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(bar_empty + stage)
+                    # Every lane arrives: an arrive orders only its own thread's
+                    # ldmatrix reads before the loaders' next cp.async into the stage.
+                    cute.arch.mbarrier_arrive(bar_empty + stage)
                 if stage == self.stages - 1:
                     full_phase = full_phase ^ 1
+            if const_expr(self.variant >= 3):
+                for i in cutlass.range_constexpr(acc_regs):
+                    total_i = accx[i]
+                    for a_set in cutlass.range_constexpr(1, self.acc_sets):
+                        total_i = total_i + accx[a_set * acc_regs + i]
+                    acc[i] = total_i
             for value in cutlass.range_constexpr(values_per_lane):
                 atom = value % 4
                 fragment = value // 4
@@ -568,16 +814,57 @@ class CpAsyncWarpSplitKKernel:
                     total = total + bias_value
                 final_acc[value] = total
 
-            output_base = output_tile_idx * self.output_tile
-            token_base = token_tile_idx * self.token_tile
-            for value in cutlass.range_constexpr(values_per_lane):
-                linear = value * cute.arch.WARP_SIZE + lane_idx
-                feature = linear % self.output_tile
-                token = linear // self.output_tile
-                if token_base + token < cute.size(output, mode=[0]):
-                    output[token_base + token, output_base + feature] = final_acc[
-                        value
-                    ].to(output.element_type)
+            if const_expr(self.ksplit > 1):
+                cute.arch.cluster_wait()  # the leader's mailbox barrier is armed
+                if split != 0:
+                    dst_bar = _mapa_shared(mail_bar, 0)
+                    for value in cutlass.range_constexpr(values_per_lane):
+                        linear = value * cute.arch.WARP_SIZE + lane_idx
+                        dst = _mapa_shared(
+                            mail.iterator
+                            + (split - 1) * values_per_lane * cute.arch.WARP_SIZE
+                            + linear,
+                            0,
+                        )
+                        _st_async_f32(dst, final_acc[value], dst_bar)
+                else:
+                    cute.arch.mbarrier_wait(mail_bar, 0)
+                    for value in cutlass.range_constexpr(values_per_lane):
+                        linear = value * cute.arch.WARP_SIZE + lane_idx
+                        total = final_acc[value]
+                        for peer in cutlass.range_constexpr(1, self.ksplit):
+                            total = total + mail[
+                                (peer - 1) * values_per_lane * cute.arch.WARP_SIZE + linear
+                            ]
+                        final_acc[value] = total
+
+            if const_expr(self.use_pdl):
+                # Only the B loaders waited, and their asynchronous mbarrier arrives do
+                # not order this warp's stores after the prerequisite grids.
+                cute.arch.griddepcontrol_wait()
+            if const_expr(self.draft_publish != 0):
+                # One 16-row tile. The unused bias arg holds our source rank's MC
+                # address. The paired receiver writes the new residual.
+                slot = bias[0]
+                for token in cutlass.range_constexpr(self.draft_publish):
+                    byte = (token * 8 * 7168 + output_tile_idx * 32 + lane_idx) * 2
+                    _send_pair(
+                        slot + byte.to(cutlass.Int64), final_acc[token], lane_idx
+                    )
+            else:
+                output_base = output_tile_idx * self.output_tile
+                token_base = token_tile_idx * self.token_tile
+                for value in cutlass.range_constexpr(values_per_lane):
+                    linear = value * cute.arch.WARP_SIZE + lane_idx
+                    feature = linear % self.output_tile
+                    token = linear // self.output_tile
+                    store = token_base + token < cute.size(output, mode=[0])
+                    if const_expr(self.ksplit > 1):
+                        store = store & (split == 0)
+                    if store:
+                        output[token_base + token, output_base + feature] = final_acc[
+                            value
+                        ].to(output.element_type)
 
 
 def _view(tensor, *, dynamic_m=False):
@@ -591,6 +878,10 @@ def _view(tensor, *, dynamic_m=False):
 
 
 def check_tactic(tactic: WarpSplitKTactic, n: int, k: int) -> None:
+    if tactic.compact12 and (
+        (n, k) != (6288, 7168) or tactic != WarpSplitKTactic(16, 16, 256, 5, 2, True)
+    ):
+        raise ValueError("compact activation ring requires the TP8 KDA tactic")
     if tactic.output_tile not in _SUPPORTED_OUTPUT_TILES or n % tactic.output_tile:
         raise ValueError(f"output_tile {tactic.output_tile} for N={n}")
     if tactic.token_tile not in _SUPPORTED_TOKEN_TILES:
@@ -609,7 +900,9 @@ def check_tactic(tactic: WarpSplitKTactic, n: int, k: int) -> None:
 
 
 @functools.cache
-def compile_warp_splitk(device_index: int, n: int, k: int, tactic: WarpSplitKTactic):
+def compile_warp_splitk(
+    device_index: int, n: int, k: int, tactic: WarpSplitKTactic, variant: int = 0
+):
     """Code for an [n, k] weight with dynamic M (at most 32 rows), PDL on."""
     check_tactic(tactic, n, k)
     dtype = _torch.bfloat16
@@ -626,7 +919,7 @@ def compile_warp_splitk(device_index: int, n: int, k: int, tactic: WarpSplitKTac
         )
         stream = _cuda.CUstream(_torch.cuda.current_stream().cuda_stream)
         return cute_ext.compile(
-            CpAsyncWarpSplitKKernel(tactic, True, False), *args, stream
+            CpAsyncWarpSplitKKernel(tactic, True, False, variant), *args, stream
         )
 
 
@@ -634,21 +927,34 @@ class PreparedWarpSplitK:
     """`out[M, N] = x[M, K] @ weight[N, K]^T` for M <= 32 with a tactic per M;
     `x` and `out` packed row-major, 32 B aligned."""
 
-    def __init__(self, weight, tactics):
+    def __init__(self, weight, tactics, variant=0):
         n, k = weight.shape
         if weight.dtype != _torch.bfloat16 or weight.stride() != (k, 1):
             raise ValueError("warp split-K weights are packed BF16 [N, K]")
         if weight.data_ptr() % 32 or any(m > _MAX_M for m in tactics):
             raise ValueError("warp split-K: 32 B aligned weight, M <= 32")
+        if any(t.compact12 and (m != 12 or variant) for m, t in tactics.items()):
+            raise ValueError("compact activation ring requires exactly 12 rows")
         self.weight, self.tactics = weight, dict(tactics)
         index = weight.device.index
         self.codes = {
-            m: compile_warp_splitk(index, n, k, t) for m, t in self.tactics.items()
+            m: compile_warp_splitk(index, n, k, t, variant) for m, t in self.tactics.items()
         }
         self.weight_view = _view(weight)
 
     def run(self, x, out):
         code = self.codes[x.shape[0]]
+        # KDA32 measurement hook (default off): K31_KDA32_INPROJ_V=<variant> swaps in a measurement variant for
+        # the [K31_KDA32_INPROJ_N (1680), k] weight; read per call (capture time), compiled on first use.
+        variant = int(_os.environ.get("K31_KDA32_INPROJ_V", "0"))
+        if variant and str(self.weight.shape[0]) in _os.environ.get("K31_KDA32_INPROJ_N", "1680").split(":"):
+            n, k = self.weight.shape
+            tactic = self.tactics[x.shape[0]]
+            # dealing arms (5-8) need 1-4 CTAs per SM resident: cap the ring (KDABYTES E1 at TP32: v6 at 9 stages)
+            stages = int(_os.environ.get("K31_KDA32_INPROJ_ST", "0")) or {6: 9, 7: 6, 8: 4, 9: 6, 10: 9}.get(variant, 0)
+            if stages:
+                tactic = dataclasses.replace(tactic, stages=min(stages, tactic.stages))
+            code = compile_warp_splitk(self.weight.device.index, n, k, tactic, variant)
         stream = _cuda.CUstream(_torch.cuda.current_stream(x.device).cuda_stream)
         # The kernel never reads its bias argument; a row of ``out`` fills it.
         bias = _view(out[0])

@@ -35,19 +35,67 @@ HEAD_GATHER = {(16, 16): "1-8:1"}
 # VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: measured faster than NCCL's ring all-gather in A/B
 # (2-node microbench).
 HEAD_GATHER_OPT = {(8, 8): "1-40:1"}
+# TP32 x DCP32 (TP32-NONLAYER, 12-11): the same 1-8 verify rows; without it TP32
+# takes NCCL's ring all-gather (~75 us at 32 ranks vs ~8). K31_TP32_HG=0: stock.
+HEAD_GATHER_TP32 = {(32, 32): "1-8:1"}
+# Hybrid DP x (TP-G + DCP-G) EP decode (HDO-LG): the group's verify rows
+# (1 + k per request, b <= 12 at k5 = 72 rows) at TP4 / TP8; without it the hybrid
+# took NCCL's ring all-gather (V1 TP8 b4: 283 us/step). K31_HYB_HG=0: stock.
+HEAD_GATHER_HYB = {(8, 8): "1-72:1", (4, 4): "1-72:1"}
+# VLLM_KIMI_K3_HYBRID_WIDE_DECODE: the hybrid TP8 x DCP8 verify rows up to 128 (b <= 16
+# at k7); without it 73-128 rows take NCCL's ring all-gather. Same bytes.
+HEAD_GATHER_HYB_WIDE = {(8, 8): "1-128:1"}
 
 
-def head_gather_rows(tp, dcp):
+def head_gather_rows(tp, dcp, hybrid=False):
     """The HEAD_GATHER spec of this (TP, DCP) pair (with the optional entries)."""
+    import os
+
     import vllm.envs as envs
 
+    if hybrid:
+        if os.environ.get("K31_HYB_HG", "1") != "1":
+            return ""
+        table = dict(HEAD_GATHER_HYB)
+        if envs.VLLM_KIMI_K3_HYBRID_WIDE_DECODE:
+            table.update(HEAD_GATHER_HYB_WIDE)
+        return table.get((tp, dcp), "")
     table = dict(HEAD_GATHER)
+    if envs.VLLM_KIMI_K3_TP16_WIDE_VERIFY:  # two to four requests, 7 draft tokens
+        table[(16, 16)] = "1-32:1"
+    if os.environ.get("K31_TP32_HG", "1") == "1":
+        table.update(HEAD_GATHER_TP32)
     if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
         table.update(HEAD_GATHER_OPT)
     return table.get((tp, dcp), "")
 
 
-def install_logits_gather(model, group, tp, rank, device, dcp=1):
+def _tp16_verify_rows(device, shard):
+    """Standalone K3.1 GB300 DSpark k5 target, B4 and B6 only."""
+    if shard != 10240:
+        return ()
+    from vllm.config import get_current_vllm_config_or_none
+
+    cfg = get_current_vllm_config_or_none()
+    if cfg is None or cfg.speculative_config is None:
+        return ()
+    spec = cfg.speculative_config
+    pc = getattr(spec, "target_parallel_config", None)
+    if (
+        pc is None
+        or pc.enable_expert_parallel
+        or pc.tensor_parallel_size != 16
+        or pc.decode_context_parallel_size != 16
+        or pc.pipeline_parallel_size != 1
+        or pc.data_parallel_size != 1
+        or spec.num_speculative_tokens != 5
+        or torch.cuda.get_device_capability(device) != (10, 3)
+    ):
+        return ()
+    return tuple(6 * b for b in (4, 6) if b <= cfg.scheduler_config.max_num_seqs)
+
+
+def install_logits_gather(model, group, tp, rank, device, dcp=1, hybrid=False):
     """Route `model`'s logits gather (`logits_processor._gather_logits`, an
     instance attribute: other LogitsProcessors keep theirs) through a HeadGather for
     the HEAD_GATHER rows of this (TP, DCP) pair. Collective over `group` (the TP
@@ -70,10 +118,20 @@ def install_logits_gather(model, group, tp, rank, device, dcp=1):
         or getattr(head, "tp_size", 1) != tp
     ):
         return ()
-    table = batch_table(head_gather_rows(tp, dcp))
+    table = batch_table(head_gather_rows(tp, dcp, hybrid))
     rows = tuple(sorted(r for r, on in table.items() if on))
     if not rows or tp == 1 or not lp.use_all_gather:
         return ()
+    if hybrid and tp == dcp == 8:
+        from ..logits_shapes import wide_logits_rows
+
+        rows += wide_logits_rows(tp, device, weight.shape[0], draft=False)
+    elif tp == dcp == 8:
+        from ..logits_shapes import standalone_logits_rows
+
+        rows += standalone_logits_rows(tp, device, weight.shape[0])
+    elif not hybrid and tp == dcp == 16:
+        rows += _tp16_verify_rows(device, weight.shape[0])
     served = _install_gather(lp, group, device, tp, rank, weight.shape[0], rows)
     if served:
         logger.info_once("Specialized decode logits gather: Lamport rows %s", served)
@@ -91,8 +149,17 @@ class HeadGather:
     only after its previous gather kernel finished reading and re-arming. This
     assumes every call on a rank runs on one stream, in call order (the target's
     `compute_logits` on the model runner's stream): calls issued from another
-    stream could overlap a gather of the other parity. Calls under a graph capture,
-    and other shapes, take `stock`.
+    stream could overlap a gather of the other parity. Other shapes take `stock`.
+
+    Calls under a graph capture take `stock`, except under K31_DRS=1 (default off):
+    then they use a third mailbox (index 2) of their own: a
+    graph replays the parity it was captured with, so it cannot alternate. Two
+    replays of a captured gather on a rank are separated by that rank's next target
+    forward (dozens of TP collectives, each of which needs every peer's push, made in
+    stream order after its gather kernel finished reading and re-arming), so a peer
+    never pushes into mailbox 2 before this rank re-armed it. Eager calls keep
+    alternating 0 / 1 and never touch 2. (GRAPH lane, 12-11; was: captures took
+    `stock`, NCCL's ring all-gather, 33 us + a 5 us transpose vs ~8 us.)
 
     Construction allocates the mailbox (a collective over `group`) and arms it;
     the caller orders every rank's construction before the first call
@@ -104,7 +171,17 @@ class HeadGather:
         self.tp, self.rank, self.shard = tp, rank, shard
         self.rows, self.cap = frozenset(rows), max(rows)
         words = shard // 2
-        self.box = LamportRows(group, device, (2, self.cap, words * tp), PAIR_SENT)
+        # K31_DRS=1 only: a third mailbox for graph captures (see above).
+        import os
+
+        from vllm.v1.worker.gpu.drs import drs_env_on
+
+        # K31_HG_CAPTURE=1 (bench): the capture mailbox without K31_DRS (the
+        # in-step bench captures one graph per case and replays it back to back,
+        # each replay separated by a full target forward as under DRS).
+        self.capturable = drs_env_on() or os.environ.get("K31_HG_CAPTURE") == "1"
+        nbox = 3 if self.capturable else 2
+        self.box = LamportRows(group, device, (nbox, self.cap, words * tp), PAIR_SENT)
         self.kernel = compile_gather(tp, words, self.cap, PAIR_SENT, True, True, device)
         self.ctas = {m: gather_ctas(m, words * tp // 4) for m in rows}
         self.parity = 0
@@ -112,15 +189,23 @@ class HeadGather:
 
     def __call__(self, logits, stock):
         rows = logits.shape[0] if logits.dim() == 2 else 0
+        from vllm.v1.worker.gpu import k31_ab
+
         if (
-            rows not in self.rows
+            k31_ab.env("K31_HG_RT", "1") == "0"  # runtime: stock (bench / K31_AB A/B)
+            or rows not in self.rows
             or logits.dtype != torch.bfloat16
             or logits.shape[1] != self.shard
-            or torch.cuda.is_current_stream_capturing()
         ):
             return stock(logits)
-        box, mc = self.box.view(self.parity)
-        self.parity ^= 1
+        if torch.cuda.is_current_stream_capturing():
+            if not self.capturable:
+                return stock(logits)
+            box, mc = self.box.view(2)
+        else:
+            box, mc = self.box.view(self.parity)
+            self.parity ^= 1
+        k31_ab.note("hg")
         out = logits.new_empty((rows, self.shard * self.tp))
         shard = logits.contiguous().view(torch.int32)
         self.kernel(shard, out.view(torch.int32), box, mc, self.rank, self.ctas[rows])

@@ -80,6 +80,22 @@ FI_KERNEL = {
     "64:prims_ts,65-320:trtllm",
     "dcp": "1-19:prims_ts,20-39:trtllm,40-320:prims_ts",
 }
+# K31DSA_FI_DCP_AB=<batch table> (attn_r9 AR9-PT; K31_AB capture-time switch, default
+# unset = served): under DCP, the listed batches (rows) run that FlashInfer kernel instead
+# of FI_KERNEL's, e.g. "20-39:prims_ts" (GB300 1 GPU layer context, exposed us/layer at
+# 24 rows: DCP8 prims_ts 9.0-9.7 vs trtllm-gen 15.9-16.8, DCP4 11.6 vs 17.6). Both kernels
+# are provisioned for those batches (prims_ts plans, and DcpValue in both LSE bases), so
+# one server captures either per K31_AB variant. Unlisted batches keep the served kernel.
+FI_DCP_AB = "K31DSA_FI_DCP_AB"
+
+
+def fi_dcp_override(rows, spec):
+    """The FlashInfer kernel a K31DSA_FI_DCP_AB table `spec` gives a DCP batch of
+    `rows` (None: not listed, or not a FlashInfer kernel)."""
+    if not spec:
+        return None
+    choice = batch_table(spec).get(rows)
+    return choice if choice in KERNELS else None
 # prims_ts plans: a plan serves any batch up to its rows, and FlashInfer picks its
 # split-KV schedule from them and from the top-k width, so a batch runs on the plan
 # the stock decode gives it (bit-identical output). A wider plan can be faster (DCP8
@@ -169,9 +185,28 @@ class _Plans:
             for rows, heads, lse in todo
         )
         workspace = torch.empty(size, dtype=torch.uint8, device=device)
+        # Cold compile (startup only; same plans): helper processes compile the
+        # schedules of every shape in parallel, and the node's ranks skip a
+        # kernel another process is compiling instead of queueing behind it
+        # (vllm/v1/attention/backends/mla/prims_ts_jit.py).
+        from vllm.v1.attention.backends.mla import prims_ts_jit
+
+        groups: dict[tuple, list[int]] = {}
         for rows, heads, lse in todo:
+            groups.setdefault((heads, lse), []).append(rows)
+        for (heads, lse), rows in groups.items():
+            prims_ts_jit.start_precompile(sorted(rows), heads, fmt, topk, lse)
+        prims_ts_jit.wait_precompile()
+        prims_ts_jit.enable_parallel_jit()
+
+        def make_plan(shape):
+            rows, heads, lse = shape
             plan = BatchSparseMLADecodePagedTSWrapper(workspace)
             plan.plan(device, rows, heads, return_lse=lse, **kwargs)
+            return plan
+
+        plans, _ = prims_ts_jit.plan_all(make_plan, todo)
+        for (rows, heads, lse), plan in plans.items():
             self.plans[device, rows, heads, lse, *key] = plan
 
     def get(self, device, rows, heads, lse, fmt, topk):
@@ -210,6 +245,7 @@ class FlashInferCore:
         rank=0,
         capacities=None,
         widths=(),
+        provision=(),
     ):
         self.impl, self.layer, self.heads = impl, layer, heads
         self.slots, self.valid, self.latent, self.lse = buffers
@@ -217,7 +253,9 @@ class FlashInferCore:
         self.fmt = getattr(impl, "prims_ts_format", "native")
         self.topk = self.slots.shape[1]
         self.device = self.slots.device
+        # `provision`: batches that may also run prims_ts (K31DSA_FI_DCP_AB variants).
         batches = [m for m, k in kernels.items() if k == "prims_ts"]
+        batches += [m for m in provision if m not in batches]
         plan_rows = {m: plan_rows_for(m, capacities) for m in batches}
         # {rows: (plan rows, packed-query offsets)}
         self.plan_rows = {
@@ -272,10 +310,11 @@ class FlashInferCore:
         view = torch.float8_e4m3fn if self.fmt == "native" else torch.uint8
         return flat_kv_row_view(cache.view(view), block_size)
 
-    def decode(self, query, cache, slots, valid, block_size):
+    def decode(self, query, cache, slots, valid, block_size, kernel=None):
         """The sparse decode of `query` over this rank's flat rows `slots` of
         the packed `cache` (a compacted prefix of `valid` per row; e.g. from a
-        fused top-k that emits them) -> as `run`."""
+        fused top-k that emits them) -> as `run`. `kernel`: overrides the batch's
+        kernel (K31DSA_FI_DCP_AB; it must be provisioned)."""
         rows, heads = query.shape[0], self.heads
         assert query.shape[1] == heads
         kv, stride_rows = self.rows(cache, block_size)
@@ -284,7 +323,7 @@ class FlashInferCore:
         lse = None
         if self.dcp > 1:
             lse = self.lse[: rows * heads].view(rows, heads)
-        if self.kernels[rows] == "prims_ts":
+        if (kernel or self.kernels[rows]) == "prims_ts":
             self.prims_ts(query, kv, slots, valid, latent, lse)
         else:
             self.trtllm(query, kv, stride_rows, slots, valid, latent, lse, block_size)

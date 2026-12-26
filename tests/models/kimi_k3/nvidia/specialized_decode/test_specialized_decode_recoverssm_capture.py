@@ -55,6 +55,15 @@ from vllm.models.kimi_k3.nvidia.specialized_decode.recoverssm.kernels import (  
 HEADS, Q, MAX_REQS = 12, 5, 64  # TP8 rank, DSpark k = 4, max-num-seqs 64
 
 
+@pytest.fixture(autouse=True)
+def _dim_first_conv_state(monkeypatch):
+    """The stock commit reads the caches of these tests: [slot, channel, window]."""
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.mamba.mamba_utils.get_conv_state_layout",
+        lambda: "DS",
+    )
+
+
 def _records(gen):
     records = allocate_records(MAX_REQS, HEADS, Q, D, torch.bfloat16, DEVICE)
     records.correction.normal_(generator=gen)

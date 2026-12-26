@@ -24,8 +24,9 @@ def _kda_builder(use_recoverssm: bool = True) -> KimiK3KDAMetadataBuilder:
     builder.use_recoverssm = use_recoverssm
     builder.recoverssm_context = None
     builder.device = torch.device("cpu")
+    builder.num_spec = 4
     builder.vllm_config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=6)
+        scheduler_config=SimpleNamespace(max_num_seqs=6), parallel_config=None
     )
     return builder
 
@@ -97,11 +98,19 @@ def _fake_base_init(use_recoverssm: bool):
 
 
 def _make_state(use_recoverssm: bool, model=None) -> KimiK3ModelState:
-    model = model or SimpleNamespace(specialized_decode_config=None)
+    model = model or SimpleNamespace(
+        specialized_decode_config=None, specialized_decode=None
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=None,
+        speculative_config=None,
+        kv_transfer_config=None,
+        ec_transfer_config=None,
+    )
     with patch.object(
         MambaHybridModelState, "__init__", _fake_base_init(use_recoverssm)
     ):
-        return KimiK3ModelState(None, model, None, torch.device("cpu"))
+        return KimiK3ModelState(vllm_config, model, None, torch.device("cpu"))
 
 
 def test_model_state_hands_itself_to_the_specialized_decode() -> None:

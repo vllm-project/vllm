@@ -98,7 +98,9 @@ def _setup(R, k, vocab, rank, dtype, exact, fp64, seed=0, max_reqs=None):
         idx[(R - 1) * k :] = -1
     temp = torch.rand(max_reqs, generator=g, device="cuda") * 1.5 + 0.2
     temp[slots[0]] = 0.0  # one greedy request
-    spec = types.SimpleNamespace(
+    # The speculator without its engine setup: vLLM's own loop, every method bound.
+    spec = DSparkSpeculator.__new__(DSparkSpeculator)
+    vars(spec).update(
         model=model,
         num_speculative_steps=k,
         max_num_reqs=max_reqs,
@@ -122,10 +124,7 @@ def _setup(R, k, vocab, rank, dtype, exact, fp64, seed=0, max_reqs=None):
         acceptance_estimator=None,
         use_confidence_head=False,
         use_fp64_gumbel=fp64,
-    )
-    spec._sample_logits = types.MethodType(DSparkSpeculator._sample_logits, spec)
-    spec._maybe_predict_acceptance = types.MethodType(
-        DSparkSpeculator._maybe_predict_acceptance, spec
+        _fuse_markov_bias=False,
     )
     head_hidden = (
         torch.randn(num_tokens, HIDDEN, generator=g, device="cuda") * 0.5
@@ -253,9 +252,13 @@ def test_fused_markov_gumbel_keys_match_stock(R, k, rows, monkeypatch):
     maxima (blocks of `VB` tokens) bit-equal vLLM's `_gumbel_sample_kernel` run
     on the cached logits with the same block size, with the noise hashed in the
     steps and precomputed. A token compares equal unless two keys tie within an
-    ulp, so a token-only test misses a one-ulp difference in the keys."""
+    ulp, so a token-only test misses a one-ulp difference in the keys.
+
+    The keys come from the per-step kernels; the default one-launch step
+    (K31_MARKOV_PSTEP) does not write them out and must pick the same tokens."""
     from vllm.v1.worker.gpu.sample import gumbel
 
+    monkeypatch.setenv(markov.PSTEP_ENV, "0")
     monkeypatch.setattr(markov, "NOISE_ROWS", rows)
     markov._FUSED.clear()
     maxima = []
@@ -289,14 +292,21 @@ def test_fused_markov_gumbel_keys_match_stock(R, k, rows, monkeypatch):
         gumbel._gumbel_sample_kernel[(R, nb)](
             arg, arg.stride(0), ref, ref.stride(0),
             None, 0, 0, None, None, 0, None,
-            logits, logits.stride(0), idx, spec.seeds ^ (step << 32), pos,
+            logits, logits.stride(0), None, 0, idx, spec.seeds ^ (step << 32), pos,
             spec.temperature, vocab,
             BLOCK_SIZE=markov.VB, IS_DRAFTING=True, APPLY_TEMPERATURE=True,
-            USE_FP64=False, PER_TOKEN_COL=False,
+            USE_FP64=False, PER_TOKEN_COL=False, HAS_BIAS=False,
         )  # fmt: skip
         valid = idx >= 0
         got = maxima[step][:R][valid]
         assert torch.equal(got.view(torch.int32), ref[valid].view(torch.int32))
+    tokens = spec.draft_tokens[:R].clone()
+    spec.draft_tokens.fill_(-7)
+    monkeypatch.setenv(markov.PSTEP_ENV, "1")
+    assert markov.sample_sequential(spec, model, R, hh)
+    markov._FUSED.clear()
+    assert len(maxima) == k
+    assert torch.equal(spec.draft_tokens[:R], tokens)
 
 
 # Per-rank drafter shapes (N, K): TP8 / DCP8 and TP1 (DEP).

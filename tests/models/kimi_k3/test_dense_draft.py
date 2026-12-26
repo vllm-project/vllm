@@ -39,6 +39,12 @@ MLA_DRAFT = SimpleNamespace(kv_lora_rank=512)
 GQA_DRAFT = SimpleNamespace(num_key_value_heads=16)
 
 
+def _attention_config(backend):
+    return SimpleNamespace(
+        backend=backend, resolve_indexer_logits_dtype=lambda default: default
+    )
+
+
 @pytest.mark.parametrize(
     ("method", "draft_text_config", "expected"),
     [
@@ -63,7 +69,7 @@ def test_kimi_k31_defaults_draft_attention(method, draft_text_config, expected):
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=K31_TEXT_CONFIG),
         cache_config=SimpleNamespace(cache_dtype="auto"),
-        attention_config=SimpleNamespace(backend=None),
+        attention_config=_attention_config(None),
         speculative_config=spec_config,
     )
 
@@ -76,7 +82,7 @@ def _k31_cache_dtype(cache_dtype, backend=None):
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=K31_TEXT_CONFIG),
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
-        attention_config=SimpleNamespace(backend=backend),
+        attention_config=_attention_config(backend),
         speculative_config=None,
     )
     KimiK3ForConditionalGenerationConfig.verify_and_update_config(vllm_config)

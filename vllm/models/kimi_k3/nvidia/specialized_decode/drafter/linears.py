@@ -29,6 +29,81 @@ logger = init_logger(__name__)
 WARP_ROWS = 32
 
 
+# ENDPHASE (k31-gb300 12-11): TP32 shard shapes whose default warp split-K tactic is
+# CTA-starved at <= 8 rows (qkv 320 x 7168: 10 CTAs; draft LM head 5120 x 7168).
+# K31_EP_GEMV=1 (read when an engine is picked, i.e. per capture) serves qkv on the
+# 8-CTA cluster split-K (tcgen05, FP32 partials reduced in DSMEM, one rounding) and
+# the LM head on 16-row warp split-K tiles. FP32 summation order only (Q2).
+# 1 GPU M=8 b2b (E2): qkv 4.90 -> 2.91 us, LM head 15.3 -> 12.7 us.
+_EP_TABLE = {
+    1: {
+        (320, 7168): ("splitk", (64, 8, 8, 8)),
+        (5120, 7168): ("warp", (16, 8, 256, 4, 2), 0),
+    },
+    # 2: warp mma.sync split-K over a cluster (warp_splitk variant 9 = K over 4 CTAs,
+    # st.async FP32 partials to the leader, fixed split order, one rounding).
+    # 1 GPU M=8, exposed after a PDL predecessor (E4): qkv 5.39 -> 2.06, LM head 14.67 -> 11.24 us.
+    2: {
+        (320, 7168): ("warp", (16, 8, 256, 7, 2), 9),
+        (5120, 7168): ("warp", (16, 8, 256, 6, 2), 0),
+    },
+}
+_EP_MODES = (0, 1, 2)
+
+# hybrid_drafter HDRF-GE (12-12): at 17-32 rows the warp split-K takes 32-row
+# token tiles and loses to cuBLAS on the hybrid TP8 / TP4 draft shards of qkv, o and
+# down (1-GPU layer chain, 20 rows: TP8 -2.6 / -1.5 / -2.6 us, TP4 -1.4 / -2.4 / -5.4;
+# gate_up stays on warp). At <= 16 rows the warp engine is equal or better.
+# K31_DRF_GEMM_BESTOF=1 serves these (n, k) on cuBLAS for 17-32 rows (FP32 split-K
+# order only, Q2). Default off until an in-step A-B-A. Readable through K31_AB
+# (k31_ab.env at each call, i.e. per capture; note "drf_bestof"): the warp engines
+# stay compiled unless every variant takes cuBLAS.
+_BESTOF_CUBLAS = {
+    (1024, 7168), (7168, 768), (7168, 1792),   # TP8 qkv, o, down
+    (2048, 7168), (7168, 1536), (7168, 3584),  # TP4 qkv, o, down
+}
+
+
+def _bestof_shape(n, k, m):
+    return 17 <= m <= 32 and (n, k) in _BESTOF_CUBLAS
+
+
+def _bestof_cublas(n, k, m):
+    """K31_DRF_GEMM_BESTOF of the active K31_AB variant serves (n, k, m) on cuBLAS."""
+    if not _bestof_shape(n, k, m):
+        return False
+    from vllm.v1.worker.gpu import k31_ab
+
+    return k31_ab.env("K31_DRF_GEMM_BESTOF", "0") == "1"
+
+
+def _bestof_all_cublas(n, k, m):
+    """Every K31_AB variant (and the env) serves (n, k, m) on cuBLAS: no warp engine
+    is needed."""
+    if not _bestof_shape(n, k, m):
+        return False
+    from vllm.v1.worker.gpu import k31_ab
+
+    return k31_ab.values("K31_DRF_GEMM_BESTOF", "0") == {"1"}
+_EP_SEEN: set = set()
+
+
+def _ep_gemv():
+    import os
+
+    try:
+        mode = int(os.environ.get("K31_EP_GEMV", "0") or 0)
+    except ValueError:
+        mode = 0
+    return mode if mode in _EP_MODES else 0
+
+
+def WarpSplitKTactic_(*args):
+    from ..cutedsl.gemm.warp_splitk import WarpSplitKTactic
+
+    return WarpSplitKTactic(*args)
+
+
 def warp_eligible(n, k):
     """Shapes the warp split-K takes: 16-row output tiles and at most 64 K tiles
     (128 wide, or 256 wide when K is a multiple of 256: the TP1 down projection's
@@ -55,30 +130,78 @@ class DraftGemm:
         self.engines = {}
 
     def kind(self, m):
-        return "warp" if m in self.engines else "cublas"
+        return "warp" if (m, _ep_gemv()) in self.engines else "cublas"
 
     def prepare(self, m):
-        """Compile the engine of `m` rows (host only; never under capture)."""
-        if m in self.engines or not self.eligible or not 1 <= m <= WARP_ROWS:
+        """Compile the engines of `m` rows (host only; never under capture). Both
+        K31_EP_GEMV states are compiled on the first eager call, so the knob can
+        change between captures without an eager call in between."""
+        if (
+            not self.eligible
+            or not 1 <= m <= WARP_ROWS
+            or _bestof_all_cublas(self.n, self.k, m)
+        ):
             return
+        for flag in _EP_MODES:
+            if (m, flag) not in self.engines:
+                self._prepare(m, flag)
+
+    def _prepare(self, m, flag):
+        key = (m, flag)
         from ..cutedsl.gemm.decode import warp_tactic
         from ..cutedsl.gemm.warp_splitk import PreparedWarpSplitK
 
+        special = _EP_TABLE.get(flag, {}).get((self.n, self.k)) if m <= 8 else None
         try:
-            tactic = warp_tactic(m, self.n, self.k, self.sms)
-            self.engines[m] = PreparedWarpSplitK(self.weight, {m: tactic})
+            if special is not None and special[0] == "splitk":
+                from ..cutedsl.gemm.projection import PreparedProjection
+
+                self.engines[key] = PreparedProjection(
+                    self.weight, {m: special[1]}
+                ).prepare()
+            elif special is not None:
+                tactic = WarpSplitKTactic_(*special[1])
+                self.engines[key] = PreparedWarpSplitK(
+                    self.weight, {m: tactic}, variant=special[2]
+                )
+            elif flag and (m, 0) in self.engines:
+                self.engines[key] = self.engines[(m, 0)]
+            else:
+                tactic = warp_tactic(m, self.n, self.k, self.sms)
+                self.engines[key] = PreparedWarpSplitK(self.weight, {m: tactic})
+            if special is not None:
+                logger.info_once(
+                    "ENDPHASE drafter GEMM %dx%d M %d on %s %s",
+                    self.n, self.k, m, special[0], special[1],
+                )
         except Exception as exc:  # capability fallback: cuBLAS
             logger.warning_once(
-                "DSpark drafter GEMM %dx%d (M %d) on cuBLAS: %s", self.n, self.k, m, exc
+                "DSpark drafter GEMM %dx%d (M %d, EP %s) on cuBLAS: %s",
+                self.n, self.k, m, flag, exc,
             )
-            self.eligible = False
+            if not flag:
+                self.eligible = False
+            elif (m, 0) in self.engines:
+                self.engines[key] = self.engines[(m, 0)]
 
     def run(self, x, out):
         m = x.shape[0]
-        engine = self.engines.get(m)
+        if _bestof_cublas(self.n, self.k, m):
+            from vllm.v1.worker.gpu import k31_ab
+
+            k31_ab.note("drf_bestof")
+            return torch.mm(x, self.weight.t(), out=out)
+        key = (m, _ep_gemv())
+        engine = self.engines.get(key)
         if engine is None and not torch.cuda.is_current_stream_capturing():
             self.prepare(m)
-            engine = self.engines.get(m)
+            engine = self.engines.get(key)
+        if key[1] and engine is not None and key not in _EP_SEEN:
+            _EP_SEEN.add(key)
+            logger.info(
+                "ENDPHASE K31_EP_GEMV=%d engaged: drafter GEMM %dx%d M %d on %s",
+                key[1], self.n, self.k, m, type(engine).__name__,
+            )
         if (
             engine is None
             or x.stride() != (self.k, 1)

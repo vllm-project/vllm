@@ -13,8 +13,12 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int64, Uint32
 
+from vllm import envs
+
+from ..common import watchdog as wd
 from ..common.primitives import (
     alloc,
+    asm,
     at,
     bf16x2,
     bits_float,
@@ -63,6 +67,28 @@ TILED_FROM = {12: 4, 6: 6}
 def tiled_from(heads: int) -> int:
     """The smallest batch MlaQuery tiles at `heads` local heads."""
     return TILED_FROM.get(heads, 4)
+
+
+# The TP8+DCP8 (12 local heads) DSA query crosses the DCP gather as FP8
+# (VLLM_K31_DSA_FP8_QWIRE=0: as BF16). The sender's FP8 branch computes
+# e4m3_satfinite(f32(bf16(v)) * q_scale_inv) with the same
+# cvt.rn.satfinite.e4m3x2.f32 the BF16-wire receiver (dsa.wire_wait) applies to
+# the received BF16, and q_scale_inv is the layer's replicated per-tensor
+# constant, so FlashInfer's FP8 operand is bitwise the BF16 wire's at half the
+# wire bytes and without the receiver conversion kernel.
+FP8_QWIRE = envs.VLLM_K31_DSA_FP8_QWIRE
+
+
+def fp8_query_wire(heads, dcp):
+    """Whether the FP8 query wire replaces the BF16 wire at (heads, dcp)."""
+    return FP8_QWIRE and (heads, dcp) == (12, 8)
+
+
+def bf16_dsa_exchange(heads, dcp, fp8, *, nvfp4_kv):
+    """BF16 Q for standard FP8 KV only. Routed weight format is independent."""
+    if fp8_query_wire(heads, dcp):
+        return False
+    return fp8 and not nvfp4_kv and (heads, dcp) in ((12, 8), (6, 16))
 
 
 Q_SENT = 0xFFFFFFFF  # q mailbox sentinel: four FP8 0xFF bytes, never written
@@ -130,8 +156,13 @@ class MlaQuery:
         late: bool = False,
         release: bool = True,
         pdl: bool = True,
+        rep: bool = False,
     ):
         assert not nvfp4 or (dsa and fp8), "nvfp4_ds_mla takes the FP8 DSA query"
+        # k31-gb300 DSA-6 hybrid: also insert every row into the replicated latent pool
+        # (the two args before the stream: pool [rows, 576] bytes, its slots [B] int64).
+        assert not rep or (dsa and fp8 and not nvfp4), rep
+        self.rep = rep
         # The q_a RMSNorm in the Triton form (K3 MLA), else vllm_c's (K3.1 DSA).
         self.triton_norms = not dsa
         tiled = tiled_from(heads)
@@ -149,10 +180,17 @@ class MlaQuery:
         self.release = release
         # fp8_ds_mla cache with a BF16 query (FlashMLA sparse), else per-tensor FP8.
         self.ds = dsa and not fp8
+        # Keep the cache writer selected by self.ds and self.nvfp4. The wire
+        # carries the BF16 result before the recipient applies the FI scale.
+        native_wire = dsa and bf16_dsa_exchange(heads, dcp, fp8, nvfp4_kv=nvfp4)
+        if native_wire:
+            assert q_heads == 128
+            self.poll = False  # the conversion kernel polls the BF16 sentry
+        self.q_bf16 = self.ds or native_wire
         self.nvfp4 = nvfp4  # nvfp4_ds_mla KV rows (FlashInfer prims_ts)
         # q mailbox geometry: rows per token, element bytes, args index of the box.
         self.q_heads = q_heads or dcp * heads
-        self.q_bytes, self.box_arg = 2 if self.ds else 1, 12 if dsa else 11
+        self.q_bytes, self.box_arg = 2 if self.q_bf16 else 1, 12 if dsa else 11
         self.cluster = 16 if heads == 6 and not self.wide else 8
         self.rows, self.latent = 192 // self.cluster, 512 // self.cluster
         self.groups, self.p_per_group = 256 // self.latent, self.latent // 2
@@ -240,8 +278,11 @@ class MlaQuery:
             loads = [load_volatile(source, count=4) for source in sources]
             for i in cutlass.range_constexpr(n):  # the loads above are in flight
                 words = loads[i]
+                wd_t10 = wd.start()
                 while not published(words, sentinel=Q_SENT):
                     words = load_volatile(sources[i], count=4)
+                    wd.check(wd_t10, "mla.query.qpoll", src=i, seen=words[0], address=wd.addr(sources[i]))
+                wd.passed("mla.query.qpoll")
 
     @cute.kernel
     def kernel(self, args):
@@ -348,7 +389,7 @@ class MlaQuery:
             j, b = i % R, i // R
             p = R * part + j
             if (p >= 128) & self.live(tok0 + b):
-                if cutlass.const_expr(self.ds):
+                if cutlass.const_expr(self.q_bf16):
                     output[tok0 + b, head, 512 + p - 128] = BFloat16(qrow[j, b])
                 else:
                     output[tok0 + b, head, 512 + p - 128] = fp8_bits(qrow[j, b] * qsi)
@@ -369,7 +410,7 @@ class MlaQuery:
             for g in cutlass.range_constexpr(G):
                 value += red[g, b, ll]
             if self.live(tok0 + b):
-                if cutlass.const_expr(self.ds):
+                if cutlass.const_expr(self.q_bf16):
                     output[tok0 + b, head, L * part + ll] = BFloat16(value)
                 else:
                     rounded = Float32(BFloat16(value))
@@ -419,9 +460,12 @@ class MlaQuery:
         )
         lane, warp = tid % 32, tid // 32
         slot = cutlass.Int64(-1)
+        rslot = cutlass.Int64(-1)
         if valid:
             slot = slots[tok0 + j]
-        if slot >= 0:
+            if cutlass.const_expr(self.rep):
+                rslot = args[-1][tok0 + j]
+        if (slot >= 0) | (rslot >= 0):
             ks = k_scale_inv[0]  # k_scale under DSA, else its inverse
             xx = cute.make_rmem_tensor(8, Float32)
             total = Float32(0)
@@ -442,13 +486,23 @@ class MlaQuery:
                 weights = load_bf16x8(w_kva.iterator + tid * 8)
                 for i in cutlass.range_constexpr(8):
                     normed = Float32(BFloat16(xx[i] * rr * weights[i]))
-                    cache[page, offset, tid * 8 + i] = fp8_bits(self.kv_fp8(normed, ks))
+                    byte = fp8_bits(self.kv_fp8(normed, ks))
+                    if slot >= 0:
+                        cache[page, offset, tid * 8 + i] = byte
+                    if cutlass.const_expr(self.rep):
+                        if rslot >= 0:
+                            args[-2][rslot, tid * 8 + i] = byte
             elif tid < 72:
                 c = tid - 64
                 values = load_bf16x8(at(qkv, tok0 + j, 2048 + c * 8), mutable=True)
                 for i in cutlass.range_constexpr(8):
                     value = self.kv_fp8(values[i], ks)
-                    cache[page, offset, 512 + c * 8 + i] = fp8_bits(value)
+                    byte = fp8_bits(value)
+                    if slot >= 0:
+                        cache[page, offset, 512 + c * 8 + i] = byte
+                    if cutlass.const_expr(self.rep):
+                        if rslot >= 0:
+                            args[-2][rslot, 512 + c * 8 + i] = byte
 
     @cute.jit
     def insert_ds(self, args, ss, tok0, j, valid, tid):
@@ -696,7 +750,7 @@ class MlaQuery:
             if p < 128:
                 qblk[t, r] = BFloat16(value)
             elif self.live(tok0 + t):
-                if cutlass.const_expr(self.ds):
+                if cutlass.const_expr(self.q_bf16):
                     output[tok0 + t, head, 512 + p - 128] = BFloat16(value)
                 else:
                     output[tok0 + t, head, 512 + p - 128] = fp8_bits(value * qsi)
@@ -725,7 +779,7 @@ class MlaQuery:
                 row = 16 * m + group + 8 * h
                 if self.live(tok0 + row):
                     col = L * part + 8 * warp + 2 * quarter
-                    if cutlass.const_expr(self.ds):
+                    if cutlass.const_expr(self.q_bf16):
                         pair = at(output, tok0 + row, head, col)
                         store_bf16_pair(pair, out[2 * h], out[2 * h + 1])
                     else:
@@ -735,6 +789,277 @@ class MlaQuery:
                         store_fp8_pair(at(output, tok0 + row, head, col), lo, hi)
         if cutlass.const_expr(self.dcp):
             self.publish(args, tok0, tid)
+        cute.arch.cluster_wait()
+        if cutlass.const_expr(self.poll):
+            self.gathered(args, tid, tok0)
+        if cutlass.const_expr(self.late):
+            cute.arch.griddepcontrol_wait()
+
+
+@asm()
+def store_both(pointer, scratch, low, high):
+    code = "{ .reg .b16 pair; cvt.rn.satfinite.e4m3x2.f32 pair,$3,$2; "
+    code += "st.global.b16 [$0],pair; st.shared.b16 [$1],pair; }"
+    return code, "l,r,f,f,~{memory}", (pointer, scratch, low, high)
+
+
+class VerifyPairQuery(MlaQuery):
+    """Two k5 requests. One warp per live RMS row, eight for the Q_B and
+    absorb MMAs. Reuse the norm weights' shared storage for multicast so
+    the sender never reloads the freshly converted FP8 query from HBM.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        assert (self.heads, self.batch, self.dcp, self.q_heads) == (12, 12, 8, 128)
+        assert self.wide and self.dsa and self.release and self.grid == (8, 12, 1)
+        assert self.tokens == 16 and self.q_bytes == 1
+        assert not (
+            self.qc_rows
+            or self.poll
+            or self.rep
+            or self.nvfp4
+            or self.q_bf16
+            or self.ds
+            or self.options["pdl"]
+            or self.q_b_cp_async
+        )
+        self.options["min_blocks_per_mp"] = 2
+
+    @cute.jit
+    def __call__(self, *args):
+        kernel = self.tiled if self.wide else self.kernel
+        launch(kernel, args, self.grid, 384, **self.options)
+
+    @cute.jit
+    def publish_scratch(self, args, tok0, tid, scratch):
+        """DCP: this CTA's query bytes (latent columns L*part.. as 16 B, the rope rows
+        of Q_B rows R*part.. as 4 B multicast stores) -> every rank's q mailbox (FP8
+        bytes are never 0xFF: no word is the sentinel)."""
+        box_mc, rank = args[self.box_arg + 1 : self.box_arg + 3]
+        part, head, _ = cute.arch.block_idx()
+        R, L, E = self.rows, self.latent, self.q_bytes
+        per: cutlass.Constexpr = 16 // E  # elements per 16 B chunk
+        chunks: cutlass.Constexpr = L // per
+        items: cutlass.Constexpr = chunks + R * E // 4
+        pitch: cutlass.Constexpr = 576 * E
+        cute.arch.sync_threads()
+        # 16 rows x 10 items. Even with 384 threads, no lane loops twice.
+        for i in range(tid, self.tokens * items, 256):
+            t, w = i // items, i % items
+            p = R * part + (4 // E) * (w - chunks)  # Q_B row of a rope word
+            row = (tok0 + t) * self.q_heads + rank * self.heads + head
+            if w < chunks:
+                col = L * part + per * w
+                if self.live(tok0 + t):
+                    words = load_words(at(scratch, t, per * w), count=4, shared=True)
+                    multicast_words(box_mc + Int64(row) * pitch + col * E, words)
+            elif self.live(tok0 + t) & (p >= 128):
+                col = 512 + p - 128
+                word = load_words(
+                    at(scratch, t, L + (4 // E) * (w - chunks)), count=1, shared=True
+                )
+                address = box_mc + Int64(row) * pitch + col * E
+                multicast_words(address, word, kind="b32")
+
+    @cute.kernel
+    def tiled(self, args):
+        """Stage Q_B and absorb weights, then publish the two live requests."""
+        qkv, w_qa, w_qb, w_uk, q_scale_inv = (args[i] for i in (0, 1, 3, 4, 7))
+        eps, output = args[9], args[10]
+        tid, _, _ = cute.arch.thread_idx()
+        part, head, tok0 = cute.arch.block_idx()
+        tok0 *= self.tokens
+        smem = cutlass.utils.SmemAllocator()
+        T, R, L = self.tokens, self.rows, self.latent
+        MT, senders = T // 16, (128 + R - 1) // R
+        lane, warp = tid % 32, tid // 32
+        group, quarter = lane // 4, lane % 4
+        xq = alloc(smem, BFloat16, (12, KP), 128)
+        uk = alloc(smem, BFloat16, (128, L + 8), 128)  # 144 B rows for ldmatrix
+        qa = alloc(smem, BFloat16, 1536)
+        qb16 = alloc(smem, BFloat16, (16, 1536), 128)
+        ss = alloc(smem, Float32, (8, 2))
+        qbbar = smem.allocate(cutlass.Uint64, 8)
+        barq = smem.allocate(cutlass.Uint64, 8)
+        # After the Q_B MMAs the x rows hold the split-K partials, then our nope rows
+        # and the six producers' (peers write them only after our cluster arrival).
+        red = view(xq.iterator, 0, Float32, (8, T * R // 32, 32), (T * R, 32, 1))
+        qblk = view(xq.iterator, 8 * T * R * 4, BFloat16, (T, R), (R, 1))
+        qn = view(xq.iterator, 9 * T * R * 4, BFloat16, (senders, T, R), (T * R, R, 1))
+        if tid == 0:
+            cute.arch.mbarrier_init(barq, 1)
+            cute.arch.mbarrier_init(qbbar, 1)
+            cute.arch.mbarrier_init_fence()
+            cute.arch.mbarrier_arrive_and_expect_tx(barq, senders * T * R * 2)
+            cute.arch.mbarrier_arrive_and_expect_tx(qbbar, 16 * 1536 * 2)
+        rows = head * 192 + part * R + group
+        if warp < 8:
+            for cc in cutlass.range_constexpr(6):
+                prefetch_l2(at(w_qb, rows + 16, (6 * warp + cc) * 32 + 8 * quarter))
+        for c in range(tid, 128 * L // 8, 384):
+            p, j = c // (L // 8), c % (L // 8)
+            dst = uk.iterator + p * (L + 8) + j * 8
+            copy_evict(dst, at(w_uk, head, p, part * L + j * 8))
+        if tid < 192:
+            copy_evict(qa.iterator + tid * 8, w_qa.iterator + tid * 8)
+        cute.arch.cp_async_commit_group()
+        cute.arch.griddepcontrol_wait()
+        for c in range(tid, 12 * 192, 384):
+            t, j = c // 192, c % 192
+            if self.live(tok0 + t):
+                copy_g2s(xq.iterator + t * KP + j * 8, at(qkv, tok0 + t, j * 8))
+        cute.arch.cp_async_commit_group()
+        qsi = q_scale_inv[0]
+        # The KV insert overlaps the staging of x (CTA j of the tile owns request j).
+        j = head * self.cluster + part
+        valid = (j < T) & self.live(tok0 + j)
+        if cutlass.const_expr(self.ds):
+            self.insert_ds(args, ss, tok0, j, valid, tid)
+        elif cutlass.const_expr(self.nvfp4):
+            self.insert_nvfp4(args, ss, tok0, j, valid, tid)
+        else:
+            self.insert(args, ss, tok0, j, valid, tid)
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.sync_threads()
+        if tid == 0:
+            copy_evict(
+                qb16.iterator,
+                w_qb.iterator + (head * 192 + part * R) * 1536,
+                size=16 * 1536 * 2,
+                barrier=qbbar,
+            )
+        cute.arch.griddepcontrol_launch_dependents()
+        # Packed FP32 pairs: the same IEEE ops in the same order as the scalar form.
+        # One live RMS row per warp, no work for padding. Unpack gamma
+        # by chunk after the row's reduction, keeping four FMA chains.
+        token = warp
+        ptr = xq.iterator + token * KP
+        zero = Float32(0), Float32(0)
+        chains = [zero, zero]
+        values = []
+        for i in cutlass.range_constexpr(6):
+            for word in smem_words(ptr + 256 * i + 8 * lane):
+                values += list(unpack_bf16(word))
+        for e in cutlass.range_constexpr(0, 48, 2):
+            x_pair = values[e], values[e + 1]
+            chains[e % 4 // 2] = fma2(x_pair, x_pair, chains[e % 4 // 2])
+        (c0, c1), (c2, c3) = chains
+        total = warp_sum((c0 + c1) + (c2 + c3))
+        rr = query_norm_rsqrt(total, eps, triton=self.triton_norms)
+        for i in cutlass.range_constexpr(6):
+            gamma = load_bf16x8(qa.iterator + 256 * i + 8 * lane, shared=True)
+            words = []
+            for e in cutlass.range_constexpr(0, 8, 2):
+                x_pair = values[8 * i + e], values[8 * i + e + 1]
+                y_pair = mul2(mul2(x_pair, (rr, rr)), (gamma[e], gamma[e + 1]))
+                words.append(bf16x2(*y_pair))
+            store_shared_words(ptr + 256 * i + 8 * lane, tuple(words))
+        qbr = cute.make_rmem_tensor((6, 4), Uint32)
+        if warp < 8:
+            for cc in cutlass.range_constexpr(6):
+                frag = load_words(
+                    at(w_qb, rows + 16, (6 * warp + cc) * 32 + 8 * quarter), count=4
+                )
+                for u in cutlass.range_constexpr(4):
+                    qbr[cc, u] = frag[u]
+        wait(qbbar)
+        cute.arch.sync_threads()
+        if cutlass.const_expr(self.qc_rows):
+            self.store_qc(args, xq.iterator, KP, tok0, T, (part, head), tid)
+        # Gamma is dead across the preceding CTA barrier. 16*96 bytes
+        # fit in the original 3072. Latent occupies 0..63, RoPE 64..87.
+        scratch = view(qa.iterator, 0, cutlass.Uint8, (T, 96), (96, 1))
+        acc = zeros((MT * 3, 4), Float32)
+        if warp < 8:
+            for cc in cutlass.range_constexpr(6):
+                k = (6 * warp + cc) * 32 + 8 * quarter
+                z = [
+                    load_words(
+                        qb16.iterator + (group + 8 * n) * 1536 + k, count=4, shared=True
+                    )
+                    for n in range(2)
+                ]
+                z.append((qbr[cc, 0], qbr[cc, 1], qbr[cc, 2], qbr[cc, 3]))
+                for m in cutlass.range_constexpr(MT):
+                    x, y = (
+                        load_words(xq.iterator + r * KP + k, count=4, shared=True)
+                        for r in (group, (group % 4) + 8)
+                    )
+                    for n in cutlass.range_constexpr(3):
+                        for s in cutlass.range_constexpr(2):
+                            a = (x[2 * s], y[2 * s], x[2 * s + 1], y[2 * s + 1])
+                            b = (z[n][2 * s], z[n][2 * s + 1])
+                            mma_into(acc[m * 3 + n, None], a, b, bf16=True)
+        cute.arch.sync_threads()
+        cute.arch.cluster_arrive_relaxed()  # x is consumed: peers may fill qn
+        if warp < 8:
+            for i in cutlass.range_constexpr(MT * 12):
+                red[warp, i, lane] = acc[i // 4, i % 4]
+        cute.arch.sync_threads()
+        for e in range(tid, T * R, 384):
+            i, ln = e // 32, e % 32
+            value = Float32(0)
+            for w in cutlass.range_constexpr(8):
+                value += red[w, i, ln]
+            value = Float32(BFloat16(value))
+            tile, c = i // 4, i % 4
+            t = 16 * (tile // 3) + ln // 4 + 8 * (c // 2)
+            r = 8 * (tile % 3) + 2 * (ln % 4) + c % 2
+            p = R * part + r
+            if p < 128:
+                qblk[t, r] = BFloat16(value)
+            elif self.live(tok0 + t):
+                if cutlass.const_expr(self.q_bf16):
+                    output[tok0 + t, head, 512 + p - 128] = BFloat16(value)
+                else:
+                    byte = fp8_bits(value * qsi)
+                    output[tok0 + t, head, 512 + p - 128] = byte
+                    scratch[t, L + r] = byte
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.sync_threads()
+        cute.arch.cluster_wait()
+        if (part < senders) & (tid < self.cluster):
+            copy_s2cluster(
+                qn.iterator + part * T * R, qblk.iterator, barq, tid, size=T * R * 2
+            )
+        wait(barq)
+        cute.arch.cluster_arrive_relaxed()  # peers may exit once qblk is delivered
+        if warp < 8:
+            b_frags = [
+                ldmatrix(
+                    uk.iterator + (32 * kp + lane) * (L + 8) + 8 * warp, trans=True
+                )
+                for kp in range(4)
+            ]
+            for m in cutlass.range_constexpr(MT):
+                out = zeros(4, Float32)
+                t = 16 * m + lane % 8 + 8 * ((lane // 8) % 2)
+                for ks in cutlass.range_constexpr(8):
+                    p = 16 * ks + 8 * (lane // 16)
+                    a = ldmatrix(qn.iterator + ((p // R) * T + t) * R + p % R)
+                    b = b_frags[ks // 2][2 * (ks % 2) : 2 * (ks % 2) + 2]
+                    mma_into(out, a, b, bf16=True)
+                for h in cutlass.range_constexpr(2):  # rows group, group + 8: 2 bytes
+                    row = 16 * m + group + 8 * h
+                    if self.live(tok0 + row):
+                        col = L * part + 8 * warp + 2 * quarter
+                        if cutlass.const_expr(self.q_bf16):
+                            pair = at(output, tok0 + row, head, col)
+                            store_bf16_pair(pair, out[2 * h], out[2 * h + 1])
+                        else:
+                            lo, hi = (
+                                Float32(BFloat16(out[2 * h + e])) * qsi
+                                for e in range(2)
+                            )
+                            store_both(
+                                at(output, tok0 + row, head, col),
+                                at(scratch, row, 8 * warp + 2 * quarter),
+                                lo,
+                                hi,
+                            )
+        if cutlass.const_expr(self.dcp):
+            self.publish_scratch(args, tok0, tid, scratch)
         cute.arch.cluster_wait()
         if cutlass.const_expr(self.poll):
             self.gathered(args, tid, tok0)

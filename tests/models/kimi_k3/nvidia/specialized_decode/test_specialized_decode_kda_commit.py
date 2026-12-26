@@ -30,6 +30,15 @@ D, LOWER_BOUND = 128, -5.0
 DEVICE = torch.device("cuda")
 
 
+@pytest.fixture(autouse=True)
+def _dim_first_conv_state(monkeypatch):
+    """The stock commit reads the caches of these tests: [slot, channel, window]."""
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.mamba.mamba_utils.get_conv_state_layout",
+        lambda: "DS",
+    )
+
+
 def _layers(heads, requests, q, slots, seed):
     g = torch.Generator(device=DEVICE).manual_seed(seed)
     randn = lambda *shape: torch.randn(*shape, device=DEVICE, generator=g)
@@ -128,3 +137,91 @@ def test_commit_policy_counts_layers():
 
     assert commit.use_commit_f32(12, 1, 69)
     assert not commit.use_commit_f32(12, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "heads,requests",
+    [(3, 1), (3, 3), (6, 2)] + [(12, n) for n in (1, 2, 3, 4, 5, 6, 7, 8, 9)],
+)
+@torch.inference_mode()
+def test_merged_flush_matches_group_flushes(heads, requests):
+    """K31_S24FM: one KdaFlushF32 over every KDA cache group (TP32's 3 heads per
+    rank included) leaves the same conv states and checkpoints, bitwise, as each
+    group's own flush (plan + conv compaction + KdaCommitF32)."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.kda import commit
+
+    assert heads in commit.merge_heads()
+    commit._MERGED.clear()  # keyed by context id, which a freed context can reuse
+    groups, per_group = 3, 4
+    records = max(8, 2 * requests)
+    slots = max(12, groups * requests + 1)
+    q = 6 if heads == 12 else 8
+    g = torch.Generator(device=DEVICE).manual_seed(heads * 10 + requests)
+    randn = lambda *shape: torch.randn(*shape, device=DEVICE, generator=g)
+    base = []
+    for _ in range(groups):
+        layers = []
+        for _ in range(per_group):
+            rec = KDARecoverSSMRecords.allocate(
+                records, heads, q, D, torch.bfloat16, DEVICE
+            )
+            rec.correction.copy_(randn(*rec.correction.shape))
+            rec.key_gate.copy_(randn(*rec.key_gate.shape).bfloat16())
+            conv = randn(slots, 3 * heads * D, q + 2).bfloat16()  # (dim, state_len)
+            layers.append(
+                SimpleNamespace(
+                    kv_cache=(conv, randn(slots, heads, D, D) * 0.1),
+                    recoverssm_records=rec,
+                    A_log=randn(heads) * 0.5,
+                    dt_bias=randn(heads * D) * 0.5,
+                    local_num_heads=heads,
+                    head_dim=D,
+                    gate_lower_bound=LOWER_BOUND,
+                )
+            )
+        base.append(layers)
+    rows = torch.arange(requests, dtype=torch.int32, device=DEVICE) * 2 + 1
+    pending = torch.randint(0, q + 1, (records,), device=DEVICE, generator=g).int()
+    pending[rows.long()] = torch.arange(requests, device=DEVICE).int() % q + 1
+    group_slots = [
+        torch.arange(requests, dtype=torch.int32, device=DEVICE) * groups + 1 + i
+        for i in range(groups)
+    ]
+
+    def contexts():
+        copies = [
+            [
+                SimpleNamespace(
+                    **{**vars(x), "kv_cache": tuple(t.clone() for t in x.kv_cache)}
+                )
+                for x in layers
+            ]
+            for layers in base
+        ]
+        return copies, [
+            KDADeferredCommitContext.create(x, spec_query_len=q, max_num_reqs=records)
+            for x in copies
+        ]
+
+    each, each_ctx = contexts()
+    merged, merged_ctx = contexts()
+    for context, s in zip(each_ctx, group_slots):
+        context.flush(s, rows, pending)
+    config = None
+    if heads == 12:
+        config = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=8,
+                decode_context_parallel_size=8,
+                pipeline_parallel_size=1,
+                data_parallel_size=1,
+                enable_expert_parallel=False,
+            ),
+            model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        )
+    assert commit.prepare_merged(merged_ctx, group_slots, config=config)
+    assert commit.flush_merged(merged_ctx, group_slots, rows, pending)
+    for a, b, x in zip(sum(each, []), sum(merged, []), sum(base, [])):
+        for ta, tb, _t0 in zip(a.kv_cache, b.kv_cache, x.kv_cache):
+            torch.testing.assert_close(tb, ta, atol=0, rtol=0)
+        assert not torch.equal(a.kv_cache[1], x.kv_cache[1])  # the fold ran

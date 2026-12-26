@@ -557,3 +557,79 @@ def test_dcp_value_rows_match_tiles_dcp8(batch, rows_per_cta):
     assert torch.all(got[0][1] == 0)  # the inactive row
     for tensor, ref in zip(got[1:], want[1:]):
         assert torch.equal(tensor.view(torch.int32), ref.view(torch.int32))
+
+
+@pytest.mark.parametrize("reqs, q_len", [(2, 8), (3, 8), (4, 8), (3, 6)])
+@pytest.mark.parametrize("first_active", [True, False])
+@pytest.mark.parametrize("cap", [CAP, 512])
+def test_tp16_requests_match_single_q8(cap, first_active, reqs, q_len):
+    """Every request owns its query, projection, sequence length and mail slots.
+    q_len 6: four requests over three blocks of eight rows. `cap`: the mailbox rows."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import (
+        sparse_dcp_tp16 as tp16,
+    )
+
+    counts = [*LAYOUT_COUNTS["dcp16"]]
+    counts = counts + LAYOUT_COUNTS["chunks"] + counts * 2
+    if not first_active:
+        counts[:q_len] = [0] * q_len
+    batch = 8 * reqs
+    query, kv, rows, valid = _inputs(counts[:batch], seed=17)
+    rank, parity, h = 5, 1, DCP16_OWNERS
+    shape = (2, DCP16, cap, h)
+    # Stage replies locally so each rank's pushes can be inspected independently.
+    with torch.device("cuda"):
+        q = torch.empty(2, cap, PADDED, ROW, dtype=torch.uint8)
+        partial = torch.empty(*shape, LATENT, dtype=torch.bfloat16)
+        lse = torch.empty(shape, dtype=torch.float32)
+        pushes = torch.empty(DCP16, *partial.shape, dtype=partial.dtype)
+        scores = torch.empty(DCP16, *shape, dtype=lse.dtype)
+        peers = torch.tensor([x.data_ptr() for x in pushes], dtype=torch.int64)
+        lse_peers = torch.tensor([x.data_ptr() for x in scores], dtype=torch.int64)
+        lens = [131072 if first_active else 0, 589824, 131072, 65536]
+        lens = torch.tensor(lens, dtype=torch.int32)
+        uv = torch.ones(h, 256, LATENT, dtype=partial.dtype)[:, :128].transpose(1, 2)
+        values = torch.arange(1, batch + 1, dtype=partial.dtype) / 16
+        proj = values[:, None].expand(batch, tp16.PITCH).contiguous()
+
+    def run(start, n):
+        sl = slice(start, start + n)
+        q[parity, :n].copy_(query[sl].view(torch.uint8))
+        partial[parity, :, :n].copy_(values[sl, None, None])
+        lse.zero_()
+        pushes[:, parity, rank, :n].zero_()
+        scores[:, parity, rank, :n].zero_()
+        out = proj.new_full((n, h * 128), float("nan"))
+        p = tp16.Params(
+            q=q.data_ptr(),
+            peers=peers.data_ptr(),
+            lse_peers=lse_peers.data_ptr(),
+            box_partial=partial.data_ptr(),
+            box_lse=lse.data_ptr(),
+            w_uv=uv.data_ptr(),
+            scale_log2=SOFTMAX * Q_SCALE * K_SCALE * math.log2(math.e),
+            out_scale=K_SCALE,
+            rank=rank,
+            parity=parity,
+        )
+        p.batch, p.pitch, p.heads = n, tp16.PITCH, h
+        p.lib = tp16.library(cap, reqs=n // 8, q=q_len if n > 8 else 8)
+        assert p.lib is not None
+        own = lens if n > 8 else lens[start // 8 :] if q_len == 8 else lens[1:]
+        tp16.launch(p, kv, rows[sl], valid[sl], proj[sl], own, out)
+        assert torch.isfinite(out).all()
+        assert torch.all(q[parity, :n, :HEADS] == 255)
+        assert torch.all(lse[parity, :, :n].view(torch.int32) == -1)
+        assert torch.all(partial[parity, :, :n].view(torch.int32) == -(1 << 31))
+        return out, *(
+            x[:, parity, rank, :n].transpose(0, 1).clone() for x in (pushes, scores)
+        )
+
+    single = [run(8 * i, 8) for i in range(reqs)]
+    joint = run(0, batch)
+    assert torch.all(joint[0][q_len:] > 0)
+    if not first_active:
+        assert torch.all(joint[0][:q_len] == 0)
+        single[0][0][:q_len] = 0  # q_len 6: one active flag for the block's 8 rows
+    for *parts, result in zip(*single, joint):
+        assert torch.equal(torch.cat(parts).view(torch.uint8), result.view(torch.uint8))

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -72,6 +73,36 @@ def _prepare_dflash_inputs_to_capture(
     return AttentionState(attn_metadata, slot_mappings_by_layer)
 
 
+# Set while a FULL drafter graph is being captured (not during its eager
+# warmup): a head that must run the same node collective on every DP rank of a
+# node (K31_LMHEAD_TP4, models/kimi_k3/.../runtime/lmhead_tp4.py) takes its node
+# path only here, since every DP rank replays the same drafter graph descriptor
+# (or all run eager). Slot 1 counts the head calls claimed in this capture.
+_DRAFT_FULL_CAPTURE = [False, 0]
+
+
+@contextmanager
+def draft_full_capture(active: bool):
+    prev = list(_DRAFT_FULL_CAPTURE)
+    _DRAFT_FULL_CAPTURE[:] = [active, 0]
+    try:
+        yield
+    finally:
+        _DRAFT_FULL_CAPTURE[:] = prev
+
+
+def draft_full_capture_active() -> bool:
+    return _DRAFT_FULL_CAPTURE[0]
+
+
+def draft_full_capture_claim() -> bool:
+    """Claim the one node-path head call of this drafter graph (False if taken)."""
+    if _DRAFT_FULL_CAPTURE[1]:
+        return False
+    _DRAFT_FULL_CAPTURE[1] = 1
+    return True
+
+
 class DFlashCudaGraphManager(CudaGraphManager):
     """DFlash CudaGraphManager for the parallel-drafting query forward,
     building its own attention metadata from scratch."""
@@ -116,14 +147,15 @@ class DFlashCudaGraphManager(CudaGraphManager):
 
             def forward(cg_mode: CUDAGraphMode) -> None:
                 prepare_forward(num_reqs, attn_metadata)
-                forward_fn(
-                    num_reqs,
-                    num_tokens,
-                    attn_metadata,
-                    slot_mappings,
-                    num_tokens_across_dp,
-                    cg_mode,
-                )
+                with draft_full_capture(cg_mode == CUDAGraphMode.FULL):
+                    forward_fn(
+                        num_reqs,
+                        num_tokens,
+                        attn_metadata,
+                        slot_mappings,
+                        num_tokens_across_dp,
+                        cg_mode,
+                    )
 
             return forward
 

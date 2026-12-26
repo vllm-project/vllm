@@ -135,8 +135,9 @@ def unsupported(vllm_config) -> str | None:
             "MoE configs but the one-group sigmoid top-16 SiTU MoE of Kimi K3",
         ),
         (
-            parallel.tensor_parallel_size not in ((1, 4, 8, 16) if ep else (1, 8, 16)),
-            "TP other than 1/8/16 (1/4/8/16 with expert parallelism)",
+            parallel.tensor_parallel_size
+            not in ((1, 4, 8, 16) if ep else (1, 8, 16, 32)),
+            "TP other than 1/8/16/32 (1/4/8/16 with expert parallelism)",
         ),
         (parallel.pipeline_parallel_size != 1, "pipeline parallelism"),
         # Expert parallel: DEP (TP1 attention per DP rank: runtime.dep) or the hybrid

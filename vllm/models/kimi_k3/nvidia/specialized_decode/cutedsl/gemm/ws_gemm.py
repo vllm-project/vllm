@@ -65,7 +65,8 @@ def positive_zero32(value):
 
 class WsGemm:
     def __init__(
-        self, n, k, m, rt, kq, staged, split, valid, ks=1, tg=0, ch=0
+        self, n, k, m, rt, kq, staged, split, valid, ks=1, tg=0, ch=0,
+        *, direct_owner=False, x_issuer=False,
     ):  # fmt: skip
         self.n, self.k, self.m, self.rt, self.kq = n, k, m, rt, kq
         # ks: a cluster of ks CTAs splits K, so each CTA preloads 1/ks of the tile's
@@ -81,8 +82,19 @@ class WsGemm:
         self.blocks, self.parts = self.nt * rt, ks * kq
         self.slots = -(-self.blocks // ks)  # owned blocks s * ks + kpart
         # Bulk x rows: the CTA's K slice plus 64 B, so token pairs hit disjoint banks.
+        self.direct_owner = direct_owner
+        if direct_owner:
+            assert self.grouped and self.slots <= rt * kq
         self.slice = k // ks
         self.pitch = self.slice // 2 + 16
+        self.x_issuer = x_issuer
+        if x_issuer:
+            assert direct_owner and m in (12, 18, 24)
+            assert (n, k, split, valid, ks) == (560, 7168, 112, 112, 16)
+            assert (rt, kq, tg, ch) == (5, 2, 16, 2)
+            assert staged == (2 if m == 12 else 0)
+            assert self.slots == 1 and self.threads == 320
+            self.threads += 32
 
     @cute.jit
     def __call__(self, *args):
@@ -100,7 +112,10 @@ class WsGemm:
         tile, quarter = warp // self.kq, warp % self.kq
         row = (cta * self.rt + tile) * 16 + group
         kofs = (kpart * self.kq + quarter) * self.kb * 32 + part * 8
-        shape = (self.nt, self.rt, self.kq, 8, 17)
+        if cutlass.const_expr(self.direct_owner):
+            shape = (self.slots, 1, 1, 8, 17)
+        else:
+            shape = (self.nt, self.rt, self.kq, 8, 17)
         red = smem.allocate_tensor(Float32, cute.make_layout(shape), 16)
         stage = alloc(smem, Uint32, (self.rt * self.kq, max(self.staged, 1), 2, 32, 4))
         xs = recv = None
@@ -124,6 +139,99 @@ class WsGemm:
                 cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
             cute.arch.cluster_arrive_relaxed()
+        if cutlass.const_expr(self.x_issuer):
+            # Warp 10 issues X for every group and publishes the CTA's sole
+            # output tile. Only the ten compute warps stage weights and send.
+            wr = cute.make_rmem_tensor((self.rb, 2, 4), Uint32)
+            if warp < 10:
+                wp = w.iterator + row * self.k + kofs
+                for j in cutlass.range_constexpr(self.staged):
+                    for h in cutlass.range_constexpr(2):
+                        dst = at(stage, warp, j, h, lane, 0)
+                        copy_g2s(dst, wp + h * 8 * self.k + (self.rb + j) * 32)
+                cute.arch.cp_async_commit_group()
+                for j in cutlass.range_constexpr(self.rb):
+                    for h in cutlass.range_constexpr(2):
+                        src = wp + h * 8 * self.k + j * 32
+                        fetched = load_words(src, count=4, evict_first=True)
+                        for i in cutlass.range_constexpr(4):
+                            wr[j, h, i] = fetched[i]
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+            for g in cutlass.range_constexpr(self.groups):
+                acc = cute.make_rmem_tensor((self.ng, self.chains, 4), Float32)
+                acc.fill(0)
+                if warp == 10:
+                    if cutlass.const_expr(g == 0):
+                        self.stage_x(x, xs, bars, kpart, lane)
+                else:
+                    cute.arch.cp_async_wait_group(0)
+                    wait(bars.iterator + g)
+                    for j in cutlass.range_constexpr(self.kb):
+                        if cutlass.const_expr(j < self.rb):
+                            wa, wb = wr[j, 0, None], wr[j, 1, None]
+                        else:
+                            sa = at(stage, warp, j - self.rb, 0, lane, 0)
+                            wa, wb = smem_words(sa), smem_words(sa + 128)
+                        for t in cutlass.range_constexpr(self.tiles(g)):
+                            token = (g * self.ng + t) * 8 + group
+                            xv = (Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+                            col = (quarter * self.kb + j) * 16 + part * 4
+                            xv = smem_words(at(xs, token, col))
+                            for h in cutlass.range_constexpr(2):
+                                c = (j * 2 + h) % self.chains
+                                a = (wa[2 * h], wb[2 * h], wa[2 * h + 1], wb[2 * h + 1])
+                                b = (xv[2 * h], xv[2 * h + 1])
+                                mma_into(acc[t, c, None], a, b, bf16=True)
+                if cutlass.const_expr(g == 0):
+                    cute.arch.cluster_wait()
+                if warp < 10:
+                    for t in cutlass.range_constexpr(self.tiles(g)):
+                        values = []
+                        for v in cutlass.range_constexpr(4):
+                            value = acc[t, 0, v]
+                            for c in cutlass.range_constexpr(1, self.chains):
+                                value = value + acc[t, c, v]
+                            tt, col = g * self.ng + t, group + (v // 2) * 8
+                            values.append(value)
+                        blk = (g * self.ng + t) * self.rt + tile
+                        s, peer = blk // self.ks, blk % self.ks
+                        dst = at(recv, s, kpart * self.kq + quarter, lane, 0)
+                        push_float(dst, tuple(values), owned.iterator + s, peer)
+                else:
+                    if cutlass.const_expr(self.groups == 1):
+                        if kpart < self.blocks:
+                            self.publish_slot(
+                                args,
+                                red,
+                                recv,
+                                owned,
+                                cta,
+                                lane,
+                                0,
+                                kpart // self.rt,
+                                kpart % self.rt,
+                                0,
+                                0,
+                            )
+                    else:
+                        if (kpart >= g * self.ng * self.rt) & (
+                            kpart < (g * self.ng + self.tiles(g)) * self.rt
+                        ):
+                            self.publish_slot(
+                                args,
+                                red,
+                                recv,
+                                owned,
+                                cta,
+                                lane,
+                                0,
+                                kpart // self.rt,
+                                kpart % self.rt,
+                                0,
+                                0,
+                            )
+            return
         wp = w.iterator + row * self.k + kofs
         for j in cutlass.range_constexpr(self.staged):
             for h in cutlass.range_constexpr(2):
@@ -208,7 +316,7 @@ class WsGemm:
 
     @cute.jit
     def stage_x(self, x, xs, bars, kpart, lane):
-        """Warp 0 bulk-copies every token's K slice; one barrier per token group."""
+        """Stage the X slice; one barrier per token group."""
         if lane == 0:
             for g in cutlass.range_constexpr(self.groups):
                 tokens = min(self.m, (g + 1) * self.ng * 8) - g * self.ng * 8
@@ -228,31 +336,46 @@ class WsGemm:
     ):
         """Owned blocks of token group `g`: a warp per block waits for every K part,
         sums them in K order, transposes through `red` and publishes."""
-        for t in cutlass.range_constexpr(self.tiles(g)):
-            for tile in cutlass.range_constexpr(self.rt):
-                blk = (g * self.ng + t) * self.rt + tile
-                s = blk // self.ks
-                if (kpart == blk % self.ks) & (warp == s % (self.rt * self.kq)):
-                    wait(owned.iterator + s)
-                    total = cute.make_rmem_tensor(4, Float32)
-                    for p in cutlass.range_constexpr(self.parts):
-                        words = smem_words(at(recv, s, p, lane, 0))
-                        for v in cutlass.range_constexpr(4):
-                            value = bits_float(words[v])
-                            total[v] = value if p == 0 else total[v] + value
-                    tt = g * self.ng + t
-                    for v in cutlass.range_constexpr(4):
-                        col = lane // 4 + v // 2 * 8
-                        red[tt, tile, 0, 2 * (lane % 4) + v % 2, col] = total[v]
-                    cute.arch.sync_warp()
-                    token = tt * 8 + lane // 2
-                    if (lane < 16) & (token < self.m):
-                        half = lane % 2 * 8
-                        values = [
-                            red[tt, tile, 0, lane // 2, half + j] for j in range(8)
-                        ]
-                        col = (cta * self.rt + tile) * 16 + half
-                        self.epilogue(args, token, col, values)
+        # With at most one slot per warp, invert the block assignment.
+        # The warp owns block warp * ks + kpart in exactly one token group.
+        if cutlass.const_expr(self.direct_owner):
+            s = warp
+            blk = s * self.ks + kpart
+            start = g * self.ng * self.rt
+            limit = start + self.tiles(g) * self.rt
+            if (blk >= start) & (blk < limit):
+                tt, tile = blk // self.rt, blk % self.rt
+                self.publish_slot(args, red, recv, owned, cta, lane, s, tt, tile, s, 0)
+        else:
+            for t in cutlass.range_constexpr(self.tiles(g)):
+                for tile in cutlass.range_constexpr(self.rt):
+                    blk = (g * self.ng + t) * self.rt + tile
+                    s = blk // self.ks
+                    if (kpart == blk % self.ks) & (warp == s % (self.rt * self.kq)):
+                        tt = g * self.ng + t
+                        self.publish_slot(
+                            args, red, recv, owned, cta, lane, s, tt, tile, tt, tile
+                        )
+
+    @cute.jit
+    def publish_slot(self, args, red, recv, owned, cta, lane, s, tt, tile, u, vtile):
+        wait(owned.iterator + s)
+        total = cute.make_rmem_tensor(4, Float32)
+        for p in cutlass.range_constexpr(self.parts):
+            words = smem_words(at(recv, s, p, lane, 0))
+            for v in cutlass.range_constexpr(4):
+                value = bits_float(words[v])
+                total[v] = value if p == 0 else total[v] + value
+        for v in cutlass.range_constexpr(4):
+            col = lane // 4 + v // 2 * 8
+            red[u, vtile, 0, 2 * (lane % 4) + v % 2, col] = total[v]
+        cute.arch.sync_warp()
+        token = tt * 8 + lane // 2
+        if (lane < 16) & (token < self.m):
+            half = lane % 2 * 8
+            values = [red[u, vtile, 0, lane // 2, half + j] for j in range(8)]
+            col = (cta * self.rt + tile) * 16 + half
+            self.epilogue(args, token, col, values)
 
     @cute.jit
     def gather(self, args, red, cta, kpart, tid, lane):
@@ -283,9 +406,13 @@ class WsGemm:
         out, mc, slot, base = args[2:6]
         if col < self.valid:
             for v in cutlass.range_constexpr(2):
-                words = tuple(positive_zero32(values[4 * v + i]) for i in range(4))
-                offset = token * out.shape[2] + 3584 + 2 * (slot + col + 4 * v)
-                multicast_words(mc + Int64(offset) * 2, words, kind="bf16x2")
+                # Only the router's own rows: at TP32 `valid` (28) is not a multiple of 8, and
+                # the pad rows' (+0) words would land in the next rank's logit slots (rank 31:
+                # past the row, in the next token's first latent granule), racing their owners.
+                if col + 4 * v < self.valid:
+                    words = tuple(positive_zero32(values[4 * v + i]) for i in range(4))
+                    offset = token * out.shape[2] + 3584 + 2 * (slot + col + 4 * v)
+                    multicast_words(mc + Int64(offset) * 2, words, kind="bf16x2")
         elif col >= self.split:
             column = base + col - self.split
             words = tuple(positive_zero(*values[i : i + 2]) for i in range(0, 8, 2))

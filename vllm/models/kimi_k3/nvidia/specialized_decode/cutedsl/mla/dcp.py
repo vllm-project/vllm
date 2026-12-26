@@ -17,7 +17,8 @@ every context.
 """
 
 import math
-from functools import cache, reduce
+import os
+from functools import cache, partial, reduce
 from operator import or_
 
 import cutlass
@@ -32,6 +33,7 @@ import vllm.envs as envs
 from ....specialized_decode.symm import multicast_rendezvous, peer_rendezvous
 from ..common.host import fake, to_cute
 from ..common.policy import batch_table
+from ..common import watchdog as wd
 from ..common.primitives import (
     alloc,
     at,
@@ -61,6 +63,27 @@ LSE_SENT = 0xFFFFFFFF  # a NaN pattern the merge never sends
 EMPTY_LSE = -3.0e38
 Q_SENT = 0xFFFFFFFF  # four FP8 0xFF bytes: never written (satfinite, canonical NaN)
 PAIR_SENT = 0x80000000  # BF16 pair (+0, -0); sent pairs have no negative zero
+# Mailbox stores (pushes and re-arms) are relaxed at system scope: peers store to the
+# same words, and a weak store there would be a data race in the PTX ISA memory
+# consistency model. Mailbox reuse across calls: a thread that pushes LSEs runs a
+# system-scope release fence after its PDL wait (lse_release) and the owners poll the
+# LSEs with acquire loads (load_lse), so the next call's LSE exchange orders every
+# re-arm (q, partials, LSEs) before the peers' next stores into that mailbox.
+# K31_DCP_UNORDERED_UNSAFE=1 (default off, measurement only) drops both, here and in
+# the fused sparse DCP kernels (with their merge's PDL wait): that order is then not
+# guaranteed by the PTX memory model.
+UNORDERED_UNSAFE = os.getenv("K31_DCP_UNORDERED_UNSAFE", "0") not in ("", "0")
+load_lse = load_volatile
+if not UNORDERED_UNSAFE:
+    load_lse = partial(load_words, count=1, scope="sys", acquire=True, word_type="u32")
+
+
+def lse_release():
+    """Before a thread's LSE pushes (see UNORDERED_UNSAFE)."""
+    if not UNORDERED_UNSAFE:
+        cute.arch.fence_acq_rel_sys()
+
+
 # "proj": every source applies W_UV of each gathered head to its own partial row before
 # the exchange (the merge is linear in the rows: sum_s w_s O_s W = sum_s w_s (O_s W)),
 # so the owners receive BF16 [H, 128] value rows instead of [H, 512] latents: 4x fewer
@@ -104,6 +127,13 @@ VALUE_ROWS = {16: "7-8:2", 8: "5-15:2"}
 # source still pending when the row's LSEs landed). Same words, same order (bit for
 # bit). DCP16 at 7-8 rows: set by a 16-rank decode-step A/B and the c=1 AgentX runs.
 VALUE_POLL_ALL = {16: "7-8:1"}
+# K31_TP32_DSA_TABLES=1 (k31-gb300 TP32PORT-B, default off): the DCP32 pushed merge at
+# 7-8 rows takes R rows per CTA (K31_TP32_VROWS, default 2 as DCP16) with poll_all,
+# instead of one CTA per (head, 16 rows) polling 8 sources at a time (3 CTAs at 3 heads).
+# Same words, same order (bit for bit).
+if os.environ.get("K31_TP32_DSA_TABLES", "0") == "1":
+    VALUE_ROWS[32] = f"7-8:{int(os.environ.get('K31_TP32_VROWS', '2'))}"
+    VALUE_POLL_ALL[32] = "7-8:1"
 # Row-spread merge of the DSA DcpValue that pushes its rows itself (the FlashInfer
 # core): request rows per CTA, batch tables per DCP size (absent: one CTA per (head, 16
 # rows)). Every CTA pushes its share of this rank's rows (`push_share`: all of a
@@ -126,8 +156,9 @@ SPREAD_ON = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
 # in the `pushed` merge after it. DCP8 (TP8 + DCP8, DSpark k = 4): 5, 10 and 15 rows
 # (one to three requests), measured faster in A/B (8-rank chain microbenchmark,
 # attention start to DcpValue end, against SparseDcpDecode + DcpValue at 5 rows and the
-# dense decode + reduction + DcpValue at 10 and 15 rows).
-TCS_ROWS = {8: "5:4,10:4,15:4"}
+# dense decode + reduction + DcpValue at 10 and 15 rows). 7 and 8 rows (one request,
+# k = 6 and 7): measured faster in the 8-GPU decode step (61 layers, 140K context).
+TCS_ROWS = {8: "5:4,7:4,8:4,10:4,15:4"}
 TCS_ON = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
 # The DCP8 batches of 4-11 requests (20-55 rows) added to TCS_ROWS, with TCS_VALUE_ROWS
 # the `pushed` merge's request rows per CTA there (absent: one CTA per (head, 16 rows)).
@@ -142,7 +173,7 @@ TCS_PAIR_OWN = {8: "45:128"}
 # o-projection producer loads its weights before its PDL wait). Same operations and
 # results. Measured no slower in A/B (8-rank chain microbenchmark, attention start to
 # the o-projection producer's end; server profile of the attention chain).
-TCS_EARLY_ROWS = {8: "5:1,10:1"}
+TCS_EARLY_ROWS = {8: "5:1,7:1,8:1,10:1"}
 TCS_ROWS = {
     dcp: ",".join(filter(None, (TCS_ROWS.get(dcp, ""), TCS_WIDE_ROWS.get(dcp, ""))))
     for dcp in sorted(set(TCS_ROWS) | set(TCS_WIDE_ROWS))
@@ -208,19 +239,37 @@ class DcpBox:
         q_heads=None,
         q_bf16=False,
         partials="bf16",
+        q_wire_bf16=False,
     ):
         self.size, self.rank, self.heads, self.cap = size, rank, heads, cap
         self.interleave, self.partials, self.group = interleave, partials, group
         # DSA: q_heads query rows per token (the sparse decode's head padding), BF16
         # for FlashMLA sparse, FP8 bytes for FlashInfer.
         self.q_heads = q_heads or size * heads
-        q_dtype = torch.bfloat16 if q_bf16 else torch.uint8
-        self.q = symm_mem.empty(
-            (2, cap, self.q_heads, 576), dtype=q_dtype, device=device
-        )
-        _, self.q_mc = multicast_rendezvous(self.q, group, "Kimi K3 DCP q mailbox")
-        if not self.q_mc:
-            raise RuntimeError("Kimi K3 specialized MLA DCP needs multicast memory")
+        shape = (2, cap, self.q_heads, 576)
+        self.q_wire, self.q_wire_mc = None, 0
+        if q_wire_bf16:
+            if q_bf16 or self.q_heads != 128 or (size, heads) not in ((8, 12), (16, 6)):
+                raise ValueError("Unexpected native FlashInfer DCP query layout")
+            # The FP8 input for FlashInfer and the fused sparse decoder is
+            # strictly local. Only the BF16 producer buffer needs multicast.
+            self.q = torch.empty(shape, dtype=torch.uint8, device=device)
+            self.q_mc = 0
+            self.q_wire = symm_mem.empty(shape, dtype=torch.bfloat16, device=device)
+            _, self.q_wire_mc = multicast_rendezvous(
+                self.q_wire, group, "Kimi K3 DCP native Q"
+            )
+            if not self.q_wire_mc:
+                raise RuntimeError("BF16 DCP query exchange requires multicast")
+            self.q_wire.zero_()
+            # A pair of BF16 NaNs cannot occur in finite queries.
+            self.q_wire[:, :, : size * heads].view(torch.uint8).fill_(0xFF)
+        else:
+            q_dtype = torch.bfloat16 if q_bf16 else torch.uint8
+            self.q = symm_mem.empty(shape, dtype=q_dtype, device=device)
+            _, self.q_mc = multicast_rendezvous(self.q, group, "Kimi K3 DCP q mailbox")
+            if not self.q_mc:
+                raise RuntimeError("Kimi K3 specialized MLA DCP needs multicast memory")
         formats = sorted({partials_for(partials, b) for b in range(1, cap + 1)})
         self.mailboxes = {
             fmt: DcpMailbox(group, device, size, cap, heads, fmt) for fmt in formats
@@ -266,6 +315,8 @@ class DcpBox:
 
     def mc(self, parity):
         """The q mailbox multicast address of `parity`."""
+        if not self.q_mc:
+            raise RuntimeError("Local FP8 query scratch has no multicast address")
         return Int64(self.q_mc + parity * self.q[0].numel() * self.q.element_size())
 
 
@@ -327,6 +378,9 @@ class DcpValue:
     # `spread`: push_share (every load of a thread's share before its first store);
     # False: push_rows' loop over the same grid (A/B reference).
     push_loads_first = True
+    warp_pairs = False
+    fanout = 0
+    gather_lse = False
     # `pushed` with `rows_per_cta`: trigger the dependents before the PDL wait
     # (TCS_EARLY_ROWS).
     early_trigger = False
@@ -424,7 +478,8 @@ class DcpValue:
                 spread = batch_table(SPREAD_ROWS.get(size, "")).get(batch, 0)
         if not pushed and spread:
             # 128 threads per row slot; pushes by every CTA, then the row merge.
-            assert per_row and 1 <= spread <= 4 and batch <= 64, (spread, batch)
+            limit = 6 if q == 8 and batch in (16, 32, 40, 48, 56, 64) else 4
+            assert per_row and 1 <= spread <= limit and batch <= 64, (spread, batch)
             self.spread = True
             self.rows_per_cta = spread
             self.grid = (heads, -(-batch // spread), 1)
@@ -439,6 +494,7 @@ class DcpValue:
     def __call__(self, *args):
         kernel = self.kernel_projected if self.projected else self.kernel
         kernel = self.kernel_rows if self.rows_per_cta else kernel
+        kernel = self.kernel_pairs if self.warp_pairs else kernel
         launch(kernel, args, self.grid, 512)
 
     @cute.jit
@@ -450,7 +506,7 @@ class DcpValue:
         C, P = self.q_chunks, self.q_heads
         for c in range(me, B * D * H * C, threads):  # 16 B q mailbox chunks
             row = c // (D * H * C) * P * C + c % (D * H * C)
-            store_words(mailbox.iterator + row * 16, (Uint32(Q_SENT),) * 4)
+            store_relaxed(mailbox.iterator + row * 16, (Uint32(Q_SENT),) * 4)
 
     @cute.kernel
     def kernel(self, args):
@@ -471,15 +527,200 @@ class DcpValue:
             for c in range(16)
         ]
         cute.arch.griddepcontrol_wait()
-        if cutlass.const_expr(not self.pushed):
+        if cutlass.const_expr(self.fanout > 0):
+            self.push_tile(args, head, tile, tid)
+        elif cutlass.const_expr(not self.pushed):
             self.push_rows(args, head, tile, pusher, tid)
         cute.arch.griddepcontrol_launch_dependents()
-        if pusher == 0:
+        if cutlass.const_expr(self.fanout > 0):
+            # Keep the stock 16-row merge on the same grid.
+            if tile < self.tiles:
+                self.merge(args, latent, scales, wb, tid, tile)
+        elif pusher == 0:
             if cutlass.const_expr(self.grid[1] == self.tiles):
                 self.merge(args, latent, scales, wb, tid, tile)
             else:
                 for t in range(tile, self.tiles, self.grid[1]):
                     self.merge(args, latent, scales, wb, tid, t)
+
+    @cute.jit
+    def push_tile(self, args, head, tile, tid):
+        """Pair p publishes the tile to peer p. Wide sends group LSEs by warp."""
+        rows, rows_lse, lens, box, lbox, peers, lpeers, mailbox = args[0:8]
+        parity, rank = args[12], args[13]
+        H, D, B, cap = self.heads, self.size, self.batch, box.shape[1]
+        R = self.fanout if cutlass.const_expr(self.fanout > 0) else self.rows_per_cta
+        peer, chunk = tid // 64, tid % 64
+        gh = peer * H + head
+        first = tile * R
+        slot = ((parity * D + rank) * cap + first) * H + head
+        dst = peers[peer] + (Int64(slot) * 512 + 8 * chunk) * 2
+        ldst = lpeers[peer] + Int64(slot) * 4
+        # Up to four 16-byte partials in flight. Keep the base destination,
+        # head, and aligned 16-byte offsets fixed for this warp pair.
+        for base in cutlass.range_constexpr(0, R, 4):
+            pending = []
+            for j in cutlass.range_constexpr(base, min(base + 4, R)):
+                row = cutlass.min(first + j, Int32(B - 1))
+                value = self.sent_lse(rows_lse, lens, row, gh)
+                words = load_words(
+                    at(rows, row, 0, gh, 8 * chunk), count=4, mutable=True
+                )
+                pending.append((first + j < B, value, words))
+            for i in cutlass.range_constexpr(len(pending)):
+                ok, value, words = pending[i]
+                if cutlass.const_expr(not self.gather_lse):
+                    if ok & (chunk == 0):
+                        store_relaxed(
+                            ldst + Int64((base + i) * H * 4), (float_bits(value),)
+                        )
+                if ok & (value > Float32(EMPTY_LSE)):
+                    store_relaxed(
+                        dst + Int64((base + i) * H * 1024),
+                        tuple(no_neg_zero(w) for w in words),
+                    )
+        me = (tile * H + head) * 512 + tid
+        if cutlass.const_expr(self.gather_lse):
+            # Coalesce one destination per warp in 32 contiguous mailbox entries.
+            # The receiving layout is [row,local_head]. Each warp works for one peer.
+            rows_per_peer: cutlass.Constexpr = B * H
+            per_peer: cutlass.Constexpr = (rows_per_peer + 31) // 32
+            warp, lane = me // 32, me % 32
+            if warp < per_peer * D:
+                dest = warp // per_peer
+                pos = (warp % per_peer) * 32 + lane
+                if pos < rows_per_peer:
+                    row, local_head = pos // H, pos % H
+                    gh2 = dest * H + local_head
+                    value2 = self.sent_lse(rows_lse, lens, row, gh2)
+                    at2 = (parity * D + rank) * cap * H + pos
+                    store_relaxed(lpeers[dest] + Int64(at2) * 4, (float_bits(value2),))
+        self.rearm(mailbox, me, H * self.grid[1] * 512)
+
+    @cute.kernel
+    def kernel_pairs(self, args):
+        """Publish this tile to all owners, then merge one row per warp pair.
+        Keep the push before the poll and all CTAs in a single resident wave.
+        The next projection may start after the last CTA issues its stores."""
+        w_uv, gate, totals, output = args[8], args[9], args[10], args[11]
+        R, B = self.rows_per_cta, self.batch
+        smem = cutlass.utils.SmemAllocator()
+        latent = alloc(smem, BFloat16, (16, 544), 128)
+        scales = alloc(smem, Float32, (R, self.size))
+        tid, _, _ = cute.arch.thread_idx()
+        head, tile, _ = cute.arch.block_idx()
+        lane, warp = tid % 32, tid // 32
+        group, quarter = lane // 4, lane % 4
+        v = 32 * (warp // 4) + 8 * (warp % 4) + group
+        # B fragments: 8 latent values per 32-wide chunk; A uses the same permutation.
+        wb = [
+            load_words(at(w_uv, head, 32 * c + 8 * quarter, v), count=4)
+            for c in range(16)
+        ]
+        cute.arch.griddepcontrol_wait()
+        self.push_tile(args, head, tile, tid)
+        cute.arch.griddepcontrol_launch_dependents()
+        t0 = tile * R
+        col = head * 128 + 32 * (warp // 4) + 8 * (warp % 4) + 2 * quarter
+        gates = []
+        for half in cutlass.range_constexpr((R + 7) // 8):
+            word = Uint32(0)
+            r = group + 8 * half
+            if (r < R) & (t0 + r < B):
+                word = load_words(at(gate, t0 + r, col), count=1, mutable=True)[0]
+            gates.append(unpack_bf16(word))
+        for r in cutlass.range_constexpr(R):
+            if (tid // 64 == r % 8) & (t0 + r < B):
+                self.merge_pair(args, latent, scales, tid + 512 * (r // 8), t0 + r, r)
+        cute.arch.sync_threads()
+        parts = zeros((2, 4), Float32)  # two accumulation chains
+        for c in cutlass.range_constexpr(16):
+            x, y = (
+                load_words(
+                    latent.iterator + r * 544 + 32 * c + 8 * quarter,
+                    count=4,
+                    shared=True,
+                )
+                for r in (group, group + 8)
+            )
+            for s in cutlass.range_constexpr(2):
+                a = (x[2 * s], y[2 * s], x[2 * s + 1], y[2 * s + 1])
+                b = (wb[c][2 * s], wb[c][2 * s + 1])
+                mma_into(parts[s, None], a, b, bf16=True)
+        acc = [parts[0, k] + parts[1, k] for k in range(4)]
+        for half in cutlass.range_constexpr((R + 7) // 8):
+            rel = group + 8 * half
+            t = t0 + rel
+            if (rel < R) & (t < B):
+                lo, hi = Float32(0), Float32(0)
+                if totals[t // self.q] > 0:
+                    lo, hi = (
+                        Float32(BFloat16(acc[2 * half + e]))
+                        * sigmoid(gates[half][e], False)
+                        for e in range(2)
+                    )
+                store_words(at(output, t, col), (bf16x2(lo, hi),))
+
+    @cute.jit
+    def merge_pair(self, args, latent, scales, tid, t, r: cutlass.Constexpr[int]):
+        """`rows_per_cta`: request row `t` of this head (row slot `r`) over the
+        DCP sources, with merge's weights and order, into MMA row `r` of
+        `latent`; threads 64 r .. 64 r + 63, 8 columns each."""
+        box, lbox = args[3], args[4]
+        D = self.size
+        head, _, _ = cute.arch.block_idx()
+        lane, warp = tid % 32, tid // 32
+        c4 = 8 * (tid - 64 * r)
+        # Every source's 16 bytes of the row in flight while warp 2 r polls the LSEs.
+        sources = [at(box, s, t, head, c4) for s in range(D)]
+        loads = [load_volatile(source, count=4) for source in sources]
+        if warp == 2 * r:  # the row's source weights (as merge's warp r)
+            lse = Float32(EMPTY_LSE)
+            if lane < D:
+                source = at(lbox, lane, t, head)
+                word = load_volatile(source)[0]
+                wd_t5 = wd.start()
+                while word == Uint32(LSE_SENT):
+                    word = load_volatile(source)[0]
+                    wd.check(
+                        wd_t5,
+                        "mla.dcp.lse_a",
+                        src=lane,
+                        seen=word,
+                        address=wd.addr(source),
+                    )
+                wd.passed("mla.dcp.lse_a")
+                store_words(source, (Uint32(LSE_SENT),))
+                lse = bits_float(word)
+            top = lse
+            for shift in cutlass.range_constexpr(4, -1, -1):
+                top = max(top, cute.arch.shuffle_sync_bfly(top, 1 << shift))
+            weight = Float32(0)
+            if lse > Float32(EMPTY_LSE):
+                weight = cute.math.exp2(lse - top, fastmath=True)
+            total = warp_sum(weight)
+            # As dcp_direct_a2a_lse_reduce: weight * (1 / sum) (IEEE reciprocal).
+            inverse = Float32(0)
+            if total > 0:
+                inverse = div_rn(Float32(1), total)
+            scale = weight * inverse
+            if lse <= Float32(EMPTY_LSE):
+                scale = Float32(-1)  # no partial row: neither polled nor re-armed
+            if lane < D:
+                scales[r, lane] = scale
+        named_barrier(1 + r, 64)  # the weights, for this slot's 2 warps
+        merged = zeros(8, Float32)
+        if cutlass.const_expr(self.poll_all):
+            self.poll_all_sources(sources, loads, scales, r, merged)
+        else:
+            for s in cutlass.range_constexpr(D):
+                w = scales[r, s]
+                if w >= Float32(0):
+                    self.poll_pair(sources[s], loads[s], w, merged)
+        pairs = tuple(
+            pack_pair(merged[2 * e], merged[2 * e + 1], policy=None) for e in range(4)
+        )
+        store_shared_words(latent.iterator + r * 544 + c4, pairs)
 
     @cute.kernel
     def kernel_rows(self, args):
@@ -516,8 +757,10 @@ class DcpValue:
         if (group < R) & (t0 + group < B):
             gate_word = load_words(at(gate, t0 + group, col), count=1, mutable=True)[0]
         for r in cutlass.range_constexpr(R):
-            if (tid // 128 == r) & (t0 + r < B):
-                self.merge_row(args, latent, scales, tid, t0 + r, r)
+            # Four 128-thread groups. Reuse the first two groups for slots
+            # 4 and 5, retaining each slot's warp IDs and named barrier.
+            if (tid // 128 == r % 4) & (t0 + r < B):
+                self.merge_row(args, latent, scales, tid + 512 * (r // 4), t0 + r, r)
         cute.arch.sync_threads()
         parts = zeros((2, 4), Float32)  # two accumulation chains
         for c in cutlass.range_constexpr(16):
@@ -562,10 +805,13 @@ class DcpValue:
             lse = Float32(EMPTY_LSE)
             if lane < D:
                 source = at(lbox, lane, t, head)
-                word = load_volatile(source)[0]
+                word = load_lse(source)[0]
+                wd_t5 = wd.start()
                 while word == Uint32(LSE_SENT):
-                    word = load_volatile(source)[0]
-                store_words(source, (Uint32(LSE_SENT),))
+                    word = load_lse(source)[0]
+                    wd.check(wd_t5, "mla.dcp.lse_a", src=lane, seen=word, address=wd.addr(source))
+                wd.passed("mla.dcp.lse_a")
+                store_relaxed(source, (Uint32(LSE_SENT),))
                 lse = bits_float(word)
             top = lse
             for shift in cutlass.range_constexpr(4, -1, -1):
@@ -606,6 +852,8 @@ class DcpValue:
         H, D, B, cap = self.heads, self.size, self.batch, box.shape[1]
         threads = H * self.grid[1] * self.grid[2] * 512
         me = ((pusher * self.grid[1] + tile) * H + head) * 512 + tid
+        if me < B * D * H:  # it pushes LSEs below
+            lse_release()
         for i in range(me, B * D * H * 64, threads):
             r, k = i // 64, i % 64  # r = b * D * H + global head
             b, gh = r // (D * H), r % (D * H)
@@ -644,6 +892,8 @@ class DcpValue:
         me = (tile * H + head) * 512 + tid
         heads: cutlass.Constexpr = B * D * H  # LSEs: one per (row, gathered head)
         chunks: cutlass.Constexpr = heads * 64  # 16 B row chunks
+        if me < heads:  # it pushes LSEs below
+            lse_release()
         lses = []
         for j in cutlass.range_constexpr(-(-heads // threads)):
             i = cutlass.min(me + j * threads, Int32(heads - 1))
@@ -694,6 +944,8 @@ class DcpValue:
             gh = y * H + head
             if cutlass.const_expr(self.preprojected):
                 cute.arch.griddepcontrol_wait()
+                if tid % 16 == 0:  # it pushes LSEs
+                    lse_release()
                 self.push_values(args, gh, tid)
             else:
                 v = 32 * (warp // 4) + 8 * (warp % 4) + group
@@ -702,6 +954,8 @@ class DcpValue:
                     for c in range(16)
                 ]
                 cute.arch.griddepcontrol_wait()
+                if tid % 16 == 0:  # it pushes LSEs
+                    lse_release()
                 # Software pipeline: step t + 1's latents and LSEs load while
                 # step t projects and pushes.
                 ahead = self.load_tile(args, gh, 0, tid)
@@ -853,10 +1107,13 @@ class DcpValue:
             lse = Float32(EMPTY_LSE)
             if lane < D:
                 source = at(lbox, lane, t0 + warp, head)
-                word = load_volatile(source)[0]
+                word = load_lse(source)[0]
+                wd_t6 = wd.start()
                 while word == Uint32(LSE_SENT):
-                    word = load_volatile(source)[0]
-                store_words(source, (Uint32(LSE_SENT),))
+                    word = load_lse(source)[0]
+                    wd.check(wd_t6, "mla.dcp.lse_b", src=lane, seen=word, address=wd.addr(source))
+                wd.passed("mla.dcp.lse_b")
+                store_relaxed(source, (Uint32(LSE_SENT),))
                 lse = bits_float(word)
             top = lse
             for shift in cutlass.range_constexpr(4, -1, -1):
@@ -939,10 +1196,13 @@ class DcpValue:
             lse = Float32(EMPTY_LSE)
             if lane < D:
                 source = at(lbox, lane, t0 + warp, head)
-                word = load_volatile(source)[0]
+                word = load_lse(source)[0]
+                wd_t7 = wd.start()
                 while word == Uint32(LSE_SENT):
-                    word = load_volatile(source)[0]
-                store_words(source, (Uint32(LSE_SENT),))
+                    word = load_lse(source)[0]
+                    wd.check(wd_t7, "mla.dcp.lse_c", src=lane, seen=word, address=wd.addr(source))
+                wd.passed("mla.dcp.lse_c")
+                store_relaxed(source, (Uint32(LSE_SENT),))
                 lse = bits_float(word)
             top = lse
             for shift in cutlass.range_constexpr(4, -1, -1):
@@ -1034,6 +1294,7 @@ class DcpValue:
                 Uint32(reduce(or_, (v == Uint32(PAIR_SENT) for v in loads[s]))) << s
             )
         pending &= want
+        wd_t8 = wd.start()
         while pending != 0:
             pending = Uint32(0)
             for s in cutlass.range_constexpr(D):
@@ -1044,10 +1305,12 @@ class DcpValue:
                     Uint32(reduce(or_, (v == Uint32(PAIR_SENT) for v in words))) << s
                 )
             pending &= want
+            wd.check(wd_t8, "mla.dcp.pairs", want=pending, seen=values[0, 0], address=wd.addr(sources[0]))
+        wd.passed("mla.dcp.pairs")
         for s in cutlass.range_constexpr(D):
             w = scales[r, s]
             if w >= Float32(0):
-                store_words(sources[s], (Uint32(PAIR_SENT),) * n)
+                store_relaxed(sources[s], (Uint32(PAIR_SENT),) * n)
                 for e in cutlass.range_constexpr(n):
                     lo, hi = unpack_bf16(values[s, e])
                     merged[2 * e] += w * lo
@@ -1058,9 +1321,12 @@ class DcpValue:
         """Polls a BF16 partial chunk (2 len(words) values) until published, re-arms
         it and adds it, weighted by `w`, to `merged`."""
         n: cutlass.Constexpr = len(words)
+        wd_t9 = wd.start()
         while not published(words):
             words = load_volatile(source, count=n)
-        store_words(source, (Uint32(PAIR_SENT),) * n)
+            wd.check(wd_t9, "mla.dcp.chunk", seen=words[0], address=wd.addr(source))
+        wd.passed("mla.dcp.chunk")
+        store_relaxed(source, (Uint32(PAIR_SENT),) * n)
         for e in cutlass.range_constexpr(n):
             lo, hi = unpack_bf16(words[e])
             merged[2 * e] += w * lo
@@ -1086,6 +1352,8 @@ def compile_value(
     pushed=False,
     rows_per_cta=None,
     poll_all=None,
+    ax08_default=False,
+    pair_merge=False,
 ):
     """DcpValue of one batch (`q` rows per request); `uv`: the (shape, stride,
     dtype) of W_UV, `pitch`: the projected rows' (the gate follows the 2112 query /
@@ -1109,6 +1377,20 @@ def compile_value(
         lens = fake((batch,), None, i32, 4)
         scale = math.log2(math.e) if lse_base_e else 1.0
         chunks = row_bytes // 16
+        # Spread the exchange over at most 12 tiles per head. Every CTA
+        # must be able to publish its rows before consumers start polling.
+        spread = None
+        if (
+            ax08_default
+            and (heads, size, q, dsa_heads) == (12, 8, 8, 128)
+            and batch in (16, 32, 40, 48, 56, 64)
+            and sms >= 144
+            and envs.VLLM_KIMI_K3_HYBRID_EP_MOE
+            and not (dsa_bf16 or pushed or preprojected or rows_per_cta)
+            and partials == "bf16"
+            and lse_base_e
+        ):
+            spread = (batch + 11) // 12
         value = DcpValue(
             heads,
             size,
@@ -1124,7 +1406,67 @@ def compile_value(
             pushed,
             rows_per_cta,
             poll_all,
+            spread=spread,
+            spread_poll_all=True if spread else None,
         )
+    if (
+        pair_merge
+        and (heads, size, dsa_heads, sms, pitch) == (12, 8, 128, 152, 3808)
+        and q in (6, 8)
+        and batch % q == 0
+        and ((q == 6 and batch in (18, 42, 48)) or 9 * q <= batch <= 96)
+        and cap >= batch
+        and lse_base_e
+        and partials == "bf16"
+        and not (dsa_bf16 or pushed or preprojected or value.rows_per_cta)
+        and uv[0] == (12, 512, 128)
+        and uv[1] in ((131072, 1, 512), (65536, 1, 512))
+        and uv[2] == torch.bfloat16
+    ):
+        # A CTA publishes to eight peers using 64 threads each, then these
+        # pairs merge up to eight rows. At most 12 tiles per head so no CTA
+        # can block waiting for a sender in another wave.
+        tile_rows = (batch + 11) // 12
+        # Coalesce peer LSE writes on the verified split-weight layouts.
+        # Full contexts favor the 16-row merge at k5 B15–16 and k7
+        # B12 with a 96-row mailbox. Keep the old exchange at k5 B14.
+        value.gather_lse = (
+            (
+                cap == 16 * q
+                or (q == 8 and cap == 96 and batch in (72, 80, 88, 96))
+                or (q == 6 and cap == 72 and batch in (18, 42, 48, 54, 60, 66, 72))
+            )
+            and uv[1] == (131072, 1, 512)
+            and (q == 8 or batch != 84)
+        )
+        if value.gather_lse and (
+            (q == 6 and batch in (90, 96)) or (q == 8 and cap == 96 and batch == 96)
+        ):
+            value.fanout = 16
+            value.grid = (heads, (batch + 15) // 16, 1)
+            value.poll_all = False
+        else:
+            value.rows_per_cta = tile_rows
+            value.grid = (heads, (batch + tile_rows - 1) // tile_rows, 1)
+            assert tile_rows <= 8 and heads * value.grid[1] <= sms
+            value.poll_all = True
+            value.warp_pairs = True
+    elif (
+        pair_merge
+        and (heads, size, dsa_heads, sms, pitch) == (12, 8, 128, 152, 3808)
+        and q == 8
+        and batch in (104, 112, 120, 128)
+        and cap == 128
+        and lse_base_e
+        and partials == "bf16"
+        and not (dsa_bf16 or pushed or preprojected or value.rows_per_cta)
+        and uv == ((12, 512, 128), (131072, 1, 512), torch.bfloat16)
+    ):
+        # Each warp pair sends 16 rows to one peer. Coalesce the LSE
+        # stores and retain the ordinary merge on the same 84 or 96 CTAs.
+        value.fanout = 16
+        value.gather_lse = True
+        assert value.grid == (12, (batch + 15) // 16, 1)
     totals = fake((batch // q,), None, i32, 4)
     width = 512
     if partials == PROJECTED:  # the gathered W_UV (DcpBox.gather_heads) and values
@@ -1139,7 +1481,61 @@ def compile_value(
     args: tuple = (rows, rows_lse, lens, box, lbox, peers, peers, mailbox, w_uv)
     args += (gate, totals, output, Int32(0), Int32(0), make_fake_stream())
     with torch.accelerator.device_index(device):
-        return cute.compile(value, *args)
+        stock = cute.compile(value, *args)
+        # AX08: the non-pushed DSA exchange after prims_ts. Keep the same
+        # BF16 mailbox, source order and FP32 merge. 12 heads x 12 tiles
+        # must fit one CTA per SM for the push-before-poll progress argument.
+        if (
+            (heads, size, batch, q) == (12, 8, 48, 6)
+            and envs.VLLM_KIMI_K3_HYBRID_EP_MOE
+            and dsa_heads in (96, 128)
+            and sms >= 144
+            and not (dsa_bf16 or pushed or preprojected or value.rows_per_cta)
+            and partials == "bf16"
+            and lse_base_e
+        ):
+            from vllm.v1.worker.gpu import k31_ab
+
+            # Runtime eligibility is part of both compilation cache keys.
+            # Limit the automatic choice to the tested padded DSA layout.
+            default = "1" if ax08_default and dsa_heads == 128 else "0"
+            modes = k31_ab.values("AX08_SPREAD", default)
+            if not modes <= {"0", "1", "NULL"}:
+                raise ValueError(f"invalid AX08_SPREAD values {modes}")
+            if modes != {"0"}:
+                alt = None
+                if "1" in modes:
+                    spread = DcpValue(
+                        heads,
+                        size,
+                        batch,
+                        sms,
+                        q,
+                        chunks,
+                        dsa_heads,
+                        scale,
+                        True,
+                        partials,
+                        spread=4,
+                        spread_poll_all=True,
+                    )
+                    assert spread.grid == (12, 12, 1) and spread.poll_all
+                    alt = cute.compile(spread, *args)
+
+                def dispatch(*inputs):
+                    mode = k31_ab.env("AX08_SPREAD", default)
+                    if mode == "1":
+                        assert alt is not None
+                        k31_ab.note("ax08_spread_t48")
+                        return alt(*inputs)
+                    if mode == "NULL":
+                        k31_ab.note("ax08_null_t48")
+                    elif mode == "0" and default == "1" and alt is not None:
+                        k31_ab.note("ax08_stock_t48")
+                    return stock(*inputs)
+
+                return dispatch
+        return stock
 
 
 _WORKSPACE: dict[tuple[torch.device, int], torch.Tensor] = {}

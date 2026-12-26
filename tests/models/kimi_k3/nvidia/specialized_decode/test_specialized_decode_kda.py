@@ -296,12 +296,13 @@ def test_verify_matches_stock(requests, q, dim_first):
     _assert_stock_precision(*errors)
 
 
-@pytest.mark.parametrize("q", [2, 5, 8])
+@pytest.mark.parametrize("q", [2, 5, 6, 8])
+@pytest.mark.parametrize("requests,low_latency", [(1, "1"), (4, "0")])
 @torch.inference_mode()
-def test_verify_key_record_matches_stock_convolution(q):
-    """RecoverSSM's key record is the convolution's BF16 key: bit for bit the
-    stock `causal_conv1d_update` output."""
-    requests = 4
+def test_verify_records_match_stock(requests, low_latency, q, monkeypatch):
+    """RecoverSSM's key record is the convolution's BF16 key, bit for bit the stock
+    `causal_conv1d_update` output, and its gate record the raw F_B F_A gate."""
+    monkeypatch.setenv("VLLM_KIMI_K3_LOW_LATENCY_DECODE", low_latency)
     attention = _attention(q)
     records = KDARecoverSSMRecords.allocate(
         requests, HEADS, q, D, torch.bfloat16, DEVICE
@@ -320,7 +321,9 @@ def test_verify_key_record_matches_stock_convolution(q):
         attention, projected, conv.clone(), state.clone(), table, accepted, q
     )
     key = mixed[:, DIM : 2 * DIM].reshape(requests, q, HEADS, D).transpose(1, 2)
+    gate = _split(attention, projected)[1].view(requests, q, HEADS, D).transpose(1, 2)
     torch.testing.assert_close(records.key_gate[..., :D], key, atol=0, rtol=0)
+    torch.testing.assert_close(records.key_gate[..., D:], gate, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("batch", [1, 4, 8, 16, 64])

@@ -74,7 +74,8 @@ def test_recoverssm_verify_and_commit_match_plain_verify(requests, monkeypatch):
     checkpoints = table[:, :1].contiguous()
 
     outs, caches = [], []
-    for attention, rows in ((plain, table), (recover, checkpoints)):
+    recovered = (recover, checkpoints)
+    for attention, rows in ((plain, table), recovered, recovered):
         cache = (conv.clone(), state.clone())
         kda = PreparedKda(attention, {(requests, Q): (pitch, 1)}, True)
         out = torch.empty(requests * Q, DIM, device=DEVICE, dtype=torch.bfloat16)
@@ -83,10 +84,14 @@ def test_recoverssm_verify_and_commit_match_plain_verify(requests, monkeypatch):
         )
         outs.append(out)
         caches.append(cache)
-    (plain_conv, plain_state), (conv_after, checkpoint) = caches
+    (plain_conv, plain_state), (conv_after, checkpoint) = caches[:2]
 
-    # The same outputs and convolution window; the checkpoints stay.
-    torch.testing.assert_close(outs[1], outs[0], atol=0, rtol=0)
+    # The same convolution window and outputs; the checkpoints stay. One and two
+    # requests record on KdaSplitOwned, which sums a dot product's four FP32 partials
+    # in another order than the plain verify's KdaSplit; a rerun is bit-identical.
+    torch.testing.assert_close(outs[2], outs[1], atol=0, rtol=0)
+    torch.testing.assert_close(outs[1], outs[0], atol=4e-6, rtol=2**-7)
+    assert (outs[1] == outs[0]).float().mean() > 0.999
     torch.testing.assert_close(conv_after, plain_conv, atol=0, rtol=0)
     torch.testing.assert_close(checkpoint, state, atol=0, rtol=0)
 
@@ -114,3 +119,99 @@ def test_recoverssm_verify_and_commit_match_plain_verify(requests, monkeypatch):
         torch.testing.assert_close(
             conv_after[slot, :, :3], plain_conv[slot, :, n - 1 : n + 2], atol=0, rtol=0
         )
+
+
+@pytest.mark.parametrize("q", [6, 8])
+@pytest.mark.parametrize("requests", [1, 2])
+@torch.inference_mode()
+def test_owned_gate_uses_all_four_k_partitions(requests, q, monkeypatch):
+    """Each F_B row selects one column. All four MMA chains must contribute."""
+    monkeypatch.setattr("vllm.envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE", True)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.mamba.mamba_utils.get_conv_state_layout",
+        lambda: "DS",
+    )
+    torch.manual_seed(requests + q)
+    records = KDARecoverSSMRecords.allocate(
+        requests, HEADS, q, D, torch.bfloat16, DEVICE
+    )
+    attention = _attention(records)
+    attention.f_b_proj.weight.copy_(torch.eye(D, device=DEVICE).repeat(HEADS, 1))
+    pitch = 4 * DIM + D + HEADS
+    projected = torch.randn(requests * q, pitch, device=DEVICE).bfloat16()
+    features = projected[:, 4 * DIM : 4 * DIM + D]
+    features.copy_(torch.arange(1, D + 1, device=DEVICE))
+    slots = torch.arange(1, requests + 1, device=DEVICE, dtype=torch.int32)[:, None]
+    state = torch.zeros(requests + 1, HEADS, D, D, device=DEVICE)
+    conv = torch.zeros(requests + 1, 3 * DIM, q + 2, device=DEVICE).bfloat16()
+    out = torch.empty(requests * q, DIM, device=DEVICE, dtype=torch.bfloat16)
+    kda = PreparedKda(attention, {(requests, q): (pitch, 1)}, True)
+    kda.prepare_caches((conv, state)).run(
+        projected,
+        out,
+        caches=(conv, state),
+        slots=slots,
+        accepted=torch.ones(requests, device=DEVICE, dtype=torch.int32),
+        q=q,
+    )
+    actual = records.key_gate[..., D:]
+    expected = features.reshape(requests, 1, q, D).expand_as(actual)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("requests,q", [(3, 6), (3, 8), (4, 6), (4, 8)])
+@torch.inference_mode()
+def test_tp8_owned_matches_split_b(requests, q, monkeypatch):
+    """The new schedule must retain SplitB's recovery records, including padding."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.kda import prepared
+
+    if torch.cuda.get_device_properties(DEVICE).multi_processor_count != 152:
+        pytest.skip("This TP8 schedule requires 152 SMs")
+
+    monkeypatch.setattr("vllm.envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE", True)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.mamba.mamba_utils.get_conv_state_layout",
+        lambda: "DS",
+    )
+    torch.manual_seed(41 + requests + q)
+    pitch = 4 * DIM + D + HEADS
+    projected = torch.randn(requests * q, pitch, device=DEVICE).bfloat16()
+    state = torch.randn(requests + 1, HEADS, D, D, device=DEVICE) * 0.03
+    conv = torch.randn(requests + 1, 3 * DIM, q + 2, device=DEVICE).bfloat16()
+    slots = torch.arange(1, requests + 1, dtype=torch.int32, device=DEVICE)[:, None]
+    slots[-1] = 0
+    records = KDARecoverSSMRecords.allocate(
+        requests, HEADS, q, D, torch.bfloat16, DEVICE
+    )
+    attention = _attention(records)
+
+    def run(owned):
+        records.key_gate.zero_()
+        records.correction.zero_()
+        cache = (conv.clone(), state.clone())
+        out = torch.empty(requests * q, DIM, device=DEVICE, dtype=torch.bfloat16)
+        core = PreparedKda(attention, {(requests, q): (pitch, 1)}, True)
+        core.prepare_caches(cache).run(
+            projected,
+            out,
+            caches=cache,
+            slots=slots,
+            accepted=torch.ones(requests, dtype=torch.int32, device=DEVICE),
+            q=q,
+        )
+        assert bool(getattr(core.kernels[requests, q], "fbowned", False)) == owned
+        return (out, *cache, records.key_gate.clone(), records.correction.clone())
+
+    prepared.executable.cache_clear()
+    try:
+        use_owned = (requests, q) != (4, 6)
+        actual = run(use_owned)
+        # Exercise both implementations even where SplitB is the default.
+        alternate = None if use_owned else (1, 8, 3, 8, 0, 1)
+        monkeypatch.setattr(prepared, "owned_schedule", lambda *args: alternate)
+        prepared.executable.cache_clear()
+        expected = run(not use_owned)
+        for value, ref in zip(actual, expected):
+            torch.testing.assert_close(value, ref, atol=0, rtol=0)
+    finally:
+        prepared.executable.cache_clear()
