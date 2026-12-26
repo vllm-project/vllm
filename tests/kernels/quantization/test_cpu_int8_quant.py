@@ -37,3 +37,34 @@ def test_dynamic_scaled_int8_azp_quant_constant_rows(
         dequant[:num_constants], x[:num_constants].float(), atol=0.0, rtol=0.0
     )
     torch.testing.assert_close(dequant[-1:], x[-1:].float(), atol=0.25, rtol=0.0)
+
+
+@pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
+@torch.inference_mode()
+def test_dynamic_scaled_int8_azp_quant_adjacent_fp32(hidden_size: int) -> None:
+    values = torch.tensor([5.0, 7.5, -1.5, -5.0, 1.0], dtype=torch.float32)
+    x = values[:, None].repeat(1, hidden_size)
+    x[:, -1] = torch.nextafter(values, torch.full_like(values, torch.inf))
+
+    q, scale, azp = ops.onednn_scaled_int8_quant(x, symmetric=False)
+
+    assert azp is not None
+    assert (azp[:-1] == 0).all()
+    # The adjacent pair at 1.0 still has a representable zero point.
+    assert azp[-1].item() == -2139095040
+    torch.testing.assert_close(
+        (q.float() - azp.float()) * scale, x, atol=0, rtol=torch.finfo(x.dtype).eps
+    )
+
+
+@torch.inference_mode()
+def test_dynamic_scaled_int8_azp_quant_reciprocal_overflow() -> None:
+    tiny = torch.finfo(torch.float32).tiny / 4
+    values = torch.tensor([tiny, -tiny, -255 * tiny], dtype=torch.float32)
+    x = values[:, None].repeat(1, 16)
+    x[-1, 0] = 0.0
+
+    q, scale, azp = ops.onednn_scaled_int8_quant(x, symmetric=False)
+
+    assert azp is not None
+    torch.testing.assert_close((q.float() - azp.float()) * scale, x, atol=0, rtol=0)

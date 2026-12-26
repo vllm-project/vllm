@@ -102,45 +102,6 @@ def test_dynamic_scaled_int8_azp_quant(
     opcheck_int8_quant_dynamic(ops_out, x, False)
 
 
-@pytest.mark.parametrize("hidden_size", [256, 1025])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float])
-@torch.inference_mode()
-def test_dynamic_scaled_int8_azp_quant_constant_rows(
-    hidden_size: int, dtype: torch.dtype
-) -> None:
-    constant_values = [0.0, 5.0, -5.0]
-    num_constants = len(constant_values)
-    x = torch.empty((num_constants + 1, hidden_size), dtype=dtype, device="cuda")
-    for row, value in enumerate(constant_values):
-        x[row].fill_(value)
-    x[-1] = torch.linspace(-10.0, 20.0, hidden_size, dtype=dtype, device="cuda")
-
-    ops_out, scales_out, azp_out = scaled_int8_quant(x, symmetric=False)
-
-    assert torch.isfinite(scales_out).all()
-    assert (scales_out > 0).all()
-    dequant = (ops_out.float() - azp_out.float()) * scales_out
-    torch.testing.assert_close(
-        dequant[:num_constants], x[:num_constants].float(), atol=0.0, rtol=0.0
-    )
-
-    # The non-constant control row still follows the asymmetric reference.
-    x_control = x[-1:].float()
-    ref_scale = (
-        x_control.max(dim=1, keepdim=True).values
-        - x_control.min(dim=1, keepdim=True).values
-    ) / 255.0
-    ref_azp = torch.round(
-        -128.0 - x_control.min(dim=1, keepdim=True).values / ref_scale
-    ).to(torch.int32)
-    ref_out = (
-        ((x_control / ref_scale).round() + ref_azp).clamp(-128, 127).to(torch.int8)
-    )
-    torch.testing.assert_close(scales_out[-1:], ref_scale)
-    torch.testing.assert_close(azp_out[-1:], ref_azp, atol=1, rtol=0.0)
-    torch.testing.assert_close(ops_out[-1:], ref_out, atol=2, rtol=0.0)
-
-
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)

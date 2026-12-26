@@ -241,13 +241,7 @@ __global__ void dynamic_scaled_int8_azp_quant_kernel(
   __shared__ azp_t azp_sh;
   if (tid == 0) {
     float s = (mm.max - mm.min) / 255.f;
-    float zp = 0.f;
-    if (s == 0.f) {
-      // Constant row: non-zero scale and azp = 0 give q = 0 or +/-1.
-      s = (mm.max == 0.f) ? 1.f : fabsf(mm.max);
-    } else {
-      zp = nearbyintf(-128.f - mm.min / s);  // round-to-even
-    }
+    float zp = nearbyintf(-128.f - mm.min / s);  // round-to-even
     scale_sh = s;
     azp_sh = azp_t(zp);
     scale_out[blockIdx.x] = s;
