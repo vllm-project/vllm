@@ -396,13 +396,8 @@ class ModelArchConfigConvertorBase:
         return self.hf_config.model_type in MM_PREFIX_LM_MODELS
 
     def mm_prefix_whole_prompt(self, supports_multimodal: bool = True) -> bool:
-        """Whether the bidirectional block spans the whole prompt.
-
-        PaliGemma marks every prompt token (image, BOS, prefix text and the
-        trailing newline) with `token_type_ids == 0`, and Transformers makes
-        that whole prefix one bidirectional block. Other PrefixLM models only
-        attend bidirectionally within each image span.
-        """
+        """Whether the bidirectional block is the whole prompt, as Transformers does
+        with PaliGemma's `token_type_ids`, and not just each image span."""
         return (
             self.is_mm_prefix_lm(supports_multimodal)
             and self.hf_config.model_type == "paligemma"
