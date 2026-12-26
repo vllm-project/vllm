@@ -95,6 +95,15 @@ class TestCohereChatV2Request:
                 tool_choice="ANY",  # not REQUIRED/NONE
             )
 
+    def test_tool_without_function_rejected(self):
+        with pytest.raises(VLLMValidationError, match="function") as exc_info:
+            CohereChatV2Request(
+                model="m",
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[{"type": "function"}],
+            )
+        assert exc_info.value.parameter == "tools"
+
     @pytest.mark.parametrize("tool_fields", [{}, {"tools": None}, {"tools": []}])
     def test_required_tool_choice_requires_tools(self, tool_fields):
         with pytest.raises(VLLMValidationError, match="REQUIRED.*tools") as exc_info:

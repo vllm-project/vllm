@@ -179,6 +179,22 @@ async def test_cohere_v2_chat_validation_error_returns_400(
 
 
 @pytest.mark.asyncio
+async def test_cohere_v2_chat_tool_without_function_returns_400(
+    httpx_client: httpx.AsyncClient,
+):
+    resp = await httpx_client.post(
+        "/cohere/v2/chat",
+        json={
+            "model": SERVED_MODEL_NAME,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function"}],
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    assert "function" in resp.json()["message"]
+
+
+@pytest.mark.asyncio
 async def test_cohere_v2_chat_render(httpx_client: httpx.AsyncClient):
     """`/cohere/v2/chat/render` tokenizes without running the model.
 
