@@ -649,6 +649,14 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             score_mode = "sigmoid"
         else:
             score_mode = None
+        from vllm.platforms.rocm import on_gfx942
+
+        # Measured on gfx942 only.
+        unpadded = (
+            self.moe_config.intermediate_size_per_partition_unpadded
+            if on_gfx942()
+            else None
+        )
         return aiter_triton_kernel_w4a16_moe_forward(
             hidden_states=hidden_states,
             w1=w1,
@@ -661,10 +669,10 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             expert_map=expert_map,
             quant_config=self.quant_config,
             apply_router_weight_on_input=apply_router_weight_on_input,
-            unpadded_N_w1=None,
+            unpadded_N_w1=None if unpadded is None else 2 * unpadded,
             unpadded_K_w1=None,
             unpadded_N_w2=None,
-            unpadded_K_w2=None,
+            unpadded_K_w2=unpadded,
             num_expert_group=num_expert_group,
             topk_group=topk_group,
             e_score_correction_bias=e_score_correction_bias,
