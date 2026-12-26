@@ -11,6 +11,7 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - rust/
+  - benchmarks/kernels/benchmark_reshape_and_cache_flash.py
   - tests/benchmarks/
   working_dir: "/vllm-workspace/"
   commands:
