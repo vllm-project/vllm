@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import torch
 
+import vllm.envs as envs
 from vllm._aiter_ops import (
     rocm_aiter_ops,
 )
@@ -489,6 +490,16 @@ class AiterFp8BlockLinearKernel(Fp8BlockLinearKernel):
             and k % 128 == 0
             and bool(rocm_aiter_ops.is_triton_blockscale_bpreshuffle_gemm_tuned(n, k))
         )
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and rocm_aiter_ops.gemm_a8w8_blockscale_is_batch_invariant()
+        ):
+            # Only the CK kernel has a batch-invariant mode.
+            self.use_triton = False
+            self.use_bpreshuffle = False
+            logger.info_once(
+                "Using aiter A8W8 blockscale CK GEMM in batch-invariant mode"
+            )
         if self.use_bpreshuffle:
             # The tuned preshuffle configs expect a column-major group scale.
             act_scale_descriptor = config.activation_quant_key.scale
