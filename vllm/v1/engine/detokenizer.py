@@ -9,6 +9,7 @@ from tokenizers import Tokenizer
 from transformers import TokenizersBackend
 
 from vllm.logger import init_logger
+from vllm.sampling_params import RequestOutputKind
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import (
     INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET,
@@ -24,6 +25,8 @@ logger = init_logger(__name__)
 # Error string from https://github.com/huggingface/tokenizers/blob/909fdde2a4ffedd9295206f705eb612be2a91b12/tokenizers/src/tokenizer/mod.rs#L1042
 INVALID_PREFIX_ERR_MSG = "Invalid prefix encountered"
 
+# Number of decoded pieces _ChunkedText buffers before joining them into one chunk.
+_OUTPUT_TEXT_CHUNK_PIECES = 64
 # A UTF-8 character spans at most 4 bytes and byte-level / byte-fallback tokens
 # carry at least one byte each, so a window starting inside a character reaches
 # the character's first byte within 3 more tokens.
@@ -112,6 +115,86 @@ class IncrementalDetokenizer:
         return SlowIncrementalDetokenizer(tokenizer, request)
 
 
+class _StrText:
+    """Output text kept as one str. Each append copies it, but reads are slices,
+    which suits outputs read every step (streamed or cumulative)."""
+
+    __slots__ = ("text",)
+
+    def __init__(self) -> None:
+        self.text = ""
+
+    def __len__(self) -> int:
+        return len(self.text)
+
+    def append(self, piece: str) -> None:
+        self.text += piece
+
+    def tail(self, num_chars: int) -> str:
+        return self.text[-num_chars:] if num_chars > 0 else ""
+
+    def slice(self, start: int, end: int) -> str:
+        return self.text[start:end]
+
+    def value(self) -> str:
+        return self.text
+
+    def set(self, text: str) -> None:
+        self.text = text
+
+
+class _ChunkedText:
+    """Output text kept as joined chunks plus recently decoded pieces, joined only
+    when read. Appends cost O(1) where a str append copies the whole text, which
+    suits outputs read once, at the end."""
+
+    __slots__ = ("chunks", "pieces", "length")
+
+    def __init__(self) -> None:
+        self.chunks: list[str] = []
+        self.pieces: list[str] = []
+        self.length = 0
+
+    def __len__(self) -> int:
+        return self.length
+
+    def append(self, piece: str) -> None:
+        self.pieces.append(piece)
+        self.length += len(piece)
+        if len(self.pieces) >= _OUTPUT_TEXT_CHUNK_PIECES:
+            self.chunks.append("".join(self.pieces))
+            self.pieces = []
+
+    def tail(self, num_chars: int) -> str:
+        """Return the last `num_chars` characters of the text."""
+        if num_chars <= 0:
+            return ""
+        parts: list[str] = []
+        for seq in (self.pieces, self.chunks):
+            for part in reversed(seq):
+                if len(part) >= num_chars:
+                    # Copy only the characters still needed from the oldest part.
+                    parts.append(part[-num_chars:])
+                    return "".join(reversed(parts))
+                parts.append(part)
+                num_chars -= len(part)
+        return "".join(reversed(parts))
+
+    def slice(self, start: int, end: int) -> str:
+        return self.tail(self.length - start)[: end - start]
+
+    def value(self) -> str:
+        if self.pieces or len(self.chunks) > 1:
+            self.chunks = ["".join(self.chunks + self.pieces)]
+            self.pieces = []
+        return self.chunks[0] if self.chunks else ""
+
+    def set(self, text: str) -> None:
+        self.chunks = [text]
+        self.pieces = []
+        self.length = len(text)
+
+
 class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
     def __init__(self, request: EngineCoreRequest):
         super().__init__()
@@ -134,10 +217,25 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
             self.stop_buffer_length = max(len(s) for s in self.stop) - 1
         else:
             self.stop_buffer_length = 0
+        self._max_stop_len = max((len(s) for s in self.stop), default=0)
         self._last_output_text_offset: int = 0
 
-        # Generation data
-        self.output_text = ""
+        # Generation data. Text read only at the end (FINAL_ONLY) is buffered in
+        # chunks, since appending to one str copies the whole text, which makes each
+        # token cost O(output length). Text read every step stays one str.
+        self._text: _StrText | _ChunkedText = (
+            _ChunkedText()
+            if params.output_kind == RequestOutputKind.FINAL_ONLY
+            else _StrText()
+        )
+
+    @property
+    def output_text(self) -> str:
+        return self._text.value()
+
+    @output_text.setter
+    def output_text(self, text: str) -> None:
+        self._text.set(text)
 
     def update(self, new_token_ids: list[int], stop_terminated: bool) -> str | None:
         """Update RequestState for the request_id by:
@@ -162,33 +260,42 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         num_prev_tokens = self.num_output_tokens()
         first_new_token_index = len(self.token_ids)
         # Output text offsets at the boundaries of the new tokens.
-        token_offsets = [len(self.output_text)] if self.stop else None
+        text = self._text
+        token_offsets = [len(text)] if self.stop else None
         for new_token_id in new_token_ids:
             self.token_ids.append(new_token_id)
-            self.output_text += self.decode_next(new_token_id)
+            if piece := self.decode_next(new_token_id):
+                text.append(piece)
             if token_offsets is not None:
-                token_offsets.append(len(self.output_text))
+                token_offsets.append(len(text))
 
         if skipped_stop_token_id is not None:
             # Cleanup after skipping detokenization.
             self.token_ids.append(skipped_stop_token_id)
             if token_offsets is not None:
-                token_offsets.append(len(self.output_text))
+                token_offsets.append(len(text))
 
         # 2) Evaluate stop strings.
         stop_string = None
         if token_offsets is not None and self.num_output_tokens() > self.min_tokens:
             # Support min_tokens, see https://github.com/vllm-project/vllm/pull/22014
             stop_check_offset = token_offsets[max(self.min_tokens - num_prev_tokens, 0)]
+            new_char_count = len(text) - stop_check_offset
+            # check_stop_strings only searches the last
+            # new_char_count + len(stop_str) - 1 characters.
+            tail = text.tail(new_char_count + self._max_stop_len - 1)
+            tail_start = len(text) - len(tail)
             stop = check_stop_strings(
-                output_text=self.output_text,
-                new_char_count=len(self.output_text) - stop_check_offset,
+                output_text=tail,
+                new_char_count=new_char_count,
                 stop=self.stop,
                 include_in_output=self.include_stop_str_in_output,
             )
             if stop is not None:
                 stop_string, truncate_to = stop
-                stop_end = len(self.output_text) if truncate_to == -1 else truncate_to
+                if truncate_to != -1:
+                    truncate_to += tail_start
+                stop_end = len(text) if truncate_to == -1 else truncate_to
                 if not self.include_stop_str_in_output:
                     stop_end += len(stop_string)
                 # Drop tokens generated after the one completing the stop string
@@ -214,11 +321,11 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
                 return self.output_text
             return self.output_text[:-buffer_length]
 
-        length = len(self.output_text) - buffer_length
+        length = len(self._text) - buffer_length
         last_offset = self._last_output_text_offset
         if last_offset < length:
             self._last_output_text_offset = length
-            return self.output_text[last_offset:length]
+            return self._text.slice(last_offset, length)
         return ""
 
 
