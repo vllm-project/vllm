@@ -9,6 +9,7 @@ import functools
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from vllm.logger import init_logger
 from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.incremental_lexer import (
     CONTENT_TERMINAL,
@@ -31,6 +32,8 @@ from vllm.parser.engine.token_id_scanner import (
     TextChunk,
     TokenIDScanner,
 )
+
+logger = init_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -134,6 +137,17 @@ class StreamingParserEngine:
                     tid = vocab.get(token_text)
                     if tid is not None:
                         resolved_token_ids[tid] = terminal_name
+                    else:
+                        logger.warning(
+                            "token_id_terminals entry %r (%r) did not resolve to a "
+                            "single token ID in the tokenizer vocabulary and will be "
+                            "ignored. Multi-token terminals are not supported in "
+                            "token_id_terminals. If no entries resolve, parsing falls "
+                            "back to text matching; otherwise unresolved terminals "
+                            "are treated as plain content.",
+                            terminal_name,
+                            token_text,
+                        )
 
         drop_info: _DropInfo | None = None
         if tokenizer is not None:
