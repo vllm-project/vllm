@@ -35,7 +35,7 @@ def _layer_norm(x, w_ptr, b_ptr, cols, mask, DIM: tl.constexpr, eps):
     return tl.fma(w, diff * rstd, b)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["offsets_ptr"])
 def _gather_patches_kernel(
     pixels_ptr,
     offsets_ptr,

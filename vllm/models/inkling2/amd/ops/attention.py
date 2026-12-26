@@ -27,7 +27,7 @@ _SPLIT_PROGRAMS_PER_CU = 2
 _MAX_SPLITS = 128
 
 
-@triton.jit(do_not_specialize=["num_splits", "num_tokens"])
+@triton.jit(do_not_specialize=["num_splits", "num_tokens", "SeqLens", "stride_lh"])
 def _rel_attention_kernel(
     Q,
     K,
@@ -495,7 +495,7 @@ def _launch(
     return out, lse
 
 
-@triton.jit(do_not_specialize=["num_reqs", "num_splits", "num_tokens"])
+@triton.jit(do_not_specialize=["num_reqs", "num_splits", "num_tokens", "stride_lh"])
 def _split_combine_kernel(
     OPart,
     LsePart,
@@ -603,7 +603,7 @@ def _sigmoid(x):
     return 1.0 / (1.0 + tl.math.exp2(-x * 1.4426950408889634))
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
+@triton.jit(do_not_specialize=["num_reqs", "stride_lse_h"])
 def _gate_sink_kernel(
     X,
     Gate,
