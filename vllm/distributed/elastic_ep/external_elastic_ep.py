@@ -800,9 +800,11 @@ class ExternalElasticEPScaleCoordinator:
                 self._set_phase(
                     store, prepared.epoch, ExternalElasticEPScalePhase.COMMITTING
                 )
+            # A removed engine drops its KV cache, so it waits for its KV transfers.
             await self.client.pause_scheduler_async(
                 mode=self.client._eep_commit_pause_mode() if remaining else "abort",
-                clear_cache=False,
+                clear_cache=not remaining,
+                reset_connector=False,
             )
             if remaining:
                 await self.client.call_utility_async("commit_prepared_elastic_ep")
