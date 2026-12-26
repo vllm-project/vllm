@@ -322,6 +322,54 @@ def test_adaptive_prefill_budget_deferred_waiter_can_make_progress():
         assert scheduler.schedule().num_scheduled_tokens == {"waiting": 1}
 
 
+def test_adaptive_prefill_step_ids_do_not_collide_across_outstanding_steps():
+    # Two steps can be committed before either completes (the scheduler
+    # advances num_computed_tokens at schedule time, independent of when
+    # update_from_output() for an earlier step arrives). Each must get its
+    # own adaptive_prefill_step_id, and each must complete() the right
+    # pending entry when their outputs return out of order.
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=256,
+        long_prefill_token_threshold=16,
+        adaptive_prefill=True,
+    )
+    (prefill,) = create_requests(
+        num_requests=1, num_tokens=128, max_tokens=8, req_ids=["a"]
+    )
+    scheduler.add_request(prefill)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens.get("a", 0) > 0
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens.get("a", 0) > 0
+
+    id1 = first.adaptive_prefill_step_id
+    id2 = second.adaptive_prefill_step_id
+    assert id1 is not None and id2 is not None
+    assert id1 != id2
+
+    controller = scheduler.adaptive_prefill
+    assert controller is not None
+    assert set(controller.pending) == {id1, id2}
+
+    # Completed out of order: the second step's output arrives first.
+    scheduler.update_from_output(
+        second,
+        ModelRunnerOutput(
+            req_ids=["a"], sampled_token_ids=[[]], adaptive_prefill_device_ms=5
+        ),
+    )
+    assert set(controller.pending) == {id1}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=["a"], sampled_token_ids=[[]], adaptive_prefill_device_ms=3
+        ),
+    )
+    assert controller.pending == {}
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("num_long,late_short", [(3, True), (4, False)])
 def test_adaptive_prefill_progress_with_fixed_step_overhead(
