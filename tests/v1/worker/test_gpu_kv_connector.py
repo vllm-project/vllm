@@ -159,6 +159,33 @@ def test_deferred_finalize_collects_results_before_saving(
     assert events == ["handle", "bind", "start", "results", "wait", "clear"]
 
 
+def test_deferred_worker_meta_reported_in_same_step(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Wait-for-save after the drafter can complete work (e.g. a store job)
+    that only exists in the worker metadata; it must reach this step's output
+    rather than the next one."""
+    events: list[str] = []
+    connector = _make_connector(monkeypatch, events)
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    early_meta, late_meta, merged_meta = Mock(), Mock(), Mock()
+    early_meta.aggregate.return_value = merged_meta
+    backend.build_connector_worker_meta.side_effect = [early_meta, late_meta]
+    output = _scheduler_output(False)
+    connector.pre_forward(output)
+
+    kv_output = connector.post_forward(set(), defer_finalize=True)
+    assert kv_output is not None
+    assert kv_output.kv_connector_worker_meta is early_meta
+    assert backend.build_connector_worker_meta.call_count == 1
+
+    connector.finalize_step(kv_output)
+    assert kv_output.kv_connector_worker_meta is merged_meta
+    early_meta.aggregate.assert_called_once_with(late_meta)
+    assert backend.build_connector_worker_meta.call_count == 2
+
+
 def _polling_connector(
     monkeypatch: pytest.MonkeyPatch, *results: KVConnectorTransferResults
 ) -> ActiveKVConnector:
@@ -338,6 +365,50 @@ def test_held_results_go_to_next_output(monkeypatch: pytest.MonkeyPatch):
     assert take is not None
     take(later)
     assert later.kv_connector_output == KVConnectorOutput()
+
+
+def test_deferred_polled_worker_meta_stays_with_load(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """With polling, a held load result can be taken by an earlier pending
+    output. Its worker metadata is built with the results in post_forward()
+    and must travel with them to that output, not stay with the step whose
+    deferred wait_for_save() ran afterwards."""
+    connector = _polling_connector(
+        monkeypatch,
+        KVConnectorTransferResults(),
+        KVConnectorTransferResults(finished_recving={"a"}),
+    )
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    load_meta = Mock()
+    backend.build_connector_worker_meta.side_effect = [
+        None,  # step 1 post_forward
+        None,  # step 1 finalize_step
+        load_meta,  # step 2 post_forward: during get_transfer_results
+        None,  # step 2 finalize_step
+    ]
+
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    earlier_take = connector.transfer_results_taker()
+    assert earlier_take is not None
+    kv_output_1 = connector.post_forward(set(), defer_finalize=True)
+    assert kv_output_1 is not None
+    connector.finalize_step(kv_output_1)
+
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    take = connector.transfer_results_taker()
+    assert take is not None
+    kv_output_2 = connector.post_forward(set(), defer_finalize=True)
+    assert kv_output_2 is not None
+    connector.finalize_step(kv_output_2)
+
+    # The earlier pending output takes step 2's held load results.
+    earlier = _empty_output()
+    earlier.kv_connector_output = kv_output_1
+    earlier_take(earlier)
+    assert kv_output_1.finished_recving == {"a"}
+    assert kv_output_1.kv_connector_worker_meta is load_meta
 
 
 def test_worker_meta_stays_with_transfer_results(monkeypatch: pytest.MonkeyPatch):
