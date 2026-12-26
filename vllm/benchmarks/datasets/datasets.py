@@ -1575,6 +1575,8 @@ class TimedTrace(BenchmarkDataset):
         assert tokenizer is not None, "Tokenizer must be provided, now is Null"
         assert self.data is not None, "Data must be loaded before sampling"
 
+        short_prompts = 0
+        missing_tokens = 0
         for ind, entry in enumerate(self.data):
             if len(samples) >= num_requests:
                 break
@@ -1614,6 +1616,9 @@ class TimedTrace(BenchmarkDataset):
             timestamp = float(ts_value) * self.sec_multiplier
 
             prompt_len = len(prompt_ids)
+            if prompt_len < input_length:
+                short_prompts += 1
+                missing_tokens += input_length - prompt_len
 
             samples.append(
                 SampleRequest(
@@ -1625,6 +1630,17 @@ class TimedTrace(BenchmarkDataset):
                     request_id=request_id_prefix + str(ind),
                     timestamp=timestamp,
                 )
+            )
+        if short_prompts:
+            logger.warning(
+                "Timed trace: %d of %d sampled prompts are shorter than declared. "
+                "Total input token shortfall: %d. Check --timed-trace-chunk-hash-size "
+                "(%d) and the '%s' field in the trace.",
+                short_prompts,
+                len(samples),
+                missing_tokens,
+                self.chunk_size,
+                self.label_hash_ids,
             )
         return samples
 

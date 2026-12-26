@@ -1234,6 +1234,11 @@ vllm bench serve \
 Example of how to run traces which have timing information
 with them.
 
+Set `--timed-trace-chunk-hash-size` to the number of tokens represented by each
+hash ID in your trace. If the hash IDs cover fewer tokens than the declared input
+length, the Python client replays the shorter prompt and logs one warning per
+sampling call with the affected request count and total missing tokens.
+
 #### Running MoonshotAI traces
 
 Start the server:
