@@ -275,6 +275,35 @@ def test_blocks_land_on_the_mamba_checkpoint_grid(
 
 
 @pytest.mark.parametrize(
+    ("alignment", "block_size", "mamba_block_size", "expected"),
+    [
+        (64, 16, 16, (64, 64)),
+        (64, 64, 16, (64, 64)),
+        (1, 16, 16, (16, 16)),
+    ],
+)
+def test_mamba_only_blocks_land_on_the_checkpoint_grid(
+    alignment, block_size, mamba_block_size, expected
+):
+    """Without attention layers, blocks must still end on prefill checkpoints.
+    Off that grid, prefix-cache hits resume from states never written."""
+    from tests.v1.attention.utils import CheckpointingMambaLayer, create_vllm_config
+
+    vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
+    cache_config = vllm_config.cache_config
+    cache_config.enable_prefix_caching = True
+    cache_config.block_size = block_size
+    cache_config.mamba_block_size = mamba_block_size
+    vllm_config.compilation_config.static_forward_context["mamba.0"] = (
+        CheckpointingMambaLayer(alignment)
+    )
+
+    Platform.update_block_size_for_backend(vllm_config)
+
+    assert (cache_config.block_size, cache_config.mamba_block_size) == expected
+
+
+@pytest.mark.parametrize(
     ("alignments", "grid_layers", "prefix_match_unit", "expected_alignment"),
     [
         ((64, 1), set(), None, 64),
