@@ -79,7 +79,7 @@ from vllm.v1.core.sched.diffusion_scheduler import (
 )
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.sched.scheduler import THROTTLED_SCAN_LIMIT, Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
@@ -2032,6 +2032,211 @@ def test_throttle_capacity_bound_guard_admits():
     # off and `b` is admitted rather than stalling the backlog.
     output = scheduler.schedule(throttle_prefills=True)
     assert "b" in output.num_scheduled_tokens
+
+
+def test_throttle_prefills_starts_async_kv_load_behind_deferred_prefills():
+    """A throttled step defers local prefill compute without stopping the waiting
+    scan: a request behind deferred prefills still starts its async KV load, and
+    the deferred requests keep their order for the next release step."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    num_prompt = 64
+    half = num_prompt // 2
+    scheduler = create_scheduler(
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False)
+    )
+    dec, resumed, cold, loadable = create_requests(
+        num_requests=4,
+        num_tokens=num_prompt,
+        req_ids=["dec", "resumed", "cold", "loadable"],
+    )
+    loads = {"resumed": (half, True), "loadable": (half, True)}
+    assert scheduler.connector is not None
+    scheduler.connector.get_num_new_matched_tokens = (  # type: ignore[method-assign]
+        lambda r, _: loads.get(r.request_id, (0, False))
+    )
+
+    # `dec` starts decoding; `resumed` loads half its prompt and waits in
+    # kv_holding_waiting with local prefill left.
+    scheduler.add_request(dec)
+    scheduler.add_request(resumed)
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output, create_model_runner_output([dec], finished_recving={"resumed"})
+    )
+
+    scheduler.add_request(cold)
+    scheduler.add_request(loadable)
+    output = scheduler.schedule(throttle_prefills=True)
+    assert output.num_scheduled_tokens == {"dec": 1}
+    assert loadable.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert list(scheduler.kv_holding_waiting) == [resumed, loadable]
+    assert list(scheduler.waiting) == [cold]
+    scheduler.update_from_output(output, create_model_runner_output([dec]))
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["resumed", "cold"]
+    assert output.num_scheduled_tokens == {
+        "dec": 1,
+        "resumed": half,
+        "cold": num_prompt,
+    }
+
+
+@pytest.mark.parametrize("num_lookup_defers", [0, 1])
+def test_throttle_deferred_prefill_keeps_capacity_bound(num_lookup_defers: int):
+    """Requests a throttled step skips only to defer their prefill compute wait
+    for capacity, not on a transient constraint: a release step that cannot
+    reach them is capacity-bound, even if a pending lookup deferred them before."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=128,
+        use_kv_connector=mock_kv(
+            matched_tokens=0,
+            is_async=False,
+            num_defers_before_matching=num_lookup_defers,
+        ),
+    )
+    (dec,) = create_requests(num_requests=1, num_tokens=8, req_ids=["dec"])
+    a, b = create_requests(num_requests=2, num_tokens=64, req_ids=["a", "b"])
+
+    scheduler.add_request(dec)
+    for _ in range(num_lookup_defers):
+        output = scheduler.schedule()
+        scheduler.update_from_output(output, create_model_runner_output([]))
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([dec]))
+
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    for _ in range(num_lookup_defers + 1):
+        output = scheduler.schedule(throttle_prefills=True)
+        assert output.num_scheduled_tokens == {"dec": 1}
+        scheduler.update_from_output(output, create_model_runner_output([dec]))
+
+    # Release step: `a` takes the rest of the budget and `b` is not reached.
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"dec": 1, "a": 63}
+    assert scheduler.prefill_capacity_bound
+
+
+def test_throttled_scan_past_deferred_prefill_is_bounded():
+    """An arrival burst does not turn a throttled step into a connector lookup per
+    waiting request: the scan stops THROTTLED_SCAN_LIMIT requests past the first
+    deferred prefill, keeps the queue order, and release steps are not limited."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    scheduler = create_scheduler(
+        max_num_seqs=256, use_kv_connector=mock_kv(matched_tokens=0, is_async=False)
+    )
+    dec, *burst = create_requests(num_requests=1 + 4 * THROTTLED_SCAN_LIMIT)
+    assert scheduler.connector is not None
+    lookup = scheduler.connector.get_num_new_matched_tokens
+    lookups: list[str] = []
+
+    def counting_lookup(request, num_computed_tokens):
+        lookups.append(request.request_id)
+        return lookup(request, num_computed_tokens)
+
+    scheduler.connector.get_num_new_matched_tokens = counting_lookup  # type: ignore[method-assign]
+    scheduler.add_request(dec)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([dec]))
+
+    for request in burst:
+        scheduler.add_request(request)
+    for _ in range(2):
+        lookups.clear()
+        output = scheduler.schedule(throttle_prefills=True)
+        assert output.num_scheduled_tokens == {dec.request_id: 1}
+        assert lookups == [r.request_id for r in burst[: THROTTLED_SCAN_LIMIT + 1]]
+        assert list(scheduler.waiting) == burst
+        scheduler.update_from_output(output, create_model_runner_output([dec]))
+
+    output = scheduler.schedule()
+    assert len(output.scheduled_new_reqs) > THROTTLED_SCAN_LIMIT + 1
+
+
+def _steps_until_scheduled(
+    scheduler: Scheduler,
+    req_id: str,
+    loading: list[Request],
+    interval: int = 4,
+    max_steps: int = 200,
+) -> int | None:
+    """Throttle every step that `--prefill-schedule-interval interval` would, and
+    return the step that first schedules `req_id`. The KV loads of `loading`
+    complete on the step after they start."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    for step in range(1, max_steps):
+        output = scheduler.schedule(throttle_prefills=step % interval != 0)
+        if req_id in output.num_scheduled_tokens:
+            return step
+        arrived = {
+            request.request_id
+            for request in loading
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        } - scheduler.finished_recving_kv_req_ids
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                [scheduler.requests[i] for i in output.num_scheduled_tokens],
+                finished_recving=arrived or None,
+            ),
+        )
+    return None
+
+
+def _throttled_queue_behind_a_deferred_prefill(scheduler: Scheduler):
+    """One running decode, then a prompt needing local prefill followed by two
+    requests the connector can load asynchronously."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    (dec,) = create_requests(1, num_tokens=16, max_tokens=1000, req_ids=["dec"])
+    (cold,) = create_requests(1, num_tokens=320, req_ids=["cold"])
+    hits = create_requests(2, num_tokens=160, max_tokens=64, req_ids=["h0", "h1"])
+    hit_set = set(hits)
+    assert scheduler.connector is not None
+    scheduler.connector.get_num_new_matched_tokens = (  # type: ignore[method-assign]
+        lambda r, _: (144, True) if r in hit_set else (0, False)
+    )
+    scheduler.add_request(dec)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([dec]))
+    for request in (cold, *hits):
+        scheduler.add_request(request)
+    return hits
+
+
+def test_throttled_loads_leave_room_for_a_deferred_prefill():
+    """A throttled step scans past a deferred prefill, so the loads it starts
+    behind that prefill have to leave the KV blocks it still needs: a release step
+    drains `kv_holding_waiting` before `waiting`, so blocks given to a load behind
+    it are taken first and it waits for that request to finish."""
+    # `cold` needs 20 of the 39 free blocks, and the hits 10 each.
+    scheduler = create_scheduler(num_blocks=41, use_kv_connector=mock_kv(0, False))
+    hits = _throttled_queue_behind_a_deferred_prefill(scheduler)
+
+    assert _steps_until_scheduled(scheduler, "cold", hits) == 4  # first release step
+    # The room it leaves is one load's worth, not the whole scan: the load that
+    # fits beside `cold` still started on a throttled step and is running too.
+    assert hits[0] in scheduler.running
+    assert hits[1] not in scheduler.running
+
+
+def test_throttled_loads_leave_a_running_slot_for_a_deferred_prefill():
+    """The same for `max_num_seqs`: a load that fits in the KV cache but takes the
+    last running slot delays the deferred prefill just as a block does, because it
+    is drained from `kv_holding_waiting` first."""
+    scheduler = create_scheduler(max_num_seqs=3, use_kv_connector=mock_kv(0, False))
+    hits = _throttled_queue_behind_a_deferred_prefill(scheduler)
+
+    assert _steps_until_scheduled(scheduler, "cold", hits) == 4  # first release step
+    assert hits[0] in scheduler.running
+    assert hits[1] not in scheduler.running
 
 
 def test_same_step_duplicate_encoder_input_stays_cached():
