@@ -41,10 +41,10 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NTransferRoute,
     M2NWireParam,
     Placements,
-    agree_destination_placements,
+    agree_destination_layouts,
     build_m2n_param_routes,
     build_m2n_transfer_routes,
-    candidate_placements,
+    candidate_layouts,
     check_complete_plan_agreement,
     check_data_plane_agreement,
     check_multi_communicator_launch_order,
@@ -64,7 +64,7 @@ from vllm.distributed.weight_transfer.m2n_common import (
 )
 from vllm.distributed.weight_transfer.m2n_layout import (
     M2NDestination,
-    accepted_placements,
+    accepted_layouts,
     plan_destination,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
@@ -114,6 +114,7 @@ class M2NWeightTransferInitInfo(WeightTransferInitInfo):
     """SHA-256 of the ordered, versioned source parameter plan."""
     params: list[dict[str, Any]]
     """Ordered per-parameter source metadata and layouts."""
+    auto_dst_mesh: bool = False
     worker_rank_offset: int | None = None
     """First global rank of this deployment within the common worker mesh."""
     nccl_unique_ids_b64: list[str] | None = field(default=None, repr=False)
@@ -158,6 +159,10 @@ class M2NWeightTransferInitInfo(WeightTransferInitInfo):
                 f"`dst_mesh_dims` {dst} must be {MESH_NDIMS} dims covering the "
                 f"{num_workers} inference workers"
             )
+        if not isinstance(self.auto_dst_mesh, bool):
+            raise ValueError("`auto_dst_mesh` must be a boolean")
+        if self.auto_dst_mesh and dst != (num_workers, 1):
+            raise ValueError("automatic destination meshes require a flat init mesh")
 
     def parse_wire_params(self) -> tuple[M2NWireParam, ...]:
         """Parse and authenticate the ordered source plan."""
@@ -246,7 +251,8 @@ class M2NWeightTransferEngine(
         self._handle: Any = None
         self._metas: list[M2NParamMeta] = []
         self._dst_mesh: M2NMesh | None = None
-        self._candidates: list[list[Placements | None]] = []
+        self._auto_dst_mesh = False
+        self._candidates: list[list[M2NLayout]] = []
         self._parameter_destinations: list[M2NDestination] = []
         self._index: dict[str, int] = {}
         self._metadata_group: StatelessProcessGroup | None = None
@@ -304,15 +310,18 @@ class M2NWeightTransferEngine(
                     cast(tuple[int, int], tuple(init_info.dst_mesh_dims)),
                     init_info.rank_offset,
                 )
+                self._auto_dst_mesh = init_info.auto_dst_mesh
                 self._candidates = [
-                    candidate_placements(meta, self._dst_mesh) for meta in self._metas
+                    candidate_layouts(
+                        meta, self._dst_mesh, auto_dst_mesh=self._auto_dst_mesh
+                    )
+                    for meta in self._metas
                 ]
                 for meta, options in zip(self._metas, self._candidates):
                     if not options:
                         raise ValueError(
-                            f"nccl_m2n: no placement of '{meta.name}' on "
-                            f"destination mesh {self._dst_mesh.dims} fits the "
-                            "M2N limits"
+                            f"nccl_m2n: no destination layout of '{meta.name}' "
+                            "fits the M2N limits"
                         )
             except Exception as exc:
                 source_error = f"{type(exc).__name__}: {exc}"
@@ -448,24 +457,26 @@ class M2NWeightTransferEngine(
             try:
                 plan = plan_loads(self.model, self._metas)
                 masks = [
-                    accepted_placements(
-                        plan.get_boxes(meta.name), meta, mesh, options, worker
-                    )
+                    accepted_layouts(plan.get_boxes(meta.name), meta, options, worker)
                     for meta, options in zip(self._metas, self._candidates)
                 ]
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
-        placements = agree_destination_placements(
-            group, self._metas, mesh, self._candidates, masks, error
+        layouts = agree_destination_layouts(
+            group,
+            self._metas,
+            mesh,
+            self._candidates,
+            masks,
+            error,
+            auto_dst_mesh=self._auto_dst_mesh,
         )
         destinations: list[M2NDestination] = []
         error = None
         try:
             assert plan is not None
-            for meta, placement in zip(self._metas, placements):
-                dst = plan_destination(
-                    placement, plan.get_dest(meta.name), meta, mesh, worker
-                )
+            for meta, layout in zip(self._metas, layouts):
+                dst = plan_destination(layout, plan.get_dest(meta.name), meta, worker)
                 dst.loaded = tuple(
                     f"{write.module}.{write.tensor}" if write.module else write.tensor
                     for write in plan.entries[meta.name].writes or ()
@@ -476,8 +487,7 @@ class M2NWeightTransferEngine(
         self._ordered = check_complete_plan_agreement(
             group,
             self._source_digest,
-            mesh,
-            placements,
+            layouts,
             error,
             [i for i, dst in enumerate(destinations) if dst.kind == "fallback"],
         )
@@ -604,12 +614,14 @@ class M2NWeightTransferEngine(
                         )
                     assert buffer is not None
                     transfer_started = True
+                    layout = destination.layout
+                    route = self._routes[route_index]
                     self._reshard(
                         self._model_update_groups[route_index],
                         stream,
-                        self._routes[route_index].dst_mesh,
+                        M2NMesh(layout.mesh.dims, route.dst_mesh.start_rank),
                         meta,
-                        destination.placements,
+                        layout.placements,
                         buffer,
                     )
                     for slices, tensor in destination.copies:

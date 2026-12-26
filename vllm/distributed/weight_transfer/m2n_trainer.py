@@ -30,14 +30,14 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.distributed.weight_transfer.m2n_common import (
     M2N_WIRE_SCHEMA_VERSION,
+    M2NLayout,
     M2NMesh,
     M2NParamMeta,
     M2NTransferRoute,
     M2NWireParam,
-    Placements,
-    agree_destination_placements,
+    agree_destination_layouts,
     build_m2n_transfer_routes,
-    candidate_placements,
+    candidate_layouts,
     check_complete_plan_agreement,
     check_data_plane_agreement,
     check_multi_communicator_launch_order,
@@ -85,8 +85,9 @@ class M2NTrainerInitInfo(TrainerInitInfo):
     """Trainer ranks + all inference workers."""
     num_trainer_ranks: int = 1
     dst_mesh_dims: tuple[int, int] | None = None
-    """Inference mesh (axis 0 replicates, axis 1 shards), common to every
-    parameter; defaults to `(num_workers, 1)`."""
+    """Fixed inference mesh (axis 0 replicates, axis 1 shards)."""
+    auto_dst_mesh: bool = False
+    """Select a destination mesh per parameter from the workers' load plans."""
     nccl_unique_ids_b64: list[str] | None = field(default=None, repr=False)
     """Optional pre-shared NCCL UIDs, one per transfer route in first-occurrence
     order of the source groups; TCP remains the metadata plane."""
@@ -117,6 +118,10 @@ class M2NTrainerInitInfo(TrainerInitInfo):
                 f"least one worker in world_size {self.world_size}"
             )
         num_workers = self.world_size - self.num_trainer_ranks
+        if not isinstance(self.auto_dst_mesh, bool):
+            raise ValueError("`auto_dst_mesh` must be a boolean")
+        if self.auto_dst_mesh and self.dst_mesh_dims is not None:
+            raise ValueError("`auto_dst_mesh` cannot be combined with `dst_mesh_dims`")
         if self.dst_mesh_dims is not None:
             dims = tuple(self.dst_mesh_dims)
             try:
@@ -173,7 +178,8 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._wire_params: list[M2NWireParam] = []
         self._source_digest = ""
         self._dst_mesh: M2NMesh | None = None
-        self._dst_placements: list[Placements | None] | None = None
+        self._auto_dst_mesh = False
+        self._dst_layouts: list[M2NLayout] | None = None
         self._metadata_group: StatelessProcessGroup | None = None
         self._num_trainer_ranks = 0
 
@@ -218,6 +224,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         """Run source validation, metadata agreement, and NCCL rendezvous."""
         self._num_trainer_ranks = init_info.num_trainer_ranks
         self._trainer_rank = init_info.rank
+        self._auto_dst_mesh = init_info.auto_dst_mesh
         local_source_error: str | None = None
         try:
             if not source.implements_iter_local():
@@ -346,7 +353,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             logger.info("nccl_m2n source plan digest: %s", plan_digest)
         except BaseException:
             self._metadata_group = None
-            self._dst_placements = None
+            self._dst_layouts = None
             self._dst_mesh = None
             self._routes = ()
             self._route_streams = {}
@@ -412,6 +419,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             "rank_offset": init_info.num_trainer_ranks,
             "world_size": init_info.world_size,
             "dst_mesh_dims": list(init_info.destination_mesh_dims),
+            "auto_dst_mesh": init_info.auto_dst_mesh,
             "source_digest": self._source_digest,
             "params": [param.to_dict() for param in self._wire_params],
             "max_cta": init_info.max_cta,
@@ -636,25 +644,30 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         assert self._metadata_group is not None
         return self._metadata_group.recv_obj(rank)
 
-    def _agree_destination_plan(self) -> list[Placements | None]:
-        """Join the workers' first-update placement and complete-plan agreement."""
+    def _agree_destination_plan(self) -> list[M2NLayout]:
+        """Join the workers' first-update layout and complete-plan agreement."""
         assert self._metadata_group is not None and self._dst_mesh is not None
         candidates = [
-            candidate_placements(meta, self._dst_mesh) for meta in self._metas
+            candidate_layouts(meta, self._dst_mesh, auto_dst_mesh=self._auto_dst_mesh)
+            for meta in self._metas
         ]
-        placements = agree_destination_placements(
-            self._metadata_group, self._metas, self._dst_mesh, candidates
+        layouts = agree_destination_layouts(
+            self._metadata_group,
+            self._metas,
+            self._dst_mesh,
+            candidates,
+            auto_dst_mesh=self._auto_dst_mesh,
         )
         check_complete_plan_agreement(
-            self._metadata_group, self._source_digest, self._dst_mesh, placements
+            self._metadata_group, self._source_digest, layouts
         )
-        return placements
+        return layouts
 
     def _send(self) -> None:
         """Consume this trainer's owned shards on its canonical route stream."""
         assert self.source is not None
-        if self._dst_placements is None:
-            self._dst_placements = self._agree_destination_plan()
+        if self._dst_layouts is None:
+            self._dst_layouts = self._agree_destination_plan()
         route_index = next(
             (
                 index
@@ -696,8 +709,10 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 src_mesh, src_placements = resolve_layout(
                     meta.source_layout.mesh, meta.source_layout.placements
                 )
+                layout = self._dst_layouts[index]
                 dst_mesh, dst_placements = resolve_layout(
-                    route.dst_mesh, self._dst_placements[index]
+                    M2NMesh(layout.mesh.dims, route.dst_mesh.start_rank),
+                    layout.placements,
                 )
                 m2n.reshard(
                     shard,
@@ -737,7 +752,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 handle.destroy()
             except BaseException:
                 logger.exception("failed to destroy nccl_m2n handle")
-        self._dst_placements = None
+        self._dst_layouts = None
         self._dst_mesh = None
         self._m2n = None
         # Keep stream wrappers alive until communicator abort and handle
@@ -752,7 +767,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         streams, self._route_streams = self._route_streams, {}
         self._routes = ()
         self._metadata_group = None
-        self._dst_placements = None
+        self._dst_layouts = None
         self._dst_mesh = None
         self._m2n = None
 
