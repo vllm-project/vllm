@@ -95,6 +95,9 @@ http_request_duration_highr_seconds_count 201.0
 http_request_duration_seconds_count{handler="/v1/completions",method="POST"} 201.0
 ```
 
+The Python frontend preserves standard HTTP method names in these metrics and
+groups extension methods under `method="other"`.
+
 ### Multi-process Mode
 
 Historically, metrics were collected in the engine core process and multiprocess mode was used to make them available in the API server process. See <https://github.com/vllm-project/vllm/pull/7279>.
