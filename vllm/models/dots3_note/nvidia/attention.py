@@ -675,6 +675,8 @@ class Dots3NoteTritonMLAImpl(TritonMLAImpl):
             output[chunk.query_start : chunk.query_end].copy_(
                 chunk_output[..., : self.v_head_dim]
             )
+            # Free this chunk's K/V before up-projecting the next one's.
+            del kv_c, kv_nope, k_nope, k, v
 
     def forward_mqa(
         self,

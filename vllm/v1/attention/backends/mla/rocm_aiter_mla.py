@@ -25,8 +25,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadataBuilder,
     MLACommonPrefillMetadata,
     QueryLenSupport,
-    accumulate_mla_context_chunk,
-    init_mla_context_partial,
+    run_mla_context_chunks,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -3133,13 +3132,14 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
                 q, kv_c_and_k_pe_cache, attn_metadata, k_scale
             )
 
-        assert prefill_metadata.prefill_backend is not None
+        prefill_backend = prefill_metadata.prefill_backend
+        assert prefill_backend is not None
         chunked_context = prefill_metadata.chunked_context
         assert chunked_context is not None
 
-        output = None
-        output_lse = None
-        for chunk in chunked_context.chunks:
+        def run_chunk(
+            chunk: MLACommonPrefillMetadata.ContextChunk,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
             k, v = self._gather_context_chunk(
                 chunk,
                 kv_c_and_k_pe_cache,
@@ -3148,31 +3148,14 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
                 q.dtype,
             )
 
-            attn_output, attn_softmax_lse = (
-                prefill_metadata.prefill_backend.run_prefill_context_chunk(
-                    chunk=chunk,
-                    q=q[chunk.token_slice],
-                    k=k,
-                    v=v,
-                )
+            return prefill_backend.run_prefill_context_chunk(
+                chunk=chunk,
+                q=q[chunk.token_slice],
+                k=k,
+                v=v,
             )
 
-            if output is None:
-                if (
-                    len(chunked_context.chunks) == 1
-                    and not chunked_context.empty_token_slices
-                ):
-                    return attn_output, attn_softmax_lse
-                output, output_lse = init_mla_context_partial(
-                    chunked_context,
-                    attn_output,
-                    attn_softmax_lse,
-                    num_tokens=q.shape[0],
-                )
-            accumulate_mla_context_chunk(
-                chunk, attn_output, attn_softmax_lse, output, output_lse
-            )
-        return output, output_lse
+        return run_mla_context_chunks(chunked_context, q.shape[0], run_chunk)
 
     def _context_parallel_compute_prefill_context(
         self,
@@ -3222,26 +3205,29 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
 
         assert weight is not None
         assert attn_metadata.dcp_context_row_indices is not None
+        row_indices = attn_metadata.dcp_context_row_indices
         chunked = prefill.chunked_context
         assert chunked is not None and chunked.dcp_manager is not None
-        assert prefill.prefill_backend is not None
-        assert len(chunked.chunks) == len(attn_metadata.dcp_context_row_indices)
-        output = output_lse = None
-        for chunk, row_indices in zip(
-            chunked.chunks, attn_metadata.dcp_context_row_indices
-        ):
+        kv_gather = chunked.dcp_manager.kv_gather
+        prefill_backend = prefill.prefill_backend
+        assert prefill_backend is not None
+        assert len(chunked.chunks) == len(row_indices)
+
+        def run_chunk(
+            chunk: MLACommonPrefillMetadata.ContextChunk,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
             gathered = gather_compressed_context(
                 kv_c_and_k_pe_cache,
                 chunked.workspace,
                 prefill.block_table[chunk.request_slice],
                 chunk,
-                chunked.dcp_manager.kv_gather,
+                kv_gather,
                 current_platform.fp8_dtype(),
             )
             k, v = expand_context(
                 gathered,
                 k_scale,
-                row_indices,
+                row_indices[chunk.index],
                 chunk.cu_seq_lens,
                 weight,
                 self.num_heads,
@@ -3249,25 +3235,14 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
                 self.qk_rope_head_dim,
                 self.v_head_dim,
             )
-            attn_output, attn_lse = prefill.prefill_backend.run_prefill_context_chunk(
+            return prefill_backend.run_prefill_context_chunk(
                 chunk=chunk,
                 q=q[chunk.token_slice],
                 k=k,
                 v=v,
             )
-            if output is None:
-                if len(chunked.chunks) == 1 and not chunked.empty_token_slices:
-                    return attn_output, attn_lse
-                output, output_lse = init_mla_context_partial(
-                    chunked,
-                    attn_output,
-                    attn_lse,
-                    num_tokens=q.shape[0],
-                )
-            accumulate_mla_context_chunk(
-                chunk, attn_output, attn_lse, output, output_lse
-            )
-        return output, output_lse
+
+        return run_mla_context_chunks(chunked, q.shape[0], run_chunk)
 
     def _flash_attn_varlen_diff_headdims(
         self, q, k, v, return_softmax_lse=False, softmax_scale=None, **kwargs

@@ -24,12 +24,11 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadata,
     MLACommonMetadataBuilder,
     MLACommonPrefillMetadata,
-    accumulate_mla_context_chunk,
     align_mla_chunked_context_workspace_size,
     build_mla_chunked_context_metadata,
     get_mla_dims,
     get_mla_workspace_dtype,
-    init_mla_context_partial,
+    run_mla_context_chunks,
     should_align_mla_indptr,
 )
 from vllm.platforms import current_platform
@@ -1430,11 +1429,11 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
 
         chunked_context = prefill_metadata.chunked_context
         assert chunked_context is not None
-        output: torch.Tensor | None = None
-        output_lse: torch.Tensor | None = None
         workspace = chunked_context.workspace
 
-        for chunk in chunked_context.chunks:
+        def run_chunk(
+            chunk: MLACommonPrefillMetadata.ContextChunk,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
             toks = chunk.num_context_tokens
             requests = chunk.request_slice
             ops.gather_and_maybe_dequant_cache(
@@ -1464,7 +1463,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     chunk.seq_lens.tolist(),
                 )
                 key_starts = None
-            attn_out, lse = self._run_masked_mha(
+            return self._run_masked_mha(
                 q=q[chunk.token_slice],
                 k=k,
                 v=v,
@@ -1481,22 +1480,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                 topk_mask_workspace=prefill_metadata.topk_mask_workspace,
             )
 
-            if output is None:
-                if (
-                    len(chunked_context.chunks) == 1
-                    and not chunked_context.empty_token_slices
-                ):
-                    return attn_out, lse
-                output, output_lse = init_mla_context_partial(
-                    chunked_context,
-                    attn_out,
-                    lse,
-                    num_tokens=q.shape[0],
-                )
-            accumulate_mla_context_chunk(chunk, attn_out, lse, output, output_lse)
-
-        assert output is not None and output_lse is not None
-        return output, output_lse
+        return run_mla_context_chunks(chunked_context, q.shape[0], run_chunk)
 
     def forward_mha(  # type: ignore[override]
         self,
@@ -1586,6 +1570,8 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             ),
             topk_mask_workspace=prefill_metadata.topk_mask_workspace,
         )
+        # Free the new tokens' K/V before up-projecting the context's.
+        del k, v
         context_output, context_lse = self._compute_context_mha(
             q=q,
             kv_c_and_k_pe_cache=kv_c_and_k_pe_cache,

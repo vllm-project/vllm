@@ -1206,6 +1206,8 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         )
 
         if has_context:
+            # Free the new tokens' K/V before up-projecting the context's.
+            del kv_nope, k_nope, k, v
             if self.dcp_world_size > 1:
                 context_output, context_lse = (
                     self.impl._context_parallel_compute_prefill_context(  # type: ignore[attr-defined]
