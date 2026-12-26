@@ -987,36 +987,65 @@ def resolve_dtype(config) -> torch.dtype:
     return torch.bfloat16
 
 
-def get_quantization_group_size(config) -> int | None:
-    """Extract the quantization group size from the HF model config.
-
-    This reads directly from the HuggingFace config object (as returned by
-    `get_config()`), not from vLLM's quantization config classes.
-
-    Supports AWQ/GPTQ-style configs (direct 'group_size' key) and
-    compressed-tensors configs (nested inside 'config_groups').
-    """
-    quantization_config = getattr(config, "quantization_config", {})
-    if not isinstance(quantization_config, dict):
+def get_quantization_group_size(config, requested: int | None = None) -> int | None:
+    """Select a grouped INT4 workload without assuming a config group order."""
+    quant = getattr(config, "quantization_config", None)
+    if not isinstance(quant, dict):
         return None
-    # AWQ / GPTQ style: group_size is a top-level key
-    gs = quantization_config.get("group_size")
-    if gs is not None:
-        return gs
-    # compressed-tensors style: group_size is nested in config_groups
-    config_groups = quantization_config.get("config_groups", {})
-    if not isinstance(config_groups, dict):
+
+    # AWQ, GPTQ and AutoRound use a top-level size. ModelOpt also uses
+    # group_size for FP4, FP8 and INT8 blocks.
+    sizes: set[int] = set()
+    size = quant.get("group_size")
+    if type(size) is int and size > 0:
+        bits = quant.get("bits")
+        if bits is None:
+            bits = quant.get("w_bit", 4)
+        dtype = quant.get("data_type") or quant.get("type") or "int"
+        algo = str(quant.get("moe_quant_algo") or quant.get("quant_algo")).upper()
+        if (
+            bits == 4
+            and dtype in ("int", "int_sym", "int_asym")
+            and "FP4" not in algo
+            and "FP8" not in algo
+            and not algo.startswith(("INT8", "W4A8"))
+        ):
+            sizes.add(size)
+
+    groups = quant.get("config_groups")
+    if not sizes and isinstance(groups, dict):
+        for group in groups.values():
+            if not isinstance(group, dict):
+                continue
+            if group.get("input_activations") is not None:
+                continue
+            weights = group.get("weights")
+            if not isinstance(weights, dict):
+                continue
+            size = weights.get("group_size")
+            if (
+                weights.get("num_bits") in (None, 4)
+                and weights.get("type") in (None, "int")
+                and weights.get("strategy") in (None, "group")
+                and type(size) is int
+                and size > 0
+            ):
+                sizes.add(size)
+
+    if not sizes:
         return None
-    for group_cfg in config_groups.values():
-        if not isinstance(group_cfg, dict):
-            continue
-        weights = group_cfg.get("weights", {})
-        if not isinstance(weights, dict):
-            continue
-        gs = weights.get("group_size")
-        if gs is not None:
-            return gs
-    return None
+    if requested is not None:
+        if requested not in sizes:
+            raise ValueError(
+                f"--int4-group-size {requested} is not in {sorted(sizes)}."
+            )
+        return requested
+    if len(sizes) > 1:
+        raise ValueError(
+            f"Multiple INT4 group sizes {sorted(sizes)}. "
+            "Select one with --int4-group-size."
+        )
+    return sizes.pop()
 
 
 def main(args: argparse.Namespace):
@@ -1038,23 +1067,30 @@ def main(args: argparse.Namespace):
     use_fp8_w8a8 = args.dtype == "fp8_w8a8"
     use_int8_w8a16 = args.dtype == "int8_w8a16"
     use_int4_w4a16 = args.dtype == "int4_w4a16"
-    block_quant_shape = get_weight_block_size_safety(config)
+    requested = getattr(args, "int4_group_size", None)
+    if requested is not None and not use_int4_w4a16:
+        raise ValueError("--int4-group-size requires --dtype int4_w4a16")
+    block_quant_shape = None if use_int4_w4a16 else get_weight_block_size_safety(config)
     per_act_token_quant = (
         use_fp8_w8a8 and block_quant_shape is None and uses_per_token_act_quant(config)
     )
     if per_act_token_quant:
         print("Benchmarking per-token activation and per-channel weight FP8.")
     if use_int4_w4a16:
-        group_size = get_quantization_group_size(config)
+        if args.use_deep_gemm:
+            raise ValueError("--use-deep-gemm is incompatible with int4_w4a16.")
+        if requested is not None and requested <= 0:
+            raise ValueError("--int4-group-size must be positive.")
+        group_size = get_quantization_group_size(config, requested)
         if group_size is None:
+            raise ValueError("No positive group size found for INT4 weights.")
+        local_size = shard_intermediate_size // 2
+        if hidden_size % group_size or local_size % group_size:
             raise ValueError(
-                "Could not determine group_size from model config. "
-                "The model's quantization_config must contain a 'group_size' "
-                "field (AWQ/GPTQ) or 'config_groups.*.weights.group_size' "
-                "(compressed-tensors)."
+                f"INT4 group size {group_size} must divide hidden size {hidden_size} "
+                f"and local intermediate size {local_size}."
             )
-        # For int4_w4a16, block_shape = [0, group_size]
-        # block_shape[0]=0 means no block quantization on N dimension
+        print(f"Benchmarking INT4 with group size {group_size}.")
         block_quant_shape = [0, group_size]
 
     if args.batch_size is None:
@@ -1150,6 +1186,10 @@ def main(args: argparse.Namespace):
         best_configs = {
             M: sort_config(config) for M, config in zip(batch_sizes, configs)
         }
+        save_dir = args.save_dir
+        if save_dir is None:
+            # INT4 config filenames omit the group size.
+            save_dir = f"int4_g{requested}" if requested is not None else "./"
         save_configs(
             best_configs,
             E,
@@ -1161,8 +1201,10 @@ def main(args: argparse.Namespace):
             use_int8_w8a16,
             use_int4_w4a16,
             block_quant_shape,
-            args.save_dir,
+            save_dir,
         )
+        if requested is not None:
+            print(f"To reuse this result, set VLLM_TUNED_CONFIG_FOLDER={save_dir}")
         end = time.time()
         print(f"Tuning took {end - start:.2f} seconds")
     else:
@@ -1192,7 +1234,7 @@ def main(args: argparse.Namespace):
             print(f"Kernel time: {kernel_time:.2f} us")
 
 
-if __name__ == "__main__":
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = FlexibleArgumentParser()
     parser.add_argument(
         "--model", type=str, default="mistralai/Mixtral-8x7B-Instruct-v0.1"
@@ -1207,15 +1249,23 @@ if __name__ == "__main__":
         choices=["auto", "fp8_w8a8", "int8_w8a16", "int4_w4a16"],
         default="auto",
     )
+    parser.add_argument(
+        "--int4-group-size",
+        type=int,
+        help="Select a configured group size for --dtype int4_w4a16.",
+    )
     parser.add_argument("--use-deep-gemm", action="store_true")
     parser.add_argument(
-        "--save-dir", type=str, default="./", help="Directory to save tuned results"
+        "--save-dir",
+        help="Tuning directory (default: ./ or int4_g<size>/ for --int4-group-size).",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--batch-size", type=int, nargs="+", required=False)
     parser.add_argument("--tune", action="store_true")
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--model-prefix", type=str, required=False)
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
-    main(args)
+
+if __name__ == "__main__":
+    main(parse_args())
