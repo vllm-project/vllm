@@ -2055,7 +2055,8 @@ def test_layout_selects_the_mode(layout, problem, monkeypatch):
     assert _cache(_scheduler(layout, mode="block")) is None
 
 
-def test_lazy_cpu_store_recovers_an_evicted_conversation():
+@pytest.mark.parametrize("long_wait", [False, True])
+def test_lazy_cpu_store_recovers_an_evicted_conversation(long_wait: bool):
     """Small allocations evict a whole conversation at once, then reuse its
     blocks a few at a time. The store must get to copy them before that."""
     scheduler, offload = _cpu_offload(lazy=True, num_blocks=40)
@@ -2067,9 +2068,12 @@ def test_lazy_cpu_store_recovers_an_evicted_conversation():
             simulate_store_completion(offload, _store(scheduler))
     assert _hit(scheduler, tokens) == 0
     scheduler.add_request(request := _request(tokens))
-    # The load first waits for the stores of what it would evict.
-    for _ in range(2):
-        simulate_store_completion(offload, _store(scheduler))
+    offload._num_lazy_stores += offload.num_cpu_blocks * long_wait
+    # The load first waits for the stores of what it would evict, unless the CPU
+    # replaced its blocks while the request was queued.
+    simulate_store_completion(offload, _store(scheduler))
+    assert (request.status == RequestStatus.WAITING) == (not long_wait)
+    simulate_store_completion(offload, _store(scheduler))
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     _step(scheduler, finished_recving={request.request_id})
     assert _step(scheduler).scheduled_new_reqs[0].num_computed_tokens == 320

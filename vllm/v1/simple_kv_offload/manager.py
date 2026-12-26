@@ -266,6 +266,10 @@ class SimpleCPUOffloadScheduler:
         # Also the lazy stores that a CPU hit chose, until the step's metadata.
         self._pending_finished_stores: dict[str, TransferMeta] = {}
         self._abandoned_reqs_to_load: dict[str, LoadRequestState] = {}
+        # Blocks stored lazily so far, and that number when each request arrived, until
+        # it is first admitted.
+        self._num_lazy_stores = 0
+        self._lazy_stores_at_arrival: dict[str, int] = {}
 
         # Event counters
         self._load_event_counter: int = 0
@@ -332,6 +336,9 @@ class SimpleCPUOffloadScheduler:
         transfers. Called by Scheduler after kv_cache_manager is ready."""
         self._kv_cache_manager = kv_cache_manager
         kv_cache_manager.block_pool.keep_evicted_keys = True
+
+    def on_new_request(self, request: "Request") -> None:
+        self._lazy_stores_at_arrival[request.request_id] = self._num_lazy_stores
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -409,7 +416,15 @@ class SimpleCPUOffloadScheduler:
                 hit_length,
                 num_computed_tokens,
             )
-            if self._lazy_mode:
+            # When many blocks are stored while a request is queued, the CPU cache
+            # turns over too fast, and extra stores push out blocks that are needed
+            # sooner. The request's own extra stores count too. The half is from
+            # replays of agentic traffic with 0.3 to 4 CPU blocks per GPU block: a
+            # quarter lost reuse, all of the cache was too late.
+            num_stored = self._num_lazy_stores - self._lazy_stores_at_arrival.get(
+                request.request_id, self._num_lazy_stores
+            )
+            if self._lazy_mode and num_stored < self.num_cpu_blocks // 2:
                 # Loads take their GPU blocks before the step's walk.
                 gpu_ids, cpu_ids, _, _ = self._prepare_lazy_store_specs(len(pin_blocks))
                 stores = self._pending_finished_stores.setdefault(
@@ -429,6 +444,7 @@ class SimpleCPUOffloadScheduler:
         num_external_tokens: int,
     ) -> None:
         req_id = request.request_id
+        self._lazy_stores_at_arrival.pop(req_id, None)
         block_ids_by_group = blocks.get_block_ids()
         num_groups = len(block_ids_by_group)
 
@@ -672,6 +688,7 @@ class SimpleCPUOffloadScheduler:
         if gpu_ids:
             cpu_pool.touch(cpu_copies)
             cpu_blocks = cpu_pool.get_new_blocks(len(gpu_ids))
+            self._num_lazy_stores += len(gpu_ids)
             cpu_pool.free_blocks(cpu_copies)
             cpu_ids = [blk.block_id for blk in cpu_blocks]
             # Touch GPU blocks to prevent eviction during async copy.
@@ -1258,6 +1275,7 @@ class SimpleCPUOffloadScheduler:
         """Always returns (False, None). GPU blocks are protected by ref_cnt,
         so the scheduler can free blocks immediately."""
         req_id = request.request_id
+        self._lazy_stores_at_arrival.pop(req_id, None)
 
         # Release any temp CPU hit pin from get_num_new_matched_tokens()
         # if request is canceled or preempted before update_state_after_alloc()

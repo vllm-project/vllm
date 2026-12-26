@@ -1571,6 +1571,29 @@ def test_lazy_load_waits_for_bounded_stores(
     assert gpu_pool.get_num_free_blocks() >= load
 
 
+@pytest.mark.parametrize("long_wait", [False, True])
+def test_lazy_load_after_a_long_wait_stores_no_extra_blocks(long_wait: bool) -> None:
+    """Lazy: a CPU hit offloads blocks ahead of its load, unless as many as half
+    of the CPU cache were stored since its request was queued."""
+    fix = make_scheduler(num_cpu_blocks=256, num_gpu_blocks=128, lazy=True)
+    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
+    hit = _put_on_cpu(fix, 2 * sched._target_free)
+    if long_wait:
+        sched.on_new_request(hit)
+    for _ in range(4):
+        _put_on_cpu(fix, sched.num_cpu_blocks // 8)
+    if not long_wait:
+        sched.on_new_request(hit)
+    num_free = gpu_pool.get_num_free_blocks()
+    not_copied = make_request(num_blocks=num_free)
+    gpu_pool.free_blocks(_allocate_gpu_blocks(gpu_pool, not_copied, num_free))
+
+    assert sched.get_num_new_matched_tokens(hit, num_computed_tokens=0)[0]
+    assert (gpu_pool.get_num_free_blocks() == num_free) == long_wait
+    sched.request_finished(hit, [])
+    assert not sched._lazy_stores_at_arrival
+
+
 def test_lazy_stores_keep_the_copies_they_walk_past() -> None:
     """Lazy: stores into a full CPU evict the copy of a block that is far from GPU
     eviction, not the older copy of a block that the GPU evicts next."""
