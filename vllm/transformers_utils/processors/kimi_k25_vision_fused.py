@@ -195,7 +195,9 @@ def _to_pil(
             raw_base64 = data.split(",", 1)[1]
             image = open_image(io.BytesIO(base64.b64decode(raw_base64)))
         else:
-            image = open_image(data)
+            # Keep decoded pixels available after closing the file.
+            with open_image(data) as image:
+                image.load()
     elif isinstance(data, bytes):
         image = open_image(io.BytesIO(data))
     else:
@@ -324,21 +326,7 @@ class KimiK25FusedVisionProcessor(BaseImageProcessor):
             padded_width = new_width + pad_width
             padded_height = new_height + pad_height
 
-            if item["type"] == "image":
-                image_np = self.resize_image(item["image"], new_width, new_height)
-                frames = image_np[np.newaxis, ...]
-            elif item["type"] == "video_chunk":
-                frames = np.stack(
-                    [
-                        self.resize_image(frame, new_width, new_height)
-                        for frame in item["video_chunk"]
-                    ],
-                    axis=0,
-                )
-            else:
-                raise ValueError(f"Unsupported type: {item['type']}")
-
-            t_size = frames.shape[0]
+            t_size = 1 if item["type"] == "image" else len(item["video_chunk"])
             grid_h = padded_height // patch_size
             grid_w = padded_width // patch_size
             grid_thws_np[idx, 0] = t_size
@@ -348,7 +336,7 @@ class KimiK25FusedVisionProcessor(BaseImageProcessor):
             num_patches = t_size * grid_h * grid_w
             prepared.append(
                 (
-                    frames,
+                    item,
                     new_height,
                     new_width,
                     padded_height,
@@ -363,15 +351,29 @@ class KimiK25FusedVisionProcessor(BaseImageProcessor):
             (total_patches, 3, patch_size, patch_size), dtype=lut.dtype
         )
         out_offset = 0
-        with numba_workqueue_threading_layer():
-            for (
-                frames,
-                new_height,
-                new_width,
-                padded_height,
-                padded_width,
-                num_patches,
-            ) in prepared:
+        for (
+            item,
+            new_height,
+            new_width,
+            padded_height,
+            padded_width,
+            num_patches,
+        ) in prepared:
+            if item["type"] == "image":
+                frames = self.resize_image(item["image"], new_width, new_height)[
+                    np.newaxis, ...
+                ]
+            else:
+                video = item["video_chunk"]
+                frames = np.empty(
+                    (len(video), new_height, new_width, 3), dtype=np.uint8
+                )
+                for frame_index, frame in enumerate(video):
+                    frames[frame_index] = self.resize_image(
+                        frame, new_width, new_height
+                    )
+
+            with numba_workqueue_threading_layer():
                 _write_fused_patches(
                     frames,
                     pixel_values_np,
@@ -383,7 +385,9 @@ class KimiK25FusedVisionProcessor(BaseImageProcessor):
                     patch_size,
                     lut,
                 )
-                out_offset += num_patches
+            out_offset += num_patches
+            # Release this item's resized pixels before preparing the next one.
+            del frames
 
         data = {
             "pixel_values": torch.from_numpy(pixel_values_np),
