@@ -745,6 +745,7 @@ class DeepseekV32IndexerMetadata:
     prefill: DeepseekV32IndexerPrefillMetadata | None = None
     positions: torch.Tensor | None = None
     block_table: torch.Tensor | None = None
+    query_start_loc: torch.Tensor | None = None
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
 
@@ -892,6 +893,8 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
             positions=positions,
+            block_table=common_attn_metadata.block_table_tensor,
+            query_start_loc=common_attn_metadata.query_start_loc,
             pcp_partitioned=common_attn_metadata.pcp_partitioned,
         )
 
@@ -899,14 +902,22 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
         self,
         metadata: DeepseekV32IndexerMetadata,
     ) -> None:
+        if metadata.num_decode_tokens == 0 or metadata.num_decodes == 0:
+            return
+        assert metadata.num_prefills == 0
         assert metadata.positions is not None
-        slot_mapping = metadata.slot_mapping[: metadata.num_decode_tokens]
-        slot_mapping.div_(self.kv_cache_spec.block_size, rounding_mode="floor")
-        slot_mapping.mul_(self.kv_cache_spec.block_size)
-        slot_mapping.add_(
-            metadata.positions[: metadata.num_decode_tokens].remainder(
-                self.kv_cache_spec.block_size
-            )
+        assert metadata.block_table is not None
+        assert metadata.query_start_loc is not None
+        slot_mapping = metadata.slot_mapping.view(-1)[: metadata.num_decode_tokens]
+        compute_kpool_tail_slot_mapping(
+            slot_mapping,
+            metadata.block_table,
+            metadata.query_start_loc,
+            metadata.positions,
+            metadata.num_decode_tokens,
+            metadata.num_decodes,
+            self.kv_cache_spec.block_size,
+            out=slot_mapping,
         )
 
 
