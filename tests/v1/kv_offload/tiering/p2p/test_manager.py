@@ -2947,7 +2947,11 @@ class TestBindHostPortDefaults:
 
     @staticmethod
     def _construct(
-        monkeypatch, dp_index=0, calls: dict | None = None, **kwargs
+        monkeypatch,
+        dp_index=0,
+        calls: dict | None = None,
+        async_init=False,
+        **kwargs,
     ) -> P2PSecondaryTierManager:
         """Build a manager with the transports/file-mapper stubbed out.
 
@@ -2984,7 +2988,7 @@ class TestBindHostPortDefaults:
             ),
         )
         spec = SimpleNamespace(
-            async_init=False,
+            async_init=async_init,
             blocks_per_chunk=1,
             store_triggers=(StoreTrigger.ON_COMPUTE,),
             config=SimpleNamespace(
@@ -3021,6 +3025,70 @@ class TestBindHostPortDefaults:
     def test_dp_index_offsets_explicit_port(self, monkeypatch):
         mgr = self._construct(monkeypatch, dp_index=1, host="192.0.2.5", port=6000)
         assert mgr._local_id == "192.0.2.5:6001"
+
+    @pytest.mark.parametrize("dp_index", [0, 1])
+    @pytest.mark.parametrize(
+        "port",
+        [0, -1, 65536, True, 6000.5, "6000", [6000]],
+    )
+    def test_invalid_port_rejected(self, monkeypatch, port, dp_index):
+        message = f"port must be an integer in 1-65535, got {port!r}"
+        with pytest.raises(ValueError) as exc_info:
+            self._construct(monkeypatch, dp_index=dp_index, port=port)
+        assert str(exc_info.value) == message
+
+    @pytest.mark.parametrize(("port", "dp_index"), [(65535, 1), (1, -1)])
+    def test_port_with_dp_offset_out_of_range_rejected(
+        self, monkeypatch, port, dp_index
+    ):
+        message = (
+            f"port + data_parallel_index must be in 1-65535, got {port} + {dp_index}"
+        )
+        with pytest.raises(ValueError) as exc_info:
+            self._construct(monkeypatch, dp_index=dp_index, port=port)
+        assert str(exc_info.value) == message
+
+    @pytest.mark.parametrize("async_init", [False, True])
+    @pytest.mark.parametrize("num_threads", [0, -1, True, False, 2.5, "4", None])
+    def test_invalid_num_threads_rejected(self, monkeypatch, num_threads, async_init):
+        calls: dict = {}
+        with pytest.raises(ValueError) as exc_info:
+            self._construct(
+                monkeypatch, calls=calls, async_init=async_init, num_threads=num_threads
+            )
+        assert str(exc_info.value) == (
+            f"num_threads must be a positive integer, got {num_threads!r}"
+        )
+        # Rejected before the control socket opens.
+        assert "zmq_id" not in calls
+
+    @pytest.mark.parametrize(("port", "dp_index"), [(65535, 0), (65534, 1)])
+    def test_highest_port_accepted(self, monkeypatch, port, dp_index):
+        mgr = self._construct(monkeypatch, dp_index=dp_index, port=port)
+        assert mgr._local_id.endswith(":65535")
+
+    @pytest.mark.parametrize(
+        "timeout_s",
+        [
+            0,
+            -0.5,
+            True,
+            False,
+            None,
+            "",
+            "2.5",
+            [],
+            float("nan"),
+            float("inf"),
+            10**400,
+        ],
+    )
+    def test_invalid_unbound_store_timeout_rejected(self, monkeypatch, timeout_s):
+        with pytest.raises(
+            ValueError,
+            match="unbound_store_timeout_s must be a positive finite number",
+        ):
+            self._construct(monkeypatch, unbound_store_timeout_s=timeout_s)
 
     @pytest.mark.parametrize(
         "bind_host", ["localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "192.0.2.5"]

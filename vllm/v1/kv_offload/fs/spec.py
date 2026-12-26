@@ -17,7 +17,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
+from vllm.v1.kv_offload.config import (
+    OffloadingConfig,
+    check_path_option,
+    get_bool_option,
+)
 from vllm.v1.kv_offload.factory import resolve_enable_kv_events
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
@@ -55,15 +59,20 @@ class FSOffloadingSpec(OffloadingSpec):
         self.kv_events_config = replace(
             self.kv_events_config, primary_removal_expected=False
         )
-        # Fail at startup, on the scheduler too, if the backend is unknown.
-        FSWorkerFactory.get_worker_cls(self.extra_config)
-        root_dir = self.extra_config.get("root_dir")
-        if not root_dir:
-            raise ValueError("root_dir must be specified in kv_connector_extra_config")
-        self.root_dir: str = root_dir
-        self.index_size = int(
-            self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
+        # Fail at startup, on the scheduler too, if the backend is unknown or
+        # misconfigured.
+        worker_cls = FSWorkerFactory.get_worker_cls(self.extra_config)
+        worker_cls.validate_extra_config(self.extra_config)
+        self.root_dir: str = check_path_option(
+            "root_dir", self.extra_config.get("root_dir")
         )
+        index_size = self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
+        # bool is an int subclass, so compare the exact type.
+        if type(index_size) is not int:
+            raise ValueError(f"fs_index_size must be an integer, got {index_size!r}")
+        if index_size <= 0:
+            raise ValueError(f"fs_index_size must be > 0, got {index_size}")
+        self.index_size = index_size
         locality = self.extra_config.get("locality")
         self.locality = Locality(locality) if locality is not None else None
         self.enable_kv_events = get_bool_option(
@@ -72,7 +81,7 @@ class FSOffloadingSpec(OffloadingSpec):
         # Same naming as the FS secondary tier, so either can read the other's
         # files.
         self.file_mapper = FileMapper.from_offloading_spec(
-            root_dir=root_dir,
+            root_dir=self.root_dir,
             offloading_spec=self,
             blocks_per_file=self.blocks_per_chunk,
             parallel_agnostic=True,

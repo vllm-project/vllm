@@ -31,7 +31,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
 )
-from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.config import OffloadAccessMode, check_path_option
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
@@ -132,6 +132,17 @@ class FileSystemTierManager(SecondaryTierManager):
             enable_kv_events=enable_kv_events,
             locality=locality,
         )
+        root_dir = check_path_option("root_dir", root_dir)
+        thread_counts = (n_read_threads, n_write_threads)
+        # bool is an int subclass, so compare the exact type.
+        if any(type(n) is not int or n < 0 for n in thread_counts) or not any(
+            thread_counts
+        ):
+            raise ValueError(
+                "n_read_threads and n_write_threads must be integers >= 0 with at "
+                f"least one thread, got n_read_threads={n_read_threads!r}, "
+                f"n_write_threads={n_write_threads!r}"
+            )
         # Record job execution information.
         self._job_records: dict[JobId, _JobRecord] = {}
         # Fatal errors recorded by FS worker threads.

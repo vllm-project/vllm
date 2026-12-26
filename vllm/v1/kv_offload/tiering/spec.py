@@ -52,6 +52,7 @@ Example out-of-tree tier configuration:
 }
 """
 
+import sys
 import threading
 from collections.abc import Mapping
 from dataclasses import replace
@@ -409,9 +410,23 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # Pause between tier-poll rounds for tiers that need servicing
         # between engine steps. Zero or negative disables the thread, which
         # restores per-step servicing.
-        self.tier_poll_interval_s = float(
-            self.extra_config.get("tier_poll_interval_s", DEFAULT_TIER_POLL_INTERVAL_S)
+        tier_poll_interval_s = self.extra_config.get(
+            "tier_poll_interval_s", DEFAULT_TIER_POLL_INTERVAL_S
         )
+        # bool is an int subclass; reject non-numeric values (including quoted numbers).
+        if (
+            isinstance(tier_poll_interval_s, bool)
+            or not isinstance(tier_poll_interval_s, (int, float))
+            or not (
+                -sys.float_info.max <= tier_poll_interval_s <= threading.TIMEOUT_MAX
+            )
+        ):
+            raise ValueError(
+                "tier_poll_interval_s must be a finite number <= "
+                f"threading.TIMEOUT_MAX ({threading.TIMEOUT_MAX}), or <= 0 to "
+                f"disable the tier-poll thread, got {tier_poll_interval_s!r}"
+            )
+        self.tier_poll_interval_s = float(tier_poll_interval_s)
 
         # Backpressure config is merged field-by-field in priority order
         # (highest first):

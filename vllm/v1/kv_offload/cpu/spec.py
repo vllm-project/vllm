@@ -230,9 +230,24 @@ class CPUOffloadingSpec(OffloadingSpec):
                 f"got {self.default_retention_ttl_s}"
             )
 
-        cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use") or 0)
-        if cpu_bytes_to_use < 0:
-            raise ValueError(f"cpu_bytes_to_use must be >= 0, got {cpu_bytes_to_use}")
+        cpu_bytes = self.extra_config.get("cpu_bytes_to_use")
+        if cpu_bytes is None:
+            cpu_bytes = 0
+        # bool is an int subclass; fractions >= 1 byte are floored
+        # (--kv-offloading-size in GiB can yield a fractional byte count),
+        # while sub-byte fractions would truncate to 0 (unset) and are rejected.
+        if (
+            isinstance(cpu_bytes, bool)
+            or not isinstance(cpu_bytes, (int, float))
+            or not (cpu_bytes <= 0 or 1 <= cpu_bytes < float("inf"))
+        ):
+            raise ValueError(
+                "cpu_bytes_to_use must be a whole number of bytes "
+                f"(fractions >= 1 byte are floored), got {cpu_bytes!r}"
+            )
+        if cpu_bytes < 0:
+            raise ValueError(f"cpu_bytes_to_use must be >= 0, got {cpu_bytes!r}")
+        cpu_bytes_to_use = int(cpu_bytes)
         if not cpu_bytes_to_use and config.default_num_blocks is None:
             raise Exception(
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
@@ -249,7 +264,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             # covers every host in the engine, including each row's padding.
             if self.replicated_layout:
                 region_copies = world_size // config.parallel.local_world_size
-            region_budget = int(cpu_bytes_to_use) // region_copies
+            region_budget = cpu_bytes_to_use // region_copies
             num_copies = self._num_kv_copies()
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
@@ -274,6 +289,12 @@ class CPUOffloadingSpec(OffloadingSpec):
             if not cpu_bytes_to_use:
                 assert config.default_num_blocks is not None
                 self.num_chunks = cdiv(config.default_num_blocks, self.blocks_per_chunk)
+            elif self.num_chunks == 0:
+                raise ValueError(
+                    "cpu_bytes_to_use must fit at least one chunk "
+                    f"({aligned_kv_bytes_per_chunk * region_copies} bytes), "
+                    f"got {cpu_bytes!r}"
+                )
             if self.num_chunks < shared_row_chunks and config.parallel.rank == 0:
                 logger.info(
                     "Per-rank CPU offload regions page-align each rank's slot: "

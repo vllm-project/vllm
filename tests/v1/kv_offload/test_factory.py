@@ -422,6 +422,22 @@ def test_tiering_spec_replicated_sizing_removes_world_factor(world_size: int):
     assert spec.num_chunks == 8
 
 
+def test_tiering_spec_replicated_minimum_covers_every_host(monkeypatch):
+    _install_runtime(monkeypatch, shared_region=True)
+    chunk_bytes = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    with pytest.raises(
+        ValueError, match=rf"cpu_bytes_to_use must fit .*\({2 * chunk_bytes} bytes\)"
+    ):
+        _create_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=2 * chunk_bytes - 1,
+            worker_kv_bytes_per_block=chunk_bytes,
+            world_size=4,
+            local_world_size=2,
+            replicated_layout=True,
+        )
+
+
 def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monkeypatch):
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
@@ -1113,6 +1129,15 @@ def test_cpu_spec_default_num_blocks_sizes_without_cpu_bytes(blocks_per_chunk):
 
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec.num_chunks == -(-37 // blocks_per_chunk)
+
+
+@pytest.mark.parametrize("cpu_bytes_to_use", [False, "", [], {}, 0.5])
+def test_cpu_spec_invalid_cpu_bytes_does_not_use_default_num_blocks(cpu_bytes_to_use):
+    with pytest.raises(
+        ValueError,
+        match=r"must be a whole number of bytes \(fractions >= 1 byte are floored\)",
+    ):
+        _create_spec(cpu_bytes_to_use=cpu_bytes_to_use, default_num_blocks=37)
 
 
 def test_cpu_spec_cpu_bytes_to_use_overrides_default_num_blocks():

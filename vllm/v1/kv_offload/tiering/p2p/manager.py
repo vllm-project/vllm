@@ -8,6 +8,7 @@ Owns transports and a single bidirectional P2PSession per remote peer.
 from __future__ import annotations
 
 import contextlib
+import sys
 import time
 import uuid
 from collections.abc import Iterable, Sequence
@@ -296,8 +297,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 otherwise it falls back to a UCX-only agent with
                 `num_threads` threads.
             num_threads: NIXL agent worker threads for the UCX-only
-                branch. Ignored when `backends` contains a non-UCX
-                entry.
+                branch. Must be a positive integer; unused when
+                `backends` contains a non-UCX entry.
             ucx_backend_params: Extra init params for the UCX backend,
                 mirroring NixlConnector's `ucx_backend_params` (e.g.
                 `{"ucx_error_handling_mode": "none"}`). UCX-only branch:
@@ -321,7 +322,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
         Raises:
             ValueError: If `unbound_store_timeout_s` is not a positive
-                number, or anything convertible to one.
+                finite number, if `port` is not an integer in 1-65535,
+                before or after the `data_parallel_index` offset, or if
+                `num_threads` is not a positive integer.
 
         """
         backpressure_detector = kwargs.pop("backpressure_detector", None)
@@ -352,16 +355,17 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 "store_trigger='on_compute'; set 'access_mode': 'read' on the "
                 "p2p tier or use store_trigger='on_compute'."
             )
-        try:
-            timeout_s = float(unbound_store_timeout_s)
-        except (TypeError, ValueError):
-            timeout_s = float("nan")
-        if not timeout_s > 0:
+        # bool is an int subclass; reject non-numeric values (including quoted numbers).
+        if (
+            isinstance(unbound_store_timeout_s, bool)
+            or not isinstance(unbound_store_timeout_s, (int, float))
+            or not (0 < unbound_store_timeout_s <= sys.float_info.max)
+        ):
             raise ValueError(
-                f"unbound_store_timeout_s must be a positive number, got "
+                f"unbound_store_timeout_s must be a positive finite number, got "
                 f"{unbound_store_timeout_s!r}"
             )
-        self._unbound_store_timeout_s = timeout_s
+        self._unbound_store_timeout_s = float(unbound_store_timeout_s)
 
         # Block hashes chain from NONE_HASH (see v1/core/kv_cache_utils.py).
         # Peers whose seeds differ compute different hashes for identical
@@ -380,7 +384,19 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # data-parallel index so replicas on a host don't collide (mirrors
         # NIXL). For DP=1 the index is 0, leaving the base port unchanged.
         dp_index = offloading_spec.config.parallel.data_parallel_index
-        port = int(port) + dp_index
+        # bool is an int subclass, so compare the exact type.
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError(f"port must be an integer in 1-65535, got {port!r}")
+        if not 1 <= port + dp_index <= 65535:
+            raise ValueError(
+                "port + data_parallel_index must be in 1-65535, got "
+                f"{port} + {dp_index}"
+            )
+        if type(num_threads) is not int or num_threads <= 0:
+            raise ValueError(
+                f"num_threads must be a positive integer, got {num_threads!r}"
+            )
+        port += dp_index
         # Two decoupled identities:
         #   _local_id (``host:port``): the ZMQ control identity that peers
         #     dial back, used verbatim (the socket binds this host/port and
@@ -409,7 +425,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     self._primary_kv_view,
                     config_fields=config_fields,
                     backends=backends,
-                    num_threads=int(num_threads),
+                    num_threads=num_threads,
                     ucx_backend_params=ucx_backend_params,
                 )
             except Exception:

@@ -84,6 +84,39 @@ def test_invalid_locality_raises_at_construction(tmp_path):
         _make_spec(tmp_path, locality="NEARBY")
 
 
+@pytest.mark.parametrize("fs_backend", ["gds", "hipfile"])
+@pytest.mark.parametrize("max_io_threads", [0, -1])
+def test_max_io_threads_must_be_positive(tmp_path, fs_backend, max_io_threads):
+    key = f"{fs_backend}_max_io_threads"
+    with pytest.raises(ValueError, match=f"{key} must be > 0, got {max_io_threads}"):
+        _make_spec(tmp_path, fs_backend=fs_backend, **{key: max_io_threads})
+
+
+@pytest.mark.parametrize("fs_backend", ["gds", "hipfile"])
+@pytest.mark.parametrize("max_io_threads", [True, 0.5, 2.5, float("inf"), "4", None])
+def test_max_io_threads_must_be_an_integer(tmp_path, fs_backend, max_io_threads):
+    key = f"{fs_backend}_max_io_threads"
+    with pytest.raises(
+        ValueError, match=f"{key} must be an integer, got {max_io_threads!r}"
+    ):
+        _make_spec(tmp_path, fs_backend=fs_backend, **{key: max_io_threads})
+
+
+@pytest.mark.parametrize(
+    "root_dir", [True, False, 0, 123, [], ["/mnt/kv"], "/tmp/kv\x00x"]
+)
+def test_root_dir_must_be_a_path(monkeypatch, tmp_path, root_dir):
+    monkeypatch.chdir(tmp_path)
+    config = make_offloading_config(
+        spec_name="FSOffloadingSpec",
+        cpu_bytes_to_use=None,
+        extra_config={"root_dir": root_dir},
+    )
+    with pytest.raises(ValueError) as exc_info:
+        OffloadingSpecFactory.create_spec(config)
+    assert str(exc_info.value) == f"root_dir must be a path, got {root_dir!r}"
+
+
 def test_read_mode_does_not_gate_the_manager(tmp_path):
     """Direction is enforced by the connector scheduler, which issues no store
     job for a manager that cannot write. The manager keeps no direction state
