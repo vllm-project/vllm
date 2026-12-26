@@ -830,6 +830,7 @@ class DFlashQwen3Model(nn.Module):
             if isinstance(attn, DFlashQwen3Attention):
                 attn.fuse_qknorm_rope_kv_insert = attn.can_fuse_qknorm_rope_kv_insert()
         cls, base = type(self), DFlashQwen3Model
+        kv_dtypes = {attn.attn.kv_cache_dtype for attn in layers_attn}
         fuse_context = (
             cls._project_context_kv is base._project_context_kv
             and cls._normalize_context_k is base._normalize_context_k
@@ -839,7 +840,8 @@ class DFlashQwen3Model(nn.Module):
                 for attn in layers_attn
             )
             and all(a.rotary_emb.rotary_dim == self._head_dim for a in layers_attn)
-            and len({attn.attn.kv_cache_dtype for attn in layers_attn}) == 1
+            and len(kv_dtypes) == 1
+            and ContextKVWriter.supported(kv_dtypes)
         )
         self._fused_context_kv_writer = ContextKVWriter() if fuse_context else None
 

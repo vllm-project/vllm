@@ -4,8 +4,11 @@
 Triton launch: the layer's K RMSNorm, full NeoX RoPE and the paged cache insert
 (FLASH_ATTN / FLASHINFER `[blocks, heads, block_size, 2 * head_dim]`)."""
 
+from collections.abc import Collection
+
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 
@@ -162,6 +165,15 @@ class ContextKVWriter:
     def __init__(self) -> None:
         self._addresses: tuple[int, ...] = ()
         self._ptrs: tuple[torch.Tensor, torch.Tensor | None] | None = None
+
+    @classmethod
+    def supported(cls, kv_cache_dtypes: Collection[str]) -> bool:
+        """Whether the Triton context KV writer supports all given cache dtypes
+        on the current platform."""
+        uses_fp8_e4m3 = any(
+            _FP8_DTYPES.get(dtype) == torch.float8_e4m3fn for dtype in kv_cache_dtypes
+        )
+        return not uses_fp8_e4m3 or current_platform.has_device_capability(89)
 
     def __call__(
         self,
