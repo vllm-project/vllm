@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import json
 import logging
 import os
@@ -4567,6 +4568,130 @@ def test_nested_hf_overrides():
     assert model_config.hf_config.text_config.hidden_size == 2048
     assert model_config.hf_config.text_config.num_attention_heads == 16
     assert model_config.hf_config.vision_config.hidden_size == 512
+
+
+_TOP_LEVEL_OVERRIDE_WARNING = "hf_overrides sets "
+_ROPE = {"rope_type": "default", "rope_theta": 2_000_000.0}
+
+
+def _apply_overrides(caplog_vllm, hf_config, overrides) -> str:
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        ModelConfig._apply_dict_overrides(hf_config, copy.deepcopy(overrides))
+    return caplog_vllm.text
+
+
+def test_top_level_rope_override_on_composite_config_warns(
+    caplog_vllm, disable_log_dedup
+):
+    from transformers import Qwen2VLConfig
+
+    hf_config = Qwen2VLConfig()
+    hf_config.text_config.rope_parameters = dict(_ROPE)
+    yarn = {"rope_type": "yarn", "rope_theta": 1e6, "factor": 4.0}
+
+    log = _apply_overrides(caplog_vllm, hf_config, {"rope_parameters": yarn})
+
+    assert "hf_overrides sets 'rope_parameters' on the top-level" in log
+    # Still applied, but the text config the language model reads is unchanged.
+    assert hf_config.rope_parameters == yarn
+    assert hf_config.text_config.rope_parameters == _ROPE
+
+
+def test_rope_override_on_both_levels_does_not_warn(caplog_vllm, disable_log_dedup):
+    """`mrope_section` on top for vLLM's M-RoPE check, YaRN in text_config."""
+    from transformers import Qwen2VLConfig
+
+    hf_config = Qwen2VLConfig()
+    # Without it the top-level override would not warn anyway.
+    hf_config.text_config.rope_parameters = dict(_ROPE)
+    top = {**_ROPE, "mrope_section": [16, 24, 24]}
+    yarn = {"rope_type": "yarn", "rope_theta": 1e6, "factor": 4.0}
+    log = _apply_overrides(
+        caplog_vllm,
+        hf_config,
+        {"rope_parameters": top, "text_config": {"rope_parameters": yarn}},
+    )
+
+    assert _TOP_LEVEL_OVERRIDE_WARNING not in log
+    assert hf_config.rope_parameters == top
+    text_rope = hf_config.text_config.rope_parameters
+    assert (text_rope["rope_type"], text_rope["factor"]) == ("yarn", 4.0)
+
+
+def test_top_level_rope_override_warns_through_model_config(
+    tmp_path, caplog_vllm, disable_log_dedup
+):
+    """The same warning when the override comes in through `ModelConfig`."""
+    from transformers import Qwen2VLConfig
+
+    Qwen2VLConfig(
+        architectures=["Qwen2VLForConditionalGeneration"],
+        text_config=dict(
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            rope_parameters=dict(_ROPE),
+        ),
+    ).save_pretrained(tmp_path)
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        model_config = ModelConfig(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            dtype="float32",
+            max_model_len=128,
+            hf_overrides={"rope_parameters": {**_ROPE, "rope_theta": 1e6}},
+        )
+
+    assert "hf_overrides sets 'rope_parameters' on the top-level" in caplog_vllm.text
+    assert (
+        model_config.hf_config.text_config.rope_parameters["rope_theta"]
+        == (_ROPE["rope_theta"])
+    )
+
+
+def test_text_config_rope_override_does_not_warn(caplog_vllm, disable_log_dedup):
+    from transformers import Qwen2VLConfig
+
+    hf_config = Qwen2VLConfig()
+    log = _apply_overrides(
+        caplog_vllm, hf_config, {"text_config": {"rope_parameters": _ROPE}}
+    )
+
+    assert _TOP_LEVEL_OVERRIDE_WARNING not in log
+    assert hf_config.text_config.rope_parameters == _ROPE
+
+
+def test_top_level_quantization_override_does_not_warn(caplog_vllm, disable_log_dedup):
+    """A top-level quantization_config over a nested GPTQ one is valid (vLLM
+    reads the top level first), so it must not warn."""
+    from transformers import Qwen2VLConfig
+
+    gptq = {"quant_method": "gptq", "bits": 4, "group_size": 128}
+    awq = {"quant_method": "awq", "bits": 4, "group_size": 128}
+    hf_config = Qwen2VLConfig()
+    hf_config.text_config.quantization_config = dict(gptq)
+
+    log = _apply_overrides(caplog_vllm, hf_config, {"quantization_config": awq})
+
+    assert _TOP_LEVEL_OVERRIDE_WARNING not in log
+    assert hf_config.quantization_config == awq
+    assert hf_config.text_config.quantization_config == gptq
+
+
+def test_rope_override_on_config_with_its_own_value_does_not_warn(
+    caplog_vllm, disable_log_dedup
+):
+    """No warning when the outer config already has its own rope_parameters."""
+    from transformers import Qwen2VLConfig
+
+    hf_config = Qwen2VLConfig()
+    hf_config.rope_parameters = {"rope_type": "default", "rope_theta": 10_000.0}
+    log = _apply_overrides(caplog_vllm, hf_config, {"rope_parameters": _ROPE})
+
+    assert _TOP_LEVEL_OVERRIDE_WARNING not in log
+    assert hf_config.rope_parameters == _ROPE
 
 
 def test_model_class_overrides_registers_target():
