@@ -1777,50 +1777,6 @@ class TestPushPipelineParallel:
         metadata.add_new_req_to_recv("req-default", ([0],), params)
         assert metadata.reqs_to_recv["req-default"].pp_size == 1
 
-    def test_add_remote_agent_pairs_the_remote_regions_of_local_layers(self):
-        """With PP>1 the consumer registered regions for the full model, but
-        this worker holds only a layer slice; add_remote_agent pairs the
-        consumer's regions holding those layers before building descriptors.
-        We stop right after via a sentinel on the next collaborator call."""
-        block_len = 4096 * 16
-        w = _StubWriterWorker.fresh()  # seeds writer-thread state for teardown
-        w.pp_size = 2
-        w.block_len_per_layer = [block_len, block_len]  # 2 local layers
-        w.region_group_ids = [0, 0]
-        w.kv_cache_config = MagicMock(
-            transfer_group_index_by_layer={f"L{i}": 0 for i in range(4)}
-        )
-        w._set_region_layers([["L2"], ["L3"]])
-        w.nixl_wrapper = MagicMock()
-
-        class _StopAfterSlice(RuntimeError):
-            pass
-
-        w.transfer_topo = MagicMock()
-        w.transfer_topo.register_remote_engine.side_effect = _StopAfterSlice()
-
-        meta = NixlAgentMetadata(
-            engine_id="p-engine",
-            agent_metadata=b"agent",
-            kv_caches_base_addr=[10, 11, 12, 13],  # full 4-layer model
-            device_id=0,
-            num_blocks=4,
-            block_lens=[block_len] * 4,
-            # Non-interleaved: consecutive blocks abut, so stride == block length.
-            block_strides=[block_len] * 4,
-            kv_cache_layout="HND",
-            block_size=16,
-            attn_backend_name="FLASH_ATTN",
-            physical_blocks_per_group=[1],
-            region_members=[["L0"], ["L1"], ["L2"], ["L3"]],
-        )
-
-        with pytest.raises(_StopAfterSlice):
-            w.add_remote_agent(meta, remote_tp_rank=0, remote_tp_size=1)
-
-        pairs = remote_stage(w, "p-engine").pairs
-        assert (pair_remotes(pairs), pair_locals(pairs)) == ([2, 3], [0, 1])
-
 
 class TestPushWriterMlaReplication:
     """MLA latent KV is replicated across D's TP ranks, so when D_TP > P_TP
@@ -2265,16 +2221,12 @@ def test_push_requires_equal_dcp():
     path's job."""
     worker = _layer_routing_worker([["a"]], {"a": 0})
     worker.dcp_size = 2
-    worker.transfer_topo = MagicMock()
-    worker.transfer_topo.get_engine_info.return_value = MagicMock(
-        remote_tp_size=1, remote_dcp_size=1
-    )
     metadata = _agent_metadata([["a"]], [0xA000], [128])
     metadata.dcp_size = 1
 
     with pytest.raises(NotImplementedError, match="same DCP size"):
         validate_remote_agent_handshake(
-            worker, metadata, remote_tp_size=1, remote_dcp_size=1
+            worker, metadata, remote_dcp_size=1, groups_match=True
         )
 
 

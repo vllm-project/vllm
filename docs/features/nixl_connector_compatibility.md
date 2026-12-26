@@ -93,6 +93,11 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 !!! warning
     Disable the hash check with `--kv-transfer-config '{"kv_connector_extra_config": {"enforce_handshake_compat": false}}'` at your own risk.
 
+Matching hashes alone do not guarantee that a transfer is possible. Before
+registering a peer for KV transfer, the worker also pairs cache regions by
+layer and checks block sizes, cache groups and rank layouts. If these checks
+fail, the worker can retry with corrected metadata for the same engine ID.
+
 ### What can safely differ between P and D
 
 - `tensor-parallel-size` (heterogeneous TP, subject to model restrictions above)

@@ -2,20 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Validation of a remote NIXL peer against the local worker's layout."""
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
 )
-from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
         NixlBaseConnectorWorker,
     )
-
-logger = init_logger(__name__)
 
 
 def validate_remote_parallel_config(
@@ -107,20 +105,25 @@ def check_remote_pp_supported(
         )
 
 
+@dataclass(frozen=True, slots=True)
+class NixlTransferLayout:
+    """How to receive a peer's KV blocks, before committing any worker state."""
+
+    block_size_ratio: int
+    permute_local_kv: bool
+    heterogeneous_attn_post_process: bool
+
+
 def validate_remote_agent_handshake(
     worker: "NixlBaseConnectorWorker",
     nixl_agent_meta: NixlAgentMetadata,
-    remote_tp_size: int,
-    remote_dcp_size: int = 1,
-):
-    """Validate the remote agent handshake metadata ensuring the
-    invariants hold true."""
+    remote_dcp_size: int,
+    *,
+    groups_match: bool,
+) -> NixlTransferLayout:
+    """Check the proposed pairing without requiring a registered remote engine."""
     remote_engine_id = nixl_agent_meta.engine_id
-
     assert worker.transfer_topo is not None
-    remote_info = worker.transfer_topo.get_engine_info(remote_engine_id)
-    assert remote_info.remote_tp_size == remote_tp_size
-    assert remote_info.remote_dcp_size == remote_dcp_size
     # DCP sizes must divide one another; this is what keeps the
     # read-slicing math in pull_worker a closed form.
     assert (
@@ -162,7 +165,6 @@ def validate_remote_agent_handshake(
         )
 
     block_size_ratio = worker.transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
-    groups_match = worker._groups_match(remote_engine_id)
     if not groups_match and worker._TRANSFER_MODE == "pull":
         # Blocks pair by group pair; these were never validated with a
         # remote that puts some layer in another cache group.
@@ -218,20 +220,16 @@ def validate_remote_agent_handshake(
         isinstance(spec, AttentionSpec) and spec.num_heads > 1
         for spec in worker._layer_specs.values()
     )
-    if multi_head and nixl_agent_meta.kv_cache_layout != kv_cache_layout:
+    permute = multi_head and nixl_agent_meta.kv_cache_layout != kv_cache_layout
+    if permute:
         if (
             worker.kv_transfer_config.enable_permute_local_kv
             and nixl_agent_meta.kv_cache_layout == "LBHNC"
             and kv_cache_layout == "LBNHC"
         ):
-            logger.info(
-                "Remote is LBHNC and local is LBNHC, enabled additional permute "
-                "on local device KV."
-            )
             assert not worker._is_hma_required, (
                 "HMA does not support block size post processing"
             )
-            worker.enable_permute_local_kv = True
         else:
             raise RuntimeError(
                 "Heterogeneous TP expects same kv_cache_layout (local "
@@ -240,30 +238,10 @@ def validate_remote_agent_handshake(
                 "LBNHC cache by setting 'enable_permute_local_kv'=True "
                 "in --kv-transfer-config."
             )
-    # if remote_agent used attn is not same as local,
-    # hint heterogenuous attn post process
-    if (
+    heterogeneous = (
         nixl_agent_meta.attn_backend_name != worker.backend_name
-        and worker.backend_name in ["CPU_ATTN"]
-    ):
-        if worker._is_hma_required:
-            raise RuntimeError(
-                "heterogeneous attn post process is not supported with HMA"
-            )
-        logger.info(
-            "[Experimental] CPU_ATTN backend is used, "
-            "hint heterogeneous attn post process"
-        )
-        worker.enable_heterogeneous_attn_post_process = True
-
-    # Block lengths are checked against the specs in _tp_byte_ranges.
-    # TP workers that handhshake with same remote have same #blocks.
-    assert worker.dst_num_blocks[remote_engine_id] == nixl_agent_meta.num_blocks
-    num_remote_regions = len(nixl_agent_meta.kv_caches_base_addr)
-    if nixl_agent_meta.region_num_blocks is not None:
-        assert len(nixl_agent_meta.region_num_blocks) == num_remote_regions
-    assert len(nixl_agent_meta.block_strides) == num_remote_regions
-    if nixl_agent_meta.region_group_ids is not None:
-        assert len(nixl_agent_meta.region_group_ids) == num_remote_regions
-    if nixl_agent_meta.region_mem_types is not None:
-        assert len(nixl_agent_meta.region_mem_types) == num_remote_regions
+        and worker.backend_name == "CPU_ATTN"
+    )
+    if heterogeneous and worker._is_hma_required:
+        raise RuntimeError("heterogeneous attn post process is not supported with HMA")
+    return NixlTransferLayout(block_size_ratio, permute, heterogeneous)
