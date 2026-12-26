@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass
 
 import pytest
@@ -480,11 +481,22 @@ def test_swizzle_mxfp4_pins_epilogue_subtile(
         "is_device_capability_family",
         lambda f: f == family,
     )
-    monkeypatch.setattr(opt_flags, "_opt_flags_constraints", {})
+    # triton_kernels 3.8 keeps the constraints in a ContextVar, earlier a dict
+    v38 = get_triton_kernels_version() == "3.8"
+    monkeypatch.setattr(
+        opt_flags,
+        "_opt_flags_constraints",
+        ContextVar("opt_flags_constraints", default=None) if v38 else {},
+    )
     w = torch.zeros(1, 256, 128, dtype=torch.uint8, device="cuda")
     scale = torch.zeros(1, 256, 8, dtype=torch.uint8, device="cuda")
     mxfp4_utils._swizzle_mxfp4(w, scale)
-    assert opt_flags._opt_flags_constraints == {
+    constraints = (
+        opt_flags._get_opt_flags_constraints()
+        if v38
+        else opt_flags._opt_flags_constraints
+    )
+    assert constraints == {
         "is_persistent": True,
         "epilogue_subtile": 1,
     }
