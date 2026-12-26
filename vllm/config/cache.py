@@ -65,6 +65,7 @@ CacheDType = Literal[
     "nvfp4",
     "nvfp4_4over6",
     "mxfp4_mla",
+    "octave3_mla",
     # Recipes expanded by `CacheConfig` into per-attention-type dtypes; see
     # `KV_CACHE_DTYPE_RECIPES`.
     "nvfp4_swa_fp8",

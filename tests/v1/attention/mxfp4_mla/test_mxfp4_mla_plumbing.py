@@ -256,6 +256,7 @@ def test_long_decode_takes_split_k_with_the_packed_cache(monkeypatch):
     impl = object.__new__(sparse_mod.ROCMAiterMLASparseImpl)
     impl.num_heads = 16
     impl.kv_lora_rank = LATENT
+    impl.qk_rope_head_dim = 0  # mxfp4_mla stores a rope-free latent
     impl.kv_cache_dtype = "mxfp4_mla"
     impl.scale = LATENT**-0.5
     impl.sinks = None

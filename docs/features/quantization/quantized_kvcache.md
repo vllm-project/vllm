@@ -41,6 +41,7 @@ You can configure how the quantization scales are computed in vLLM using three d
 - `kv_cache_dtype="fp8_e5m2"`: Supported on CUDA 11.8+
 - `kv_cache_dtype="nvfp4"` on dense MLA models: see [NVFP4 KV Cache for Dense MLA](#nvfp4-kv-cache-for-dense-mla)
 - `kv_cache_dtype="nvfp4_swa_fp8"` / `"nvfp4_4over6_swa_fp8"`: NVFP4 for full-attention layers and FP8 for sliding-window layers; see [Hybrid NVFP4/FP8 KV Cache for Sliding-Window Models](#hybrid-nvfp4fp8-kv-cache-for-sliding-window-models-nvfp4_swa_fp8)
+- `kv_cache_dtype="octave3_mla"`: 3-bit rotated latent cache for sparse MLA models on ROCm (`ROCM_AITER_MLA_SPARSE`); see [Octave KV](../../design/rocm_octave.md)
 
 ### NVFP4 KV Cache for Dense MLA
 

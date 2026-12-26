@@ -32,6 +32,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows
+from vllm.v1.attention.ops.octave_mla.read import load_octave3_rope, load_octave3_rows
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -2729,6 +2730,11 @@ def _sparse_kv_row_offset(slot, stride):
     return slot.to(tl.int64) * stride
 
 
+def packed_kv_code(kv_cache_dtype: str) -> int:
+    """Packed latent row format read by the sparse Triton kernels; 0 is bf16."""
+    return {"mxfp4_mla": 1, "octave3_mla": 2}.get(kv_cache_dtype, 0)
+
+
 @triton.jit
 def _sparse_attn_prefill_ragged_kernel(
     q_ptr,
@@ -2737,6 +2743,7 @@ def _sparse_attn_prefill_ragged_kernel(
     kv_indptr_ptr,
     attn_sink_ptr,
     out_ptr,
+    lse_ptr,
     q_stride_t,
     q_stride_h,
     q_stride_d,
@@ -2745,12 +2752,15 @@ def _sparse_attn_prefill_ragged_kernel(
     out_stride_t,
     out_stride_h,
     out_stride_d,
+    lse_stride_t,
     num_heads,
     head_dim,
     num_kv,
     scale,
     HAS_ATTN_SINK: tl.constexpr,
-    IS_MXFP4: tl.constexpr,
+    HAS_LSE: tl.constexpr,
+    PACKED_KV: tl.constexpr,
+    ROPE_D: tl.constexpr,
     OUT_DV: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -2772,6 +2782,16 @@ def _sparse_attn_prefill_ragged_kernel(
         mask=head_mask[:, None] & dim_mask[None, :],
         other=0.0,
     )
+    if ROPE_D > 0:
+        # Packed rows with rope: q's rope dims follow its BLOCK_D latent dims.
+        q_rope = tl.load(
+            q_ptr
+            + query_idx * q_stride_t
+            + head_offsets[:, None] * q_stride_h
+            + (BLOCK_D + tl.arange(0, ROPE_D))[None, :] * q_stride_d,
+            mask=head_mask[:, None],
+            other=0.0,
+        )
 
     neg_large = -3.4028234663852886e38
     m_i = tl.full((BLOCK_H,), neg_large, dtype=tl.float32)
@@ -2792,9 +2812,13 @@ def _sparse_attn_prefill_ragged_kernel(
         valid = in_range & (slot >= 0) & (slot < num_kv)
         safe_slot = tl.where(valid, slot, 0)
 
-        if IS_MXFP4:
-            # mxfp4_mla: kv_stride_n is the packed row pitch in bytes.
+        # Packed rows (see packed_kv_code): kv_stride_n is the row pitch in bytes.
+        if PACKED_KV == 1:
             kv = load_mxfp4_rows(
+                kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_K, BLOCK_D
+            ).to(q.dtype)
+        elif PACKED_KV == 2:
+            kv = load_octave3_rows(
                 kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_K, BLOCK_D
             ).to(q.dtype)
         else:
@@ -2811,7 +2835,13 @@ def _sparse_attn_prefill_ragged_kernel(
             kv_indices_ptr + kv_start + next_k_pos, mask=next_k_pos < kv_len, other=-1
         )
 
-        scores = tl.dot(q, tl.trans(kv)) * scale
+        scores = tl.dot(q, tl.trans(kv))
+        if ROPE_D > 0:
+            k_rope = load_octave3_rope(
+                kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_D, ROPE_D
+            ).to(q.dtype)
+            scores += tl.dot(q_rope, tl.trans(k_rope))
+        scores = scores * scale
         scores = tl.where(head_mask[:, None] & valid[None, :], scores, neg_large)
 
         m_block = tl.max(scores, axis=1)
@@ -2841,6 +2871,11 @@ def _sparse_attn_prefill_ragged_kernel(
     else:
         denom = tl.maximum(l_i, 1.0e-30)
         out = tl.where(l_i[:, None] > 0.0, acc / denom[:, None], 0.0)
+    if HAS_LSE:
+        # Natural-log LSE of the scaled scores (-inf for no keys), for the
+        # context-parallel merge; no sinks on this path.
+        lse = tl.where(l_i > 0.0, m_i + tl.log(tl.maximum(l_i, 1.0e-30)), float("-inf"))
+        tl.store(lse_ptr + query_idx * lse_stride_t + head_offsets, lse, mask=head_mask)
 
     tl.store(
         out_ptr
@@ -2875,7 +2910,8 @@ def _sparse_attn_decode_ragged_bf16_partial_kernel(
     head_dim,
     num_kv,
     scale,
-    IS_MXFP4: tl.constexpr,
+    PACKED_KV: tl.constexpr,
+    ROPE_D: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -2898,6 +2934,16 @@ def _sparse_attn_decode_ragged_bf16_partial_kernel(
         mask=head_mask[:, None] & dim_mask[None, :],
         other=0.0,
     )
+    if ROPE_D > 0:
+        # Packed rows with rope: q's rope dims follow its BLOCK_D latent dims.
+        q_rope = tl.load(
+            q_ptr
+            + query_idx * q_stride_t
+            + head_offsets[:, None] * q_stride_h
+            + (BLOCK_D + tl.arange(0, ROPE_D))[None, :] * q_stride_d,
+            mask=head_mask[:, None],
+            other=0.0,
+        )
 
     neg_large = -3.4028234663852886e38
     m_i = tl.full((BLOCK_H,), neg_large, dtype=tl.float32)
@@ -2923,9 +2969,13 @@ def _sparse_attn_decode_ragged_bf16_partial_kernel(
         valid = in_range & (slot >= 0) & (slot < num_kv)
         safe_slot = tl.where(valid, slot, 0)
 
-        if IS_MXFP4:
-            # mxfp4_mla: kv_stride_n is the packed row pitch in bytes.
+        # Packed rows (see packed_kv_code): kv_stride_n is the row pitch in bytes.
+        if PACKED_KV == 1:
             kv = load_mxfp4_rows(
+                kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_K, BLOCK_D
+            ).to(q.dtype)
+        elif PACKED_KV == 2:
+            kv = load_octave3_rows(
                 kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_K, BLOCK_D
             ).to(q.dtype)
         else:
@@ -2942,7 +2992,13 @@ def _sparse_attn_decode_ragged_bf16_partial_kernel(
             kv_indices_ptr + kv_start + next_k_pos, mask=next_k_pos < kv_hi, other=-1
         )
 
-        scores = tl.dot(q, tl.trans(kv)) * scale
+        scores = tl.dot(q, tl.trans(kv))
+        if ROPE_D > 0:
+            k_rope = load_octave3_rope(
+                kv_ptr, safe_slot, valid, kv_stride_n, BLOCK_D, ROPE_D
+            ).to(q.dtype)
+            scores += tl.dot(q_rope, tl.trans(k_rope))
+        scores = scores * scale
         scores = tl.where(head_mask[:, None] & valid[None, :], scores, neg_large)
 
         m_block = tl.max(scores, axis=1)
@@ -3990,6 +4046,9 @@ def _sparse_attn_decode_reduce_kernel(
     NOPE: tl.constexpr,
     HALF: tl.constexpr,
     QUANT_OUT: tl.constexpr,
+    lse_ptr=None,
+    lse_stride0=0,
+    HAS_LSE: tl.constexpr = False,
 ):
     query_idx = tl.program_id(0)
     pid_h = tl.program_id(1)
@@ -4089,6 +4148,13 @@ def _sparse_attn_decode_reduce_kernel(
         acc += w_s[:, None] * acc_s
 
     out = tl.where(l_final[:, None] > 0.0, acc / denom[:, None], 0.0)
+    if HAS_LSE:
+        # Natural-log LSE for the context-parallel merge (no sinks there).
+        tl.store(
+            lse_ptr + query_idx * lse_stride0 + head_offsets,
+            tl.where(l_final > 0.0, m_final + tl.log(denom), float("-inf")),
+            mask=head_mask,
+        )
 
     if FUSE_INV_ROPE:
         # Inverse GPT-J RoPE on the trailing rope lanes, straight out of the
@@ -4143,13 +4209,15 @@ def _rocm_sparse_attn_prefill_ragged_triton(
     nope_head_dim: int,
     rope_head_dim: int,
     out: torch.Tensor | None = None,
-    is_mxfp4: bool = False,
+    packed_kv: int = 0,
+    lse: torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert q.ndim == 3, f"expected q=[sq,h,d], got {q.shape}"
     assert kv.ndim == 2, f"expected kv=[skv,d], got {kv.shape}"
     assert indices.ndim == 1, f"expected indices=[nnz], got {indices.shape}"
     assert indptr.ndim == 1, f"expected indptr=[sq+1], got {indptr.shape}"
     assert not q.is_cpu and not kv.is_cpu and not indices.is_cpu and not indptr.is_cpu
+    assert lse is None or (attn_sink is None and lse.stride(1) == 1)
 
     indices = _as_int32_contiguous_1d(indices)
     indptr = _as_int32_contiguous_1d(indptr)
@@ -4171,7 +4239,9 @@ def _rocm_sparse_attn_prefill_ragged_triton(
     )
 
     block_h = 16
-    block_d = triton.next_power_of_2(head_dim)
+    # Packed rows tile only the latent; their rope dims are a separate term.
+    rope_d = rope_head_dim if packed_kv else 0
+    block_d = nope_head_dim if packed_kv else triton.next_power_of_2(head_dim)
     block_k = 16 if head_dim >= 256 else 32
     num_warps = 4
     if out is None:
@@ -4190,6 +4260,7 @@ def _rocm_sparse_attn_prefill_ragged_triton(
         indptr,
         attn_sink,
         out,
+        lse if lse is not None else attn_sink,
         q.stride(0),
         q.stride(1),
         q.stride(2),
@@ -4198,12 +4269,15 @@ def _rocm_sparse_attn_prefill_ragged_triton(
         out.stride(0),
         out.stride(1),
         out.stride(2),
+        lse.stride(0) if lse is not None else 0,
         num_heads,
         head_dim,
         kv.shape[0],
         float(scale),
         HAS_ATTN_SINK=has_attn_sink,
-        IS_MXFP4=is_mxfp4,
+        HAS_LSE=lse is not None,
+        PACKED_KV=packed_kv,
+        ROPE_D=rope_d,
         OUT_DV=out.shape[-1],
         BLOCK_H=block_h,
         BLOCK_D=block_d,
@@ -4223,7 +4297,7 @@ def _rocm_sparse_attn_prefill_triton(
     rope_head_dim: int,
     topk_length: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
-    is_mxfp4: bool = False,
+    packed_kv: int = 0,
 ) -> torch.Tensor:
     ragged_indices, ragged_indptr = build_ragged_indices_from_dense(
         indices,
@@ -4242,7 +4316,7 @@ def _rocm_sparse_attn_prefill_triton(
         nope_head_dim=nope_head_dim,
         rope_head_dim=rope_head_dim,
         out=out,
-        is_mxfp4=is_mxfp4,
+        packed_kv=packed_kv,
     )
 
 
@@ -4519,7 +4593,8 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
     rope_head_dim: int,
     num_splits: int,
     out: torch.Tensor | None = None,
-    is_mxfp4: bool = False,
+    packed_kv: int = 0,
+    lse: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Split-K decode over an bf16 ragged KV cache.
 
@@ -4537,7 +4612,9 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
         rope_head_dim: RoPE width of `d`.
         num_splits: Number of KV splits per query.
         out: Optional destination with `d` trailing elements.
-        is_mxfp4: `kv` holds packed `mxfp4_mla` rows instead of bf16.
+        packed_kv: `kv` holds packed rows instead of bf16 (`packed_kv_code`).
+        lse: Optional `[sq, h]` fp32 destination for the natural-log LSE of
+            the scaled scores, for a context-parallel merge (no sinks).
 
     Returns:
         The attention output, `out` when provided.
@@ -4569,15 +4646,20 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
     )
     if out is None:
         out = torch.empty_like(q)
-    assert out.shape[-1] == head_dim, (
-        f"expected out trailing dim {head_dim}, got {out.shape[-1]}"
-    )
+    # Packed rows produce only the latent, so their output may be that wide.
+    assert out.shape[-1] == head_dim or (
+        packed_kv and out.shape[-1] == nope_head_dim
+    ), f"expected out trailing dim {head_dim}, got {out.shape[-1]}"
+    assert lse is None or (not has_attn_sink and lse.stride(1) == 1)
 
     block_h = _SPARSE_DECODE_BF16_BLOCK_H
-    block_d = triton.next_power_of_2(head_dim)
+    # Packed rows tile only the latent; their rope dims are a separate term.
+    rope_d = rope_head_dim if packed_kv else 0
+    block_d = nope_head_dim if packed_kv else triton.next_power_of_2(head_dim)
     block_k = _SPARSE_DECODE_BF16_BLOCK_K
     heads_blocks = triton.cdiv(num_heads, block_h)
-    comb_dim = nope_head_dim + rope_head_dim
+    # The output is the latent: packed rows accumulate only their latent dims.
+    comb_dim = block_d if packed_kv else nope_head_dim + rope_head_dim
 
     part_m = torch.empty(
         (num_queries, num_splits, num_heads), dtype=torch.float32, device=q.device
@@ -4613,7 +4695,8 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
         head_dim,
         kv.shape[0],
         float(scale),
-        IS_MXFP4=is_mxfp4,
+        PACKED_KV=packed_kv,
+        ROPE_D=rope_d,
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         BLOCK_K=block_k,
@@ -4652,6 +4735,9 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
         NOPE=nope_head_dim,
         HALF=rope_head_dim // 2,
         QUANT_OUT=False,
+        lse_ptr=lse,
+        lse_stride0=lse.stride(0) if lse is not None else 0,
+        HAS_LSE=lse is not None,
         num_warps=4,
     )
     return out
@@ -5153,7 +5239,7 @@ def rocm_sparse_attn_prefill(
             nope_head_dim=nope_head_dim,
             rope_head_dim=rope_head_dim,
             out=output,
-            is_mxfp4=kv_cache_dtype == "mxfp4_mla",
+            packed_kv=packed_kv_code(kv_cache_dtype),
         )
     else:
         assert indices is not None
@@ -5168,7 +5254,7 @@ def rocm_sparse_attn_prefill(
             rope_head_dim=rope_head_dim,
             topk_length=topk_length,
             out=output,
-            is_mxfp4=kv_cache_dtype == "mxfp4_mla",
+            packed_kv=packed_kv_code(kv_cache_dtype),
         )
 
 
@@ -5185,6 +5271,7 @@ def rocm_sparse_attn_decode_bf16(
     ragged_indptr: torch.Tensor,
     num_splits: int,
     kv_cache_dtype: str = "auto",
+    lse: torch.Tensor | None = None,
 ) -> None:
     """Run split-K sparse attention over decode rows using an unquantized KV cache.
 
@@ -5201,7 +5288,9 @@ def rocm_sparse_attn_decode_bf16(
         ragged_indptr: Segment offsets into `ragged_indices`, `[sq + 1]`.
         num_splits: KV splits per query, from
             `rocm_sparse_decode_bf16_num_splits`.
-        kv_cache_dtype: `"mxfp4_mla"` reads `kv` as packed rows.
+        kv_cache_dtype: packed latent dtypes read `kv` as packed rows.
+        lse: Optional `[sq, h]` fp32 destination for the natural-log LSE of
+            the scaled scores, for a context-parallel merge (no sinks).
 
     """
     assert kv.ndim == 3 and kv.shape[1] == 1, (
@@ -5214,7 +5303,10 @@ def rocm_sparse_attn_decode_bf16(
         "rocm_sparse_attn_decode_bf16",
     )
     num_queries, num_heads = q.shape[0], q.shape[1]
-    direct = output.shape[-1] == head_dim
+    packed = packed_kv_code(kv_cache_dtype)
+    direct = output.shape[-1] == head_dim or (
+        packed != 0 and output.shape[-1] == nope_head_dim
+    )
     out = (
         output
         if direct
@@ -5235,7 +5327,8 @@ def rocm_sparse_attn_decode_bf16(
         rope_head_dim=rope_head_dim,
         num_splits=num_splits,
         out=out,
-        is_mxfp4=kv_cache_dtype == "mxfp4_mla",
+        packed_kv=packed,
+        lse=lse,
     )
     if not direct:
         output.copy_(out[..., : output.shape[-1]])

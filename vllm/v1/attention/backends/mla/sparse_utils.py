@@ -723,13 +723,9 @@ def triton_filter_and_convert_dcp_index(
     """
     assert dcp_size >= 1
     assert 0 <= dcp_rank < dcp_size
-    # Interleave groups must align to KV blocks (globally enforced by
-    # VllmConfig: block_size % cp_kv_cache_interleave_size == 0); assert the
-    # local invariant so local_idx // BLOCK_SIZE never straddles a group.
-    assert BLOCK_SIZE % cp_kv_cache_interleave_size == 0, (
-        f"BLOCK_SIZE ({BLOCK_SIZE}) must be divisible by "
-        f"cp_kv_cache_interleave_size ({cp_kv_cache_interleave_size})."
-    )
+    # A rank's tokens are dense in its local position order (the slot mapping
+    # uses the same de-interleave), so any kernel BLOCK_SIZE works, including
+    # one smaller than the interleave (flat 1-token kernel blocks).
     assert req_id.dtype == torch.int32
     assert block_table.dtype == torch.int32
     assert token_indices.dtype == torch.int32
