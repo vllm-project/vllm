@@ -37,6 +37,7 @@ from vllm.distributed import (
     get_pp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -47,7 +48,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.interfaces import SupportsLoRA, SupportsPP
+from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
+    SupportsLoRA,
+    SupportsPP,
+)
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
@@ -173,6 +178,7 @@ class HYV4DecoderLayer(nn.Module):
                 config=config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
+                enable_eplb=vllm_config.parallel_config.enable_eplb,
                 reduce_results=not self.defer_reduction,
             )
             self.block_type = "moe"
@@ -360,6 +366,7 @@ class HYV4Model(nn.Module):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
             )
         else:
             self.embed_tokens = PPMissingLayer()
@@ -456,6 +463,8 @@ class HYV4Model(nn.Module):
         self.num_physical_experts = num_physical_experts
         self.num_local_physical_experts = num_local_physical_experts
         self.num_redundant_experts = num_physical_experts - self.num_logical_experts
+        if hasattr(self, "_cached_expert_params_mapping"):
+            del self._cached_expert_params_mapping
         for layer in self.layers:
             if isinstance(layer, PPMissingLayer):
                 continue
@@ -573,8 +582,13 @@ class HYV4Model(nn.Module):
         param = params_dict[name]
         weight_loader = typing.cast(Callable[..., bool], param.weight_loader)
         loaded_local_expert = False
-        for expert_id in range(num_experts):
-            curr_expert_weight = loaded_weight[expert_id]
+        physical_to_logical_map = (
+            EplbState.build_initial_global_physical_to_logical_map(
+                num_experts, self.num_redundant_experts
+            )
+        )
+        for expert_id, logical_id in enumerate(physical_to_logical_map):
+            curr_expert_weight = loaded_weight[logical_id]
             success = weight_loader(
                 param,
                 curr_expert_weight,
@@ -675,7 +689,7 @@ class HYV4Model(nn.Module):
         return loaded_params
 
 
-class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
+class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts):
     model_cls = HYV4Model
 
     hf_to_vllm_mapper = HYV4_MLP_MAPPER | WeightsMapper(
@@ -695,13 +709,19 @@ class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
         if quant_config is not None:
             quant_config.packed_modules_mapping = self.packed_modules_mapping
 
-        parallel_config = vllm_config.parallel_config
-        eplb_config = parallel_config.eplb_config
-        self.num_redundant_experts = eplb_config.num_redundant_experts
-
         self.model = self.model_cls(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        self.expert_weights = []
+        self.moe_layers = self.model.moe_layers
+        self.num_moe_layers = self.model.num_moe_layers
+        self.num_expert_groups = self.model.num_expert_groups
+        self.num_logical_experts = self.model.num_logical_experts
+        self.num_routed_experts = self.model.num_routed_experts
+        self.num_shared_experts = config.n_shared_experts
+        self.num_physical_experts = self.model.num_physical_experts
+        self.num_local_physical_experts = self.model.num_local_physical_experts
+        self.num_redundant_experts = self.model.num_redundant_experts
         if get_pp_group().is_last_rank:
             # The head stays in the model dtype; ``enable_lm_head_fp32`` is
             # surfaced as ``head_dtype`` on the config (see HYV4Config), which
@@ -723,6 +743,16 @@ class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
+
+    def update_physical_experts_metadata(
+        self, num_physical_experts: int, num_local_physical_experts: int
+    ) -> None:
+        self.model.update_physical_experts_metadata(
+            num_physical_experts, num_local_physical_experts
+        )
+        self.num_physical_experts = self.model.num_physical_experts
+        self.num_local_physical_experts = self.model.num_local_physical_experts
+        self.num_redundant_experts = self.model.num_redundant_experts
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)

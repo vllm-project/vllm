@@ -87,6 +87,7 @@ from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
     MultiModalKwargsItem,
     MultiModalKwargsItems,
+    PlaceholderRange,
 )
 from vllm.multimodal.parse import (
     DictEmbeddingItems,
@@ -111,6 +112,7 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from ...utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from .commandr import CohereForCausalLM, CohereMLP, LayerNorm
@@ -128,6 +130,7 @@ from .interfaces import (
 )
 from .utils import (
     AutoWeightsLoader,
+    DeepStackEmbeddingMixin,
     WeightsMapper,
     _merge_multimodal_embeddings,
     extract_layer_index,
@@ -1122,6 +1125,7 @@ class CohereCompassForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
     Qwen2VLEncoderCudaGraphMixin,
+    DeepStackEmbeddingMixin,
     SupportsLoRA,
     SupportsPP,
     SupportsMRoPE,
@@ -1237,14 +1241,15 @@ class CohereCompassForConditionalGeneration(
     ) -> IntermediateTensors | None:
         if not getattr(self, "deepstack_input_embeds", None):
             return None  # If vision tower is skipped
-        if num_tokens > self.deepstack_input_embeds[0].size(0):
-            self._resize_deepstack_input_embeds(num_tokens)
+        start = dbo_current_ubatch_token_offset()
+        end = start + num_tokens
+        if end > self.deepstack_input_embeds[0].size(0):
+            self._resize_deepstack_input_embeds(end)
 
-        # get deepstack_input_embeds from buffer, and clear the buffer
         return IntermediateTensors(
             {
                 f"deepstack_input_embeds_{idx}": self.deepstack_input_embeds[idx][
-                    :num_tokens
+                    start:end
                 ]
                 for idx in range(self.deepstack_num_level)
             }
@@ -1269,22 +1274,17 @@ class CohereCompassForConditionalGeneration(
         num_tokens = deepstack_input_embeds.size(1)
         if num_tokens > self.deepstack_input_embeds[0].size(0):
             self._resize_deepstack_input_embeds(num_tokens)
+        self.deepstack_input_embeds_num_tokens = num_tokens
         for idx in range(self.deepstack_num_level):
             self.deepstack_input_embeds[idx][:num_tokens].copy_(
                 deepstack_input_embeds[idx]
             )
-        self.deepstack_input_embeds_num_tokens = num_tokens
 
-    def _clear_deepstack_input_embeds(self, num_tokens: int) -> None:
-        if not getattr(self, "deepstack_input_embeds", None):
-            return
-        if getattr(self, "deepstack_input_embeds_num_tokens", 0) == 0:
-            return
-
-        # clear deepstack_input_embeds in buffer
-        if num_tokens > 0:
-            for idx in range(self.deepstack_num_level):
-                self.deepstack_input_embeds[idx][:num_tokens].zero_()
+    def _clear_deepstack_input_embeds(self) -> None:
+        num_tokens = getattr(self, "deepstack_input_embeds_num_tokens", 0)
+        if num_tokens:
+            for buf in self.deepstack_input_embeds:
+                buf[:num_tokens].zero_()
             self.deepstack_input_embeds_num_tokens = 0
 
     # -- SupportsEncoderCudaGraph protocol methods --
@@ -1474,6 +1474,8 @@ class CohereCompassForConditionalGeneration(
         multimodal_embeddings: MultiModalEmbeddings,
         mrope_positions: torch.LongTensor,
         num_computed_tokens: int,
+        *,
+        multimodal_ranges: Sequence[PlaceholderRange] | None = None,
     ) -> tuple[MultiModalEmbeddings, torch.Tensor, int]:
         """Update part of input mrope positions (starting with
         num_computed_tokens index). Original mrope_positions are computed
@@ -1489,6 +1491,7 @@ class CohereCompassForConditionalGeneration(
             mrope_positions: Existing mrope positions (3, N) for entire
                 sequence
             num_computed_tokens: A number of computed tokens so far.
+            multimodal_ranges: Unused. Media boundaries are inferred from input IDs.
 
         Returns:
             Tuple of (multimodal_embeddings, mrope_positions,
@@ -1530,6 +1533,10 @@ class CohereCompassForConditionalGeneration(
         # Strip position information from embeddings (last 5 channels)
         # For Cohere VL, handle potentially empty frames (from unpacking)
         for mm in multimodal_embeddings:
+            if getattr(mm, "modality", None) == "prompt_embeds":
+                # Passthrough text has no appended visual position channels.
+                mm_embeddings_out.append(mm)
+                continue
             if mm.shape[0] > 0:  # Only process non-empty frames
                 mm_embeddings_out.append(mm[:, :-5])
                 mm_embeddings_pos.append(mm[:, -5:].permute(1, 0).long())
@@ -1576,47 +1583,6 @@ class CohereCompassForConditionalGeneration(
         embeddings_tuple = tuple(multimodal_embeddings)
         return embeddings_tuple
 
-    def _compute_deepstack_embeds(
-        self,
-        inputs_embeds: torch.Tensor,
-        multimodal_embeddings: MultiModalEmbeddings,
-        is_multimodal: torch.Tensor,
-    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
-        visual_lens = [len(x) for x in multimodal_embeddings]
-        multimodal_embeddings_cat = torch.cat(multimodal_embeddings, dim=0)
-
-        (
-            multimodal_embeddings_main,
-            multimodal_embeddings_multiscale,
-        ) = torch.split(
-            multimodal_embeddings_cat,
-            [self.visual_dim, self.multiscale_dim],
-            dim=-1,
-        )
-
-        multimodal_embeddings = torch.split(
-            multimodal_embeddings_main, visual_lens, dim=0
-        )
-        multimodal_embeddings_multiscale = torch.split(
-            multimodal_embeddings_multiscale, visual_lens, dim=0
-        )
-
-        deepstack_input_embeds = inputs_embeds.new_zeros(
-            inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
-        )
-
-        deepstack_input_embeds = _merge_multimodal_embeddings(
-            inputs_embeds=deepstack_input_embeds,
-            multimodal_embeddings=multimodal_embeddings_multiscale,
-            is_multimodal=is_multimodal,
-        )
-        deepstack_input_embeds = deepstack_input_embeds.view(
-            inputs_embeds.shape[0], self.deepstack_num_level, self.visual_dim
-        )
-        deepstack_input_embeds = deepstack_input_embeds.permute(1, 0, 2)
-
-        return deepstack_input_embeds, multimodal_embeddings
-
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -1624,6 +1590,8 @@ class CohereCompassForConditionalGeneration(
         *,
         is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Reset the previous batch's scratch outside CUDA graph replay.
+        self._clear_deepstack_input_embeds()
         inputs_embeds = self._embed_text_input_ids(
             input_ids,
             self.language_model.embed_input_ids,
@@ -1704,9 +1672,6 @@ class CohereCompassForConditionalGeneration(
             # args for deepstack
             deepstack_input_embeds=deepstack_input_embeds,
         )
-
-        if inputs_embeds is not None and get_pp_group().is_first_rank:
-            self._clear_deepstack_input_embeds(inputs_embeds.size(0))
 
         return hidden_states
 

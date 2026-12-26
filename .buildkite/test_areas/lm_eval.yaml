@@ -440,7 +440,7 @@ steps:
   - vllm/models/deepseek_v41/
   - vllm/models/kimi_k3/
   - vllm/model_executor/models/qwen3_dspark.py
-  - vllm/v1/spec_decode/metrics.py
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
   - vllm/v1/worker/gpu/spec_decode/dflash/
   - vllm/v1/worker/gpu/spec_decode/dspark/
@@ -490,7 +490,7 @@ steps:
       - vllm/v1/attention/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
-      - vllm/v1/spec_decode/metrics.py
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
@@ -609,7 +609,7 @@ steps:
       - vllm/model_executor/kernels/linear/
       - vllm/third_party/flash_linear_attention/ops/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
@@ -703,7 +703,7 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
@@ -750,7 +750,7 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
@@ -797,7 +797,7 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
@@ -844,7 +844,7 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
@@ -891,7 +891,7 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
       - vllm/v1/attention/
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/core/kv_cache_utils.py
       - vllm/v1/core/kv_cache_planning.py
@@ -1753,7 +1753,7 @@ steps:
   - vllm/utils/flashinfer.py
   - vllm/v1/attention/backends/flashinfer.py
   - vllm/v1/attention/backends/gdn_attn.py
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - tests/evals/gsm8k/
   working_dir: "/vllm-workspace/"

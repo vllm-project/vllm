@@ -412,8 +412,10 @@ class CpuPlatform(Platform):
                     "size_asserts": False,
                     "nan_asserts": False,
                     "epilogue_fusion": True,
-                    "cpp.dynamic_threads": True,
                 }
+            )
+            compilation_config.inductor_compile_config.setdefault(
+                "cpp.dynamic_threads", True
             )
             compilation_config.ir_enable_torch_wrap = False
 
@@ -659,6 +661,10 @@ class CpuPlatform(Platform):
     @classmethod
     def is_pin_memory_available(cls) -> bool:
         return False
+
+    @classmethod
+    def is_uva_available(cls) -> bool:
+        return True
 
     @classmethod
     def get_punica_wrapper(cls) -> str:

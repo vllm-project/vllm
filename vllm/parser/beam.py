@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, cast
 
-from openai.types.responses import ToolChoiceFunction
+from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
 
 from vllm import envs
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -50,7 +50,7 @@ logger = init_logger(__name__)
 
 def _named_tool(request: ChatCompletionRequest | ResponsesRequest) -> str:
     choice = request.tool_choice
-    if isinstance(choice, ToolChoiceFunction):
+    if isinstance(choice, (ToolChoiceFunction, ToolChoiceCustom)):
         return choice.name
     return cast(ChatCompletionNamedToolChoiceParam, choice).function.name
 

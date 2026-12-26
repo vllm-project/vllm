@@ -124,16 +124,15 @@ def test_fused_ar_workspace_hidden_dim_spec_without_draft():
 
 
 @pytest.mark.parametrize(
-    ("backends", "explicit_mb", "max_token_num"),
+    ("backend", "explicit_mb", "max_token_num"),
     [
-        (("mnnvl", "mnnvl"), None, 1638),  # 16 MiB / (5120 x 2 bytes)
-        (("trtllm", "trtllm"), None, 102),  # trtllm: 1 MiB
-        (("mnnvl", "trtllm"), None, 102),  # the smaller of the two workspaces
-        (("trtllm", "trtllm"), 16.0, 1638),  # an explicit size wins
+        ("mnnvl", None, 1638),  # 16 MiB / (5120 x 2 bytes)
+        ("trtllm", None, 102),  # trtllm: 1 MiB
+        ("trtllm", 16.0, 1638),  # an explicit size wins
     ],
 )
 def test_fusion_pass_range_follows_the_workspace_backend(
-    monkeypatch, backends, explicit_mb, max_token_num
+    monkeypatch, backend, explicit_mb, max_token_num
 ):
     from vllm.compilation.passes.fusion import allreduce_rms_fusion as fusion
     from vllm.config import CompilationConfig, PassConfig
@@ -148,12 +147,9 @@ def test_fusion_pass_range_follows_the_workspace_backend(
     monkeypatch.setattr(fusion, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(fusion, "get_tp_group", lambda: SimpleNamespace(cpu_group=None))
     monkeypatch.setattr(fusion, "flashinfer_comm", object())
-    workspace, quant_workspace = (SimpleNamespace(backend=b) for b in backends)
+    workspace = SimpleNamespace(backend=backend)
     monkeypatch.setattr(
         fusion, "get_fi_ar_workspace", lambda **_: workspace, raising=False
-    )
-    monkeypatch.setattr(
-        fusion, "get_fi_ar_quant_workspace", lambda **_: quant_workspace, raising=False
     )
 
     def _register(self):

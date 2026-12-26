@@ -6,8 +6,8 @@ from dataclasses import dataclass, replace
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
