@@ -1657,6 +1657,36 @@ def test_bind_and_copy_replayssm_cache_by_group(monkeypatch, layout):
         assert not mixer.kv_cache
 
 
+def test_replayssm_binds_layers_by_type_across_cache_groups():
+    class Mixer(_TestReplaySSMMixer):
+        slot: int | None = None
+
+        @classmethod
+        def bind_replayssm_layers(cls, layers):
+            for i, (layer, active) in enumerate(layers):
+                layer.slot = i if active else None
+
+    class OtherMixer(Mixer):
+        pass
+
+    first, other, last = Mixer(), OtherMixer(), Mixer()
+    ctx = {"layers.10": last, "layers.3": other, "layers.2": first}
+    spec = MambaSpec(
+        block_size=16, shapes=first.get_state_shape(), dtypes=first.get_state_dtype()
+    )
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group([name], spec) for name in ctx],
+    )
+    assign_replayssm_decode_planners(config, ctx)
+    assert (first.slot, other.slot, last.slot) == (0, 0, 1)
+
+    config.kv_cache_groups = []
+    assign_replayssm_decode_planners(config, ctx)
+    assert first.slot is other.slot is last.slot is None
+
+
 def test_triton_replayssm_plans_in_first_layer_of_each_group():
     mixers = [_TestReplaySSMMixer(MambaBackendEnum.TRITON) for _ in range(3)]
     names = [f"layers.{i}.mixer" for i in range(3)]
@@ -1682,6 +1712,18 @@ def test_triton_replayssm_plans_in_first_layer_of_each_group():
     assign_replayssm_decode_planners(config, ctx)
 
     assert [m._plans_replayssm_decode for m in mixers] == [True, True, False]
+    assert mixers[2]._replayssm_cursor is None
+    for mixer in mixers[:2]:
+        cursor = mixer._replayssm_cursor
+        assert cursor is not None
+        assert cursor.data_ptr() == mixer.kv_cache[-1].data_ptr()
+
+    bind_kv_cache_to_layers(
+        {names[0]: torch.zeros((4, 1, 1, 128), dtype=torch.int8)}, ctx
+    )
+    mixers[0].kv_cache[-1][1, 0] = 7
+    cursor = mixers[0]._replayssm_cursor
+    assert cursor is not None and cursor[1].item() == 7
 
 
 def test_bind_kv_cache(default_vllm_config):

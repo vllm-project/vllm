@@ -8,17 +8,22 @@ the Triton, FlashInfer, or CPU backend based on the configured
 the backend defaults to 'cpu'.
 """
 
-import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from functools import cache
+from typing import NamedTuple
 
 import torch
 
-from vllm.config.cache import CacheConfig
+from vllm.config import VllmConfig
 from vllm.config.mamba import MambaBackendEnum, MambaConfig, MambaSSUAlgorithm
 from vllm.logger import init_logger
-from vllm.triton_utils import tl, triton
+from vllm.model_executor.layers.mamba.ops.replayssm import (
+    ReplayDecodePlan,
+    ReplaySSMWorkspace,
+    TrackerReplayState,
+)
+from vllm.model_executor.layers.mamba.ops.replayssm_plan import maybe_plan_replay_decode
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -26,119 +31,40 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 logger = init_logger(__name__)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "n_rows",
-        "num_states",
-        "state_batch_indices_stride",
-        "ring_pos_stride",
-    ],
-    do_not_specialize_on_alignment=["state_batch_indices", "seq_lens"],
-)
-def _plan_replayssm_decode_kernel(
-    ring_pos,
-    state_batch_indices,
-    seq_lens,
-    write_pos,
-    is_flush,
-    state_batch_indices_stride,
-    ring_pos_stride,
-    n_rows,
-    num_states,
-    buffer_len: tl.constexpr,
-    align_block_size: tl.constexpr,
-    pad_slot_id: tl.constexpr,
-    BLOCK: tl.constexpr,
-) -> None:
-    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = rows < n_rows
-    slots = tl.load(
-        state_batch_indices + rows * state_batch_indices_stride,
-        mask=mask,
-        other=pad_slot_id,
-    )
-    valid = mask & (slots != pad_slot_id) & (slots >= 0) & (slots < num_states)
-    # In-page trackers have page-sized strides: index in 64 bits.
-    ring_pos_rows = ring_pos + slots.to(tl.int64) * ring_pos_stride
-    pos = tl.load(ring_pos_rows, mask=valid, other=0)
-    pos = tl.minimum(pos, buffer_len - 1)
-    flush = pos == buffer_len - 1
-    if align_block_size > 0:
-        # Standard decode rows carry one token: num_computed = seq_len - 1.
-        seq_len = tl.load(seq_lens + rows, mask=valid, other=1)
-        # The first step of a block restarts that block's empty ring, and the
-        # step completing a block flushes its exact state for prefix caching.
-        pos = tl.where((seq_len - 1) % align_block_size == 0, 0, pos)
-        flush = (pos == buffer_len - 1) | (seq_len % align_block_size == 0)
-    pos = tl.where(valid, pos, 0)
-    flush = valid & flush
-    tl.store(write_pos + rows, pos, mask=mask)
-    tl.store(is_flush + rows, flush.to(tl.int8), mask=mask)
-    tl.store(ring_pos_rows, tl.where(flush, 0, pos + 1), mask=valid)
+class Mamba2ReplayBatchMetadata(NamedTuple):
+    state_batch_indices: torch.Tensor
+    cu_seqlens: torch.Tensor | None
+    verification_len: int
+    logical_window: int
+    plan: ReplayDecodePlan | None
+    workspace: ReplaySSMWorkspace | None
 
 
-def plan_replayssm_decode(
-    ring_pos: torch.Tensor,
-    state_batch_indices: torch.Tensor,
-    write_pos: torch.Tensor,
-    is_flush: torch.Tensor,
-    buffer_len: int,
-    seq_lens: torch.Tensor | None = None,
-    align_block_size: int = 0,
-    pad_slot_id: int = NULL_BLOCK_ID,
-) -> None:
-    """Plan one Triton ReplaySSM standard-decode step on the GPU.
-
-    `ring_pos[slot]` counts the tokens buffered since the slot's last
-    full-state write; it may be a strided view (the in-page ring trackers).
-    For each decode row this writes the step's
-    `write_pos`/`is_flush` (read by every layer of the cache group) and
-    advances the slot's counter, so the runner supplies no ring metadata.
-    Prefill resets the counters in the same layer.
-
-    With `align_block_size` > 0 (prefix caching, see
-    `get_replayssm_align_block_size`), the ring restarts at the first step of
-    every `align_block_size` tokens and flushes on the step completing them;
-    `seq_lens` must then hold each row's sequence length.
-    """
-    if state_batch_indices.dim() > 1:
-        state_batch_indices = state_batch_indices[:, 0]
-    n_rows = state_batch_indices.numel()
-    if n_rows == 0:
-        return
-    assert write_pos.numel() >= n_rows and is_flush.numel() >= n_rows
-    if align_block_size > 0:
-        assert seq_lens is not None and seq_lens.numel() >= n_rows
-    block = 128
-    _plan_replayssm_decode_kernel[(triton.cdiv(n_rows, block),)](
-        ring_pos,
-        state_batch_indices,
-        seq_lens if align_block_size > 0 else state_batch_indices,
-        write_pos,
-        is_flush,
-        state_batch_indices.stride(0),
-        ring_pos.stride(0),
-        n_rows,
-        ring_pos.numel(),
-        buffer_len,
-        align_block_size,
-        pad_slot_id,
-        BLOCK=block,
-    )
+class ReplaySSMSeeds(NamedTuple):
+    seed: torch.Tensor
+    refresh_buffer: torch.Tensor | None
 
 
-def get_replayssm_align_block_size(cache_config: CacheConfig, block_size: int) -> int:
-    """`plan_replayssm_decode` alignment for a Mamba group with prefix caching.
+class Mamba2ReplayDecodeContext(NamedTuple):
+    """Batch inputs and the current layer's page views."""
 
-    A prefix-cache hit may resume a request at any prefix match unit inside a
-    Mamba block, as a one-token decode in a copied block whose ring counter
-    belongs to another request. Restarting the ring on every unit makes that
-    step start from the exact cached state; with a unit that is a multiple of
-    the ring length this adds no flushes.
-    """
-    if cache_config.prefix_match_unit is None:
-        return block_size
-    return math.gcd(block_size, cache_config.prefix_match_unit)
+    batch: Mamba2ReplayBatchMetadata
+    x_cache: torch.Tensor
+    B_cache: torch.Tensor
+    dt_cache: torch.Tensor
+    # Standard decode only needs a cursor on the group's planner layer.
+    history: TrackerReplayState | torch.Tensor | None
+    state_scale: torch.Tensor | None
+    seeds: ReplaySSMSeeds | None
+
+    def tracker(self) -> TrackerReplayState:
+        assert isinstance(self.history, TrackerReplayState)
+        indices = self.batch.state_batch_indices
+        assert indices.ndim == 1 and indices.is_contiguous()
+        assert self.x_cache.size(2) == (
+            self.batch.logical_window + self.batch.verification_len
+        )
+        return self.history
 
 
 class MambaSSUBackend(ABC):
@@ -173,6 +99,45 @@ class MambaSSUBackend(ABC):
         is_blackwell: bool = False,
     ) -> None: ...
 
+    def initialize_replayssm(self, enabled: bool) -> None:
+        if enabled:
+            raise NotImplementedError(self.name)
+
+    @classmethod
+    def create_replayssm_workspace(
+        cls, spec: MambaSpec, vllm_config: VllmConfig, device: torch.device
+    ) -> ReplaySSMWorkspace | None:
+        raise NotImplementedError(cls.__name__)
+
+    def create_replayssm_seeds(
+        self, count: int, device: torch.device, previous: torch.Tensor | None
+    ) -> list[ReplaySSMSeeds] | None:
+        return None
+
+    def replay_update(
+        self,
+        state: torch.Tensor,
+        x: torch.Tensor,
+        dt: torch.Tensor,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        *,
+        dt_softplus: bool,
+        out: torch.Tensor,
+        ctx: Mamba2ReplayDecodeContext,
+    ) -> None:
+        raise NotImplementedError(self.name)
+
+
+class TritonReplayWorkspace(NamedTuple):
+    bc_pre: torch.Tensor
+
+    def for_batch(self, size: int) -> "TritonReplayWorkspace":
+        return TritonReplayWorkspace(self.bc_pre[:size])
+
 
 class TritonSSUBackend(MambaSSUBackend):
     """Triton-based SSU backend (vLLM's default)."""
@@ -184,6 +149,8 @@ class TritonSSUBackend(MambaSSUBackend):
         )
 
         self._kernel = _triton_selective_state_update
+        self._spec_kernel: Callable[..., torch.Tensor] | None = None
+        self._output_kernel: Callable[..., torch.Tensor] | None = None
 
     @property
     def name(self) -> str:
@@ -231,6 +198,127 @@ class TritonSSUBackend(MambaSSUBackend):
             cache_philox_rounds=self._mamba_config.stochastic_rounding_philox_rounds,
         )
 
+    def initialize_replayssm(self, enabled: bool) -> None:
+        if not enabled:
+            self._spec_kernel = self._output_kernel = None
+            return
+
+        from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_output_only import (  # noqa: E501
+            selective_state_update_replayssm_output_only,
+        )
+        from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (  # noqa: E501
+            selective_state_update_replayssm_spec,
+        )
+
+        self._spec_kernel = selective_state_update_replayssm_spec
+        self._output_kernel = selective_state_update_replayssm_output_only
+
+    @classmethod
+    def create_replayssm_workspace(
+        cls, spec: MambaSpec, vllm_config: VllmConfig, device: torch.device
+    ) -> TritonReplayWorkspace | None:
+        if vllm_config.use_replayssm_trackers:
+            return None
+        # B_cache is the third-to-last state in the Mamba2 page.
+        return TritonReplayWorkspace(
+            torch.empty(
+                (
+                    vllm_config.scheduler_config.max_num_seqs,
+                    spec.shapes[-3][0],
+                    vllm_config.cache_config.replayssm_buffer_len,
+                ),
+                dtype=torch.float32,
+                device=device,
+            )
+        )
+
+    def replay_update(
+        self,
+        state: torch.Tensor,
+        x: torch.Tensor,
+        dt: torch.Tensor,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        *,
+        dt_softplus: bool,
+        out: torch.Tensor,
+        ctx: Mamba2ReplayDecodeContext,
+    ) -> None:
+        batch = ctx.batch
+        if isinstance(ctx.history, TrackerReplayState):
+            tracker = ctx.tracker()
+            assert batch.cu_seqlens is not None
+            assert self._spec_kernel is not None
+            self._spec_kernel(
+                state,
+                ctx.x_cache,
+                ctx.B_cache,
+                ctx.dt_cache,
+                tracker.ring_start,
+                tracker.num_committed,
+                x,
+                dt,
+                A,
+                B,
+                C,
+                out,
+                cu_seqlens=batch.cu_seqlens,
+                max_seqlen=batch.verification_len,
+                state_batch_indices=batch.state_batch_indices,
+                D=D,
+                dt_bias=dt_bias,
+                dt_softplus=dt_softplus,
+            )
+            return
+
+        assert isinstance(batch.workspace, TritonReplayWorkspace)
+        assert self._output_kernel is not None
+        plan = batch.plan
+        assert plan is not None
+        assert batch.state_batch_indices.ndim == 2
+        maybe_plan_replay_decode(
+            plan,
+            ctx.history,
+            batch.state_batch_indices,
+            logical_window=batch.logical_window,
+        )
+        self._output_kernel(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            dt_bias,
+            dt_softplus=dt_softplus,
+            x_cache=ctx.x_cache,
+            dt_cache=ctx.dt_cache,
+            B_cache=ctx.B_cache,
+            bc_pre=batch.workspace.bc_pre,
+            write_pos=plan.write_pos,
+            is_flush=plan.is_flush,
+            max_cache_len=batch.logical_window,
+            state_batch_indices=batch.state_batch_indices,
+            out=out,
+            enable_stochastic_rounding=self._mamba_config.enable_stochastic_rounding,
+            cache_philox_rounds=self._mamba_config.stochastic_rounding_philox_rounds,
+        )
+
+
+class FlashInferReplayWorkspace(NamedTuple):
+    cb_scaled: torch.Tensor
+    cumAdt_vec: torch.Tensor
+    cb_old: torch.Tensor
+
+    def for_batch(self, size: int) -> "FlashInferReplayWorkspace":
+        return FlashInferReplayWorkspace(
+            self.cb_scaled[:size], self.cumAdt_vec[:size], self.cb_old[:size]
+        )
+
 
 class FlashInferSSUBackend(MambaSSUBackend):
     """FlashInfer-based SSU backend."""
@@ -247,6 +335,7 @@ class FlashInferSSUBackend(MambaSSUBackend):
             ) from e
         logger.info_once("Using FlashInfer Mamba SSU algorithm: %s", self._algorithm)
         self._kernel = _fi_ssu
+        self._replay_kernel: Callable[..., torch.Tensor] | None = None
 
     @property
     def _algorithm(self) -> MambaSSUAlgorithm:
@@ -304,6 +393,139 @@ class FlashInferSSUBackend(MambaSSUBackend):
             rand_seed=rand_seed,
             philox_rounds=self._mamba_config.stochastic_rounding_philox_rounds or 10,
             algorithm=self._algorithm,
+        )
+
+    def initialize_replayssm(self, enabled: bool) -> None:
+        self._replay_kernel = None
+        if enabled:
+            try:
+                from flashinfer.mamba.checkpointing_ssu import checkpointing_ssu
+            except ImportError as e:
+                raise ImportError(
+                    "FlashInfer ReplaySSM requires flashinfer-python with "
+                    "checkpointing_ssu"
+                ) from e
+            self._replay_kernel = checkpointing_ssu
+
+    @classmethod
+    def create_replayssm_workspace(
+        cls, spec: MambaSpec, vllm_config: VllmConfig, device: torch.device
+    ) -> FlashInferReplayWorkspace:
+        try:
+            from flashinfer.mamba.checkpointing_ssu import (
+                allocate_checkpointing_ssu_scratch,
+            )
+        except ImportError as e:
+            raise ImportError(
+                "FlashInfer ReplaySSM requires flashinfer-python with "
+                "allocate_checkpointing_ssu_scratch"
+            ) from e
+        return FlashInferReplayWorkspace(
+            *allocate_checkpointing_ssu_scratch(
+                batch_size=vllm_config.scheduler_config.max_num_seqs,
+                num_heads=spec.shapes[-4][0],
+                num_predicted_tokens=1 + vllm_config.num_speculative_tokens,
+                max_window=vllm_config.cache_config.replayssm_buffer_len,
+                dtype=vllm_config.model_config.dtype,
+                device=device,
+            )
+        )
+
+    def create_replayssm_seeds(
+        self, count: int, device: torch.device, previous: torch.Tensor | None
+    ) -> list[ReplaySSMSeeds] | None:
+        if (
+            self._replay_kernel is None
+            or not self._mamba_config.enable_stochastic_rounding
+        ):
+            return None
+        # Reuse the captured buffer across KV cache rebinds.
+        seeds = previous
+        if seeds is None or seeds.numel() != count or seeds.device != device:
+            seeds = torch.zeros(count, dtype=torch.int64, device=device)
+        return [
+            ReplaySSMSeeds(seeds[i : i + 1], seeds if i == 0 else None)
+            for i in range(count)
+        ]
+
+    def _replay_seed(
+        self, binding: ReplaySSMSeeds | None, device: torch.device
+    ) -> torch.Tensor | None:
+        if not self._mamba_config.enable_stochastic_rounding:
+            return None
+        if binding is None:
+            return torch.randint(0, 2**32, (1,), device=device, dtype=torch.int64)
+        if binding.refresh_buffer is not None:
+            binding.refresh_buffer.random_(0, 2**32)
+        return binding.seed
+
+    def replay_update(
+        self,
+        state: torch.Tensor,
+        x: torch.Tensor,
+        dt: torch.Tensor,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        *,
+        dt_softplus: bool,
+        out: torch.Tensor,
+        ctx: Mamba2ReplayDecodeContext,
+    ) -> None:
+        if self._replay_kernel is None:
+            raise RuntimeError("FlashInfer ReplaySSM has not been initialized.")
+        tracker = ctx.tracker()
+        batch = ctx.batch
+        scratch = batch.workspace
+        assert isinstance(scratch, FlashInferReplayWorkspace)
+        cu_seqlens = batch.cu_seqlens
+        rows = batch.state_batch_indices.size(0)
+        length = batch.verification_len
+        if x.ndim == 3:
+            if cu_seqlens is not None and x.size(0) == rows * length:
+                x = x.view(rows, length, *x.shape[1:])
+                dt = dt.view(rows, length, *dt.shape[1:])
+                B = B.view(rows, length, *B.shape[1:])
+                C = C.view(rows, length, *C.shape[1:])
+                out = out.view(rows, length, *out.shape[1:])
+                cu_seqlens = None
+            else:
+                dim = 0 if cu_seqlens is not None else 1
+                x = x.unsqueeze(dim)
+                dt = dt.unsqueeze(dim)
+                B = B.unsqueeze(dim)
+                C = C.unsqueeze(dim)
+                out = out.unsqueeze(dim)
+
+        self._replay_kernel(
+            state,
+            ctx.x_cache,
+            ctx.B_cache,
+            ctx.dt_cache,
+            tracker.ring_start,
+            tracker.num_committed,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            out,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            state_batch_indices=batch.state_batch_indices,
+            pad_slot_id=NULL_BLOCK_ID,
+            rand_seed=self._replay_seed(ctx.seeds, state.device),
+            philox_rounds=self._mamba_config.stochastic_rounding_philox_rounds or 10,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=length if cu_seqlens is not None else None,
+            enable_pdl=False,
+            cb_scaled=scratch.cb_scaled,
+            cumAdt_vec=scratch.cumAdt_vec,
+            cb_old=scratch.cb_old,
+            state_scale=ctx.state_scale,
         )
 
 
@@ -381,9 +603,6 @@ _BACKEND_REGISTRY: dict[MambaBackendEnum, type[MambaSSUBackend]] = {
 _mamba_ssu_backend: MambaSSUBackend | None = None
 
 
-_flashinfer_replayssm_kernel: Callable[..., torch.Tensor] | None = None
-
-
 @cache
 def flashinfer_replayssm_autotune_supported() -> bool:
     """Return True when FlashInfer exposes ReplaySSM autotuning."""
@@ -396,112 +615,10 @@ def flashinfer_replayssm_autotune_supported() -> bool:
     return True
 
 
-def selective_state_update_replayssm_flashinfer(
-    state: torch.Tensor,
-    x: torch.Tensor,
-    dt: torch.Tensor,
-    A: torch.Tensor,
-    B: torch.Tensor,
-    C: torch.Tensor,
-    out: torch.Tensor,
-    x_cache: torch.Tensor,
-    B_cache: torch.Tensor,
-    dt_cache: torch.Tensor,
-    ring_start: torch.Tensor,
-    prev_num_accepted_tokens: torch.Tensor,
-    D: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    dt_softplus: bool = False,
-    state_batch_indices: torch.Tensor | None = None,
-    null_block_id: int = NULL_BLOCK_ID,
-    scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-    enable_stochastic_rounding: bool = False,
-    stochastic_rounding_philox_rounds: int = 0,
-    rand_seed: torch.Tensor | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: int | None = None,
-    enable_pdl: bool = False,
-    state_scale: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Run FlashInfer checkpointing SSU with model-owned tracker metadata.
-
-    With stochastic rounding, `rand_seed` is a one-element int64 CUDA tensor
-    refreshed by the caller each step; without one, a seed is drawn here.
-    """
-    if _flashinfer_replayssm_kernel is None:
-        raise RuntimeError(
-            "FlashInfer ReplaySSM has not been initialized. "
-            "Call initialize_mamba_ssu_backend() with use_replayssm=True."
-        )
-
-    if x.dim() == 3:
-        dim = 0 if cu_seqlens is not None else 1
-        x = x.unsqueeze(dim)
-        dt = dt.unsqueeze(dim)
-        B = B.unsqueeze(dim)
-        C = C.unsqueeze(dim)
-        out = out.unsqueeze(dim)
-
-    indices = state_batch_indices
-    if indices is not None and indices.dim() > 1:
-        indices = indices[:, 0]
-
-    cb_scaled = cumAdt_vec = cb_old = None
-    if scratch is not None:
-        cb_scaled, cumAdt_vec, cb_old = scratch
-
-    if not enable_stochastic_rounding:
-        rand_seed = None
-    elif rand_seed is None:
-        rand_seed = torch.randint(
-            0, 2**32, (1,), device=state.device, dtype=torch.int64
-        )
-    return _flashinfer_replayssm_kernel(
-        state,
-        x_cache,
-        B_cache,
-        dt_cache,
-        ring_start,
-        prev_num_accepted_tokens,
-        x,
-        dt,
-        A,
-        B,
-        C,
-        out,
-        D=D,
-        dt_bias=dt_bias,
-        dt_softplus=dt_softplus,
-        state_batch_indices=indices,
-        pad_slot_id=null_block_id,
-        rand_seed=rand_seed,
-        philox_rounds=stochastic_rounding_philox_rounds or 10,
-        cu_seqlens=cu_seqlens,
-        max_seqlen=max_seqlen,
-        enable_pdl=enable_pdl,
-        cb_scaled=cb_scaled,
-        cumAdt_vec=cumAdt_vec,
-        cb_old=cb_old,
-        state_scale=state_scale,
-    )
-
-
-def initialize_mamba_ssu_backend(
-    mamba_config: MambaConfig,
-    kv_cache_config: KVCacheConfig,
-    *,
-    use_replayssm: bool = False,
-) -> None:
-    """Initialize the Mamba SSU backend and optional FlashInfer ReplaySSM."""
-    if not any(
-        isinstance(spec, MambaSpec)
-        and spec.mamba_type == MambaAttentionBackendEnum.MAMBA2
-        for g in kv_cache_config.kv_cache_groups
-        for spec in g.kv_cache_specs.values()
-    ):
-        return
-
-    global _flashinfer_replayssm_kernel, _mamba_ssu_backend
+def resolve_mamba_ssu_backend(
+    mamba_config: MambaConfig, *, use_replayssm: bool
+) -> type[MambaSSUBackend]:
+    """Resolve the backend before the runner has initialized the instance."""
     backend = mamba_config.backend
 
     if backend == MambaBackendEnum.TRITON:
@@ -525,22 +642,34 @@ def initialize_mamba_ssu_backend(
     ):
         raise ValueError(f"ReplaySSM does not support mamba backend {backend.value!r}")
 
-    backend_cls = _BACKEND_REGISTRY[backend]
-    if not isinstance(_mamba_ssu_backend, backend_cls):
-        _mamba_ssu_backend = backend_cls(mamba_config)
-        logger.info("Using %s Mamba SSU backend.", _mamba_ssu_backend.name)
+    return _BACKEND_REGISTRY[backend]
 
-    _flashinfer_replayssm_kernel = None
-    if use_replayssm and backend == MambaBackendEnum.FLASHINFER:
-        try:
-            from flashinfer.mamba.checkpointing_ssu import checkpointing_ssu
-        except ImportError as e:
-            raise ImportError(
-                "FlashInfer ReplaySSM requires a compatible flashinfer-python package"
-            ) from e
-        _flashinfer_replayssm_kernel = checkpointing_ssu
+
+def initialize_mamba_ssu_backend(
+    mamba_config: MambaConfig,
+    kv_cache_config: KVCacheConfig,
+    *,
+    use_replayssm: bool = False,
+) -> None:
+    """Initialize the Mamba SSU backend and optional ReplaySSM kernels."""
+    if not any(
+        isinstance(spec, MambaSpec)
+        and spec.mamba_type == MambaAttentionBackendEnum.MAMBA2
+        for g in kv_cache_config.kv_cache_groups
+        for spec in g.kv_cache_specs.values()
+    ):
+        return
+
+    global _mamba_ssu_backend
+    backend_cls = resolve_mamba_ssu_backend(mamba_config, use_replayssm=use_replayssm)
+    backend = _mamba_ssu_backend
+    if not isinstance(backend, backend_cls) or backend._mamba_config != mamba_config:
+        backend = backend_cls(mamba_config)
+        logger.info("Using %s Mamba SSU backend.", backend.name)
+    backend.initialize_replayssm(use_replayssm)
+    _mamba_ssu_backend = backend
     if use_replayssm:
-        logger.info("Using %s ReplaySSM backend.", backend.value)
+        logger.info("Using %s ReplaySSM backend.", backend.name)
 
 
 def get_mamba_ssu_backend() -> MambaSSUBackend:

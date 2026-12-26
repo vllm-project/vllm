@@ -9,6 +9,7 @@ import torch
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.mamba.ops.replayssm import TrackerReplayState
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
@@ -38,6 +39,7 @@ class MambaBase(AttentionLayerBase):
     # in the shape specified by `self.get_state_shape`.
     kv_cache: tuple[torch.Tensor, ...]
     supports_dcp: bool = False
+    _plans_replayssm_decode: bool = True
     use_replayssm: bool = False
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
@@ -64,6 +66,24 @@ class MambaBase(AttentionLayerBase):
     @property
     def _replayssm_prev_num_accepted(self) -> torch.Tensor:
         return self.kv_cache[-1][:, 1]
+
+    @property
+    def _replayssm_cursor(self) -> torch.Tensor | None:
+        return self._replayssm_ring_start if self._plans_replayssm_decode else None
+
+    @property
+    def _replayssm_tracker(self) -> TrackerReplayState:
+        return TrackerReplayState(
+            self._replayssm_ring_start, self._replayssm_prev_num_accepted
+        )
+
+    @classmethod
+    def bind_replayssm_layers(cls, layers: Sequence[tuple[Self, bool]]) -> None:
+        """Bind resources across cache groups for this layer type.
+
+        Each pair is (layer, active). Active layers are in execution order.
+        Inactive layers are included to release or reuse previous bindings.
+        """
 
     # Layers that support ReplaySSM trackers implement the two hooks below;
     # the runner's tracker code stays independent of the layer type.

@@ -11,7 +11,18 @@ runner used to compute on the CPU from each request's admission length.
 import pytest
 import torch
 
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import plan_replayssm_decode
+from vllm.config.mamba import MambaConfig
+from vllm.model_executor.layers.mamba.ops.replayssm import ReplayDecodePlan
+from vllm.model_executor.layers.mamba.ops.replayssm_plan import (
+    maybe_plan_replay_decode,
+    plan_replayssm_decode,
+)
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+    Mamba2ReplayBatchMetadata,
+    Mamba2ReplayDecodeContext,
+    TritonReplayWorkspace,
+    TritonSSUBackend,
+)
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -146,3 +157,86 @@ def test_single_token_prompt_tail_appends_after_chunk_reset():
     planner.reset([2])  # earlier prompt chunk
     assert planner.step([2], [100]) == ([0], [0])
     assert planner.step([2], [101]) == ([1], [0])
+
+
+@pytest.mark.parametrize("two_dimensional", [False, True], ids=["gdn", "mamba2"])
+def test_shared_plan_graph_replay(two_dimensional):
+    planner = _Planner(16)
+    planner.ring_pos[1] = 7
+    planner.ring_pos[2] = 15
+    plan = ReplayDecodePlan(planner.write_pos[:3], planner.is_flush[:3], None, 0)
+    table = torch.tensor(
+        [[1, 3], [NULL_BLOCK_ID, 3], [3, 3]], device=DEVICE, dtype=torch.int32
+    )
+    # Only decode rows participate. GDN passes the strided live slot column.
+    indices = table[:2] if two_dimensional else table[:2, 0]
+
+    def step():
+        for cursor in (planner.ring_pos, None):
+            maybe_plan_replay_decode(plan, cursor, indices, logical_window=16)
+
+    step()
+    assert plan.write_pos.tolist() == [7, 0, -1]
+    assert planner.ring_pos[:4].tolist() == [0, 8, 15, 0]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    table[0, 0] = 2
+    graph.replay()
+    assert plan.write_pos.tolist() == [15, 0, -1]
+    assert plan.is_flush.tolist() == [1, 0, -1]
+    assert planner.ring_pos[:4].tolist() == [0, 8, 0, 0]
+    table[0, 0] = 1
+    graph.replay()
+    assert plan.write_pos.tolist() == [8, 0, -1]
+    assert plan.is_flush.tolist() == [0, 0, -1]
+    assert planner.ring_pos[:4].tolist() == [0, 9, 0, 0]
+
+
+def test_backend_advances_only_the_group_planner_cursor():
+    backend = TritonSSUBackend(MambaConfig())
+    backend.initialize_replayssm(True)
+    slots = torch.tensor([[2], [NULL_BLOCK_ID]], device=DEVICE, dtype=torch.int32)
+    plan = ReplayDecodePlan(
+        torch.empty(2, device=DEVICE, dtype=torch.int32),
+        torch.empty(2, device=DEVICE, dtype=torch.int8),
+        None,
+        0,
+    )
+    workspace = TritonReplayWorkspace(torch.empty(2, 1, 16, device=DEVICE))
+    batch = Mamba2ReplayBatchMetadata(slots, None, 1, 16, plan, workspace)
+    x = torch.ones(2, 1, 64, device=DEVICE)
+    dt = x[..., :1].expand_as(x)
+    A = torch.zeros(1, 1, 1, device=DEVICE).expand(1, 64, 64)
+    for planner in (True, False):
+        cursor = torch.tensor(
+            [3, 4, 7 if planner else 0], dtype=torch.int32, device=DEVICE
+        )
+        ctx = Mamba2ReplayDecodeContext(
+            batch,
+            torch.zeros(3, 1, 16, 64, device=DEVICE),
+            torch.zeros(3, 1, 16, 64, device=DEVICE),
+            torch.zeros(3, 1, 16, device=DEVICE),
+            cursor if planner else None,
+            state_scale=None,
+            seeds=None,
+        )
+        out = torch.zeros_like(x)
+        backend.replay_update(
+            torch.zeros(3, 1, 64, 64, device=DEVICE),
+            x,
+            dt,
+            A,
+            x,
+            x,
+            None,
+            None,
+            dt_softplus=False,
+            out=out,
+            ctx=ctx,
+        )
+        assert cursor.tolist() == [3, 4, 8 if planner else 0]
+        assert plan.write_pos.tolist() == [7, 0]
+        assert plan.is_flush.tolist() == [0, 0]
+        assert torch.equal(ctx.x_cache[2, :, 7], x[0])
+        assert torch.all(out[0] == 64)
