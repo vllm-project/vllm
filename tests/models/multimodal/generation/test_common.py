@@ -606,6 +606,24 @@ VLM_TEST_SETTINGS = {
         auto_cls=AutoModelForImageTextToText,
         hf_output_post_proc=model_utils.idefics3_trunc_hf_output,
     ),
+    # 27 patches per side. Wrong vision position ids still give fluent text, so
+    # greedy tokens must match HF exactly (top-1 in float32).
+    "idefics3-exact": VLMTestInfo(
+        models=["HuggingFaceTB/SmolVLM-Instruct"],
+        test_type=VLMTestType.IMAGE,
+        prompt_formatter=lambda img_prompt: (
+            f"<|im_start|>User:{img_prompt}<end_of_utterance>\nAssistant:"
+        ),
+        img_idx_to_prompt=lambda idx: "<image>",
+        max_model_len=8192,
+        max_num_seqs=2,
+        auto_cls=AutoModelForImageTextToText,
+        hf_output_post_proc=model_utils.idefics3_trunc_hf_output,
+        max_tokens=32,
+        num_logprobs=1,
+        dtype="float32",
+        image_size_factors=[(1.0,)],
+    ),
     "intern_vl": VLMTestInfo(
         models=[
             "OpenGVLab/InternVL2-1B",
