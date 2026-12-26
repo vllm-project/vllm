@@ -1019,7 +1019,7 @@ def context_attention_fwd(
 
     num_unroll_cache = 4
     # Unroll 4 spills above head size 128 on gfx942; it only repays that past 2 GiB.
-    if sliding_window > 0 and Lk_padded > 128 and current_platform.is_rocm():
+    if Lk_padded > 128 and current_platform.is_rocm():
         from vllm.platforms.rocm import get_cdna_version
 
         within_2gb = v_cache.untyped_storage().size() <= 2**31 - 1
