@@ -613,3 +613,16 @@ If you observe that GPU utilization is lower than expected, CPU contention may b
 vLLM supports multiple attention backends optimized for different hardware and use cases. The backend is automatically selected based on your GPU architecture, model type, and configuration, but you can also manually specify one for optimal performance.
 
 For detailed information on available backends, their feature support, and how to configure them, see the [Attention Backend Feature Support](../design/attention_backends.md) documentation.
+
+### Coalescing identical chunked prefills
+
+When prefix caching is enabled, `--prefill-coalescing-max-steps` allows an FCFS
+scheduler to give a matching prompt time to finish building locally reusable KV.
+The scheduler defers a request only while a matching prefill is making progress
+and there is enough free KV capacity for the in-flight prefills and the waiting
+prompt, without counting on a future cache hit. Each deferred request reserves
+an admission slot, so later waiting requests can use the remaining slots. The
+step limit applies to coalescing deferral. Ordinary token and KV limits still
+apply to admission. The policy applies to local KV and is disabled when a KV
+connector is configured. A value of zero disables coalescing. Higher values
+can reduce repeated prefill work at the cost of holding slots longer.
