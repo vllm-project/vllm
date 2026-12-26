@@ -2146,7 +2146,7 @@ def ug_epilogue(c, part0, idx, first, count):
 # past the one computing. ``weights942.codes_tile_rounds`` stores the w13
 # codes in rounds of UG_ROUND_942 blocks, so the two must change together.
 UG_ROUND_942 = 8
-UG_AHEAD_942 = 2
+UG_AHEAD_942 = 3
 # TP8 (`gemv_fp4_pair_fast`): the rounds whose loads are in flight past the
 # one computing: the folded path's (20 VGPRs of loads a round), and the exact
 # path's (32 a round). The exact path takes the rare row halves the fold
