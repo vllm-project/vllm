@@ -209,7 +209,14 @@ _DLManagedTensor._fields_ = [
 _PyCapsule_New = ctypes.PYFUNCTYPE(
     ctypes.py_object, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p
 )(("PyCapsule_New", ctypes.pythonapi))
-_malloc = ctypes.CDLL(None).malloc
+if sys.platform == "win32":
+    # CDLL(None) opens the main program handle so libc symbols resolve; that
+    # is POSIX-only. On Windows the UCRT is the process-wide C runtime
+    # that CPython, PyTorch and MSVC-built extensions all link against.
+    _libc = ctypes.CDLL("ucrtbase")
+else:
+    _libc = ctypes.CDLL(None)
+_malloc = _libc.malloc
 _malloc.restype = ctypes.c_void_p
 _malloc.argtypes = [ctypes.c_size_t]
 
