@@ -253,10 +253,16 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 self.draft_tokens[:num_reqs].fill_(-1)
             return self.draft_tokens[:num_reqs]
 
-        if self.pcp_manager is not None and not dummy_run:
-            self.block_tables.gather_block_tables(
-                input_batch.idx_mapping, num_reqs_padded=num_reqs
-            )
+        if self.pcp_manager is not None and not skip_attn_for_dummy_run:
+            # The later steps are replicated and read the global block tables. The
+            # target ran on its rank-local ones, so these still hold an older step,
+            # maybe with blocks that are no longer mapped.
+            if dummy_run:
+                self.block_tables.get_dummy_block_tables(num_reqs)
+            else:
+                self.block_tables.gather_block_tables(
+                    input_batch.idx_mapping, num_reqs_padded=num_reqs
+                )
 
         self._run_multi_step_decode(
             input_batch,

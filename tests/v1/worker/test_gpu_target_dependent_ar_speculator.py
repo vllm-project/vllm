@@ -872,3 +872,46 @@ def test_captured_draft_update_reads_reduced_max_model_len():
     graph.replay()
     assert input_buffers.positions.tolist() == [6, 7]
     assert input_buffers.seq_lens.tolist() == [7, 8]
+
+
+@pytest.mark.parametrize("dummy_run", [True, False])
+def test_pcp_draft_steps_do_not_read_an_older_batch(monkeypatch, dummy_run):
+    """The replicated draft steps read the global block tables, which the
+    target's rank-local ones do not refresh."""
+    batch = InputBatch.make_dummy(2, 8, InputBuffers(4, 8, torch.device("cpu")))
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=64), parallel_config=None
+    )
+    speculator.hidden_states = torch.zeros(8, 3)
+    speculator.draft_tokens = torch.zeros(4, 3)
+    speculator.last_token_indices = torch.zeros(4, dtype=torch.int64)
+    speculator.current_draft_step = torch.zeros((), dtype=torch.int32)
+    speculator.input_buffers = InputBuffers(4, 8, torch.device("cpu"))
+    speculator.max_num_reqs = 4
+    speculator.prefill_cudagraph_manager = None
+    speculator.dp_size, speculator.dp_rank = 1, 0
+    speculator.pcp_manager = Mock(draft_prefill_batch=None)
+    speculator.block_tables = Mock()
+    for name in (
+        "_copy_request_inputs",
+        "_prepare_eplb_forward",
+        "_build_drafter_attn_metadata",
+        "_prefill",
+        "_run_multi_step_decode",
+    ):
+        setattr(speculator, name, Mock(return_value=({}, {})))
+    monkeypatch.setattr(spec_module, "prepare_prefill_inputs", Mock())
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 8, 2)
+    monkeypatch.setattr(
+        spec_module, "dispatch_cg_and_sync_dp", lambda *_, **__: (desc, None)
+    )
+
+    speculator.propose(
+        batch, {}, {}, torch.zeros(8, 3), *([None] * 7), dummy_run=dummy_run
+    )
+
+    tables = speculator.block_tables
+    assert tables.get_dummy_block_tables.called is dummy_run
+    assert tables.gather_block_tables.called is not dummy_run
