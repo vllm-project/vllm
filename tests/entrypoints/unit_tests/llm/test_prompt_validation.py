@@ -18,6 +18,18 @@ def test_empty_prompt(vllm_runner):
         runner.llm.generate([""])
 
 
+def test_invalid_top_k_in_generation_config(vllm_runner):
+    with (
+        vllm_runner(
+            "vllm/tiny-random-LlamaForCausalLM",
+            enforce_eager=True,
+            override_generation_config={"top_k": "bad"},
+        ) as runner,
+        pytest.raises(VLLMValidationError, match="top_k must be an integer"),
+    ):
+        runner.llm.generate("Hello")
+
+
 def test_out_of_vocab_token(vllm_runner):
     with (
         vllm_runner("openai-community/gpt2", enforce_eager=True) as runner,
