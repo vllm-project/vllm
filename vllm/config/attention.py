@@ -226,7 +226,7 @@ class AttentionConfig:
     When False (default), pure prefill batches use forward_mha when implemented.
     Set to True to always use the MQA path."""
 
-    sparse_mla_prefill_workspace_factor: int | None = Field(default=None, ge=2)
+    sparse_mla_prefill_workspace_factor: int | None = Field(default=None, ge=1)
     """Sparse MLA prefill workspace size, in multiples of `max_model_len`.
     FlashMLA sparse gathers a prefill step's context KV into this workspace and
     runs attention in more chunks when the step holds more. The sparse indexer's

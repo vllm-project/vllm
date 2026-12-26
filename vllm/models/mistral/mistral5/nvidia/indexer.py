@@ -652,6 +652,10 @@ class Mistral5Indexer(nn.Module):
             topk_indices_buffer,
             skip_k_cache_insert=self.use_fused_fp8,
             skip_topk_buffer_clear=self.use_fused_fp8,
+            # The Mistral 5 cache is a strided block-flat section of the
+            # packed hybrid KV cache. ROCm's default rule picks SHUFFLE, which
+            # its writer and readers do not match, so set NORMAL here.
+            cache_layout="NORMAL" if current_platform.is_rocm() else None,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
