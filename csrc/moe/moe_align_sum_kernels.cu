@@ -1,4 +1,5 @@
 #include <array>
+#include <type_traits>
 #include <cub/cub.cuh>
 
 #include <cuda_runtime.h>
@@ -414,7 +415,8 @@ __device__ __forceinline__ bool moe_sum_pad_aware_skip(
   return false;
 }
 
-template <typename scalar_t, typename idx_t, int TOPK, bool PAD_AWARE>
+template <typename scalar_t, typename idx_t, int TOPK, bool PAD_AWARE,
+          bool TILED>
 __global__ void moe_sum_vec_kernel(
     scalar_t* __restrict__ out,          // [num_tokens, d], contiguous
     const scalar_t* __restrict__ input,  // [num_tokens, topk, d], d contiguous
@@ -422,14 +424,14 @@ __global__ void moe_sum_vec_kernel(
     const int64_t stride_topk, const idx_t* __restrict__ topk_ids,
     const int32_t* __restrict__ expert_map, const int64_t stride_tk_token,
     const int64_t stride_tk_k) {
-  using vec_t = vllm::vec_n_t<scalar_t, MOE_SUM_VEC<scalar_t>>;  // 16-byte pack
-  constexpr int VEC = MOE_SUM_VEC<scalar_t>;
+  constexpr int VEC = TILED ? 2 : MOE_SUM_VEC<scalar_t>;
+  using vec_t = vllm::vec_n_t<scalar_t, VEC>;
   const int64_t n_vec = d / VEC;
-  const int64_t total = num_tokens * n_vec;
+  const int64_t total = TILED ? n_vec : num_tokens * n_vec;
   for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
        i += (int64_t)gridDim.x * blockDim.x) {
-    const int64_t token = i / n_vec;
-    const int64_t v = i % n_vec;
+    const int64_t token = TILED ? blockIdx.y : i / n_vec;
+    const int64_t v = TILED ? i : i % n_vec;
     const scalar_t* in_tok = input + token * stride_token + v * VEC;
     const idx_t* tk_tok = nullptr;
     if constexpr (PAD_AWARE) {
@@ -461,7 +463,7 @@ __global__ void moe_sum_vec_kernel(
 
 // Runtime-topk variant of the above, for topk values outside the templated
 // set.
-template <typename scalar_t, typename idx_t, bool PAD_AWARE>
+template <typename scalar_t, typename idx_t, bool PAD_AWARE, bool TILED>
 __global__ void moe_sum_vec_dynamic_kernel(
     scalar_t* __restrict__ out,          // [num_tokens, d], contiguous
     const scalar_t* __restrict__ input,  // [num_tokens, topk, d], d contiguous
@@ -469,14 +471,14 @@ __global__ void moe_sum_vec_dynamic_kernel(
     const int64_t stride_token, const int64_t stride_topk,
     const idx_t* __restrict__ topk_ids, const int32_t* __restrict__ expert_map,
     const int64_t stride_tk_token, const int64_t stride_tk_k) {
-  using vec_t = vllm::vec_n_t<scalar_t, MOE_SUM_VEC<scalar_t>>;
-  constexpr int VEC = MOE_SUM_VEC<scalar_t>;
+  constexpr int VEC = TILED ? 2 : MOE_SUM_VEC<scalar_t>;
+  using vec_t = vllm::vec_n_t<scalar_t, VEC>;
   const int64_t n_vec = d / VEC;
-  const int64_t total = num_tokens * n_vec;
+  const int64_t total = TILED ? n_vec : num_tokens * n_vec;
   for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
        i += (int64_t)gridDim.x * blockDim.x) {
-    const int64_t token = i / n_vec;
-    const int64_t v = i % n_vec;
+    const int64_t token = TILED ? blockIdx.y : i / n_vec;
+    const int64_t v = TILED ? i : i % n_vec;
     const scalar_t* in_tok = input + token * stride_token + v * VEC;
     const idx_t* tk_tok = nullptr;
     if constexpr (PAD_AWARE) {
@@ -785,6 +787,71 @@ void batched_moe_align_block_size(int64_t max_tokens_per_batch,
       reinterpret_cast<int32_t*>(num_tokens_post_pad.mutable_data_ptr()));
 }
 
+// Spread small reductions over more CTAs and use grid.y for the token.
+// Keep the flat, 16-byte path when the output is large enough to fill the GPU.
+template <typename scalar_t, typename idx_t, bool PAD_AWARE>
+static void launch_moe_sum_vec(scalar_t* out, const scalar_t* input,
+                               int64_t num_tokens, int d, int topk,
+                               int64_t stride_token, int64_t stride_topk,
+                               const idx_t* topk_ids, const int32_t* expert_map,
+                               int64_t stride_tk_token, int64_t stride_tk_k,
+                               cudaStream_t stream) {
+  constexpr int block = 256;
+  auto launch = [&](auto tiled) {
+    constexpr bool TILED = decltype(tiled)::value;
+    constexpr int VEC = TILED ? 2 : vllm::moe::MOE_SUM_VEC<scalar_t>;
+    const int64_t n_vec = d / VEC;
+    const dim3 grid =
+        TILED ? dim3((n_vec + block - 1) / block, num_tokens)
+              : dim3(std::min<int64_t>((num_tokens * n_vec + block - 1) / block,
+                                       65535));
+    auto fixed = [&](auto k) {
+      vllm::moe::moe_sum_vec_kernel<scalar_t, idx_t, decltype(k)::value,
+                                    PAD_AWARE, TILED>
+          <<<grid, block, 0, stream>>>(out, input, num_tokens, d, stride_token,
+                                       stride_topk, topk_ids, expert_map,
+                                       stride_tk_token, stride_tk_k);
+    };
+    if constexpr (!TILED) {
+      if (topk == 1) return fixed(std::integral_constant<int, 1>{});
+      if (topk == 2) return fixed(std::integral_constant<int, 2>{});
+      if (topk == 4) return fixed(std::integral_constant<int, 4>{});
+    }
+    if constexpr (TILED && PAD_AWARE) {
+      if (topk == 16) return fixed(std::integral_constant<int, 16>{});
+    }
+    switch (topk) {
+      case 6:
+        return fixed(std::integral_constant<int, 6>{});
+      case 8:
+        return fixed(std::integral_constant<int, 8>{});
+      case 9:
+        return fixed(std::integral_constant<int, 9>{});
+      default:
+        vllm::moe::moe_sum_vec_dynamic_kernel<scalar_t, idx_t, PAD_AWARE, TILED>
+            <<<grid, block, 0, stream>>>(
+                out, input, num_tokens, d, topk, stride_token, stride_topk,
+                topk_ids, expert_map, stride_tk_token, stride_tk_k);
+    }
+  };
+#ifndef USE_ROCM
+  if constexpr (sizeof(scalar_t) == 2) {
+    // At most 32 tokens here, well below the grid.y limit.
+    // A masked runtime-K loop repeats the slot check per narrow vector.
+    // Tile only fixed-K masked kernels. Other masked reductions stay flat.
+    const bool split = PAD_AWARE
+                           ? (topk == 6 || topk == 8 || topk == 9 || topk == 16)
+                           : (topk >= 6 && topk <= 16);
+    // Keep IDs-only reductions flat, including fully masked rows.
+    if (split && (!PAD_AWARE || expert_map != nullptr) && d >= 2048 &&
+        d <= 8192 && num_tokens * d <= 65536) {
+      return launch(std::true_type{});
+    }
+  }
+#endif
+  launch(std::false_type{});
+}
+
 void moe_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidden_size]
              torch::stable::Tensor& output,  // [num_tokens, hidden_size]
              std::optional<torch::stable::Tensor> topk_ids,
@@ -824,12 +891,6 @@ void moe_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidden_size]
           reinterpret_cast<const int32_t*>(expert_map->const_data_ptr());
     }
 
-#define LAUNCH_MOE_SUM_PAD_AWARE_VEC(TOPK)                                     \
-  vllm::moe::moe_sum_vec_kernel<scalar_t, idx_t, TOPK, true>                   \
-      <<<grid, dim3(block), 0, stream>>>(                                      \
-          out_ptr, in_ptr, num_tokens, hidden_size, stride_token, stride_topk, \
-          topk_ids_ptr, expert_map_ptr, stride_tk_token, stride_tk_k)
-
     VLLM_STABLE_DISPATCH_FLOATING_TYPES(
         input.scalar_type(), "moe_sum_pad_aware", [&] {
           constexpr int VEC = vllm::moe::MOE_SUM_VEC<scalar_t>;
@@ -850,39 +911,10 @@ void moe_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidden_size]
                 auto* topk_ids_ptr =
                     reinterpret_cast<const idx_t*>(tk.const_data_ptr());
                 if (can_vec) {
-                  const int64_t n_vec = hidden_size / VEC;
-                  const int64_t total = num_tokens * n_vec;
-                  const int block = 256;
-                  const dim3 grid(
-                      std::min<int64_t>((total + block - 1) / block, 65535));
-                  switch (topk) {
-                    case 1:
-                      LAUNCH_MOE_SUM_PAD_AWARE_VEC(1);
-                      break;
-                    case 2:
-                      LAUNCH_MOE_SUM_PAD_AWARE_VEC(2);
-                      break;
-                    case 4:
-                      LAUNCH_MOE_SUM_PAD_AWARE_VEC(4);
-                      break;
-                    case 6:
-                      LAUNCH_MOE_SUM_PAD_AWARE_VEC(6);
-                      break;
-                    case 8:
-                      LAUNCH_MOE_SUM_PAD_AWARE_VEC(8);
-                      break;
-                    case 9:
-                      LAUNCH_MOE_SUM_PAD_AWARE_VEC(9);
-                      break;
-                    default:
-                      vllm::moe::moe_sum_vec_dynamic_kernel<scalar_t, idx_t,
-                                                            true>
-                          <<<grid, dim3(block), 0, stream>>>(
-                              out_ptr, in_ptr, num_tokens, hidden_size, topk,
-                              stride_token, stride_topk, topk_ids_ptr,
-                              expert_map_ptr, stride_tk_token, stride_tk_k);
-                      break;
-                  }
+                  launch_moe_sum_vec<scalar_t, idx_t, true>(
+                      out_ptr, in_ptr, num_tokens, hidden_size, topk,
+                      stride_token, stride_topk, topk_ids_ptr, expert_map_ptr,
+                      stride_tk_token, stride_tk_k, stream);
                 } else {
                   dim3 grid(num_tokens);
                   dim3 block(std::min(hidden_size, 1024));
@@ -894,15 +926,8 @@ void moe_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidden_size]
                 }
               });
         });
-#undef LAUNCH_MOE_SUM_PAD_AWARE_VEC
     return;
   }
-
-#define LAUNCH_MOE_SUM_VEC(TOPK)                                      \
-  vllm::moe::moe_sum_vec_kernel<scalar_t, int32_t, TOPK, false>       \
-      <<<grid, dim3(block), 0, stream>>>(out_ptr, in_ptr, num_tokens, \
-                                         hidden_size, stride_token,   \
-                                         stride_topk, nullptr, nullptr, 0, 0)
 
   VLLM_STABLE_DISPATCH_FLOATING_TYPES(input.scalar_type(), "moe_sum", [&] {
     constexpr int VEC = vllm::moe::MOE_SUM_VEC<scalar_t>;
@@ -918,36 +943,9 @@ void moe_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidden_size]
                          (reinterpret_cast<uintptr_t>(in_ptr) % WIDTH == 0) &&
                          (reinterpret_cast<uintptr_t>(out_ptr) % WIDTH == 0);
     if (can_vec) {
-      const int64_t n_vec = hidden_size / VEC;
-      const int64_t total = num_tokens * n_vec;
-      const int block = 256;
-      const dim3 grid(std::min<int64_t>((total + block - 1) / block, 65535));
-      switch (topk) {
-        case 1:
-          LAUNCH_MOE_SUM_VEC(1);
-          break;
-        case 2:
-          LAUNCH_MOE_SUM_VEC(2);
-          break;
-        case 4:
-          LAUNCH_MOE_SUM_VEC(4);
-          break;
-        case 6:
-          LAUNCH_MOE_SUM_VEC(6);
-          break;
-        case 8:
-          LAUNCH_MOE_SUM_VEC(8);
-          break;
-        case 9:
-          LAUNCH_MOE_SUM_VEC(9);
-          break;
-        default:
-          vllm::moe::moe_sum_vec_dynamic_kernel<scalar_t, int32_t, false>
-              <<<grid, dim3(block), 0, stream>>>(
-                  out_ptr, in_ptr, num_tokens, hidden_size, topk, stride_token,
-                  stride_topk, nullptr, nullptr, 0, 0);
-          break;
-      }
+      launch_moe_sum_vec<scalar_t, int32_t, false>(
+          out_ptr, in_ptr, num_tokens, hidden_size, topk, stride_token,
+          stride_topk, nullptr, nullptr, 0, 0, stream);
     } else {
       dim3 grid(num_tokens);
       dim3 block(std::min(hidden_size, 1024));
@@ -957,7 +955,6 @@ void moe_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidden_size]
                                        nullptr, nullptr, 0, 0);
     }
   });
-#undef LAUNCH_MOE_SUM_VEC
 }
 
 void moe_lora_align_block_size(
