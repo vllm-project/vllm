@@ -1834,6 +1834,30 @@ async def test_serving_chat_data_parallel_rank_extraction():
     assert mock_engine.generate.call_args.kwargs["data_parallel_rank"] is None
 
 
+def _request_with_rank_header(value: bytes) -> Request:
+    return Request({"type": "http", "headers": [(b"x-data-parallel-rank", value)]})
+
+
+@pytest.mark.parametrize(
+    ("value", "rank"), [(b"", None), (b"  ", None), (b" 1 ", 1), (b"+1", 1)]
+)
+def test_data_parallel_rank_header_parses_like_rust_frontend(value, rank):
+    """An empty header is absent; padding and a plus sign are accepted."""
+    raw_request = _request_with_rank_header(value)
+    assert OpenAIServingChat._get_data_parallel_rank(raw_request) == rank
+
+
+@pytest.mark.parametrize(
+    "value",
+    [b"abc", b"1.5", b"-1", b"1_0", "١".encode(), b"\xa01", b"+", b"12345678901"],
+)
+def test_malformed_data_parallel_rank_header_is_rejected(value):
+    """A rank header the Rust frontend rejects is a 400 here too, not a pin that
+    is silently dropped."""
+    with pytest.raises(VLLMValidationError, match="X-data-parallel-rank"):
+        OpenAIServingChat._get_data_parallel_rank(_request_with_rank_header(value))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("header", [None, "-5", "0"])
 async def test_beam_search_preserves_request_priority(header):
@@ -3155,6 +3179,33 @@ async def test_chat_kv_transfer_prompt_token_ids_rejection_notifies_kv_connector
     )
     with pytest.raises(VLLMValidationError, match=match):
         await serving_chat.create_chat_completion(request)
+
+    mock_engine.notify_kv_transfer_request_rejected.assert_awaited_once_with(
+        request.request_id, {"do_remote_prefill": True}, data_parallel_rank=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_chat_malformed_rank_header_rejection_notifies_kv_connector():
+    """A decode request rejected for its rank header still notifies the KV
+    connector, through any rank."""
+    mock_engine = _build_mock_engine()
+    mock_engine.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
+    )
+    mock_engine.notify_kv_transfer_request_rejected = AsyncMock()
+    serving_chat = _build_serving_chat(mock_engine)
+    serving_chat.has_kv_connector = True
+
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={"do_remote_prefill": True},
+    )
+    with pytest.raises(VLLMValidationError, match="X-data-parallel-rank"):
+        await serving_chat.create_chat_completion(
+            request, _request_with_rank_header(b"abc")
+        )
 
     mock_engine.notify_kv_transfer_request_rejected.assert_awaited_once_with(
         request.request_id, {"do_remote_prefill": True}, data_parallel_rank=None

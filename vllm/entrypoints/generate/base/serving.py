@@ -275,10 +275,15 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
         finally:
             if notify:
                 try:
+                    data_parallel_rank = self._get_data_parallel_rank(raw_request)
+                except VLLMValidationError:
+                    # A malformed header names no rank: let any rank notify.
+                    data_parallel_rank = None
+                try:
                     await self.engine_client.notify_kv_transfer_request_rejected(
                         request.request_id,
                         kv_transfer_params,
-                        data_parallel_rank=self._get_data_parallel_rank(raw_request),
+                        data_parallel_rank=data_parallel_rank,
                     )
                 except Exception:
                     logger.warning(

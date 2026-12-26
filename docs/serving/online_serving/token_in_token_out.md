@@ -45,7 +45,7 @@ The top level adds `request_id`, `usage`, `prompt_token_ids` and `prompt_logprob
 
 ## Targeting a data-parallel rank (`X-data-parallel-rank`)
 
-Send the header `X-data-parallel-rank: <int>` to pin a request to one data-parallel (DP) engine rank; there is no body field. Without the header, or with a non-integer value, the request is load balanced. A rank outside `[0, data_parallel_size)` is rejected.
+Send the header `X-data-parallel-rank: <int>` to pin a request to one data-parallel (DP) engine rank; there is no body field. Without the header, or with an empty value, the request is load balanced. A value that is not a non-negative integer, or a rank outside `[0, data_parallel_size)`, is rejected.
 
 ## Request priority (`X-Vllm-Priority`)
 
