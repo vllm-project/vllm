@@ -362,6 +362,7 @@ def _replayssm_spec_kernel(
     HAS_DT_BIAS: tl.constexpr,
     HAS_D: tl.constexpr,
     DT_SOFTPLUS: tl.constexpr,
+    REPLAY_TF2_MIN: tl.constexpr,
     MAX_WINDOW: tl.constexpr,
     MMA_WIDTH: tl.constexpr,
     RING_BUFFER_LEN: tl.constexpr,
@@ -411,7 +412,7 @@ def _replayssm_spec_kernel(
     # TF32x2 is used only for long histories that remain in the ring. A flush
     # reconstructs and publishes the state, so it stays on recurrent FP32.
     use_tf2_replay = (
-        num_replay >= REPLAY_TF2_MIN_TOKENS
+        num_replay >= REPLAY_TF2_MIN
     ) & (num_replay + seqlen <= MAX_WINDOW)
     if use_tf2_replay:
         S = _replay_ring_tf2(
@@ -694,6 +695,7 @@ def selective_state_update_replayssm_spec(
             *D_strides,
             *out.stride(),
             DT_SOFTPLUS=dt_softplus,
+            REPLAY_TF2_MIN=REPLAY_TF2_MIN_TOKENS,
             MAX_WINDOW=max_window,
             RING_BUFFER_LEN=ring_len,
             BLOCK_SIZE_M=block_size_m,
