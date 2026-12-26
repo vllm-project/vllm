@@ -1143,10 +1143,7 @@ def test_snapshot_mode_matches_block_mode(vllm_runner, monkeypatch):
                 )
             ]
             manager = llm.llm_engine.engine_core.engine_core.scheduler.kv_cache_manager
-            if kwargs.get("prefix_caching_mode") != "block" and kwargs.get(
-                "enable_prefix_caching"
-            ):
-                cache = manager.coordinator.snapshot_cache
+            if cache := manager.snapshot_cache:
                 check_cache(cache, quiescent=True)
                 assert all(b.is_null or b.ref_cnt == 0 for b in cache.pools[0].blocks)
                 results.append(sum(b.cache_ref_cnt > 0 for b in cache.pools[0].blocks))
@@ -1154,9 +1151,7 @@ def test_snapshot_mode_matches_block_mode(vllm_runner, monkeypatch):
 
     reference = run(enable_prefix_caching=False)
     block = run(enable_prefix_caching=True, prefix_caching_mode="block")
-    *snapshot, num_cached = run(
-        enable_prefix_caching=True, prefix_caching_mode="snapshot"
-    )
+    *snapshot, num_cached = run(enable_prefix_caching=True)
     ids = lambda results: [(out[0], hit) for out, hit in results]  # noqa: E731
     assert ids(snapshot) == ids(block) and sum(hit for _, hit in snapshot) > 0
     *pressure, _ = run(

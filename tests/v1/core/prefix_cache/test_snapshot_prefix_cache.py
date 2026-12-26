@@ -240,6 +240,13 @@ def _take(pool: BlockPool, num_cached: int = 1) -> list:
     return pool.get_new_blocks(pool.free_block_queue.num_free_blocks + num_cached)
 
 
+def _unneeded_copies(scheduler: Scheduler) -> list:
+    """Idle cached blocks with the same content as a block in use."""
+    pool = scheduler.kv_cache_manager.block_pool
+    in_use = {b.block_hash for b in pool.blocks if b.ref_cnt and b.block_hash}
+    return [b for b in pool.iter_cached_idle_blocks() if b.block_hash in in_use]
+
+
 def _preempt(scheduler: Scheduler, request: Request) -> None:
     scheduler.running.remove(request)
     scheduler._preempt_request(request, 0.0)
@@ -576,7 +583,6 @@ def test_older_copies_go_before_other_conversations(layout: str):
     """A prefix is computed again. Its older copies stay for that step, but must not
     cost an idle conversation its blocks when another request needs room."""
     scheduler = _scheduler(layout, num_blocks=256)
-    scheduler.scheduler_config.long_prefill_token_threshold = 0
     prefix = list(range(40 * BS))
     idle = [5000 + i for i in range(20 * BS + 1)]
     _run(scheduler, _request([*prefix, *[900] * 33]))
@@ -603,10 +609,8 @@ def test_a_prefix_in_use_twice_is_held_once(layout: str):
     second = _start(scheduler, _request([*prefix, *[901] * 40], 60))
     while first.request_id in scheduler.requests:
         _step(scheduler)
-    pool = scheduler.kv_cache_manager.block_pool
-    keys = {b.block_hash for b in pool.blocks if b.ref_cnt and b.block_hash}
-    idle = [b for b in pool.iter_cached_idle_blocks() if b.block_hash in keys]
-    assert second.request_id in scheduler.requests and not idle
+    assert second.request_id in scheduler.requests
+    assert not _unneeded_copies(scheduler)
 
 
 @pytest.mark.parametrize("layout", ["fa", "swa", "mamba", "kimi", "mamba32"])
@@ -618,13 +622,7 @@ def test_a_cached_prefix_computed_again_is_held_once(layout: str):
     _run(scheduler, _request(prompt))
     again = _request(prompt, 40, skip_reading_prefix_cache=True)
     _start(scheduler, again, num_steps=3)
-    pool = scheduler.kv_cache_manager.block_pool
-    keys = {
-        make_block_hash_with_group_id(block_hash, gid)
-        for block_hash in again.block_hashes
-        for gid in _cache(scheduler).layout.kv_group_ids
-    }
-    assert not [b for b in pool.iter_cached_idle_blocks() if b.block_hash in keys]
+    assert not _unneeded_copies(scheduler)
 
 
 @pytest.mark.parametrize("budget", [2 * BS, 2048])
@@ -635,9 +633,7 @@ def test_a_shared_part_computed_again_is_held_once(budget: int):
     _run(scheduler, _request(prompt))
     again = _request(prompt[: 8 * BS] + [5000] * 20, 40, skip_reading_prefix_cache=True)
     _start(scheduler, again, num_steps=8)
-    pool = scheduler.kv_cache_manager.block_pool
-    keys = {make_block_hash_with_group_id(h, 0) for h in again.block_hashes}
-    assert not [b for b in pool.iter_cached_idle_blocks() if b.block_hash in keys]
+    assert not _unneeded_copies(scheduler)
 
 
 @pytest.mark.parametrize("layout", ["fa", "swa", "mamba", "kimi", "mamba32"])
@@ -653,9 +649,7 @@ def test_a_short_request_leaves_the_copy_in_use(layout: str):
     while again.request_id in scheduler.requests:
         _step(scheduler)
     assert first.request_id in scheduler.requests
-    pool = scheduler.kv_cache_manager.block_pool
-    in_use = {b.block_hash for b in pool.blocks if b.ref_cnt and b.block_hash}
-    assert not [b for b in pool.iter_cached_idle_blocks() if b.block_hash in in_use]
+    assert not _unneeded_copies(scheduler)
 
 
 def test_attention_pool_in_use_costs_one_conversation():
@@ -1575,12 +1569,11 @@ def test_connector_with_drafts_selects_the_mode(name, method, supported, monkeyp
     if method:
         pd_utils.set_mtp_config(config)
         config.speculative_config.method = method
-    cache = config.cache_config
-    cache.prefix_caching_mode = "snapshot"
     warning = Mock()
     monkeypatch.setattr("vllm.config.vllm.logger.warning_once", warning)
     config._verify_prefix_caching_mode()
-    assert cache.prefix_caching_mode == ("snapshot" if supported else "block")
+    mode = config.cache_config.prefix_caching_mode
+    assert mode == ("snapshot" if supported else "block")
     assert warning.called == (not supported)
 
 
