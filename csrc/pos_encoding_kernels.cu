@@ -87,9 +87,15 @@ __global__ void rotary_embedding_kernel(
     const cache_t* __restrict__ cos_sin_cache,  // [max_position, rot_dim]
     const int rot_dim, const int64_t query_stride, const int64_t key_stride,
     const int64_t head_stride, const int num_heads, const int num_kv_heads,
-    const int head_size, const int64_t rope_dim_offset, const bool inverse) {
+    const int head_size, const int64_t rope_dim_offset, const bool inverse,
+    const int64_t max_position) {
   const int token_idx = blockIdx.x;
   int64_t pos = positions[token_idx];
+  // Clamp out-of-range positions to the last valid cache row to avoid reading
+  // past the cos_sin_cache allocation.
+  if (pos >= max_position) {
+    pos = max_position - 1;
+  }
   const cache_t* cache_ptr = cos_sin_cache + pos * rot_dim;
 
   apply_rotary_embedding<scalar_t, cache_t, IS_NEOX>(
@@ -154,6 +160,7 @@ void rotary_embedding(
   STD_TORCH_CHECK(num_heads % num_kv_heads == 0);
 
   int rot_dim = cos_sin_cache.size(1);
+  int64_t max_position = cos_sin_cache.size(0);
   int seq_dim_idx = positions_ndim - 1;
   int64_t query_stride = query.stride(seq_dim_idx);
   int64_t key_stride = key.has_value() ? key->stride(seq_dim_idx) : 0;
@@ -186,7 +193,8 @@ void rotary_embedding(
                                         : nullptr,
                         cos_sin_cache.const_data_ptr<cache_t>(), rot_dim,
                         query_stride, key_stride, head_stride, num_heads,
-                        num_kv_heads, head_size, rope_dim_offset, inverse);
+                        num_kv_heads, head_size, rope_dim_offset, inverse,
+                        max_position);
               } else {
                 vllm::rotary_embedding_kernel<query_t, cache_t, false>
                     <<<grid, block, 0, stream>>>(
@@ -196,7 +204,8 @@ void rotary_embedding(
                                         : nullptr,
                         cos_sin_cache.const_data_ptr<cache_t>(), rot_dim,
                         query_stride, key_stride, head_stride, num_heads,
-                        num_kv_heads, head_size, rope_dim_offset, inverse);
+                        num_kv_heads, head_size, rope_dim_offset, inverse,
+                        max_position);
               }
             });
       });
@@ -245,9 +254,15 @@ __global__ void rotary_embedding_out_kernel(
     const int64_t query_out_stride, const int64_t key_out_stride,
     const int64_t query_head_stride, const int64_t key_head_stride,
     const int64_t query_out_head_stride, const int64_t key_out_head_stride,
-    const int num_heads, const int num_kv_heads, const int head_size) {
+    const int num_heads, const int num_kv_heads, const int head_size,
+    const int64_t max_position) {
   const int token_idx = blockIdx.x;
-  const int64_t pos = positions[token_idx];
+  int64_t pos = positions[token_idx];
+  // Clamp out-of-range positions to the last valid cache row to avoid reading
+  // past the cos_sin_cache allocation.
+  if (pos >= max_position) {
+    pos = max_position - 1;
+  }
   const int embed_dim = rot_dim / 2;
   const cache_t* cos_ptr = cos_sin_cache + pos * rot_dim;
   const cache_t* sin_ptr = cos_ptr + embed_dim;
@@ -316,6 +331,7 @@ void rotary_embedding_out(
       key.has_value() ? key_hidden_size / head_size : num_heads;
 
   const int rot_dim = cos_sin_cache.size(1);
+  const int64_t max_position = cos_sin_cache.size(0);
   STD_TORCH_CHECK(rot_dim <= head_size && rot_dim % 2 == 0,
                   "rotary dim must be even and at most head_size");
 
@@ -367,7 +383,7 @@ void rotary_embedding_out(
                   query.stride(0), key_stride, query_out.stride(0),
                   key_out_stride, head_stride(query), key_head_stride,
                   head_stride(query_out), key_out_head_stride, num_heads,
-                  num_kv_heads, head_size);
+                  num_kv_heads, head_size, max_position);
             });
       });
 }
