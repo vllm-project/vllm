@@ -424,8 +424,7 @@ def run_hf(
     llm = AutoModelForCausalLM.from_pretrained(
         model, dtype=dtype, trust_remote_code=trust_remote_code
     )
-    if llm.config.model_type == "llama":
-        # To enable padding in the HF backend.
+    if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     llm = llm.to(current_platform.device_type)
     if enable_torch_compile:
@@ -481,10 +480,18 @@ def _run_hf_requests(
                 # We can add more requests to the batch.
                 continue
 
-        # Generate the sequences.
-        input_ids = tokenizer(batch, return_tensors="pt", padding=True).input_ids
+        # Decoder-only generation takes next-token logits from the final column.
+        inputs = tokenizer(
+            batch,
+            padding=True,
+            padding_side="left",
+            return_attention_mask=True,
+            return_tensors="pt",
+        )
         llm_outputs = llm.generate(
-            input_ids=input_ids.to(current_platform.device_type),
+            input_ids=inputs.input_ids.to(current_platform.device_type),
+            attention_mask=inputs.attention_mask.to(current_platform.device_type),
+            pad_token_id=tokenizer.pad_token_id,
             do_sample=True,
             num_return_sequences=n,
             temperature=1.0,

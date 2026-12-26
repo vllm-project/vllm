@@ -15,11 +15,22 @@ from argparse import Namespace
 from types import SimpleNamespace
 
 import pytest
+import torch
 from PIL import Image
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import (
+    AutoTokenizer,
+    GPT2Config,
+    GPT2LMHeadModel,
+    PreTrainedTokenizerBase,
+    TokenizersBackend,
+)
 
 from vllm.benchmarks.datasets import SampleRequest
 from vllm.benchmarks.throughput import (
+    _run_hf_requests,
     _run_vllm_chat_requests,
     _to_serve_args,
     add_cli_args,
@@ -27,6 +38,7 @@ from vllm.benchmarks.throughput import (
     get_requests,
     validate_args,
 )
+from vllm.platforms import current_platform
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 MODEL_NAME = "meta-llama/Llama-3.2-1B-Instruct"
@@ -53,6 +65,116 @@ def test_bench_throughput():
     print(result.stderr)
 
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
+
+
+@pytest.fixture
+def tiny_hf_throughput_model():
+    backend = Tokenizer(
+        WordLevel({"<eos>": 0, "a": 1, "b": 2, "c": 3, "<unk>": 4}, unk_token="<unk>")
+    )
+    backend.pre_tokenizer = Whitespace()
+    model = GPT2LMHeadModel(
+        GPT2Config(
+            vocab_size=5,
+            n_embd=8,
+            n_head=1,
+            n_layer=1,
+            n_positions=8,
+            bos_token_id=0,
+            eos_token_id=0,
+            pad_token_id=0,
+        )
+    ).eval()
+    # One candidate makes sampling deterministic. At position 2, the positional
+    # embedding overrides the input token. Without the mask, left-padded "a"
+    # would use position 2 instead of position 0.
+    model.generation_config.do_sample = True
+    model.generation_config.top_k = 1
+    with torch.no_grad():
+        for weight in model.parameters():
+            weight.zero_()
+        model.transformer.wte.weight.copy_(torch.eye(5, 8))
+        model.transformer.wpe.weight[2, 3] = 4
+        model.transformer.ln_f.weight.fill_(1)
+    return model, backend
+
+
+def test_hf_throughput_mixed_length_generation(tiny_hf_throughput_model):
+    # The shorter prompt generates from its real last token and position.
+    model, backend = tiny_hf_throughput_model
+
+    class RecordingTokenizer(TokenizersBackend):
+        def batch_decode(self, sequences, **kwargs):
+            self.generated = sequences[:, -1].tolist()
+            return super().batch_decode(sequences, **kwargs)
+
+    tokenizer = RecordingTokenizer(
+        tokenizer_object=backend,
+        eos_token="<eos>",
+        pad_token="<eos>",
+        unk_token="<unk>",
+        padding_side="right",
+    )
+    _run_hf_requests(
+        model.to(current_platform.device_type),
+        tokenizer,
+        [SampleRequest("a", 1, 1), SampleRequest("a b c", 3, 1)],
+        n=1,
+        max_batch_size=2,
+        disable_detokenize=False,
+    )
+    assert tokenizer.generated == [1, 3]
+    assert tokenizer.padding_side == "right"
+
+
+def test_hf_throughput_cli_tokenizer_without_pad_token(
+    tmp_path, tiny_hf_throughput_model
+):
+    model, backend = tiny_hf_throughput_model
+    model_path = tmp_path / "model"
+    model.save_pretrained(model_path)
+    TokenizersBackend(
+        tokenizer_object=backend,
+        eos_token="<eos>",
+        unk_token="<unk>",
+    ).save_pretrained(model_path)
+    dataset = tmp_path / "prompts.json"
+    dataset.write_text(
+        json.dumps(
+            [
+                {"conversations": [{"value": prompt}, {"value": "a"}]}
+                for prompt in ("a b a b", "a b c a b")
+            ]
+        ),
+        encoding="utf-8",
+    )
+    results = tmp_path / "results.json"
+    command = [
+        "vllm",
+        "bench",
+        "throughput",
+        "--backend",
+        "hf",
+        "--model",
+        str(model_path),
+        "--dataset-name",
+        "sharegpt",
+        "--dataset-path",
+        str(dataset),
+        "--num-prompts",
+        "2",
+        "--output-len",
+        "1",
+        "--hf-max-batch-size",
+        "2",
+        "--dtype",
+        "float32",
+        "--output-json",
+        str(results),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(results.read_text(encoding="utf-8"))["num_requests"] == 2
 
 
 def test_bench_throughput_accepts_custom_audio_args():
