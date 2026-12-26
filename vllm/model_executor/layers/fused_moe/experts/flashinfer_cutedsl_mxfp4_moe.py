@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MXFP4 x MXFP8 experts on FlashInfer CuTe-DSL."""
 
+import inspect
 from typing import TYPE_CHECKING
 
 import torch
@@ -18,6 +19,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_tactics import (
     pick_tactic,
     select_tactics,
+    sm_count_kwargs,
     tactics_file_name,
     warm_up_cute_moe,
 )
@@ -72,6 +74,7 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
     ) -> None:
         super().__init__(moe_config=moe_config, quant_config=quant_config)
         self._run_moe: Callable[..., torch.Tensor] | None = None
+        self._supports_sm_count = False
         self._aux_stream: torch.cuda.Stream | None = None
         self._use_unfused_finalize = False
         self._tactics: dict[int, tuple] | None = None
@@ -141,6 +144,9 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
         )
         self._run_moe = resolve_obj_by_qualname(
             "flashinfer.fused_moe.cute_dsl_fused_moe"
+        )
+        self._supports_sm_count = (
+            "sm_count" in inspect.signature(self._run_moe).parameters
         )
         self._enable_pdl = swap_ab_pdl_is_safe(_flashinfer_version())
         self._aux_stream = torch.cuda.Stream(device=weight.device)
@@ -226,6 +232,8 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
             config.max_num_tokens,
             self._tactics,
             boundaries=(1024,) if self._use_unfused_finalize else (),
+            clc_off_max_tokens=128,
+            supports_sm_count=self._supports_sm_count,
         )
 
     def _run(
@@ -273,6 +281,7 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
             swap_ab=True,
             tactic=pick_tactic(self._tactics, x.shape[0]),
             enable_pdl=self._enable_pdl,
+            **(sm_count_kwargs() if self._supports_sm_count else {}),
         )
 
     @staticmethod
