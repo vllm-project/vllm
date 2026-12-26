@@ -13,15 +13,18 @@ import torch
 
 import vllm.distributed.aux_output_connector.worker as aux_output_worker
 import vllm.v1.worker.gpu.model_runner as model_runner_module
+from tests.config_utils import create_test_model_config, create_test_vllm_config
 from tests.distributed.aux_output_connector.utils import DictObjectStore
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import (
     AttentionConfig,
     AuxOutputConfig,
     CacheConfig,
+    DeviceConfig,
     KernelConfig,
     LoadConfig,
     LoRAConfig,
+    MambaConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
@@ -29,6 +32,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.mamba import MambaBackendEnum
 from vllm.distributed.aux_output_connector.object_store import read_aux_tensors
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.sampling_params import SamplingParams
@@ -768,6 +772,123 @@ def test_standalone_draft_kv_dtype_override(
     )
     assert target.kernel_config.moe_backend == "flashinfer_cutlass"
     assert target.attention_config.backend == AttentionBackendEnum.FLASHINFER
+
+
+@pytest.mark.parametrize(
+    (
+        "mamba_backend",
+        "ssm_dtype",
+        "stochastic_rounding",
+        "draft_kv_dtype",
+        "expected_ssm_dtype",
+        "expected_sr",
+    ),
+    [
+        (MambaBackendEnum.TRITON, "auto", False, None, "auto", False),
+        (MambaBackendEnum.TRITON, "auto", False, "bfloat16", "auto", False),
+        (MambaBackendEnum.FLASHINFER, "int8", True, None, "auto", False),
+    ],
+)
+def test_standalone_draft_disables_replayssm(
+    monkeypatch,
+    mamba_backend,
+    ssm_dtype,
+    stochastic_rounding,
+    draft_kv_dtype,
+    expected_ssm_dtype,
+    expected_sr,
+):
+    """Standalone drafts must validate and run without inheriting target ReplaySSM."""
+    from vllm.platforms import current_platform
+
+    if stochastic_rounding:
+        # The SR platform gate is unrelated; exercise the config validator path.
+        monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+        monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+
+    target_model_config = create_test_model_config(
+        {
+            "model_type": "qwen3_5_text",
+            "architectures": ["Qwen3_5ForCausalLM"],
+            "vocab_size": 1000,
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 3,
+            "layer_types": ["linear_attention", "linear_attention", "full_attention"],
+            "num_attention_heads": 20,
+            "num_key_value_heads": 20,
+            "head_dim": 128,
+            "linear_num_key_heads": 8,
+            "linear_num_value_heads": 8,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "max_position_embeddings": 4096,
+            "tie_word_embeddings": False,
+        },
+        dtype="bfloat16",
+        max_model_len=2048,
+    )
+    draft_model_config = create_test_model_config(
+        {
+            "model_type": "llama",
+            "architectures": ["LlamaForCausalLM"],
+            "vocab_size": 1000,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "max_position_embeddings": 4096,
+            "tie_word_embeddings": False,
+        },
+        dtype="bfloat16",
+        max_model_len=2048,
+    )
+    spec = SpeculativeConfig(
+        model=draft_model_config.model,
+        num_speculative_tokens=3,
+        kv_cache_dtype=draft_kv_dtype,
+        target_model_config=target_model_config,
+        target_parallel_config=ParallelConfig(),
+    )
+    target = create_test_vllm_config(
+        model_config=target_model_config,
+        cache_config=CacheConfig(
+            use_replayssm=True,
+            mamba_ssm_cache_dtype=ssm_dtype,
+        ),
+        mamba_config=MambaConfig(
+            backend=mamba_backend,
+            enable_stochastic_rounding=stochastic_rounding,
+        ),
+        speculative_config=spec,
+        device_config=DeviceConfig(device="cpu"),
+    )
+
+    speculator = object.__new__(ar_module.StandaloneARSpeculator)
+    speculator.vllm_config = target
+    speculator.speculative_config = target.speculative_config
+    speculator.draft_model_config = target.speculative_config.draft_model_config
+    get_model = Mock(return_value=object())
+    monkeypatch.setattr(ar_module, "get_model", get_model)
+    monkeypatch.setattr(ar_module, "set_model_tag", lambda _: contextlib.nullcontext())
+    monkeypatch.setattr(ar_module, "get_draft_load_config", lambda _: LoadConfig())
+
+    speculator.load_draft_model(object(), set())
+
+    draft_config = get_model.call_args.kwargs["vllm_config"]
+    assert isinstance(draft_config, VllmConfig)
+    assert draft_config.cache_config.use_replayssm is False
+    assert draft_config.cache_config.use_kda_recoverssm is False
+    assert draft_config.cache_config.mamba_ssm_cache_dtype == expected_ssm_dtype
+    assert draft_config.mamba_config.enable_stochastic_rounding is expected_sr
+    assert draft_config.cache_config.cache_dtype == (draft_kv_dtype or "auto")
+    assert speculator.attn_vllm_config.cache_config.use_replayssm is False
+    assert speculator.attn_vllm_config.cache_config.use_kda_recoverssm is False
+    assert target.cache_config.use_replayssm is True
+    assert target.cache_config.mamba_ssm_cache_dtype == ssm_dtype
+    assert target.mamba_config.enable_stochastic_rounding is stochastic_rounding
 
 
 class _EmbeddingModel(torch.nn.Module):
