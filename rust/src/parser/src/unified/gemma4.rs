@@ -514,7 +514,11 @@ fn gemma4_string<'i>(input: &mut &'i str) -> ModalResult<&'i str> {
 fn gemma4_object(input: &mut &str) -> ModalResult<Map<String, Value>> {
     literal("{").parse_next(input)?;
     let _guard = ParserRecursionGuard::enter()?;
-    terminated(gemma4_args, literal("}")).parse_next(input)
+    alt((
+        terminated(ws0, literal("}")).map(|_| Map::new()),
+        terminated(gemma4_args, literal("}")),
+    ))
+    .parse_next(input)
 }
 
 /// Parse a Gemma4 array value.
@@ -808,6 +812,21 @@ mod tests {
     fn gemma4_parse_args_handles_empty_arguments() {
         let parsed = parse_gemma4_args("").unwrap();
         assert_eq!(Value::Object(parsed), json!({}));
+    }
+
+    #[test]
+    fn gemma4_parse_args_empty_object_then_field() {
+        let parsed = parse_gemma4_args("options:{ },limit:3").unwrap();
+        assert_eq!(Value::Object(parsed), json!({"options": {}, "limit": 3}));
+    }
+
+    #[test]
+    fn gemma4_parse_args_empty_object_then_nested_array_item() {
+        let parsed = parse_gemma4_args("filters:[{}, {level:2}],enabled:true").unwrap();
+        assert_eq!(
+            Value::Object(parsed),
+            json!({"filters": [{}, {"level": 2}], "enabled": true}),
+        );
     }
 
     #[test]
