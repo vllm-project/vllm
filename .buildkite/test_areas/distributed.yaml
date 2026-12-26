@@ -126,6 +126,9 @@ steps:
   - vllm/v1/worker/
   - tests/v1/distributed
   - tests/entrypoints/e2e/serve/instrumentator/readiness/
+  - tests/entrypoints/e2e/serve/instrumentator/test_metrics.py
+  - vllm/v1/metrics/loggers.py
+  - vllm/v1/metrics/stats.py
   - vllm/entrypoints/serve/instrumentator/health.py
   - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - tests/v1/e2e/general/test_sharded_sampling.py
@@ -140,6 +143,9 @@ steps:
   - export NCCL_CUMEM_HOST_ENABLE=0
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_async_llm_dp.py
   - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/readiness/test_ready_multi_gpu.py
+  - >-
+    DP_SIZE=2 VLLM_USE_RUST_FRONTEND=0 pytest -v -s
+    tests/entrypoints/e2e/serve/instrumentator/test_metrics.py::test_aggregated_prefix_cache_reset
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_eagle_dp.py
   - >-
     pytest -v -s
@@ -171,6 +177,9 @@ steps:
       - vllm/v1/worker/
       - tests/v1/distributed
       - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
+      - tests/entrypoints/e2e/serve/instrumentator/test_metrics.py
+      - vllm/v1/metrics/loggers.py
+      - vllm/v1/metrics/stats.py
       - tests/v1/e2e/general/test_sharded_sampling.py
       - tests/models/inkling2/test_model.py
       - vllm/models/inkling2/

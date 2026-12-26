@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import os
 import time
 from http import HTTPStatus
 
 import openai
 import pytest
 import pytest_asyncio
+import regex as re
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 from transformers import AutoTokenizer
@@ -413,6 +415,54 @@ async def test_abort_metrics_reset(
     assert kv_cache_usage_after == 0, (
         f"Expected 0% KV cache usage after abort, got {kv_cache_usage_after}"
     )
+
+
+@pytest.mark.skip_rust_frontend("Exercises the Python aggregated stats logger")
+@pytest.mark.skipif(os.getenv("DP_SIZE") != "2", reason="Requires two DP engines")
+@pytest.mark.asyncio
+async def test_aggregated_prefix_cache_reset(capfd):
+    model = "vllm/tiny-random-LlamaForCausalLM"
+    args = [
+        "--host=127.0.0.1",
+        "--data-parallel-size=2",
+        "--api-server-count=1",
+        "--aggregate-engine-logging",
+        "--enable-prefix-caching",
+        "--enforce-eager",
+        "--block-size=32",
+        "--max-model-len=256",
+        "--kv-cache-memory-bytes=33554432",
+    ]
+    env = {"VLLM_SERVER_DEV_MODE": "1", "VLLM_LOG_STATS_INTERVAL": "1"}
+    with RemoteOpenAIServer(model, args, env_dict=env) as server:
+        reset = requests.post(server.url_for("reset_prefix_cache"), timeout=30)
+        assert reset.json()["success"]
+        # Rank 0 reuses three blocks before rank 1 reports its reset.
+        prompt = list(range(128))
+        requests_by_rank = [(0, prompt), (0, prompt[:96] + [200] * 32), (1, prompt)]
+        async with server.get_async_client() as client:
+            for rank, tokens in requests_by_rank:
+                await client.completions.create(
+                    model=model,
+                    prompt=tokens,
+                    max_tokens=1,
+                    temperature=0,
+                    extra_headers={"X-data-parallel-rank": str(rank)},
+                    extra_body={"add_special_tokens": False},
+                )
+
+        # The requests can finish in different logging intervals.
+        lines: list[str] = []
+
+        def all_finished():
+            for line in capfd.readouterr().out.splitlines():
+                if "2 Engines Aggregated:" in line:
+                    lines.append(line)
+            counts = re.findall(r"Finished: (\d+)", "\n".join(lines))
+            return sum(map(int, counts)) == len(requests_by_rank)
+
+        await _poll_until(all_finished, timeout=30, description="three completions")
+        assert "Prefix cache hit rate: 25.0%" in lines[-1]  # 96 / (3 * 128)
 
 
 async def _poll_until(
