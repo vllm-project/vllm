@@ -245,20 +245,25 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         m = common_attn_metadata
 
         assert (
-            m.max_query_len <= 1 + self.num_spec_tokens
+            1 <= m.max_query_len <= 1 + self.num_spec_tokens
             and m.num_reqs <= self.decode_cudagraph_max_bs
         ), (
             "Mamba only supports decode-only full CUDAGraph capture. "
             "Make sure all cudagraph capture sizes <= max_num_seq."
         )
 
-        assert m.max_query_len == 1 + self.num_spec_tokens  # decode-only
-
         num_accepted_tokens = None
+        num_decode_draft_tokens_cpu = None
         if self.num_spec_tokens > 0:
             num_accepted_tokens = torch.diff(m.query_start_loc)
+            num_decode_draft_tokens_cpu = torch.diff(m.query_start_loc_cpu).sub_(1)
 
-        return self.build(0, m, num_accepted_tokens=num_accepted_tokens)
+        return self.build(
+            0,
+            m,
+            num_accepted_tokens=num_accepted_tokens,
+            num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+        )
 
     def build(
         self,
