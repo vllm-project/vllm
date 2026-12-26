@@ -56,7 +56,11 @@ from vllm.v1.simple_kv_offload.metrics import (
     MetricName,
     SimpleCPUOffloadStats,
 )
-from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+from vllm.v1.simple_kv_offload.sizing import (
+    num_offload_blocks,
+    offload_capacity_blocks,
+    rank_shared_layer_bytes,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -156,6 +160,7 @@ class SimpleCPUOffloadScheduler:
         disk_capacity_bytes: int = 0,
         use_page_cache: bool = False,
         num_cpu_blocks: int | None = None,
+        share_replicated_regions: bool = False,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
@@ -177,8 +182,24 @@ class SimpleCPUOffloadScheduler:
         assert self.block_size % self.hash_block_size == 0
         # Derive a CPU KVCacheConfig from the GPU config and build a coordinator
         assert kv_cache_config is not None
+        shared_bytes_per_block = 0
+        if share_replicated_regions:
+            shared_bytes_per_block = sum(
+                rank_shared_layer_bytes(kv_cache_config, vllm_config).values()
+            )
+            if not shared_bytes_per_block:
+                logger.warning(
+                    "share_replicated_regions is set but no KV region can be "
+                    "stored once (it needs a replicated layer, tensor parallelism "
+                    "alone on one node, one KV cache group and a layer-outermost "
+                    "layout); using private CPU buffers."
+                )
         self.cpu_kv_cache_config = self._derive_cpu_config(
-            kv_cache_config, offload_capacity, num_cpu_blocks
+            kv_cache_config,
+            offload_capacity,
+            num_cpu_blocks,
+            shared_bytes_per_block,
+            vllm_config.parallel_config.world_size,
         )
         self.num_cpu_blocks = self.cpu_kv_cache_config.num_blocks
         self.prefix_cacheable_group_ids = (
@@ -284,15 +305,24 @@ class SimpleCPUOffloadScheduler:
         gpu_config: "KVCacheConfig",
         cpu_capacity_bytes: int,
         num_cpu_blocks: int | None = None,
+        shared_bytes_per_block: int = 0,
+        world_size: int = 1,
     ) -> "KVCacheConfig":
         """Derive the CPU block pool's KVCacheConfig from the GPU config: the
         same kv_cache_groups, and as many blocks as the capacity holds for the
         pipeline stage with the largest blocks.
 
         An explicit `num_cpu_blocks` is checked against that capacity."""
-        local_capacity = cpu_capacity_bytes // gpu_config.max_stage_bytes_per_block
+        local_capacity = offload_capacity_blocks(
+            cpu_capacity_bytes,
+            gpu_config.max_stage_bytes_per_block,
+            shared_bytes_per_block,
+            world_size,
+        )
         if num_cpu_blocks is None:
-            num_cpu_blocks = num_offload_blocks(gpu_config, cpu_capacity_bytes)
+            num_cpu_blocks = num_offload_blocks(
+                gpu_config, cpu_capacity_bytes, shared_bytes_per_block, world_size
+            )
         elif (
             type(num_cpu_blocks) is not int or not 0 < num_cpu_blocks <= local_capacity
         ):
