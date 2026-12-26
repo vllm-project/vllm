@@ -31,8 +31,17 @@ TOPK_TOKEN_IDS = "topk_token_ids"
 class FieldCaptureContext:
     """Per-step model outputs passed to every registered `FieldSnapshot`."""
 
-    hidden_states: torch.Tensor | None = None
-    aux_hidden_states: list[torch.Tensor] | None = None
+    hidden_states: (
+        torch.Tensor | tuple[torch.Tensor | None, list[torch.Tensor]] | None
+    ) = None
+
+
+def _unpack_hidden_states(
+    ctx: FieldCaptureContext,
+) -> tuple[torch.Tensor | None, list[torch.Tensor] | None]:
+    if isinstance(ctx.hidden_states, tuple):
+        return ctx.hidden_states
+    return ctx.hidden_states, None
 
 
 def _resolve_aux_layer_limit(
@@ -139,9 +148,10 @@ def _snapshot_hidden_states(
     num_rows: int,
     ctx: FieldCaptureContext,
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-    if ctx.hidden_states is None:
+    final_hidden, _ = _unpack_hidden_states(ctx)
+    if final_hidden is None:
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
-    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, ctx.hidden_states, num_rows)
+    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, final_hidden, num_rows)
     return {HIDDEN_STATES: tensor}, meta
 
 
@@ -151,24 +161,24 @@ def _snapshot_hidden_state_layers(
     *,
     layer_ids: tuple[int, ...],
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    final_hidden, states = _unpack_hidden_states(ctx)
     include_final = layer_ids[-1] == -1
     num_intermediate = len(layer_ids) - int(include_final)
     selected: list[torch.Tensor] = []
     if num_intermediate > 0:
-        states = ctx.aux_hidden_states
         if states is None or len(states) != num_intermediate:
             raise ValueError("Hidden states do not match the configured layer IDs.")
         if any(state.ndim != 2 or state.shape[0] < num_rows for state in states):
             raise ValueError("Hidden states must cover all scheduled rows.")
         selected.extend(state[:num_rows] for state in states)
     if include_final:
-        if ctx.hidden_states is None:
+        if final_hidden is None:
             raise ValueError(
                 "hidden_state_layer_ids=-1 requires LM-head hidden_states."
             )
-        if ctx.hidden_states.ndim != 2 or ctx.hidden_states.shape[0] < num_rows:
+        if final_hidden.ndim != 2 or final_hidden.shape[0] < num_rows:
             raise ValueError("Hidden states must cover all scheduled rows.")
-        selected.append(ctx.hidden_states[:num_rows])
+        selected.append(final_hidden[:num_rows])
     rows = torch.stack(selected, dim=1)
     tensor, meta = snapshot_field_tensor(HIDDEN_STATES, rows, num_rows, copy=False)
     meta["hidden_state_layer_ids"] = json.dumps(layer_ids)
@@ -282,11 +292,12 @@ def _bind_topk_logprobs(
     def _snapshot(
         num_rows: int, ctx: FieldCaptureContext
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-        if ctx.hidden_states is None:
+        final_hidden, _ = _unpack_hidden_states(ctx)
+        if final_hidden is None:
             raise ValueError("return_topk_logprobs requires LM-head hidden_states.")
         return (
             _compute_topk_logprobs(
-                logits_processor, lm_head, ctx.hidden_states[:num_rows], k, chunk_size
+                logits_processor, lm_head, final_hidden[:num_rows], k, chunk_size
             ),
             {},
         )

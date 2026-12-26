@@ -640,12 +640,8 @@ def test_hidden_state_layers_preserve_order_and_snapshot_storage(
         )
     )
     try:
-        worker.validate_aux_hidden_states(states)
-        with pytest.raises(ValueError, match="hidden_state_layer_ids"):
-            worker.validate_aux_hidden_states(states[:1])
         pending = worker.prepare_output(
-            batch,
-            FieldCaptureContext(hidden_states=final_hidden, aux_hidden_states=states),
+            batch, FieldCaptureContext(hidden_states=(final_hidden, states))
         )
         assert pending is not None
         assert json.loads(pending.extra_metadata["hidden_state_layer_ids"]) == layer_ids
@@ -686,9 +682,9 @@ def test_hidden_state_layers_snapshot_rejects_missing_layers_and_short_rows():
     capturer = AuxFieldCapturer(_FakeEagle3Model(), config)
     states = [torch.zeros(3, 4), torch.zeros(3, 4)]
     with pytest.raises(ValueError, match="configured layer IDs"):
-        capturer.snapshot(3, FieldCaptureContext(aux_hidden_states=states[:1]))
+        capturer.snapshot(3, FieldCaptureContext(hidden_states=(None, states[:1])))
     with pytest.raises(ValueError, match="scheduled rows"):
-        capturer.snapshot(4, FieldCaptureContext(aux_hidden_states=states))
+        capturer.snapshot(4, FieldCaptureContext(hidden_states=(None, states)))
 
 
 def test_hidden_state_layer_export_validation_and_eagle3_compat():

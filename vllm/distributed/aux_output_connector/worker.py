@@ -374,20 +374,6 @@ class AuxOutputWorkerConnector(ABC):
         """Whether the model forward must return auxiliary hidden states."""
         return self._uses_aux_hidden_states
 
-    def validate_aux_hidden_states(
-        self, aux_hidden_states: list[torch.Tensor] | None
-    ) -> None:
-        """Fail fast during profiling if the model tap count disagrees."""
-        if not self._uses_aux_hidden_states:
-            return
-        expected = self._vllm_config.aux_output_config.intermediate_hidden_state_layers
-        actual = 0 if aux_hidden_states is None else len(aux_hidden_states)
-        if actual != len(expected):
-            raise ValueError(
-                f"Model returned {actual} hidden-state tap(s) for "
-                f"hidden_state_layer_ids={list(expected)}."
-            )
-
     def _next_d2h_slot(self) -> int:
         slot = self._d2h_slot_cursor
         self._d2h_slot_cursor = (slot + 1) % max(self._max_concurrent_batches, 1)

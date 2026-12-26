@@ -1081,8 +1081,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.execute_model_state = None
 
         self.step_timing.forward_end()
-        if is_profile and self.aux_output_connector is not None:
-            self.aux_output_connector.validate_aux_hidden_states(aux_hidden_states)
 
         # A partitioned profile ran only this rank's token shard, so restore the
         # global extent before sampling and drafting, like a real step.
@@ -2505,11 +2503,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         pending_aux_output = None
         if self.aux_output_connector is not None:
+            aux_hidden = (
+                (hidden_states, aux_hidden_states)
+                if aux_hidden_states is not None
+                else hidden_states
+            )
             pending_aux_output = self.aux_output_connector.prepare_output(
-                input_batch,
-                FieldCaptureContext(
-                    hidden_states=hidden_states, aux_hidden_states=aux_hidden_states
-                ),
+                input_batch, FieldCaptureContext(hidden_states=aux_hidden)
             )
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
