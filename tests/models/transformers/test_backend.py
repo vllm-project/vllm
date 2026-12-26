@@ -26,6 +26,7 @@ from transformers import (
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.utils.generic import is_flash_attention_requested
 
 from vllm.config import (
@@ -171,6 +172,8 @@ def check_implementation(
         ("meta-llama/Llama-3.2-1B-Instruct", "transformers", None, False),
         ("vllm/Ilama-3.2-1B", "auto", None, True),
         ("allenai/OLMoE-1B-7B-0924", "transformers", {"QKVFuser": 1}, False),  # MoE
+        # Merges the heads by the shape of the attention output
+        ("openai-community/gpt2", "transformers", {}, False),
     ],
 )
 def test_models(
@@ -1058,6 +1061,19 @@ def test_attention_scale_rejects_unresolvable_expression():
 
     with pytest.raises(ValueError, match="Cannot resolve attention scaling expression"):
         fuser.scale(Attention())
+
+
+@pytest.mark.parametrize(
+    "impl,out_dim,v_head_dim", [("vllm", 16, 16), ("vllm", 16, 8), ("vllm_mla", 8, 8)]
+)
+def test_attention_output_is_per_head(impl: str, out_dim: int, v_head_dim: int):
+    """Like eager, the interfaces return `[batch, tokens, heads, v_head_dim]`."""
+    query, value = torch.randn(1, 4, 5, 16), torch.randn(1, 4, 5, v_head_dim)
+    per_head = torch.randn(1, 5, 4, out_dim)  # what vLLM's attention layer computes
+    module = SimpleNamespace(attn=SimpleNamespace(v_head_dim=v_head_dim))
+    module.attn.forward = lambda *args, **kwargs: per_head.view(5, -1)
+    output, _ = ALL_ATTENTION_FUNCTIONS[impl](module, query, query, value, None)
+    torch.testing.assert_close(output, per_head[..., :v_head_dim])
 
 
 class _ImageOnlyMRoPEModel:
