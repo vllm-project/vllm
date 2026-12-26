@@ -308,7 +308,7 @@ def _fi_ar_workspaces_for_group(group: ProcessGroup) -> list[Any]:
 def checkpoint_prepare_fi_ar_workspaces(
     group: ProcessGroup, skip_unsupported: bool = False
 ) -> None:
-    for workspace in _fi_ar_workspaces_for_group(group):
+    for workspace in reversed(_fi_ar_workspaces_for_group(group)):
         try:
             workspace.checkpoint_prepare()
         except NotImplementedError:

@@ -277,6 +277,10 @@ class WorkerBase:
         """Get vocabulary size from model configuration."""
         return self.model_config.get_vocab_size()
 
+    def sleep(self, level: int = 1, *, suspend_comms: bool = True) -> None:
+        """Release worker memory pools and optionally suspend device comms."""
+        raise NotImplementedError
+
     def shutdown(self) -> None:
         """Clean up resources held by the worker."""
         return

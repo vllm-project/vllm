@@ -222,11 +222,12 @@ warning.
 #### Releasing NCCL communicator memory
 
 By default, NCCL communicators keep their GPU buffers while asleep. With
-`enable_nccl_comm_suspend=True` (off by default, experimental), sleep releases
-them with `ncclCommSuspend` and wake restores them with `ncclCommResume`. The
-communicators keep their topology, so they are not re-created. It needs NCCL
-2.29.7 or newer; with an older library, a warning is logged and the memory stays
-on the GPU.
+`enable_nccl_comm_suspend=True` (off by default, experimental), sleep and
+process checkpoint preparation (`/checkpoint/prepare` and `vllm snapshot`)
+release them with `ncclCommSuspend`, and wake or `/checkpoint/restore` restores
+them with `ncclCommResume`. The communicators keep their topology, so they are
+not re-created. It needs NCCL 2.29.7 or newer; with an older library, a warning
+is logged and the memory stays on the GPU.
 
 ```python
 llm = LLM("Qwen/Qwen3-8B", enable_sleep_mode=True, enable_nccl_comm_suspend=True)
@@ -386,9 +387,11 @@ NCCL GPU peer-to-peer or legacy shared-memory communication, selected by NCCL.
 `NCCL_P2P_DISABLE` and `NCCL_SHM_DISABLE` need not be set when communicator
 suspension is enabled. NCCL CUDA host-memory allocation remains disabled; it
 is not equivalent to legacy shared-memory transport. Before driver checkpoint,
-ordinary worker
-sleep suspends NCCL mappings; worker wake restores them at their reserved
-addresses. The executor checks each rank's actual suspension state.
+ordinary worker sleep suspends NCCL mappings (or, when FlashInfer workspace
+hooks are active via standalone FlashInfer all-reduce or `fuse_allreduce_rms`,
+`checkpoint_prepare` suspends them after detaching FlashInfer workspaces);
+worker wake or `checkpoint_restore` restores them at their reserved addresses.
+The executor checks each rank's actual suspension state.
 
 ```bash
 export NCCL_IB_DISABLE=1

@@ -347,7 +347,12 @@ class Worker(WorkerBase):
             )
         return set(storage.values()) - preserved
 
-    def sleep(self, level: int = 1) -> None:
+    def sleep(self, level: int = 1, *, suspend_comms: bool = True) -> None:
+        """Release worker memory pools and optionally suspend device comms.
+
+        Checkpoint prepare passes `suspend_comms=False` so communicator
+        suspension stays paired with `checkpoint_prepare`/`checkpoint_restore`.
+        """
         aux_connector = getattr(self.model_runner, "aux_output_connector", None)
         if aux_connector is not None:
             aux_connector.flush()
@@ -372,7 +377,7 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(discardable)
-        if self.vllm_config.model_config.enable_nccl_comm_suspend:
+        if suspend_comms and self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
 
         torch.accelerator.synchronize()
@@ -425,13 +430,17 @@ class Worker(WorkerBase):
         # Connectors are created after the communicators, so release them first.
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_prepare()
-        checkpoint_prepare_distributed_state()
+        checkpoint_prepare_distributed_state(
+            suspend_comms=self.vllm_config.model_config.enable_nccl_comm_suspend
+        )
 
     def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
         if kv_engine_id is not None:
             assert self.vllm_config.kv_transfer_config is not None
             self.vllm_config.kv_transfer_config.engine_id = kv_engine_id
-        checkpoint_restore_distributed_state()
+        checkpoint_restore_distributed_state(
+            resume_comms=self.vllm_config.model_config.enable_nccl_comm_suspend
+        )
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_restore()
 

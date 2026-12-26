@@ -158,7 +158,7 @@ class CPUWorker(Worker):
         else:
             self.model_runner = CPUModelRunner(self.vllm_config, self.device)
 
-    def sleep(self, level: int = 1) -> None:
+    def sleep(self, level: int = 1, *, suspend_comms: bool = True) -> None:
         logger.warning("sleep mode is not supported on CPU, ignore it.")
         pass
 

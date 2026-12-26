@@ -453,6 +453,170 @@ def test_cuda_communicator_resume_retries_failed_restore(
     assert workspace.checkpoint_restore.call_count == 2
 
 
+def test_cuda_communicator_checkpoint_suspends_nccl_in_lifo_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both checkpoint and ordinary sleep run in two-pass global LIFO order
+    across groups (all workspaces before any NCCL suspend; reverse on restore),
+    and share one suspension state in `parallel_state`."""
+    from types import SimpleNamespace
+
+    from vllm.distributed import parallel_state
+    from vllm.distributed.device_communicators.base_device_communicator import (
+        DeviceCommunicatorBase,
+    )
+
+    tp_group, events = object(), []
+
+    def rec(tag: str):
+        return lambda *_a: events.append(tag)
+
+    fi_ar_1 = Mock(
+        checkpoint_prepare=Mock(side_effect=rec("tp.fi_ar1.prepare")),
+        checkpoint_restore=Mock(side_effect=rec("tp.fi_ar1.restore")),
+    )
+    fi_ar_2 = Mock(
+        checkpoint_prepare=Mock(side_effect=rec("tp.fi_ar2.prepare")),
+        checkpoint_restore=Mock(side_effect=rec("tp.fi_ar2.restore")),
+    )
+    tp_comm = _fi_ar_communicator(monkeypatch, tp_group, fi_ar_1, fi_ar_2)
+    assert isinstance(tp_comm.pynccl_comm, Mock)
+    tp_comm.pynccl_comm.suspend.side_effect = rec("tp.pynccl.suspend")
+    tp_comm.pynccl_comm.resume.side_effect = rec("tp.pynccl.resume")
+    tp_comm.all2all_manager = Mock(
+        checkpoint_prepare=Mock(side_effect=rec("tp.all2all.prepare")),
+        checkpoint_restore=Mock(side_effect=rec("tp.all2all.restore")),
+    )
+
+    ep_comm = CudaCommunicator.__new__(CudaCommunicator)
+    ep_comm.cpu_group = object()
+    ep_comm.pynccl_comm = Mock(
+        suspend=Mock(side_effect=rec("ep.pynccl.suspend")),
+        resume=Mock(side_effect=rec("ep.pynccl.resume")),
+    )
+    ep_comm.all2all_manager = Mock(
+        checkpoint_prepare=Mock(side_effect=rec("ep.all2all.prepare")),
+        checkpoint_restore=Mock(side_effect=rec("ep.all2all.restore")),
+    )
+
+    groups = {
+        "tp:0": lambda: SimpleNamespace(device_communicator=tp_comm),
+        "ep:0": lambda: SimpleNamespace(device_communicator=ep_comm),
+    }
+    monkeypatch.setattr("torch.accelerator.synchronize", lambda: None)
+    monkeypatch.setattr(parallel_state, "_groups", groups)
+    monkeypatch.setattr(parallel_state, "_device_comms_state", "active")
+
+    parallel_state.checkpoint_prepare_distributed_state(suspend_comms=True)
+    parallel_state.checkpoint_restore_distributed_state(resume_comms=True)
+    assert events == [
+        "ep.all2all.prepare",
+        "tp.all2all.prepare",
+        "tp.fi_ar2.prepare",
+        "tp.fi_ar1.prepare",
+        "ep.pynccl.suspend",
+        "tp.pynccl.suspend",
+        "tp.pynccl.resume",
+        "ep.pynccl.resume",
+        "tp.fi_ar1.restore",
+        "tp.fi_ar2.restore",
+        "tp.all2all.restore",
+        "ep.all2all.restore",
+    ]
+
+    # Ordinary sleep uses the same two-pass global LIFO order: tp workspaces
+    # detach in reverse creation order before ep NCCL suspends, and restore
+    # in forward order after ep NCCL resumes.
+    events.clear()
+    parallel_state.suspend_device_comms()
+    parallel_state.resume_device_comms()
+    assert events == [
+        "tp.fi_ar2.prepare",
+        "tp.fi_ar1.prepare",
+        "ep.pynccl.suspend",
+        "tp.pynccl.suspend",
+        "tp.pynccl.resume",
+        "ep.pynccl.resume",
+        "tp.fi_ar1.restore",
+        "tp.fi_ar2.restore",
+    ]
+
+    # If checkpoint_prepare suspends NCCL and the caller recovers via
+    # resume_device_comms() (e.g. wake_up after a later prepare failure),
+    # shared state ensures NCCL and FlashInfer AR workspaces are restored.
+    events.clear()
+    parallel_state.checkpoint_prepare_distributed_state(suspend_comms=True)
+    parallel_state.resume_device_comms()
+    parallel_state.resume_device_comms()  # already active -> no-op
+    assert events == [
+        "ep.all2all.prepare",
+        "tp.all2all.prepare",
+        "tp.fi_ar2.prepare",
+        "tp.fi_ar1.prepare",
+        "ep.pynccl.suspend",
+        "tp.pynccl.suspend",
+        "tp.pynccl.resume",
+        "ep.pynccl.resume",
+        "tp.fi_ar1.restore",
+        "tp.fi_ar2.restore",
+    ]
+
+    # Custom DeviceCommunicatorBase subclasses overriding suspend/resume directly
+    # remain compatible with two-pass dispatch and state guards.
+    events.clear()
+
+    class CustomComm(DeviceCommunicatorBase):
+        def suspend(self) -> None:
+            events.append("custom.suspend")
+
+        def resume(self) -> None:
+            events.append("custom.resume")
+
+    groups["custom:0"] = lambda: SimpleNamespace(
+        device_communicator=CustomComm.__new__(CustomComm)
+    )
+    parallel_state.suspend_device_comms()
+    parallel_state.checkpoint_prepare_distributed_state(suspend_comms=True)
+    parallel_state.checkpoint_restore_distributed_state(resume_comms=True)
+    parallel_state.checkpoint_restore_distributed_state(resume_comms=True)
+    assert events == [
+        "tp.fi_ar2.prepare",
+        "tp.fi_ar1.prepare",
+        "custom.suspend",
+        "ep.pynccl.suspend",
+        "tp.pynccl.suspend",
+        "ep.all2all.prepare",
+        "tp.all2all.prepare",
+        "tp.fi_ar2.prepare",
+        "tp.fi_ar1.prepare",
+        "tp.pynccl.resume",
+        "ep.pynccl.resume",
+        "custom.resume",
+        "tp.fi_ar1.restore",
+        "tp.fi_ar2.restore",
+        "tp.all2all.restore",
+        "ep.all2all.restore",
+        "tp.fi_ar1.restore",
+        "tp.fi_ar2.restore",
+        "tp.all2all.restore",
+        "ep.all2all.restore",
+    ]
+    del groups["custom:0"]
+
+    # Pass-1 workspace error aborts before any group's NCCL is suspended,
+    # leaving state "transitioning" so recovery resume still restores any
+    # workspaces detached before the failure.
+    symm_tp = _fi_ar_communicator(monkeypatch, tp_group, _symm_mem_workspace(), Mock())
+    ep_comm.pynccl_comm.suspend.reset_mock()
+    groups["tp:0"] = lambda: SimpleNamespace(device_communicator=symm_tp)
+    with pytest.raises(NotImplementedError):
+        parallel_state.checkpoint_prepare_distributed_state(suspend_comms=True)
+    assert isinstance(symm_tp.pynccl_comm, Mock)
+    symm_tp.pynccl_comm.suspend.assert_not_called()
+    ep_comm.pynccl_comm.suspend.assert_not_called()
+    assert parallel_state._device_comms_state == "transitioning"
+
+
 def _fabric_probe_must_not_run(device: int) -> bool:
     raise AssertionError("fabric probe must not be consulted on this path")
 

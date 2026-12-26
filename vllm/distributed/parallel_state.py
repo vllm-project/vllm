@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from math import gcd
 from multiprocessing import shared_memory
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from unittest.mock import patch
 
 import torch
@@ -180,6 +180,8 @@ def _register_group(group: "GroupCoordinator") -> None:
 
 def _apply_to_device_comms(
     action: Callable[[DeviceCommunicatorBase], None],
+    *,
+    reverse: bool = False,
 ) -> None:
     """Apply `action` to every group's device communicator.
 
@@ -196,18 +198,76 @@ def _apply_to_device_comms(
             continue
         comms.append(dc)
 
-    for dc in comms:
+    for dc in reversed(comms) if reverse else comms:
         action(dc)
 
 
+# Tracks device communicator suspension across both sleep and checkpoint paths
+# so staged wake_up skips duplicate resumes while partial or failed transitions
+# remain retryable and reversible.
+_device_comms_state: Literal["active", "transitioning", "suspended"] = "active"
+
+
+def _uses_default_suspend(comm: DeviceCommunicatorBase) -> bool:
+    return (
+        getattr(getattr(comm, "suspend", None), "__func__", None)
+        is DeviceCommunicatorBase.suspend
+    )
+
+
+def _uses_default_resume(comm: DeviceCommunicatorBase) -> bool:
+    return (
+        getattr(getattr(comm, "resume", None), "__func__", None)
+        is DeviceCommunicatorBase.resume
+    )
+
+
+def _suspend_workspaces(comm: DeviceCommunicatorBase) -> None:
+    if _uses_default_suspend(comm):
+        comm._suspend_workspaces()
+
+
+def _resume_workspaces(comm: DeviceCommunicatorBase) -> None:
+    if _uses_default_resume(comm):
+        comm._resume_workspaces()
+
+
+def _suspend_comm(comm: DeviceCommunicatorBase) -> None:
+    if _uses_default_suspend(comm):
+        comm._suspend_comm()
+    else:
+        comm.suspend()
+
+
+def _resume_comm(comm: DeviceCommunicatorBase) -> None:
+    if _uses_default_resume(comm):
+        comm._resume_comm()
+    else:
+        comm.resume()
+
+
 def suspend_device_comms() -> None:
-    """Release device communicator memory (collective; comms must be idle)."""
-    _apply_to_device_comms(lambda comm: comm.suspend())
+    """Release device communicator memory in two-pass global LIFO order
+    (collective; comms must be idle)."""
+    global _device_comms_state
+    if _device_comms_state == "suspended":
+        return
+    _device_comms_state = "transitioning"
+    _apply_to_device_comms(_suspend_workspaces, reverse=True)
+    _apply_to_device_comms(_suspend_comm, reverse=True)
+    _device_comms_state = "suspended"
 
 
 def resume_device_comms() -> None:
-    """Restore suspended device communicators (collective)."""
-    _apply_to_device_comms(lambda comm: comm.resume())
+    """Restore suspended device communicators in two-pass global LIFO order
+    (collective)."""
+    global _device_comms_state
+    if _device_comms_state == "active":
+        return
+    _device_comms_state = "transitioning"
+    _apply_to_device_comms(_resume_comm)
+    _apply_to_device_comms(_resume_workspaces)
+    _device_comms_state = "active"
 
 
 def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
@@ -2585,18 +2645,43 @@ def ensure_model_parallel_initialized(
     )
 
 
-def checkpoint_prepare_distributed_state() -> None:
-    """Prepare every device communicator for a process checkpoint."""
+def checkpoint_prepare_distributed_state(*, suspend_comms: bool = False) -> None:
+    """Prepare every device communicator for a process checkpoint.
+
+    Runs in two reverse-order (global LIFO) passes across parallel groups:
+    auxiliary workspaces first so unsupported workspaces fail fast, then
+    communicator suspension when `suspend_comms` is True.
+    """
+    global _device_comms_state
+    should_suspend = suspend_comms and _device_comms_state != "suspended"
     torch.accelerator.synchronize()
-    _apply_to_device_comms(lambda comm: comm.checkpoint_prepare())
+    if should_suspend:
+        _device_comms_state = "transitioning"
+    _apply_to_device_comms(lambda comm: comm.checkpoint_prepare(), reverse=True)
+    if should_suspend:
+        _apply_to_device_comms(_suspend_comm, reverse=True)
     torch.accelerator.synchronize()
+    if should_suspend:
+        _device_comms_state = "suspended"
 
 
-def checkpoint_restore_distributed_state() -> None:
-    """Restore every device communicator after a process checkpoint."""
+def checkpoint_restore_distributed_state(*, resume_comms: bool = False) -> None:
+    """Restore every device communicator after a process checkpoint.
+
+    Exact reverse of `checkpoint_prepare_distributed_state`: resumes
+    communicators first in group-creation order when `resume_comms` is True,
+    then restores auxiliary workspaces.
+    """
+    global _device_comms_state
+    should_resume = resume_comms and _device_comms_state != "active"
     torch.accelerator.synchronize()
+    if should_resume:
+        _device_comms_state = "transitioning"
+        _apply_to_device_comms(_resume_comm)
     _apply_to_device_comms(lambda comm: comm.checkpoint_restore())
     torch.accelerator.synchronize()
+    if should_resume:
+        _device_comms_state = "active"
 
 
 def model_parallel_is_initialized():
@@ -2675,6 +2760,9 @@ def destroy_model_parallel():
     if _EPLB:
         _EPLB.destroy()
     _EPLB = None
+
+    global _device_comms_state
+    _device_comms_state = "active"
 
 
 def destroy_distributed_environment():

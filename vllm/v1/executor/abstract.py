@@ -434,12 +434,17 @@ class Executor(ABC):
     def is_sleeping(self) -> bool:
         return bool(self.sleeping_tags)
 
-    def sleep(self, level: int = 1):
+    def sleep(self, level: int = 1, *, suspend_comms: bool = True):
         if "weights" in self.sleeping_tags:
             logger.warning("Executor is already sleeping.")
             return
         time_before_sleep = time.perf_counter()
-        self.collective_rpc("sleep", kwargs=dict(level=level))
+        # Omit `suspend_comms` on the default path so custom workers that only
+        # accept `sleep(level)` remain compatible.
+        kwargs: dict[str, Any] = {"level": level}
+        if not suspend_comms:
+            kwargs["suspend_comms"] = False
+        self.collective_rpc("sleep", kwargs=kwargs)
         time_after_sleep = time.perf_counter()
         self.sleeping_tags |= SLEEP_TAGS
         logger.info(
