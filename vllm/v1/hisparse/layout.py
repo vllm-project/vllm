@@ -361,11 +361,16 @@ def create_hisparse_layout(
             for spec in gqa_host_specs
         )
     gpu_block_size = host_group.block_size
-    # A vLLM-managed indexer offload tier holds the same tokens as the host
-    # pool, so the budget is split in proportion to their per-token sizes,
-    # counting each copy the tier keeps per copy of the host pool.
-    indexer_chunk_bytes = indexer_block_size = 0
-    indexer_copies = host_pool_copies = 1
+    # The host pool and a vLLM-managed offload tier share the byte budget. The
+    # tier gets enough blocks to cover the host pool's tokens once, each sized
+    # as build_offloading_config sizes it: a page of every offloaded group (the
+    # indexer and, on hybrid models, other device-only prefix groups such as
+    # Mamba state), counting each copy the tier keeps per copy of the host pool.
+    # This keeps both inside the budget, but on hybrid models the two pools can
+    # hold different token counts: each stored recurrent checkpoint takes a
+    # separate tier slot per group.
+    offload_chunk_bytes = offload_block_size = 0
+    offload_copies = host_pool_copies = 1
     hisparse_config = vllm_config.attention_config.hisparse_config
     assert hisparse_config is not None
     if (
@@ -374,43 +379,45 @@ def create_hisparse_layout(
         and vllm_config.kv_transfer_config.has_connector("OffloadingConnector")
     ):
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+            is_offloaded_group,
             use_replicated_offload_layout,
         )
         from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 
-        (indexer_group,) = [
-            group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER
-        ]
-        indexer_block_size = indexer_group.block_size
-        indexer_chunk_bytes = round_up(
-            indexer_group.page_size_bytes, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+        offloaded_groups = [group for group in groups if is_offloaded_group(group)]
+        # The tier sizes its blocks as build_offloading_config does: one page of
+        # every offloaded group, covering the largest group block size.
+        offload_block_size = max(group.block_size for group in offloaded_groups)
+        offload_chunk_bytes = round_up(
+            sum(group.page_size_bytes for group in offloaded_groups),
+            SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
         )
         parallel = vllm_config.parallel_config
         num_hosts = parallel.world_size // parallel.local_world_size
-        indexer_replicated = get_device_runtime().capabilities.shared_region and (
+        offload_replicated = get_device_runtime().capabilities.shared_region and (
             use_replicated_offload_layout(
                 vllm_config,
                 kv_cache_groups_tp_replicas(
-                    [indexer_group],
+                    offloaded_groups,
                     parallel.tensor_parallel_size,
                     parallel.decode_context_parallel_size,
                 ),
             )
         )
-        indexer_copies = num_hosts if indexer_replicated else parallel.world_size
+        offload_copies = num_hosts if offload_replicated else parallel.world_size
         if not gqa_host_specs:
             host_pool_copies = num_hosts if shared_host_pool else parallel.world_size
         logical_block_bytes += cdiv(
-            indexer_chunk_bytes * gpu_block_size * indexer_copies,
-            indexer_block_size * host_pool_copies,
+            offload_chunk_bytes * gpu_block_size * offload_copies,
+            offload_block_size * host_pool_copies,
         )
     host_num_blocks = host_budget // logical_block_bytes
-    indexer_offload_bytes = (
-        cdiv(host_num_blocks * gpu_block_size, indexer_block_size)
-        * indexer_chunk_bytes
-        * indexer_copies
+    offload_tier_bytes = (
+        cdiv(host_num_blocks * gpu_block_size, offload_block_size)
+        * offload_chunk_bytes
+        * offload_copies
         // host_pool_copies
-        if indexer_block_size
+        if offload_block_size
         else 0
     )
     if host_num_blocks <= 0:
@@ -432,8 +439,8 @@ def create_hisparse_layout(
         host_num_blocks * gpu_block_size,
         host_num_blocks * host_block_stride / GiB_bytes,
         "per replica, shared by its TP ranks" if shared_host_pool else "per rank",
-        f" and {indexer_offload_bytes / GiB_bytes:.2f} GiB for the indexer offload tier"
-        if indexer_offload_bytes
+        f" and {offload_tier_bytes / GiB_bytes:.2f} GiB for the KV offload tier"
+        if offload_tier_bytes
         else "",
     )
 

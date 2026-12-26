@@ -525,7 +525,9 @@ def test_sync_load_budget_must_not_be_negative():
         )
 
 
-def test_hisparse_offloads_only_indexer_group():
+def test_hisparse_offloads_every_device_prefix_group():
+    """HiSparse owns only the host-resident group; a prefix hit also needs the
+    device-only groups (indexer, Mamba state), so all of them are offloaded."""
     host = make_kv_cache_group(
         ["source"],
         _full_attention_spec(),
@@ -539,7 +541,7 @@ def test_hisparse_offloads_only_indexer_group():
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
-        kv_cache_groups=[host, indexer],
+        kv_cache_groups=[host, indexer, _mamba_group(["mamba"])],
         hisparse_host_num_blocks=4,
     )
     config = _make_vllm_config()
@@ -552,8 +554,11 @@ def test_hisparse_offloads_only_indexer_group():
 
     assert [
         (group.group_id, group.layer_names) for group in offloading_config.groups
-    ] == [(1, ("indexer",))]
-    assert [group.group_idx for group in scheduler_config.kv_group_configs] == [1]
+    ] == [(1, ("indexer",)), (2, ("mamba",))]
+    assert [group.group_idx for group in scheduler_config.kv_group_configs] == [
+        1,
+        2,
+    ]
 
 
 @pytest.mark.parametrize("auto_total_host_mem_gib,expected", [(64, 10), (None, None)])
@@ -583,6 +588,60 @@ def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
     # 37 host blocks of 16 tokens fit in 10 indexer blocks of 64 tokens; an
     # explicit KV transfer config must size the tier itself.
     assert offloading_config.default_num_blocks == expected
+
+
+@pytest.mark.parametrize("length,slots_per_prefix", [(64, 4), (128, 6)])
+def test_hisparse_hybrid_offload_budget(
+    monkeypatch, tmp_path, length, slots_per_prefix
+):
+    """Auto mode keeps the host pool and the tier inside one byte budget.
+
+    Each independent prefix needs its own state in each recurrent group, so the
+    tier's token capacity follows from its real slot count, not the host pool's.
+    """
+    from transformers import OPTConfig
+
+    from vllm.config.attention import HiSparseConfig
+    from vllm.v1.hisparse.layout import create_hisparse_layout
+
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    OPTConfig(max_position_embeddings=length).save_pretrained(tmp_path)
+    config = create_vllm_config(
+        model=str(tmp_path),
+        max_model_len=length,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+    )
+    config.attention_config.hisparse_config = HiSparseConfig(auto_total_host_mem_gib=1)
+    groups = [
+        make_kv_cache_group(["source"], _mla_spec(), host_resident=True),
+        make_kv_cache_group(
+            ["indexer"],
+            _mla_spec(block_size=32, head_size=128),
+            role=KVCacheGroupRole.HISPARSE_INDEXER,
+        ),
+        _mamba_group(["state1"]),
+        _mamba_group(["state2"]),
+    ]
+    budget = 1 << 24
+    layout = create_hisparse_layout(config, groups, host_budget=budget)
+    cache = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        hisparse_host_num_blocks=layout.host_num_blocks,
+    )
+    spec = CPUOffloadingSpec(build_offloading_config(config, cache))
+    # One indexer slot per 32 tokens, plus one checkpoint per recurrent group.
+    info = spec.cpu_info
+    assert spec.num_chunks > 0
+    assert info.cpu_kv_cache_size_tokens == spec.num_chunks * length // slots_per_prefix
+    host_bytes = layout.host_num_blocks * layout.host_block_stride
+    assert host_bytes + info.cpu_kv_cache_size_bytes <= budget
 
 
 def test_hisparse_indexer_tier_is_single_copy_under_tp():
