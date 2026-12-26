@@ -608,6 +608,8 @@ CPU underprovisioning particularly impacts:
 
 If you observe that GPU utilization is lower than expected, CPU contention may be the bottleneck. Increasing the number of available CPU cores and even the clock speed can significantly improve end-to-end performance.
 
+For GPU serving, vLLM normally reduces PyTorch intra-op parallelism to one thread per worker after loading weights. If you set `OMP_NUM_THREADS`, vLLM preserves the effective PyTorch thread count and warns when it exceeds one. If you see this warning even with `OMP_NUM_THREADS=1`, check `MKL_NUM_THREADS`. [PyTorch gives it precedence over `OMP_NUM_THREADS`](https://docs.pytorch.org/docs/stable/threading_environment_variables.html).
+
 ## Attention Backend Selection
 
 vLLM supports multiple attention backends optimized for different hardware and use cases. The backend is automatically selected based on your GPU architecture, model type, and configuration, but you can also manually specify one for optimal performance.

@@ -289,29 +289,31 @@ def set_torch_threads_for_runtime() -> None:
     steady-state CPU op benefits from intra-op parallelism.
     Respects an externally-set OMP_NUM_THREADS.
     """
-    if (
-        omp_num_threads := os.environ.get("OMP_NUM_THREADS")
-    ) is not None and os.environ.get(OMP_NUM_THREADS_SET_BY_VLLM) != "1":
-        try:
-            if int(omp_num_threads) > 1:
-                logger.warning_once(
-                    "OMP_NUM_THREADS=%s is set; leaving Torch threads at %d "
-                    "for serving. Multi-threaded torch CPU ops during serving "
-                    "can degrade performance through spin-wait contention and "
-                    "cgroup CPU-quota throttling.",
-                    omp_num_threads,
-                    torch.get_num_threads(),
-                )
-        except ValueError:
-            pass
+    # MKL_NUM_THREADS can take precedence over OMP_NUM_THREADS in PyTorch.
+    num_threads = torch.get_num_threads()
+    if num_threads == 1:
         return
-    if torch.get_num_threads() != 1:
-        logger.info_once(
-            "Reducing Torch threads from %d to 1 for serving. Set "
-            "OMP_NUM_THREADS in the external environment to override.",
-            torch.get_num_threads(),
+    omp_num_threads = os.environ.get("OMP_NUM_THREADS")
+    if (
+        omp_num_threads is not None
+        and os.environ.get(OMP_NUM_THREADS_SET_BY_VLLM) != "1"
+    ):
+        logger.warning_once(
+            "OMP_NUM_THREADS=%s, MKL_NUM_THREADS=%s, leaving Torch threads at %d "
+            "for serving. Multi-threaded torch CPU ops during serving "
+            "can degrade performance through spin-wait contention and "
+            "cgroup CPU-quota throttling.",
+            omp_num_threads,
+            os.environ.get("MKL_NUM_THREADS", "unset"),
+            num_threads,
         )
-        torch.set_num_threads(1)
+        return
+    logger.info_once(
+        "Reducing Torch threads from %d to 1 for serving. Set "
+        "OMP_NUM_THREADS in the external environment to override.",
+        num_threads,
+    )
+    torch.set_num_threads(1)
 
 
 @contextlib.contextmanager
