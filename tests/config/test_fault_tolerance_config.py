@@ -2,13 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the fault-tolerance timeout warning."""
 
+import dataclasses
 import logging
 
 import pytest
+from fastapi import FastAPI
 
 from vllm.config.fault_tolerance import FaultToleranceConfig, warn_ft_config_conflicts
 from vllm.config.parallel import EPLBConfig, ParallelConfig
+from vllm.engine.arg_utils import EngineArgs
+from vllm.entrypoints.launchers.api_server.routers import register_api_routers
 from vllm.platforms import current_platform
+from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 RECOVERY = "engine_recovery_timeout_sec"
 RPC = "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS"
@@ -95,3 +100,122 @@ def test_elastic_ep_promotes_torch_nccl(monkeypatch, caplog_vllm):
         eplb_config=EPLBConfig(communicator="torch_nccl", use_async=False),
     )
     assert not any("NCCL watchdog" in m for m in messages)
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "expected_policy"),
+    [
+        (
+            [
+                "--fault-tolerance-config",
+                '{"request_failure_policy": "recompute"}',
+            ],
+            "recompute",
+        ),
+        (["--fault-tolerance-config", "{}"], "fail"),
+        (
+            ["--fault-tolerance-config.request_failure_policy", "recompute"],
+            "recompute",
+        ),
+    ],
+)
+def test_fault_tolerance_config_cli_auto_enables(
+    caplog_vllm, cli_args: list[str], expected_policy: str
+):
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    ns = parser.parse_args(cli_args)
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        engine_args = EngineArgs.from_cli_args(ns)
+
+    assert engine_args.enable_fault_tolerance is True
+    assert isinstance(engine_args.fault_tolerance_config, FaultToleranceConfig)
+    assert (
+        engine_args.fault_tolerance_config.request_failure_policy == expected_policy
+    )
+    assert any(
+        "--fault-tolerance-config was passed" in r.getMessage()
+        for r in caplog_vllm.records
+    )
+
+
+def test_fault_tolerance_config_omitted_stays_disabled(caplog_vllm):
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    ns = parser.parse_args([])
+    assert ns.fault_tolerance_config is None
+    assert ns.enable_fault_tolerance is False
+
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        engine_args = EngineArgs.from_cli_args(ns)
+
+    assert engine_args.enable_fault_tolerance is False
+    assert engine_args.fault_tolerance_config is None
+    assert not any(
+        "--fault-tolerance-config was passed" in r.getMessage()
+        for r in caplog_vllm.records
+    )
+    assert dataclasses.replace(engine_args, max_num_seqs=16).enable_fault_tolerance is (
+        False
+    )
+
+
+def test_fault_tolerance_config_with_explicit_enable_does_not_warn(caplog_vllm):
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    ns = parser.parse_args(
+        [
+            "--enable-fault-tolerance",
+            "--fault-tolerance-config",
+            '{"request_failure_policy": "recompute"}',
+        ]
+    )
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        engine_args = EngineArgs.from_cli_args(ns)
+
+    assert engine_args.enable_fault_tolerance is True
+    assert not any(
+        "--fault-tolerance-config was passed" in r.getMessage()
+        for r in caplog_vllm.records
+    )
+
+
+def test_fault_tolerance_config_dict_auto_enables(caplog_vllm):
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        engine_args = EngineArgs(
+            fault_tolerance_config={"request_failure_policy": "recompute"}
+        )
+
+    assert engine_args.enable_fault_tolerance is True
+    assert engine_args.fault_tolerance_config == FaultToleranceConfig(
+        request_failure_policy="recompute"
+    )
+    assert any(
+        "--fault-tolerance-config was passed" in r.getMessage()
+        for r in caplog_vllm.records
+    )
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "expected_registered"),
+    [
+        ([], False),
+        (["--enable-fault-tolerance"], True),
+        (
+            [
+                "--fault-tolerance-config",
+                '{"request_failure_policy": "recompute"}',
+            ],
+            True,
+        ),
+    ],
+)
+def test_register_api_routers_enables_fault_tolerance_from_config(
+    cli_args: list[str], expected_registered: bool
+):
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    ns = parser.parse_args(cli_args)
+    app = FastAPI()
+    app.state.args = ns
+    register_api_routers(ns, app, ("generate",))
+
+    paths = {route.path for route in app.routes}
+    assert ("/v1/fault_tolerance/status" in paths) is expected_registered
+    assert ("/v1/fault_tolerance/apply" in paths) is expected_registered

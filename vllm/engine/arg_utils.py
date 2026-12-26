@@ -868,9 +868,7 @@ class EngineArgs:
     optimization_level: OptimizationLevel = VllmConfig.optimization_level
     performance_mode: PerformanceMode = VllmConfig.performance_mode
 
-    fault_tolerance_config: FaultToleranceConfig = get_field(
-        ParallelConfig, "fault_tolerance_config"
-    )
+    fault_tolerance_config: FaultToleranceConfig | None = None
     enable_fault_tolerance: bool = ParallelConfig.enable_fault_tolerance
 
     kv_offloading_size: float | None = CacheConfig.kv_offloading_size
@@ -937,16 +935,17 @@ class EngineArgs:
             self.logging_config = LoggingConfig(**self.logging_config)
         if isinstance(self.model_share_config, dict):
             self.model_share_config = ModelShareConfig(**self.model_share_config)
-        if isinstance(self.fault_tolerance_config, dict):
+        if self.fault_tolerance_config is not None:
+            if isinstance(self.fault_tolerance_config, dict):
+                self.fault_tolerance_config = FaultToleranceConfig(
+                    **self.fault_tolerance_config
+                )
             if not self.enable_fault_tolerance:
                 logger.warning(
                     "--fault-tolerance-config was passed. Fault tolerance is being "
                     "automatically enabled."
                 )
                 self.enable_fault_tolerance = True
-            self.fault_tolerance_config = FaultToleranceConfig(
-                **self.fault_tolerance_config
-            )
         if isinstance(self.ir_op_priority, dict):
             self.ir_op_priority = IrOpPriorityConfig(**self.ir_op_priority)
 
@@ -1429,7 +1428,8 @@ class EngineArgs:
             "--enable-fault-tolerance", **parallel_kwargs["enable_fault_tolerance"]
         )
         parallel_group.add_argument(
-            "--fault-tolerance-config", **parallel_kwargs["fault_tolerance_config"]
+            "--fault-tolerance-config",
+            **{**parallel_kwargs["fault_tolerance_config"], "default": None},
         )
 
         # KV cache arguments
@@ -2795,7 +2795,11 @@ class EngineArgs:
             assigned_physical_gpu_ids=self._resolve_device_ids(),
             assigned_visible_device_ids=self._resolve_visible_device_ids(),
             enable_fault_tolerance=self.enable_fault_tolerance,
-            fault_tolerance_config=self.fault_tolerance_config,
+            fault_tolerance_config=(
+                self.fault_tolerance_config
+                if self.fault_tolerance_config is not None
+                else FaultToleranceConfig()
+            ),
             numa_bind=self.numa_bind,
             numa_bind_nodes=self.numa_bind_nodes,
             numa_bind_cpus=self.numa_bind_cpus,
