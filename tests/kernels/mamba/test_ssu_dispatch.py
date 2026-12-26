@@ -833,8 +833,6 @@ def test_replayssm_mixer_selects_flashinfer_layout(
     mixer.A = torch.empty(2)
     mixer.dt_bias = torch.empty(2)
     mixer.D = torch.empty(2)
-    mixer._replayssm_aux = None
-    mixer._plans_replayssm_decode = True
     ring_len = 17 + mixer.num_spec
     mixer.kv_cache = (
         torch.empty(3, 1),
@@ -933,7 +931,7 @@ def test_flashinfer_replay_seeds_across_cache_groups(checkpointing_kernel):
     batch = Mamba2ReplayBatchMetadata(slots, None, 1, 16, None, scratch)
     x = torch.empty(1, 1, 1)
     layers = {}
-    for name in names:
+    for name in reversed(names):
         cache = (
             x,
             x,
@@ -944,7 +942,6 @@ def test_flashinfer_replay_seeds_across_cache_groups(checkpointing_kernel):
         )
         layer = _replayssm_mixer(cache, x)
         layer.use_replayssm = layer.use_replayssm_trackers = True
-        layer._replayssm_aux = None
         layers[name] = layer
 
     pointers = []
@@ -963,14 +960,14 @@ def test_flashinfer_replay_seeds_across_cache_groups(checkpointing_kernel):
             0, 2**32, generator=generator
         )
         seeds = []
-        for layer in layers.values():
+        for name in names:
+            layer = layers[name]
             ctx = Mamba2ReplayDecodeContext(
                 batch,
                 *layer.kv_cache[-4:-1],
                 layer._replayssm_tracker,
-                layer._plans_replayssm_decode,
                 None,
-                layer._replayssm_aux,
+                layer._replayssm_seeds,
             )
             get_mamba_ssu_backend().replay_update(
                 x, x, x, x, x, x, None, None, dt_softplus=True, out=x, ctx=ctx
@@ -985,13 +982,24 @@ def test_flashinfer_replay_seeds_across_cache_groups(checkpointing_kernel):
         pointers.append(seeds[0].data_ptr())
     assert pointers[0] == pointers[1]
 
-    kv.kv_cache_groups = kv.kv_cache_groups[:1]
+    groups = kv.kv_cache_groups
+    kv.kv_cache_groups = groups[:1]
     assign_replayssm_decode_planners(kv, layers)
-    for i, layer in enumerate(layers.values()):
-        assert (layer._replayssm_aux is not None) == (i in (1, 3))
+    for i, name in enumerate(names):
+        assert (layers[name]._replayssm_seeds is not None) == (i in (1, 3))
+
+    # A new first layer can take over the same captured seed buffer.
+    old = layers[names[1]]._replayssm_seeds
+    assert old is not None and old.refresh_buffer is not None
+    kv.kv_cache_groups = groups[1:]
+    assign_replayssm_decode_planners(kv, layers)
+    new = layers[names[0]]._replayssm_seeds
+    assert new is not None and new.refresh_buffer is old.refresh_buffer
+    assert layers[names[1]]._replayssm_seeds is None
+
     config.enable_stochastic_rounding = False
     assign_replayssm_decode_planners(kv, layers)
-    assert all(layer._replayssm_aux is None for layer in layers.values())
+    assert all(layer._replayssm_seeds is None for layer in layers.values())
 
 
 def test_replayssm_ring_shape_extends_groups_for_head_shards():
@@ -1223,9 +1231,8 @@ def test_shared_graph_mixed_flush_checkpoint_bytes(dtype, philox_rounds):
             torch.zeros(3, device="cuda", dtype=torch.int32),
             torch.tensor([0, 0, 16], device="cuda", dtype=torch.int32),
         ),
-        is_planner_layer=False,
         state_scale=scale,
-        aux=None,
+        seeds=None,
     )
     args = dict(
         state=payload,
