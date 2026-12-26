@@ -81,7 +81,13 @@ There are several notable differences when using Ray:
 - When a single DP group requires multiple nodes, *e.g.* in case a single model replica needs to run on at least two nodes, make sure to set `VLLM_RAY_DP_PACK_STRATEGY="span"` in which case `--data-parallel-size-local` is ignored and will be automatically determined
 - Remote DP ranks will be allocated based on node resources of the Ray cluster
 
-Currently, the internal DP load balancing is done within the API server process(es) and is based on the running and waiting queues in each of the engines. This could be made more sophisticated in future by incorporating KV cache aware logic.
+By default, the Python frontend uses `--data-parallel-lb-mode req_count`. It considers running, waiting and in-flight requests, and penalizes queues under KV cache pressure.
+
+For disaggregated prefill nodes, set `--data-parallel-lb-mode prefill_tokens` on all nodes. The Python frontend then ranks engines by estimated uncomputed prompt tokens, breaking ties by request load. The estimate accounts for cached prefixes and scans at most 256 waiting requests across all queues. A decode-heavy rank with no prefill backlog can win over a rank with prompt work, so this mode is intended for prefill-only traffic. It is incompatible with external DP load balancing.
+
+API servers spawned together on one host reserve each dispatch under a shared lock. When all senders share those counters and successful sends reach admission, dispatched minus admitted tokens accounts exactly for work in transit across coordinator snapshots. Rejection after a successful send or an engine restart can leave stale reservations.
+
+Frontends on different hosts or without shared memory estimate missing work locally. Rotating the scan order only breaks ties, so multiple clients can still choose the same unique minimum.
 
 When deploying large DP sizes using this method, the API server process can become a bottleneck. In this case, the orthogonal `--api-server-count` command line option can be used to scale this out (for example `--api-server-count=4`). This is transparent to users - a single HTTP endpoint / port is still exposed. Note that this API server scale-out is "internal" and still confined to the "head" node.
 

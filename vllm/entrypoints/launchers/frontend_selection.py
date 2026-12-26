@@ -157,6 +157,8 @@ def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | No
     # `ServeSubcommand.cmd` starts the Python gRPC server before any frontend.
     if getattr(args, "grpc", False):
         return "grpc"
+    if args.data_parallel_lb_mode == "prefill_tokens":
+        return "data-parallel-lb-mode=prefill_tokens"
     if facts.runner_type != "generate":
         return f"runner-{facts.runner_type}"
     if facts.supports_transcription:

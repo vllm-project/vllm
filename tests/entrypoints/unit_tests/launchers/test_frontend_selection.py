@@ -118,6 +118,13 @@ def stub(monkeypatch):
         # Rule 2: what Rust never reads.
         (
             "auto",
+            ["--data-parallel-lb-mode", "prefill_tokens"],
+            TEXT,
+            "unreached",
+            FrontendDecision("python", "auto", "data-parallel-lb-mode=prefill_tokens"),
+        ),
+        (
+            "auto",
             ["--grpc"],
             TEXT,
             "unreached",
@@ -194,6 +201,12 @@ def test_resolve_frontend(stub, env, argv, facts, dry_run, expected):
     ("env", "argv", "facts"),
     [
         ("1", [], POOLING),
+        ("1", ["--data-parallel-lb-mode", "prefill_tokens"], TEXT),
+        (
+            "auto",
+            ["--grpc-port", "50051", "--data-parallel-lb-mode", "prefill_tokens"],
+            TEXT,
+        ),
         ("1", [], TRANSCRIPTION),
         ("1", ["--grpc"], TEXT),
         ("auto", ["--grpc-port", "50051"], POOLING),

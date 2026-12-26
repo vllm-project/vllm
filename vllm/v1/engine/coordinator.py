@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import copy
 import multiprocessing
 import multiprocessing.connection
 import time
@@ -14,6 +13,7 @@ from vllm.logger import configure_logging, init_logger
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import get_mp_context, set_process_title
 from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequestType
+from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.serial_utils import MsgpackDecoder
 from vllm.v1.utils import get_engine_client_zmq_addr, shutdown
 
@@ -78,8 +78,13 @@ class DPCoordinator:
 
         context = get_mp_context()
         parent_zmq_addr_pipe, child_zmq_addr_pipe = context.Pipe(duplex=False)
+        coordinator_cls = DPCoordinatorProc
+        if parallel_config.data_parallel_lb_mode == "prefill_tokens":
+            from vllm.v1.engine.dplb_prefill_stats import PrefillCoordinator
+
+            coordinator_cls = PrefillCoordinator
         self.proc: multiprocessing.Process = context.Process(
-            target=DPCoordinatorProc.run_coordinator,
+            target=coordinator_cls.run_coordinator,
             name="VLLM_DP_Coordinator",
             kwargs={
                 "engine_count": parallel_config.data_parallel_size,
@@ -144,13 +149,10 @@ class DPCoordinator:
             shutdown([self.proc], timeout=timeout)
 
 
-class EngineState:
-    def __init__(self):
-        # [waiting, running, kv_cache_usage]
-        self.request_counts: list[int | float] = [0, 0, 0.0]
-
-
 class DPCoordinatorProc:
+    output_type = EngineCoreOutputs
+    stats_type = SchedulerStats
+
     def __init__(
         self,
         engine_count: int,
@@ -160,13 +162,15 @@ class DPCoordinatorProc:
         set_process_title("DPCoordinator")
         self.ctx = zmq.Context()
 
-        self.engines = [EngineState() for _ in range(engine_count)]
+        # Each update replaces the whole snapshot, so empty ranks can share one.
+        self.engines = [self.stats_type()] * engine_count
 
         self.stats_update_interval_ms = min_stats_update_interval_ms
         self.enable_wave_coordination = enable_wave_coordination
 
-    @staticmethod
+    @classmethod
     def run_coordinator(
+        cls,
         engine_count: int,
         front_publish_address: str,
         back_output_address: str,
@@ -179,7 +183,7 @@ class DPCoordinatorProc:
         if logging_config is not None:
             configure_logging(logging_config)
 
-        coordinator = DPCoordinatorProc(
+        coordinator = cls(
             engine_count=engine_count,
             min_stats_update_interval_ms=min_stats_update_interval_ms,
             enable_wave_coordination=enable_wave_coordination,
@@ -204,7 +208,7 @@ class DPCoordinatorProc:
         back_publish_address: str,
         zmq_addr_pipe=None,
     ):
-        decoder = MsgpackDecoder(EngineCoreOutputs)
+        decoder = MsgpackDecoder(self.output_type)
 
         # For tracking request wave progression.
         current_wave = 0
@@ -214,7 +218,7 @@ class DPCoordinatorProc:
         stats_changed = False
         last_stats_step = -1
         last_stats_wave = -1
-        last_step_counts: list[list[int | float]] | None = None
+        last_step_stats: list[SchedulerStats] | None = None
 
         with (
             make_zmq_socket(
@@ -274,7 +278,7 @@ class DPCoordinatorProc:
                 # Wait at least 50ms to ensure we've received all stats for
                 # the current step. Only applicable to lockstep (MoE) DP;
                 # non-lockstep engines have no synchronized step boundaries.
-                if self.enable_wave_coordination and last_step_counts is None:
+                if self.enable_wave_coordination and last_step_stats is None:
                     min_timeout = 50
                 else:
                     min_timeout = 0
@@ -282,12 +286,13 @@ class DPCoordinatorProc:
                 events = poller.poll(timeout=max(min_timeout, wait_for - elapsed))
                 if not events:
                     # Poller timeout - publish current stats to front-ends.
-                    if last_step_counts is not None:
-                        engine_req_counts_list = last_step_counts
-                        last_step_counts = None
+                    if last_step_stats is not None:
+                        snapshot = last_step_stats
+                        last_step_stats = None
                     else:
-                        engine_req_counts_list = self._get_engine_counts()
+                        snapshot = self.engines
                         stats_changed = False
+                    engine_req_counts_list = self._get_engine_counts(snapshot)
 
                     to_publish = (engine_req_counts_list, current_wave, engines_running)
                     publish_front.send(msgspec.msgpack.encode(to_publish))
@@ -330,7 +335,7 @@ class DPCoordinatorProc:
                         current_count = len(self.engines)
                         if new_engine_count > current_count:
                             for _ in range(new_engine_count - current_count):
-                                self.engines.append(EngineState())
+                                self.engines.append(self.stats_type())
                             # NOTE(yongji): handle the case
                             # where newly started engines have current_wave = 0
                             # if existing engines just finished a wave
@@ -376,7 +381,6 @@ class DPCoordinatorProc:
                             continue
                         # 1. Updated request load stats - update our local
                         # state with these.
-                        stats = self.engines[eng_index].request_counts
                         if self.enable_wave_coordination:
                             # Steps are synchronized across lockstep (MoE) DP
                             # ranks; snapshot counts at step boundaries.
@@ -388,9 +392,7 @@ class DPCoordinatorProc:
                                 and stats_step > last_stats_step
                             ):
                                 if stats_changed:
-                                    last_step_counts = self._get_engine_counts(
-                                        do_copy=True
-                                    )
+                                    last_step_stats = self.engines.copy()
                                 last_stats_step = stats_step
                                 last_stats_wave = stats_wave
                             elif stats_wave != last_stats_wave or (
@@ -408,9 +410,7 @@ class DPCoordinatorProc:
                                     last_stats_wave,
                                     last_stats_step,
                                 )
-                        stats[0] = scheduler_stats.num_waiting_reqs
-                        stats[1] = scheduler_stats.num_running_reqs
-                        stats[2] = scheduler_stats.kv_cache_usage
+                        self.engines[eng_index] = scheduler_stats
                         stats_changed = True
 
                     # Wave coordination: handle wave completion and start notifications
@@ -462,8 +462,8 @@ class DPCoordinatorProc:
         wave_encoded = msgspec.msgpack.encode((wave, exclude_engine_index))
         socket.send_multipart((EngineCoreRequestType.START_DP_WAVE.value, wave_encoded))
 
-    def _get_engine_counts(self, do_copy=False) -> list[list[int | float]]:
-        """Return list of [waiting, running] count lists for each engine."""
-        if do_copy:
-            return [copy.copy(e.request_counts) for e in self.engines]
-        return [e.request_counts for e in self.engines]
+    @staticmethod
+    def _get_engine_counts(snapshot: list[SchedulerStats]) -> list[list[int | float]]:
+        return [
+            [s.num_waiting_reqs, s.num_running_reqs, s.kv_cache_usage] for s in snapshot
+        ]

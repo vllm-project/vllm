@@ -44,6 +44,7 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
+DataParallelLBMode = Literal["req_count", "prefill_tokens"]
 EPLBPolicyOption = Literal["default", "lpt_2d"]
 DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
@@ -320,6 +321,11 @@ class ParallelConfig:
     between local data parallel ranks, but an external LB balances
     between vLLM nodes/replicas. Set explicitly in conjunction with
     --data-parallel-start-rank."""
+    data_parallel_lb_mode: DataParallelLBMode = "req_count"
+    """Internal DP routing uses request counts by default. On prefill-only
+    nodes, `prefill_tokens` favors ranks with fewer uncomputed prompt tokens,
+    even if busy decoding. API servers spawned together share reservations.
+    Without shared memory, clients can converge on the same least-loaded rank."""
     is_moe_model: bool | None = None
     """Whether the deployed model is MoE (if known)."""
     enable_hc_sp: bool = False
@@ -770,6 +776,12 @@ class ParallelConfig:
         if self.data_parallel_size <= 1 and self.data_parallel_external_lb:
             raise ValueError(
                 "data_parallel_external_lb can only be set when data_parallel_size > 1"
+            )
+
+        if self.data_parallel_external_lb and self.data_parallel_lb_mode != "req_count":
+            raise ValueError(
+                f"data_parallel_lb_mode={self.data_parallel_lb_mode!r} cannot be "
+                "combined with data_parallel_external_lb (internal DP LB is disabled)."
             )
 
         if self.numa_bind_nodes is not None or self.numa_bind_cpus is not None:
@@ -1250,6 +1262,7 @@ class ParallelConfig:
             "data_parallel_backend",
             "data_parallel_external_lb",
             "data_parallel_hybrid_lb",
+            "data_parallel_lb_mode",
             "data_parallel_master_ip",
             "data_parallel_master_port",
             "_data_parallel_master_port_list",

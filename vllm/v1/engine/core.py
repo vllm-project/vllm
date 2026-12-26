@@ -1473,6 +1473,15 @@ class EngineCoreProc(EngineCore):
                 internal_dp_balancing,
             )
 
+            if internal_dp_balancing and (
+                vllm_config.parallel_config.data_parallel_lb_mode == "prefill_tokens"
+            ):
+                from vllm.v1.engine.dplb_prefill_stats import PrefillStatsPublisher
+
+                self._maybe_publish_request_counts = PrefillStatsPublisher(
+                    self.scheduler, self.output_queue, self
+                )
+
             # Initialize fault tolerance settings.
             self.enable_fault_tolerance = (
                 vllm_config.parallel_config.enable_fault_tolerance

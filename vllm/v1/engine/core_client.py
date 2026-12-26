@@ -178,6 +178,10 @@ class EngineCoreClient(ABC):
                     renderer=renderer,
                 )
             # Internal load balancer - client balances to all DP ranks.
+            if parallel_config.data_parallel_lb_mode == "prefill_tokens":
+                from vllm.v1.engine.dplb_prefill_tokens import PrefillTokenAsyncMPClient
+
+                return PrefillTokenAsyncMPClient(*client_args, renderer=renderer)
             return DPLBAsyncMPClient(
                 *client_args,
                 renderer=renderer,
