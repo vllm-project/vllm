@@ -23,10 +23,6 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
 
-TOPK_SELECTOR_ATTR = "topk_selector"
-"""Attribute of a Transformers DSA indexer holding the module that scores the keys
-and selects the top-k, which is the only part of the indexer that uses its cache."""
-
 QUANT_BLOCK_SIZE = 128
 """Group size for quantizing indexer queries and keys to FP8."""
 
@@ -47,12 +43,12 @@ direct_register_custom_op(
 
 
 class TopkSelector(nn.Module):
-    """Replaces a Transformers DSA indexer's `topk_selector`, keeping the indexer keys
-    in the paged KV cache and writing the top-k to the buffer the sparse MLA layers
-    read."""
+    """Replaces a Transformers DSA indexer's `selector`, keeping the indexer keys in the
+    paged KV cache and writing the top-k to the buffer the sparse MLA layers read."""
 
     def __init__(
         self,
+        selector: nn.Module,
         vllm_config: "VllmConfig",
         config: "PreTrainedConfig",
         topk_indices_buffer: torch.Tensor,
@@ -66,6 +62,8 @@ class TopkSelector(nn.Module):
                 f"DSA indexers need `index_head_dim={QUANT_BLOCK_SIZE}`, "
                 f"got {head_dim}."
             )
+        self.weights_proj = selector.weights_proj
+        self.scaling = selector.softmax_scale * selector.n_heads**-0.5
         # FP8 keys with one float32 scale per quantization block
         k_cache = DeepseekV32IndexerCache(
             head_dim=head_dim + head_dim // QUANT_BLOCK_SIZE * 4,
@@ -88,18 +86,20 @@ class TopkSelector(nn.Module):
         self,
         query: torch.Tensor,
         key: torch.Tensor,
-        weights: torch.Tensor,
-        attention_mask: torch.Tensor | None,
-        scaling: float,
-        cache: None = None,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs,
     ) -> torch.Tensor:
+        weights = self.weights_proj(hidden_states)
         # [batch=1, num_tokens, ...] -> [num_tokens, ...]
         query, key, weights = (x.flatten(0, 1) for x in (query, key, weights))
         query_fp8, query_scale = per_token_group_quant_fp8(
             query.flatten(0, 1), QUANT_BLOCK_SIZE, use_ue8m0=True
         )
         # Fold the per-head query scale into the head weights
-        weights = weights * query_scale.view(weights.shape) * scaling
+        weights = weights * query_scale.view(weights.shape) * self.scaling
         # Keys are quantized as they are written to the indexer cache. The first
         # argument only provides the number of tokens and the device.
-        return self.sparse_attn_indexer(key, query_fp8.view(query.shape), key, weights)
+        topk = self.sparse_attn_indexer(key, query_fp8.view(query.shape), key, weights)
+        # No rows, or Transformers would build a `[num_tokens, num_tokens]` mask
+        return topk.new_empty((1, 0, topk.shape[1]))

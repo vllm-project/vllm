@@ -137,8 +137,6 @@ class MLAFuser(StackedFuser):
         )
         if self.q_a_proj_name is not None:
             info_str += "; " + super().info(name).removeprefix("Fused: ")
-        if self.indexer_name is not None:
-            info_str += f"; {self.indexer_name} -> Indexer (DSA)"
         return info_str
 
     @property

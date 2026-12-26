@@ -50,7 +50,7 @@ from vllm.model_executor.model_loader.reload import (
     start_reload,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.transformers import causal
+from vllm.model_executor.models.transformers import base, causal, dsa
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
     _OpaqueBaseModel,
@@ -58,8 +58,10 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
+from vllm.model_executor.models.transformers.fuser import get_fuser
 from vllm.model_executor.models.transformers.fusers import (
     AttentionFuser,
+    MLAFuser,
     MMEncoderAttentionFuser,
 )
 from vllm.model_executor.models.transformers.fusers.attention import (
@@ -446,13 +448,13 @@ def test_mla(vllm_runner: type[VllmRunner], example_prompts: list[str]) -> None:
 
 @pytest.fixture(scope="module")
 def tiny_dsa_path(tmp_path_factory) -> str:
-    """A random GLM-MoE-DSA with GLM-5's attention geometry, which the sparse MLA
-    kernels need, and an `index_topk` small enough for prompts to exceed it."""
+    """A random GLM-MoE-DSA with GLM-5's attention geometry and `index_topk`, which the
+    SM120 sparse MLA kernel needs."""
     from transformers import AutoTokenizer, GlmMoeDsaConfig
     from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa
 
-    if not hasattr(modeling_glm_moe_dsa, "GlmMoeDsaIndexerTopkSelector"):
-        pytest.skip("Transformers has no DSA indexer `topk_selector`")
+    if not hasattr(modeling_glm_moe_dsa, "GlmMoeDsaIndexerSelector"):
+        pytest.skip("Transformers has no DSA indexer `selector`")
 
     tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer")
     config = GlmMoeDsaConfig(
@@ -465,7 +467,7 @@ def tiny_dsa_path(tmp_path_factory) -> str:
         num_experts_per_tok=2,
         first_k_dense_replace=1,
         q_lora_rank=256,
-        index_topk=128,
+        index_topk=2048,
         # HF always interleaves the indexer RoPE, native only if GLM-5 says so
         indexer_rope_interleave=True,
         # Native only creates `e_score_correction_bias` for `noaux_tc`, like GLM-5
@@ -496,13 +498,13 @@ def test_dsa(
     from vllm.model_executor.layers.attention import MLAAttention
     from vllm.model_executor.models.transformers.dsa import TopkSelector
 
-    # About 1000 tokens, so the indexer keeps only one key in eight
+    # About 8000 tokens, so the indexer keeps only one key in four
     rotations = [example_prompts[i:] + example_prompts[:i] for i in range(4)]
-    prompts = [" ".join(rotation * 6) for rotation in rotations]
+    prompts = [" ".join(rotation * 48) for rotation in rotations]
     args = (prompts, 32, 5)
     # Sparse MLA backends only support 64-token blocks
     kwargs: dict[str, Any] = {
-        "max_model_len": 2048,
+        "max_model_len": 16384,
         "enforce_eager": True,
         "block_size": 64,
     }
@@ -1101,6 +1103,65 @@ def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int, caplog_
     with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`.*{hint}"):
         Base._create_attention_instances(model)
     assert f"`{layer_type}` layers as full attention" in caplog_vllm.text
+
+    model.text_config = SimpleNamespace(index_topk=0)  # Implies `indexed_attention`
+    with pytest.raises(ValueError, match="Layer 0 uses `indexed_attention`"):
+        Base._create_attention_instances(model)
+
+
+def test_dsa_only_above_index_topk(monkeypatch, default_vllm_config, caplog_vllm):
+    """Above `index_topk` tokens, `indexed_attention` layers and layers with an indexer
+    are sparse. No top-k is returned, or Transformers would build a quadratic mask."""
+    # Records the arguments
+    monkeypatch.setattr(base, "MLAAttention", SimpleNamespace)
+    # Layers without an indexer are dense (Dots3 Note) or reuse a top-k (GLM-5.2)
+    model = build_model("glm_moe_dsa", index_topk=64, index_topk_pattern="FSSS")
+    model.config.layer_types = ["full_attention", "full_attention", "indexed_attention"]
+    prefixes = [f"layers.{i}.self_attn" for i in range(3)]
+    attn = model.layers[0].self_attn
+    attn_fuser = get_fuser(attn, AttentionFuser)
+    default_vllm_config.model_config = model_config = SimpleNamespace(
+        hf_text_config=model.config,
+        model_arch_config=[SimpleNamespace(head_size=16)] * 3,
+        get_num_attention_heads=lambda *_: 4,
+    )
+    default_vllm_config.attention_config.sparse_mla_prefill_workspace_factor = 2
+    backend = SimpleNamespace(
+        text_config=model.config,
+        model_config=model_config,
+        vllm_config=default_vllm_config,
+        parallel_config=None,
+        cache_config=None,
+        quant_config=None,
+        attention_fusers={i: (p, attn_fuser) for i, p in enumerate(prefixes)},
+        fusers={p: [get_fuser(model.get_submodule(p), MLAFuser)] for p in prefixes},
+        get_submodule=model.get_submodule,
+        _get_attn_cls=lambda: SimpleNamespace,
+        _pp_indices=lambda: (0, 3),
+    )
+
+    def is_sparse(max_model_len: int) -> list[bool]:
+        model_config.max_model_len = max_model_len
+        Base._create_attention_instances(backend)
+        return [hasattr(model.get_submodule(p).attn, "use_sparse") for p in prefixes]
+
+    assert is_sparse(64) == [False, False, False]
+    assert "full attention" not in caplog_vllm.text
+
+    attn.indexer = nn.Module()
+    with pytest.raises(ValueError, match="no `selector`.*--max-model-len 64"):
+        is_sparse(65)
+
+    attn.indexer.selector = SimpleNamespace(
+        weights_proj=nn.Linear(4, 2), softmax_scale=1.0, n_heads=2
+    )
+    assert is_sparse(65) == [True, False, True]
+
+    monkeypatch.setattr(dsa, "per_token_group_quant_fp8", lambda x, *_, **k: (x, x))
+    selector = attn.get_submodule("indexer.selector")
+    selector.sparse_attn_indexer.forward = lambda *_: torch.zeros(3, 64)
+    args = (torch.ones(1, 3, 2, 1), torch.ones(1, 3, 1), torch.ones(1, 3, 4), None)
+    assert selector(*args).shape == (1, 0, 64)
 
 
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)
