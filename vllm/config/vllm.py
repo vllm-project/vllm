@@ -3415,6 +3415,16 @@ class VllmConfig:
             # Allowing missing tensors still requires enabling embedding inputs
             # for the frontend to accept metadata-only requests.
             mm_config.enable_mm_embeds = True
+            # enable_mm_embeds feeds into supports_multimodal_inputs, whose
+            # result was already baked into model_arch_config (and the sticky
+            # _supports_multimodal_inputs_cache) back in
+            # ModelConfig.__post_init__, before this derived flip. Refresh the
+            # baked decision so is_mm_prefix_lm agrees with the live
+            # supports_multimodal_inputs, and so with_hf_config copies inherit
+            # a cache entry matching the new mm state. This also repopulates
+            # the cache under the flipped key via
+            # _supports_multimodal_for_mm_prefix.
+            model_config.model_arch_config = model_config.get_model_arch_config()
             logger.info_once(
                 "EC/KV consumer: accepting pre-computed-embedding inputs, "
                 "which this role is sent by definition."

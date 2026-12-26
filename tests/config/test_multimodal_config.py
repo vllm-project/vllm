@@ -712,6 +712,49 @@ def test_consumer_resolves_mm_embedding_inputs(
     assert mm_config.enable_mm_embeds is expected
 
 
+def test_consumer_flip_refreshes_model_arch_config():
+    """The enable_mm_embeds flip must refresh the baked model_arch_config.
+
+    `ModelConfig.__post_init__` bakes `is_mm_prefix_lm` from
+    `supports_multimodal_inputs` *before* `VllmConfig.__post_init__` flips
+    `enable_mm_embeds` for EC/KV consumers. Without a refresh, the
+    materialized `is_mm_prefix_lm` stays at its pre-flip value while the live
+    `supports_multimodal_inputs` re-evaluates to True, and `with_hf_config`
+    copies inherit a cache that no longer matches the new mm state (so the
+    sticky-cache protection documented on `_supports_multimodal_for_mm_prefix`
+    is lost). gemma3 is used because its convertor maps
+    `supports_multimodal` into `is_mm_prefix_lm`.
+    """
+    model_config = ModelConfig(
+        "google/gemma-3-4b-it",
+        limit_mm_per_prompt={"image": 0},
+    )
+    # Pre-flip: all limits are 0, so the deployment is configuration-disabled.
+    assert model_config.supports_multimodal_inputs is False
+    assert model_config.model_arch_config.is_mm_prefix_lm is False
+
+    vllm_config = MagicMock(spec=VllmConfig)
+    vllm_config.model_config = model_config
+    vllm_config.ec_transfer_config = None
+    vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="ExampleConnector", kv_role="kv_consumer"
+    )
+
+    VllmConfig._resolve_mm_embedding_inputs(vllm_config)
+
+    # The flip re-enables multimodal inputs for the consumer...
+    assert model_config.multimodal_config.enable_mm_embeds is True
+    assert model_config.supports_multimodal_inputs is True
+    # ...and the materialized arch config must agree with the live query.
+    assert model_config.model_arch_config.is_mm_prefix_lm is True
+
+    # `with_hf_config` deep-copies the refreshed cache onto text submodules,
+    # restoring the sticky-cache protection for the new mm state.
+    text_config = copy.deepcopy(model_config)
+    text_config.hf_config = model_config.hf_text_config
+    assert text_config._supports_multimodal_for_mm_prefix() is True
+
+
 def test_mm_embeds_disabled_per_modality():
     mm_config = MultiModalConfig(
         enable_mm_embeds=True,
