@@ -17,8 +17,6 @@ logger = init_logger(__name__)
 
 
 class XPUwNa16LinearKernel(MPLinearKernel):
-    backend = "xpu"
-
     @classmethod
     def get_min_capability(cls) -> int:
         return -1
@@ -120,8 +118,6 @@ class XPUW4A8IntLinearKernel(MPLinearKernel):
     Weights are symmetric group-quantized int4 packed as uint4.
     Activations are dynamically quantized per-token to symmetric int8.
     """
-
-    backend = "xpu"
 
     @classmethod
     def get_min_capability(cls) -> int:

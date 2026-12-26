@@ -23,8 +23,6 @@ from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 class XPUMxFp8LinearKernel(Mxfp8LinearKernel):
     """MXFP8 W8A8 GEMM on XPU."""
 
-    backend = "xpu"
-
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
