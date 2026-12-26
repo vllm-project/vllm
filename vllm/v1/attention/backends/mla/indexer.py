@@ -1190,7 +1190,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 "DCP with sparse indexer KV compression "
                 f"(compress_ratio={self.compress_ratio}) requires "
                 "--cp-kv-cache-interleave-size to be a multiple of it; "
-                "DeepSeek-V4 is not supported."
+                "DeepSeek-V4's cache layout is not supported."
             )
         # DCP interleave in units of compressed states.
         self.compressed_cp_interleave_size = (

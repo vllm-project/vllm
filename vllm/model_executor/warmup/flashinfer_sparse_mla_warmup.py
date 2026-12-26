@@ -316,7 +316,7 @@ def deepseek_v4_sparse_mla_attention_warmup(worker: "Worker") -> None:
         return
 
     logger.info(
-        "Warming up DeepSeek V4 sparse MLA attention for mixed tokens=%s.",
+        "Warming up compressed sparse MLA attention for mixed tokens=%s.",
         mixed_tokens,
     )
     mixed_warmup_done = _deepseek_v4_sparse_mla_decode_autotune(worker, mixed_tokens)
