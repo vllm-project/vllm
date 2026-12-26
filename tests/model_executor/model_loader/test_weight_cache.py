@@ -448,16 +448,45 @@ def _check_ple_table(
     raise AssertionError("Could not locate PLE weight mapping in /proc/self/maps")
 
 
+def _check_ple_disk_table(table_path: str, model: torch.nn.Module) -> tuple[int, int]:
+    from vllm.models.qwen4_exp.nvidia.ngram_embedding import (
+        Qwen4ExpPLEDiskOffloadEmbedding,
+    )
+
+    table = model.get_submodule(table_path)
+    assert isinstance(table, Qwen4ExpPLEDiskOffloadEmbedding)
+    # Bound to the checkpoint files, with staging buffers on this GPU.
+    assert table._bound and table._fds
+    assert all(os.path.isfile(path) for path in table._fds)
+    for staging, host in table._planes.values():
+        assert staging.is_cuda and host.is_pinned()
+    return os.getpid(), 0
+
+
 @pytest.mark.parametrize(
-    "dp_shared_memory",
+    "dp_shared_memory,disk_offload",
     [
         pytest.param(
+            False,
             False,
             id="private_pinned",
             marks=pytest.mark.distributed(num_gpus=1),
         ),
         pytest.param(
+            False,
             True,
+            id="disk_offload",
+            marks=[
+                pytest.mark.distributed(num_gpus=1),
+                pytest.mark.skipif(
+                    not current_platform.is_cuda(),
+                    reason="Qwen4Exp PLE disk offload is tested on CUDA",
+                ),
+            ],
+        ),
+        pytest.param(
+            True,
+            False,
             id="dp_shared",
             marks=[
                 pytest.mark.distributed(num_gpus=2),
@@ -469,7 +498,9 @@ def _check_ple_table(
         ),
     ],
 )
-def test_ipc_cache_tiny_qwen4_exp_ple_restart(enable_pickle, dp_shared_memory):
+def test_ipc_cache_tiny_qwen4_exp_ple_restart(
+    enable_pickle, dp_shared_memory, disk_offload
+):
     """Offloaded PLE tables match baseline outputs across preload restarts."""
     import asyncio
     from functools import partial
@@ -488,10 +519,10 @@ def test_ipc_cache_tiny_qwen4_exp_ple_restart(enable_pickle, dp_shared_memory):
     table_path = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
     dp_size = 2 if dp_shared_memory else 1
     engram_dict: dict[str, Any] = {
-        "cpu_offload": True,
+        "cpu_offload": not disk_offload,
         "dp_shared_memory": dp_shared_memory,
         "use_thp": False,
-        "disk_offload": False,
+        "disk_offload": disk_offload,
     }
     attention_dict: dict[str, Any] = {"indexer_kv_dtype": "bf16"}
     kernel_dict: dict[str, Any] = {
@@ -552,7 +583,11 @@ def test_ipc_cache_tiny_qwen4_exp_ple_restart(enable_pickle, dp_shared_memory):
         finally:
             engine.shutdown()
 
-    check_offloaded = partial(_check_ple_table, table_path, dp_shared_memory)
+    check_offloaded = (
+        partial(_check_ple_disk_table, table_path)
+        if disk_offload
+        else partial(_check_ple_table, table_path, dp_shared_memory)
+    )
     if dp_shared_memory:
         baseline_checked, baseline = asyncio.run(run_engine(base_args, check_offloaded))
         assert baseline_checked[0][1] == baseline_checked[1][1]

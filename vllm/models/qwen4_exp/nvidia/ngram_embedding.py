@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp n-gram embeddings with device, host, disk and peer storage."""
 
+import dataclasses
 import mmap
 import os
 from collections.abc import Iterable
 
 import torch
+from safetensors import safe_open
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
@@ -20,7 +22,9 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
+from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 from vllm.utils.platform_utils import is_uva_available
@@ -79,16 +83,19 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._distinct_rows = {
-            name: torch.empty_like(host).view(torch.uint8).flatten(0, 1)
-            for name, (_, host) in self._planes.items()
-        }
         self._dummy = get_current_vllm_config().load_config.load_format == "dummy"
         self._shards: dict[str, dict[int, torch.Tensor]] = {n: {} for n in self._planes}
         self._shard_size = 0
         self._bound = False
         self._fds: dict[str, int] = {}
         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _allocate_staging(self, device: torch.device, rows: tuple[int, int]) -> None:
+        super()._allocate_staging(device, rows)
+        self._distinct_rows = {
+            name: torch.empty_like(host).view(torch.uint8).flatten(0, 1)
+            for name, (_, host) in self._planes.items()
+        }
 
     def allocate_embedding_weight(
         self,
@@ -125,6 +132,8 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         if self._bound or self._dummy:
             self._bound = True
             return
+        if is_weights_pre_processed() and not any(self._shards.values()):
+            self._accept_shards_from_checkpoint()
         for name, shards in self._shards.items():
             rows = sum(shard.shape[0] for shard in shards.values())
             if rows != self.org_vocab_size:
@@ -146,6 +155,57 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
             self._sources[name] = (fds, bases)
         self._shards.clear()
         self._bound = True
+
+    def _accept_shards_from_checkpoint(self) -> None:
+        """Open the checkpoint shards a loader would have handed over.
+
+        `ipc_cache` builds the model on the meta device and runs no loader, so
+        the staging buffers are meta tensors and no shard views arrived.
+        """
+        from vllm.model_executor.model_loader.default_loader import (
+            DefaultModelLoader,
+        )
+        from vllm.model_executor.model_loader.utils import get_model_architecture
+
+        vllm_config = get_current_vllm_config()
+        model_config = vllm_config.model_config
+        device = torch.device(
+            current_platform.device_type, torch.accelerator.current_device_index()
+        )
+        self._allocate_staging(device, tuple(self._host_ids.shape))
+
+        model_cls, _ = get_model_architecture(model_config)
+        mapper = getattr(model_cls, "hf_to_vllm_mapper", None)
+        loader = DefaultModelLoader(
+            dataclasses.replace(
+                vllm_config.load_config,
+                load_format="safetensors",
+                model_loader_extra_config={},
+            )
+        )
+        _, files, _, _ = loader._prepare_weights(
+            model_config.model,
+            subfolder=None,
+            revision=model_config.revision,
+            fall_back_to_pt=False,
+            allow_patterns_overrides=None,
+        )
+        prefix = f"{self.prefix}.shard_"
+        found: list[tuple[int, str, torch.Tensor]] = []
+        for path in files:
+            with safe_open(path, framework="pt") as checkpoint:
+                for key in checkpoint.keys():  # noqa: SIM118
+                    name = key if mapper is None else mapper.map_name(key)
+                    if name is None or not name.startswith(prefix):
+                        continue
+                    index, _, plane = name[len(prefix) :].partition(".")
+                    if index.isdigit() and plane in self._shards:
+                        # A zero-copy view of the file, as the loader passes it.
+                        found.append((int(index), plane, checkpoint.get_tensor(key)))
+        # The loader's shard size: every shard but the last is full.
+        shard_size = max((view.shape[0] for _, _, view in found), default=0)
+        for index, plane, view in found:
+            self.accept_checkpoint_shard(index, view, shard_size, plane)
 
     def _gather_host_rows(self, ids: torch.Tensor) -> None:
         num_tokens = ids.shape[0]
@@ -455,12 +515,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "UVA is unavailable; staging the CPU-offloaded PLE rows from host RAM."
             )
             embedding_cls = Qwen4ExpPLEHostMemoryEmbedding
-        # Disk-offload state is loader-owned, and processed-weight loading cannot
-        # materialize the ordinary attributes used by host staging.
-        if embedding_cls in (
-            Qwen4ExpPLEDiskOffloadEmbedding,
-            Qwen4ExpPLEHostMemoryEmbedding,
-        ):
+        # Processed-weight loading cannot materialize the host-memory table's
+        # staging; the disk-offloaded table rebuilds its own.
+        if embedding_cls is Qwen4ExpPLEHostMemoryEmbedding:
             embedding_quant_method.supports_pre_processed_weights = False
         # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
         # Disk-offload ranks hold full rows, so they only shard tokens.
