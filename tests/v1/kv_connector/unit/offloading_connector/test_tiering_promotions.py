@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """How much of a request's offloaded prefix gets loaded when the promotion it
-needs does not fit in the CPU tier.
+needs does not fit in the CPU tier, or takes longer than prefilling.
 
 Runs the real engine scheduler, OffloadingConnector and TieringOffloadingManager
 with a small CPU tier and the example secondary tier made to hold every key, so
@@ -12,6 +12,8 @@ its num_computed_tokens then measures how much offloaded KV actually loaded.
 Expected hits: How many tokens we expect to load for different attention patterns;
 """
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
@@ -28,6 +30,9 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
 )
 from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+    scheduler as scheduler_module,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
@@ -39,10 +44,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.platforms import current_platform
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
+from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
@@ -139,7 +146,11 @@ def _serve(scheduler, prompt_chunks):
     return hit
 
 
-def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
+@contextmanager
+def _tiering_scheduler(
+    layout, **extra_config
+) -> Generator[tuple[Scheduler, TieringOffloadingManager, ExampleSecondaryTierManager]]:
+    """Yield a scheduler whose secondary tier is empty."""
     mixed = layout == "full/full8"
     vllm_config = create_vllm_config(
         block_size=2 * BS if mixed else BS,
@@ -155,6 +166,7 @@ def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
             "cpu_bytes_to_use": CAPACITY_CHUNKS
             * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
             "secondary_tiers": [{"type": "example"}],
+            **extra_config,
         },
     )
     kv_cache_config = KVCacheConfig(
@@ -176,18 +188,22 @@ def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
             assert isinstance(manager, TieringOffloadingManager)
             secondary = manager.secondary_tiers[0]
             assert isinstance(secondary, ExampleSecondaryTierManager)
-            secondary.chunks = _HoldsEverything()
             assert manager.primary_tier._get_num_free_chunks() == CAPACITY_CHUNKS
-
-            if resend:
-                secondary.chunks = {}
-                assert _serve(scheduler, prompt_chunks) == 0
-                assert scheduler.reset_prefix_cache()
-            assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
+            yield scheduler, manager, secondary
         finally:
             scheduler.shutdown()
     finally:
         worker_region.cleanup()
+
+
+def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
+    with _tiering_scheduler(layout) as (scheduler, _, secondary):
+        if resend:
+            assert _serve(scheduler, prompt_chunks) == 0
+            assert scheduler.reset_prefix_cache()
+        else:
+            secondary.chunks = _HoldsEverything()
+        assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
 
 
 @pytest.mark.parametrize(
@@ -241,3 +257,114 @@ def test_promoted_hit_reports_its_secondary_tier():
     ):
         _run("full", 8, 32)
     assert reported[-1] == {CacheHitSource.DISK: 32}
+
+
+class _Clock:
+    """Virtual time for the connector: a scheduling attempt every second."""
+
+    def __init__(self, monkeypatch, scheduler):
+        self.now = 0.0
+        self.first_run: float | None = None
+        monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: self.now)
+        schedule = scheduler.schedule
+
+        def tick():
+            self.now += 1.0
+            output = schedule()
+            if output.scheduled_new_reqs:
+                self.first_run = self.now
+            return output
+
+        monkeypatch.setattr(scheduler, "schedule", tick)
+
+
+# Three of the prompt's eight chunks are on the CPU tier, the others only on the
+# secondary tier. At four tokens a second, prefilling the 20 tokens of those
+# five chunks takes five seconds.
+@pytest.mark.parametrize("layout", ["full", "full/swa2"])
+@pytest.mark.parametrize(
+    "load_seconds,expected_wait,expected_hit_tokens",
+    [
+        (3, 3, 32),  # the promotion is faster than prefilling
+        (30, 5, 12),
+        (30, None, 32),  # no bound
+    ],
+)
+def test_wait_for_a_promotion_ends_when_prefilling_would_have(
+    layout, load_seconds, expected_wait, expected_hit_tokens, monkeypatch
+):
+    bounded = expected_wait is not None
+    extra_config = {"prefill_tokens_per_s": 4} if bounded else {}
+    with _tiering_scheduler(layout, **extra_config) as (scheduler, _, secondary):
+        assert _serve(scheduler, 3) == 0
+        assert scheduler.reset_prefix_cache()
+
+        clock = _Clock(monkeypatch, scheduler)
+        secondary.chunks = _HoldsEverything()
+        get_finished_jobs = secondary.get_finished_jobs
+        monkeypatch.setattr(
+            secondary,
+            "get_finished_jobs",
+            lambda: get_finished_jobs() if clock.now > load_seconds else [],
+        )
+        assert _serve(scheduler, 8) == expected_hit_tokens
+        # The wait starts at 1, and the load to the GPU takes one more step.
+        assert clock.first_run == 2 + (expected_wait if bounded else load_seconds)
+
+
+def test_wait_for_a_silent_tier_ends_when_prefilling_would_have(monkeypatch):
+    """Any token may be pending while a tier has not answered the lookup."""
+    with _tiering_scheduler("full", prefill_tokens_per_s=4) as (
+        scheduler,
+        _,
+        secondary,
+    ):
+        assert _serve(scheduler, 3) == 0
+        assert scheduler.reset_prefix_cache()
+
+        clock = _Clock(monkeypatch, scheduler)
+        monkeypatch.setattr(
+            secondary,
+            "lookup",
+            lambda keys, req_context: [LookupResult.RETRY] * len(keys),
+        )
+        assert _serve(scheduler, 8) == 12
+        assert clock.first_run == 2 + 9  # 33 tokens at four a second
+
+
+def test_request_past_its_wait_bound_loads_only_readable_chunks(monkeypatch):
+    """The sliding window must be readable at the shorter boundary too, and an
+    attempt that gets no GPU blocks must not start the promotion again."""
+    with _tiering_scheduler("full/swa2", prefill_tokens_per_s=4) as (
+        scheduler,
+        manager,
+        secondary,
+    ):
+        assert _serve(scheduler, 3) == 0
+        assert scheduler.reset_prefix_cache()
+        request = create_request(
+            num_tokens=33, common_prefix_len=33, block_size=BS, max_tokens=1
+        )
+        # Chunks 3 and 4 are readable for the full-attention group, but another
+        # request still writes them for the sliding-window group.
+        full, window = (
+            [make_offload_key(request.block_hashes[i], group) for i in (3, 4)]
+            for group in (0, 1)
+        )
+        other = ReqContext(req_id="other")
+        assert manager.primary_tier.prepare_write([*full, *window], {}, other)
+        manager.primary_tier.complete_write(full, {}, other)
+
+        connector = scheduler.connector
+        assert isinstance(connector, OffloadingConnector)
+        clock = _Clock(monkeypatch, scheduler)
+        secondary.chunks = _HoldsEverything()
+        connector.on_new_request(request)
+        # Prefilling the last three chunks takes three seconds.
+        for _ in range(3):
+            assert connector.get_num_new_matched_tokens(request, 0) == (None, False)
+            assert manager._unallocated_promotion_keys
+            clock.now += 1.0
+        for _ in range(2):
+            assert connector.get_num_new_matched_tokens(request, 0) == (12, True)
+            assert not manager._unallocated_promotion_keys

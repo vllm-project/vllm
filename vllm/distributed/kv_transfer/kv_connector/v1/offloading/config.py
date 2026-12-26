@@ -38,7 +38,13 @@ if TYPE_CHECKING:
 
 
 _CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
-    {"block_size", "blocks_per_chunk", "canonical_layout", "sync_load_budget_bytes"}
+    {
+        "block_size",
+        "blocks_per_chunk",
+        "canonical_layout",
+        "prefill_tokens_per_s",
+        "sync_load_budget_bytes",
+    }
 )
 
 
