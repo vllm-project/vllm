@@ -147,6 +147,7 @@ _TEXT_GENERATION_MODELS = {
     "Lfm2MoeForCausalLM": ("lfm2_moe", "Lfm2MoeForCausalLM"),
     "Lfm3ForCausalLM": ("lfm3", "Lfm3ForCausalLM"),
     "LagunaForCausalLM": ("laguna", "LagunaForCausalLM"),
+    "LaraMiniForCausalLM": ("lara_mini", "LaraMiniForCausalLM"),
     "Llama4ForCausalLM": ("llama4", "Llama4ForCausalLM"),
     "LongcatFlashForCausalLM": ("longcat_flash", "LongcatFlashForCausalLM"),
     "LongcatFlashNgramForCausalLM": (
@@ -201,7 +202,7 @@ _TEXT_GENERATION_MODELS = {
         "nemotron_dllm",
         "NemotronLabsDiffusionForBlockDiffusion",
     ),
-    "MuseGlimmerForCausalLM": ("muse_glimmer", "MuseGlimmerForCausalLM"),
+    "MuseGlimmerForCausalLM": ("vllm.models.muse_glimmer", "MuseGlimmerForCausalLM"),
     "OlmoHybridForCausalLM": ("olmo_hybrid", "OlmoHybridForCausalLM"),
     "OPTForCausalLM": ("opt", "OPTForCausalLM"),
     "OrionForCausalLM": ("orion", "OrionForCausalLM"),
@@ -347,6 +348,7 @@ _SEQUENCE_CLASSIFICATION_MODELS = {
     ),
     # [Multimodal]
     "D3ForSequenceClassification": ("d3", "D3ForSequenceClassification"),
+    "JevForAudioDecision": ("qwen_audio_jev", "JevForAudioDecision"),
     "JinaVLForRanking": ("jina_vl", "JinaVLForSequenceClassification"),
     "LlamaNemotronVLForSequenceClassification": (
         "nemotron_vl",
@@ -603,7 +605,10 @@ _MULTIMODAL_MODELS = {
         "NemotronShortcutForConditionalGeneration",
     ),
     "NVLM_D": ("nvlm_d", "NVLM_D_Model"),
-    "MuseGlimmerForConditionalGeneration": ("muse_glimmer", "MuseGlimmerForCausalLM"),
+    "MuseGlimmerForConditionalGeneration": (
+        "vllm.models.muse_glimmer",
+        "MuseGlimmerForCausalLM",
+    ),
     "MuseSparkForConditionalGeneration": (
         "vllm.models.muse_spark",
         "MuseSparkForConditionalGeneration",
@@ -758,6 +763,10 @@ _SPECULATIVE_DECODING_MODELS = {
     "K3DSparkModel": (
         "vllm.models.kimi_k3.nvidia.dspark_mla",
         "K3DSparkForCausalLM",
+    ),
+    "LingV3ForCausalLMDSparkMLA": (
+        "vllm.models.bailing_v3.common.dspark_mla",
+        "LingV3ForCausalLMDSparkMLA",
     ),
     "Inkling2DSparkModel": ("vllm.models.inkling2", "Inkling2DSparkModel"),
     "MuseSparkDSparkModel": (
