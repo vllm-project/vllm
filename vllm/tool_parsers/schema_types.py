@@ -7,11 +7,20 @@ the parameter's schema to decide whether to keep that text or decode it.
 """
 
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Any, NamedTuple
+
+
+class _MixedTypes(NamedTuple):
+    """Keep the schema when a non-string alternative can restrict the value."""
+
+    schema: dict
+    root: dict
+
 
 # Types admitted by each listed parameter of one tool, and by any other
 # parameter (additionalProperties). None means unconstrained.
-ParameterTypes = tuple[dict[str, set[str] | None], set[str] | None]
+AllowedTypes = set[str] | _MixedTypes | None
+ParameterTypes = tuple[dict[str, AllowedTypes], AllowedTypes]
 
 
 def _json_type(value: Any) -> str:
@@ -23,7 +32,7 @@ def _json_type(value: Any) -> str:
     if isinstance(value, int):
         return "integer"
     if isinstance(value, float):
-        return "number"
+        return "integer" if value.is_integer() else "number"
     if isinstance(value, list):
         return "array"
     if isinstance(value, dict):
@@ -31,15 +40,30 @@ def _json_type(value: Any) -> str:
     return "string"
 
 
+def _same_value(a: Any, b: Any) -> bool:
+    """Compare JSON literals without equating booleans with 0 and 1."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same_value(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same_value(a[k], b[k]) for k in a)
+    return a == b
+
+
 def _schema_types(
-    schema: Any, root: dict, refs: dict[str, set[str] | None]
+    schema: Any,
+    root: dict,
+    refs: dict[str, set[str] | None],
+    value: Any = ...,
 ) -> set[str] | None:
     """JSON types a parameter schema admits, or `None` if it admits any.
 
     Covers `type`, `const`, `enum`, local `$ref`, `anyOf`/`oneOf`
     (union) and `allOf` (intersection), so that e.g. pydantic's
     `Optional[str]` counts as a string. *refs* memoizes each `$ref`, which
-    keeps the walk linear and ends cycles.
+    keeps the walk linear and ends cycles. With a decoded value, discard
+    branches whose literal constraints rule out that value.
     """
     if not isinstance(schema, dict):
         return None
@@ -50,9 +74,13 @@ def _schema_types(
     elif isinstance(declared, list):
         constraints.append({t for t in declared if isinstance(t, str)})
     if "const" in schema:
+        if value is not ... and not _same_value(value, schema["const"]):
+            return set()
         constraints.append({_json_type(schema["const"])})
-    if isinstance(schema.get("enum"), list):
-        constraints.append({_json_type(v) for v in schema["enum"]})
+    if isinstance(enum := schema.get("enum"), list):
+        constraints.append(
+            {_json_type(v) for v in enum if value is ... or _same_value(value, v)}
+        )
     ref = schema.get("$ref")
     if isinstance(ref, str):
         if ref not in refs:
@@ -61,23 +89,33 @@ def _schema_types(
             for part in ref[2:].split("/"):
                 if isinstance(node, dict):
                     node = node.get(part.replace("~1", "/").replace("~0", "~"))
-            refs[ref] = _schema_types(node, root, refs)
+            refs[ref] = _schema_types(node, root, refs, value)
         constraints.append(refs[ref])
     for key in ("anyOf", "oneOf"):
         if isinstance(schema.get(key), list) and schema[key]:
             union: set[str] = set()
             for branch in schema[key]:
-                if (types := _schema_types(branch, root, refs)) is None:
+                if (types := _schema_types(branch, root, refs, value)) is None:
                     break  # an unconstrained branch admits anything
                 union |= types
             else:
                 constraints.append(union)
     if isinstance(schema.get("allOf"), list):
-        constraints.extend(_schema_types(s, root, refs) for s in schema["allOf"])
+        constraints.extend(_schema_types(s, root, refs, value) for s in schema["allOf"])
     known = [  # an integer is also a number
         t | {"integer"} if "number" in t else t for t in constraints if t is not None
     ]
     return set.intersection(*known) if known else None
+
+
+def _allowed_types(
+    schema: Any, root: dict, refs: dict[str, set[str] | None]
+) -> AllowedTypes:
+    kinds = _schema_types(schema, root, refs)
+    # A null is already uniquely identified by its type.
+    if kinds and "string" in kinds and kinds - {"string", "null"}:
+        return _MixedTypes(schema, root)
+    return kinds
 
 
 def parameter_types(tools: Iterable[Any] | None) -> dict[str, ParameterTypes]:
@@ -97,8 +135,8 @@ def parameter_types(tools: Iterable[Any] | None) -> dict[str, ParameterTypes]:
             properties = {}
         refs: dict[str, set[str] | None] = {}
         types[name] = (
-            {k: _schema_types(s, parameters, refs) for k, s in properties.items()},
-            _schema_types(parameters.get("additionalProperties"), parameters, refs),
+            {k: _allowed_types(s, parameters, refs) for k, s in properties.items()},
+            _allowed_types(parameters.get("additionalProperties"), parameters, refs),
         )
     return types
 
@@ -114,15 +152,17 @@ class ParameterTypesCache:
         return self._last[1]
 
 
-def convert_value(
-    raw: str, allowed: set[str] | None, decode: Callable[[str], Any]
-) -> Any:
-    """Decode *raw*, but keep the text if the schema admits a string, unless it
-    decodes to another admitted type (`null` for `Optional[str]`).
+def convert_value(raw: str, allowed: AllowedTypes, decode: Callable[[str], Any]) -> Any:
+    """When a string is allowed, keep the raw text unless its decoding
+    satisfies a non-string alternative, including `const` and `enum`.
     """
     if allowed == {"string"}:
         return raw
     decoded = decode(raw)
-    if allowed is None or "string" not in allowed:
+    if isinstance(allowed, _MixedTypes):
+        if isinstance(decoded, str):
+            return raw
+        allowed = _schema_types(allowed.schema, allowed.root, {}, decoded) or set()
+    elif allowed is None or "string" not in allowed:
         return decoded
     return decoded if _json_type(decoded) in allowed - {"string"} else raw
