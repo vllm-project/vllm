@@ -17,7 +17,9 @@ from tests.v1.kv_offload.cpu.helpers import (
     _ref,
     _region,
 )
+from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
     CanonicalPageMapping,
@@ -365,3 +367,44 @@ def test_pin_mmap_region_when_host_register_unsupported_stays_pageable(
         pin_mmap_region(region)
         assert not region.is_pinned
         assert region.pinned_addresses == []
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="exact pinning is CUDA/ROCm only"
+)
+def test_private_rows_pin_their_exact_size(default_vllm_config):
+    """Without a shared region (always the case on ROCm) each KV tensor gets
+    private pinned rows. 2 x 33 MiB through torch's caching host allocator would
+    pin 2 x 64 MiB."""
+    page_size_bytes = 1 << 20
+    num_cpu_chunks = 33
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(
+                tensor=torch.zeros(
+                    (4, page_size_bytes),
+                    dtype=torch.int8,
+                    device=current_platform.device_type,
+                ),
+                page_size_bytes=page_size_bytes,
+            )
+            for _ in range(2)
+        ],
+        group_data_refs=[
+            [
+                CanonicalKVCacheRef(tensor_idx=i, page_size_bytes=page_size_bytes)
+                for i in range(2)
+            ]
+        ],
+    )
+    before = torch.cuda.host_memory_stats().get("active_bytes.current", 0)
+
+    endpoint = LocalCPUEndpoint(
+        kv_caches=kv_caches, blocks_per_chunk=1, num_cpu_chunks=num_cpu_chunks
+    )
+    try:
+        after = torch.cuda.host_memory_stats().get("active_bytes.current", 0)
+        assert after == before
+        assert [rows.num_rows for rows in endpoint.cpu_rows] == [num_cpu_chunks] * 2
+    finally:
+        endpoint.cleanup()

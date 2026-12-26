@@ -6,6 +6,7 @@ from operator import attrgetter
 import pytest
 import torch
 import torch.nn as nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import vllm.envs as envs
 from vllm.model_executor.offloader import (
@@ -14,6 +15,8 @@ from vllm.model_executor.offloader import (
     get_offloader,
     set_offloader,
 )
+from vllm.platforms import current_platform
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from ...models.utils import check_logprobs_close
@@ -108,6 +111,74 @@ def test_mrv2_weight_offloading(
                 assert offloader.buffer_pool is not None
     finally:
         set_offloader(original_offloader)
+        envs.disable_envs_cache()
+
+
+class _HostCopySources(TorchDispatchMode):
+    """Records the device each `copy_` into host memory reads from."""
+
+    def __init__(self):
+        super().__init__()
+        self.devices: list[str] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.aten.copy_.default and args[0].device.type == "cpu":
+            self.devices.append(args[1].device.type)
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike() or not is_pin_memory_available(),
+    reason="exact pinning is CUDA/ROCm only",
+)
+@pytest.mark.parametrize(
+    "make_weight",
+    [
+        pytest.param(lambda **kw: torch.randn(33 << 19, **kw), id="dense"),
+        pytest.param(lambda **kw: torch.randn(33, 1 << 20, **kw)[:, ::2], id="sliced"),
+        pytest.param(
+            lambda **kw: torch.randn(1, 33 << 18, **kw).expand(2, -1), id="expanded"
+        ),
+    ],
+)
+@pytest.mark.parametrize("disable_uva", [False, True])
+def test_uva_offload_pins_weights_at_their_exact_size(
+    monkeypatch, disable_uva, make_weight
+):
+    """Offloaded weights live as long as the model, so they must not go through
+    torch's caching host allocator, which would pin 64 MiB for these 33 MiB ones.
+    Like `.to("cpu")`, only a non-overlapping dense weight keeps its strides.
+    """
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY", "0")
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", str(int(disable_uva)))
+    envs.disable_envs_cache()
+    try:
+        device = current_platform.device_type
+        module = nn.Module()
+        module.weight = nn.Parameter(
+            make_weight(dtype=torch.bfloat16, device=device), requires_grad=False
+        )
+        expected = module.weight.detach().clone()
+        before = torch.cuda.host_memory_stats().get("active_bytes.current", 0)
+
+        offloader = UVAOffloader(cpu_offload_max_bytes=1 << 30)
+        with _HostCopySources() as copies:
+            offloader.wrap_modules(iter([module]))
+        after = torch.cuda.host_memory_stats().get("active_bytes.current", 0)
+        pinned_bytes = module.weight.untyped_storage().nbytes()
+
+        # The pinned buffer is filled straight from the device: staging through
+        # `.to("cpu")` would hold the weight twice in host memory.
+        assert copies.devices == [device]
+        assert after == before
+        assert offloader.cpu_offload_bytes == expected.nbytes
+        assert pinned_bytes == expected.nbytes
+        if disable_uva:
+            assert module.weight.data.is_pinned()
+        else:
+            assert module.weight._vllm_is_uva_offloaded
+        torch.testing.assert_close(module.weight.to(device), expected, rtol=0, atol=0)
+    finally:
         envs.disable_envs_cache()
 
 

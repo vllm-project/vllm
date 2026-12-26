@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 import torch
 
 from vllm.logger import init_logger
+from vllm.utils.pinned_memory import empty_pinned
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches
 from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
@@ -212,14 +213,13 @@ class LocalCPUEndpoint(CPUEndpoint):
                     )
                 else:
                     t0 = time.monotonic()
-                    cpu_tensor = torch.zeros(
-                        (num_cpu_chunks, cpu_page_size_bytes),
-                        dtype=torch.int8,
-                        device="cpu",
-                        pin_memory=self._pin_memory,
-                    )
+                    shape = (num_cpu_chunks, cpu_page_size_bytes)
+                    if self._pin_memory:
+                        cpu_tensor = empty_pinned(shape, torch.int8).zero_()
+                    else:
+                        cpu_tensor = torch.zeros(shape, dtype=torch.int8, device="cpu")
                     logger.debug(
-                        "torch.zeros pinned tensor %d×%d (%.2f GB): %.3f s",
+                        "Pinned CPU tensor %d×%d (%.2f GB): %.3f s",
                         num_cpu_chunks,
                         cpu_page_size_bytes,
                         num_cpu_chunks * cpu_page_size_bytes / 1e9,
