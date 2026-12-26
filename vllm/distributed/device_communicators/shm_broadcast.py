@@ -221,6 +221,7 @@ class SpinCondition:
         if current_time <= self.last_read + self.busy_loop_s:
             sched_yield()
         else:
+            assert self.poller is not None
             events = dict(self.poller.poll(timeout=timeout_ms))
 
             if self.read_cancel_socket in events:
@@ -696,29 +697,29 @@ class MessageQueue:
         """
         if self._is_writer:
             # wait for all readers to connect
-
-            # local readers
-            for _ in range(self.n_local_reader):
-                # wait for subscription messages from all local readers
-                self.local_socket.recv()
             if self.n_local_reader > 0:
+                assert self.local_socket is not None
+                # wait for subscription messages from all local readers
+                for _ in range(self.n_local_reader):
+                    self.local_socket.recv()
                 # send a message to all local readers
                 # to make sure the publish channel is working
                 self.local_socket.send(b"READY")
-
-            # remote readers
-            for _ in range(self.n_remote_reader):
-                # wait for subscription messages from all remote readers
-                self.remote_socket.recv()
             if self.n_remote_reader > 0:
+                assert self.remote_socket is not None
+                # wait for subscription messages from all remote readers
+                for _ in range(self.n_remote_reader):
+                    self.remote_socket.recv()
                 # send a message to all remote readers
                 # to make sure the publish channel is working
                 self.remote_socket.send(b"READY")
         elif self._is_local_reader:
+            assert self.local_socket is not None
             # wait for the writer to send a message
             recv = self.local_socket.recv()
             assert recv == b"READY"
         elif self._is_remote_reader:
+            assert self.remote_socket is not None
             # wait for the writer to send a message
             recv = self.remote_socket.recv()
             assert recv == b"READY"
@@ -733,16 +734,18 @@ class MessageQueue:
     @contextmanager
     def acquire_write(self, timeout: float | None = None):
         assert self._is_writer, "Only writers can acquire write"
+        buffer = self.buffer
+        assert buffer is not None
         start_time = time.monotonic()
         n_warning = 1
         while True:
-            with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
+            with buffer.get_metadata(self.current_idx) as metadata_buffer:
 
                 def check():
                     memory_fence()
                     read_count = sum(metadata_buffer[1:])
                     written_flag = metadata_buffer[0]
-                    return not (written_flag and read_count != self.buffer.n_reader)
+                    return not (written_flag and read_count != buffer.n_reader)
 
                 if SPINLOOP_EXT_ENABLED and not check():
                     spinloop(metadata_buffer, check, timeout=SPINLOOP_TIMEOUT_SECONDS)
@@ -776,7 +779,7 @@ class MessageQueue:
                 # mark the block as not written
                 metadata_buffer[0] = 0
                 # let caller write to the buffer
-                with self.buffer.get_data(self.current_idx) as buf:
+                with buffer.get_data(self.current_idx) as buf:
                     yield buf
 
                 # caller has written to the buffer
@@ -784,7 +787,7 @@ class MessageQueue:
                 # first set the read flags to 0
                 # then set the written flag to 1
                 # otherwise, the readers may think they already read the block
-                for i in range(1, self.buffer.n_reader + 1):
+                for i in range(1, buffer.n_reader + 1):
                     # set read flag to 0, meaning it is not read yet
                     metadata_buffer[i] = 0
                 # Memory fence here ensures the order of the buffer and flag
@@ -799,7 +802,7 @@ class MessageQueue:
                 # before we proceed. Without this, readers may spin indefinitely
                 # waiting for a write that's stuck in our CPU's store buffer.
                 memory_fence()
-                self.current_idx = (self.current_idx + 1) % self.buffer.max_chunks
+                self.current_idx = (self.current_idx + 1) % buffer.max_chunks
                 break
 
     class ReadTimeoutWithWarnings:
@@ -870,6 +873,7 @@ class MessageQueue:
         # for readers, `self.current_idx` is the next block to read
         # if this block is not ready,
         # we need to wait until it is written
+        assert self._spin_condition is not None
         self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
 
         if self.shutting_down:
@@ -894,10 +898,13 @@ class MessageQueue:
             raise RuntimeError("cancelled")
         if self._is_local_reader:
             if self._pending_overflow:
+                assert self.local_socket is not None
                 return bool(self.local_socket.poll(timeout=0))
+            assert self.buffer is not None
             with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
                 return self._is_readable(metadata_buffer)
         if self._is_remote_reader:
+            assert self.remote_socket is not None
             return bool(self.remote_socket.poll(timeout=0))
         raise RuntimeError("Only readers can check readability")
 
@@ -909,13 +916,16 @@ class MessageQueue:
         remote reader instead sleeps briefly on its socket, without the GIL.
         """
         if self._is_remote_reader:
+            assert self.remote_socket is not None
             self.remote_socket.poll(timeout=REMOTE_POLL_WAIT_MS)
             return
         if self._pending_overflow:
+            assert self.local_socket is not None
             self.local_socket.poll(timeout=REMOTE_POLL_WAIT_MS)
             return
         read_flag_idx = self.local_reader_rank + 1
         monotonic = time.monotonic
+        assert self.buffer is not None
         with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
             while not pending and monotonic() < deadline:
                 memory_fence()
@@ -930,6 +940,8 @@ class MessageQueue:
         indefinite: bool = False,
     ):
         assert self._is_local_reader, "Only readers can acquire read"
+        assert self.buffer is not None
+        assert self._spin_condition is not None
         read_timeout = self.ReadTimeoutWithWarnings(
             timeout=timeout, should_warn=not indefinite
         )
@@ -997,6 +1009,9 @@ class MessageQueue:
             pickler.dump(obj)
             all_buffers[0] = bio.getvalue()
         if self.n_local_reader > 0:
+            assert self.buffer is not None
+            assert self.local_socket is not None
+            assert self._spin_condition is not None
             if total_bytes + len(all_buffers[0]) >= self.buffer.max_chunk_bytes:
                 with self.acquire_write(timeout) as buf:
                     buf[0] = 1  # overflow
@@ -1020,6 +1035,7 @@ class MessageQueue:
             self._spin_condition.notify()
 
         if self.n_remote_reader > 0:
+            assert self.remote_socket is not None
             self.remote_socket.send_multipart(all_buffers, copy=False)
 
     def dequeue(
@@ -1203,6 +1219,7 @@ class MessageQueue:
                 handle = recv[0]
             else:
                 handle = pg.broadcast_obj(None, writer_rank)
+            assert handle is not None
             buffer_io = MessageQueue.create_from_handle(handle, group_rank)
         if blocking:
             buffer_io.wait_until_ready()

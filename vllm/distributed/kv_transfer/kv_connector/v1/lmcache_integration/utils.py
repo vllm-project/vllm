@@ -3,7 +3,7 @@
 # Standard
 import os
 import threading
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Any, Union
 
 import torch
 from lmcache.logging import init_logger
@@ -123,12 +123,14 @@ def extract_mm_features(
         )
         return (list(mm_hashes), list(mm_positions))
     elif getattr(request, "mm_hashes", None):
+        # Older request objects carried mm_hashes and mm_positions directly.
+        legacy_request: Any = request
         if modify:
             return (
-                request.mm_hashes.copy(),
-                request.mm_positions.copy(),
+                legacy_request.mm_hashes.copy(),
+                legacy_request.mm_positions.copy(),
             )
         else:
-            return (request.mm_hashes, request.mm_positions)
+            return (legacy_request.mm_hashes, legacy_request.mm_positions)
     else:
         return ([], [])

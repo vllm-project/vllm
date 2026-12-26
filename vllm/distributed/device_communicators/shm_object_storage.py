@@ -6,18 +6,21 @@ import hmac
 import pickle
 import secrets
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from itertools import chain
 from multiprocessing import shared_memory
 from multiprocessing.synchronize import Lock as LockType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import torch
 
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.v1.serial_utils import bytestr
 
 logger = init_logger(__name__)
 
@@ -211,7 +214,7 @@ class SingleWriterShmRingBuffer:
         """Convert an integer to bytes."""
         return integer.to_bytes(self.ID_NBYTES, "little", signed=True)
 
-    def byte2int(self, byte_data: bytes) -> int:
+    def byte2int(self, byte_data: bytes | memoryview) -> int:
         """Convert bytes back to an integer."""
         return int.from_bytes(byte_data, "little", signed=True)
 
@@ -387,7 +390,9 @@ class MsgpackSerde(ObjectSerde):
         self.mm_decoder = MsgpackDecoder(MultiModalKwargsItem, share_mem=False)
         self._mm_kwargs_item_cls = MultiModalKwargsItem
 
-    def serialize(self, value: Any) -> tuple[bytes | list[bytes], int, bytes, int]:
+    def serialize(
+        self, value: Any
+    ) -> "tuple[bytes | Sequence[bytestr], int, bytes, int]":
         len_arr = None
         if isinstance(value, (torch.Tensor, self._mm_kwargs_item_cls)):
             type_name = type(value).__name__

@@ -12,6 +12,8 @@ from torch.distributed import ProcessGroup
 
 from vllm.logger import init_logger
 
+from ..utils import StatelessProcessGroup
+
 logger = init_logger(__name__)
 
 
@@ -36,7 +38,7 @@ class All2AllManagerBase:
     rank: int
     world_size: int
 
-    def __init__(self, cpu_group, tcp_store_group=None):
+    def __init__(self, cpu_group, tcp_store_group: StatelessProcessGroup | None = None):
         self.cpu_group = cpu_group
         self.tcp_store_group = tcp_store_group
 

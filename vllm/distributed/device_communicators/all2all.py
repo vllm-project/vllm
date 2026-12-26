@@ -447,6 +447,8 @@ class NixlEPAll2AllManager(All2AllManagerBase):
     _lock = threading.RLock()
     _mask: torch.Tensor | None = None
     _last_mask: torch.Tensor | None = None
+    # Always set in __init__, never None for this manager
+    tcp_store_group: StatelessProcessGroup
 
     def __init__(self, cpu_group, tcp_store_group=None):
         if tcp_store_group is None:

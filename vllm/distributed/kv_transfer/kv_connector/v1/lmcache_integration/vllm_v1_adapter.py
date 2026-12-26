@@ -1045,6 +1045,7 @@ class LMCacheConnectorV1Impl:
         """Blocking until the KV cache is saved to the connector buffer."""
         connector_metadata = self._parent._get_connector_metadata()
         assert isinstance(connector_metadata, LMCacheConnectorMetadata)
+        assert self.lmcache_engine is not None
 
         self.lmcache_engine.lookup_unpin(connector_metadata.lookup_requests_in_step)
 

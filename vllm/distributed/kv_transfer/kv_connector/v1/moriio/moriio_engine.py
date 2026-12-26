@@ -1121,6 +1121,7 @@ class MoRIIOWrapper:
     ):
         assert self.local_memory_registered, "You have not register local memory data!"
         assert self.moriio_engine is not None, "MoRIIO engine must be set first"
+        assert session is not None
         transfer_status = session.batch_read(
             local_offset,
             remote_offset,
@@ -1135,6 +1136,7 @@ class MoRIIOWrapper:
     ):
         assert self.local_memory_registered, "You have not register local memory data!"
         assert self.moriio_engine is not None, "MoRIIO engine must be set first"
+        assert session is not None
         write_uid = self.moriio_engine.allocate_transfer_uid()
 
         transfer_status = session.batch_write(
