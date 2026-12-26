@@ -85,9 +85,14 @@ class BaseSpeculator(ABC):
 
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
+    # True for drafters (e.g. DFlash-family) that read only aux_hidden_states
+    # when available, allowing tree compaction to skip unused final hidden rows.
+    consumes_only_aux_hidden_states: bool = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
+    # Per-request tree parent indices produced by tree speculators.
+    tree_parents_out: torch.Tensor | None = None
 
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
