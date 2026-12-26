@@ -136,6 +136,7 @@ class PoolEngramEmbedding(ParallelEngramEmbedding):
         self.row_bytes = dim // 2 if packed_fp4 else dim
         self.n_hash_cols = self.part_n_hash_cols = len(head_sizes)
         self.tp_size = self.dp_size = 1
+        self.gathered_head_order = None
         self.cpu_offload = False
         self.pool = pool
         weight_dtype = torch.uint8 if packed_fp4 else torch.float8_e4m3fn

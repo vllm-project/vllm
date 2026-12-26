@@ -46,7 +46,13 @@ from vllm.distributed.device_communicators.shm_broadcast import (
     SHM_PATH,
     check_shm_free_space,
 )
-from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_as
+from vllm.distributed.parallel_state import (
+    GroupCoordinator,
+    get_node_count,
+    get_tp_group,
+    get_world_group,
+    in_the_same_node_as,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -513,6 +519,8 @@ def _engram_head_shard_weight_loader(
 ) -> None:
     """Load this rank's complete head buckets. ue8m0 scales arrive as
     float8_e8m0fnu; keep the raw bytes (the param stores uint8)."""
+    if param.numel() == 0:
+        return
     part_rows = param.shape[0]
     if loaded_weight.dtype == torch.float8_e8m0fnu:
         loaded_weight = loaded_weight.view(torch.uint8)
@@ -700,13 +708,40 @@ def _engram_lookup_kernel(
 def engram_head_shard_rank() -> int:
     """This rank's slot among the hash-head shards of one engram table.
 
-    TP-major, so the shards a DP gather brings in are contiguous heads and
-    the following TP gather completes the head order.
+    TP-major, so the shards a DP gather brings in hold consecutive heads and
+    the following TP gather lays out every shard in order.
     """
     dp_group = get_engram_dp_group()
     dp_size = dp_group.world_size if dp_group is not None else 1
     dp_rank = dp_group.rank_in_group if dp_group is not None else 0
     return get_tensor_model_parallel_rank() * dp_size + dp_rank
+
+
+def engram_head_shard_nodes(dp_size: int) -> list[int]:
+    """The node of every hash-head shard of one engram table, in shard order,
+    with consecutive ranks on each node as vLLM places them."""
+    tp_group = get_tp_group()
+    rank = tp_group.ranks[tp_group.rank_in_group]
+    dp_group = get_engram_dp_group() if dp_size > 1 else None
+    offsets = [0] if dp_group is None else [r - rank for r in dp_group.ranks]
+    ranks_per_node = get_world_group().world_size // get_node_count()
+    return [
+        (r + offset) // ranks_per_node for r in tp_group.ranks for offset in offsets
+    ]
+
+
+def engram_head_counts(n_heads: int, shard_nodes: list[int]) -> list[int]:
+    """The hash heads of each shard: floor or ceil of n_heads / shards, the
+    extra heads going to the first shard of every node, then the second, and
+    so on, so that nodes hold equal shares wherever the heads allow."""
+    base, extra = divmod(n_heads, len(shard_nodes))
+    # A shard's place among its node's shards.
+    place = [shard_nodes[:s].count(node) for s, node in enumerate(shard_nodes)]
+    turns = sorted(range(len(shard_nodes)), key=lambda s: (place[s], shard_nodes[s]))
+    counts = [base] * len(shard_nodes)
+    for shard in turns[:extra]:
+        counts[shard] += 1
+    return counts
 
 
 def engram_gathered_num_tokens() -> int:
@@ -1105,14 +1140,28 @@ class ParallelEngramEmbedding(nn.Module):
         self.n_hash_cols = len(head_sizes)
         self.tp_size = get_tensor_model_parallel_world_size()
         num_shards, head_rank = self._get_shard_info()
-        self.part_n_hash_cols = triton.cdiv(self.n_hash_cols, num_shards)
+        nodes = [0] * num_shards
+        if self.n_hash_cols % num_shards:
+            nodes = engram_head_shard_nodes(self.dp_size)
+        counts = engram_head_counts(self.n_hash_cols, nodes)
+        # Every shard looks up part_n_hash_cols heads, so the gathers see equal
+        # shapes: columns past a shard's own heads fall outside its rows and
+        # look up zeros, and gathered_head_order picks the heads out of the
+        # gathered columns. A shard with no head (24 over 32 shards) holds no rows.
         # TODO: Support row-wise sharding when there are too few hash heads.
-        assert (num_shards - 1) * self.part_n_hash_cols < self.n_hash_cols, (
-            f"Engram sharding leaves ranks without hash heads: "
-            f"{self.n_hash_cols} heads over {num_shards} shards"
+        self.part_n_hash_cols = max(counts)
+        self.head_start = sum(counts[:head_rank])
+        head_end = self.head_start + counts[head_rank]
+        order = [
+            shard * self.part_n_hash_cols + head
+            for shard, count in enumerate(counts)
+            for head in range(count)
+        ]
+        self.register_buffer(
+            "gathered_head_order",
+            None if order == list(range(self.n_hash_cols)) else torch.tensor(order),
+            persistent=False,
         )
-        self.head_start = head_rank * self.part_n_hash_cols
-        head_end = self.head_start + self.part_n_hash_cols
         self.vocab_start_idx = sum(head_sizes[: self.head_start])
         self.vocab_end_idx = sum(head_sizes[:head_end])
         self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
@@ -1201,6 +1250,12 @@ class ParallelEngramEmbedding(nn.Module):
                 .view(weight_dtype)
                 .view(rows, self.row_bytes),
                 buffer[values : values + rows * scale_dim].view(rows, scale_dim),
+            )
+        if self.vocab_start_idx == self.vocab_end_idx:
+            # No rows to pin, share or map.
+            return (
+                torch.empty(0, self.row_bytes, dtype=weight_dtype, device="cpu"),
+                torch.empty(0, scale_dim, dtype=torch.uint8, device="cpu"),
             )
         if self.dp_shared_memory:
             group = get_engram_dp_group()
@@ -1307,6 +1362,9 @@ class ParallelEngramEmbedding(nn.Module):
         rows = indices.shape[0] * self.part_n_hash_cols
         if not rows:
             return
+        if self.vocab_start_idx == self.vocab_end_idx:
+            out.zero_()
+            return
         weight, scales = self._storage()
         ids_stride_t, ids_stride_h = indices.stride()
         sort_min_rows, _ = _engram_lookup_thresholds(indices.device)
@@ -1389,7 +1447,14 @@ class ParallelEngramEmbedding(nn.Module):
             out = _gather_engram_rows(out, num_tokens)
         if self.tp_size > 1:
             out = tensor_model_parallel_all_gather(out, dim=1)
-        return out[:, : self.n_hash_cols]
+        return self.heads_in_order(out)
+
+    def heads_in_order(self, rows: torch.Tensor) -> torch.Tensor:
+        """Every shard's gathered columns, `[T, shards * part_n_hash_cols, D]` in
+        shard order, as the table's heads in head order, `[T, n_hash_cols, D]`."""
+        if self.gathered_head_order is None:
+            return rows[:, : self.n_hash_cols]
+        return rows.index_select(1, self.gathered_head_order)
 
 
 @triton.jit(do_not_specialize=["num_kv_tokens"])
@@ -1559,6 +1624,7 @@ def _engram_unpack_fp8_kernel(
     num_tokens,
     values_stride,
     scales_stride,
+    columns,
     HEADS: tl.constexpr,
     LOCAL_HEADS: tl.constexpr,
     LAYERS: tl.constexpr,
@@ -1566,22 +1632,25 @@ def _engram_unpack_fp8_kernel(
     DIM: tl.constexpr,
     BLOCK: tl.constexpr,
     PEER: tl.constexpr,
+    ORDERED: tl.constexpr,
 ):
     """Split `[rank][token][layer][local head]` packed rows into MXFP8 values and
     F8_128x4 scales, one layer per grid column; `packed` holds per-rank
-    pointers if PEER. Scales past `num_tokens` zero-pad the 128-row tile.
+    pointers if PEER, and `columns` each head's `rank * LOCAL_HEADS + local head`
+    if ORDERED. Scales past `num_tokens` zero-pad the 128-row tile.
     """
     row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     layer = tl.program_id(1).to(tl.int64)
     token, head = row // HEADS, row % HEADS
+    column = tl.load(columns + head) if ORDERED else head
     if PEER:
-        src = tl.load(packed + head // LOCAL_HEADS)
+        src = tl.load(packed + column // LOCAL_HEADS)
         src = tl.multiple_of(src, DIM // 32).to(tl.pointer_type(tl.uint8))
         source = RANK * num_tokens + token
     else:
         src = packed
-        source = head // LOCAL_HEADS * num_tokens + token
-    source = (source * LAYERS + layer) * LOCAL_HEADS + head % LOCAL_HEADS
+        source = column // LOCAL_HEADS * num_tokens + token
+    source = (source * LAYERS + layer) * LOCAL_HEADS + column % LOCAL_HEADS
     # Packed rows are only scale-width aligned.
     src += tl.multiple_of(source * (DIM + DIM // 32), DIM // 32)
     valid = token < num_tokens
@@ -1699,6 +1768,7 @@ class EngramBatch:
             torch.distributed.all_to_all_single(rows, sent, group=group.device_group)
         table = self.layers[0].embed_tokens
         heads = table.n_hash_cols
+        order = table.gathered_head_order
         grid = (triton.cdiv(slot, 128) * 128 * heads // 16, len(self.layers))
         _engram_unpack_fp8_kernel[grid](
             rows,
@@ -1707,6 +1777,7 @@ class EngramBatch:
             slot,
             self.fp8_values.stride(0),
             self.fp8_scales.stride(0),
+            rows if order is None else order,
             HEADS=heads,
             LOCAL_HEADS=table.part_n_hash_cols,
             LAYERS=len(self.layers),
@@ -1714,6 +1785,7 @@ class EngramBatch:
             DIM=table.dim,
             BLOCK=16,
             PEER=peer,
+            ORDERED=order is not None,
         )
 
     def wkv_input(self, layer: "Engram", num_tokens: int) -> QuantizedActivation:
@@ -1904,17 +1976,21 @@ class Engram(nn.Module):
         """Gather heads, returning only local tokens when SP is enabled."""
         rows = self._ready_rows(hash_ids.shape[0])
         if self.embed_tokens.tp_size == 1:
-            return rows[:, : self.embed_tokens.n_hash_cols]
+            return self.embed_tokens.heads_in_order(rows)
         if self._gather_columns is not None:
             dim = rows.shape[-1]
             rows = self._gather_columns(rows.flatten(1)).unflatten(1, (-1, dim))
-            return rows[:, : self.embed_tokens.n_hash_cols]
+            return self.embed_tokens.heads_in_order(rows)
         if self.use_sequence_parallel:
             tp_size = self.embed_tokens.tp_size
             num_tokens, local_heads, dim = rows.shape
             gathered = tensor_model_parallel_all_gather(rows, dim=0)
             chunk = (num_tokens + tp_size - 1) // tp_size
-            out = rows.new_empty((chunk, self.embed_tokens.n_hash_cols, dim))
+            # All ranks' columns when heads_in_order has to reorder them.
+            width = self.embed_tokens.n_hash_cols
+            if self.embed_tokens.gathered_head_order is not None:
+                width = tp_size * local_heads
+            out = rows.new_empty((chunk, width, dim))
             _engram_select_rows(
                 gathered,
                 out,
@@ -1922,9 +1998,9 @@ class Engram(nn.Module):
                 get_tensor_model_parallel_rank() * chunk,
                 local_heads * dim,
             )
-            return out
+            return self.embed_tokens.heads_in_order(out)
         rows = tensor_model_parallel_all_gather(rows, dim=1)
-        return rows[:, : self.embed_tokens.n_hash_cols]
+        return self.embed_tokens.heads_in_order(rows)
 
     def forward(
         self,
