@@ -49,19 +49,30 @@ async def _probe_arrivals(rate: float, probe_delay: float) -> list[float]:
 
     app = web.Application()
     app.router.add_post("/v1/completions", completions)
+    sample = SampleRequest(prompt="main", prompt_len=1, expected_output_len=1)
+    await _run_with_probes(app, sample, rate, "openai", "/v1/completions")
+    return arrivals
+
+
+async def _run_with_probes(
+    app: web.Application,
+    sample: SampleRequest,
+    rate: float,
+    backend: str,
+    path: str,
+    extra_body: dict | None = None,
+):
     async with TestServer(app) as server:
         base_url = str(server.make_url("")).rstrip("/")
         await benchmark(
             task_type=TaskType.GENERATION,
-            endpoint_type="openai",
-            api_url=f"{base_url}/v1/completions",
+            endpoint_type=backend,
+            api_url=base_url + path,
             base_url=base_url,
             model_id="stub",
             model_name="stub",
             tokenizer=None,
-            input_requests=[
-                SampleRequest(prompt="main", prompt_len=1, expected_output_len=1)
-            ],
+            input_requests=[sample],
             logprobs=None,
             request_rate=float("inf"),
             burstiness=1.0,
@@ -75,11 +86,10 @@ async def _probe_arrivals(rate: float, probe_delay: float) -> list[float]:
             max_concurrency=1,
             lora_modules=None,
             extra_headers=None,
-            extra_body=None,
+            extra_body=extra_body,
             ready_check_timeout_sec=0,
             probe_request_rate=rate,
         )
-    return arrivals
 
 
 @pytest.mark.parametrize("probe_delay", [0.2, 0.4])
@@ -89,3 +99,52 @@ def test_probe_interval_counts_from_probe_start(probe_delay: float):
     gaps = [b - a for a, b in zip(arrivals, arrivals[1:])]
     # Pacing from each reply would add probe_delay, beyond the 0.1 tolerance.
     assert gaps[:2] == pytest.approx([max(interval, probe_delay)] * 2, abs=0.1)
+
+
+@pytest.mark.asyncio
+async def test_chat_probes_ignore_per_request_tools():
+    tools = [{"type": "function", "function": {"name": "add"}}]
+    messages = [{"role": "user", "content": "What is 2+2?"}]
+    main_requests, probes = [], []
+    probe_received = asyncio.Event()
+
+    async def chat(request: web.Request) -> web.Response:
+        payload = await request.json()
+        if payload["messages"] == messages:
+            main_requests.append(payload)
+            await asyncio.wait_for(probe_received.wait(), timeout=10)
+        else:
+            probes.append(payload)
+            probe_received.set()
+        return web.Response(
+            text='data: {"choices":[{"delta":{"content":"4"}}]}\n\n'
+            'data: {"usage":{"completion_tokens":1}}\n\ndata: [DONE]\n\n',
+            content_type="text/event-stream",
+        )
+
+    sample = SampleRequest(
+        prompt="What is 2+2?",
+        prompt_len=6,
+        expected_output_len=8,
+        chat_messages=messages,
+        request_overrides={"tools": tools, "tool_choice": "auto"},
+    )
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", chat)
+    await _run_with_probes(
+        app,
+        sample,
+        10,
+        "openai-chat",
+        "/v1/chat/completions",
+        extra_body={"temperature": 0.3},
+    )
+
+    assert len(main_requests) == 1
+    assert main_requests[0]["tools"] == tools
+    assert main_requests[0]["tool_choice"] == "auto"
+    assert probes
+    for probe in probes:
+        assert "tools" not in probe
+        assert "tool_choice" not in probe
+        assert probe["temperature"] == 0.3

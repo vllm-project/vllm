@@ -828,6 +828,8 @@ occupies the frontend.
 
 Setting `--probe-request-rate` to a positive value sends single-token text-only
 probe requests at that rate (requests per second) alongside the main workload.
+Probes use the global `--extra-body` settings without per-sample overrides
+such as BFCL tool definitions.
 Probes bypass `--max-concurrency` and their latency is reported separately, so
 the probe percentiles directly measure the interference that the main workload
 inflicts on unrelated requests.

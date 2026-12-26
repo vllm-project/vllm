@@ -1137,6 +1137,7 @@ async def benchmark(
             output_len=1,
             multi_modal_content=None,
             chat_messages=None,
+            extra_body=extra_body,
         )
         interval = 1 / probe_request_rate
         # The main session's pool is capped at max_concurrency, so probes use
