@@ -924,6 +924,81 @@ core file, but it no longer grows with `cpu_bytes_to_use`. The exception is the
 single-tier `OffloadingConnector` on platforms other than CUDA and XPU, where
 the CPU tier is a plain pinned tensor.
 
+## KVCR storage backends
+
+A `TieringOffloadingSpec` secondary tier with `"type": "kvcr"` can select
+file-backed G3 with `g3`, or NIXL SSD Pooling with `ssd_pooling_g3`.
+These options are mutually exclusive. Omitting both preserves the default
+DRAM-only configuration. KVCR owns storage selection and delivers storage hits
+into vLLM's existing host buffers before the ordinary GPU restore.
+
+Use a KVCR build that supports NIXL SSD Pooling and install a NIXL wheel built
+with `-Dbuild_ssd_pooling=true` in the serving environment. This build exposes
+`nixl.ssd_pooling`. Storage spilling requires local G2 capacity: configure
+`secondary_g2_slots` or a KVCR Guard service with a compatible local pool.
+Enable self-describing KV events when publishing G2/G3 inventory.
+
+For example, use `OffloadingConnector` with the following transfer configuration
+for file-backed storage:
+
+```json
+{
+  "kv_connector": "OffloadingConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "spec_name": "TieringOffloadingSpec",
+    "cpu_bytes_to_use": 1073741824,
+    "self_describing_kv_events": true,
+    "secondary_tiers": [{
+      "type": "kvcr",
+      "router_capabilities": ["router_hint"],
+      "control_advertise_host": "127.0.0.1",
+      "control_ports": [17771],
+      "secondary_g2_slots": 1024,
+      "policy": "g3_fifo",
+      "g3": {
+        "paths": ["/storage/replica0/file-g3.bin"],
+        "capacity_bytes_per_file": 1073741824
+      }
+    }]
+  }
+}
+```
+
+For NIXL SSD Pooling, replace only the `g3` member with:
+
+```json
+"ssd_pooling_g3": {
+  "namespace": "qwen3.layout-v1.hex-v1",
+  "agent_config": {
+    "name": "replica0",
+    "disks": [{
+      "path": "/storage/replica0/ssd-pooling.bin",
+      "create": true,
+      "capacity_bytes": 1073741824,
+      "unit_bytes": 4096,
+      "max_object_bytes": 1048576
+    }]
+  }
+}
+```
+
+The namespace identifies the model/cache layout and must end in `.hex-v1`.
+Set `max_object_bytes` large enough for an offload block. Assign private storage
+paths and control ports to each replica. Supply the matching router-hint source
+information through the existing KVCR routing integration. For inventory
+publication, also use `--kv-events-config '{"enable_kv_cache_events":true}'`.
+
+For multiple local data-parallel ranks, set `ssd_pooling_g3_disks_by_local_rank`
+to `true` on the KVCR tier and provide one disk entry with a distinct path per
+`control_ports` entry in rank order. Each rank selects its disk and appends
+`-{rank}` to `agent_config.name` (for example, `replica0-0`). The default
+`false` passes all configured disks to each agent.
+
+For file-backed G3, `g3_paths_by_local_rank: true` similarly requires one
+distinct `g3.paths` entry per `control_ports` entry and selects the entry for
+the local rank. By default all paths are used.
+
 ## Further Reading
 
 - [vLLM blog: KV Offloading Connector](https://vllm.ai/blog/2026-01-08-kv-offloading-connector) — motivation, architecture (DMA-based async transfer), and benchmarks (TTFT and throughput).

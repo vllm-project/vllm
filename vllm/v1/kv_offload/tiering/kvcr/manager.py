@@ -30,6 +30,11 @@ from kvcr.config import (
     LocalDramOptions,
     RemoteFWDramOptions,
 )
+
+try:
+    from kvcr.config import SsdPoolingG3Options
+except ImportError:
+    SsdPoolingG3Options = None  # type: ignore[assignment,misc]
 from kvcr.policy import (
     FIFOPolicy,
     G3FIFOPolicy,
@@ -122,6 +127,96 @@ def _resolve_policy(name: str | None) -> KVCachePolicy | None:
         ):
             raise TypeError(f"{name} is not a KVCachePolicy")
     return policy_type()
+
+
+def _has_distinct_paths(paths: Sequence[Path], *, expanduser: bool = False) -> bool:
+    resolved = {(path.expanduser() if expanduser else path).resolve() for path in paths}
+    return len(resolved) == len(paths)
+
+
+def _build_g3_config(
+    g3: Mapping[str, Any] | None,
+    *,
+    by_local_rank: bool,
+    dp_local_rank: int,
+    num_local_ranks: int,
+) -> G3Options | None:
+    if by_local_rank and g3 is None:
+        raise ValueError("g3_paths_by_local_rank requires g3")
+    if g3 is None:
+        return None
+    if not isinstance(g3, Mapping):
+        raise ValueError("g3 must be a mapping")
+    g3_values = dict(g3)
+    raw_paths = g3_values.get("paths")
+    if not isinstance(raw_paths, (list, tuple)) or any(
+        not isinstance(path, (str, Path)) or (isinstance(path, str) and not path)
+        for path in raw_paths
+    ):
+        raise ValueError("g3.paths must be a sequence of nonempty paths")
+    paths = tuple(Path(path) for path in raw_paths)
+    if by_local_rank:
+        if g3_values.get("placement") is not None:
+            raise ValueError(
+                "g3_paths_by_local_rank cannot be combined with g3.placement"
+            )
+        if len(paths) != num_local_ranks or not _has_distinct_paths(
+            paths, expanduser=True
+        ):
+            raise ValueError("G3 requires one distinct path per local DP rank")
+        paths = (paths[dp_local_rank],)
+    g3_values["paths"] = paths
+    return G3Options(**g3_values)
+
+
+def _build_ssd_pooling_config(
+    ssd_pooling_g3: Mapping[str, Any] | None,
+    *,
+    by_local_rank: bool,
+    dp_local_rank: int,
+    num_local_ranks: int,
+) -> Any | None:
+    if by_local_rank and ssd_pooling_g3 is None:
+        raise ValueError("ssd_pooling_g3_disks_by_local_rank requires ssd_pooling_g3")
+    if ssd_pooling_g3 is None:
+        return None
+    if SsdPoolingG3Options is None:
+        raise RuntimeError(
+            "Installed kvcr version does not support ssd_pooling_g3; "
+            "upgrade to a KVCR build with NIXL SSD Pooling support"
+        )
+    if not isinstance(ssd_pooling_g3, Mapping):
+        raise ValueError("ssd_pooling_g3 must be a mapping")
+    config = dict(ssd_pooling_g3)
+    if by_local_rank:
+        if config.get("placement") is not None:
+            raise ValueError(
+                "ssd_pooling_g3_disks_by_local_rank cannot be combined with "
+                "ssd_pooling_g3.placement"
+            )
+        raw_agent_config = config.get("agent_config")
+        if not isinstance(raw_agent_config, Mapping):
+            raise ValueError("SSD Pooling requires an agent_config mapping")
+        agent_config = dict(raw_agent_config)
+        disks = agent_config.get("disks")
+        if not isinstance(disks, (list, tuple)) or len(disks) != num_local_ranks:
+            raise ValueError("SSD Pooling requires one disk per local DP rank")
+        if any(not isinstance(disk, Mapping) for disk in disks):
+            raise ValueError("SSD Pooling disk entries must be mappings")
+        disk_paths = [disk.get("path") for disk in disks]
+        if any(not isinstance(path, str) or not path for path in disk_paths) or not (
+            _has_distinct_paths([Path(path) for path in disk_paths])
+        ):
+            raise ValueError(
+                "SSD Pooling requires distinct disk paths per local DP rank"
+            )
+        name = agent_config.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("SSD Pooling agent_config requires a nonempty name")
+        agent_config["disks"] = [disks[dp_local_rank]]
+        agent_config["name"] = f"{name}-{dp_local_rank}"
+        config["agent_config"] = agent_config
+    return SsdPoolingG3Options(**config)
 
 
 def _vllm_metric_name(name: str) -> str:
@@ -330,6 +425,9 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         compatibility_digest: str | None = None,
         policy: str | None = None,
         g3: dict[str, Any] | None = None,
+        g3_paths_by_local_rank: bool = False,
+        ssd_pooling_g3: dict[str, Any] | None = None,
+        ssd_pooling_g3_disks_by_local_rank: bool = False,
         local_dram_backend: str = "UCX",
         remote_fw_dram_backend: str = "UCX",
         backpressure_detector: "BackpressureDetector | None" = None,
@@ -343,6 +441,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             access_mode=access_mode,
         )
         primary_kv_view = parent_ctx.kv_view
+        if g3 is not None and ssd_pooling_g3 is not None:
+            raise ValueError("g3 and ssd_pooling_g3 are mutually exclusive")
         selected_policy = _resolve_policy(policy)
         check_bool_option("enable_telemetry", enable_telemetry)
         if (kvcr_service_socket_path is None) != (compatibility_digest is None):
@@ -365,6 +465,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 secondary_g2_slots > 0
                 or kvcr_service_socket_path is not None
                 or g3 is not None
+                or ssd_pooling_g3 is not None
             )
             and not self_describing_events
         ):
@@ -388,6 +489,18 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             )
         if any(not 1 <= port <= 65535 for port in control_ports):
             raise ValueError("control_ports must be between 1 and 65535")
+        g3_config = _build_g3_config(
+            g3,
+            by_local_rank=g3_paths_by_local_rank,
+            dp_local_rank=dp_local_rank,
+            num_local_ranks=len(control_ports),
+        )
+        ssd_pooling_config = _build_ssd_pooling_config(
+            ssd_pooling_g3,
+            by_local_rank=ssd_pooling_g3_disks_by_local_rank,
+            dp_local_rank=dp_local_rank,
+            num_local_ranks=len(control_ports),
+        )
         control = ZmqPeerControlChannel(
             control_host,
             control_ports[dp_local_rank],
@@ -438,11 +551,6 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             if kvcr_service_socket_path is not None and compatibility_digest is not None
             else None
         )
-        g3_config = None
-        if g3 is not None:
-            g3_values = dict(g3)
-            g3_values["paths"] = tuple(Path(path) for path in g3_values["paths"])
-            g3_config = G3Options(**g3_values)
         nixl_agent_name = f"KVCR-{uuid.uuid4()}"
         self._framework_pin_adapter = _FrameworkPinAdapter(self)
         self._inventory_events: list[OffloadingEvent] = []
@@ -482,6 +590,11 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     ],
                     local_dram=local_dram,
                     g3=g3_config,
+                    **(
+                        {"ssd_pooling_g3": ssd_pooling_config}
+                        if ssd_pooling_config is not None
+                        else {}
+                    ),
                     remote_fw_dram=RemoteFWDramOptions(
                         eager_ctrl_connect=eager_ctrl_connect,
                         opportunistic_query=opportunistic_query,

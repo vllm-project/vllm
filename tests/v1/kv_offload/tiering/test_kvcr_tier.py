@@ -4,6 +4,7 @@
 import mmap
 import threading
 from collections.abc import Collection, Iterable, Mapping
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -14,7 +15,17 @@ import pytest
 pytest.importorskip("kvcr")
 
 from kvcr import KVCRBindings
-from kvcr.config import G3Options, KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
+from kvcr.config import (
+    G3Options,
+    KVCRBackendConfigs,
+    KVCRConfig,
+    KVCRGuardConfig,
+)
+
+try:
+    from kvcr.config import SsdPoolingG3Options
+except ImportError:
+    SsdPoolingG3Options = None  # type: ignore[assignment,misc]
 from kvcr.policy import FIFOPolicy, G3FIFOPolicy, G3LRUPolicy, LRUPolicy
 from kvcr.types import (
     BlockKey,
@@ -53,6 +64,11 @@ from vllm.v1.kv_offload.tiering.kvcr.manager import KVCRSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import (
     JobKind,
     TieringTransferJob,
+)
+
+_REQUIRES_SSD_POOLING = pytest.mark.skipif(
+    SsdPoolingG3Options is None,
+    reason="installed kvcr does not support ssd_pooling_g3",
 )
 
 
@@ -233,11 +249,16 @@ def _make_tier(
     self_describing_kv_events: bool = False,
     policy: str | None = None,
     g3: dict[str, object] | None = None,
+    g3_paths_by_local_rank: bool = False,
+    ssd_pooling_g3: dict[str, object] | None = None,
+    ssd_pooling_g3_disks_by_local_rank: bool = False,
+    forbid_resources: bool = False,
     control_ports: list[int] | None = None,
     data_parallel_rank_local: int | None = None,
     backpressure: dict[str, Any] | None = None,
 ) -> KVCRSecondaryTierManager:
     def make_control(_bind_host, bind_port, advertise_host):
+        assert not forbid_resources, "invalid config acquired control resources"
         return _StubControlChannel(f"tcp://{advertise_host}:{int(bind_port)}")
 
     def make_kvcr(config, bindings, backend_configs, guard_config):
@@ -254,6 +275,12 @@ def _make_tier(
 
     monkeypatch.setattr(kvcr_manager, "KVCR", make_kvcr)
     monkeypatch.setattr(kvcr_manager, "ZmqPeerControlChannel", make_control)
+    if forbid_resources:
+
+        def forbid_mmap(*_args, **_kwargs):
+            raise AssertionError("invalid config acquired mmap resources")
+
+        monkeypatch.setattr(kvcr_manager, "mmap", SimpleNamespace(mmap=forbid_mmap))
     tier_config = {
         "type": "kvcr",
         "router_capabilities": ["router_hint"],
@@ -266,6 +293,9 @@ def _make_tier(
         "compatibility_digest": compatibility_digest,
         "policy": policy,
         "g3": g3,
+        "g3_paths_by_local_rank": g3_paths_by_local_rank,
+        "ssd_pooling_g3": ssd_pooling_g3,
+        "ssd_pooling_g3_disks_by_local_rank": ssd_pooling_g3_disks_by_local_rank,
         "local_dram_backend": "UCX",
         "remote_fw_dram_backend": "UCX",
     }
@@ -383,6 +413,305 @@ def test_kvcr_tier_converts_g3_paths(monkeypatch, tmp_path):
         paths=(path,),
         capacity_bytes_per_file=64,
     )
+
+
+@_REQUIRES_SSD_POOLING
+@pytest.mark.parametrize("events_enabled", [False, True])
+def test_kvcr_tier_accepts_ssd_pooling_through_factory(monkeypatch, events_enabled):
+    """Select SSD Pooling while retaining framework-owned load destinations."""
+    kvcr = RecordingKVCR()
+    config = {
+        "agent_config": {"name": "test-ssd-pooling", "disks": []},
+        "namespace": "vllm.test.hex-v1",
+    }
+    tier = _make_tier(
+        monkeypatch,
+        kvcr,
+        ssd_pooling_g3=config,
+        enable_kv_cache_events=events_enabled,
+        self_describing_kv_events=events_enabled,
+    )
+    assert SsdPoolingG3Options is not None
+    assert kvcr.backend_configs.g3 is None
+    assert kvcr.backend_configs.ssd_pooling_g3 == SsdPoolingG3Options(**config)
+    tier.shutdown()
+
+
+def test_file_g3_selects_path_for_local_rank(monkeypatch):
+    """Select one distinct file-backed G3 path for the local DP rank."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(
+        monkeypatch,
+        kvcr,
+        g3={"paths": ["/disk0", "/disk1"], "capacity_bytes_per_file": 64},
+        g3_paths_by_local_rank=True,
+        control_ports=[7777, 7778],
+        data_parallel_rank_local=1,
+    )
+    assert kvcr.backend_configs.g3.paths == (Path("/disk1"),)
+    tier.shutdown()
+
+
+def test_file_g3_allows_empty_paths_without_local_rank_selection(monkeypatch):
+    """Allow empty g3.paths when KVCR placement supplies the paths."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(
+        monkeypatch,
+        kvcr,
+        g3={"paths": [], "capacity_bytes_per_file": 64},
+    )
+    assert kvcr.backend_configs.g3 == G3Options(paths=(), capacity_bytes_per_file=64)
+    tier.shutdown()
+
+
+@_REQUIRES_SSD_POOLING
+def test_ssd_pooling_selects_disk_for_local_rank(monkeypatch):
+    """Select one SSD Pooling disk and rank-qualified agent name per local DP rank."""
+    kvcr = RecordingKVCR()
+    disks = [{"path": "/disk0"}, {"path": "/disk1"}]
+    config = {
+        "agent_config": {"name": "agent", "disks": disks},
+        "namespace": "vllm.test.hex-v1",
+    }
+    tier = _make_tier(
+        monkeypatch,
+        kvcr,
+        ssd_pooling_g3=config,
+        ssd_pooling_g3_disks_by_local_rank=True,
+        control_ports=[7777, 7778],
+        data_parallel_rank_local=1,
+    )
+    assert kvcr.backend_configs.ssd_pooling_g3.agent_config == {
+        "name": "agent-1",
+        "disks": [disks[1]],
+    }
+    assert config["agent_config"] == {"name": "agent", "disks": disks}
+    tier.shutdown()
+
+
+def test_kvcr_tier_rejects_both_storage_backends_before_resources(monkeypatch):
+    """Reject ambiguous storage before control sockets or local mappings exist."""
+    with pytest.raises(
+        ValueError, match="g3 and ssd_pooling_g3 are mutually exclusive"
+    ):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            g3={},
+            ssd_pooling_g3={},
+            secondary_g2_slots=1,
+            forbid_resources=True,
+        )
+
+
+@_REQUIRES_SSD_POOLING
+def test_kvcr_tier_rejects_malformed_ssd_pooling_before_resources(monkeypatch):
+    """Invalid SSD Pooling options cannot leave a control channel or pool behind."""
+    with pytest.raises(TypeError, match="namespace"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            ssd_pooling_g3={"agent_config": {}},
+            forbid_resources=True,
+        )
+
+
+def test_kvcr_tier_rejects_ssd_pooling_on_unsupported_kvcr_before_resources(
+    monkeypatch,
+):
+    """Fail cleanly when ssd_pooling_g3 is configured against an older kvcr."""
+    monkeypatch.setattr(kvcr_manager, "SsdPoolingG3Options", None)
+    with pytest.raises(RuntimeError, match="does not support ssd_pooling_g3"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            ssd_pooling_g3={"agent_config": {}, "namespace": "vllm.test.hex-v1"},
+            secondary_g2_slots=1,
+            forbid_resources=True,
+        )
+
+
+def test_kvcr_tier_ssd_pooling_requires_self_describing_events_before_resources(
+    monkeypatch,
+):
+    """SSD Pooling inventory has the same event contract as file-backed G3."""
+    with pytest.raises(ValueError, match="self_describing_kv_events"):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            ssd_pooling_g3={"agent_config": {}},
+            enable_kv_cache_events=True,
+            forbid_resources=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("g3", "by_local_rank", "exc_type", "match"),
+    [
+        (None, True, ValueError, "g3_paths_by_local_rank requires g3"),
+        ([], False, ValueError, "g3 must be a mapping"),
+        ({"capacity_bytes_per_file": 64}, False, ValueError, r"g3\.paths"),
+        (
+            {"paths": [""], "capacity_bytes_per_file": 64},
+            False,
+            ValueError,
+            r"g3\.paths",
+        ),
+        ({"paths": ["/disk0"]}, False, TypeError, "capacity_bytes_per_file"),
+        (
+            {"paths": ["/disk0"], "capacity_bytes_per_file": 64},
+            True,
+            ValueError,
+            "one distinct path per local DP rank",
+        ),
+        (
+            {"paths": ["/disk0", "/a/../disk0"], "capacity_bytes_per_file": 64},
+            True,
+            ValueError,
+            "one distinct path per local DP rank",
+        ),
+        (
+            {
+                "paths": ["~/g3.bin", str(Path.home() / "g3.bin")],
+                "capacity_bytes_per_file": 64,
+            },
+            True,
+            ValueError,
+            "one distinct path per local DP rank",
+        ),
+        (
+            {
+                "paths": ["/disk0", "/disk1"],
+                "capacity_bytes_per_file": 64,
+                "placement": {"mode": "local"},
+            },
+            True,
+            ValueError,
+            r"cannot be combined with g3\.placement",
+        ),
+    ],
+    ids=[
+        "flag-without-g3",
+        "non-mapping-g3",
+        "missing-paths",
+        "empty-path",
+        "missing-capacity",
+        "wrong-path-count",
+        "duplicate-resolved-paths",
+        "duplicate-expanded-home-paths",
+        "placement-conflict",
+    ],
+)
+def test_kvcr_tier_rejects_invalid_file_g3_before_resources(
+    monkeypatch, g3, by_local_rank, exc_type, match
+):
+    """Invalid file-backed G3 options cannot leak control or mmap resources."""
+    with pytest.raises(exc_type, match=match):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            g3=g3,
+            g3_paths_by_local_rank=by_local_rank,
+            control_ports=[7777, 7778],
+            data_parallel_rank_local=0,
+            secondary_g2_slots=1,
+            forbid_resources=True,
+        )
+
+
+@_REQUIRES_SSD_POOLING
+@pytest.mark.parametrize(
+    ("ssd_pooling_g3", "match"),
+    [
+        (None, "ssd_pooling_g3_disks_by_local_rank requires ssd_pooling_g3"),
+        ([], "ssd_pooling_g3 must be a mapping"),
+        (
+            {"agent_config": None, "namespace": "vllm.test.hex-v1"},
+            "agent_config mapping",
+        ),
+        (
+            {
+                "agent_config": {"name": "agent", "disks": [{"path": "/disk0"}]},
+                "namespace": "vllm.test.hex-v1",
+            },
+            "one disk per local DP rank",
+        ),
+        (
+            {
+                "agent_config": {"name": "agent", "disks": ["/disk0", "/disk1"]},
+                "namespace": "vllm.test.hex-v1",
+            },
+            "disk entries must be mappings",
+        ),
+        (
+            {
+                "agent_config": {
+                    "name": "agent",
+                    "disks": [{"path": "/disk0"}, {"path": ""}],
+                },
+                "namespace": "vllm.test.hex-v1",
+            },
+            "distinct disk paths per local DP rank",
+        ),
+        (
+            {
+                "agent_config": {
+                    "name": "agent",
+                    "disks": [{"path": "/disk0"}, {"path": "/a/../disk0"}],
+                },
+                "namespace": "vllm.test.hex-v1",
+            },
+            "distinct disk paths per local DP rank",
+        ),
+        (
+            {
+                "agent_config": {
+                    "name": "",
+                    "disks": [{"path": "/disk0"}, {"path": "/disk1"}],
+                },
+                "namespace": "vllm.test.hex-v1",
+            },
+            "nonempty name",
+        ),
+        (
+            {
+                "agent_config": {
+                    "name": "agent",
+                    "disks": [{"path": "/disk0"}, {"path": "/disk1"}],
+                },
+                "namespace": "vllm.test.hex-v1",
+                "placement": {"mode": "local"},
+            },
+            r"cannot be combined with ssd_pooling_g3\.placement",
+        ),
+    ],
+    ids=[
+        "flag-without-config",
+        "non-mapping-config",
+        "non-mapping-agent-config",
+        "wrong-disk-count",
+        "non-mapping-disk",
+        "empty-disk-path",
+        "duplicate-resolved-disk-paths",
+        "empty-agent-name",
+        "placement-conflict",
+    ],
+)
+def test_kvcr_tier_rejects_invalid_ssd_pooling_by_local_rank_before_resources(
+    monkeypatch, ssd_pooling_g3, match
+):
+    """Invalid per-rank SSD Pooling options fail cleanly before resources exist."""
+    with pytest.raises(ValueError, match=match):
+        _make_tier(
+            monkeypatch,
+            RecordingKVCR(),
+            ssd_pooling_g3=ssd_pooling_g3,
+            ssd_pooling_g3_disks_by_local_rank=True,
+            control_ports=[7777, 7778],
+            data_parallel_rank_local=0,
+            secondary_g2_slots=1,
+            forbid_resources=True,
+        )
 
 
 @pytest.mark.parametrize(
