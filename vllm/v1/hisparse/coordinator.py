@@ -1088,8 +1088,9 @@ class HiSparseCoordinator:
         self.host_manager.block_pool.free_blocks(reversed(blocks))
         state.pending_publication = None
 
-    def free(self, request_id: str) -> None:
-        """Detach the request; its host-synced pages stay readable GPU copies."""
+    def free(self, request_id: str, *, defer_pool_free: bool = False) -> None:
+        """Detach the request; its host-synced pages stay readable GPU copies
+        unless `defer_pool_free` keeps them pinned for delayed pool return."""
         self._on_device_requests.discard(request_id)
         self._pending_import_tokens.pop(request_id, None)
         self._import_pages.pop(request_id, None)
@@ -1137,10 +1138,20 @@ class HiSparseCoordinator:
                     page_idx in state.host_synced_pages
                     and page_idx not in state.in_flight_transfers
                 ):
+                    if defer_pool_free:
+                        # Even shared blocks can have all owners queued for
+                        # free_blocks(), which installs no reuse watcher.
+                        # Drop the lookup even if a later prefix hit has to
+                        # read from host while another owner is still live.
+                        host_hash = self._gpu_copy_by_block.get(block.block_id)
+                        if host_hash is not None:
+                            self._drop_gpu_copy(host_hash)
+                        continue
                     released.append(block)
                 else:
                     continue
-                deprioritized.append(block)
+                if not defer_pool_free:
+                    deprioritized.append(block)
                 row_dropped.append(page_idx)
         if released:
             self.gpu_pool.unpin_blocks(released, self._eviction_watcher)

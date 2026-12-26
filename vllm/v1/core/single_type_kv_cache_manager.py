@@ -758,6 +758,10 @@ class SingleTypeKVCacheManager(ABC):
         self._partial_hit_reqs.pop(request_id, None)
         return req_blocks
 
+    def pop_blocks_for_deferred_free(self, request_id: str) -> list[KVCacheBlock]:
+        """Detach without releasing pool references until deferred drain."""
+        return self.pop_blocks_for_free(request_id)
+
     def cache_retained_blocks(self, request: Request) -> None:
         """Cache blocks retained until the request stops computing."""
         return None
@@ -3303,10 +3307,15 @@ class HiSparseHostManager(FullAttentionManager):
             replay_boundaries=replay_boundaries,
         )
 
-    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+    def pop_blocks_for_free(
+        self, request_id: str, *, defer_pool_free: bool = False
+    ) -> list[KVCacheBlock]:
         assert self.coordinator is not None
-        self.coordinator.free(request_id)
+        self.coordinator.free(request_id, defer_pool_free=defer_pool_free)
         return super().pop_blocks_for_free(request_id)
+
+    def pop_blocks_for_deferred_free(self, request_id: str) -> list[KVCacheBlock]:
+        return self.pop_blocks_for_free(request_id, defer_pool_free=True)
 
 
 class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
@@ -3565,13 +3574,18 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
         req_blocks.extend(new_blocks)
         return new_blocks
 
-    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+    def pop_blocks_for_free(
+        self, request_id: str, *, defer_pool_free: bool = False
+    ) -> list[KVCacheBlock]:
         assert self.coordinator is not None
-        self.coordinator.free(request_id)
+        self.coordinator.free(request_id, defer_pool_free=defer_pool_free)
         blocks = self.get_residency_row(request_id)
         self.residency_changes.pop(request_id, None)
         super().pop_blocks_for_free(request_id)
         return blocks
+
+    def pop_blocks_for_deferred_free(self, request_id: str) -> list[KVCacheBlock]:
+        return self.pop_blocks_for_free(request_id, defer_pool_free=True)
 
     def revive_device_pages(
         self,

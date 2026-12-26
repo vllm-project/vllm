@@ -20,10 +20,12 @@ import pytest
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
+from .test_prefix_caching import _make_hybrid_kv_cache_config, _replace_group
 from .utils import create_requests, create_scheduler, mock_kv
 
 pytestmark = pytest.mark.cpu_test
@@ -201,6 +203,53 @@ def test_finish_frees_immediately_when_no_inflight_step():
     assert request.is_finished()
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() == num_free_initially
+
+
+def test_abort_defers_hybrid_prefill_checkpoint():
+    template = create_scheduler(model=MODEL, block_size=64, enable_prefix_caching=True)
+    config = _make_hybrid_kv_cache_config(64, 100, ["full", "mamba"])
+    _replace_group(
+        config,
+        1,
+        block_size=512,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=64,
+    )
+    scheduler = Scheduler(
+        vllm_config=template.vllm_config,
+        kv_cache_config=config,
+        block_size=512,
+        hash_block_size=64,
+        structured_output_manager=template.structured_output_manager,
+    )
+    scheduler.defer_block_free = True
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    initial_free = pool.get_num_free_blocks()
+    (request,) = create_requests(num_requests=1, num_tokens=1089, block_size=64)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.mamba_prefill_checkpoints
+    position, block_id = output.mamba_prefill_checkpoints[1][request.request_id]
+    assert position == 1088
+    checkpoint = pool.blocks[block_id]
+    mamba = manager.get_blocks(request.request_id).blocks[1][-1]
+    assert not mamba.is_null and mamba is not checkpoint
+    assert mamba.ref_cnt == 1
+    checkpoint_refs = checkpoint.ref_cnt
+    assert checkpoint_refs > 0
+    assert request.last_sched_seq > scheduler.processed_step_seq
+    running_free = pool.get_num_free_blocks()
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert mamba.ref_cnt == 1
+    assert pool.get_num_free_blocks() == running_free
+    assert checkpoint.ref_cnt == checkpoint_refs
+
+    scheduler.update_from_output(output, _make_model_runner_output(output))
+    assert not scheduler.deferred_frees
+    assert checkpoint.ref_cnt == 0
+    assert mamba.ref_cnt == 0
+    assert pool.get_num_free_blocks() == initial_free
 
 
 def test_abort_defers_free():

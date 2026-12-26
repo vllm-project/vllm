@@ -425,17 +425,28 @@ class KVCacheCoordinator(ABC):
             request: The request.
 
         """
-        self.block_pool.free_blocks(self.pop_blocks_for_free(request))
+        self.block_pool.free_blocks(
+            self._pop_blocks_for_free(request, defer_pool_free=False)
+        )
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Detach the request's blocks without releasing their references.
 
         Pass the result to `block_pool.free_blocks` in the returned order.
         """
+        return self._pop_blocks_for_free(request, defer_pool_free=True)
+
+    def _pop_blocks_for_free(
+        self, request: Request, *, defer_pool_free: bool
+    ) -> list[KVCacheBlock]:
         tables = []
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
-            tables.append(manager.pop_blocks_for_free(request.request_id))
+            tables.append(
+                manager.pop_blocks_for_deferred_free(request.request_id)
+                if defer_pool_free
+                else manager.pop_blocks_for_free(request.request_id)
+            )
         return self._order_blocks_for_free(tables)
 
     def _order_blocks_for_free(
