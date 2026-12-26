@@ -60,9 +60,9 @@ def _find_arg(text: str, pos: int) -> tuple[int, int, int] | None:
     """Locate the first argument whose key starts at or after `pos`.
 
     Returns the start and end of the key and the start of the value. The key
-    runs to the first `</arg_key>` that is followed by `<arg_value>`. When
-    the first `<arg_key>` has no such end, no later one has either, so each
-    call scans the text once.
+    runs to the first `</arg_key>` that is followed by `<arg_value>`, without
+    the stray tags around it. When the first `<arg_key>` has no such end, no
+    later one has either, so each call scans the text once.
     """
     start = text.find(ARG_KEY_START, pos)
     if start < 0:
@@ -72,7 +72,10 @@ def _find_arg(text: str, pos: int) -> tuple[int, int, int] | None:
     while key_end >= 0:
         value_start = _VALUE_START_RE.match(text, key_end + len(ARG_KEY_END))
         if value_start is not None:
-            return key_start, key_end, value_start.end()
+            last_open = text.rfind(ARG_KEY_START, key_start, key_end)
+            if last_open >= 0:
+                key_start = last_open + len(ARG_KEY_START)
+            return key_start, text.find(ARG_KEY_END, key_start), value_start.end()
         key_end = text.find(ARG_KEY_END, key_end + 1)
     return None
 
