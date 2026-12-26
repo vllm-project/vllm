@@ -8544,7 +8544,7 @@ async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400
     let (mut app, cache, engine_task) = test_shm_chat_app(|dealer, push| {
         boxed_test_future(async move {
             let mut first_data = None;
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let add = recv_engine_message(dealer).await;
                 let req = decode_add_request(&add);
                 let [feature] = req.mm_features.as_deref().expect("mm_features") else {
@@ -8572,13 +8572,13 @@ async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400
     .await;
     cache.set_metrics(metrics.mm_cache.resolve("model", 0));
 
-    let chat_req = |url: &str, uuid: &str| {
+    let chat_req = |image_url: serde_json::Value, uuid: &str| {
         json!({
             "model": "Qwen/Qwen1.5-0.5B-Chat",
             "stream": false,
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": "describe "},
-                {"type": "image_url", "image_url": {"url": url}, "uuid": uuid}
+                {"type": "image_url", "image_url": image_url, "uuid": uuid}
             ]}]
         })
     };
@@ -8586,19 +8586,26 @@ async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400
     let (status, body) = post_json(
         &mut app,
         "/v1/chat/completions",
-        chat_req(TINY_PNG_DATA_URI, "image-1"),
+        chat_req(json!({"url": TINY_PNG_DATA_URI}), "image-1"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(cache.is_cached("uuid:image-1"));
 
-    let (status, body) = post_json(&mut app, "/v1/chat/completions", chat_req("", "image-1")).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    for image_url in [json!({"url": ""}), json!(null)] {
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            chat_req(image_url, "image-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
 
     let (status, body) = post_json(
         &mut app,
         "/v1/chat/completions",
-        chat_req("", "missing-uuid"),
+        chat_req(json!(null), "missing-uuid"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -8618,11 +8625,11 @@ async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400
             "vllm:mm_cache_queries_total",
             Some("engine=\"0\"")
         ),
-        Some(2.0)
+        Some(3.0)
     );
     assert_eq!(
         metric_value(&rendered, "vllm:mm_cache_hits_total", Some("engine=\"0\"")),
-        Some(1.0)
+        Some(2.0)
     );
 
     engine_task.await.expect("mock engine task");
