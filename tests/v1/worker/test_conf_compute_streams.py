@@ -13,6 +13,7 @@ would fail and a cross-stream join outside capture would be silently dropped.
 import pytest
 import torch
 
+from tests.utils import multi_gpu_test
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.platforms import current_platform
 from vllm.v1 import conf_compute_utils
@@ -129,6 +130,24 @@ def test_join_on_pool_stream_after_d2h_stream(d2h_stream):
     done.synchronize()
     assert aux.query(), "compute stream ran ahead of the aux stream it joined"
     torch.accelerator.synchronize()
+
+
+@multi_gpu_test(num_gpus=2)
+def test_d2h_copy_creates_no_context_on_another_gpu():
+    """A rank on GPU 1 must not put a CUDA context, and its memory, on GPU 0
+    when the copy thread issues a D2H copy."""
+    device = torch.device("cuda", 1)
+    torch.accelerator.set_device_index(device.index)
+    conf_compute_utils.install()
+    stream = conf_compute_utils.new_external_d2h_stream(device)
+    src = torch.arange(8, device=device)
+    assert not torch._C._cuda_hasPrimaryContext(0)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        out = src.to("cpu", non_blocking=True)
+    torch.accelerator.synchronize()
+    assert torch.equal(out, torch.arange(8))
+    assert not torch._C._cuda_hasPrimaryContext(0)
 
 
 def test_cuda_outside_the_staged_copy(d2h_stream):

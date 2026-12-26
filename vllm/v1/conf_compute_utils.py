@@ -186,11 +186,13 @@ def _d2h(src: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor | N
     _orig_cuda_event_record(ready, _producer_of.get(cur.cuda_stream, cur))
 
     def run() -> None:
+        # The thread starts on device 0, where its first CUDA call would
+        # otherwise create a context.
+        torch.cuda.set_device(src.device)
         # Sleep until the producer is done, so the host-synchronous copy only
         # pays for its own transfer (and doesn't hold driver locks meanwhile).
         _orig_cuda_event_synchronize(ready)
         side = _d2h_stream(src.device.index)
-        # Entering the stream also switches this thread to its device.
         # Inference mode is thread-local, and out may be an inference tensor;
         # an in-place copy into a normal tensor is allowed in inference mode.
         with torch.inference_mode(), torch.cuda.stream(side):
