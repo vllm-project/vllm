@@ -41,6 +41,7 @@ from vllm.v1.attention.backends.utils import (
     find_attention_impl_variant,
     get_dcp_local_seq_lens,
     get_num_attention_heads_from_layers,
+    split_decodes_and_prefills,
 )
 from vllm.v1.attention.ops.dcp import (
     cp_lse_ag_out_rs,
@@ -76,18 +77,18 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
+from vllm.v1.attention.ops.dcp import (
+    run_split_fa2_dcp_context_attention,
+    should_skip_dcp_context_attention,
+    should_split_fa2_dcp_context_attention,
+    split_dcp_context_queries,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
     KVQuantMode,
     get_kv_quant_mode,
     is_quantized_kv_cache,
-)
-from vllm.v1.worker.cp_utils import (
-    run_split_fa2_dcp_context_attention,
-    should_skip_dcp_context_attention,
-    should_split_fa2_dcp_context_attention,
-    split_dcp_context_queries,
 )
 
 logger = init_logger(__name__)
@@ -98,6 +99,8 @@ FA4_DENSE_NUM_BLOCKS = 256
 FA4_DENSE_MAX_SEQLEN_K = 8192
 # Two splits of 64 KV blocks admit SplitKV S ping-pong.
 FA4_DENSE_LONG_SEQLEN_K = 16384
+# One KV head of head size 512 over this many keys outgrows Hopper's L2.
+FA4_DENSE_KV_CLUSTER_SEQLEN_K = 65536
 
 
 class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"]):
@@ -247,9 +250,32 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         elif (
             major == 9 and head_dim == 512 and window_size == (-1, -1) and softcap == 0
         ):
+            from vllm.vllm_flash_attn.cute.cute_dsl_utils import get_l2_cache_bytes
+
             # SM90 forward has split/non-split variants; its transitive
             # combine specializes at 32/64/128/256 splits.
-            q_tiles = zip_inputs(dict(q_stage=1, is_static_persistent=True, variant=""))
+            rows = [dict(q_stage=1, is_static_persistent=True)]
+            # An unsplit prefill pairs CTAs on each K/V load when a KV head has
+            # at most two query heads, or when the K/V outgrows L2.
+            num_kv_heads = kv_cache_spec.num_kv_heads
+            kv_bytes = (
+                num_kv_heads
+                * vllm_config.model_config.max_model_len
+                * 2
+                * head_dim
+                * kv_cache_spec.dtype.itemsize
+            )
+            assert capability is not None
+            l2_bytes = get_l2_cache_bytes(
+                torch.accelerator.current_device_index(), capability.to_int()
+            )
+            if num_qo_heads // num_kv_heads <= 2 or (
+                l2_bytes is not None and kv_bytes > l2_bytes
+            ):
+                rows.append(
+                    dict(q_stage=1, is_static_persistent=True, variant="kv_cluster")
+                )
+            q_tiles = zip_inputs(*(dict(variant="") | row for row in rows))
             split_counts = WarmupChoices(1, 32, 64, 128, 256)
             if doc_segments:
                 masks = WarmupChoices("causal", "noncausal", "dynamic")
@@ -293,7 +319,8 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         is_sm100_family = capability is not None and capability.major in (10, 11)
         if compile_key.variant == "decode":
             max_seqlen_q = 1
-        elif compile_key.variant == "packed_tile":
+        elif compile_key.variant in ("packed_tile", "kv_cluster"):
+            # kv_cluster: more than one 64-row tile per KV head.
             max_seqlen_q = FA4_DENSE_Q_TILE
         else:
             # One packed row past q_stage - 1 tiles selects the Q stage. A key
@@ -317,6 +344,8 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             max_seqlen_k = FA4_DENSE_Q_TILE
         elif compile_key.variant == "long_kv":
             max_seqlen_k = FA4_DENSE_LONG_SEQLEN_K
+        elif compile_key.variant == "kv_cluster":
+            max_seqlen_k = FA4_DENSE_KV_CLUSTER_SEQLEN_K
         else:
             max_seqlen_k = FA4_DENSE_MAX_SEQLEN_K
         num_splits = 0 if auto_unsplit else min(compile_key.num_splits, 2)
@@ -375,30 +404,53 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         if compile_key.head_dim == 512 and compile_key.num_splits > 1:
             from torch._subclasses.fake_tensor import FakeTensorMode
 
+            from vllm.vllm_flash_attn.cute.cute_dsl_utils import (
+                get_num_sms_for_selection,
+            )
             from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd_combine
 
             # FA4's forward compile-only entry returns before its transitive
             # SplitKV combine. Call the native combine entry in FakeTensorMode:
             # it populates the native cache without launching the kernel. The
-            # combine keys on the layer's query heads.
+            # combine keys on the layer's query heads. After the SM90 head size
+            # 512 forward it also keys on its count of 8-row tiles: it uses
+            # 16-, 32- or 64-wide column blocks while tiles * 512 / width fits
+            # in one wave of CTAs (two waves from 100 splits), else 128-wide
+            # ones. The key holds the split count rounded up to a power of two,
+            # so 65-128 splits share a key across one and two waves. Warm the
+            # most rows each width takes under either, and one row count past.
             num_heads = compile_key.num_qo_heads
+            assert capability is not None
+            num_sms = get_num_sms_for_selection(
+                torch.accelerator.current_device_index(), capability.to_int()
+            )
+            row_counts = set()
+            for max_ctas in (num_sms, 2 * num_sms):
+                row_counts |= {
+                    max_ctas // (512 // width) * 8 // num_heads
+                    for width in (16, 32, 64)
+                } | {cdiv((max_ctas // 8 + 1) * 8, num_heads)}
             with FakeTensorMode():
-                _flash_attn_fwd_combine(
-                    torch.empty(
-                        (compile_key.num_splits, 2, num_heads, 512),
-                        dtype=torch.float32,
-                        device="cuda",
-                    ),
-                    torch.empty(
-                        (compile_key.num_splits, 2, num_heads),
-                        dtype=torch.float32,
-                        device="cuda",
-                    ),
-                    torch.empty(
-                        (2, num_heads, 512), dtype=compile_key.dtype, device="cuda"
-                    ),
-                    cu_seqlens=torch.empty((3,), dtype=torch.int32, device="cuda"),
-                )
+                for rows in sorted(row_counts - {0}):
+                    _flash_attn_fwd_combine(
+                        torch.empty(
+                            (compile_key.num_splits, rows, num_heads, 512),
+                            dtype=torch.float32,
+                            device="cuda",
+                        ),
+                        torch.empty(
+                            (compile_key.num_splits, rows, num_heads),
+                            dtype=torch.float32,
+                            device="cuda",
+                        ),
+                        torch.empty(
+                            (rows, num_heads, 512),
+                            dtype=compile_key.dtype,
+                            device="cuda",
+                        ),
+                        cu_seqlens=torch.empty((2,), dtype=torch.int32, device="cuda"),
+                        hd512_combine=True,
+                    )
 
     def __call__(
         self,
@@ -661,6 +713,11 @@ class FlashAttentionMetadata:
     num_decode_tokens: int = 0
     num_prefill_tokens: int = 0
 
+    # FA2 mixed batches: the leading single-token decodes run as a separate
+    # max_seqlen_q=1 call; the remaining requests use prefill_query_start_loc.
+    num_split_decodes: int = 0
+    prefill_query_start_loc: torch.Tensor | None = None
+
     # Optional aot scheduling
     scheduler_metadata: torch.Tensor | None = None
     max_num_splits: int = 0
@@ -873,6 +930,15 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         # fields are not refreshed in-place between graph replays. Keep the
         # fused path disabled until DCP gets a full replay-safe refresh model.
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
+
+        # FA2 has no tile scheduler: its grid is ceil(max_seqlen_q / 64) CTAs
+        # per request, so decodes in a mixed batch launch mostly empty CTAs and
+        # miss the max_seqlen_q=1 packed-GQA/split-KV path. Run them separately.
+        self.split_mixed_batch = (
+            fa_versions == {2}
+            and self.dcp_world_size == 1
+            and not current_platform.is_xpu()
+        )
 
         self.cp_kv_cache_interleave_size = (
             self.parallel_config.cp_kv_cache_interleave_size
@@ -1090,6 +1156,25 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             )
         scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
 
+        num_split_decodes = 0
+        prefill_query_start_loc = None
+        if self.split_mixed_batch and max_query_len > 1:
+            (
+                num_split_decodes,
+                num_split_prefills,
+                num_split_decode_tokens,
+                _,
+            ) = split_decodes_and_prefills(common_attn_metadata, decode_threshold=1)
+            if num_split_decodes and num_split_prefills:
+                assert num_split_decode_tokens == num_split_decodes
+                # Safe wrt CUDA graphs: FA2 uses UNIFORM_BATCH, so mixed
+                # batches are never captured or replayed in a FULL CUDA graph.
+                prefill_query_start_loc = (
+                    query_start_loc[num_split_decodes:] - num_split_decodes
+                )
+            else:
+                num_split_decodes = 0
+
         if isinstance(causal, torch.Tensor) and causal.dtype != torch.int32:
             raise ValueError(
                 f"Per-request causal tensor must be int32, got {causal.dtype}. "
@@ -1111,6 +1196,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             num_prefill_reqs=num_prefill_reqs,
             num_decode_tokens=num_decode_tokens,
             num_prefill_tokens=num_prefill_tokens,
+            num_split_decodes=num_split_decodes,
+            prefill_query_start_loc=prefill_query_start_loc,
             scheduler_metadata=scheduler_metadata,
             max_num_splits=max_num_splits,
             causal=causal,
@@ -1544,6 +1631,48 @@ class FlashAttentionImpl(AttentionImpl):
                     sliding_window_size is not None and sliding_window_size[1] >= 0
                 )
                 causal = not has_window
+
+            if num_decodes := attn_metadata.num_split_decodes:
+                assert attn_metadata.prefill_query_start_loc is not None
+                assert dynamic_causal is None and rswa_aux is None and mm_aux is None
+                for tokens, seg_cu_seqlens_q, seg_max_seqlen_q, reqs in (
+                    (
+                        slice(0, num_decodes),
+                        cu_seqlens_q[: num_decodes + 1],
+                        1,
+                        slice(None, num_decodes),
+                    ),
+                    (
+                        slice(num_decodes, num_actual_tokens),
+                        attn_metadata.prefill_query_start_loc,
+                        max_seqlen_q,
+                        slice(num_decodes, None),
+                    ),
+                ):
+                    _FA4_DENSE_ATTENTION_KERNEL(
+                        q=query[tokens],
+                        k=key_cache,
+                        v=value_cache,
+                        out=output[tokens],
+                        cu_seqlens_q=seg_cu_seqlens_q,
+                        max_seqlen_q=seg_max_seqlen_q,
+                        seqused_k=seqused_k[reqs],
+                        max_seqlen_k=max_seqlen_k,
+                        softmax_scale=self.scale,
+                        causal=causal,
+                        alibi_slopes=self.alibi_slopes,
+                        window_size=sliding_window_size,
+                        block_table=block_table[reqs],
+                        softcap=self.logits_soft_cap,
+                        scheduler_metadata=scheduler_metadata,
+                        fa_version=self.vllm_flash_attn_version,
+                        q_descale=q_descale[reqs] if q_descale is not None else None,
+                        k_descale=k_descale[reqs] if k_descale is not None else None,
+                        v_descale=v_descale[reqs] if v_descale is not None else None,
+                        num_splits=attn_metadata.max_num_splits,
+                        s_aux=self.sinks,
+                    )
+                return output
 
             _FA4_DENSE_ATTENTION_KERNEL(
                 q=query[:num_actual_tokens],

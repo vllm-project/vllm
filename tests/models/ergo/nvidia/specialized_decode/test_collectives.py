@@ -60,15 +60,15 @@ def _boundary(rank, dev):
     eps, expert_eps, local = 1e-12, 1e-6, E // TP
     for parts in (1, 2):
         fb = FusedBoundary(
-            dist.group.WORLD, tp=TP, rank=rank, capacity=16, parts=parts, device=dev
+            dist.group.WORLD, tp=TP, rank=rank, capacity=256, parts=parts, device=dev
         )
         g = torch.Generator(device=dev).manual_seed(0)
         w = [torch.rand(H, device=dev, generator=g) + 0.5 for _ in range(5)]
         scales = torch.rand(TP, local, H, device=dev, generator=g) + 0.5
         experts = (scales[rank], rank * local, expert_eps) if parts == 2 else None
         bound = fb.bind(eps, (*w[:4], w[4] if parts == 2 else None), experts)
-        # Changing row counts: every CTA's stage counters must stay in step.
-        for m in (9, 1, 16, 9, 9):
+        # Changing row counts keep the stages in step; 256 rows run in waves.
+        for m in (9, 1, 16, 63, 256, 9):
             stream0 = torch.randn(m, H, device=dev, generator=g) * 3
             stream = stream0.clone()
             out = torch.empty(m, H, device=dev, dtype=torch.bfloat16)
@@ -104,16 +104,22 @@ def _boundary(rank, dev):
                         mine = (rows, permuted, ids, weights)
                 partials = torch.cat([routed, shared], dim=-1)
                 fb.mailboxes[1].publish(fb.publisher, shared[rank].contiguous())
-                bound.run(None, stream, out, mine)
+                bound.publish(*mine)
+                bound.run(None, stream, out)
             torch.accelerator.synchronize()
             ref_stream, ref_out = _boundary_reference(partials, stream0, w, eps, parts)
-            assert (stream - ref_stream).abs().max().item() < 1e-2
+            err = (stream - ref_stream).abs()
+            if parts == 1:
+                assert err.max().item() < 1e-2
+            else:  # Isolated BF16 rounding flips vs the reference's finalize.
+                assert err.max().item() < 0.05 and err.mean().item() < 1e-5
             assert (out.float() - ref_out.float()).abs().max().item() < 0.05
 
 
 def test_boundary():
     """The fused attention (one part) and MoE (two parts: each rank's routes
-    finalized in place, vs fused_post_expert_finalize) boundaries."""
+    finalized and published first, vs fused_post_expert_finalize)
+    boundaries."""
     _run(_boundary)
 
 

@@ -11,9 +11,11 @@ import torch
 import vllm.device_allocator.cumem as cumem
 import vllm.envs as envs
 from vllm import LLM, AsyncEngineArgs, AsyncLLMEngine, SamplingParams
+from vllm.device_allocator import get_mem_allocator_instance
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.engine.core_client import SyncMPClient
 
 from ....utils import (
     create_new_process_for_each_test,
@@ -71,6 +73,12 @@ def test_end_to_end(model: str):
 
     # should just reallocate memory for weights (1B model, ~2GiB weights)
     assert used_bytes < 10 * GiB_bytes
+
+    # A resume between partial wakes (e.g. from send_weights) waits for wake_up.
+    engine_core = llm.llm_engine.engine_core
+    assert isinstance(engine_core, SyncMPClient)
+    engine_core.call_utility("resume_scheduler")
+    assert engine_core.call_utility("is_scheduler_paused")
 
     # now allocate kv cache memory
     llm.wake_up(tags=["kv_cache"])
@@ -131,6 +139,73 @@ def test_deep_sleep(model, monkeypatch, gpu_memory_cleared):
 def _embed_tokens(worker) -> torch.Tensor:
     weights = dict(worker.model_runner.get_model().named_parameters())
     return weights["model.embed_tokens.weight"].detach().cpu().clone()
+
+
+def _allocator_tag_for_tensor(tensor: torch.Tensor) -> str | None:
+    allocator = get_mem_allocator_instance()
+    ptr = tensor.untyped_storage().data_ptr()
+    for base, data in allocator.pointer_to_data.items():
+        if base <= ptr < base + data.handle[1]:
+            return data.tag
+    return None
+
+
+def _runtime_and_weight_state(
+    worker,
+) -> tuple[dict[str, str | None], dict[str, tuple[int, list]], str | None]:
+    tb = worker.model_runner.sampler.thinking_budget_state
+    assert tb.enabled
+    tensors = {
+        name: value
+        for name, value in vars(tb).items()
+        if isinstance(value, torch.Tensor)
+    }
+    assert tensors
+    tags = {name: _allocator_tag_for_tensor(t) for name, t in tensors.items()}
+    snapshot = {
+        name: (t.untyped_storage().data_ptr(), t.detach().cpu().tolist())
+        for name, t in tensors.items()
+    }
+    embed = dict(worker.model_runner.get_model().named_parameters())[
+        "model.embed_tokens.weight"
+    ]
+    return tags, snapshot, _allocator_tag_for_tensor(embed)
+
+
+@create_new_process_for_each_test()
+def test_deep_sleep_isolates_runtime_state(monkeypatch, gpu_memory_cleared):
+    """Post-load runtime tensors live in the 'runtime' pool, not 'weights',
+    so level-2 sleep and weight discard never clear them."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    llm = LLM(
+        "vllm/tiny-random-LlamaForCausalLM",
+        enable_sleep_mode=True,
+        enforce_eager=True,
+        max_model_len=128,
+        reasoning_config={
+            "reasoning_start_str": "<think>",
+            "reasoning_end_str": "</think>",
+        },
+    )
+    prompt = "How are you?"
+    sampling_params = SamplingParams(
+        temperature=0, max_tokens=8, thinking_token_budget=4
+    )
+    output_before = llm.generate(prompt, sampling_params)
+
+    tags, before_snapshot, weight_tag = llm.collective_rpc(_runtime_and_weight_state)[0]
+    assert weight_tag == "weights"
+    assert all(tag == "runtime" for tag in tags.values()), tags
+
+    llm.sleep(level=2)
+    llm.wake_up(tags=["weights"])
+    llm.collective_rpc("reload_weights")
+    llm.wake_up(tags=["kv_cache"])
+
+    _, after_sleep_snapshot, _ = llm.collective_rpc(_runtime_and_weight_state)[0]
+    assert after_sleep_snapshot == before_snapshot
+    output_after = llm.generate(prompt, sampling_params)
+    assert output_after[0].outputs[0].text == output_before[0].outputs[0].text
 
 
 @create_new_process_for_each_test()

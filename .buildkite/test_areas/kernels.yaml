@@ -153,10 +153,15 @@ steps:
   - vllm/v1/attention/backends/mla/indexer.py
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
   - tests/models/deepseek_v41/nvidia/test_candidate_indexer.py
+  - vllm/models/deepseek_v41/nvidia/ops/mhc.py
+  - vllm/models/deepseek_v41/nvidia/ops/mhc_boundary.py
+  - tests/kernels/mhc/test_mhc_kernels.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
     - pytest -v -s tests/kernels/test_top_k_per_row.py
+    # DeepSeek-V4.1 CuTe DSL mHC boundary on SM90
+    - pytest -v -s tests/kernels/mhc/test_mhc_kernels.py -k boundary
     - >-
       pytest -v -s
       tests/model_executor/layers/test_mla_short_prefill_indexer.py
@@ -242,6 +247,7 @@ steps:
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
   - vllm/models/deepseek_v4/common/ops/
   - vllm/models/deepseek_v4/nvidia/
+  - vllm/models/ergo/nvidia/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/model_executor/layers/fused_moe/prepare_megamoe.py
   - vllm/utils/deep_gemm.py
@@ -274,13 +280,15 @@ steps:
       source_file_dependencies:
       - tests/models/test_deepseek_v4_vl_rocm.py
       - tests/models/test_deepseek_v4_aiter_mega_moe.py
-      - tests/models/deepseek_v41/amd/test_expert_placement.py
+      - tests/models/deepseek_v41/amd/
       - vllm/models/deepseek_v4/amd/
       - vllm/models/deepseek_v41/amd/expert_counts.py
       - vllm/models/deepseek_v41/amd/expert_placement_plan.py
       - vllm/distributed/eplb/plans/
       - vllm/distributed/eplb/initial_placement.py
       - vllm/models/deepseek_v4/common/
+      - vllm/models/deepseek_v41/amd/
+      - vllm/model_executor/amd_kernels_routes.py
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/layers/activation.py
       - vllm/model_executor/layers/linear.py
@@ -295,6 +303,7 @@ steps:
       # Pin the tested BF16 Triton routing and shared-expert path before imports.
       - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s tests/models/test_deepseek_v4_vl_rocm.py
       - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
 
 # Own job so mHC never shares a process with FlashInfer's import-time
@@ -357,6 +366,22 @@ steps:
       - tests/kernels/
       - vllm/platforms/rocm.py
 
+- label: ":amd: (MI300) FLA CDNA3 GDN Prefill Configs"
+  key: amd-fla-cdna3-gdn-prefill-configs-mi300
+  dind: false
+  device: mi300_1
+  optional: true
+  timeout_in_minutes: 20
+  working_dir: "/vllm-workspace/tests"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/third_party/flash_linear_attention/
+  - vllm/platforms/rocm.py
+  - tests/kernels/fla/test_gdn_cdna3_configs.py
+  commands:
+  - pytest -v -s kernels/fla/test_gdn_cdna3_configs.py
+
 - label: ":nvidia: (B200) MiniMax M3 MegaMoE"
   key: minimax-m3-mega-moe-test-b200
   automatic_shard: true
@@ -386,6 +411,22 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/ergo/test_mega_moe.py
+
+- label: ":nvidia: (B200) Ergo NVFP4 Checkpoint"
+  key: ergo-nvfp4-test-b200
+  timeout_in_minutes: 25
+  device: b200-k8s
+  num_devices: 1
+  source_file_dependencies:
+  - vllm/models/ergo/nvidia/
+  - vllm/model_executor/layers/quantization/compressed_tensors/
+  - vllm/model_executor/layers/fused_moe/layer.py
+  - vllm/model_executor/layers/fused_moe/experts/trtllm_nvfp4_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - tests/models/ergo/test_compressed_tensors_nvfp4.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/ergo/test_compressed_tensors_nvfp4.py
 
 - label: ":nvidia: (B200) MiniMax-M3 Model Tests"
   key: minimax-m3-model-tests-b200
@@ -433,10 +474,16 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/kernels/
+  - tests/models/muse_glimmer/test_decoder.py
+  - tests/models/muse_glimmer/test_decoder_kernels.py
   - tests/single_rank_group.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/kernels/
+    - >-
+        pytest -v -s
+        tests/kernels/
+        tests/models/muse_glimmer/test_decoder.py
+        tests/models/muse_glimmer/test_decoder_kernels.py
         --ignore=tests/kernels/attention
         --ignore=tests/kernels/core
         --ignore=tests/kernels/fla
@@ -472,12 +519,15 @@ steps:
       - csrc/
       - vllm/
       - tests/kernels/
+      - tests/models/muse_glimmer/test_amd_nvfp4.py
+      - tests/models/muse_glimmer/test_decoder_kernels.py
       - tests/single_rank_group.py
       - vllm/platforms/rocm.py
       # Keep the ROCm exclusions from #50519: incompatible FlyDSL TurboQuant
       # and a CUDA source check whose files are absent from the AMD test image.
       commands:
-      - pytest -v -s
+      - >-
+          pytest -v -s
           tests/kernels/test_apply_repetition_penalties.py
           tests/kernels/test_awq_int4_to_int8.py
           tests/kernels/test_bf16_skinny_gemm.py
@@ -505,6 +555,8 @@ steps:
           tests/kernels/test_onednn.py
           tests/kernels/test_relu2_fp8_quant.py
           tests/kernels/ultraquant
+          tests/models/muse_glimmer/test_amd_nvfp4.py
+          tests/models/muse_glimmer/test_decoder_kernels.py
           --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
       - pytest -v -s tests/kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
 
@@ -646,6 +698,8 @@ steps:
       - vllm/models/kimi_k3/amd/dsa.py
       - vllm/models/kimi_k3/amd/ops/fp4_indexer_prefill.py
       - vllm/models/kimi_k3/common/dsa_cache.py
+      - vllm/v1/attention/backends/mla/indexer.py
+      - vllm/v1/attention/ops/shardq.py
       - vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
       - vllm/model_executor/kernels/attention/dsa/dcp_indexer_rocm.py
       - vllm/model_executor/layers/sparse_attn_indexer.py
@@ -788,17 +842,25 @@ steps:
   - csrc/gdn/
   - csrc/mamba/
   - tests/kernels/mamba
+  - tests/models/bailing_v3/
+  - vllm/models/bailing_v3/common/kda.py
+  - vllm/models/bailing_v3/common/ops/
+  - vllm/models/bailing_v3/nvidia/ops/
   - vllm/model_executor/layers/mamba/checkpoint.py
   - vllm/model_executor/layers/mamba/gdn
   - vllm/models/qwen3_5/
   - vllm/model_executor/layers/mamba/ops
   - vllm/third_party/flash_linear_attention/ops/fused_recurrent_replayssm.py
+  - vllm/third_party/flash_linear_attention/ops/kda.py
   - vllm/triton_utils/allocation.py
   - vllm/triton_utils/tensor_descriptor.py
   - vllm/v1/attention/backends/gdn_attn.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/kernels/mamba
+    - >-
+      pytest -v -s
+      tests/kernels/mamba
+      tests/models/bailing_v3
   mirror:
     amd:
       label: ":amd: (MI250) Mamba Kernels"
@@ -824,7 +886,6 @@ steps:
   - csrc/quantization/activation_kernels.cu
   - cmake/external_projects/deepgemm.cmake
   - tools/build_deepgemm_C.py
-  - tools/setup_deepgemm_pythons.sh
   - tools/check_wheel_deepgemm.py
   - vllm/utils/deep_gemm.py
   - vllm/model_executor/layers/fused_moe
@@ -837,6 +898,7 @@ steps:
   - tests/quantization/test_cutlass_w4a16.py
   - tests/model_executor/test_deep_gemm_warmup.py
   - tests/kernels/moe/test_deep_gemm_mega_moe.py
+  - vllm/models/inkling2/nvidia/ops/moe_sm90_mega.py
   working_dir: "/vllm-workspace/"
   commands:
     - python3 tools/check_wheel_deepgemm.py
@@ -846,7 +908,7 @@ steps:
     - pytest -v -s tests/kernels/attention/test_deepgemm_attention.py
     - pytest -v -s tests/quantization/test_cutlass_w4a16.py
     - pytest -v -s tests/model_executor/test_deep_gemm_warmup.py
-    - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py -k fp8_block_sm90_matches_reference
+    - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py -k sm90_matches_reference
   mirror:
     amd:
       automatic_shard: true
@@ -956,9 +1018,14 @@ steps:
   - vllm/model_executor/layers/fusion/
   - vllm/model_executor/kernels/linear/nvfp4/
   - vllm/model_executor/kernels/linear/mxfp8/flashinfer.py
+  - vllm/model_executor/kernels/linear/fp8/flashinfer.py
+  - vllm/model_executor/kernels/linear/cute_dsl/
+  - vllm/model_executor/layers/fused_moe/deep_gemm_utils.py
   - vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/deep_gemm_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_batched_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/triton_deep_gemm_moe.py
   - vllm/model_executor/layers/fused_moe/experts/trtllm_nvfp4_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
@@ -982,6 +1049,7 @@ steps:
   - vllm/config/attention.py
   - vllm/v1/attention/backends/registry.py
   - vllm/_custom_ops.py
+  - vllm/utils/torch_utils.py
   - csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu
   - csrc/ops.h
   - csrc/torch_bindings.cpp
@@ -991,6 +1059,10 @@ steps:
   - tests/kernels/quantization/nvfp4_utils.py
   - tests/kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
   - tests/kernels/mamba/test_gdn_prefill_cutedsl.py
+  - tests/models/bailing_v3/
+  - vllm/models/bailing_v3/common/kda.py
+  - vllm/models/bailing_v3/common/ops/
+  - vllm/models/bailing_v3/nvidia/ops/
   - tests/kernels/test_bf16x3_router_gemm_cutedsl.py
   - tests/kernels/test_top_k_per_row.py
   - csrc/attention/dsa/fused_mqa_topk/
@@ -1020,7 +1092,11 @@ steps:
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py
     - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py
-    - pytest -v -s tests/kernels/moe/test_deepgemm.py::test_compressed_tensors_mxfp4_uses_deepgemm_weight_format
+    - >-
+      pytest -v -s
+      tests/kernels/moe/test_deepgemm.py::test_deepgemm_moe_permute_fused_quant
+      tests/kernels/moe/test_deepgemm.py::test_deepgemm_deferred_input_quant
+      tests/kernels/moe/test_deepgemm.py::test_compressed_tensors_mxfp4_uses_deepgemm_weight_format
     - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py
     - pytest -v -s tests/kernels/test_bf16x3_router_gemm_cutedsl.py
     - pytest -v -s tests/kernels/attention/test_minimax_m3_msa_cutlass_sparse_decode.py
@@ -1042,6 +1118,7 @@ steps:
     - pytest -v -s tests/kernels/moe/test_flashinfer.py
     - pytest -v -s tests/kernels/moe/test_trtllm_nvfp4_moe.py
     - pytest -v -s tests/kernels/mamba/test_gdn_prefill_cutedsl.py
+    - pytest -v -s tests/models/bailing_v3/test_kda.py -k flashinfer
   mirror:
     amd:
       automatic_shard: true
@@ -1425,6 +1502,8 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - csrc/moe/
       - csrc/rocm/
@@ -1440,6 +1519,25 @@ steps:
       - vllm/utils/torch_utils.py
       - vllm/platforms/
       - vllm/_aiter_ops.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/custom_all_reduce.cu
+      - csrc/custom_all_reduce.cuh
+      - csrc/custom_collective_common.cuh
+      - csrc/dispatch_utils.h
+      - csrc/quantization/fused_kernels/fused_silu_mul_block_quant.cu
+      - csrc/quantization/fused_kernels/quant_conversions.cuh
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cu
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/quantization/w8a8/fp8/per_token_group_quant.cu
+      - csrc/torch_utils.h
 
 - label: ":nvidia: (B200) FusedMoE Layer Kernels"
   key: kernels-fusedmoe-layer-test-2-b200s
@@ -1472,6 +1570,8 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - tests/kernels/moe/test_mori_moe.py
       - tests/kernels/moe/test_mori_mxfp8_dispatch.py
@@ -1491,6 +1591,16 @@ steps:
       - vllm/platforms/
       - vllm/_aiter_ops.py
       - requirements/test/rocm.txt
+      - csrc/core/
+      - csrc/cub_helpers.h
+      - csrc/dispatch_utils.h
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cu
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/torch_utils.h
       # Same-node MoRI/AITER BF16 and per-token/channel FP8, plus the MXFP8
       # dispatch selection for AITER's gfx950-only MXFP4 experts. TODO: the
       # DeepEP v2 FlashInfer backend matrix has no direct AMD implementation.
