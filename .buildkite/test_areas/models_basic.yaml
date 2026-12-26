@@ -714,6 +714,8 @@ steps:
   - vllm/models/qwen4_exp/
   - vllm/config/compilation.py
   - vllm/v1/attention/backends/short_conv_attn.py
+  - vllm/model_executor/models/config.py
+  - vllm/model_executor/layers/indexer_topk.py
   - tests/models/qwen4_exp/
   working_dir: "/vllm-workspace/"
   commands:

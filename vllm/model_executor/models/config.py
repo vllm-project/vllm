@@ -1760,6 +1760,45 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
     """
 
     @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        text_config = model_config.hf_text_config
+        if getattr(text_config, "indexer_n_heads", None) is None:
+            return
+        # ROCm/XPU select with top_k_per_row_decode (a runtime width), so only
+        # the CUDA radix top-k kernels restrict the derived selection width.
+        if not current_platform.is_cuda():
+            return
+        from vllm.model_executor.layers.indexer_topk import INDEXER_TOPK_WIDTHS
+
+        # QSA selects indexer_budget // indexer_compress_ratio compressed blocks
+        # per row. Transformers checks the budget is positive and divisible by
+        # the ratio, but not that the width is one the CUDA top-k launchers
+        # instantiate; any other width only fails inside the kernel, after the
+        # engine has started.
+        indexer_budget = text_config.indexer_budget
+        compress_ratio = text_config.indexer_compress_ratio
+        block_topk = indexer_budget // compress_ratio
+        if block_topk in INDEXER_TOPK_WIDTHS:
+            return
+        supported = [width * compress_ratio for width in INDEXER_TOPK_WIDTHS]
+        widths = ", ".join(str(w) for w in INDEXER_TOPK_WIDTHS[:-1])
+        widths += f", or {INDEXER_TOPK_WIDTHS[-1]}"
+        # A flat top-level indexer_budget override is ignored on a nested
+        # (qwen4_moe) checkpoint, whose QSA fields live in text_config; the
+        # nested dict form merges via ModelConfig._apply_dict_overrides.
+        suggested: dict = {"indexer_budget": supported[0]}
+        if model_config.hf_config is not text_config:
+            suggested = {"text_config": suggested}
+        raise ValueError(
+            f"Qwen4Exp QSA indexer_budget={indexer_budget} selects "
+            f"{block_topk} compressed blocks per row, but the CUDA top-k "
+            f"kernels support only {widths} blocks per row "
+            "(csrc/attention/dsa/topk/topk.cu). With "
+            f"indexer_compress_ratio={compress_ratio}, set indexer_budget to "
+            f"one of {supported}, e.g. --hf-overrides '{json.dumps(suggested)}'"
+        )
+
+    @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.platforms import current_platform
 
