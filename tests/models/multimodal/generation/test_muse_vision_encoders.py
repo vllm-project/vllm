@@ -12,10 +12,12 @@ import torch.nn.functional as F
 from PIL import Image
 from transformers import MuseGlimmerConfig
 
+import vllm.models.muse_glimmer.common.model as muse_glimmer_mod
 import vllm.utils.gpu_sync_debug as gpu_sync_debug
 from vllm.models.muse_glimmer.common.model import (
     MuseGlimmerForCausalLM,
     MuseGlimmerVisionEncoder,
+    _resize_video_frames,
 )
 from vllm.models.muse_spark.common.vision import (
     NaViT,
@@ -434,3 +436,72 @@ def test_navit_has_no_gpu_sync(monkeypatch, default_vllm_config, dist_init) -> N
     features = _check_without_gpu_sync(monkeypatch, navit, visions)
 
     assert features.shape == (60 // 4 + 2 * 16 // 4, 32)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_glimmer_resize_video_frames_cuda_skips_matching_size(monkeypatch) -> None:
+    frames = torch.zeros((4, 56, 84, 3), dtype=torch.uint8, device="cuda")
+
+    def _fail_interpolate(*args, **kwargs):
+        raise AssertionError("F.interpolate must not run when size already matches")
+
+    monkeypatch.setattr(F, "interpolate", _fail_interpolate)
+    assert _resize_video_frames(frames, 56, 84) is frames
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize(
+    ("pos_emb_size", "grid_rows", "pool_factor"),
+    [
+        (8, [[3, 4, 8]], 1),
+        (4, [[4, 8, 12]], 2),
+        (4, [[2, 8, 8], [1, 4, 4], [2, 8, 8]], 1),
+    ],
+    ids=["identity-sparse", "windowed-pooled", "mixed-runs"],
+)
+def test_glimmer_vision_encoder_batched_prep_matches_unbatched_and_chunks(
+    monkeypatch,
+    default_vllm_config,
+    dist_init,
+    pos_emb_size: int,
+    grid_rows: list[list[int]],
+    pool_factor: int,
+) -> None:
+    encoder = _tiny_glimmer_encoder(
+        ["window_attention", "full_attention"],
+        torch.bfloat16,
+        pos_emb_size=pos_emb_size,
+        video_compression_ratio=pool_factor**2,
+    )
+    grid_thw = torch.tensor(grid_rows)
+    pixel_values = _pixel_values(grid_thw, encoder)
+
+    # Single-group unbatched reference (always single run, single group).
+    single_grids = [
+        torch.tensor([[1, h, w]]) for n, h, w in grid_rows for _ in range(n)
+    ]
+    single_lens = [h * w for n, h, w in grid_rows for _ in range(n)]
+    expected = torch.cat(
+        [
+            encoder(patches, single_grid, pool_factor=pool_factor)
+            for patches, single_grid in zip(
+                pixel_values.split(single_lens), single_grids
+            )
+        ]
+    )
+
+    batched = encoder(pixel_values, grid_thw, pool_factor=pool_factor)
+    torch.testing.assert_close(batched, expected, rtol=1e-2, atol=1e-2)
+
+    # Exercise cross-chunk pos_emb_cache / rope_cache reuse and GPU-sync freedom.
+    monkeypatch.setattr(
+        muse_glimmer_mod, "_VISION_MAX_PATCHES_PER_CHUNK", max(single_lens)
+    )
+    encoder(pixel_values, grid_thw, pool_factor=pool_factor)
+    chunked = _check_without_gpu_sync(
+        monkeypatch,
+        lambda pv, g: encoder(pv, g, pool_factor=pool_factor),
+        pixel_values,
+        grid_thw,
+    )
+    torch.testing.assert_close(chunked, expected, rtol=1e-2, atol=1e-2)
