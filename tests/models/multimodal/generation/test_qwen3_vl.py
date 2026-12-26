@@ -152,6 +152,7 @@ def test_qwen3_vl_pruned_video_prefix_cache_hit(
         enable_prefix_caching=True,
         enable_chunked_prefill=chunk_size is not None,
         max_num_batched_tokens=chunk_size,
+        enforce_eager=True,
     ) as vllm_model:
         inputs = vllm_model.get_inputs([prompt], videos=[video])
         outputs = [vllm_model.llm.generate(inputs, params)[0] for _ in range(2)]
@@ -352,6 +353,7 @@ def test_encoder_only_matches_full_model_for_pruned_video(
             video_pruning_rate=0.5,
             max_model_len=4096,
             limit_mm_per_prompt={"image": 0, "video": 1},
+            enforce_eager=True,
         ) as model:
             (embedding,) = model.llm.collective_rpc(_embed_dummy_video)
             embeddings.append(embedding)

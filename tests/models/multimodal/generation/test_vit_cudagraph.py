@@ -564,7 +564,6 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         marks=[pytest.mark.core_model],
         compilation_config_overrides={
             "encoder_cudagraph_token_budgets": [272],
-            "mode": 0,
             "cudagraph_mode": 2,
         },
         vllm_runner_kwargs={
@@ -584,7 +583,6 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         max_model_len=2048,
         compilation_config_overrides={
             "encoder_cudagraph_token_budgets": [288],
-            "mode": 0,
             "cudagraph_mode": 0,
         },
         vllm_runner_kwargs={
@@ -783,6 +781,9 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
 
 def get_compilation_config(config: VitCudagraphTestConfig):
     return {
+        # These tests cover the encoder graphs, which torch.compile does not
+        # touch, so skip compiling the language model.
+        "mode": 0,
         "cudagraph_mm_encoder": True,
         "encoder_cudagraph_max_vision_items_per_batch": 1,
         "encoder_cudagraph_max_frames_per_batch": 16,
@@ -795,91 +796,58 @@ def get_compilation_config(config: VitCudagraphTestConfig):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("model_id", params_with_marks(MODEL_CONFIGS))
-@pytest.mark.skipif(
-    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
-    reason="Skip if not cuda, rocm or xpu",
-)
-def test_vit_cudagraph_image(model_id, vllm_runner, image_assets):
-    config = MODEL_CONFIGS[model_id]
+def _check_outputs(outputs, num_prompts: int):
+    # Basic validation that we got a response
+    assert len(outputs) == num_prompts
+    output_ids, output_text = outputs[0]
 
-    if config.skip:
-        pytest.skip(f"{model_id} is marked to be skipped.")
+    # Ensure we got some output
+    assert len(output_ids) > 0
+    assert len(output_text) > 0
 
-    if "image" not in config.modalities:
-        pytest.skip(f"{model_id} does not support the image modality.")
+    # Ensure the output is a string
+    assert isinstance(output_text, str)
 
+
+def _check_image(vllm_model, config: VitCudagraphTestConfig, image_assets):
     images = [[asset.pil_image] for asset in image_assets]
-
-    with vllm_runner(
-        config.model,
-        dtype=config.dtype,
-        max_model_len=config.max_model_len,
-        max_num_seqs=config.max_num_seqs,
-        limit_mm_per_prompt={"image": 1},
-        compilation_config=get_compilation_config(config),
-        **config.vllm_runner_kwargs,
-    ) as vllm_model:
-        if config.mistral_chat_prompt:
-            assert config.image_prompt is not None
-            tokenizer = vllm_model.llm.get_tokenizer()
-            assert isinstance(tokenizer, MistralTokenizer)
-            image_prompts = [
-                tokenizer.mistral.encode_chat_completion(
-                    ChatCompletionRequest(
-                        messages=[
-                            UserMessage(
-                                content=[
-                                    ImageChunk(image=asset.pil_image),
-                                    TextChunk(text=config.image_prompt),
-                                ]
-                            ),
-                            # Dummy weights tend to repeat the last prompt token;
-                            # end on text rather than the [/INST] control token
-                            # so the output does not detokenize to "".
-                            AssistantMessage(content="The image shows", prefix=True),
-                        ]
-                    )
-                ).tokens
-                for asset in image_assets
-            ]
-        else:
-            image_prompts = IMAGE_ASSETS.prompts(
-                {
-                    "stop_sign": config.image_prompt,  # type: ignore[typeddict-item]
-                    "cherry_blossom": config.image_prompt,  # type: ignore[typeddict-item]
-                }
-            )
-        outputs = vllm_model.generate_greedy(
-            image_prompts, config.max_tokens, images=images
+    if config.mistral_chat_prompt:
+        assert config.image_prompt is not None
+        tokenizer = vllm_model.llm.get_tokenizer()
+        assert isinstance(tokenizer, MistralTokenizer)
+        image_prompts = [
+            tokenizer.mistral.encode_chat_completion(
+                ChatCompletionRequest(
+                    messages=[
+                        UserMessage(
+                            content=[
+                                ImageChunk(image=asset.pil_image),
+                                TextChunk(text=config.image_prompt),
+                            ]
+                        ),
+                        # Dummy weights tend to repeat the last prompt token;
+                        # end on text rather than the [/INST] control token
+                        # so the output does not detokenize to "".
+                        AssistantMessage(content="The image shows", prefix=True),
+                    ]
+                )
+            ).tokens
+            for asset in image_assets
+        ]
+    else:
+        image_prompts = IMAGE_ASSETS.prompts(
+            {
+                "stop_sign": config.image_prompt,  # type: ignore[typeddict-item]
+                "cherry_blossom": config.image_prompt,  # type: ignore[typeddict-item]
+            }
         )
-
-        # Basic validation that we got a response
-        assert len(outputs) == 2
-        output_ids, output_text = outputs[0]
-
-        # Ensure we got some output
-        assert len(output_ids) > 0
-        assert len(output_text) > 0
-
-        # Ensure the output is a string
-        assert isinstance(output_text, str)
+    outputs = vllm_model.generate_greedy(
+        image_prompts, config.max_tokens, images=images
+    )
+    _check_outputs(outputs, num_prompts=2)
 
 
-@pytest.mark.parametrize("model_id", params_with_marks(MODEL_CONFIGS))
-@pytest.mark.skipif(
-    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
-    reason="Skip if not cuda, rocm or xpu",
-)
-def test_vit_cudagraph_video(model_id, vllm_runner, video_assets):
-    config = MODEL_CONFIGS[model_id]
-
-    if config.skip:
-        pytest.skip(f"{model_id} is marked to be skipped.")
-
-    if "video" not in config.modalities:
-        pytest.skip(f"{model_id} does not support the video modality")
-
+def _check_video(vllm_model, config: VitCudagraphTestConfig, video_assets):
     video_prompts = VIDEO_ASSETS.prompts(
         {
             "baby_reading": config.video_prompt,  # type: ignore[typeddict-item]
@@ -898,31 +866,59 @@ def test_vit_cudagraph_video(model_id, vllm_runner, video_assets):
             sample_frames_from_video(asset.np_ndarrays, config.num_video_frames)
             for asset in video_assets
         ]
-    videos = [sampled_vids[0]]
+    outputs = vllm_model.generate_greedy(
+        video_prompts, config.max_tokens, videos=[sampled_vids[0]]
+    )
+    _check_outputs(outputs, num_prompts=1)
+
+
+@pytest.mark.parametrize("model_id", params_with_marks(MODEL_CONFIGS))
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Skip if not cuda, rocm or xpu",
+)
+def test_vit_cudagraph(model_id, vllm_runner, image_assets, video_assets):
+    """Run every modality the model supports through one engine."""
+    config = MODEL_CONFIGS[model_id]
+
+    if config.skip:
+        pytest.skip(f"{model_id} is marked to be skipped.")
+
+    runner_kwargs = dict(config.vllm_runner_kwargs)
+    if current_platform.is_rocm():
+        # These tests send one or two short requests. A smaller KV cache makes
+        # the engine start and stop faster.
+        runner_kwargs.setdefault("gpu_memory_utilization", 0.3)
 
     with vllm_runner(
         config.model,
         dtype=config.dtype,
         max_model_len=config.max_model_len,
         max_num_seqs=config.max_num_seqs,
-        limit_mm_per_prompt={"video": 1},
+        limit_mm_per_prompt=dict.fromkeys(config.modalities, 1),
         compilation_config=get_compilation_config(config),
-        **config.vllm_runner_kwargs,
+        **runner_kwargs,
     ) as vllm_model:
-        outputs = vllm_model.generate_greedy(
-            video_prompts, config.max_tokens, videos=videos
-        )
+        if "image" in config.modalities:
+            _check_image(vllm_model, config, image_assets)
+        if "video" in config.modalities:
+            _check_video(vllm_model, config, video_assets)
 
-        # Basic validation that we got a response
-        assert len(outputs) == 1
-        output_ids, output_text = outputs[0]
 
-        # Ensure we got some output
-        assert len(output_ids) > 0
-        assert len(output_text) > 0
+def _check_replay_matches_padded_forward(manager, num_tokens):
+    """The last replay equals a forward of the same padded inputs exactly."""
+    import torch
 
-        # Ensure the output is a string
-        assert isinstance(output_text, str)
+    budget = manager._find_smallest_fitting_budget_given_tokens(num_tokens)
+    graph = manager.budget_graphs["default"][budget]
+    inputs = dict(graph.input_buffers)
+    # Attention reads this CPU scalar during capture, so the graph keeps the
+    # capture-time value: one sequence that fills the budget.
+    inputs["max_seqlen"] = torch.tensor(len(inputs["pixel_values"]), dtype=torch.int32)
+    expected = manager.model.encoder_cudagraph_forward(inputs, path="default")
+    torch.testing.assert_close(
+        graph.output_buffer[:num_tokens], expected[:num_tokens], rtol=0, atol=0
+    )
 
 
 def _check_eonly_encoder_outputs(worker, batches):
@@ -935,19 +931,33 @@ def _check_eonly_encoder_outputs(worker, batches):
     assert isinstance(runner, MMEncoderModelRunner)
     manager = runner.model_state.encoder_runner.cudagraph_manager
     assert manager is not None and manager.is_captured()
+    is_rocm = current_platform.is_rocm()
     retained: list[tuple[torch.Tensor, torch.Tensor]] = []
     max_error = 0.0
     stats = []
     with torch.inference_mode():
         for batch in batches:
             kwargs = {key: value.to(runner.device) for key, value in batch.items()}
+            hits = manager.get_cumulative_stats()["graph_hits"]
             actual = manager.execute(kwargs)
+            if is_rocm and manager.get_cumulative_stats()["graph_hits"] > hits:
+                _check_replay_matches_padded_forward(manager, sum(map(len, actual)))
             expected = runner.model.embed_multimodal(**kwargs)
             assert len(actual) == len(expected)
             for output, reference in zip(actual, expected):
                 assert torch.isfinite(output).all()
-                # Two BF16 ulps at unit scale, fixed before model validation.
-                torch.testing.assert_close(output, reference, rtol=0.016, atol=0.016)
+                if is_rocm:
+                    # BF16 rounding on ROCm depends on the batch layout: eager
+                    # outputs move by up to 4% when images are only reordered
+                    # or split. Bound the error norm so that wrong padding or
+                    # stale inputs still fail.
+                    error = (output.float() - reference.float()).norm()
+                    assert error < 0.1 * reference.float().norm()
+                else:
+                    # Two BF16 ulps at unit scale, fixed before model validation.
+                    torch.testing.assert_close(
+                        output, reference, rtol=0.016, atol=0.016
+                    )
                 max_error = max(max_error, (output - reference).abs().max().item())
             for output, snapshot in retained:
                 torch.testing.assert_close(output, snapshot, rtol=0, atol=0)
@@ -1002,8 +1012,8 @@ def _check_deepseek_ocr2_encoder_outputs(worker, batches):
 
 @pytest.mark.core_model
 @pytest.mark.skipif(
-    not (current_platform.is_cuda() or current_platform.is_xpu()),
-    reason="Requires CUDA or XPU graphs",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Requires CUDA, ROCm or XPU graphs",
 )
 def test_deepseek_ocr2_encoder_cudagraph_paths(vllm_runner, monkeypatch):
     """Match eager embeddings for untiled, tiled, and local-fallback images."""
@@ -1099,7 +1109,9 @@ def _check_interns1_encoder_outputs(worker, batches):
 
 
 @pytest.mark.core_model
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm graphs"
+)
 def test_interns1_encoder_cudagraph_matches_eager(vllm_runner, monkeypatch):
     """Replay equals eager on whole-tile budgets; oversized input runs eager."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -1140,8 +1152,8 @@ def test_interns1_encoder_cudagraph_matches_eager(vllm_runner, monkeypatch):
     ),
 )
 @pytest.mark.skipif(
-    not (current_platform.is_cuda() or current_platform.is_xpu()),
-    reason="Requires CUDA or XPU graphs",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Requires CUDA, ROCm or XPU graphs",
 )
 def test_eonly_vit_cudagraph_outputs(
     model_id, vllm_runner, image_assets, video_assets, monkeypatch
@@ -1261,7 +1273,9 @@ def _check_nemotron_vl_encoder_outputs(worker, batches):
 
 
 @pytest.mark.core_model
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm graphs"
+)
 def test_nemotron_vl_eonly_cudagraph_outputs(vllm_runner, image_assets, monkeypatch):
     """Replay matches eager for one tile, mixed tilings and an over-budget batch."""
     from vllm.transformers_utils.processors.nemotron_vl import (
@@ -1361,24 +1375,18 @@ def _check_k3_replay_and_threshold(worker, grids, hits, misses):
 
 @pytest.mark.core_model
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="AMD Kimi-K3 encoder graphs")
-@pytest.mark.parametrize(
-    ("grids", "hits", "misses"),
-    [
-        pytest.param([[1, 16, 16]], 1, 0, id="fills_smallest_budget_64"),
-        pytest.param([[1, 28, 28]], 1, 0, id="padded_budget_196"),
-        pytest.param([[1, 32, 64]], 1, 0, id="fills_largest_budget_512"),
-        pytest.param([[1, 34, 64]], 0, 1, id="above_largest_budget_544"),
-        pytest.param([[1, 28, 28]] * 2, 2, 0, id="two_images_share_replay"),
-        pytest.param(
-            [[1, 28, 28], [1, 34, 64]], 0, 2, id="batch_over_budget_all_eager"
-        ),
-    ],
-)
-def test_kimi_k3_vit_cudagraph_replay_and_threshold(
-    grids, hits, misses, vllm_runner, monkeypatch
-):
+def test_kimi_k3_vit_cudagraph_replay_and_threshold(vllm_runner, monkeypatch, subtests):
     """Replay matches eager; a batch whose total output tokens fit the largest
     budget (512 by default) replays once, and a larger batch runs eagerly."""
+    # name -> (grid_thw of each image, expected hits, expected misses)
+    cases = {
+        "fills_smallest_budget_64": ([[1, 16, 16]], 1, 0),
+        "padded_budget_196": ([[1, 28, 28]], 1, 0),
+        "fills_largest_budget_512": ([[1, 32, 64]], 1, 0),
+        "above_largest_budget_544": ([[1, 34, 64]], 0, 1),
+        "two_images_share_replay": ([[1, 28, 28]] * 2, 2, 0),
+        "batch_over_budget_all_eager": ([[1, 28, 28], [1, 34, 64]], 0, 2),
+    }
     # collective_rpc below sends a `partial` function, which needs pickle
     # fallback since msgpack can't serialize it.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -1395,16 +1403,18 @@ def test_kimi_k3_vit_cudagraph_replay_and_threshold(
         compilation_config=compilation_config,
         **config.vllm_runner_kwargs,
     ) as vllm_model:
-        results = vllm_model.llm.collective_rpc(
-            partial(
-                _check_k3_replay_and_threshold,
-                grids=grids,
-                hits=hits,
-                misses=misses,
-            )
-        )
-    for token_budgets in results:
-        assert token_budgets[-1] == 512
+        for case, (grids, hits, misses) in cases.items():
+            with subtests.test(msg=case):
+                results = vllm_model.llm.collective_rpc(
+                    partial(
+                        _check_k3_replay_and_threshold,
+                        grids=grids,
+                        hits=hits,
+                        misses=misses,
+                    )
+                )
+                for token_budgets in results:
+                    assert token_budgets[-1] == 512
 
 
 def _check_dots_ocr_replay_and_threshold(worker, grids, hits, misses):
@@ -1455,26 +1465,24 @@ def _check_dots_ocr_replay_and_threshold(worker, grids, hits, misses):
 
 
 @pytest.mark.core_model
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
-@pytest.mark.parametrize(
-    ("grids", "hits", "misses"),
-    [
-        pytest.param([[1, 16, 16]], 1, 0, id="fills_smallest_budget_64"),
-        pytest.param([[1, 28, 28]], 1, 0, id="padded_budget_196"),
-        pytest.param([[1, 64, 64]], 1, 0, id="fills_largest_budget_1024"),
-        pytest.param([[1, 66, 64]], 0, 1, id="above_largest_budget_1056"),
-        pytest.param([[1, 28, 28]] * 2, 2, 0, id="two_images_share_replay"),
-        pytest.param(
-            [[1, 28, 28], [1, 66, 64]], 0, 2, id="batch_over_budget_all_eager"
-        ),
-    ],
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm graphs"
 )
 def test_dots_ocr_vit_cudagraph_replay_and_threshold(
-    grids, hits, misses, vllm_runner, monkeypatch
+    vllm_runner, monkeypatch, subtests
 ):
     """Replay matches eager, and `encoder_cudagraph_max_token_budget` sets the
     largest captured budget: a batch within it replays once, a larger batch
     runs eagerly."""
+    # name -> (grid_thw of each image, expected hits, expected misses)
+    cases = {
+        "fills_smallest_budget_64": ([[1, 16, 16]], 1, 0),
+        "padded_budget_196": ([[1, 28, 28]], 1, 0),
+        "fills_largest_budget_1024": ([[1, 64, 64]], 1, 0),
+        "above_largest_budget_1056": ([[1, 66, 64]], 0, 1),
+        "two_images_share_replay": ([[1, 28, 28]] * 2, 2, 0),
+        "batch_over_budget_all_eager": ([[1, 28, 28], [1, 66, 64]], 0, 2),
+    }
     # collective_rpc below sends a `partial` function, which needs pickle
     # fallback since msgpack can't serialize it.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -1486,6 +1494,7 @@ def test_dots_ocr_vit_cudagraph_replay_and_threshold(
         max_num_seqs=config.max_num_seqs,
         limit_mm_per_prompt={"image": 1},
         compilation_config={
+            "mode": 0,
             "cudagraph_mm_encoder": True,
             "encoder_cudagraph_max_token_budget": 1024,
             "encoder_cudagraph_max_vision_items_per_batch": 2,
@@ -1495,16 +1504,18 @@ def test_dots_ocr_vit_cudagraph_replay_and_threshold(
         hf_overrides=partial(dummy_hf_overrides, model_arch="DotsOCRForCausalLM"),
         **config.vllm_runner_kwargs,
     ) as vllm_model:
-        results = vllm_model.llm.collective_rpc(
-            partial(
-                _check_dots_ocr_replay_and_threshold,
-                grids=grids,
-                hits=hits,
-                misses=misses,
-            )
-        )
-    for token_budgets in results:
-        assert token_budgets[-1] == 1024
+        for case, (grids, hits, misses) in cases.items():
+            with subtests.test(msg=case):
+                results = vllm_model.llm.collective_rpc(
+                    partial(
+                        _check_dots_ocr_replay_and_threshold,
+                        grids=grids,
+                        hits=hits,
+                        misses=misses,
+                    )
+                )
+                for token_budgets in results:
+                    assert token_budgets[-1] == 1024
 
 
 @pytest.mark.core_model
