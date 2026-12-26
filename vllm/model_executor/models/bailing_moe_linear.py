@@ -279,15 +279,19 @@ class BailingMoeV25(nn.Module):
         correction_bias = (
             self.gate.expert_bias if self.gate.expert_bias is not None else None
         )
-        if self.score_function is not None:
-            assert (self.score_function == "softmax" and correction_bias is None) or (
-                self.score_function == "sigmoid" and correction_bias is not None
-            ), (
-                "score_function and correction_bias should be "
-                "(softmax, None) or (sigmoid, not None)"
+        if self.score_function is None:
+            self.score_function = (
+                "sigmoid" if correction_bias is not None else "softmax"
             )
-        else:
-            self.score_function = "softmax"
+        if not (
+            (self.score_function == "softmax" and correction_bias is None)
+            or (self.score_function == "sigmoid" and correction_bias is not None)
+        ):
+            raise ValueError(
+                "score_function and correction_bias should be "
+                "(softmax, None) or (sigmoid, not None), "
+                f"got ({self.score_function!r}, {correction_bias is not None})."
+            )
 
         # Shared experts (using BailingMLP)
         if self.num_shared_experts > 0:
