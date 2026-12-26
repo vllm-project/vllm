@@ -530,6 +530,7 @@ class Scheduler(SchedulerInterface):
         self.return_sampling_mask = vllm_config.model_config.return_sampling_mask
 
         self._pause_state: PauseState = PauseState.UNPAUSED
+        self._drain_kv_loads = False
 
         # Remaining-block reservations of in-flight prefills gate async loads.
         # Parked async KV loads can number thousands, so theirs are cached until
@@ -2094,17 +2095,17 @@ class Scheduler(SchedulerInterface):
     ) -> None:
         """Preempt a request and put it back to the waiting queue.
 
-        NOTE: The request should be popped from the running queue outside of this
-        method.
+        NOTE: The request should be removed from its queue outside of this method.
+        It is running, or waiting with KV that a connector has loaded.
 
         drop_stale_output: drop (rather than deliver) any in-flight output; used
         by reset_prefix_cache, whose same-step resume would otherwise deliver
         tokens out of order, and for connectors with a pending KV hand-off,
         which the preemption's block free would leave without valid KV.
         """
-        assert request.status == RequestStatus.RUNNING, (
-            "Only running requests can be preempted"
-        )
+        assert request.status == RequestStatus.RUNNING or (
+            self._holds_kv_blocks(request) and not self._is_loading_kv(request)
+        ), "Only running requests and finished KV loads can be preempted"
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._free_request_blocks(request)
@@ -3240,6 +3241,13 @@ class Scheduler(SchedulerInterface):
             or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         )
 
+    def _is_loading_kv(self, request: Request) -> bool:
+        """Whether a connector may still write to the request's KV blocks."""
+        return (
+            request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            and request.request_id not in self.finished_recving_kv_req_ids
+        )
+
     def _refresh_queued_workload(self, request: Request) -> None:
         """Recount a request whose status or token counts changed while it may
         be in a waiting queue. The queues count what enters and leaves them."""
@@ -3698,9 +3706,12 @@ class Scheduler(SchedulerInterface):
     def pause_state(self) -> PauseState:
         return self._pause_state
 
-    def set_pause_state(self, pause_state: PauseState) -> None:
+    def set_pause_state(
+        self, pause_state: PauseState, drain_kv_loads: bool = False
+    ) -> None:
         logger.info("setting pause state to %s", pause_state.name)
         self._pause_state = pause_state
+        self._drain_kv_loads = drain_kv_loads
 
     def _request_blocks_can_be_freed(self, request: Request) -> bool:
         # We must defer freeing blocks if an async kv connector may
@@ -3774,7 +3785,9 @@ class Scheduler(SchedulerInterface):
 
     def get_num_unfinished_requests(self) -> int:
         if self._pause_state == PauseState.PAUSED_ALL:
-            return 0
+            if not self._drain_kv_loads:
+                return 0
+            return sum(map(self._is_loading_kv, self.kv_holding_waiting))
         num_running, num_waiting = self.get_request_counts()
         if self._pause_state == PauseState.PAUSED_NEW:
             # Requests holding KV blocks still drain; queued ones stay queued.
@@ -3838,13 +3851,21 @@ class Scheduler(SchedulerInterface):
     ) -> bool:
         """Reset the KV prefix cache.
 
-        If reset_running_requests is True, all the running requests will be
-        preempted and moved to the waiting queue.
+        If reset_running_requests is True, all the running requests, and the
+        waiting ones whose KV a connector has loaded, will be preempted and
+        moved to the waiting queue.
         Otherwise, this method will only reset the KV prefix cache when there
         is no running requests taking KV cache.
         """
         if reset_running_requests:
-            if not all(self._connector_allows_preemption(r) for r in self.running):
+            if any(map(self._is_loading_kv, self.kv_holding_waiting)):
+                raise RuntimeError("Cannot reset KV cache while loading KV into it.")
+            loaded = [
+                request
+                for request in self.kv_holding_waiting
+                if request.status != RequestStatus.WAITING_FOR_STREAMING_REQ
+            ]
+            if not all(map(self._connector_allows_preemption, self.running + loaded)):
                 raise RuntimeError(
                     "Cannot reset KV cache while a connector prevents preemption."
                 )
@@ -3854,7 +3875,15 @@ class Scheduler(SchedulerInterface):
             # the waiting queue. In this case, we can reduce the ref count of all
             # the kv blocks to 0 and thus we can make sure the reset is successful.
             # Preempt in reverse order so the requests will be added back to the
-            # running queue in FIFO order.
+            # running queue in FIFO order, ahead of the loaded ones.
+            self.kv_holding_waiting.remove_requests(loaded)
+            self.deferred_waiting.difference_update(loaded)
+            for request in reversed(loaded):
+                self._unreserve_parked(request)
+                self._set_kv_fetch_stage(request, None)
+                self._preempt_request(request, timestamp, drop_stale_output=True)
+                self.finished_recving_kv_req_ids.discard(request.request_id)
+                self.failed_recving_kv_req_ids.discard(request.request_id)
             while self.running:
                 request = self.running.pop()
                 self._preempt_request(request, timestamp, drop_stale_output=True)
@@ -3864,8 +3893,7 @@ class Scheduler(SchedulerInterface):
             raise RuntimeError(
                 "Failed to reset KV cache even when all the running requests are "
                 "preempted and moved to the waiting queue. This is likely due to "
-                "the presence of running requests waiting for remote KV transfer, "
-                "which is not supported yet."
+                "KV sends still in flight or streaming sessions waiting for input."
             )
 
         if reset_connector:

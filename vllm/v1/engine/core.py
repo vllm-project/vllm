@@ -229,6 +229,9 @@ class EngineCore:
         kv_connector = self.scheduler.get_kv_connector()
         self._set_kv_connector_handshake_metadata()
 
+        # Outputs of the steps an in-process pause ran, for the next get_output().
+        self.drained_outputs: deque[dict[int, EngineCoreOutputs]] = deque()
+
         # Setup batch queue for pipeline parallelism.
         # Batch queue for scheduled batches. This enables us to asynchronously
         # schedule and execute batches, and is required by pipeline parallelism
@@ -1061,7 +1064,7 @@ class EngineCore:
         - `wait`: Set PAUSED_NEW (queue adds, keep stepping); when drained,
           optionally clear caches, then complete the returned Future.
         - `keep`: Set PAUSED_ALL; return a Future that completes when the
-          output queue is empty.
+          output queue is empty and, if clearing caches, KV loads finish.
 
         `reset_connector` and `reset_mm_cache` decide whether clearing caches
         also resets the KV connector's cache and the multimodal processor cache.
@@ -1075,14 +1078,16 @@ class EngineCore:
             self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
-        self.scheduler.set_pause_state(pause_state)
-        if clear_cache and not reset_connector:
-            # Pending connector stores still read the KV cache that a sleep
-            # discards. Step until they finish, as EngineCoreProc does before
-            # it completes a pause.
+        self.scheduler.set_pause_state(pause_state, drain_kv_loads=clear_cache)
+        if clear_cache:
+            # Pending connector transfers still use the KV cache that this pause
+            # drops. Step until they finish, as EngineCoreProc does before it
+            # completes a pause.
             while self.scheduler.has_requests() or self.batch_queue:
-                _, model_executed = self.step_fn()
+                outputs, model_executed = self.step_fn()
                 self.post_step(model_executed)
+                if outputs:
+                    self.drained_outputs.append(outputs)
                 if not model_executed:
                     time.sleep(0.001)
         self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
@@ -2595,7 +2600,7 @@ class EngineCoreProc(EngineCore):
         - `wait`: Set PAUSED_NEW (queue adds, keep stepping); when drained,
           optionally clear caches, then complete the returned Future.
         - `keep`: Set PAUSED_ALL; return a Future that completes when the
-          output queue is empty.
+          output queue is empty and, if clearing caches, KV loads finish.
         """
         if mode not in get_args(PauseMode):
             raise ValueError(f"Invalid pause mode: {mode}")
@@ -2615,7 +2620,7 @@ class EngineCoreProc(EngineCore):
             self._send_abort_outputs(aborted_reqs)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
-        self.scheduler.set_pause_state(pause_state)
+        self.scheduler.set_pause_state(pause_state, drain_kv_loads=clear_cache)
 
         if self._pause_complete():
             self._finish_pause(clear_cache, reset_connector, reset_mm_cache)

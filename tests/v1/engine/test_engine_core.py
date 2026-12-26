@@ -33,6 +33,7 @@ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import (
     CheckpointState,
+    EngineCoreOutputs,
     EngineCoreRequest,
     EngineCoreRequestType,
     FinishReason,
@@ -43,6 +44,7 @@ from vllm.v1.engine.core import (
     EngineCoreProc,
     EngineShutdownState,
 )
+from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
@@ -1171,7 +1173,7 @@ def test_checkpoint_prepare_release_weights_then_restore_run_in_order():
     core._reset_caches = MagicMock(  # type: ignore[method-assign]
         side_effect=lambda **_: events.append("reset_caches")
     )
-    scheduler.set_pause_state.side_effect = lambda st: events.append(("pause", st))
+    scheduler.set_pause_state.side_effect = lambda st, **_: events.append(("pause", st))
 
     assert core.checkpoint_prepare("wait", release_weights=True) is None
     assert core.checkpoint_prepare("wait", release_weights=True) is None
@@ -1398,9 +1400,9 @@ def test_kv_cache_discard_resets_connector_unless_kept(entry, kwargs, expected):
 
 
 @pytest.mark.parametrize("reset_connector", [True, False])
-def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
-    """Keeping the connector's cache steps the in-process engine until its
-    pending work, such as connector stores, is done; a reset does not step."""
+def test_inproc_sleep_drains_pending_work(reset_connector):
+    """A sleep steps the in-process engine until its pending work, such as
+    connector transfers, is done. The next get_output() calls return the outputs."""
     core = object.__new__(EngineCore)
     core.vllm_config = VllmConfig()
     core._checkpoint_state = CheckpointState.RUNNING
@@ -1411,11 +1413,13 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
     core.scheduler.has_requests.side_effect = [True, True, False]
     core.batch_queue = None
     core.check_for_draft_tokens = False
+    core.drained_outputs = deque()
     order: list[str] = []
+    output = EngineCoreOutputs()
 
     def step():
         order.append("step")
-        return {}, True
+        return ({0: output} if len(order) == 1 else {}), True
 
     core.step_fn = step
 
@@ -1426,9 +1430,13 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
 
     core.sleep(level=1, reset_connector=reset_connector)
 
-    steps = [] if reset_connector else ["step", "step"]
-    assert order == steps + ["reset_caches"]
+    assert order == ["step", "step", "reset_caches"]
     core.model_executor.sleep.assert_called_once_with(1)
+
+    client = object.__new__(InprocClient)
+    client.engine_core = core
+    assert client.get_output() is output
+    assert not core.drained_outputs
 
 
 @pytest.mark.parametrize("deferred", [False, True])
