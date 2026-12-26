@@ -116,6 +116,68 @@ def test_adaptive_indexer_uses_configured_max_decode_len():
 
 
 @requires_accelerator
+def test_padded_batch_without_query_tokens_builds_no_decode_rows():
+    """A FULL-graph DBO microbatch lying entirely in padding holds a request
+    with no query token. It must not become zero-width decode rows, and the
+    captured graph replaying on it must not see a larger batch's schedule."""
+    device = torch.device(DEVICE_TYPE)
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    vllm_config = create_vllm_config(
+        model_name="vllm/tiny-random-LlamaForCausalLM",
+        max_model_len=1024,
+    )
+    vllm_config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=1
+    )
+    group = new_kv_cache_group(["layer"], kv_cache_spec)
+    max_num_blocks = group.max_num_blocks_per_req(vllm_config, 1024)
+    block_table_width = get_block_table_width(max_num_blocks, kv_cache_spec.block_size)
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=kv_cache_spec,
+        layer_names=["dummy"],
+        vllm_config=vllm_config,
+        device=device,
+        block_table_width=block_table_width,
+    )
+
+    num_reqs, num_padded_tokens = 4, 8
+    query_start_loc_cpu = torch.zeros(num_reqs + 1, dtype=torch.int32)
+    seq_lens = torch.tensor([100, 0, 0, 0], dtype=torch.int32, device=device)
+    common = CommonAttentionMetadata(
+        query_start_loc=query_start_loc_cpu.to(device),
+        query_start_loc_cpu=query_start_loc_cpu,
+        seq_lens=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens.cpu(),
+        num_reqs=num_reqs,
+        num_actual_tokens=num_padded_tokens,
+        max_query_len=0,
+        max_seq_len=100,
+        block_table_tensor=torch.ones(
+            (num_reqs, block_table_width), dtype=torch.int32, device=device
+        ),
+        slot_mapping=torch.full(
+            (num_padded_tokens,), -1, dtype=torch.int64, device=device
+        ),
+        causal=True,
+    )
+
+    stale = (builder.scheduler_metadata_buffer, builder.decode_seq_lens_buffer)
+    for buffer in stale:
+        buffer.fill_(7)
+
+    metadata = builder.build(0, common)
+
+    assert metadata.decode is None
+    assert metadata.num_decode_tokens == 0
+    assert not any(buffer.any() for buffer in stale)
+
+
+@requires_accelerator
 @pytest.mark.parametrize("query_lens", [[1], [6] * 16, [0, 2, 6, 0, 4], [0, 0, 0]])
 @pytest.mark.parametrize("padding", [0, 17])
 def test_fused_indexer_decode_metadata(query_lens, padding):

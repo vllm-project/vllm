@@ -1576,10 +1576,18 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     dim=0,
                 )
 
-        # PCP decode sharding keeps a zero-token placeholder on ranks that own
-        # no request in a step so collectives retain a uniform rank shape. Do
-        # not turn that placeholder into a zero-length indexer decode request.
-        if num_tokens == 0:
+        # A batch may hold requests but no query token: the zero-token
+        # placeholder PCP decode sharding keeps on ranks that own no request,
+        # or a DBO microbatch lying entirely in CUDA graph padding. Do not turn
+        # it into zero-length indexer decode requests.
+        if query_start_loc_cpu[num_reqs] == 0:
+            if num_tokens > 0:
+                # A captured graph still replays the decode kernels on the
+                # padding rows; leave them nothing to score.
+                self.scheduler_metadata_buffer.zero_()
+                self.decode_seq_lens_buffer.zero_()
+                if self.compress_ratio > 1:
+                    self.expanded_seq_lens_buffer.zero_()
             return DeepseekV32IndexerMetadata(
                 seq_lens=seq_lens,
                 max_seq_len=common_attn_metadata.max_seq_len,
