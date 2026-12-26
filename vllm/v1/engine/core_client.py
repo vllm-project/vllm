@@ -441,6 +441,9 @@ class InprocClient(EngineCoreClient):
         self._finalizer = weakref.finalize(self, self.engine_core.shutdown)
 
     def get_output(self) -> EngineCoreOutputs:
+        if self.engine_core.inproc_outputs:
+            self.last_step_model_executed = False
+            return self.engine_core.inproc_outputs.popleft()
         outputs, model_executed = self.engine_core.step_fn()
         self.engine_core.post_step(model_executed=model_executed)
         # Read by LLMEngine.step() to keep the DP ranks' collectives aligned.

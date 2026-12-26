@@ -3838,11 +3838,21 @@ class Scheduler(SchedulerInterface):
     ) -> bool:
         """Reset the KV prefix cache.
 
+        Return False without preempting while HiSparse transfers or in-flight
+        steps hold KV blocks. On an active async server, pause scheduling
+        before calling `reset_prefix_cache(reset_running_requests=True)`.
+
         If reset_running_requests is True, all the running requests will be
         preempted and moved to the waiting queue.
         Otherwise, this method will only reset the KV prefix cache when there
         is no running requests taking KV cache.
         """
+        has_pending_leases = self.kv_cache_manager.has_pending_block_leases
+        if has_pending_leases is not None and (
+            has_pending_leases() or self.sched_step_seq > self.processed_step_seq
+        ):
+            return False
+
         if reset_running_requests:
             if not all(self._connector_allows_preemption(r) for r in self.running):
                 raise RuntimeError(
