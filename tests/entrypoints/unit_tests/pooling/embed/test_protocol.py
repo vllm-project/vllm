@@ -12,9 +12,11 @@ import torch
 
 from vllm.config import ModelConfig, PoolerConfig
 from vllm.entrypoints.pooling.embed.protocol import (
+    CohereEmbedByTypeEmbeddings,
     EmbeddingCompletionRequest,
     build_typed_embeddings,
 )
+from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
 from vllm.renderers import TokenizeParams
 
@@ -30,7 +32,8 @@ def _build_from_rows(rows, embedding_types):
         )
         for i, row in enumerate(rows)
     ]
-    return build_typed_embeddings(outputs, embedding_types)
+    response = create_json_response(build_typed_embeddings(outputs, embedding_types))
+    return CohereEmbedByTypeEmbeddings.model_validate_json(response.body)
 
 
 @pytest.fixture
