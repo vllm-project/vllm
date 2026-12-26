@@ -963,6 +963,9 @@ steps:
   - tools/pre_commit/check_dead_code.py
   - tools/pre_commit/dead_code_allowlist.txt
   - tests/tools/test_check_dead_code.py
+  - tools/pre_commit/check_decode_numerics.py
+  - tools/pre_commit/decode_numerics_allowlist.txt
+  - tests/tools/test_check_decode_numerics.py
   - tools/pre_commit/check_github_actions_pins.py
   - tools/use_existing_torch.py
   - tests/tools/test_dependency_pins.py
@@ -997,6 +1000,7 @@ steps:
   - pytest -v -s tests/tools/test_check_trust_remote_code.py
   - pytest -v -s tests/tools/test_check_e2e_server_tests.py
   - pytest -v -s tests/tools/test_check_dead_code.py
+  - pytest -v -s tests/tools/test_check_decode_numerics.py
   - pytest -v -s tests/tools/test_dependency_pins.py
 
 - label: ":computer: (CPU) Reasoning + Renderers"

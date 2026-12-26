@@ -246,6 +246,12 @@ class SyntheticDecode:
 class TestSyntheticDecode(N.DecodeNumerics):
     """`DecodeNumerics` against a kernel that is right, which must pass."""
 
+    # Runs against a synthetic decode, not a package in tree, so it registers
+    # nothing with `tools/pre_commit/check_decode_numerics.py`. That check also
+    # skips everything under `tests/models/common/`; saying it here as well
+    # means neither belt is the only one holding.
+    package = None
+
     @pytest.fixture
     def spec(self) -> SyntheticDecode:
         return SyntheticDecode()

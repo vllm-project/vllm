@@ -299,6 +299,18 @@ repos:
     additional_dependencies: [PyYAML, regex]
     verbose: true # full-scan `note:` lines are advisory, so the hook passes
     require_serial: true # one full scan, not one per pre-commit file batch
+  - id: check-decode-numerics
+    name: Check every specialized decode is held to DecodeNumerics
+    language: python
+    entry: python tools/pre_commit/check_decode_numerics.py
+    # Narrow on purpose: every adapter in tree lives under tests/models/, and a
+    # local hook that fires on all 3005 tests/*.py shows an AMD backlog to
+    # people editing tests/v1/ or tests/entrypoints/, who cannot act on it. CI
+    # runs `pre-commit run --all-files`, so an adapter parked somewhere else is
+    # still caught; it is caught there rather than here.
+    files: ^(vllm/models/.*/__init__\.py|tests/(models|tools)/.*\.py|tools/pre_commit/(check_decode_numerics\.py|decode_numerics_allowlist\.txt))$
+    pass_filenames: false
+    verbose: true # the pending count on a passing run is the forcing function
   - id: png-lint
     name: Lint PNG exports from excalidraw
     entry: tools/pre_commit/png-lint.sh
