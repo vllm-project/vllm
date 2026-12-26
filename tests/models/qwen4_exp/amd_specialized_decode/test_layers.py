@@ -564,6 +564,10 @@ def _dequant_moe_weights(ex) -> tuple[_DequantExperts, _DequantExperts]:
     )
 
 
+# Weights this copies (norm weights, A_log, dt_bias) require grad. Without no_grad
+# the output's graph keeps the dequantized experts alive, and ref.gated_delta_net's
+# in-place state writes make reference cycles that are never freed.
+@torch.no_grad()
 def _ref_model_f64(
     model,
     input_ids: torch.Tensor,
