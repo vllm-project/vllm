@@ -13,7 +13,7 @@ from torch.distributed import ProcessGroup
 from torch.multiprocessing import spawn  # pyright: ignore[reportPrivateImportUsage]
 from typing_extensions import ParamSpec
 
-from vllm.utils.import_utils import has_deep_ep, has_deep_ep_v2
+from vllm.utils.import_utils import has_deep_ep, has_deep_ep_v2, import_deep_ep
 from vllm.utils.network_utils import get_file_store_init_method
 
 if has_deep_ep():
@@ -145,14 +145,14 @@ def make_deepep_ht_a2a(
     q_dtype: torch.dtype | None = None,
     block_shape: list[int] | None = None,
 ):
-    import deep_ep
+    deep_ep = import_deep_ep()
 
     # high throughput a2a
-    num_nvl_bytes = 1024 * 1024 * 1024  # 1GB
+    buffer_bytes = 1024 * 1024 * 1024  # 1GB
     num_rdma_bytes, low_latency_mode, num_qps_per_rank = 0, False, 1
     buffer = deep_ep.Buffer(
-        group=pg,
-        num_nvl_bytes=num_nvl_bytes,
+        pg,
+        buffer_bytes,
         num_rdma_bytes=num_rdma_bytes,
         low_latency_mode=low_latency_mode,
         num_qps_per_rank=num_qps_per_rank,
@@ -172,7 +172,7 @@ def make_deepep_ll_a2a(
     q_dtype: torch.dtype | None = None,
     block_shape: list[int] | None = None,
 ):
-    import deep_ep
+    deep_ep = import_deep_ep()
 
     # low-latency a2a
     num_rdma_bytes = deep_ep.Buffer.get_low_latency_rdma_size_hint(
