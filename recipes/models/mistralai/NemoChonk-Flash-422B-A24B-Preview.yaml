@@ -15,6 +15,8 @@ meta:
   hardware:
     h200: verified
     b300: verified
+    mi350x: supported
+    mi355x: supported
 
 model:
   model_id: "mistralai/NemoChonk-Flash-422B-A24B-Preview"
@@ -22,6 +24,7 @@ model:
   nightly_required: true
   docker_image:
     nvidia: "vllm/vllm-openai:nightly"
+    amd: "vllm/vllm-openai-rocm:nightly"
   install:
     docker: {}
     pip: {}
@@ -60,6 +63,9 @@ features:
 
 opt_in_features:
   - text_only
+hardware_opt_in_features:
+  mi350x: [tool_calling]
+  mi355x: [tool_calling]
 
 variants:
   default:
@@ -70,7 +76,19 @@ variants:
       - arch:sm90
       - arch:sm100
       - arch:sm103
+      - mi350x
+      - mi355x
     description: "Official checkpoint: MXFP4 routed experts, with the other layers in BF16."
+    hardware_overrides:
+      mi350x: &gfx950
+        extra_args:
+          - "--load-format"
+          - "mistral"
+          - "--safetensors-load-strategy"
+          - "eager"
+        extra_env:
+          VLLM_ROCM_USE_AITER: "1"
+      mi355x: *gfx950
 
 compatible_strategies:
   - single_node_tp
@@ -81,6 +99,8 @@ strategy_overrides:
     tp:
       default: 4
       h100: 8
+      mi350x: 4
+      mi355x: 4
 
 guide: |
   ## Overview
@@ -98,10 +118,12 @@ guide: |
 
   ## Prerequisites
 
-  - vLLM with [PR #75326](https://github.com/vllm-project/vllm/pull/75326)
+  - NVIDIA: vLLM with [PR #75326](https://github.com/vllm-project/vllm/pull/75326)
     (nightly until it is in a release).
   - At least 2× B200 or B300, 4× H200 or 8× H100. The default command uses
     TP4 on Blackwell; on two B300s, TP2 also holds the full 1M-token context.
+  - MI350X or MI355X: four GPUs and a ROCm nightly containing
+    [PR #75400](https://github.com/vllm-project/vllm/pull/75400).
 
   ## Tested configurations
 
@@ -112,6 +134,9 @@ guide: |
   questions, `high` effort) scored 97.4% on B300 TP4 and 97.3% on H200 TP4. With the
   default 1M-token context, the KV cache holds about 20.8M tokens on B300 TP4, 13.3M
   on B300 TP2 and 4.1M on H200 TP4.
+
+  MI355X validation has covered text serving only, without filling the 1M-token
+  context.
 
   ## Client usage
 

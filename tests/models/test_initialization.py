@@ -211,7 +211,12 @@ def can_initialize(
     if model_arch in ("Mistral5ForConditionalGeneration", "Mistral5MTP"):
         from vllm.platforms import current_platform
 
-        if not (
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx950
+
+            if not on_gfx950():
+                pytest.skip("Mistral 5 on ROCm requires gfx950")
+        elif not (
             current_platform.is_cuda()
             and (
                 current_platform.is_device_capability(90)

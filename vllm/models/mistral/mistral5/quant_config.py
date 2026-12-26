@@ -15,6 +15,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.layers.quantization.modelopt import build_linear_method
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+from vllm.platforms import current_platform
 
 
 class Mistral5QuantConfig(QuantizationConfig):
@@ -51,6 +52,12 @@ class Mistral5QuantConfig(QuantizationConfig):
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
         if isinstance(layer, RoutedExperts):
+            if current_platform.is_rocm():
+                from vllm.models.mistral.mistral5.amd import (
+                    mxfp4_routed_experts as rocm_mxfp4,
+                )
+
+                return rocm_mxfp4.MistralMxfp4Mxfp8MoEMethod(layer.moe_config)
             return Mxfp4MoEMethod(layer.moe_config)
         if isinstance(layer, LinearBase):
             if self.mxfp8_linears:

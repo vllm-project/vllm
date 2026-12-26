@@ -92,6 +92,13 @@ models that set a limit on another backend (Triton), which is slower; an
 explicit AITER MoE request (`--moe-backend aiter` or
 `VLLM_ROCM_USE_AITER_MOE=1`) fails when the model is built.
 
+For packed MXFP4 experts with `clamped_relu2_no_mul` on gfx950, the MXFP4
+oracle selects the ROCm Triton backend with `--moe-backend auto` or `triton`.
+It consumes contiguous checkpoint E2M1 bytes and unswizzled E8M0 scales,
+quantizes BF16 activations to MXFP8 inside both GEMMs, and applies router
+weights at the output. It supports tensor parallelism, but not DP, PCP,
+EP, sequence parallelism, expert bias, or LoRA.
+
 As with the backends, some experts support applying topk weights on the input activations. The entries in the column in this table only apply to the non-modular experts.
 
 Most experts flavors include an equivalent modular interface which will be a subclass of `FusedMoEExpertsModular`.
@@ -117,6 +124,7 @@ To be used with a particular `FusedMoEPrepareAndFinalizeModular` subclass, MoE k
 | rocm aiter triton mxfp8 | standard | mxfp8 | G(32) | silu,</br>swigluoai | Y | N | [`AiterTritonMxfp8ExpertsMonolithic`][vllm.model_executor.layers.fused_moe.experts.aiter_mxfp8_moe.AiterTritonMxfp8ExpertsMonolithic] |
 | rocm aiter triton mxfp4 (MXFP8 act.) | standard | mxfp4 | G(32) | relu2_no_mul | N | Y | [`AiterTritonMxfp4Mxfp8Experts`][vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe.AiterTritonMxfp4Mxfp8Experts] |
 | rocm aiter triton mxfp4 (BF16 act.) | standard | mxfp4 | G(32) | relu2_no_mul | N | Y | [`AiterW4A16Experts`][vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe.AiterW4A16Experts] |
+| rocm triton mxfp4/mxfp8 (gfx950) | standard | mxfp4 weights, mxfp8 activations | G(32) | clamped_relu2_no_mul | N | Y | [`RocmTritonMxfp4Mxfp8Experts`][vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe.RocmTritonMxfp4Mxfp8Experts] |
 | cpu_moe | standard | N/A | N/A | silu, gelu,</br>gelu_tanh,</br>swigluoai | Y | N | [`X86CPUUnquantizedExperts`][vllm.model_executor.layers.fused_moe.experts.cpu_moe.X86CPUUnquantizedExperts],</br>[`ArmCPUUnquantizedExperts`][vllm.model_executor.layers.fused_moe.experts.cpu_moe.ArmCPUUnquantizedExperts],</br>[`CPUUnquantizedExperts`][vllm.model_executor.layers.fused_moe.experts.cpu_moe.CPUUnquantizedExperts] |
 | naive batched<sup>4</sup> | batched | int8,</br>fp8 | G,A,T | silu, gelu | <sup>6</sup> | Y | [`NaiveBatchedExperts`][vllm.model_executor.layers.fused_moe.experts.fused_batched_moe.NaiveBatchedExperts] |
 

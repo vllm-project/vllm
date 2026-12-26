@@ -930,6 +930,7 @@ def test_mistral5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.Monke
         staticmethod(lambda _cfg: None),
     )
 
+    monkeypatch.setattr(models_config.current_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(models_config.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(
         models_config.current_platform,
@@ -1061,7 +1062,49 @@ def test_mistral5_quantization_config(make_params: Any, mxfp8_linears: bool):
         adapt_config_dict(unpacked, defaults={})
 
 
-def test_prepare_mistral5_weights_pairs_weights_with_scales():
+@pytest.mark.parametrize(
+    ("make_params", "mxfp8_linears"),
+    [(_mistral5_nano_params, True), (_mistral5_flash_params, False)],
+)
+def test_mistral5_published_checkpoint_quantization(
+    monkeypatch: pytest.MonkeyPatch, make_params: Any, mxfp8_linears: bool
+):
+    from vllm.transformers_utils import config as config_mod
+
+    params = make_params()
+    params["dtype"] = "bfloat16"
+    params["max_position_embeddings"] = params["max_seq_len"]
+    monkeypatch.setattr(
+        config_mod, "_download_mistral_config_file", lambda *_args: params
+    )
+    monkeypatch.setattr(
+        config_mod.PreTrainedConfig, "get_config_dict", lambda *_a, **_kw: ({}, {})
+    )
+
+    def unexpected_header_read(*_args, **_kwargs):
+        pytest.fail("ML5 quantization must not require reading checkpoint headers")
+
+    monkeypatch.setattr(
+        config_mod, "get_safetensors_params_metadata", unexpected_header_read
+    )
+
+    _, config = config_mod.MistralConfigParser().parse("checkpoint", False)
+    expected = {
+        "quant_method": "mistral5",
+        "mxfp8_linears": mxfp8_linears,
+    }
+    assert config.quantization_config == expected
+    assert config.text_config.quantization_config == expected
+
+
+@pytest.mark.parametrize("backend", ["amd", "nvidia"])
+def test_prepare_mistral5_weights_pairs_weights_with_scales(backend):
+    prepare_weights = prepare_mistral5_weights
+    if backend == "amd":
+        from vllm.models.mistral.mistral5.amd.model import (
+            prepare_mistral5_weights as prepare_weights,
+        )
+
     class _DummyLinear(LinearBase):
         def __init__(self, dtype: torch.dtype) -> None:
             torch.nn.Module.__init__(self)
@@ -1085,7 +1128,7 @@ def test_prepare_mistral5_weights_pairs_weights_with_scales():
         ("wk.weight", weight),
         ("wq.qscale_weight", scale),
     ]
-    out = dict(prepare_mistral5_weights(root, packed, stream, lambda n: n))
+    out = dict(prepare_weights(root, packed, stream, lambda n: n))
     assert out.pop("bf16_proj.weight") is weight
     assert set(out) == {
         f"{name}.{leaf}" for name in ("wq", "wk") for leaf in ("weight", "weight_scale")
@@ -1099,7 +1142,7 @@ def test_prepare_mistral5_weights_pairs_weights_with_scales():
         )
 
     with pytest.raises(AssertionError, match="wq"):
-        dict(prepare_mistral5_weights(root, packed, stream[:1], lambda n: n))
+        dict(prepare_weights(root, packed, stream[:1], lambda n: n))
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
