@@ -87,7 +87,7 @@ def find_matched_target(
     (or regexes corresponding to layer names) or names of torch Modules.
 
     First, we try to match the layer_name with a target
-    Second, we try to match the module's name with a target
+    Second, we try to match the module's class or base classes with a target
     Third, we try to map the layer_name to a list of fused module names.
         *All* component module names must match in order for a match to be
         successful. A successful match returns the first component target
@@ -106,6 +106,14 @@ def find_matched_target(
         _find_first_match(layer_name, targets)
         or _match_fused_layer(layer_name, targets, fused_mapping)
         or _find_first_match(module.__class__.__name__, targets, True)
+        or next(
+            (
+                matched
+                for base in module.__class__.__mro__[1:]
+                if (matched := _find_first_match(base.__name__, targets, True))
+            ),
+            None,
+        )
     )
 
     return matched_target

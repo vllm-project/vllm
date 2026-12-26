@@ -1058,7 +1058,7 @@ class ParallelEngramEmbedding(nn.Module):
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
         self.use_thp = use_thp
-        self.dp_size = get_engram_dp_size()
+        self.dp_size = self._get_dp_size()
         if dp_shared_memory:
             if not cpu_offload:
                 raise ValueError("dp_shared_memory requires cpu_offload=True")
@@ -1161,6 +1161,9 @@ class ParallelEngramEmbedding(nn.Module):
                     else "/dev/shm"
                 ),
             )
+
+    def _get_dp_size(self) -> int:
+        return get_engram_dp_size()
 
     def _get_shard_info(self) -> tuple[int, int]:
         if self.dp_size == 1:
@@ -1738,8 +1741,8 @@ class Engram(nn.Module):
     training kernel).
     """
 
-    _prefetch_stream: torch.cuda.Stream | None = None
-    _prefetch_done: torch.cuda.Event | None = None
+    _prefetch_stream: "torch.cuda.Stream | None" = None
+    _prefetch_done: "torch.cuda.Event | None" = None
     _batch: EngramBatch | None = None
     # A model's own TP all-gather of a 2-D tensor's last dimension for the
     # TP-sharded heads and wkv output (set_column_gather); None uses the TP
@@ -1754,7 +1757,7 @@ class Engram(nn.Module):
         layer_hash_index: int,
         use_sequence_parallel: bool,
         prefix: str,
-        prefetch_stream: torch.cuda.Stream | None = None,
+        prefetch_stream: "torch.cuda.Stream | None" = None,
     ) -> None:
         super().__init__()
         # Layers sharing one stream serialize their offloaded lookups, so they
@@ -1877,7 +1880,7 @@ class Engram(nn.Module):
         self._prefetch_done.record(stream)
 
     @eager_break_during_capture
-    def _finish_prefetch(self, event: torch.cuda.Event) -> None:
+    def _finish_prefetch(self, event: "torch.cuda.Event") -> None:
         # Wait for this layer's lookup only, not for later layers on the stream.
         torch.cuda.current_stream().wait_event(event)
 

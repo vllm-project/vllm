@@ -183,8 +183,7 @@ class DeepSeekV4MultiTokenPredictor(nn.Module):
             device=self.device,
         )
 
-        # Disable aux streams on XPU — no multi-stream overlap support.
-        aux_stream_list = None
+        aux_stream_list = [torch.xpu.Stream() for _ in range(3)]
 
         # to map the exact layer index from weights
         self.layers = torch.nn.ModuleDict(

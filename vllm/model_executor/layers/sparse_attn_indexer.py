@@ -3,6 +3,7 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,7 @@ from vllm.config import (
 from vllm.distributed import (
     get_dcp_group,
     get_pcp_group,
+    get_tp_group,
 )
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import CustomOp
@@ -617,6 +619,76 @@ def should_skip_indexer_scoring(
     )
 
 
+@dataclass(frozen=True)
+class _IndexerRowSplit:
+    """TP-rank row slice across a step's prefill indexer chunks."""
+
+    start: int
+    end: int
+    own_start: int
+    own_end: int
+    rows_per_rank: int
+
+    def own_rows(self, chunk_start: int, chunk_end: int) -> tuple[int, int]:
+        lo = max(chunk_start, self.own_start)
+        hi = min(chunk_end, self.own_end)
+        return (lo, hi) if hi > lo else (chunk_start, chunk_start)
+
+
+def _indexer_row_split(
+    prefill_chunks,
+    *,
+    enabled: bool,
+    indices: torch.Tensor | None,
+    dcp_world_size: int,
+) -> _IndexerRowSplit | None:
+    """Split prefill indexer scoring rows across TP ranks."""
+    if not enabled or indices is not None or dcp_world_size != 1:
+        return None
+    tp = get_tp_group()
+    if tp.world_size <= 1:
+        return None
+    start = prefill_chunks[0].token_start
+    end = prefill_chunks[-1].token_end
+    total = end - start
+    if total < tp.world_size:
+        return None
+    rows_per_rank = (total + tp.world_size - 1) // tp.world_size
+    own_start = min(start + tp.rank_in_group * rows_per_rank, end)
+    own_end = min(own_start + rows_per_rank, end)
+    return _IndexerRowSplit(start, end, own_start, own_end, rows_per_rank)
+
+
+def _own_rows_query_offset(
+    split: _IndexerRowSplit | None,
+    num_q_rows: int,
+    has_decode: bool,
+) -> int:
+    """Global row index stored at row 0 of `q_quant` / `q_scale` / `weights`."""
+    if (
+        split is not None
+        and not has_decode
+        and split.own_end - split.own_start <= num_q_rows <= split.rows_per_rank
+        and num_q_rows < split.end
+    ):
+        return split.own_start
+    return 0
+
+
+def _all_gather_split_topk(
+    split: _IndexerRowSplit, topk_indices_buffer: torch.Tensor, topk_tokens: int
+) -> None:
+    own = topk_indices_buffer.new_full((split.rows_per_rank, topk_tokens), -1)
+    if split.own_end > split.own_start:
+        own[: split.own_end - split.own_start] = topk_indices_buffer[
+            split.own_start : split.own_end, :topk_tokens
+        ]
+    gathered = get_tp_group().all_gather(own, dim=0)
+    topk_indices_buffer[split.start : split.end, :topk_tokens] = gathered[
+        : split.end - split.start
+    ]
+
+
 @eager_break_during_capture
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
@@ -648,6 +720,7 @@ def sparse_attn_indexer(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    tp_row_split: bool = False,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -924,10 +997,25 @@ def sparse_attn_indexer(
             prefill_q, prefill_weights = q_quant[indices], weights[indices]
             if q_scale is not None:
                 prefill_q_scale = q_scale[indices]
+        split = _indexer_row_split(
+            prefill_chunks,
+            enabled=tp_row_split,
+            indices=indices,
+            dcp_world_size=prefill_dcp_world_size,
+        )
+        q_row_offset = _own_rows_query_offset(split, prefill_q.shape[0], has_decode)
         for chunk in prefill_chunks:
             cu_seqlen_ks = chunk.cu_seqlen_ks
             cu_seqlen_ke = chunk.cu_seqlen_ke
             assert chunk.local_cu_seq_lens is not None
+            row_start, row_end = chunk.token_start, chunk.token_end
+            if split is not None:
+                own_start, own_end = split.own_rows(row_start, row_end)
+                if own_end <= own_start:
+                    continue
+                cu_seqlen_ks = cu_seqlen_ks[own_start - row_start : own_end - row_start]
+                cu_seqlen_ke = cu_seqlen_ke[own_start - row_start : own_end - row_start]
+                row_start, row_end = own_start, own_end
             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
             if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
@@ -938,8 +1026,6 @@ def sparse_attn_indexer(
                     chunk.block_table,
                     chunk.local_cu_seq_lens,
                 )
-
-            row_start, row_end = chunk.token_start, chunk.token_end
 
             # PCP + DCP KV all-gather.
             deinterleave_idx = chunk.pcp_deinterleave_idx
@@ -958,12 +1044,12 @@ def sparse_attn_indexer(
                     out_scales,
                 )
 
-            q_slice = prefill_q[row_start:row_end]
+            q_start, q_end = row_start - q_row_offset, row_end - q_row_offset
+            q_slice = prefill_q[q_start:q_end]
             q_scale_slice = (
-                prefill_q_scale[row_start:row_end]
-                if prefill_q_scale is not None
-                else None
+                prefill_q_scale[q_start:q_end] if prefill_q_scale is not None else None
             )
+            weights_slice = prefill_weights[q_start:q_end]
             topk_indices = topk_indices_buffer[row_start:row_end, :topk_tokens]
 
             # DeepGEMM returns compressed logits: row i starts at K position
@@ -995,7 +1081,7 @@ def sparse_attn_indexer(
                     q_scale_slice,
                     k_quant.view(fp4_dtype),
                     k_scale.view(torch.int32).squeeze(-1),
-                    prefill_weights[row_start:row_end].to(torch.bfloat16),
+                    weights_slice.to(torch.bfloat16),
                     sparse_metadata,
                     chunk_candidates.shape[1],
                     candidate_block_size,
@@ -1019,7 +1105,7 @@ def sparse_attn_indexer(
                     q_slice,
                     k_quant,
                     fused_mqa_topk_key_scales(k_scale),
-                    prefill_weights[row_start:row_end],
+                    weights_slice,
                     cu_seqlen_ks,
                     cu_seqlen_ke,
                     topk_indices,
@@ -1057,7 +1143,7 @@ def sparse_attn_indexer(
                                 else None,
                                 k_quant_cast,
                                 k_scale_cast,
-                                prefill_weights[tokens],
+                                weights_slice[rows],
                                 cu_seqlen_ks[rows],
                                 cu_seqlen_ke[rows],
                                 clean_logits=False,
@@ -1071,7 +1157,7 @@ def sparse_attn_indexer(
                                 q_slice_cast[rows],
                                 k_quant_cast,
                                 k_scale_cast,
-                                prefill_weights[tokens],
+                                weights_slice[rows],
                                 cu_seqlen_ks[rows],
                                 cu_seqlen_ke[rows],
                             )
@@ -1081,7 +1167,7 @@ def sparse_attn_indexer(
                         q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
                             q_slice_cast[rows],
                             q_scale_slice[rows] if q_scale_slice is not None else None,
-                            prefill_weights[tokens],
+                            weights_slice[rows],
                             logits_dtype,
                         )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
@@ -1160,6 +1246,9 @@ def sparse_attn_indexer(
                 )
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
+
+        if split is not None:
+            _all_gather_split_topk(split, topk_indices_buffer, topk_tokens)
 
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
@@ -1462,6 +1551,7 @@ def sparse_attn_indexer_fake(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    tp_row_split: bool = False,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1548,6 +1638,9 @@ class SparseAttnIndexer(CustomOp):
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
+        self.tp_row_split = (
+            current_platform.is_xpu() and envs.VLLM_XPU_TOKEN_PARALLEL_ATTN
+        )
         self.dcp_direct_topk_max_rows = 0
         if (
             self.dcp_world_size > 1
@@ -1675,6 +1768,7 @@ class SparseAttnIndexer(CustomOp):
             topk_backend=self.topk_backend,
             logits_dtype=self.logits_dtype,
             dcp_direct_topk_max_rows=self.dcp_direct_topk_max_rows,
+            tp_row_split=self.tp_row_split,
         )
 
     def forward_xpu(

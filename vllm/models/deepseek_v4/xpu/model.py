@@ -8,12 +8,15 @@ import regex as re
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
@@ -60,10 +63,12 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
+from vllm.models.deepseek_v4.xpu import token_parallel_attention as tpa
 from vllm.models.deepseek_v4.xpu.xpu_sparse import DeepseekV4XPUAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
+from vllm.utils.import_utils import mayiuse_deepklox
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -588,6 +593,8 @@ class DeepseekV4MoE(nn.Module):
         self,
         vllm_config: VllmConfig,
         prefix: str = "",
+        n_routed_experts: int | None = None,
+        n_activated_experts: int | None = None,
     ):
         super().__init__()
 
@@ -608,8 +615,8 @@ class DeepseekV4MoE(nn.Module):
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
         self.hidden_size = config.hidden_size
 
-        self.n_routed_experts = config.n_routed_experts
-        self.n_activated_experts = config.num_experts_per_tok
+        self.n_routed_experts = n_routed_experts or config.n_routed_experts
+        self.n_activated_experts = n_activated_experts or config.num_experts_per_tok
         self.moe_intermediate_size = config.moe_intermediate_size
         self.swiglu_limit = config.swiglu_limit
         self.renormalize = config.norm_topk_prob
@@ -627,7 +634,7 @@ class DeepseekV4MoE(nn.Module):
 
         self.gate = GateLinear(
             input_size=config.hidden_size,
-            output_size=config.n_routed_experts,
+            output_size=self.n_routed_experts,
             bias=False,
             out_dtype=torch.float32,
             prefix=f"{prefix}.gate",
@@ -635,9 +642,9 @@ class DeepseekV4MoE(nn.Module):
 
         self.gate.e_score_correction_bias = None
         self.gate.tid2eid = None
-        is_hash_moe = extract_layer_index(prefix) < config.mlp_layer_types.count(
-            "hash_moe"
-        )
+        is_hash_moe = extract_layer_index(prefix) < getattr(
+            config, "mlp_layer_types", ()
+        ).count("hash_moe")
         self.hash_indices_dtype = torch.int64 if self.use_mega_moe else torch.int32
         if is_hash_moe:
             # hash MoE doesn't use e_score_correction_bias
@@ -646,15 +653,15 @@ class DeepseekV4MoE(nn.Module):
             self.gate.tid2eid = nn.Parameter(
                 torch.randint(
                     0,
-                    config.n_routed_experts,
-                    (config.vocab_size, config.num_experts_per_tok),
+                    self.n_routed_experts,
+                    (config.vocab_size, self.n_activated_experts),
                     dtype=self.hash_indices_dtype,
                 ),
                 requires_grad=False,
             )
         elif getattr(config, "topk_method", None) == "noaux_tc":
             self.gate.e_score_correction_bias = nn.Parameter(
-                torch.empty(config.n_routed_experts, dtype=torch.float32),
+                torch.empty(self.n_routed_experts, dtype=torch.float32),
                 requires_grad=False,
             )
 
@@ -687,17 +694,17 @@ class DeepseekV4MoE(nn.Module):
         self.ep_group = get_ep_group()
         self.ep_size = self.ep_group.world_size
         self.ep_rank = self.ep_group.rank_in_group
-        assert config.n_routed_experts % self.ep_size == 0
+        assert self.n_routed_experts % self.ep_size == 0
 
-        self.n_local_experts = config.n_routed_experts // self.ep_size
+        self.n_local_experts = self.n_routed_experts // self.ep_size
         self.experts_start_idx = self.ep_rank * self.n_local_experts
 
         self.experts = DeepseekV4MegaMoEExperts(
             vllm_config,
-            num_experts=config.n_routed_experts,
+            num_experts=self.n_routed_experts,
             num_local_experts=self.n_local_experts,
             experts_start_idx=self.experts_start_idx,
-            top_k=config.num_experts_per_tok,
+            top_k=self.n_activated_experts,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             prefix=f"{prefix}.experts",
@@ -710,15 +717,15 @@ class DeepseekV4MoE(nn.Module):
         prefix: str,
     ) -> None:
         self.tp_rank = get_tensor_model_parallel_rank()
-        assert config.n_routed_experts % self.tp_size == 0
+        assert self.n_routed_experts % self.tp_size == 0
 
-        self.n_local_experts = config.n_routed_experts // self.tp_size
+        self.n_local_experts = self.n_routed_experts // self.tp_size
         self.experts_start_idx = self.tp_rank * self.n_local_experts
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
             gate=self.gate,
-            num_experts=config.n_routed_experts,
-            top_k=config.num_experts_per_tok,
+            num_experts=self.n_routed_experts,
+            top_k=self.n_activated_experts,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             renormalize=config.norm_topk_prob,
@@ -738,6 +745,11 @@ class DeepseekV4MoE(nn.Module):
         if self.gate.tid2eid is not None and input_ids is None:
             raise ValueError("DeepSeek V4 hash MoE routing requires input_ids.")
 
+        return self.regular_forward(hidden_states, input_ids)
+
+    def regular_forward(
+        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
+    ) -> torch.Tensor:
         if not self.use_mega_moe:
             return self._forward_fused_moe(hidden_states, input_ids)
 
@@ -808,11 +820,17 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
 
         self.rms_norm_eps = config.rms_norm_eps
+        token_parallel = (
+            envs.VLLM_XPU_TOKEN_PARALLEL_ATTN
+            and get_tensor_model_parallel_world_size() > 1
+            and extract_layer_index(prefix) < config.num_hidden_layers
+        )
         self.attn = DeepseekV4XPUAttention(
             vllm_config,
             prefix=f"{prefix}.attn",
             topk_indices_buffer=topk_indices_buffer,
             aux_stream_list=aux_stream_list,
+            token_parallel=token_parallel,
         )
         self.ffn = DeepseekV4MoE(vllm_config, prefix=f"{prefix}.ffn")
 
@@ -869,6 +887,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.mhc_pre = MHCPreOp()
         self.mhc_post = MHCPostOp()
         self.mhc_fused_post_pre = MHCFusedPostPreOp()
+        self.mhc_fuse_norm = mayiuse_deepklox()
 
     def hc_pre(
         self,
@@ -876,6 +895,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         hc_fn: torch.Tensor,
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
+        norm: RMSNorm | None = None,
     ):
         post_mix, res_mix, layer_input = self.mhc_pre(
             residual=x,
@@ -887,6 +907,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             hc_sinkhorn_eps=self.hc_eps,
             hc_post_mult_value=self.hc_post_alpha,
             sinkhorn_repeat=self.hc_sinkhorn_iters,
+            norm_weight=norm.weight.data if norm is not None else None,
+            norm_eps=norm.variance_epsilon if norm is not None else 0.0,
         )
         return layer_input, post_mix, res_mix
 
@@ -914,7 +936,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             # First layer: run standalone hc_pre
             residual = x
             x, post_mix, res_mix = self.hc_pre(
-                x, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base
+                x,
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                norm=self.attn_norm if self.mhc_fuse_norm else None,
             )
         else:
             residual, post_mix, res_mix, x = self.mhc_fused_post_pre(
@@ -930,10 +956,24 @@ class DeepseekV4DecoderLayer(nn.Module):
                 self.hc_eps,
                 self.hc_post_alpha,
                 self.hc_sinkhorn_iters,
+                norm_weight=(
+                    self.attn_norm.weight.data if self.mhc_fuse_norm else None
+                ),
+                norm_eps=(
+                    self.attn_norm.variance_epsilon if self.mhc_fuse_norm else 0.0
+                ),
             )
 
-        x = self.attn_norm(x)
-        x = self.attn(positions, x, None)
+        if not self.mhc_fuse_norm:
+            x = self.attn_norm(x)
+        if self.attn.token_parallel and tpa.has_prefills(self.attn):
+            x = tensor_model_parallel_all_gather(
+                tpa.token_parallel_forward(self.attn, positions, x), dim=0
+            )[: positions.shape[0]]
+        else:
+            x = self.attn(positions, x, None)
+            if self.attn.token_parallel:
+                x = tensor_model_parallel_all_reduce(x)
 
         residual, post_mix, res_mix, x = self.mhc_fused_post_pre(
             x,
@@ -948,8 +988,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             self.hc_eps,
             self.hc_post_alpha,
             self.hc_sinkhorn_iters,
+            norm_weight=(self.ffn_norm.weight.data if self.mhc_fuse_norm else None),
+            norm_eps=(self.ffn_norm.variance_epsilon if self.mhc_fuse_norm else 0.0),
         )
-        x = self.ffn_norm(x)
+        if not self.mhc_fuse_norm:
+            x = self.ffn_norm(x)
         x = self.ffn(x, input_ids)
         return x, residual, post_mix, res_mix
 
@@ -976,8 +1019,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.hc_dim = self.hc_mult * config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
 
-        # Disable aux streams on XPU — no multi-stream overlap support.
-        aux_stream_list = None
+        aux_stream_list = [torch.xpu.Stream() for _ in range(3)]
 
         self.device = current_platform.device_type
         # Reserved topk indices buffer for all Indexer layers to reuse.
@@ -1080,7 +1122,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_input_ids(input_ids)
-            hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+            hidden_states = (
+                hidden_states.unsqueeze(-2).expand(-1, self.hc_mult, -1).contiguous()
+            )
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
@@ -1345,6 +1389,9 @@ class DeepseekV4ForCausalLM(nn.Module, SupportsPP, SupportsEagle3, SupportsLoRA)
 
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mega_moe_weights()
+        for module in self.modules():
+            if isinstance(module, DeepseekV4XPUAttention) and module.token_parallel:
+                tpa.build_weight_views(module)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
