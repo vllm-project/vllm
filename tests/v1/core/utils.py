@@ -276,7 +276,9 @@ def create_scheduler(
         kv_cache_config=kv_cache_config,
         block_size=block_size,
         collect_stats=True,
-        structured_output_manager=StructuredOutputManager(vllm_config),
+        structured_output_manager=StructuredOutputManager(
+            vllm_config, collect_stats=True
+        ),
     )
     return scheduler
 

@@ -196,7 +196,9 @@ class EngineCore:
             except Exception:
                 logger.exception("Executor shutdown after failed startup failed")
             raise
-        self.structured_output_manager = StructuredOutputManager(vllm_config)
+        self.structured_output_manager = StructuredOutputManager(
+            vllm_config, collect_stats=self.collect_stats
+        )
 
         # Setup scheduler.
         Scheduler = vllm_config.scheduler_config.get_scheduler_cls()

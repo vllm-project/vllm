@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import multiprocessing
+from collections import deque
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
+from time import monotonic
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -52,7 +54,10 @@ _NO_SPEC_TOKENS = ConstraintBounds(1, 1)
 class StructuredOutputManager:
     """Engine-level manager for structured output requests."""
 
-    def __init__(self, vllm_config: VllmConfig):
+    def __init__(self, vllm_config: VllmConfig, *, collect_stats: bool = False):
+        self._grammar_timings: deque[tuple[float | None, float]] | None = (
+            deque() if collect_stats else None
+        )
         self.backends: dict[str, StructuredOutputBackend] = {}
         # We only store the class of the reasoner in the manager.
         # The parser instance is request-scoped because some reasoning parsers
@@ -174,7 +179,10 @@ class StructuredOutputManager:
 
         grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
         if self._use_async_grammar_compilation:
-            grammar = self.executor.submit(self._create_grammar, request, backend)
+            submitted = monotonic() if self._grammar_timings is not None else None
+            grammar = self.executor.submit(
+                self._create_grammar, request, backend, submitted
+            )
         else:
             try:
                 grammar = self._create_grammar(request, backend)
@@ -183,10 +191,21 @@ class StructuredOutputManager:
                 grammar.set_exception(e)
         request.structured_output_request.grammar = grammar
 
-    @staticmethod
+    def drain_grammar_timings(self) -> list[tuple[float | None, float]] | None:
+        # Workers append concurrently. Only the scheduler consumes samples.
+        timings = self._grammar_timings
+        if not timings:
+            return None
+        return [timings.popleft() for _ in range(len(timings))]
+
     def _create_grammar(
-        request: "Request", backend: StructuredOutputBackend
+        self,
+        request: "Request",
+        backend: StructuredOutputBackend,
+        submitted: float | None = None,
     ) -> StructuredOutputGrammar:
+        timings = self._grammar_timings
+        started = monotonic() if timings is not None else 0.0
         struct_request = request.structured_output_request
         assert struct_request is not None
         # Note that the request was validated in the engine core client,
@@ -200,9 +219,13 @@ class StructuredOutputManager:
                 if request.sampling_params is not None
                 else None
             )
-            return backend.compile_grammar(
+            grammar = backend.compile_grammar(
                 request_type, grammar_spec, stop_token_ids=stop_token_ids
             )
+            if timings is not None:
+                queue_time = started - submitted if submitted is not None else None
+                timings.append((queue_time, monotonic() - started))
+            return grammar
         except Exception:
             logger.exception(
                 "Failed to compile grammar for request %s", request.request_id

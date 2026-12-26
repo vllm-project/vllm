@@ -1009,6 +1009,25 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             histogram_e2e_time_request, per_engine_labelvalues
         )
 
+        self.histogram_grammar_queue_time = create_metric_per_engine(
+            self._histogram_cls(
+                name="vllm:grammar_queue_time_seconds",
+                documentation="Queue time for successful async grammar builds.",
+                buckets=time_to_first_token_buckets,
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.histogram_grammar_compile_time = create_metric_per_engine(
+            self._histogram_cls(
+                name="vllm:grammar_compile_time_seconds",
+                documentation="Execution time for successful grammar builds.",
+                buckets=time_to_first_token_buckets,
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+
         histogram_queue_time_request = self._histogram_cls(
             name="vllm:request_queue_time_seconds",
             documentation="Histogram of time spent in WAITING phase for request.",
@@ -1186,6 +1205,15 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
     ):
         """Log to prometheus."""
         if scheduler_stats is not None:
+            if scheduler_stats.grammar_timings:
+                for queue_time, compile_time in scheduler_stats.grammar_timings:
+                    if queue_time is not None:
+                        self.histogram_grammar_queue_time[engine_idx].observe(
+                            queue_time
+                        )
+                    self.histogram_grammar_compile_time[engine_idx].observe(
+                        compile_time
+                    )
             self.counter_num_preempted_reqs[engine_idx].inc(
                 scheduler_stats.num_preempted_reqs
             )

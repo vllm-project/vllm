@@ -100,6 +100,20 @@ These metrics are available via `--enable-mfu-metrics`:
 
 --8<-- "gen:metrics-mfu"
 
+## Structured Output Grammar Metrics
+
+For successful grammar builds, `vllm:grammar_queue_time_seconds` measures
+executor submission to worker start (async only). `vllm:grammar_compile_time_seconds`
+measures worker or synchronous entry through backend return, including cache
+lookups. Failures and jobs cancelled before starting contribute no samples.
+
+The scheduler reports completed builds with its next statistics update. If
+the last client disconnects and compilation finishes while the engine is idle,
+the sample can wait until the next request or be lost if the engine shuts down.
+
+XGrammar 0.2.9 exposes cache size but no hit or miss counts. Compilation
+latency alone cannot identify cache hits.
+
 ## Custom Histogram Buckets
 
 The core engine histograms ship with default bucket boundaries tuned for
@@ -120,7 +134,7 @@ Each family key overrides a group of related histograms:
 | Family key | Histograms |
 | --- | --- |
 | `request_latency` | `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`, `vllm:request_inference_time_seconds`, `vllm:request_prefill_time_seconds`, `vllm:request_decode_time_seconds` |
-| `time_to_first_token` | `vllm:time_to_first_token_seconds` |
+| `time_to_first_token` | `vllm:time_to_first_token_seconds`, `vllm:grammar_queue_time_seconds`, `vllm:grammar_compile_time_seconds` |
 | `inter_token_latency` | `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds` |
 | `iteration_tokens` | `vllm:iteration_tokens_total`, `vllm:cudagraph_step_tokens` |
 | `request_params_n` | `vllm:request_params_n` |

@@ -10,9 +10,11 @@ import numpy as np
 import pytest
 from transformers import AutoTokenizer
 
+from tests.v1.core.utils import create_scheduler
 from vllm.config import (
     DeviceConfig,
     KVTransferConfig,
+    ParallelConfig,
     SchedulerConfig,
     StructuredOutputsConfig,
     VllmConfig,
@@ -25,7 +27,7 @@ from vllm.parser.engine.parser_engine import ReasoningEnd
 from vllm.reasoning import ReasoningParser
 from vllm.reasoning.kimi_k3_reasoning_parser import KimiK3ReasoningParser
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output.backend_outlines import OutlinesBackend, OutlinesGrammar
 from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
@@ -339,7 +341,7 @@ def _create_manager(
         if skip_verification
         else None,
     )
-    manager = StructuredOutputManager(vllm_config)
+    manager = StructuredOutputManager(vllm_config, collect_stats=True)
     if use_reasoner:
         manager.reasoner_cls = MockReasoner
     return manager
@@ -977,11 +979,94 @@ def test_xgrammar_compiles_choice_without_rewrite(tokenizer):
     assert not accepts("maybe")
 
 
+def _regex_request(regex: str) -> Request:
+    params = StructuredOutputsParams(regex=regex)
+    params._backend = "xgrammar"
+    return Request(
+        request_id="regex",
+        prompt_token_ids=[0],
+        sampling_params=SamplingParams(structured_outputs=params),
+        pooling_params=None,
+    )
+
+
+def test_grammar_metrics_report_completed_build_once_after_abort(monkeypatch):
+    scheduler = create_scheduler(model=TOKENIZER)
+    manager = scheduler.structured_output_manager
+    started, release = Event(), Event()
+
+    def clock():
+        yield 1.0
+        started.set()
+        assert release.wait(MAX_WAIT_SECONDS)
+        yield 1.25
+        yield 2.0
+
+    monkeypatch.setattr("vllm.v1.structured_output.monotonic", clock().__next__)
+    try:
+        request = _regex_request(DIGITS_REGEX)
+        manager.grammar_init(request)
+        scheduler.add_request(request)
+        assert started.wait(MAX_WAIT_SECONDS)
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+        assert request.status == RequestStatus.FINISHED_ABORTED
+        stats = scheduler.make_stats()
+        assert stats is not None and stats.grammar_timings is None
+
+        release.set()
+        _wait_for_grammar(request)
+        stats = scheduler.make_stats()
+        assert stats is not None and stats.grammar_timings == [(0.25, 0.75)]
+        stats = scheduler.make_stats()
+        assert stats is not None and stats.grammar_timings is None
+    finally:
+        release.set()
+        manager.clear_backend()
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_grammar_metrics_sync_build_has_no_queue(tokenizer, monkeypatch, collect_stats):
+    # ParallelConfig disables multiprocessing for external launchers.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    config = VllmConfig(
+        model_config=ModelConfig(model=TOKENIZER),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            distributed_executor_backend="external_launcher"
+        ),
+    )
+    manager = StructuredOutputManager(config, collect_stats=collect_stats)
+    clock = iter([1.0, 1.5] if collect_stats else [])
+    monkeypatch.setattr("vllm.v1.structured_output.monotonic", clock.__next__)
+    try:
+        _build_request(manager, tokenizer, request_id="sync", backend="xgrammar")
+        expected = [(None, 0.5)] if collect_stats else None
+        assert manager.drain_grammar_timings() == expected
+    finally:
+        manager.clear_backend()
+
+
+def test_grammar_metrics_exclude_failed_compilation():
+    manager = _create_manager(use_reasoner=False, num_spec_tokens=0)
+    request = _regex_request("[")
+    try:
+        manager.grammar_init(request)
+        _wait_for_grammar(request)
+        assert request.structured_output_request is not None
+        assert isinstance(request.structured_output_request.grammar, Exception)
+        assert manager.drain_grammar_timings() is None
+    finally:
+        manager.clear_backend()
+
+
 def test_clear_backend_waits_for_running_grammar_and_cancels_pending(
     tokenizer, monkeypatch
 ):
     """Keep the compiler alive until running work finishes during shutdown."""
-    manager, request = _build_harness(tokenizer, "xgrammar", use_reasoner=False)
+    manager, request = _build_harness(
+        tokenizer, "xgrammar", use_reasoner=False, num_spec_tokens=0
+    )
     manager.executor.shutdown(wait=True)
     manager.executor = ThreadPoolExecutor(max_workers=1)
     started, release = Event(), Event()
@@ -1016,6 +1101,9 @@ def test_clear_backend_waits_for_running_grammar_and_cancels_pending(
         release.set()
         assert running.result(timeout=MAX_WAIT_SECONDS) is not None
         assert pending.cancelled()
+        # Only the initial and running builds completed.
+        timings = manager.drain_grammar_timings()
+        assert timings is not None and len(timings) == 2
         assert not manager.backends
         manager.clear_backend()
     finally:
