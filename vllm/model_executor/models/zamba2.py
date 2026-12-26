@@ -197,7 +197,7 @@ class Zamba2Attention(nn.Module):
                     self.attention_head_dim,
                     self.scale,
                     cache_config=cache_config,
-                    prefix=f"{prefix}.attn.{j}",
+                    prefix=maybe_prefix(prefix, f"attn.{j}"),
                 )
                 j += 1
             else:
@@ -749,9 +749,7 @@ class Zamba2Model(nn.Module):
         # Initialize layers according to block type configuration
         layers = []
         for layer_idx, layer_type in enumerate(config.layers_block_type):
-            # tdoublep: avoid layers getting same index
-            # somewhat hacky but correct (I think)
-            prefix = str(len(layer2block_map) + layer_idx)
+            layer_prefix = maybe_prefix(prefix, f"layers.{layer_idx}")
             if layer_type == "hybrid":
                 block = next(blocks)
                 block_idx = layer2block_map[layer_idx]
@@ -763,7 +761,7 @@ class Zamba2Model(nn.Module):
                         model_config=model_config,
                         cache_config=cache_config,
                         quant_config=quant_config,
-                        prefix=prefix,
+                        prefix=layer_prefix,
                     )
                 )
             else:
@@ -773,7 +771,7 @@ class Zamba2Model(nn.Module):
                         model_config=model_config,
                         cache_config=cache_config,
                         quant_config=quant_config,
-                        prefix=prefix,
+                        prefix=layer_prefix,
                     )
                 )
         self.layers = nn.ModuleList(layers)
