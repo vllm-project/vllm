@@ -44,7 +44,7 @@ steps:
   commands:
   - export PYTEST_ADDOPTS="--num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB" || true
   - TARGET_TEST_SUITE=L4 pytest --continue-on-collection-errors tests/basic_correctness/ -v -s -m 'distributed(num_gpus=2)' || true
-  - CUDA_VISIBLE_DEVICES=0,1 pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_sharded_state_loader.py -m '(not slow_test)' || true
+  - ZE_AFFINITY_MASK=0,1 pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_sharded_state_loader.py -m '(not slow_test)' || true
   - pytest --continue-on-collection-errors tests/models/transformers/test_backend.py -v -s -m 'distributed(num_gpus=2)' || true
   - pytest --continue-on-collection-errors tests/models/language -v -s -m 'distributed(num_gpus=2)' || true
   - pytest --continue-on-collection-errors tests/models/multimodal -v -s -m 'distributed(num_gpus=2)' --ignore tests/models/multimodal/generation/test_whisper.py || true

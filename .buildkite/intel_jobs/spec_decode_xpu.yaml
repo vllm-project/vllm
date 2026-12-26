@@ -340,7 +340,7 @@ steps:
   - vllm/model_executor/models/qwen3_5_mtp.py
   - tests/v1/e2e/spec_decode/
   commands:
-  - pytest --continue-on-collection-errors -v -s tests/v1/e2e/spec_decode/acceptance_rates/dflash/ -k "dflash2 or dspine" || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/e2e/spec_decode/acceptance_rates/dflash/ -k "dflash2 or dspine" tests/v1/e2e/spec_decode/acceptance_rates/dflash/test_dflash.py::test_dflash_correctness[qwen3.8-dflash2-anchor] || true
 - label: ':nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL XPress'
   key: spec-decode-xpress-nightly
   device: intel_gpu_k8s
