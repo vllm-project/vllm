@@ -21,6 +21,7 @@ from torch.distributed import ProcessGroup
 from tests.kernels.moe.utils import make_test_weights
 from tests.kernels.utils import torch_experts
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.forward_context import DPMetadata, ForwardContext, override_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
@@ -57,6 +58,14 @@ class TestConfig:
     num_experts: int
     router_skew: float
     apply_router_weight_on_input: bool = False
+    sizes: tuple[int, ...] | None = None
+    token_padding: int = 128
+    capacity_limit: int | None = None
+    expected_capacity: int | None = None
+
+    @property
+    def max_tokens(self) -> int:
+        return self.capacity_limit or 128 * ((self.m + 127) // 128)
 
 
 @dataclasses.dataclass(slots=True)
@@ -132,6 +141,7 @@ def make_moonep_prepare_finalize(
     max_tokens_per_rank: int,
     weight_layout: "MoonEPExpertWeightLayout",
     pass_layout_to_pf: bool = True,
+    token_padding: int = 128,
 ):
     from moonep._C import nvl_multicast_supported
 
@@ -149,6 +159,7 @@ def make_moonep_prepare_finalize(
             E=num_experts,
             num_ep_ranks=pgi.world_size,
             B=weight_layout.num_prefetch_slots,
+            token_padding=token_padding,
             group=pg,
             explicitly_destroy=True,
         ),
@@ -173,7 +184,7 @@ def moonep_moe_impl(
 ) -> torch.Tensor:
     config = test_tensors.config
     hidden_size = test_tensors.rank_tokens.shape[1]
-    max_tokens_per_rank = 128 * ((config.m + 127) // 128)
+    max_tokens_per_rank = config.max_tokens
 
     weight_layout = make_moonep_weight_layout(w1, w2, num_prefetch_slots)
     pool, pf = make_moonep_prepare_finalize(
@@ -184,6 +195,7 @@ def moonep_moe_impl(
         config.topk,
         max_tokens_per_rank,
         weight_layout,
+        token_padding=config.token_padding,
     )
     try:
         hidden_nvsh, _, _, _, route_weights_nvs = pf.prepare(
@@ -196,6 +208,8 @@ def moonep_moe_impl(
             quant_config=_no_quant_config(),
         )
         assert route_weights_nvs is not None
+        # Save the plan before finalize clears it. Check after collective work.
+        plan, cu = pf.plan, pf.cu_seqlens
         if config.apply_router_weight_on_input:
             # prepare() already applied the weights to the inputs; the
             # runner must not apply them again.
@@ -218,6 +232,27 @@ def moonep_moe_impl(
             weight_and_reduce_impl=TopKWeightAndReduceNoOP(),
         )
         torch.accelerator.synchronize()
+        if config.sizes is not None:
+            # All generated softmax weights are positive. Both kinds of
+            # padding must contribute zero weight. Exclude the unused tail.
+            end = cu[-1].item()
+            real_routes = torch.count_nonzero(route_weights_nvs[:end])
+            torch.distributed.all_reduce(real_routes, group=pg)
+            assert real_routes.item() == sum(config.sizes) * config.topk
+            assert end <= hidden_nvsh.shape[0]
+
+            # Each destination owns S*K routes before segment alignment.
+            segments = torch.diff(cu, prepend=cu.new_zeros(1))
+            starts, pads = plan.zero_fill_ranges.unbind(1)
+            assert config.expected_capacity is not None
+            planned = config.expected_capacity * config.topk
+            assert planned == plan.N
+            assert (segments >= 0).all()
+            assert (segments % config.token_padding == 0).all()
+            assert ((pads >= 0) & (pads < config.token_padding)).all()
+            assert (pads <= segments).all()
+            assert ((pads == 0) | (starts + pads == cu)).all()
+            assert (segments - pads).sum().item() == planned
         return output
     finally:
         pool.destroy()
@@ -246,7 +281,7 @@ def moonep_modular_kernel_impl(
 
     config = test_tensors.config
     hidden_size = test_tensors.rank_tokens.shape[1]
-    max_tokens_per_rank = 128 * ((config.m + 127) // 128)
+    max_tokens_per_rank = config.max_tokens
 
     weight_layout = make_moonep_weight_layout(w1, w2, num_prefetch_slots)
     # weight_layout deliberately not passed to the P/F: the engine path
@@ -260,6 +295,7 @@ def moonep_modular_kernel_impl(
         max_tokens_per_rank,
         weight_layout,
         pass_layout_to_pf=False,
+        token_padding=config.token_padding,
     )
     try:
         moe_config = make_dummy_moe_config(
@@ -309,9 +345,21 @@ def _moonep_moe(
 
     pg = torch.distributed.new_group(list(range(pgi.world_size)))
     set_random_seed(7 + pgi.rank)
+    context = None
+    if config.sizes is not None:
+        config = dataclasses.replace(config, m=config.sizes[pgi.rank])
+        # Every rank must construct and select the same collective buffer.
+        context = ForwardContext(
+            no_compile_layers={},
+            attn_metadata={},
+            slot_mapping={},
+            dp_metadata=DPMetadata(
+                torch.tensor(config.sizes, dtype=torch.int32, device="cpu")
+            ),
+        )
     test_tensors = TestTensors.make(config)
 
-    with set_current_vllm_config(VllmConfig()):
+    with set_current_vllm_config(VllmConfig()), override_forward_context(context):
         torch_combined = torch_experts(
             test_tensors.rank_tokens,
             w1,
@@ -329,6 +377,11 @@ def _moonep_moe(
         atol=6e-2,
         rtol=6e-2,
     )
+    if config.sizes is not None:
+        # These small outputs can fit entirely inside the absolute tolerance.
+        ref = torch_combined.float()
+        error = torch.linalg.vector_norm(moonep_combined.float() - ref, dim=-1)
+        assert (error <= 0.03 * torch.linalg.vector_norm(ref, dim=-1)).all()
 
 
 MNKs = [
@@ -400,6 +453,48 @@ def test_moonep_input_weighted_moe(use_modular_kernel: bool):
         num_experts=32,
         router_skew=1.0,
         apply_router_weight_on_input=True,
+    )
+    (_, w1, _, _), (_, w2, _, _) = make_test_weights(
+        config.num_experts, config.n, config.k
+    )
+    try:
+        parallel_launch(2, _moonep_moe, config, w1, w2, 4, use_modular_kernel)
+    except Exception as exc:
+        if "MulticastNotAvailableError" in str(exc):
+            pytest.skip("NVSwitch multicast not available")
+        raise
+
+
+@pytest.mark.parametrize(
+    "sizes,topk,alignment,limit,expected",
+    [
+        ((128, 128), 4, 128, 2048, 128),  # no input padding
+        ((37, 129), 4, 128, 2048, 256),  # local tiers would disagree
+        ((37, 129), 4, 64, 2048, 256),
+        ((37, 129), 4, 32, 2048, 256),
+        ((37, 129), 4, 16, 2048, 256),  # same routes, different alignment
+        ((37, 129), 4, 128, 129, 129),  # tight but rank 0 still needs padding
+        ((700, 700), 6, 128, 2048, 1024),
+        ((700, 700), 6, 128, 700, 700),
+    ],
+)
+@pytest.mark.parametrize("use_modular_kernel", [False, True])
+@multi_gpu_test(num_gpus=2)
+@requires_moonep
+def test_moonep_padding(sizes, topk, alignment, limit, expected, use_modular_kernel):
+    """Both padding stages must preserve the unpadded MoE result on each rank."""
+    set_random_seed(7)
+    config = TestConfig(
+        topk=topk,
+        m=max(sizes),
+        k=512,
+        n=256,
+        num_experts=32,
+        router_skew=1.0,
+        sizes=sizes,
+        token_padding=alignment,
+        capacity_limit=limit,
+        expected_capacity=expected,
     )
     (_, w1, _, _), (_, w2, _, _) = make_test_weights(
         config.num_experts, config.n, config.k
