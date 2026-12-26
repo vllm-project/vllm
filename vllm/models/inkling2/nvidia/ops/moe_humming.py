@@ -41,6 +41,30 @@ def _prepare_rows(
     tl.store(OutScales + row * GROUPS + groups, scales, groups < GROUPS)
 
 
+@triton.jit
+def _prepare_scales_only(
+    Scales,
+    Tiles,
+    OutScales,
+    GROUPS: tl.constexpr,
+    TILE: tl.constexpr,
+    MAX_CTAS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = row // TILE
+    active = tile < tl.load(Tiles + 2 * MAX_CTAS)
+    row_end = tl.load(Tiles + MAX_CTAS + tile, active, other=0)
+    valid = active & (row < row_end)
+    groups = tl.arange(0, BLOCK)
+    scales = tl.load(
+        Scales + _scale_offsets(row, groups, GROUPS, TILE),
+        valid & (groups < GROUPS),
+        other=0,
+    )
+    tl.store(OutScales + row * GROUPS + groups, scales, groups < GROUPS)
+
+
 class HummingNVFP4Experts(HummingExperts):
     """Keep quantized activations and their outer scales across both GEMMs.
 
@@ -60,6 +84,17 @@ class HummingNVFP4Experts(HummingExperts):
                 quant_algo="NVFP4", dynamic=True
             ).to_humming_schema(torch.bfloat16),
         )
+        self._w13_align_cache: (
+            tuple[
+                int,
+                int,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+            ]
+            | None
+        ) = None
 
     def bmm(
         self,
@@ -67,30 +102,73 @@ class HummingNVFP4Experts(HummingExperts):
         name: str,
         tiles: torch.Tensor,
         plan: ExpertPlan,
+        actual_rows: int | None = None,
     ) -> torch.Tensor:
         from vllm.utils.humming import humming_forward
 
         act, scale, row_scale = quantized
         config, tensors = self.configs[name], self.tensors[name]
         rows, groups = act.shape[0], config.shape_k // 16
-        scales = torch.empty((rows, groups), device=act.device, dtype=torch.uint8)
-        ids = torch.empty((rows, 1), device=act.device, dtype=torch.int32)
-        _prepare_rows[(rows,)](
-            scale.view(torch.uint8),
-            tiles,
-            scales,
-            ids,
-            GROUPS=groups,
-            TILE=plan.tile,
-            MAX_CTAS=plan.max_ctas,
-            BLOCK=triton.next_power_of_2(groups),
+        valid_m = (
+            min(actual_rows, rows)
+            if actual_rows is not None and actual_rows > 0
+            else rows
         )
-        sorted_ids, expert_ids, count = moe_align_block_size(
-            ids,
-            self._block_m(name, rows),
-            self.num_experts,
-            ignore_invalid_experts=True,
-        )[:3]
+        block_m = self._block_m(name, valid_m)
+        scales = torch.empty((rows, groups), device=act.device, dtype=torch.uint8)
+
+        cached = self._w13_align_cache if name == "w2" else None
+        if name == "w2":
+            self._w13_align_cache = None
+
+        if cached is not None and cached[0] == rows:
+            _, c_block_m, c_ids, c_sorted, c_experts, c_count = cached
+            _prepare_scales_only[(rows,)](
+                scale.view(torch.uint8),
+                tiles,
+                scales,
+                GROUPS=groups,
+                TILE=plan.tile,
+                MAX_CTAS=plan.max_ctas,
+                BLOCK=triton.next_power_of_2(groups),
+            )
+            if c_block_m == block_m:
+                sorted_ids, expert_ids, count = c_sorted, c_experts, c_count
+            else:
+                sorted_ids, expert_ids, count = moe_align_block_size(
+                    c_ids,
+                    block_m,
+                    self.num_experts,
+                    ignore_invalid_experts=True,
+                )[:3]
+        else:
+            ids = torch.empty((rows, 1), device=act.device, dtype=torch.int32)
+            _prepare_rows[(rows,)](
+                scale.view(torch.uint8),
+                tiles,
+                scales,
+                ids,
+                GROUPS=groups,
+                TILE=plan.tile,
+                MAX_CTAS=plan.max_ctas,
+                BLOCK=triton.next_power_of_2(groups),
+            )
+            sorted_ids, expert_ids, count = moe_align_block_size(
+                ids,
+                block_m,
+                self.num_experts,
+                ignore_invalid_experts=True,
+            )[:3]
+            if name == "w13":
+                self._w13_align_cache = (
+                    rows,
+                    block_m,
+                    ids,
+                    sorted_ids,
+                    expert_ids,
+                    count,
+                )
+
         return humming_forward(
             config,
             inputs=act,
@@ -103,7 +181,7 @@ class HummingNVFP4Experts(HummingExperts):
             expert_ids=expert_ids,
             num_tokens_padded=count,
             top_k=1,
-            valid_shape_m=rows,
+            valid_shape_m=valid_m,
             locks=self.locks,
             compute_config=self.compute_config,
             tuning_config=self.tuning_strs[name],
