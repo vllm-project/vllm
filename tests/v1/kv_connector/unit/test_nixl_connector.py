@@ -3,6 +3,7 @@
 
 import contextlib
 import dataclasses
+import errno
 import inspect
 import os
 import queue
@@ -81,6 +82,7 @@ from vllm.distributed.kv_transfer.kv_transfer_state import (
 from vllm.forward_context import ForwardContext
 from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
+from vllm.platforms.cpu import CpuPlatform
 from vllm.platforms.interface import Platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -3552,6 +3554,54 @@ def test_engine_ttl_disabled(default_vllm_config, dist_init):
     # Nothing should be evicted.
     assert engine_id in worker._remote_agents
     assert engine_id in worker._remote_stages
+
+
+@pytest.mark.cpu_test
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.current_platform",
+    CpuPlatform(),
+)
+def test_cpu_worker_reserves_a_core_of_its_cpuset(dist_init, monkeypatch, tmp_path):
+    """The container may use the first thread of two of the three cores and OpenMP has
+    bound the worker to core 0: it has to move to core 1."""
+    config = create_vllm_config()
+    _kv_transfer_config(config).kv_buffer_device = "cpu"
+    kv_cache_config = as_single_stage(make_kv_cache_config(block_size=16))
+
+    for cpu in range(6):
+        (tmp_path / f"node/node0/cpu{cpu}").mkdir(parents=True)
+        topology = tmp_path / f"cpu/cpu{cpu}/topology"
+        topology.mkdir(parents=True)
+        (topology / "thread_siblings_list").write_text(f"{cpu % 3},{cpu % 3 + 3}")
+
+    def on_host(func):
+        def call(path, *args, **kwargs):
+            if isinstance(path, str):
+                path = path.replace("/sys/devices/system", str(tmp_path))
+            return func(path, *args, **kwargs)
+
+        return call
+
+    cpuset, affinity = {0, 1}, {0}
+
+    def sched_setaffinity(pid, cpus):
+        nonlocal affinity
+        if cpuset.isdisjoint(cpus):
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+        affinity = cpuset.intersection(cpus)
+
+    monkeypatch.setattr(os, "listdir", on_host(os.listdir))
+    monkeypatch.setattr(os.path, "exists", on_host(os.path.exists))
+    monkeypatch.setattr("builtins.open", on_host(open))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: affinity, raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", sched_setaffinity, raising=False)
+
+    NixlConnectorWorker(config, "engine", kv_cache_config).shutdown()
+    assert affinity == {1}
 
 
 @pytest.mark.cpu_test

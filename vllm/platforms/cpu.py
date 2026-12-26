@@ -116,6 +116,22 @@ def get_max_threads(pid=0):
         raise NotImplementedError("Unsupported OS")
 
 
+def _clip_to_cpuset(cpus: set[int]) -> set[int]:
+    """Return the `cpus` that the cpuset of this process allows.
+
+    The affinity of the calling thread can be narrower: the OpenMP runtime binds
+    it to a core. The kernel clips a request for all `cpus` to the cpuset.
+    """
+    affinity = os.sched_getaffinity(0)
+    try:
+        os.sched_setaffinity(0, cpus)
+        return os.sched_getaffinity(0)
+    except OSError:
+        return set()
+    finally:
+        os.sched_setaffinity(0, affinity)
+
+
 class CpuPlatform(Platform):
     _enum = PlatformEnum.CPU
     device_name: str = "cpu"
@@ -622,12 +638,15 @@ class CpuPlatform(Platform):
                 continue
             node_path = f"{SYS_NODE}/{node}"
 
+            allowed = _clip_to_cpuset(
+                {
+                    int(cpu[3:])
+                    for cpu in os.listdir(node_path)
+                    if cpu.startswith("cpu") and cpu[3:].isdigit()
+                }
+            )
             seen_phys = set()
-            for cpu in os.listdir(node_path):
-                if not cpu.startswith("cpu") or not cpu[3:].isdigit():
-                    continue
-
-                cpu_id = int(cpu[3:])
+            for cpu_id in allowed:
                 # thread_siblings based on cpu_id
                 path = f"{SYS_CPU}/cpu{cpu_id}/topology/thread_siblings_list"
 
@@ -648,7 +667,8 @@ class CpuPlatform(Platform):
                 else:
                     siblings = [cpu_id]
 
-                phys = max(siblings) if use_highest_sibling else min(siblings)
+                usable = allowed.intersection(siblings)
+                phys = max(usable) if use_highest_sibling else min(usable)
 
                 if phys not in seen_phys:
                     seen_phys.add(phys)
