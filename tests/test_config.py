@@ -882,6 +882,12 @@ def test_connector_names():
     ]
 
 
+@pytest.mark.parametrize("interleave_size", [0, -2])
+def test_reject_non_positive_cp_kv_cache_interleave_size(interleave_size):
+    with pytest.raises(ValidationError, match="cp_kv_cache_interleave_size"):
+        ParallelConfig(cp_kv_cache_interleave_size=interleave_size)
+
+
 @pytest.mark.parametrize("explicit_interleave", [None, 1, 8, 3, 32])
 def test_pd_dcp_interleave_size_respects_explicit_settings(
     caplog, disable_log_dedup, nixl_kv_transfer_config, explicit_interleave
@@ -928,7 +934,7 @@ def test_pd_dcp_interleave_size_respects_explicit_settings(
 
     # Same order as the engine core: validate after the interleave is resolved.
     if explicit_interleave in (3, 32):
-        with pytest.raises(AssertionError, match="divisible by"):
+        with pytest.raises(ValueError, match="divisible by"):
             config.validate_block_size()
     else:
         config.validate_block_size()
@@ -1032,7 +1038,7 @@ def test_kv_offloading_does_not_skip_dcp_interleave_validation():
         ),
     )
 
-    with pytest.raises(AssertionError, match="divisible by"):
+    with pytest.raises(ValueError, match="divisible by"):
         VllmConfig.validate_block_size(config)
 
 
