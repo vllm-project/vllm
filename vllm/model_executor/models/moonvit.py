@@ -599,7 +599,7 @@ def patch_merger_packed(
     return x.index_select(0, gather_idx).view(-1, kh * kw, d_model)
 
 
-def _build_merge_gather_idx(
+def build_merge_gather_idx(
     grid_hws_list: list[list[int]] | list[tuple[int, int]],
     merge_kernel_size: tuple[int, int],
 ) -> np.ndarray:
@@ -750,7 +750,7 @@ class MoonVitPretrainedModel(PreTrainedModel):
         # graph (the value is constant per capture anyway).
         metadata["max_seqlen"] = torch.tensor(max_seqlen_val, dtype=torch.int32)
 
-        gather_idx_np = _build_merge_gather_idx(grid_pairs, self.merge_kernel_size)
+        gather_idx_np = build_merge_gather_idx(grid_pairs, self.merge_kernel_size)
         metadata["merge_gather_idx"] = async_tensor_h2d(gather_idx_np, device=device)
 
         return metadata

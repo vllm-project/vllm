@@ -604,3 +604,10 @@ def test_multi_audio_apply_different_lengths(model_id: str):
         assert isinstance(mask, torch.Tensor)
         assert features.shape == torch.Size([num_frames, 640])
         assert int(mask.sum()) == num_frames
+
+
+def test_encoder_cudagraph_config_has_no_modalities():
+    """No vision tower to capture: the embedder runs eager."""
+    model = object.__new__(Gemma4UnifiedForConditionalGeneration)  # type: ignore[type-abstract]
+    model.config = SimpleNamespace(text_config=SimpleNamespace(hidden_size=8))
+    assert model.get_encoder_cudagraph_config().modalities == []
