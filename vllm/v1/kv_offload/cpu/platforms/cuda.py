@@ -177,6 +177,7 @@ class CudaRuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        copy_sizes: Sequence[int],
     ) -> Callable[..., None]:
         # device->CPU is bandwidth-bound; the dedicated copy engine beats
         # Triton. The Triton kernel dereferences CPU pointers on the GPU,
@@ -186,13 +187,16 @@ class CudaRuntime(DeviceRuntime):
         # Fall back to the C++ DMA path where Triton isn't usable.
         if not HAS_TRITON:
             return ops.swap_blocks_batch
-        # Triton wins only on small, 8-byte-aligned payloads.
+        # Triton wins only on small, 8-byte-aligned payloads. One function serves
+        # the whole engine, so a single other size keeps every load on DMA.
         if (
-            not page_sizes
-            or max(page_sizes) >= THRESHOLD_BYTES
-            or any(s % 8 for s in page_sizes)
+            not copy_sizes
+            or max(copy_sizes) >= THRESHOLD_BYTES
+            or any(s % 8 for s in copy_sizes)
         ):
             return ops.swap_blocks_batch
+        # The chunk still follows the page: sizing it to 512-byte fragments was
+        # slower than the page-sized chunk.
         chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
         return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
 
@@ -202,13 +206,17 @@ class CudaRuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        copy_sizes: Sequence[int],
     ) -> CopyEngine:
         return CopyEngineFactory.create(
             "torch",
             config=TorchEngineConfig(
                 device_module=torch.cuda,
                 copy_fn=self._select_copy_fn(
-                    device_to_cpu, host_memory_is_pinned, page_sizes
+                    device_to_cpu,
+                    host_memory_is_pinned,
+                    page_sizes,
+                    copy_sizes,
                 ),
                 clear_error=_clear_pending_device_error,
                 # Event timing fails under NVIDIA Confidential Computing
