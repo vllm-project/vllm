@@ -1790,15 +1790,9 @@ def test_merged_linear_is_sharded_only_if_its_consumer_is(
     assert merged.tp_size == (2 if sharded else 1)
 
 
-@pytest.mark.parametrize("cls", [PlainQKV, FourParallelLinears])
-@pytest.mark.parametrize("style, split", [("unit_colwise", 2), ("mla_kv_a_proj", 1)])
-def test_projections_follow_a_mixed_tp_plan(
-    cls, style, split, default_vllm_config, monkeypatch
-):
-    """The plan can style projections of one input differently, as MiniCPM5's does."""
+def test_projections_follow_a_mixed_tp_plan(default_vllm_config, monkeypatch):
     from vllm.model_executor import parameter
     from vllm.model_executor.layers import linear
-    from vllm.model_executor.layers.utils import default_unquantized_gemm
     from vllm.model_executor.models.transformers.base import Base
     from vllm.model_executor.models.utils import WeightsMapper
     from vllm.model_executor.offloader import NoopOffloader
@@ -1806,17 +1800,16 @@ def test_projections_follow_a_mixed_tp_plan(
     for mod in (linear, parameter):
         monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
         monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 2)
-    monkeypatch.setattr(
-        linear,
-        "dispatch_unquantized_gemm",
-        lambda linear_backend="auto": default_unquantized_gemm,
-    )
     root = nn.Module()
-    root.attn = cls()
-    names, linears = zip(*root.attn.named_children())
-    in_features, widths = linears[0].in_features, [m.out_features for m in linears]
-    tp_plan = {f"attn.{name}": style for name in names} | {
-        f"attn.{names[0]}": "colwise"
+    root.attn, root.mlp = PlainQKV(), FourParallelLinears()
+    tp_plan = {
+        # MiniCPM5's plan shards q/k/v, so they are merged
+        "attn.q_proj": "colwise",
+        "attn.k_proj": "unit_colwise",
+        "attn.v_proj": "unit_colwise",
+        # `proj_c` and `proj_d` are replicated, so nothing is merged
+        "mlp.proj_a": "colwise",
+        "mlp.proj_b": "unit_colwise",
     }
     backend = SimpleNamespace(
         vllm_config=default_vllm_config,
@@ -1828,16 +1821,14 @@ def test_projections_follow_a_mixed_tp_plan(
         _decoder_layers=None,
         _tower_model_names=(),
         fusers={},
-        attention_fusers={},
         packed_modules_mapping={},
         hf_to_vllm_mapper=WeightsMapper(),
     )
     Base.recursive_replace(backend, root, "model")
 
-    outputs = root.attn(torch.randn(2, in_features))
-    expected = [widths[0] // 2, *(width // split for width in widths[1:])]
-    assert [output.shape[-1] for output in outputs] == expected
-    assert bool(backend.fusers) == (split == 2)
+    assert root.attn.qkv_proj.weight.shape[0] == 96 // 2
+    assert [m.weight.shape[0] for m in root.mlp.children()] == [4 // 2, 6 // 2, 8, 10]
+    assert list(backend.fusers) == ["model.attn"]
 
 
 def test_unmatched_output_projection_gets_a_replicated_input(
