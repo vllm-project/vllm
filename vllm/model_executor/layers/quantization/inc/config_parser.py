@@ -70,6 +70,19 @@ class INCConfigParser:
         layer_config = self.resolve(layer, layer_name)
         return layer_config.bits, layer_config.group_size, layer_config.sym
 
+    @staticmethod
+    def _is_experts_layer(layer: "torch.nn.Module") -> bool:
+        """Whether *layer* is a fused / routed MoE expert container.
+
+        The container was renamed ``FusedMoE`` -> ``RoutedExperts`` (#41184), so
+        both names have to match: keying only on the old one made every
+        per-expert override in ``extra_config`` fall through to the global
+        config on current models, silently quantizing experts at the wrong
+        bit-width (or as quantized when they were asked to stay unquantized).
+        """
+        layer_class_name = layer.__class__.__name__.lower()
+        return "fusedmoe" in layer_class_name or "routedexperts" in layer_class_name
+
     def _resolve_raw(self, layer: "torch.nn.Module", layer_name: str) -> INCLayerConfig:
         REGEX_SPECIAL_CHARS = set(r"*+?^$()[]{}|\\")
 
@@ -141,7 +154,7 @@ class INCConfigParser:
                 for name in self._config.block_name_to_quantize
             )
 
-        if self._config.extra_config and "fusedmoe" in layer.__class__.__name__.lower():
+        if self._config.extra_config and self._is_experts_layer(layer):
             moe_configs = [
                 get_config(name, quantized)
                 for name in self._config.extra_config

@@ -3066,3 +3066,63 @@ def test_e2e_selects_w4a8_for_every_linear(vllm_runner, monkeypatch) -> None:
             assert all(i % 8 == 0 and o % 8 == 0 for i, o in shapes), shapes
 
         vllm_model.apply_model(check_model)
+
+
+class DummyRoutedExperts:
+    """Stand-in for the renamed MoE container (#41184).
+
+    ``INCConfigParser`` keys the fused-MoE branch off the layer class name, so
+    the name here is what the test is about.
+    """
+
+
+def test_inc_config_parser_routed_experts_applies_per_expert_overrides() -> None:
+    config = make_config(
+        extra_config={
+            "layers.0.block_sparse_moe.experts.0.w1": {
+                "bits": 8,
+                "group_size": 64,
+                "sym": True,
+            },
+            "layers.0.block_sparse_moe.experts.0.w2": {
+                "bits": 8,
+                "group_size": 64,
+                "sym": True,
+            },
+        }
+    )
+
+    layer_config = config.config_parser.resolve(
+        DummyRoutedExperts(), "layers.0.block_sparse_moe"
+    )
+
+    assert layer_config.bits == 8
+    assert layer_config.group_size == 64
+
+
+def test_inc_config_parser_routed_experts_honours_unquantized_overrides() -> None:
+    config = make_config(
+        extra_config={
+            "layers.0.block_sparse_moe.experts.0.w1": {"bits": 16},
+            "layers.0.block_sparse_moe.experts.0.w2": {"bits": 16},
+        }
+    )
+
+    layer_config = config.config_parser.resolve(
+        DummyRoutedExperts(), "layers.0.block_sparse_moe"
+    )
+
+    assert layer_config.bits == 16
+    assert layer_config.quantized is False
+
+
+def test_inc_config_parser_routed_experts_requires_consistent_configs() -> None:
+    config = make_config(
+        extra_config={
+            "layers.0.block_sparse_moe.experts.0.w1": {"bits": 4, "group_size": 128},
+            "layers.0.block_sparse_moe.experts.0.w2": {"bits": 8, "group_size": 128},
+        }
+    )
+
+    with pytest.raises(ValueError, match="requires consistent quant config"):
+        config.config_parser.resolve(DummyRoutedExperts(), "layers.0.block_sparse_moe")
