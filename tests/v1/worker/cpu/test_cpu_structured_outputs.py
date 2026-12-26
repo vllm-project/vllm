@@ -59,3 +59,25 @@ def test_cpu_grammar_mask_handles_word_boundaries_and_sign_bit() -> None:
     _worker(70).apply_grammar_bitmask(logits, input_batch, ["grammar"], packed)
 
     assert torch.isfinite(logits[0]).nonzero().flatten().tolist() == [0, 31, 32, 69]
+
+
+@pytest.mark.parametrize("vocab_size", [64, 100])
+def test_cpu_grammar_mask_matches_bitwise_reference(vocab_size: int) -> None:
+    """Random masks with mask_stride=2: "c" uses both rows, "b" has one logit so
+    its second mask row is skipped, and "a" has no grammar."""
+    input_batch = _input_batch(["a", "b", "c"])
+    input_batch.cu_num_logits = torch.tensor([0, 2, 3, 5], dtype=torch.int32)
+    worker = CPUStructuredOutputsWorker(8, vocab_size, torch.device("cpu"), 2)
+    gen = torch.Generator().manual_seed(0)
+    words = (vocab_size + 31) // 32
+    bitmask = torch.randint(-(2**31), 2**31, (4, words), generator=gen).int()
+    logits = torch.randn(5, vocab_size, generator=gen)
+
+    expected = logits.clone()
+    token_ids = torch.arange(vocab_size)
+    for logit_row, mask_row in ((3, 0), (4, 1), (2, 2)):
+        bits = (bitmask[mask_row, token_ids // 32] >> (token_ids % 32)) & 1
+        expected[logit_row, bits == 0] = -torch.inf
+
+    worker.apply_grammar_bitmask(logits, input_batch, ["c", "b"], bitmask.numpy())
+    assert torch.equal(logits, expected)
