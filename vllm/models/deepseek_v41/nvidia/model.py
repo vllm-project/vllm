@@ -1888,6 +1888,11 @@ class DeepseekV41LLMForCausalLM(
         )
 
         self.set_moe_parameters()
+        pc = vllm_config.parallel_config
+        if pc.enable_eplb and pc.eplb_config.policy == "resident":
+            from vllm.distributed.eplb.resident_state import init_resident_weights
+
+            self.resident_initial = init_resident_weights(self, vllm_config)
 
     def set_moe_parameters(self) -> None:
         self.num_expert_groups = getattr(self.config, "n_group", 1)

@@ -364,6 +364,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     """
 
+    resident_local_experts: torch.Tensor | None = None
     _symm_buffers: ClassVar[dict[tuple, Any]] = {}
     _synchronized_ep_groups: ClassVar[set[tuple[int, int]]] = set()
 
@@ -707,6 +708,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
         """Local slots that logical expert `expert_id` occupies on this rank."""
+        if self.resident_local_experts is not None:
+            return torch.where(self.resident_local_experts == expert_id)[0].tolist()
         physical_ids: list[int] = []
         for p in range(self.experts_start_idx, self.experts_end_idx):
             if p % self.num_logical_experts == expert_id:
@@ -1326,6 +1329,21 @@ class DeepGemmMegaMoEExperts(nn.Module):
             )
         elif not prestaged:
             quantized = fmt.hidden_quant is not None
+            state = self.eplb_state
+            if (
+                shared_block_m == 240
+                and block_m_num_tokens == 8192
+                and is_padding is not None
+                and state.split_route_cfg is not None
+                and symm_buffer.num_max_tokens_per_rank == 9600
+            ):
+                # Stage masked logical IDs. Only the receiver counts these routes.
+                kwargs.update(
+                    split_route_cfg=state.split_route_cfg,
+                    max_splits=self.num_experts - self.num_logical_experts,
+                    cumulative_local_expert_recv_stats=state.split_recv_stats,
+                )
+                state = None
             prepare_megamoe_inputs(
                 hidden_states,
                 topk_weights,
@@ -1338,7 +1356,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 shared_x_sf=shared_x_sf,
                 shared_block_m=shared_block_m,
                 hidden_quant=fmt.hidden_quant,
-                eplb_state=self.eplb_state,
+                eplb_state=state,
             )
         if fmt == MEGA_MOE_NVFP4_SM90:
             del kwargs["activation_clamp"]
