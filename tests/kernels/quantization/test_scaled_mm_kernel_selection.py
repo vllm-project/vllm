@@ -13,7 +13,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-import vllm.model_executor.kernels.linear as linear_kernels
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
