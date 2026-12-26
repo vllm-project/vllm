@@ -171,3 +171,40 @@ def test_dispatch_cpu_unquantized_gemm_remove_weight_keeps_dtype(
     x = torch.randn(4, 16, dtype=weight_dtype)
     output = layer.cpu_linear(x, layer.weight, None)
     assert not output.isnan().any()
+
+
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float16])
+def test_dispatch_cpu_unquantized_gemm_uses_darwin_gemm(monkeypatch, weight_dtype):
+    monkeypatch.setattr(utils.sys, "platform", "darwin")
+    monkeypatch.setattr(current_platform, "is_zen_cpu", lambda: False)
+    monkeypatch.setattr(utils, "check_cpu_sgl_kernel", lambda *args: False)
+    monkeypatch.setattr(utils.cpu_ops, "_supports_onednn", False)
+
+    layer = torch.nn.Linear(16, 8, bias=False, dtype=weight_dtype)
+    utils.dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
+
+    assert layer.cpu_linear is torch.ops.vllm.cpu_darwin_unquantized_gemm
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "shape, out_features",
+    [
+        ((1, 64), 48),
+        ((utils._DARWIN_FP32_GEMM_MIN_ROWS, 64), 48),
+        ((2, 20, 64), 48),
+        (
+            (utils._DARWIN_FP32_GEMM_MIN_ROWS, 64),
+            utils._DARWIN_FP32_GEMM_WEIGHT_CHUNK + 48,
+        ),
+    ],
+)
+def test_cpu_darwin_unquantized_gemm_matches_native_linear(dtype, shape, out_features):
+    torch.manual_seed(0)
+    x = torch.randn(shape, dtype=dtype)
+    weight = torch.randn(out_features, shape[-1], dtype=dtype)
+    bias = torch.randn(out_features, dtype=dtype)
+
+    output = utils.cpu_darwin_unquantized_gemm_impl(x, weight, bias)
+
+    torch.testing.assert_close(output, torch.nn.functional.linear(x, weight, bias))
