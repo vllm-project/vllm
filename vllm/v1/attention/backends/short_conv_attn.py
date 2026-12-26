@@ -401,14 +401,17 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
             decode_req_idx = async_tensor_h2d(
                 decode_req_idx_cpu, device=query_start_loc.device
             )
+            # Use float32 for group IDs {0, 1, 2} so argsort stays on
+            # accelerator compute cores (e.g., avoids Ascend AiCPU fallback
+            # for int64 ArgSort) while keeping exact ordering.
             req_group = torch.full(
                 (m.num_reqs,),
-                2,
-                dtype=torch.int64,
+                2.0,
+                dtype=torch.float32,
                 device=query_start_loc.device,
             )
-            req_group.index_fill_(0, spec_req_idx, 0)
-            req_group.index_fill_(0, decode_req_idx, 1)
+            req_group.index_fill_(0, spec_req_idx, 0.0)
+            req_group.index_fill_(0, decode_req_idx, 1.0)
             token_group = torch.repeat_interleave(
                 req_group, query_lens, output_size=int(query_start_loc_cpu[-1])
             )
