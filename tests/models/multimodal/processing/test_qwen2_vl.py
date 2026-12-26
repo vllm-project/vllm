@@ -20,8 +20,9 @@ from vllm.model_executor.models.qwen2_vl import Qwen2VLProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.encoder_budget import MultiModalBudget
-from vllm.multimodal.inputs import batched_tensors_equal
+from vllm.multimodal.inputs import MultiModalFeatureSpec, batched_tensors_equal
 from vllm.multimodal.processing.context import InputProcessingContext
+from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.platforms import current_platform
 from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
 
@@ -1316,6 +1317,15 @@ def test_qwen2_5_vl_video_fps_to_second_per_grid_ts(model_id: str) -> None:
         assert item is not None
         spg = item.get_data()["second_per_grid_ts"]
         assert float(spg) == pytest.approx(temporal_patch_size / fps, rel=2e-2)
+
+        # A covered video must keep the metadata that M-RoPE positions need.
+        span = processed["mm_placeholders"]["video"][0]
+        feature = MultiModalFeatureSpec(item, "video", "video-0", span)
+        [stripped] = strip_covered_mm_data(
+            [feature], span.offset + span.length, uses_mrope=True
+        )
+        assert stripped.data is not None
+        assert stripped.data.keys() == item.keys() - {"pixel_values_videos"}
 
 
 @pytest.mark.usefixtures("default_vllm_config")
