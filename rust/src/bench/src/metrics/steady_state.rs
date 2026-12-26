@@ -9,10 +9,6 @@
 use serde::{Deserialize, Serialize};
 
 /// Bounds and metadata of the detected steady-state window.
-///
-/// `observed_peak` is event-exact and may differ by 1 from the
-/// bucket-approximated `max_concurrent_requests` on `BenchmarkMetrics`;
-/// this is expected.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteadyStateWindow {
     pub start_s: f64,
@@ -68,62 +64,24 @@ pub fn detect_window(
     let target = target_concurrency?;
     let threshold_abs = ((threshold * target as f64).ceil() as usize).max(1);
 
-    // Collect sorted start / end timestamps from successful requests only.
-    let mut starts: Vec<f64> = outputs.iter().filter(|o| o.success).map(|o| o.start_time).collect();
-    let mut ends: Vec<f64> =
-        outputs.iter().filter(|o| o.success).map(|o| o.start_time + o.latency).collect();
-    if starts.is_empty() {
-        return None;
-    }
-    starts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    ends.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-    let min_start = starts[0];
+    let min_start = outputs.iter().filter(|o| o.success).map(|o| o.start_time).reduce(f64::min)?;
     let requests_total = outputs.iter().filter(|o| o.success).count();
-
-    // Two-pointer merge. Tie rule: process `end` before `start` at equal timestamps.
-    let mut i = 0usize;
-    let mut j = 0usize;
-    let mut concurrency: usize = 0;
-    let mut observed_peak: usize = 0;
-    let mut up_crossing: Option<f64> = None;
-    let mut last_down_crossing: Option<f64> = None;
-
-    while i < starts.len() || j < ends.len() {
-        let next_is_end = match (starts.get(i), ends.get(j)) {
-            (Some(&s), Some(&e)) => e <= s, // tie -> end first
-            (None, Some(_)) => true,
-            (Some(_), None) => false,
-            (None, None) => break,
-        };
-
-        if next_is_end {
-            let t = ends[j];
-            j += 1;
-            let before = concurrency;
-            concurrency = concurrency.saturating_sub(1);
-            if before >= threshold_abs && concurrency < threshold_abs {
-                last_down_crossing = Some(t);
-            }
-        } else {
-            let t = starts[i];
-            i += 1;
-            let before = concurrency;
-            concurrency += 1;
-            if concurrency > observed_peak {
-                observed_peak = concurrency;
-            }
-            if before < threshold_abs && concurrency >= threshold_abs && up_crossing.is_none() {
-                up_crossing = Some(t);
-            }
+    let mut observed_peak = 0;
+    let mut up_crossing = None;
+    let mut last_down_crossing = None;
+    let mut before = 0;
+    for (time, active) in super::concurrency_events(outputs) {
+        observed_peak = observed_peak.max(active);
+        if before < threshold_abs && active >= threshold_abs {
+            up_crossing.get_or_insert(time);
         }
+        if before >= threshold_abs && active < threshold_abs {
+            last_down_crossing = Some(time);
+        }
+        before = active;
     }
-
     let start_abs = up_crossing?;
-    // A down-crossing always exists once an up-crossing exists — the final ends
-    // drain concurrency to 0. Fall back defensively to the last end timestamp.
-    let end_abs = last_down_crossing.or_else(|| ends.last().copied())?;
-
+    let end_abs = last_down_crossing?;
     let start_s = start_abs - min_start;
     let end_s = end_abs - min_start;
     let duration_s = end_s - start_s;

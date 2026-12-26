@@ -79,9 +79,9 @@ pub fn calculate_metrics(
 
     log_failed_requests(outputs);
 
-    // Calculate max output tokens per second and max concurrent requests
+    // Calculate max output tokens per second
     let mut max_output_tokens_per_s = 0.0_f64;
-    let mut max_concurrent_requests: usize = 0;
+    let max_concurrent_requests = super::peak_concurrency(outputs);
 
     let successful_outputs: Vec<&RequestFuncOutput> =
         outputs.iter().filter(|o| o.success).collect();
@@ -98,7 +98,6 @@ pub fn calculate_metrics(
         // Cap at 24 hours to prevent OOM from corrupted timing data
         let duration_seconds = raw_duration.min(86_400);
         let mut tokens_per_second = vec![0.0_f64; duration_seconds];
-        let mut concurrent_per_second = vec![0usize; duration_seconds];
 
         for output in &successful_outputs {
             // Calculate token generation timestamps
@@ -116,21 +115,9 @@ pub fn calculate_metrics(
                     tokens_per_second[bucket] += 1.0;
                 }
             }
-
-            // Track concurrent requests
-            let start_second = (output.start_time - min_start_time) as usize;
-            let end_second = ((output.start_time + output.latency) - min_start_time) as usize;
-            for slot in concurrent_per_second
-                .iter_mut()
-                .take(end_second.min(duration_seconds - 1) + 1)
-                .skip(start_second)
-            {
-                *slot += 1;
-            }
         }
 
         max_output_tokens_per_s = tokens_per_second.iter().cloned().fold(0.0_f64, f64::max);
-        max_concurrent_requests = *concurrent_per_second.iter().max().unwrap_or(&0);
     }
 
     let total_output: usize = actual_output_lens.iter().sum();
@@ -341,38 +328,7 @@ pub fn calculate_embedding_metrics(
 
     log_failed_requests(outputs);
 
-    // Compute peak concurrent requests from start_time + latency windows
-    let successful_outputs: Vec<&RequestFuncOutput> =
-        outputs.iter().filter(|o| o.success).collect();
-    let max_concurrent_requests = if !successful_outputs.is_empty() {
-        let min_start =
-            successful_outputs.iter().map(|o| o.start_time).fold(f64::INFINITY, f64::min);
-        let max_end = successful_outputs
-            .iter()
-            .map(|o| o.start_time + o.latency)
-            .fold(f64::NEG_INFINITY, f64::max);
-
-        let raw_duration = (max_end - min_start).ceil() as usize + 1;
-        let duration_seconds = raw_duration.min(86_400);
-        let mut concurrent_per_second = vec![0usize; duration_seconds];
-
-        for output in &successful_outputs {
-            let start_second = (output.start_time - min_start) as usize;
-            let end_second = ((output.start_time + output.latency) - min_start) as usize;
-            for slot in concurrent_per_second
-                .iter_mut()
-                .take(end_second.min(duration_seconds - 1) + 1)
-                .skip(start_second)
-            {
-                *slot += 1;
-            }
-        }
-
-        *concurrent_per_second.iter().max().unwrap_or(&0)
-    } else {
-        0
-    };
-
+    let max_concurrent_requests = super::peak_concurrency(outputs);
     let sorted_e2els = sort_clone(&e2els);
 
     BenchmarkMetrics {
@@ -528,6 +484,32 @@ mod tests {
 
         let m = metrics(Some(2), 10.0);
         assert!((m.e2el_including_client_queue.unwrap().mean_ms - 1300.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn peak_counts_overlapping_requests_not_requests_in_the_same_second() {
+        let request = |start_time, latency| RequestFuncOutput {
+            success: true,
+            start_time,
+            latency,
+            ..Default::default()
+        };
+        let check = |outputs: &[RequestFuncOutput], expected| {
+            let generation =
+                calculate_metrics(outputs, 1.0, &[50.0], true, &GoodputConfig::default()).0;
+            let pooling = calculate_embedding_metrics(outputs, 1.0, &[50.0]);
+            assert_eq!(generation.max_concurrent_requests, expected);
+            assert_eq!(pooling.max_concurrent_requests, expected);
+        };
+        let a = request(0.0, 0.25);
+        let b = request(0.25, 0.25);
+        let failed = RequestFuncOutput {
+            success: false,
+            ..request(0.0, 1.0)
+        };
+        check(&[b.clone(), failed, a.clone(), request(0.125, 0.0)], 1);
+        check(&[b, request(0.125, 0.25), a], 2);
+        check(&[], 0);
     }
 
     #[test]
