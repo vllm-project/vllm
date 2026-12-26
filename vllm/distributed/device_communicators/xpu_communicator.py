@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -31,6 +32,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
             cpu_group, device, device_group, unique_name, use_all2all=use_all2all
         )
         self.ca_comm: None = None
+        self.sp_moe_manager: Any = None
         if self.use_all2all:
             if self.all2all_backend in (
                 "naive",
@@ -413,3 +415,10 @@ class XpuCommunicator(DeviceCommunicatorBase):
             hidden_states,
             is_sequence_parallel,
         )
+
+    def destroy(self) -> None:
+        if self.sp_moe_manager is not None:
+            self.sp_moe_manager.destroy()
+            self.sp_moe_manager = None
+        if self.all2all_manager is not None:
+            self.all2all_manager.destroy()

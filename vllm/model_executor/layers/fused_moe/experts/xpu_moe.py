@@ -196,6 +196,34 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         if not is_weights_pre_processed():
             self.fused_moe_impl.prepack_weights()
 
+    def apply_experts(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        rows_per_expert: torch.Tensor,
+        num_tokens: int,
+        topk: int,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None = None,
+        a1q_scale: torch.Tensor | None = None,
+        a2_scale: torch.Tensor | None = None,
+    ) -> None:
+        """Run grouped-GEMM experts on pre-permuted inputs (no remap/gather)."""
+        if not self._weights_match(w1, w2):
+            self.initialize_weights(w1, w2, topk, activation, expert_map)
+        assert self.fused_moe_impl is not None
+        self.fused_moe_impl.apply_experts(
+            output=output,
+            remapped_hidden_states=hidden_states,
+            rows_per_expert=rows_per_expert,
+            num_tokens=num_tokens,
+            a1q_scale=a1q_scale,
+            a2_scale=a2_scale,
+            expert_map=expert_map,
+        )
+
     def apply(
         self,
         output: torch.Tensor,
