@@ -4,17 +4,18 @@
 import torch
 
 from vllm import envs
-from vllm.distributed import (
-    tensor_model_parallel_all_gather,
-    tensor_model_parallel_all_reduce,
-)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils.allocation import set_triton_allocator
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import async_tensor_h2d, direct_register_custom_op
 
-from .utils import FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS, supports_pdl, supports_tma
+from .utils import (
+    FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS,
+    combine_moe_lora_shards,
+    supports_pdl,
+    supports_tma,
+)
 
 
 @triton.jit
@@ -1757,17 +1758,10 @@ def _fused_moe_lora(
     )
 
     if fully_sharded:
-        if max_lora_rank == w1_lora_b_stacked.shape[-1]:
-            a_intermediate_cache1 = tensor_model_parallel_all_reduce(
-                a_intermediate_cache1
-            )
-        else:
-            a_intermediate_cache1 = tensor_model_parallel_all_gather(
-                a_intermediate_cache1
-            )
-
-            # reset max_lora_rank to the full rank after allgather
-            max_lora_rank = a_intermediate_cache1.shape[-1]
+        a_intermediate_cache1 = combine_moe_lora_shards(
+            a_intermediate_cache1, w1_lora_b_stacked.shape[-1]
+        )
+        max_lora_rank = a_intermediate_cache1.shape[-1]
 
     _fused_moe_lora_expand(
         output,

@@ -204,7 +204,9 @@ def _check(outputs: list[str], expected: list) -> None:
         assert _output_matches(out, exp), f"Output {i}: {out!r} vs {exp!r}"
 
 
-async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
+async def _run_dp2_ep(
+    lora_path: str, ep: bool, *, fully_sharded_loras: bool = False
+) -> None:
     engine = AsyncLLM.from_engine_args(
         AsyncEngineArgs(
             MODEL_PATH,
@@ -214,6 +216,7 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
             hf_overrides={"head_dtype": "float32"},
             data_parallel_size=2,
             enable_expert_parallel=ep,
+            fully_sharded_loras=fully_sharded_loras,
         )
     )
     try:
@@ -237,3 +240,9 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
 def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
     """LoRA must work when the other DP rank is idle or serving base requests."""
     asyncio.run(_run_dp2_ep(olmoe_lora_files, ep))
+
+
+@multi_gpu_test(num_gpus=2)
+def test_olmoe_lora_dp2_fully_sharded(olmoe_lora_files):
+    """Without EP, the expert LoRA shards span both DP ranks even at TP=1."""
+    asyncio.run(_run_dp2_ep(olmoe_lora_files, ep=False, fully_sharded_loras=True))

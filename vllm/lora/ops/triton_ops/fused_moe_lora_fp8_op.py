@@ -6,11 +6,7 @@ from typing import List  # noqa: UP035
 
 import torch
 
-from vllm.distributed import (
-    tensor_model_parallel_all_gather,
-    tensor_model_parallel_all_reduce,
-)
-from vllm.lora.ops.triton_ops.utils import supports_pdl
+from vllm.lora.ops.triton_ops.utils import combine_moe_lora_shards, supports_pdl
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -810,17 +806,10 @@ def _fused_moe_lora_fp8(
     )
 
     if fully_sharded:
-        if max_lora_rank == w1_lora_b_stacked.shape[-1]:
-            a_intermediate_cache1 = tensor_model_parallel_all_reduce(
-                a_intermediate_cache1
-            )
-        else:
-            a_intermediate_cache1 = tensor_model_parallel_all_gather(
-                a_intermediate_cache1
-            )
-
-            # reset max_lora_rank to the full rank after allgather
-            max_lora_rank = a_intermediate_cache1.shape[-1]
+        a_intermediate_cache1 = combine_moe_lora_shards(
+            a_intermediate_cache1, w1_lora_b_stacked.shape[-1]
+        )
+        max_lora_rank = a_intermediate_cache1.shape[-1]
 
     _fused_moe_lora_expand_fp8(
         output,
