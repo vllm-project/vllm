@@ -167,6 +167,17 @@ from .utils import request_memory
 logger = init_logger(__name__)
 
 
+def _configure_sm120_bf16_matmul() -> None:
+    cuda_version = torch.version.cuda
+    if (
+        current_platform.is_device_capability((12, 0))
+        and cuda_version is not None
+        and int(cuda_version.split(".", 1)[0]) >= 13
+    ):
+        # PyTorch #207005: cuBLASLt 13 can lose most BF16 matmul signal on SM120.
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+
+
 def _bound_model_loader(model_runner: "GPUModelRunner") -> BaseModelLoader | None:
     """The loader that loaded the runner's model, if it recorded itself."""
     return get_bound_model_loader(getattr(model_runner, "model", None))
@@ -243,6 +254,8 @@ class Worker(WorkerBase):
             is_driver_worker=is_driver_worker,
         )
         self._external_weight_charges = ExternalWeightCharges()
+
+        _configure_sm120_bf16_matmul()
 
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION

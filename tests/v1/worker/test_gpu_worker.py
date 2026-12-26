@@ -23,6 +23,35 @@ from vllm.v1.worker.startup_plan import (
 )
 
 
+@pytest.mark.parametrize(
+    ("device_capability", "cuda_version", "expected"),
+    [
+        ((12, 0), "13.0", False),
+        ((12, 0), "13.2", False),
+        ((12, 0), "12.9", True),
+        ((12, 1), "13.0", True),
+        ((12, 0), None, True),
+    ],
+)
+def test_configure_sm120_bf16_matmul(
+    monkeypatch, device_capability, cuda_version, expected
+):
+    matmul = torch.backends.cuda.matmul
+    previous = matmul.allow_bf16_reduced_precision_reduction
+    monkeypatch.setattr(
+        gpu_worker.current_platform,
+        "is_device_capability",
+        lambda capability: capability == device_capability,
+    )
+    monkeypatch.setattr(torch.version, "cuda", cuda_version)
+    try:
+        matmul.allow_bf16_reduced_precision_reduction = True
+        gpu_worker._configure_sm120_bf16_matmul()
+        assert matmul.allow_bf16_reduced_precision_reduction is expected
+    finally:
+        matmul.allow_bf16_reduced_precision_reduction = previous
+
+
 def test_gpu_worker_requires_triton(monkeypatch):
     monkeypatch.setattr(gpu_worker, "HAS_TRITON", False)
     monkeypatch.setattr(
