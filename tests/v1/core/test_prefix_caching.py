@@ -4439,6 +4439,7 @@ def test_shared_prefix_lookup_reuses_snapshot(monkeypatch):
         assert hit == 16 * len(block_ids)
         # The caller owns the returned list: this must not affect later lookups.
         if block_ids:
+            assert isinstance(blocks.blocks[0], list)
             blocks.blocks[0].clear()
         return block_ids, num_probes
 
