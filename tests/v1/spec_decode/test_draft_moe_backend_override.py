@@ -8,12 +8,22 @@ target is typically unquantized, and quantized-only backends reject it, so the
 server fails to start rather than falling back.
 """
 
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from vllm.config import LoadConfig, SpeculativeConfig
+from vllm.config import (
+    DeviceConfig,
+    EPLBConfig,
+    LoadConfig,
+    ModelConfig,
+    ParallelConfig,
+    SpeculativeConfig,
+    VllmConfig,
+)
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 
 
@@ -104,3 +114,87 @@ def test_override_does_not_mutate_the_target_config():
     cfg = _config("flashinfer_b12x", "flashinfer_cutlass")
     _capture_draft_config(cfg)
     assert cfg.kernel_config.moe_backend == "flashinfer_b12x"
+
+
+def _write_moe_model_config(path: Path, num_experts: int) -> ModelConfig:
+    from transformers import DeepseekV2Config
+
+    path.mkdir(parents=True, exist_ok=True)
+    hf_config = DeepseekV2Config(
+        architectures=["DeepseekV2ForCausalLM"],
+        n_routed_experts=num_experts,
+        num_experts_per_tok=2,
+        n_shared_experts=1,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=128,
+        max_position_embeddings=2048,
+    )
+    (path / "config.json").write_text(json.dumps(hf_config.to_dict()), encoding="utf-8")
+    return ModelConfig(model=str(path), tokenizer_mode="skip", max_model_len=2048)
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("target_load_format", "draft_load_format", "expected_is_draft"),
+    [
+        pytest.param("auto", "safetensors", None, id="explicit-draft-load-config"),
+        pytest.param("ipc_cache", None, True, id="ipc-cache-draft-load-config"),
+    ],
+)
+def test_load_eagle_model_preserves_heterogeneous_draft_eplb_with_draft_load_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_load_format: str,
+    draft_load_format: str | None,
+    expected_is_draft: bool | None,
+):
+    """Applying a draft LoadConfig must not revalidate draft EPLB counts
+    against the target model's expert count."""
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    target_model_config = _write_moe_model_config(tmp_path / "target", num_experts=4)
+    draft_model_config = _write_moe_model_config(tmp_path / "draft", num_experts=6)
+    target_parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(num_redundant_experts=0),
+        distributed_executor_backend="mp",
+    )
+    target_model_config.verify_with_parallel_config(target_parallel_config)
+
+    draft_load_config = (
+        LoadConfig(load_format=draft_load_format)
+        if draft_load_format is not None
+        else None
+    )
+    speculative_config = SpeculativeConfig(
+        method="eagle3",
+        model=draft_model_config.model,
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=target_parallel_config,
+        draft_load_config=draft_load_config,
+    )
+    target_vllm_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=target_parallel_config,
+        load_config=LoadConfig(load_format=target_load_format),
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=speculative_config,
+    )
+
+    used = _capture_draft_config(target_vllm_config)
+
+    assert used.parallel_config.eplb_config.num_redundant_experts == 2
+    assert used.load_config.load_format == (draft_load_format or target_load_format)
+    assert used.load_config.model_loader_extra_config.get("is_draft") is (
+        expected_is_draft
+    )
+    assert target_vllm_config.parallel_config.eplb_config.num_redundant_experts == 0
+    assert target_vllm_config.load_config.load_format == target_load_format
