@@ -616,9 +616,12 @@ def test_num_lookahead_tokens_without_speculation():
 
 
 @pytest.mark.parametrize("max_num_reqs", [4, 2, 1])
-@pytest.mark.parametrize("max_logprobs", [0, 5, -1])
+@pytest.mark.parametrize(
+    "max_logprobs, with_prompt_logprobs",
+    [(0, True), (5, True), (-1, True), (5, False)],
+)
 def test_sizing_warmup_requests_prompt_logprobs_on_its_prefill(
-    max_logprobs, max_num_reqs
+    max_logprobs, with_prompt_logprobs, max_num_reqs
 ):
     """Prompt logprobs materialize full-vocab logits a chunk at a time, which
     no other step reaches. The sizing step requests them on its real prefill,
@@ -647,9 +650,14 @@ def test_sizing_warmup_requests_prompt_logprobs_on_its_prefill(
             steps.append((scheduler_output.total_num_scheduled_tokens, prefill))
         recorder.execute_model(scheduler_output)
 
-    warmup.run_kv_cache_sizing_warmup(runner, execute_model, recorder.sample_tokens)
+    warmup.run_kv_cache_sizing_warmup(
+        runner,
+        execute_model,
+        recorder.sample_tokens,
+        with_prompt_logprobs=with_prompt_logprobs,
+    )
 
-    expected = None if max_logprobs == 0 else max_logprobs
+    expected = max_logprobs if with_prompt_logprobs and max_logprobs else None
     if max_num_reqs == 1:
         assert steps == [(MAX_MODEL_LEN - 1, [expected])]
         return

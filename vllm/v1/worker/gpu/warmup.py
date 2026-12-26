@@ -588,16 +588,19 @@ def run_kv_cache_sizing_warmup(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+    *,
+    with_prompt_logprobs: bool = True,
 ) -> None:
     """Run the steps an extensible KV cache measures its transient reserve on.
     These size rather than compile, so they run without JIT warmup.
+    With a fixed-size KV cache, they only fill torch's cache.
     """
     if model_runner.is_encoder_decoder:
         return
     # Profiling skipped attention; measure it on the largest possible step,
     # split across requests when max_model_len < max_num_batched_tokens.
     max_logprobs = model_runner.model_config.max_logprobs
-    prompt_logprobs = max_logprobs if max_logprobs != 0 else None
+    prompt_logprobs = max_logprobs if with_prompt_logprobs and max_logprobs else None
     max_num_tokens = model_runner.scheduler_config.max_num_batched_tokens
     max_prompt_len = min(max_num_tokens, model_runner.max_model_len)
     # Prompt logprobs are computed for every token of a step that requests

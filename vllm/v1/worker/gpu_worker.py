@@ -1369,6 +1369,21 @@ class Worker(WorkerBase):
                 self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
             del sample_hidden_states
 
+            if not (
+                self.cache_config.enable_extensible_kv_cache
+                or self.vllm_config.is_mm_encoder_only
+            ):
+                # Likewise keep the model's full-budget buffers cached. An
+                # extensible KV cache leaves room for them to grow instead.
+                with preserve_serving_state(self.model_runner):
+                    run_kv_cache_sizing_warmup(
+                        self.model_runner,
+                        self.execute_model,
+                        self.sample_tokens,
+                        # Large, and rarely requested.
+                        with_prompt_logprobs=False,
+                    )
+
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(
