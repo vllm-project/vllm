@@ -372,6 +372,19 @@ def _tpx_tensors(t: dict, tp: int) -> dict:
     return out
 
 
+def guard_block(words: int, device, seconds: float) -> torch.Tensor:
+    """A launch's epoch buffer (`common.guard`): zeros, then the wait deadline
+    (`seconds`) in clock ticks at its deadline words."""
+    from .common import guard
+
+    epoch = torch.zeros(words, dtype=torch.int32, device=device)
+    ticks = guard.deadline_ticks(seconds)
+    lo = ticks & 0xFFFFFFFF
+    epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
+    epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
+    return epoch
+
+
 def tp_agree(ok: bool) -> bool:
     t = torch.tensor([int(ok)], dtype=torch.int32)
     torch.distributed.all_reduce(
@@ -439,13 +452,9 @@ class ErgoMono:
         arm_peer_regions(self.peer)
         torch.accelerator.synchronize()
         torch.distributed.barrier(group=tp.cpu_group)
-        self.epoch = torch.zeros(
-            guard.GUARD_WORDS + BLOCKS, dtype=torch.int32, device=device
+        self.epoch = guard_block(
+            guard.GUARD_WORDS + BLOCKS, device, deadline_s(vllm_config)
         )
-        ticks = guard.deadline_ticks(deadline_s(vllm_config))
-        lo = ticks & 0xFFFFFFFF
-        self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
-        self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
         self.widths = launch_widths(vllm_config, decode_query_len)
         if not self.widths:
             logger.warning(
