@@ -34,7 +34,7 @@ adapter/projection stack.
 import bisect
 import itertools
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from functools import cached_property
 from itertools import islice
 from typing import Annotated, Any, Literal
@@ -85,6 +85,7 @@ from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MultiModalEmbeddings,
     SupportsEagle3,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -137,6 +138,13 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 
 def _text_config(config):
@@ -1083,6 +1091,9 @@ class MuseGlimmerVisionEncoder(nn.Module):
         self.fp8_padded_hidden_size = get_fp8_padded_hidden_size(
             config.num_attention_heads, self.head_dim
         )
+        self.has_sparse_layers = any(
+            layer_type != "full_attention" for layer_type in self.layer_types
+        )
         self.ln_post = nn.LayerNorm(hidden_size)
 
         expected_output = hidden_size * self.merge_size**2
@@ -1231,6 +1242,9 @@ class MuseGlimmerVisionEncoder(nn.Module):
         self,
         seq_lens: Sequence[int],
         device: torch.device,
+        *,
+        pad_to_seqs: int | None = None,
+        max_seqlen_override: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         cu_seqlens_np = np.concatenate(
             [
@@ -1238,6 +1252,13 @@ class MuseGlimmerVisionEncoder(nn.Module):
                 np.asarray(seq_lens, dtype=np.int32).cumsum(dtype=np.int32),
             ]
         )
+        if (
+            pad_to_seqs is not None
+            and (num_seqs := len(cu_seqlens_np) - 1) < pad_to_seqs
+        ):
+            cu_seqlens_np = np.pad(
+                cu_seqlens_np, (0, pad_to_seqs - num_seqs), mode="edge"
+            )
         sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
             self.attn_backend,
             cu_seqlens_np,
@@ -1246,7 +1267,9 @@ class MuseGlimmerVisionEncoder(nn.Module):
         max_seqlen = torch.tensor(
             MMEncoderAttention.compute_max_seqlen(
                 self.attn_backend,
-                cu_seqlens_np,
+                cu_seqlens_np
+                if max_seqlen_override is None
+                else np.array([0, max_seqlen_override], dtype=np.int32),
             ),
             dtype=torch.int32,
         )
@@ -1259,6 +1282,15 @@ class MuseGlimmerVisionEncoder(nn.Module):
             fp8_padded_hidden_size=self.fp8_padded_hidden_size,
         )
         return cu_seqlens, max_seqlen, sequence_lengths
+
+    def _get_max_window_seqs(self, total_patches: int, max_groups: int) -> int:
+        bound = (
+            cdiv(total_patches, self.pos_emb_height * self.pos_emb_width)
+            + cdiv(total_patches, self.merge_size * self.pos_emb_height)
+            + cdiv(total_patches, self.merge_size * self.pos_emb_width)
+            + max_groups
+        )
+        return min(total_patches, bound)
 
     def _pool_video_features(
         self,
@@ -1301,15 +1333,18 @@ class MuseGlimmerVisionEncoder(nn.Module):
             dtype,
         ).view(pixel_values.shape)
 
-    def _forward_chunk(
+    def prepare_encoder_metadata(
         self,
-        pixel_values: torch.Tensor,
         grids: Sequence[tuple[int, int]],
-        pool_factor: int,
-        has_sparse_layers: bool,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
+        *,
+        pool_factor: int = 1,
+        max_batch_size: int | None = None,
+        max_window_seqs: int | None = None,
+        max_seqlen_override: int | None = None,
+        max_seqlen_window_override: int | None = None,
+    ) -> dict[str, torch.Tensor]:
+        device = self.conv1_linear.weight.device
+        dtype = self.conv1_linear.weight.dtype
         global_seq_lens = [
             grid_height * grid_width for grid_height, grid_width in grids
         ]
@@ -1336,7 +1371,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
                     rows + 1,
                     cols + 1,
                     self._get_sparse_permutation(grid_height, grid_width)
-                    if has_sparse_layers
+                    if self.has_sparse_layers
                     else None,
                 )
             height, width, sparse_layout = layouts[grid]
@@ -1348,73 +1383,62 @@ class MuseGlimmerVisionEncoder(nn.Module):
                 sparse_seq_lens.extend(seq_lens)
             offset += grid_height * grid_width
 
-        pixel_values = self._normalize_pixel_values(pixel_values.to(device), dtype)
-        # Per group: one matmul over the whole call is not bit-identical on all GPUs.
-        hidden_states = torch.cat(
-            [
-                self.conv1_linear(patches)
-                for patches in pixel_values.split(global_seq_lens)
-            ]
-        )
         pos_embs = {
             grid: self._get_pos_emb(*grid, device).to(dtype) for grid in layouts
         }
-        hidden_states = self.ln_pre(
-            hidden_states + torch.cat([pos_embs[grid] for grid in grids])
-        )
+        pos_emb = torch.cat([pos_embs[grid] for grid in grids])
         rotary_pos_emb_cos, rotary_pos_emb_sin = self._make_2d_rope(
             async_tensor_h2d(np.concatenate(heights).astype(np.float32), device=device),
             async_tensor_h2d(np.concatenate(widths).astype(np.float32), device=device),
         )
 
-        inverse = None
-        if has_sparse_layers:
+        cu_seqlens, max_seqlen, sequence_lengths = self._get_attention_metadata(
+            global_seq_lens,
+            device,
+            pad_to_seqs=max_batch_size,
+            max_seqlen_override=max_seqlen_override,
+        )
+        metadata: dict[str, torch.Tensor] = {
+            "pos_emb": pos_emb,
+            "cu_seqlens": cu_seqlens,
+            "max_seqlen": max_seqlen,
+        }
+        if sequence_lengths is not None:
+            metadata["sequence_lengths"] = sequence_lengths
+
+        if self.has_sparse_layers:
             window_order = np.concatenate(window_orders)
             permutation = async_tensor_h2d(window_order, device=device)
             inverse_order = np.empty_like(window_order)
             inverse_order[window_order] = np.arange(len(window_order))
             inverse = async_tensor_h2d(inverse_order, device=device)
-            hidden_states = hidden_states[permutation]
             rotary_pos_emb_cos = rotary_pos_emb_cos[permutation]
             rotary_pos_emb_sin = rotary_pos_emb_sin[permutation]
+            (
+                cu_window_seqlens,
+                max_seqlen_window,
+                sequence_lengths_window,
+            ) = self._get_attention_metadata(
+                sparse_seq_lens,
+                device,
+                pad_to_seqs=max_window_seqs,
+                max_seqlen_override=max_seqlen_window_override,
+            )
+            metadata["permutation"] = permutation
+            metadata["inverse"] = inverse
+            metadata["cu_window_seqlens"] = cu_window_seqlens
+            metadata["max_seqlen_window"] = max_seqlen_window
+            if sequence_lengths_window is not None:
+                metadata["sequence_lengths_window"] = sequence_lengths_window
 
-        hidden_states = hidden_states.unsqueeze(0)
-        global_attention_metadata = self._get_attention_metadata(
-            global_seq_lens,
-            device,
+        metadata["rotary_pos_emb_cos"] = rotary_pos_emb_cos
+        metadata["rotary_pos_emb_sin"] = rotary_pos_emb_sin
+
+        post_grids = (
+            [(gh // pool_factor, gw // pool_factor) for gh, gw in grids]
+            if pool_factor > 1
+            else grids
         )
-        sparse_attention_metadata = (
-            self._get_attention_metadata(sparse_seq_lens, device)
-            if sparse_seq_lens
-            else None
-        )
-        for layer_type, block in zip(self.layer_types, self.transformer):
-            attention_metadata = (
-                global_attention_metadata
-                if layer_type == "full_attention"
-                else sparse_attention_metadata
-            )
-            if attention_metadata is None:
-                raise ValueError("MuseGlimmer sparse attention metadata is missing")
-            hidden_states = block(
-                hidden_states,
-                rotary_pos_emb_cos,
-                rotary_pos_emb_sin,
-                *attention_metadata,
-            )
-
-        hidden_states = hidden_states.squeeze(0)
-        if inverse is not None:
-            hidden_states = hidden_states[inverse]
-        hidden_states = self.ln_post(hidden_states)
-
-        if pool_factor > 1:
-            hidden_states, post_grids = self._pool_video_features(
-                hidden_states, grids, pool_factor
-            )
-        else:
-            post_grids = list(grids)
-
         shuffle_cache: dict[tuple[int, int], np.ndarray] = {}
         shuffle_orders: list[np.ndarray] = []
         post_offset = 0
@@ -1425,23 +1449,106 @@ class MuseGlimmerVisionEncoder(nn.Module):
                 shuffle_cache[(grid_height, grid_width)] = order
             shuffle_orders.append(post_offset + order)
             post_offset += grid_height * grid_width
+        metadata["shuffle_order"] = async_tensor_h2d(
+            np.concatenate(shuffle_orders), device=device
+        )
+        return metadata
+
+    def _forward_chunk(
+        self,
+        pixel_values: torch.Tensor,
+        grids: Sequence[tuple[int, int]] | None,
+        pool_factor: int = 1,
+        *,
+        encoder_metadata: Mapping[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        device = self.conv1_linear.weight.device
+        dtype = self.conv1_linear.weight.dtype
+        if encoder_metadata is None:
+            assert grids is not None
+            encoder_metadata = self.prepare_encoder_metadata(
+                grids, pool_factor=pool_factor
+            )
+
+        pixel_values = self._normalize_pixel_values(pixel_values.to(device), dtype)
+        if grids is not None:
+            # Per group: one matmul over all groups is not bit-identical on all GPUs.
+            split_sizes = [
+                grid_height * grid_width for grid_height, grid_width in grids
+            ]
+            hidden_states = torch.cat(
+                [
+                    self.conv1_linear(patches)
+                    for patches in pixel_values.split(split_sizes)
+                ]
+            )
+        else:
+            hidden_states = self.conv1_linear(pixel_values)
+
+        hidden_states = self.ln_pre(hidden_states + encoder_metadata["pos_emb"])
+        if self.has_sparse_layers:
+            hidden_states = hidden_states[encoder_metadata["permutation"]]
+
+        hidden_states = hidden_states.unsqueeze(0)
+        rotary_pos_emb_cos = encoder_metadata["rotary_pos_emb_cos"]
+        rotary_pos_emb_sin = encoder_metadata["rotary_pos_emb_sin"]
+        global_attention_metadata = (
+            encoder_metadata["cu_seqlens"],
+            encoder_metadata["max_seqlen"],
+            encoder_metadata.get("sequence_lengths"),
+        )
+        sparse_attention_metadata = (
+            (
+                encoder_metadata["cu_window_seqlens"],
+                encoder_metadata["max_seqlen_window"],
+                encoder_metadata.get("sequence_lengths_window"),
+            )
+            if self.has_sparse_layers
+            else None
+        )
+        for layer_type, block in zip(self.layer_types, self.transformer):
+            attention_metadata = (
+                global_attention_metadata
+                if layer_type == "full_attention"
+                else sparse_attention_metadata
+            )
+            assert attention_metadata is not None
+            hidden_states = block(
+                hidden_states,
+                rotary_pos_emb_cos,
+                rotary_pos_emb_sin,
+                *attention_metadata,
+            )
+
+        hidden_states = hidden_states.squeeze(0)
+        if self.has_sparse_layers:
+            hidden_states = hidden_states[encoder_metadata["inverse"]]
+        hidden_states = self.ln_post(hidden_states)
+
+        if pool_factor > 1:
+            assert grids is not None
+            hidden_states, _ = self._pool_video_features(
+                hidden_states, grids, pool_factor
+            )
 
         return self._pixel_shuffle_downsample(
             hidden_states,
-            async_tensor_h2d(np.concatenate(shuffle_orders), device=device),
+            encoder_metadata["shuffle_order"],
         )
 
     def forward(
         self,
         pixel_values: torch.Tensor,
-        grid_thw: torch.Tensor,
+        grid_thw: torch.Tensor | None,
         pool_factor: int = 1,
+        *,
+        encoder_metadata: Mapping[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        device = self.conv1_linear.weight.device
-        dtype = self.conv1_linear.weight.dtype
-        has_sparse_layers = any(
-            layer_type != "full_attention" for layer_type in self.layer_types
-        )
+        if encoder_metadata is not None:
+            return self._forward_chunk(
+                pixel_values, None, encoder_metadata=encoder_metadata
+            )
+        assert grid_thw is not None
 
         # Each temporal group of an image or video is encoded independently;
         # chunk long videos along temporal-group boundaries to bound peak VRAM
@@ -1466,9 +1573,6 @@ class MuseGlimmerVisionEncoder(nn.Module):
                         pixel_values[patch_offset : patch_offset + chunk_patches],
                         chunk_grids,
                         pool_factor,
-                        has_sparse_layers,
-                        device,
-                        dtype,
                     )
                 )
                 patch_offset += chunk_patches
@@ -1482,9 +1586,6 @@ class MuseGlimmerVisionEncoder(nn.Module):
                     pixel_values[patch_offset : patch_offset + chunk_patches],
                     chunk_grids,
                     pool_factor,
-                    has_sparse_layers,
-                    device,
-                    dtype,
                 )
             )
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
@@ -1935,7 +2036,12 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
     dummy_inputs=MuseGlimmerDummyInputsBuilder,
 )
 class MuseGlimmerForCausalLM(
-    nn.Module, SupportsLoRA, SupportsMultiModal, SupportsPP, SupportsEagle3
+    nn.Module,
+    SupportsLoRA,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsEagle3,
+    SupportsEncoderCudaGraph,
 ):
     supports_mm_device_do_normalize = True
 
@@ -2123,6 +2229,18 @@ class MuseGlimmerForCausalLM(
             video_grid_thw=kwargs.pop("video_grid_thw", None),
         )
 
+    def _project_vision_features(self, features: torch.Tensor) -> torch.Tensor:
+        assert self.vision_adapter is not None and self.vision_projection is not None
+        features = self.vision_adapter(features)
+        features = self.vision_projection(features)
+        # Weightless RMSNorm via F.rms_norm so eager vision encoding uses
+        # PyTorch's fused kernel instead of unfused native IR under Inductor.
+        return F.rms_norm(
+            features,
+            (features.shape[-1],),
+            eps=self.text_config.rms_norm_eps,
+        )
+
     def _encode_pixel_values(
         self,
         pixel_values: torch.Tensor,
@@ -2136,17 +2254,155 @@ class MuseGlimmerForCausalLM(
         ):
             raise ValueError("This MuseGlimmer checkpoint has no vision tower")
         features = self.vision_encoder(pixel_values, grid_thw, pool_factor=pool_factor)
-        features = self.vision_adapter(features)
-        features = self.vision_projection(features)
-        # Weightless RMSNorm via F.rms_norm so eager vision encoding uses
-        # PyTorch's fused kernel instead of unfused native IR under Inductor.
-        features = F.rms_norm(
-            features,
-            (features.shape[-1],),
-            eps=self.text_config.rms_norm_eps,
-        )
+        features = self._project_vision_features(features)
         merge_length = (self.vision_encoder.merge_size * pool_factor) ** 2
         return features.split((grid_thw.prod(-1) // merge_length).tolist())
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        assert self.vision_encoder is not None
+        attn_backend = self.vision_encoder.attn_backend
+        graph_safe = attn_backend != AttentionBackendEnum.TORCH_SDPA and not any(
+            b.attn.attn._fp8_dynamic_scale for b in self.vision_encoder.transformer
+        )
+        cu_keys = (
+            ("cu_seqlens", "cu_window_seqlens")
+            if self.vision_encoder.has_sparse_layers
+            else ("cu_seqlens",)
+        )
+        buffer_keys = [
+            "pixel_values",
+            "pos_emb",
+            "rotary_pos_emb_cos",
+            "rotary_pos_emb_sin",
+            "cu_seqlens",
+            "max_seqlen",
+            "sequence_lengths",
+            "shuffle_order",
+        ]
+        if self.vision_encoder.has_sparse_layers:
+            buffer_keys.extend(
+                [
+                    "permutation",
+                    "inverse",
+                    "cu_window_seqlens",
+                    "max_seqlen_window",
+                    "sequence_lengths_window",
+                ]
+            )
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if graph_safe else [],
+            buffer_keys=buffer_keys,
+            out_hidden_size=self.text_config.hidden_size,
+            padding_logics=MMEncoderAttention.get_cu_seqlens_padding_logics(
+                attn_backend, *cu_keys
+            ),
+        )
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        assert self.vision_encoder is not None
+        merge_sq = self.vision_encoder.merge_size**2
+        return [
+            EncoderItemSpec(
+                input_size=patches,
+                output_tokens=patches // merge_sq,
+            )
+            for patches in mm_kwargs["image_grid_thw"].prod(-1).tolist()
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        grid_thw = mm_kwargs["image_grid_thw"]
+        pixel_values = mm_kwargs["pixel_values"]
+        cum_patches = [0, *grid_thw.prod(-1).cumsum(0).tolist()]
+        selected_pv = torch.cat(
+            [pixel_values[cum_patches[i] : cum_patches[i + 1]] for i in indices]
+        )
+        return {
+            "pixel_values": selected_pv,
+            "image_grid_thw": grid_thw[indices],
+        }
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        assert self.vision_encoder is not None
+        encoder = self.vision_encoder
+        m = encoder.merge_size
+        grids = [(m, token_budget * m)]
+        total_patches = token_budget * m * m
+        dummy_pixel_values = torch.zeros(
+            total_patches,
+            encoder.conv1_linear.in_features,
+            device=device,
+            dtype=encoder.input_norm.input_dtype or dtype,
+        )
+        max_window_seqs = encoder._get_max_window_seqs(total_patches, max_batch_size)
+        max_window_len = min(
+            total_patches, encoder.pos_emb_height * encoder.pos_emb_width
+        )
+        metadata = encoder.prepare_encoder_metadata(
+            grids,
+            max_batch_size=max_batch_size,
+            max_window_seqs=max_window_seqs,
+            max_seqlen_override=total_patches,
+            max_seqlen_window_override=max_window_len,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values": dummy_pixel_values, **metadata}
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        assert self.vision_encoder is not None
+        grids = [
+            (int(h), int(w))
+            for t, h, w in mm_kwargs["image_grid_thw"].tolist()
+            for _ in range(int(t))
+        ]
+        metadata = self.vision_encoder.prepare_encoder_metadata(grids)
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": mm_kwargs["pixel_values"], **metadata}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        assert self.vision_encoder is not None
+        features = self.vision_encoder(
+            values["pixel_values"], None, encoder_metadata=values
+        )
+        return self._project_vision_features(features)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        assert self.vision_encoder is not None
+        features = self.vision_encoder(
+            mm_kwargs["pixel_values"], mm_kwargs["image_grid_thw"]
+        )
+        return self._project_vision_features(features)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         image_input = self._parse_and_validate_image_input(**kwargs)
