@@ -5,7 +5,7 @@
 The only place in the offloading stack that reasons about parallelism
 (TP/DCP/PCP); everything downstream consumes byte mappings. The canonical
 page of a layer is the full offloaded block without parallelism: all KV
-heads, all block_size * dcp * pcp tokens, in the worker's page encoding.
+heads, all block_size * cp_size tokens, in the worker's page encoding.
 Uncertifiable layers get an opaque fallback mapping (fail closed).
 """
 
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Version of the canonical byte format; bump on any layout change
-CANONICAL_FORMAT_VERSION = 2
+CANONICAL_FORMAT_VERSION = 3
 
 
 def canonical_format_id(kv_cache_layout: str) -> str:
@@ -48,7 +48,7 @@ class _RankContext:
     """Sharding parameters of one worker rank within the offload group."""
 
     tp_size: int
-    dcp_size: int
+    dcp_size: int  # token shards within TP
     pcp_size: int
     interleave: int
     total_kv_heads: int
@@ -416,14 +416,15 @@ def derive_canonical_mappings(
     if parallel_config.world_size != group_size:
         return {}
 
-    def ctx(rank: int) -> _RankContext:
+    def ctx(rank: int, dcp: int) -> _RankContext:
+        # DCP spans the PCP axis first, then ranks within TP.
         return _RankContext(
             tp_size=tp_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
-            pcp_size=pcp_size,
+            dcp_size=max(1, dcp // pcp_size),
+            pcp_size=min(pcp_size, dcp),
             interleave=parallel_config.cp_kv_cache_interleave_size,
             total_kv_heads=vllm_config.model_config.get_total_num_kv_heads(),
-            rank=rank,
+            rank=rank % tp_size if dcp == 1 else rank,
         )
 
     my_rank = parallel_config.rank
@@ -432,13 +433,24 @@ def derive_canonical_mappings(
     mappings: dict[str, CanonicalPageMapping] = {}
     for kv_cache_group in kv_cache_config.kv_cache_groups:
         for layer_name, spec in kv_cache_group.kv_cache_specs.items():
+            dcp = (
+                parallel_config.decode_context_parallel_size if spec.dcp_sharded else 1
+            )
             per_rank: list[CanonicalPageMapping] = []
             for rank in range(group_size):
                 mapping = _layer_mapping(
-                    spec, kv_caches.get(layer_name), num_blocks, ctx(rank)
+                    spec, kv_caches.get(layer_name), num_blocks, ctx(rank, dcp)
                 )
                 if mapping is None:
                     break
+                if dcp == 1 and pcp_size > 1:
+                    # PCP replicas take turns writing the same page.
+                    writers = mapping.num_writers
+                    mapping = replace(
+                        mapping,
+                        num_writers=writers * pcp_size,
+                        writer_index=rank // tp_size * writers + mapping.writer_index,
+                    )
                 per_rank.append(mapping)
             if len(per_rank) != group_size:
                 page = _unpadded_page_size(spec)

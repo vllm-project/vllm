@@ -576,9 +576,12 @@ def _kv_cache_config(groups):
     return config
 
 
-def test_derive_mixed_model_with_dcp():
+@pytest.mark.parametrize(
+    "tp,pcp,dcp,stripe", [(4, 1, 2, 0), (2, 2, 2, 1), (2, 2, 4, 2)]
+)
+def test_derive_mixed_model_with_dcp(tp, pcp, dcp, stripe):
     attn_spec = _full_spec(num_kv_heads=1)
-    mla_spec = _mla_spec()
+    mla_spec = _mla_spec(dcp_sharded=False)
     quant_spec = _full_spec(
         num_kv_heads=1, kv_quant_mode=KVQuantMode.FP8_PER_TOKEN_HEAD
     )
@@ -586,6 +589,7 @@ def test_derive_mixed_model_with_dcp():
         [
             make_kv_cache_group(["attn"], attn_spec),
             make_kv_cache_group(["mla"], mla_spec),
+            make_kv_cache_group(["indexer"], _mla_spec()),
             make_kv_cache_group(["quant"], quant_spec),
         ]
     )
@@ -593,12 +597,18 @@ def test_derive_mixed_model_with_dcp():
         "attn": _split_nhd_cache(attn_spec),
         "quant": _split_nhd_cache(quant_spec),
     }
-    mappings = derive_canonical_mappings(
-        _vllm_config(tp=4, dcp=2, total_kv_heads=2), kv_cache_config, kv_caches
-    )
-    assert set(mappings) == {"attn", "mla", "quant"}
+    config = _vllm_config(tp=tp, pcp=pcp, dcp=dcp)
+    config.parallel_config.rank = 2
+    mappings = derive_canonical_mappings(config, kv_cache_config, kv_caches)
+    assert set(mappings) == {"attn", "mla", "indexer", "quant"}
+    indexer = mappings["indexer"]
+    assert indexer.canonical_page_size_bytes == dcp * indexer.local_page_size_bytes
+    assert indexer.runs[0].canonical_offset == stripe * 64
+    assert indexer.num_writers == 4 // dcp
+    assert mappings["mla"].num_writers == 4
     assert not mappings["attn"].parallelism_agnostic
     assert mappings["attn"].runs
+    assert mappings["mla"].canonical_page_size_bytes == mla_spec.real_page_size_bytes
     # Uncertifiable layers degrade to an opaque page, never disappear
     assert not mappings["quant"].parallelism_agnostic
     assert (
