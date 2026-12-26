@@ -508,8 +508,10 @@ class TokenizeParams:
         return max(len(text) - max_input_chars, 0)
 
     def _text_lowercase(self, tokenizer: TokenizerLike | None, text: str) -> str:
-        """Apply lowercase to prompt text if necessary."""
-        return text.lower() if self.do_lower_case else text
+        """Apply lowercase to prompt text, unless the tokenizer does it itself."""
+        if not self.do_lower_case or getattr(tokenizer, "do_lower_case", False):
+            return text
+        return text.lower()
 
     def _validate_text(self, tokenizer: TokenizerLike | None, text: str) -> str:
         """Apply all validators to prompt text."""
