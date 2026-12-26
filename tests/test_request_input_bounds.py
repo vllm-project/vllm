@@ -538,11 +538,13 @@ def test_encode_messages_scans_last_user_once_per_conversation(
 
 
 @pytest.mark.parametrize(
-    "encoding_module",
-    ENCODING_MODULES,
+    ("encoding_module", "expect_trailing_generation_prompt"),
+    [(deepseek_v32_encoding, True), (deepseek_v4_encoding, False)],
     ids=["deepseek_v32", "deepseek_v4"],
 )
-def test_encode_messages_preserves_small_chat_prompt(encoding_module):
+def test_encode_messages_preserves_small_chat_prompt(
+    encoding_module, expect_trailing_generation_prompt
+):
     prompt = encoding_module.encode_messages(
         [
             {"role": "user", "content": "Hello"},
@@ -552,10 +554,17 @@ def test_encode_messages_preserves_small_chat_prompt(encoding_module):
         thinking_mode="chat",
     )
 
-    assert prompt == (
+    expected = (
         "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>"
         "Hi<｜end▁of▁sentence｜>Again<｜end▁of▁sentence｜>"
     )
+    # deepseek_v32 honors add_generation_prompt's default of True by opening a
+    # fresh assistant turn after a completed assistant message (#64493);
+    # deepseek_v4 doesn't implement this yet (tracked in #46257).
+    if expect_trailing_generation_prompt:
+        expected += "<｜Assistant｜></think>"
+
+    assert prompt == expected
 
 
 @pytest.mark.parametrize(
