@@ -29,7 +29,7 @@ from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
 from functools import cached_property, partial
 from itertools import chain
-from typing import Annotated, Any, ClassVar, Literal, TypeAlias, cast
+from typing import Annotated, Any, Literal, TypeAlias, cast
 
 import numpy as np
 import torch
@@ -58,7 +58,6 @@ from vllm.model_executor.layers.resampler import (
 from vllm.model_executor.models.llama import LlamaForCausalLM
 from vllm.model_executor.models.minicpm import MiniCPMForCausalLM
 from vllm.model_executor.models.module_mapping import MultiModelKeys
-from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
 from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -116,7 +115,13 @@ from .interfaces import (
     SupportsMultiModal,
     SupportsPP,
 )
-from .utils import AutoWeightsLoader, WeightsMapper, flatten_bn, maybe_prefix
+from .utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    flatten_bn,
+    init_vllm_registered_model,
+    maybe_prefix,
+)
 
 # For profile run
 _MAX_FRAMES_PER_VIDEO = 16
@@ -713,6 +718,10 @@ class MiniCPMVProcessingInfo(BaseProcessingInfo):
         version = self.get_model_version()
 
         if version == (2, 0) or version == (2, 5):
+            if max_slice_nums is not None:
+                image_processor = self.get_image_processor(
+                    max_slice_nums=max_slice_nums
+                )
             return image_processor.get_slice_image_placeholder(image_size)
 
         return image_processor.get_slice_image_placeholder(
@@ -786,7 +795,9 @@ class MiniCPMVProcessingInfo(BaseProcessingInfo):
         seq_len: int,
         mm_counts: Mapping[str, int],
     ) -> int:
-        num_frames = self.get_num_frames_with_most_features(seq_len, mm_counts)
+        num_frames = self.get_num_frames_with_most_features(
+            seq_len, mm_counts.get("video", 0)
+        )
         num_video_tokens_total = self.get_max_video_frame_tokens() * num_frames
         return num_video_tokens_total
 
@@ -798,6 +809,16 @@ class MiniCPMVProcessingInfo(BaseProcessingInfo):
         max_slice_num = self.get_video_max_slice_num()
         return ImageSize(width=image_size, height=image_size * max_slice_num)
 
+    def get_video_size_and_frames_with_most_features(
+        self,
+        seq_len: int,
+        mm_counts: Mapping[str, int],
+    ) -> tuple[ImageSize, int]:
+        return (
+            self.get_video_frame_size_with_most_features(),
+            self.get_num_frames_with_most_features(seq_len, mm_counts.get("video", 0)),
+        )
+
     def get_max_video_frames(self, max_tokens: int) -> int:
         num_frame_tokens = self.get_max_video_frame_tokens()
         num_frames = max_tokens // num_frame_tokens
@@ -806,15 +827,11 @@ class MiniCPMVProcessingInfo(BaseProcessingInfo):
     def get_num_frames_with_most_features(
         self,
         seq_len: int,
-        mm_counts: Mapping[str, int],
+        num_videos: int,
     ) -> int:
-        max_images = mm_counts.get("image", 0)
-        max_videos = mm_counts.get("video", 0)
-
-        max_image_tokens = self.get_max_image_tokens() * max_images
-        max_total_frames = self.get_max_video_frames(seq_len - max_image_tokens)
+        max_total_frames = self.get_max_video_frames(seq_len)
         max_frames_per_video = min(
-            max_total_frames // max(max_videos, 1), _MAX_FRAMES_PER_VIDEO
+            max_total_frames // max(num_videos, 1), _MAX_FRAMES_PER_VIDEO
         )
 
         return max(max_frames_per_video, 1)
@@ -852,9 +869,8 @@ class MiniCPMVDummyInputsBuilder(BaseDummyInputsBuilder[_I]):
         num_videos = mm_counts.get("video", 0)
 
         image_width, image_height = self.info.get_image_size_with_most_features()
-        video_width, video_height = self.info.get_video_frame_size_with_most_features()
-        num_video_frames = self.info.get_num_frames_with_most_features(
-            seq_len, mm_counts
+        (video_width, video_height), num_video_frames = (
+            self.info.get_video_size_and_frames_with_most_features(seq_len, mm_counts)
         )
 
         video_overrides = mm_options.get("video")
@@ -867,7 +883,11 @@ class MiniCPMVDummyInputsBuilder(BaseDummyInputsBuilder[_I]):
                 num_video_frames = min(num_video_frames, video_overrides.num_frames)
             if video_overrides.width or video_overrides.height:
                 video_frame_overrides = ImageDummyOptions(
-                    count=video_overrides.count,
+                    count=(
+                        video_overrides.count
+                        if video_overrides.count is not None
+                        else 999
+                    ),
                     width=video_overrides.width,
                     height=video_overrides.height,
                 )
@@ -892,10 +912,17 @@ class MiniCPMVDummyInputsBuilder(BaseDummyInputsBuilder[_I]):
 
 
 class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
-    def get_image_prompt_texts(self, image_size: ImageSize, image_idx: int = 0) -> str:
+    def get_image_prompt_texts(
+        self,
+        image_size: ImageSize,
+        image_idx: int = 0,
+        *,
+        max_slice_nums: int | None = None,
+    ) -> str:
         return self.info.get_slice_image_placeholder(
             image_size,
             image_idx=image_idx,
+            max_slice_nums=max_slice_nums,
         )
 
     def get_video_prompt_texts(self, image_size: ImageSize, num_frames: int) -> str:
@@ -989,9 +1016,7 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
 
         # If the target does not consist of special tokens, it may be
         # tokenized differently inside the prompt, so fall back to
-        # performing the updates on the decoded text, then encoding the
-        # result back. The segments are encoded separately to avoid BPE
-        # merges across segment boundaries.
+        # performing the updates on the decoded text.
         if not all(
             all(update_idx is not None for update_idx in update_idxs)
             for update_idxs in match_result.values()
@@ -999,7 +1024,6 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
             new_token_ids, match_result = self._apply_prompt_updates_via_text(
                 token_ids,
                 mm_prompt_updates,
-                encode_segments_separately=True,
             )
 
         matched_updates = defaultdict[str, list[Sequence[ResolvedPromptUpdate]]](list)
@@ -1116,7 +1140,13 @@ class MiniCPMVMultiModalProcessor(BaseMultiModalProcessor[_I]):
             return PromptUpdateDetails.select_token_ids(
                 cached_encode(
                     tokenizer,
-                    self.get_image_prompt_texts(image_size, item_idx),
+                    self.get_image_prompt_texts(
+                        image_size,
+                        item_idx,
+                        max_slice_nums=self.info.get_image_processor(
+                            **hf_processor_mm_kwargs
+                        ).max_slice_nums,
+                    ),
                     add_special_tokens=False,
                 ),
                 unk_token_ids,
@@ -1483,7 +1513,7 @@ def _mcpmv_normalize_tgt_sizes(
     tgt_sizes: torch.Tensor | list[torch.Tensor],
     slice_counts: list[int],
 ) -> torch.Tensor:
-    """Normalize tgt_sizes to shape ``(total_slices, 2)``."""
+    """Normalize tgt_sizes to shape `(total_slices, 2)`."""
     if isinstance(tgt_sizes, list):
         if not tgt_sizes:
             tgt_sizes = torch.zeros((0, 2), dtype=torch.long)
@@ -1516,7 +1546,7 @@ def _mcpmv_pack_flat_pixels(
     patch_size: int,
     tgt_sizes: torch.Tensor,
 ) -> torch.Tensor:
-    """Pack slice tensors into a fixed ``(max_num_slices, 3*H*W)`` buffer."""
+    """Pack slice tensors into a fixed `(max_num_slices, 3*H*W)` buffer."""
     import torch.nn.functional as F
 
     flat_dim = 3 * pixel_height * pixel_width
@@ -1561,8 +1591,6 @@ def _mcpmv_pack_flat_pixels(
 class _MiniCPMVEncoderCudaGraphMixin(MiniCPMVBaseModel, SupportsEncoderCudaGraph):
     """SupportsEncoderCudaGraph for MiniCPM-V Idefics2 + resampler (not 2.0)."""
 
-    supports_encoder_cudagraph: ClassVar[Literal[True]] = True
-
     def _mcpmv_slice_pixel_size(self) -> tuple[int, int]:
         image_size = int(self.vpm.embeddings.image_size)
         return image_size, image_size
@@ -1579,7 +1607,7 @@ class _MiniCPMVEncoderCudaGraphMixin(MiniCPMVBaseModel, SupportsEncoderCudaGraph
         return th * tw
 
     def _mcpmv_patch_grid_keys(self) -> tuple[tuple[int, int], ...]:
-        """Ordered patch-grid keys ``(nb_h, nb_w)`` for the capture axis."""
+        """Ordered patch-grid keys `(nb_h, nb_w)` for the capture axis."""
         max_side = int(self.vpm.embeddings.image_size) // int(
             self.vpm.embeddings.patch_size
         )
@@ -1662,9 +1690,7 @@ class _MiniCPMVEncoderCudaGraphMixin(MiniCPMVBaseModel, SupportsEncoderCudaGraph
         return int(
             info.get_num_frames_with_most_features(
                 seq_len=self.vllm_config.model_config.max_model_len,
-                mm_counts={
-                    "video": self.multimodal_config.get_limit_per_prompt("video")
-                },
+                num_videos=self.multimodal_config.get_limit_per_prompt("video"),
             )
         )
 
@@ -1911,8 +1937,8 @@ class _MiniCPMVEncoderCudaGraphMixin(MiniCPMVBaseModel, SupportsEncoderCudaGraph
         mm_kwargs: dict[str, Any],
         path: str = "default",
     ) -> torch.Tensor:
-        """Eager encoder path; returns ``(total_tokens, embed_dim)`` like
-        ``encoder_cudagraph_forward``.
+        """Eager encoder path; returns `(total_tokens, embed_dim)` like
+        `encoder_cudagraph_forward`.
         """
         mm_kwargs_no_flat = {
             k: v
@@ -2119,6 +2145,7 @@ class MiniCPMV2_5(_MiniCPMVEncoderCudaGraphMixin, SupportsLoRA):
             all_pixel_values,
             patch_attention_mask=patch_attn_mask.unsqueeze(1),
             tgt_sizes=None,
+            use_varlen=True,
         )
 
         return self.resampler(vision_embedding, tgt_sizes)
@@ -2150,7 +2177,9 @@ class MiniCPMV2_6(_MiniCPMVEncoderCudaGraphMixin, SupportsLoRA):
         vllm_config: VllmConfig,
         prefix: str = "",
     ) -> nn.Module:
-        return Qwen2ForCausalLM(vllm_config=vllm_config, prefix=prefix)
+        return init_vllm_registered_model(
+            vllm_config, prefix=prefix, architectures=["Qwen2ForCausalLM"]
+        )
 
     def init_vision_module(
         self,
@@ -2217,6 +2246,7 @@ class MiniCPMV2_6(_MiniCPMVEncoderCudaGraphMixin, SupportsLoRA):
             all_pixel_values,
             patch_attention_mask=patch_attn_mask.unsqueeze(1),
             tgt_sizes=tgt_sizes,
+            use_varlen=True,
         )
 
         return self.resampler(vision_embedding, tgt_sizes)
@@ -2316,6 +2346,7 @@ class MiniCPMV4_0(_MiniCPMVEncoderCudaGraphMixin, SupportsLoRA):
             all_pixel_values,
             patch_attention_mask=patch_attn_mask.unsqueeze(1),
             tgt_sizes=tgt_sizes,
+            use_varlen=True,
         )
 
         return self.resampler(vision_embedding, tgt_sizes)
@@ -2420,6 +2451,7 @@ class MiniCPMV4_5(MiniCPMVBaseModel, SupportsLoRA):
             all_pixel_values,
             patch_attention_mask=patch_attn_mask.unsqueeze(1),
             tgt_sizes=tgt_sizes,
+            use_varlen=True,
         )
 
         return self.resampler(vision_embedding, tgt_sizes, all_temporal_ids)

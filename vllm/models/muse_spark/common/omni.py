@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MuseSpark1x Omni: NaViT vision and waveform audio on the MuseSpark1x stack."""
+"""Muse Spark Omni: NaViT vision and waveform audio on the Muse Spark stack."""
 
 import itertools
 import math
@@ -18,7 +18,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 from vllm.model_executor.models.module_mapping import MultiModelKeys
@@ -34,16 +33,13 @@ from vllm.model_executor.models.vision import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 from .audio import AutoEncoder
-from .layers import MuseSpark1xRMSNorm
+from .layers import MuseSparkRMSNorm
 from .processor import (
-    MuseSpark1xOmniDummyInputsBuilder,
-    MuseSpark1xOmniMultiModalProcessor,
-    MuseSpark1xOmniProcessingInfo,
+    MuseSparkOmniDummyInputsBuilder,
+    MuseSparkOmniMultiModalProcessor,
+    MuseSparkOmniProcessingInfo,
 )
 from .vision import NaViT, get_navit_patch_count, get_navit_video_patch_count
-
-logger = init_logger(__name__)
-
 
 OMNI_WEIGHTS_MAPPER = WeightsMapper(
     orig_to_new_regex={
@@ -139,16 +135,16 @@ OMNI_WEIGHTS_MAPPER = WeightsMapper(
 def register_omni_processor(cls: type) -> type:
     """Register the Omni multimodal processor for a vendor's Omni class."""
     return MULTIMODAL_REGISTRY.register_processor(
-        MuseSpark1xOmniMultiModalProcessor,
-        info=MuseSpark1xOmniProcessingInfo,
-        dummy_inputs=MuseSpark1xOmniDummyInputsBuilder,
+        MuseSparkOmniMultiModalProcessor,
+        info=MuseSparkOmniProcessingInfo,
+        dummy_inputs=MuseSparkOmniDummyInputsBuilder,
     )(cls)
 
 
-class MuseSpark1xOmniMixin:
+class MuseSparkOmniMixin:
     """The Omni towers, their embedding merge and their weight mapping.
 
-    Not a ``Protocol``: it precedes the text stack in the bases so ``__init__``
+    Not a `Protocol`: it precedes the text stack in the bases so `__init__`
     runs after the stack is built, and a Protocol would swallow that chain.
     """
 
@@ -164,6 +160,7 @@ class MuseSpark1xOmniMixin:
             modalities: set[str] | str,
             *,
             targets: type[nn.Module] | tuple[type[nn.Module], ...] | None = None,
+            auto_offload: bool = True,
         ): ...
 
     @classmethod
@@ -204,31 +201,25 @@ class MuseSpark1xOmniMixin:
                     quant_config=None,
                     prefix=maybe_prefix(prefix, "vision_projection"),
                 )
-                self.perception_emb_norm = MuseSpark1xRMSNorm(
+                self.perception_emb_norm = MuseSparkRMSNorm(
                     llm_hidden_size, eps=1e-5, has_weight=False
                 )
 
-            with self._mark_tower_model(vllm_config, "audio"):
-                with set_model_tag("AutoEncoder", is_encoder=True):
-                    self.audio_encoder = AutoEncoder(
-                        latent_channels=audio_config.out_hidden_size,
-                        patch_size=math.prod(audio_config.patch_sizes),
-                        patchify_sizes=tuple(audio_config.patch_sizes),
-                        d_models=tuple(audio_config.hidden_sizes),
-                        n_layers=tuple(audio_config.depths),
-                        kernel_size=audio_config.conv_kernel_size,
-                        mlp_ratio=audio_config.mlp_ratio,
-                        norm_eps=audio_config.rms_norm_eps,
-                        prefix=maybe_prefix(prefix, "audio_encoder"),
-                    )
-                if vllm_config.compilation_config.compile_mm_encoder:
-                    self.audio_encoder._encode_prefill = (  # type: ignore[method-assign]
-                        torch.compile(
-                            self.audio_encoder._encode_prefill,
-                            fullgraph=True,
-                            dynamic=True,
-                        )
-                    )
+            with (
+                self._mark_tower_model(vllm_config, "audio"),
+                set_model_tag("AutoEncoder", is_encoder=True),
+            ):
+                self.audio_encoder = AutoEncoder(
+                    latent_channels=audio_config.out_hidden_size,
+                    patch_size=math.prod(audio_config.patch_sizes),
+                    patchify_sizes=tuple(audio_config.patch_sizes),
+                    d_models=tuple(audio_config.hidden_sizes),
+                    n_layers=tuple(audio_config.depths),
+                    kernel_size=audio_config.conv_kernel_size,
+                    mlp_ratio=audio_config.mlp_ratio,
+                    norm_eps=audio_config.rms_norm_eps,
+                    prefix=maybe_prefix(prefix, "audio_encoder"),
+                )
 
         self._patch_height = vision_config.patch_size
         self._patch_width = vision_config.patch_size
@@ -238,6 +229,8 @@ class MuseSpark1xOmniMixin:
         self._use_vision_dp = is_vit_use_data_parallel()
         self._adapter_output_dim = adapter_output_dim
 
+        # FlashInfer's cute-dsl GEMM passes operands over DLPack, which refuses
+        # grad-carrying tensors such as the towers' biases.
         cast(nn.Module, self).requires_grad_(False)
 
     def get_language_model(self) -> torch.nn.Module:
@@ -547,4 +540,4 @@ class MuseSpark1xOmniMixin:
         )
 
 
-__all__ = ["OMNI_WEIGHTS_MAPPER", "MuseSpark1xOmniMixin", "register_omni_processor"]
+__all__ = ["OMNI_WEIGHTS_MAPPER", "MuseSparkOmniMixin", "register_omni_processor"]

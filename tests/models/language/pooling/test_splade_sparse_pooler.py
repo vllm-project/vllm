@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -15,6 +15,8 @@ from vllm.model_executor.models.bert import (
 from vllm.pooling_params import PoolingParams
 from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
+from vllm.v1.token_buffer import TokenBuffer
+from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
@@ -130,7 +132,8 @@ def test_pooling_runner_gathers_required_token_ids() -> None:
     torch.testing.assert_close(metadata.prompt_token_ids_cpu, expected)
 
 
-def test_pooling_runner_stores_only_required_token_ids() -> None:
+@pytest.mark.parametrize("token_ids_type", [list, TokenBuffer])
+def test_pooling_runner_stores_only_required_token_ids(token_ids_type) -> None:
     runner = PoolingRunner.__new__(PoolingRunner)
     runner.model = MagicMock()
     runner.supported_tasks = frozenset({"embed"})
@@ -144,11 +147,13 @@ def test_pooling_runner_stores_only_required_token_ids() -> None:
         "req-2",
         2,
         PoolingParams(task="embed", requires_token_ids=True),
-        [101, 11, 102],
+        token_ids_type([101, 11, 102]),
     )
 
     assert 1 not in runner.prompt_token_ids
-    torch.testing.assert_close(runner.prompt_token_ids[2], torch.tensor([101, 11, 102]))
+    stored = runner.prompt_token_ids[2]
+    assert stored.dtype == torch.int64
+    torch.testing.assert_close(stored, torch.tensor([101, 11, 102]))
 
 
 def test_pooling_runner_releases_aborted_late_interaction_doc() -> None:
@@ -175,6 +180,7 @@ def test_encoder_cache_reset_clears_late_interaction_state() -> None:
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.encoder_cache = MagicMock()
     runner.pooling_runner = MagicMock()
+    runner.ec_connector = NO_OP_EC_CONNECTOR
 
     runner.reset_mm_cache()
 
@@ -189,17 +195,27 @@ def test_encoder_cache_reset_clears_late_interaction_state() -> None:
 
 def test_pooling_runner_rejects_unsupported_selected_task() -> None:
     model = MagicMock()
-    model.pooler.get_supported_tasks.return_value = {"embed", "plugin"}
+    model.pooler.get_supported_tasks.return_value = {"embed", "unsupported_task"}
+    vllm_config = MagicMock()
+    vllm_config.scheduler_config.max_num_seqs = 2
+    vllm_config.model_config.attn_type = "encoder_only"
+    vllm_config.model_config.get_pooling_task.return_value = "unsupported_task"
+
+    with pytest.raises(ValueError, match="selects 'unsupported_task'"):
+        PoolingRunner(model, vllm_config)
+
+
+def test_pooling_runner_supports_plugin_task() -> None:
+    model = MagicMock()
+    model.pooler.get_supported_tasks.return_value = {"plugin"}
     vllm_config = MagicMock()
     vllm_config.scheduler_config.max_num_seqs = 2
     vllm_config.model_config.attn_type = "encoder_only"
     vllm_config.model_config.get_pooling_task.return_value = "plugin"
 
-    with (
-        patch.object(PoolingRunner, "get_supported_tasks", return_value=["embed"]),
-        pytest.raises(ValueError, match="selects 'plugin'"),
-    ):
-        PoolingRunner(model, vllm_config)
+    runner = PoolingRunner(model, vllm_config)
+
+    assert runner.supported_tasks == {"plugin"}
 
 
 def test_pooling_runner_supports_encoder_token_classification() -> None:

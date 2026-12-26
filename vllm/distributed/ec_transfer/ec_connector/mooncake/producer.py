@@ -54,7 +54,7 @@ class ProducerPushState(Enum):
     FAILED = auto()
 
 
-@dataclass
+@dataclass(slots=True)
 class ProducerPushRecord:
     """Collect all asynchronous state for one Producer push."""
 
@@ -173,7 +173,7 @@ class ProducerPushManager:
     ) -> bool:
         pending_event = False
         with self._lock:
-            grouped: dict[str, list[ProducerPushRecord]] = {}
+            grouped: dict[tuple[str, bool], list[ProducerPushRecord]] = {}
             for transfer_id in list(self._active_ids):
                 record = self._records[transfer_id]
                 if (
@@ -189,7 +189,9 @@ class ProducerPushManager:
                         elif not record.source_event.query():
                             pending_event = True
                             continue
-                    grouped.setdefault(record.spec.consumer_zmq, []).append(record)
+                    failed = record.reservation_future.exception() is not None
+                    key = (record.spec.consumer_zmq, failed)
+                    grouped.setdefault(key, []).append(record)
             batches = list(grouped.values())
             for records in batches:
                 future = executor.submit(run_batch, records)

@@ -5,8 +5,11 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use vllm_llm::{RequestTimestamps, TokenUsage};
-use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs};
+use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
+use vllm_engine_core_client::protocol::tensor::WireNdArray;
+use vllm_llm::{PromptCacheUsage, RequestTimestamps, TokenUsage, WeightVersionSpan};
+pub use vllm_parser::unified::Phase;
+use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs};
 
 use crate::FinishReason;
 
@@ -21,8 +24,9 @@ pub struct AssistantToolCall {
 /// Semantic kind of one assistant output block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssistantBlockKind {
-    /// Visible final-answer text.
-    Text,
+    /// Visible text, with the phase of its message when the model's format
+    /// names it.
+    Text { phase: Option<Phase> },
     /// Extracted reasoning content.
     Reasoning,
     /// One finalized tool call.
@@ -32,8 +36,13 @@ pub enum AssistantBlockKind {
 /// One structured assistant output block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssistantContentBlock {
-    /// Visible final-answer text.
-    Text { text: String },
+    /// Visible text, with the phase of its message when the model's format
+    /// names it.
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<Phase>,
+    },
     /// Extracted reasoning content.
     Reasoning { text: String },
     /// One finalized tool call.
@@ -44,7 +53,7 @@ impl AssistantContentBlock {
     /// Return the semantic kind of this block.
     pub fn kind(&self) -> AssistantBlockKind {
         match self {
-            Self::Text { .. } => AssistantBlockKind::Text,
+            Self::Text { phase, .. } => AssistantBlockKind::Text { phase: *phase },
             Self::Reasoning { .. } => AssistantBlockKind::Reasoning,
             Self::ToolCall(..) => AssistantBlockKind::ToolCall,
         }
@@ -62,7 +71,7 @@ impl AssistantContentBlock {
     /// fields and tool call arguments, or `None` if the resulting text would be empty.
     pub fn trim(mut self) -> Option<Self> {
         match &mut self {
-            Self::Text { text } | Self::Reasoning { text } => {
+            Self::Text { text, .. } | Self::Reasoning { text } => {
                 let trimmed_text = text.trim();
                 if trimmed_text.is_empty() {
                     return None;
@@ -80,11 +89,11 @@ impl AssistantContentBlock {
 
 #[easy_ext::ext(AssistantMessageExt)]
 impl [AssistantContentBlock] {
-    /// Concatenate all visible final-answer text blocks.
+    /// Concatenate all visible text blocks.
     pub fn text(&self) -> String {
         self.iter()
             .filter_map(|block| match block {
-                AssistantContentBlock::Text { text } => Some(text.as_str()),
+                AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect()
@@ -190,6 +199,8 @@ pub enum ChatEvent {
     Start {
         /// The actual prompt token IDs for this request.
         prompt_token_ids: Arc<[u32]>,
+        /// Cache accounting from the first engine output.
+        prompt_cache_usage: PromptCacheUsage,
         /// Once-only prompt logprobs metadata, when requested.
         prompt_logprobs: Option<DecodedPromptLogprobs>,
     },
@@ -203,10 +214,18 @@ pub enum ChatEvent {
         index: usize,
         kind: AssistantBlockKind,
         delta: String,
-        /// Number of generated tokens attributed to this delta, when available.
-        token_count: Option<usize>,
+        /// Number of generated tokens attributed to this delta. Text without
+        /// attributions counts 0, such as a separator a parser inserts or
+        /// replayed text.
+        token_count: usize,
+        /// Sampled logprobs of the tokens whose text this delta first shows,
+        /// in generation order, when the request sets
+        /// [`ChatRequest::attach_logprobs_to_blocks`](crate::ChatRequest::attach_logprobs_to_blocks).
+        logprobs: Vec<DecodedPositionLogprobs>,
     },
     /// Per-decoded-update sample metadata: logprobs and/or output token IDs.
+    /// Follows the content and tool-call deltas of its update, including
+    /// output a parser releases when the last update finishes the stream.
     LogprobsDelta {
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,
@@ -237,13 +256,20 @@ pub enum ChatEvent {
         usage: ChatTokenUsage,
         /// Engine lifecycle times used by frontend response metrics.
         timestamps: RequestTimestamps,
+        /// First engine output batch that produced non-empty parsed text.
+        first_content_token_ts: Option<f64>,
+        /// Per-request speculative-decoding statistics emitted by the engine.
+        spec_decode_metrics: Option<Box<RequestSpecDecodeMetrics>>,
         finish_reason: FinishReason,
         /// Connector-specific KV transfer parameters for disaggregated serving.
-        /// Boxed, like `ec_transfer_params`, to keep the per-token variants of
-        /// this enum small.
         kv_transfer_params: Option<Box<serde_json::Value>>,
         /// Connector-specific encoder cache transfer parameters for
         /// disaggregated serving.
         ec_transfer_params: Option<Box<serde_json::Value>>,
+        /// Weight-version spans over all generated token positions.
+        weight_versions: Option<Vec<WeightVersionSpan>>,
+        /// Routed-expert rows for the whole request, when the engine returned
+        /// any.
+        routed_experts: Option<Box<WireNdArray>>,
     },
 }

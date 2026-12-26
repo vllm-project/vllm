@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! MuseSpark1x Omni vision preprocessing for the NaViT encoder.
+//! Muse Spark Omni vision preprocessing for the NaViT encoder.
 //!
 //! Ports the native preprocessing from vLLM's
 //! `models/muse_spark/common/processor.py`:
@@ -13,8 +13,8 @@
 //! - Videos sample frames following the model contract (fps-based count,
 //!   `num_frames_per_video` cap, frame-factor alignment, then temporal
 //!   downsample alignment with last-frame padding), share one resize grid
-//!   across all frames, and carry per-clip timestamps/positions for the
-//!   placeholder expansion in [`super::MuseSparkSpec`].
+//!   across all frames, and carry per-clip counts for the placeholder
+//!   expansion in [`super::MuseSparkSpec`].
 //!
 //! Because resized images/videos are variable-shape, the normalized fp32
 //! pixels are emitted as one flat `[sum(3 * H' * W')]` buffer; per-item
@@ -29,6 +29,7 @@ use llm_multimodal::{
 };
 
 use super::transform::resize_lanczos_pil_rgb;
+use crate::multimodal::models::PreProcessorConfigExt;
 
 /// 80ms @ 24kHz per latent token (mirrors vLLM `WAVEFORM_PER_TOKEN`).
 pub(crate) const WAVEFORM_PER_TOKEN: usize = 1920;
@@ -71,7 +72,6 @@ pub struct MuseSparkVisionParams {
     pub image_std: [f64; 3],
     pub video_downsample_factor: usize,
     pub num_frames_per_video: usize,
-    pub sampling_fps: Option<f64>,
     pub frame_factor: Option<usize>,
     pub max_num_tokens_per_frame: usize,
 }
@@ -91,7 +91,6 @@ impl Default for MuseSparkVisionParams {
             image_std: MUSE_SPARK_IMAGE_STD,
             video_downsample_factor: DEFAULT_VIDEO_DOWNSAMPLE_FACTOR,
             num_frames_per_video: DEFAULT_NUM_FRAMES_PER_VIDEO,
-            sampling_fps: Some(DEFAULT_SAMPLING_FPS),
             frame_factor: Some(DEFAULT_FRAME_FACTOR),
             max_num_tokens_per_frame: DEFAULT_MAX_NUM_TOKENS_PER_FRAME,
         }
@@ -135,9 +134,6 @@ impl MuseSparkVisionParams {
         }
         if let Some(value) = config.get_extra::<usize>("num_frames") {
             params.num_frames_per_video = value;
-        }
-        if let Some(value) = config.get_extra::<f64>("fps") {
-            params.sampling_fps = Some(value);
         }
         if let Some(value) = config.get_extra::<usize>("max_video_frame_tokens") {
             params.max_num_tokens_per_frame = value;
@@ -185,21 +181,13 @@ fn least_distortion_fit(
     min_num_tokens: usize,
     max_num_tokens: usize,
 ) -> Option<(usize, usize)> {
-    let mut candidates: Vec<(i64, i64)> = Vec::with_capacity(4);
-    for nph in [i_nph.floor() as i64, i_nph.ceil() as i64] {
-        for npw in [i_npw.floor() as i64, i_npw.ceil() as i64] {
-            if !candidates.contains(&(nph, npw)) {
-                candidates.push((nph, npw));
-            }
-        }
-    }
-    candidates.sort_unstable();
-    // Deviation from the reference: on exact distortion ties the Python
-    // implementation picks the first element in CPython *set iteration order*,
-    // which is hash-dependent and not stable across interpreter versions.
-    // We deterministically pick the smallest (nph, npw) in sorted order; tied
-    // candidates distort the aspect ratio identically, so this only changes
-    // the token count within the budget (e.g. 3x3 vs 4x4 for a 100x100 image).
+    // Distortion ties go to the first candidate in the reference's
+    // `list(set(itertools.product(...)))` order.
+    let candidates = cpython_set_order(
+        [i_nph.floor() as i64, i_nph.ceil() as i64]
+            .into_iter()
+            .flat_map(|nph| [(nph, i_npw.floor() as i64), (nph, i_npw.ceil() as i64)]),
+    );
     candidates
         .into_iter()
         .filter(|&(nph, npw)| {
@@ -217,6 +205,47 @@ fn least_distortion_fit(
                 .partial_cmp(&distortion(nph_b, npw_b))
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
+}
+
+/// Iteration order of a CPython `set` built from `items` in order.
+///
+/// At most four distinct items fit the fresh 8-slot table without a resize,
+/// so only the hash and the open-addressing probe decide the order. CPython
+/// probes linearly only while `i + LINEAR_PROBES (9) <= mask`, which never
+/// holds in that table, so every collision takes the perturbed jump.
+fn cpython_set_order(items: impl IntoIterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
+    const MASK: usize = 7;
+    let mut table = [None; MASK + 1];
+    for item in items {
+        if table.contains(&Some(item)) {
+            continue;
+        }
+        let mut perturb = cpython_pair_hash(item);
+        let mut i = perturb as usize & MASK;
+        while table[i].is_some() {
+            perturb >>= 5;
+            i = (i * 5 + 1 + perturb as usize) & MASK;
+        }
+        table[i] = Some(item);
+    }
+    table.into_iter().flatten().collect()
+}
+
+/// CPython's `hash((a, b))` on 64-bit builds for small non-negative ints,
+/// whose own hash is their value.
+fn cpython_pair_hash((a, b): (i64, i64)) -> u64 {
+    const P1: u64 = 11400714785074694791;
+    const P2: u64 = 14029467366897019727;
+    const P5: u64 = 2870177450012600261;
+    let acc = [a, b].into_iter().fold(P5, |acc, lane| {
+        acc.wrapping_add((lane as u64).wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1)
+    });
+    match acc.wrapping_add(2 ^ (P5 ^ 3527539)) {
+        u64::MAX => 1546275796,
+        hash => hash,
+    }
 }
 
 /// Fallback: closest grid point between the min/max token hyperbolas.
@@ -378,7 +407,7 @@ fn linspace_indices(last: usize, num: usize) -> Vec<usize> {
         .collect()
 }
 
-/// MuseSpark1x Omni NaViT image/video preprocessor.
+/// Muse Spark Omni NaViT image/video preprocessor.
 ///
 /// Owns the parameters resolved from the checkpoint's processor config at
 /// construction; request methods take no per-call config.
@@ -431,17 +460,11 @@ impl MuseSparkVisionProcessor {
     /// `_preprocess_single_video` + `preprocess_video` +
     /// `compute_video_clip_metadata`.
     ///
-    /// Frames arrive pre-sampled by the media connector at the model's
-    /// `sampling_fps` rate, so the connector output count already equals the
-    /// model's FPS-based target; here we only apply the
+    /// Frames arrive pre-sampled by the media connector at the model's `fps`,
+    /// so the connector output count already equals the model's FPS-based
+    /// target; here we only apply the
     /// `num_frames_per_video` cap and the frame-factor / temporal-downsample
     /// alignment.
-    ///
-    /// Frame `i` (index into the incoming, connector-sampled frames) is
-    /// stamped at `i / sampling_fps`; this assumes uniform sampling at the
-    /// model's configured fps (the connector default is 2 fps, matching the
-    /// model's `video_processor.fps: 2.0`), like Qwen3-VL's timestamp
-    /// synthesis.
     fn preprocess_video_frames(
         &self,
         frames: &[RgbImage],
@@ -449,12 +472,6 @@ impl MuseSparkVisionProcessor {
         let params = &self.params;
         if frames.is_empty() {
             return Err(TransformError::EmptyBatch);
-        }
-        let sample_fps = params.sampling_fps.unwrap_or(DEFAULT_SAMPLING_FPS);
-        if !sample_fps.is_finite() || sample_fps <= 0.0 {
-            return Err(TransformError::ShapeError(format!(
-                "MuseSpark video sampling_fps must be finite and positive, got {sample_fps}"
-            )));
         }
 
         // Frame counts must stay divisible by both the frame factor and the
@@ -470,7 +487,6 @@ impl MuseSparkVisionProcessor {
         } else {
             (0..frames.len()).collect()
         };
-        let mut timestamps: Vec<f64> = indices.iter().map(|&i| i as f64 / sample_fps).collect();
 
         // Align to the temporal downsample factor: truncate, or pad with the
         // last frame when fewer frames than the factor remain.
@@ -478,13 +494,10 @@ impl MuseSparkVisionProcessor {
         let mut aligned = indices.len() / vds * vds;
         if aligned == 0 {
             aligned = vds;
-            let (&last_index, &last_ts) =
-                indices.last().zip(timestamps.last()).ok_or(TransformError::EmptyBatch)?;
+            let &last_index = indices.last().ok_or(TransformError::EmptyBatch)?;
             indices.resize(aligned, last_index);
-            timestamps.resize(aligned, last_ts);
         }
         indices.truncate(aligned);
-        timestamps.truncate(aligned);
 
         // Effective per-frame token budget.
         let max_tokens_per_frame = if params.max_num_tokens_per_frame > 0 {
@@ -532,12 +545,6 @@ impl MuseSparkVisionProcessor {
         // is computed in token patches of `patch * downsample_factor`.
         let patches_per_clip = tokens_per_frame;
         let patch_count = patches_per_clip * num_clips;
-        // First-frame timestamp of each clip, emitted as f32 (`FloatVec`):
-        // with the uniform-fps synthesis all values are multiples of 0.5 and
-        // exactly representable in f32, so the `{timestamp:.2f}` prompt text
-        // still rounds exactly like the reference.
-        let clip_timestamps: Vec<f32> =
-            (0..num_clips).map(|i| timestamps[i * params.patch_temporal] as f32).collect();
 
         let pixel_count = 3 * target_h * target_w * aligned;
         let encoder_input =
@@ -575,10 +582,6 @@ impl MuseSparkVisionProcessor {
         .with_extra(
             "video_clip_patches_per_clip",
             ModelSpecificValue::int_1d(vec![patches_per_clip as i64]),
-        )
-        .with_extra(
-            "video_clip_timestamps",
-            ModelSpecificValue::FloatVec(clip_timestamps),
         ))
     }
 }
@@ -594,7 +597,7 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
 
     fn preprocess(
         &self,
-        images: &[DynamicImage],
+        images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         if images.is_empty() {
             return Err(TransformError::EmptyBatch);
@@ -733,7 +736,7 @@ mod tests {
         }))
         .unwrap();
         let processor = MuseSparkVisionProcessor::from_config(&image_config);
-        let output = processor.preprocess(&[image(112, 112, Rgb([128; 3]))]).unwrap();
+        let output = processor.preprocess(&[&image(112, 112, Rgb([128; 3]))]).unwrap();
         assert_eq!(output.feature_token_counts, vec![4]);
 
         let video_config = serde_json::from_value(serde_json::json!({
@@ -784,9 +787,8 @@ mod tests {
     /// Golden grid-fit values produced by the vLLM reference
     /// (`models/muse_spark/common/processor.py::find_resize_target`) with
     /// 28px token patches, min 1 token, max 4096 (image) / 144 (video frame)
-    /// tokens. Exact distortion ties resolve in CPython hash order there; the
-    /// `100x100` case is such a tie and asserts this port's deterministic
-    /// (sorted-order) choice instead.
+    /// tokens. Exact distortion ties (squares between two patch counts,
+    /// 559x344, 391x736) resolve in CPython set iteration order there.
     #[test]
     fn grid_fit_matches_vllm_reference() {
         // (img_h, img_w), (target_h, target_w), (nph, npw)
@@ -796,9 +798,15 @@ mod tests {
             ((28, 28), (28, 28), (1, 1)),
             ((112, 56), (112, 56), (4, 2)),
             ((448, 448), (448, 448), (16, 16)),
-            // Tie between (3,3) and (4,4): reference picks (4,4) via CPython
-            // hash order; we deterministically pick (3,3).
-            ((100, 100), (84, 84), (3, 3)),
+            ((64, 64), (84, 84), (3, 3)),
+            ((100, 100), (112, 112), (4, 4)),
+            ((256, 256), (280, 280), (10, 10)),
+            ((512, 512), (532, 532), (19, 19)),
+            ((1024, 1024), (1036, 1036), (37, 37)),
+            ((43, 43), (28, 28), (1, 1)),
+            ((127, 127), (112, 112), (4, 4)),
+            ((547, 547), (532, 532), (19, 19)),
+            ((559, 344), (560, 336), (20, 12)),
             ((1000, 337), (1008, 336), (36, 12)),
             ((3333, 1111), (3080, 1036), (110, 37)),
             ((4096, 8192), (1260, 2520), (45, 90)),
@@ -817,8 +825,11 @@ mod tests {
 
         let video_cases: &[Case] = &[
             ((448, 448), (336, 336), (12, 12)),
-            // Tie between (3,3) and (4,4), see above.
-            ((100, 100), (84, 84), (3, 3)),
+            ((100, 100), (112, 112), (4, 4)),
+            ((256, 256), (280, 280), (10, 10)),
+            ((127, 127), (112, 112), (4, 4)),
+            ((232, 232), (224, 224), (8, 8)),
+            ((391, 736), (252, 448), (9, 16)),
             ((1000, 337), (560, 196), (20, 7)),
             ((3333, 1111), (560, 196), (20, 7)),
             ((4096, 8192), (224, 448), (8, 16)),
@@ -872,7 +883,7 @@ mod tests {
     #[test]
     fn preprocess_outputs_flat_pixels_with_patch_counts() {
         let processor = MuseSparkVisionProcessor::default();
-        let result = processor.preprocess(&[image(112, 56, Rgb([255, 255, 255]))]).unwrap();
+        let result = processor.preprocess(&[&image(112, 56, Rgb([255, 255, 255]))]).unwrap();
 
         // 112x56 -> grid 4x2 of 28px token patches -> 112x56 unchanged.
         assert_eq!(result.feature_token_counts, vec![8]);
@@ -918,10 +929,6 @@ mod tests {
             result.model_specific.get("video_clip_patches_per_clip"),
             Some(ModelSpecificValue::IntTensor { data, .. }) if data == &vec![8]
         ));
-        assert!(matches!(
-            result.model_specific.get("video_clip_timestamps"),
-            Some(ModelSpecificValue::FloatVec(ts)) if ts == &vec![0.0, 1.0]
-        ));
     }
 
     #[test]
@@ -935,10 +942,6 @@ mod tests {
         assert!(matches!(
             result.model_specific.get("video_clip_num_clips"),
             Some(ModelSpecificValue::IntTensor { data, .. }) if data == &vec![1]
-        ));
-        assert!(matches!(
-            result.model_specific.get("video_clip_timestamps"),
-            Some(ModelSpecificValue::FloatVec(ts)) if ts == &vec![0.0]
         ));
     }
 

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
 import weakref
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -12,9 +12,11 @@ import torch
 import torch.nn as nn
 from torch.distributed import P2POp
 
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import ParallelConfig, set_current_vllm_config
+from vllm.config.utils import hash_config_cached
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -55,8 +57,6 @@ from vllm.utils import is_moe_layer
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
-from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
-from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
 logger = init_logger(__name__)
@@ -73,51 +73,7 @@ def can_reuse_fused_moe_kernel(parallel_config: ParallelConfig) -> bool:
     The EP backend must preserve its CUDA graph entries when ranks are connected,
     disconnected, masked, or unmasked.
     """
-    return parallel_config.all2all_backend == "nixl_ep"
-
-
-def batch_transfer_weights(
-    model: nn.Module,
-    is_sender: bool,
-    peer_rank: int,
-    dp_group: StatelessGroupCoordinator,
-    expert_weights: Sequence[Iterable[torch.Tensor]],
-) -> None:
-    device_comm = dp_group.device_communicator
-    if device_comm is None:
-        raise ValueError("No device communicator found")
-
-    expert_weights_set = set()
-    for weight_group in expert_weights:
-        for weight in weight_group:
-            expert_weights_set.add(weight.data_ptr())
-
-    state_dict = model.state_dict()
-    all_params = []
-
-    for name, param in state_dict.items():
-        if name.endswith("expert_map") or name.find("._shared_experts") != -1:
-            continue
-        if param.data_ptr() not in expert_weights_set:
-            all_params.append(param.data)
-
-    assert len(all_params) > 0
-    p2p_ops = []
-    for param in all_params:
-        # PyNccl transfers flat memory and does not honor tensor strides.
-        transfer_param = param.contiguous()
-        op = object.__new__(P2POp)
-        op.op = torch.distributed.isend if is_sender else torch.distributed.irecv
-        op.tensor = transfer_param
-        op.group_peer = peer_rank
-        p2p_ops.append(op)
-        if transfer_param is not param:
-            device_comm.batch_isend_irecv(p2p_ops)
-            p2p_ops.clear()
-            if not is_sender:
-                param.copy_(transfer_param)
-    if p2p_ops:
-        device_comm.batch_isend_irecv(p2p_ops)
+    return parallel_config.all2all_backend in ("nixl_ep", "mooncake_ep")
 
 
 def broadcast_expert_mapping(
@@ -173,8 +129,85 @@ class ElasticEPScalingExecutor:
             self.worker.vllm_config.parallel_config,
         )
 
+    def _transfer_non_expert_weights(
+        self,
+        model: nn.Module,
+        is_sender: bool,
+        peer_rank: int,
+        dp_group: StatelessGroupCoordinator,
+        expert_weights: Sequence[Iterable[torch.Tensor]],
+    ) -> None:
+        """Transfer model weights excluding routed experts to or from a peer.
+
+        Used by existing and joining workers during scale-up. `peer_rank`
+        is relative to `dp_group`; `is_sender` selects send or receive.
+        Routed-expert weights are redistributed separately by EPLB.
+        """
+        device_comm = dp_group.device_communicator
+        if device_comm is None:
+            raise ValueError("No device communicator found")
+
+        expert_weights_set = set()
+        for weight_group in expert_weights:
+            for weight in weight_group:
+                expert_weights_set.add(weight.data_ptr())
+
+        state_dict = model.state_dict()
+        all_params = []
+
+        for name, param in state_dict.items():
+            if name.endswith("expert_map") or name.find("._shared_experts") != -1:
+                continue
+            if param.data_ptr() not in expert_weights_set:
+                all_params.append(param.data)
+
+        draft = self.worker.model_runner.get_draft_model()
+        if draft is not None:
+            target_ptrs = {param.data_ptr() for param in state_dict.values()}
+            # The dense draft is separate from the target except for shared weights.
+            all_params.extend(
+                param.data
+                for param in draft.state_dict().values()
+                if param.data_ptr() not in target_ptrs
+            )
+
+        assert len(all_params) > 0
+        p2p_ops = []
+        for param in all_params:
+            # PyNccl transfers flat memory and does not honor tensor strides.
+            transfer_param = param.contiguous()
+            op = object.__new__(P2POp)
+            op.op = torch.distributed.isend if is_sender else torch.distributed.irecv
+            op.tensor = transfer_param
+            op.group_peer = peer_rank
+            p2p_ops.append(op)
+            if transfer_param is not param:
+                device_comm.batch_isend_irecv(p2p_ops)
+                p2p_ops.clear()
+                if not is_sender:
+                    param.copy_(transfer_param)
+        if p2p_ops:
+            device_comm.batch_isend_irecv(p2p_ops)
+
+    def _prepare_standby_groups(
+        self,
+        reconfig_request: ReconfigureDistributedRequest,
+        use_all2all: bool,
+    ) -> None:
+        """Create inactive communication groups for the requested DP size."""
+        new_dp_size = reconfig_request.new_data_parallel_size
+        parallel_config = self.worker.vllm_config.parallel_config
+        create_standby_groups(
+            new_dp_size=new_dp_size,
+            new_world_size_across_dp=parallel_config.world_size * new_dp_size,
+            master_ip=reconfig_request.new_data_parallel_master_ip,
+            coord_store_port=reconfig_request.coord_store_port,
+            use_all2all=use_all2all,
+            enable_eplb=parallel_config.enable_eplb,
+        )
+
     @contextmanager
-    def _suppress_eplb(self) -> Iterator[None]:
+    def _suppress_eplb(self) -> Generator[None]:
         # A rank warming up alone must not advance the EPLB step counter.
         runner = self.worker.model_runner
         was_suppressed = runner.eep_eplb_suppressed
@@ -185,7 +218,7 @@ class ElasticEPScalingExecutor:
             runner.eep_eplb_suppressed = was_suppressed
 
     @contextmanager
-    def _disable_flashinfer_autotune(self) -> Iterator[None]:
+    def _disable_flashinfer_autotune(self) -> Generator[None]:
         kernel_config = self.worker.vllm_config.kernel_config
         enabled = kernel_config.enable_flashinfer_autotune
         kernel_config.enable_flashinfer_autotune = False
@@ -277,17 +310,7 @@ class ElasticEPScalingExecutor:
         self.reconfig_request = reconfig_request
         new_dp_size = reconfig_request.new_data_parallel_size
         old_dp_size = get_dp_group().world_size
-        parallel_config = self.worker.vllm_config.parallel_config
-        world_size = parallel_config.world_size
-        new_world_size_across_dp = world_size * new_dp_size
-        create_standby_groups(
-            new_dp_size=new_dp_size,
-            new_world_size_across_dp=new_world_size_across_dp,
-            master_ip=reconfig_request.new_data_parallel_master_ip,
-            coord_store_port=reconfig_request.coord_store_port,
-            use_all2all=use_all2all,
-            enable_eplb=parallel_config.enable_eplb,
-        )
+        self._prepare_standby_groups(reconfig_request, use_all2all)
         standby_ep_group = get_standby_ep_group()
         assert standby_ep_group is not None
         all2all_manager = get_ep_all2all_manager(standby_ep_group)
@@ -349,14 +372,22 @@ class ElasticEPScalingExecutor:
 
         ranks_to_send = list(range(old_dp_size + recv_begin, old_dp_size + recv_end))
 
-        model = self.worker.model_runner.get_model()
+        # EPLB may register only the language model of a multimodal target.
+        # Use its expert_weights to filter the full target's state_dict.
+        model_runner = self.worker.model_runner
+        model = model_runner.get_model()
+        eplb_state = model_runner.eplb_state
+        assert eplb_state is not None
+        model_state = eplb_state.model_states[
+            hash_config_cached(model_runner.model_config)
+        ]
         for new_worker_rank in sorted(ranks_to_send):
-            batch_transfer_weights(
+            self._transfer_non_expert_weights(
                 model=model,
                 is_sender=True,
                 peer_rank=new_worker_rank,
                 dp_group=standby_dp_group,
-                expert_weights=model.expert_weights,
+                expert_weights=model_state.model.expert_weights,
             )
         torch.accelerator.synchronize()
 
@@ -376,7 +407,7 @@ class ElasticEPScalingExecutor:
         eplb_state = self.worker.model_runner.eplb_state
         assert eplb_state is not None
         eplb_state.drain_async()
-        eplb_model_state = eplb_state.model_states[model_config.compute_hash()]
+        eplb_model_state = eplb_state.model_states[hash_config_cached(model_config)]
         physical_to_logical = eplb_model_state.physical_to_logical_map_buffer
         broadcast_expert_mapping(
             physical_to_logical=physical_to_logical,
@@ -434,22 +465,13 @@ class ElasticEPScalingExecutor:
         self._staged_moe_quant_methods.clear()
 
     def _release_cuda_graphs(self) -> None:
-        manager = getattr(self.worker.model_runner, "cudagraph_manager", None)
-        speculator = getattr(self.worker.model_runner, "speculator", None)
-        if manager is not None:
-            # MRV2 captures through CudaGraphManager instead of wrapping the
-            # model, so neither wrapper branch below ever fires.
-            manager.release_graphs()
-            for attr in vars(speculator).values() if speculator else ():
-                if isinstance(attr, CudaGraphManager):
-                    attr.release_graphs()
-
-        elif isinstance(self.worker.model_runner.model, CUDAGraphWrapper):
-            wrapper = self.worker.model_runner.model
-            wrapper.concrete_cudagraph_entries = {}
-
-        elif isinstance(self.worker.model_runner.model, UBatchWrapper):
-            self.worker.model_runner.model.clear_graphs()
+        runner = self.worker.model_runner
+        if runner.cudagraph_manager is not None:
+            runner.cudagraph_manager.release_graphs()
+        speculator = runner.speculator
+        for attr in vars(speculator).values() if speculator else ():
+            if isinstance(attr, CudaGraphManager):
+                attr.release_graphs()
 
         torch.compiler.reset()
         with set_current_vllm_config(self.worker.vllm_config):
@@ -460,6 +482,37 @@ class ElasticEPScalingExecutor:
         gc.collect()
         torch.accelerator.synchronize()
         torch.accelerator.empty_cache()
+        self._switch_to_fresh_graph_pool()
+
+    def _switch_to_fresh_graph_pool(self) -> None:
+        # Libraries may keep capture-time tensors alive after their graphs are
+        # released (e.g. FlyDSL retains the last launch's DLPack arguments), so
+        # the old pool cannot be erased. Re-capturing into that pool trips the
+        # allocator's "use_count > 0" assert; capture into a fresh one instead.
+        platform_cls = type(current_platform)
+        if platform_cls._global_graph_pool is None:
+            return
+        new_pool = current_platform.graph_pool_handle()
+        platform_cls._global_graph_pool = new_pool
+
+        model_runner = self.worker.model_runner
+        manager = model_runner.cudagraph_manager
+        speculator = model_runner.speculator
+        managers = [manager] + [
+            attr
+            for attr in (vars(speculator).values() if speculator else ())
+            if isinstance(attr, CudaGraphManager)
+        ]
+        for m in managers:
+            if m is not None and m.pool is not None:
+                m.pool = new_pool
+
+        wrappers: list[CUDAGraphWrapper | BreakableCUDAGraphWrapper] = [
+            *CUDAGraphWrapper._all_instances,
+            *BreakableCUDAGraphWrapper._all_instances,
+        ]
+        for wrapper in wrappers:
+            wrapper.graph_pool = new_pool
 
     def switch_and_remove(self) -> None:
         # Removing ranks skipped preparation, so wait for prior cleanup here.
@@ -524,7 +577,7 @@ class ElasticEPScalingExecutor:
         eplb_state = self.worker.model_runner.eplb_state
         assert eplb_state is not None
         model_config = self.worker.model_runner.model_config
-        eplb_model_state = eplb_state.model_states[model_config.compute_hash()]
+        eplb_model_state = eplb_state.model_states[hash_config_cached(model_config)]
 
         num_physical_experts = num_local_experts * new_ep_size
         num_logical_experts = eplb_model_state.logical_replica_count.shape[1]
@@ -533,8 +586,7 @@ class ElasticEPScalingExecutor:
         )
         eplb_state.reconfigure_physical_expert_slots(model_config, num_physical_experts)
 
-        model = self.worker.model_runner.get_model()
-        model.expert_weights = []
+        model = eplb_model_state.model
         with set_current_vllm_config(self.worker.vllm_config):
             model.set_eplb_state(
                 eplb_model_state.expert_load_pass_buffer,
@@ -670,7 +722,7 @@ class ElasticEPScalingExecutor:
             for module in model.modules()
             if is_moe_layer(module)
         ]
-        batch_transfer_weights(
+        self._transfer_non_expert_weights(
             model=model,
             is_sender=False,
             peer_rank=sender_rank,
@@ -700,6 +752,9 @@ class ElasticEPScalingExecutor:
             self.warm_and_capture()
 
     def warm_and_capture(self) -> None:
+        # Not at module level: the frontend imports this module too.
+        from vllm.v1.worker.gpu.warmup import preserve_serving_state
+
         # _ensure_workspace_size allocates a fresh tensor on grow, leaving
         # any captured CUDA graph with a stale data pointer; drop graphs
         # before re-warm so captures realign with the resized buffer.
@@ -709,17 +764,12 @@ class ElasticEPScalingExecutor:
         runner = self.worker.model_runner
         all2all_manager = get_ep_all2all_manager()
         reuse_kernel = self._can_reuse_fused_moe_kernel()
-        serving_state = (
-            preserve_serving_state(runner)
-            if self.worker.use_v2_model_runner
-            else runner.preserve_serving_state()
-        )
         with (
             skip_dp_coordination() if reuse_kernel else nullcontext(),
             all2all_manager.mask_remote_ranks() if reuse_kernel else nullcontext(),
             self._disable_flashinfer_autotune() if reuse_kernel else nullcontext(),
             self._suppress_eplb(),
-            serving_state,
+            preserve_serving_state(runner),
         ):
             runner._dummy_run(
                 runner.max_num_tokens,

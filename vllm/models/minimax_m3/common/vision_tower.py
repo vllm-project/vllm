@@ -25,8 +25,11 @@ from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 from vllm.model_executor.layers.rotary_embedding.mrope_vit_setup import (
     VitMropeSetup,
 )
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    maybe_prefix,
+)
 from vllm.model_executor.models.vision import (
     get_vit_attn_backend,
     is_vit_use_data_parallel,
@@ -42,8 +45,7 @@ class MiniMaxVLPatchEmbed(nn.Module):
 
     def __init__(self, config: PreTrainedConfig) -> None:
         super().__init__()
-        compression = config.img_token_compression_config
-        temporal_patch_size = compression.get("temporal_patch_size", 2)
+        temporal_patch_size = config.temporal_patch_size
         patch_size = config.patch_size
         num_channels = config.num_channels
 
@@ -59,11 +61,12 @@ class MiniMaxVLPatchEmbed(nn.Module):
             stride=(temporal_patch_size, patch_size, patch_size),
             bias=False,
         )
+        # The checkpoint stores this weight in fp32 (the vision tower's only
+        # fp32 tensor); keep it that way so the conv runs at full precision.
+        self.patch_embedding.to(torch.float32)
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         # pixel_values: (N, C * temporal_patch_size * patch_size²)
-        if self.patch_embedding.weight.dtype != pixel_values.dtype:
-            self.patch_embedding = self.patch_embedding.to(pixel_values.dtype)
         x = pixel_values.reshape(
             pixel_values.shape[0],
             self.num_channels,
@@ -71,13 +74,14 @@ class MiniMaxVLPatchEmbed(nn.Module):
             self.patch_size,
             self.patch_size,
         )
-        return self.patch_embedding(x).reshape(x.shape[0], -1)
+        out = self.patch_embedding(x.to(self.patch_embedding.weight.dtype))
+        return out.reshape(x.shape[0], -1).to(pixel_values.dtype)
 
 
 class MiniMaxVLAttention(nn.Module):
     """Multi-head attention with MiniMax's partial 3D RoPE.
 
-    Partial means only the first ``rot_dim`` (< head_dim) dimensions of
+    Partial means only the first `rot_dim` (< head_dim) dimensions of
     Q and K are rotated; the remaining dims are passed through unchanged.
     """
 
@@ -293,7 +297,7 @@ class MiniMaxVLEncoder(nn.Module):
 class MiniMaxVLVisionTransformer(nn.Module):
     """CLIP-based ViT with 3D RoPE (t/h/w decomposed).
 
-    Faithfully mirrors the reference ``MiniMaxVLVisionTransformer``.
+    Faithfully mirrors the reference `MiniMaxVLVisionTransformer`.
     FLASHINFER backend is not supported; standard flash-attn is used.
     """
 
@@ -306,9 +310,8 @@ class MiniMaxVLVisionTransformer(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        compression = config.img_token_compression_config
-        self.spatial_merge_size: int = compression.get("spatial_merge_size", 2)
-        self.temporal_patch_size: int = compression.get("temporal_patch_size", 2)
+        self.spatial_merge_size: int = config.spatial_merge_size
+        self.temporal_patch_size: int = config.temporal_patch_size
         self.vision_segment_max_frames: int | None = getattr(
             config, "vision_segment_max_frames", None
         )
@@ -336,7 +339,7 @@ class MiniMaxVLVisionTransformer(nn.Module):
         self.w_dim = int(2 * ((rope_dims // 3) // 2))
         # rot_dim = t_dim + h_dim + w_dim (may be < head_dim)
 
-        rope_theta: float = getattr(config, "rope_theta", 10000.0)
+        rope_theta: float = config.rope_parameters["rope_theta"]
         inv_freq_t = 1.0 / (
             rope_theta
             ** (torch.arange(0, self.t_dim, 2, dtype=torch.float32) / self.t_dim)
@@ -608,7 +611,38 @@ class MiniMaxVLPatchMerger(nn.Module):
         return x
 
 
+# Max patches per eager vision pass (16,384 output tokens), so transient memory
+# scales with this (or one segment, if larger) rather than the batch. Must be a
+# multiple of spatial_merge_size**2.
+VIT_CHUNK_PATCHES = 65_536
+
+
+def _group_segments(
+    segments: list[list[int]], max_patches: int
+) -> list[list[list[int]]]:
+    """Pack consecutive `[t, h, w]` segments into groups of at most `max_patches`
+    patches. Attention spans a whole segment, so a larger one runs alone."""
+    groups: list[list[list[int]]] = []
+    size = 0
+    for t, h, w in segments:
+        n = t * h * w
+        if not groups or size + n > max_patches:
+            groups.append([])
+            size = 0
+        groups[-1].append([t, h, w])
+        size += n
+    return groups
+
+
 class MiniMaxVLVisionModel(nn.Module):
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_stacked={
+            ".q_proj.": (".qkv_proj.", "q"),
+            ".k_proj.": (".qkv_proj.", "k"),
+            ".v_proj.": (".qkv_proj.", "v"),
+        }
+    )
+
     """Full vision model: ViT → projector → patch merger."""
 
     def __init__(
@@ -620,8 +654,7 @@ class MiniMaxVLVisionModel(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        compression = config.img_token_compression_config
-        spatial_merge_size: int = compression.get("spatial_merge_size", 2)
+        spatial_merge_size: int = config.spatial_merge_size
         self.spatial_merge_size = spatial_merge_size
         self.use_data_parallel = is_vit_use_data_parallel()
 
@@ -657,7 +690,9 @@ class MiniMaxVLVisionModel(nn.Module):
             prefix=maybe_prefix(prefix, "patch_merge_mlp"),
         )
 
-        self.dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
+        # Tower compute dtype; the patch embedding weight stays fp32 (see
+        # MiniMaxVLPatchEmbed), so take it from the projector instead.
+        self.dtype = self.multi_modal_projector.linear_1.weight.dtype
         self.out_hidden_size = text_hidden_size
 
     def forward(
@@ -667,6 +702,11 @@ class MiniMaxVLVisionModel(nn.Module):
         *,
         encoder_metadata: dict[str, torch.Tensor | None] | None = None,
     ) -> torch.Tensor:
+        # Encoder CUDA graphs (encoder_metadata) are bounded by their token budget.
+        if encoder_metadata is None and pixel_values.shape[0] > VIT_CHUNK_PATCHES:
+            assert grid_thw is not None
+            return self._forward_chunked(pixel_values, grid_thw)
+
         hidden = self.vision_model(
             pixel_values=pixel_values,
             grid_thw=grid_thw,
@@ -678,29 +718,32 @@ class MiniMaxVLVisionModel(nn.Module):
         hidden = self.patch_merge_mlp(hidden)
         return hidden
 
+    def _forward_chunked(
+        self, pixel_values: torch.Tensor, grid_thw: list[list[int]]
+    ) -> torch.Tensor:
+        """Encode whole segments at a time. Segments don't attend to each other
+        and the projector and merger are per merged token, so this matches one
+        pass up to rounding."""
+        merge = self.spatial_merge_size**2
+        segments = self.vision_model._apply_max_frames_limit(grid_thw)
+        start = 0
+        for group in _group_segments(segments, VIT_CHUNK_PATCHES):
+            end = start + sum(t * h * w for t, h, w in group)
+            hidden = self.vision_model(pixel_values[start:end], group)
+            # The projector widens every patch before merging, so an oversized
+            # segment still needs splitting here.
+            for part in hidden.split(VIT_CHUNK_PATCHES):
+                end = start + part.shape[0]
+                merged = self.patch_merge_mlp(self.multi_modal_projector(part))
+                if start == 0:  # Not earlier: it would add to a lone segment's peak.
+                    out = merged.new_empty(
+                        (pixel_values.shape[0] // merge, merged.shape[-1])
+                    )
+                out[start // merge : end // merge] = merged
+                start = end
+            del hidden, part, merged  # Free before the next vision pass.
+        return out
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj.", "q_proj.", "q"),
-            ("qkv_proj.", "k_proj.", "k"),
-            ("qkv_proj.", "v_proj.", "v"),
-        ]
-        params_dict = dict(self.named_parameters(remove_duplicate=False))
-        loaded_params: set[str] = set()
-
-        for name, loaded_weight in weights:
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-
-                param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
-                break
-            else:
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
-            loaded_params.add(name)
-        return loaded_params
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)

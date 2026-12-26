@@ -5,12 +5,17 @@ import os
 import lm_eval
 import openai
 import requests
+from prometheus_client.parser import text_string_to_metric_families
 
 BASE_URL = "http://localhost:8192/v1"
 # Comma-separated server URLs to sleep and wake up before the eval.
 SLEEP_WAKE_URLS = [
     url for url in os.environ.get("SLEEP_WAKE_URLS", "").split(",") if url
 ]
+# Comma-separated decode server URLs. When set, the eval must also have moved
+# KV over NIXL: a decoder that recomputed the prompt would still pass on
+# accuracy alone.
+DECODE_URLS = [url for url in os.environ.get("DECODE_URLS", "").split(",") if url]
 NUM_CONCURRENT = int(os.getenv("NUM_CONCURRENT", "100"))
 TASK = "gsm8k"
 FILTER = "exact_match,strict-match"
@@ -30,13 +35,12 @@ EXPECTED_VALUES = {
     "ibm-granite/granite-4.0-h-tiny": 0.77,
     "Qwen/Qwen3.5-0.8B": 0.33,
     "google/gemma-4-E2B-it": 0.485,
-    "ai21labs/AI21-Jamba2-3B": 0.74,
     "deepseek-ai/DeepSeek-V4-Flash": 0.95,
 }
 
 SIMPLE_PROMPT = (
     "The best part about working on vLLM is that I got to meet so many people across "
-    "various different organizations like UCB, Google, and Meta which means",
+    "various different organizations like UCB, Google, and Meta which means"
 )
 
 # Get model name from environment variable
@@ -66,6 +70,20 @@ def run_simple_prompt():
     print("-" * 50)
 
 
+def decode_metric(name: str) -> float:
+    total = 0.0
+    for url in DECODE_URLS:
+        response = requests.get(f"{url}/metrics", timeout=30)
+        response.raise_for_status()
+        total += sum(
+            sample.value
+            for family in text_string_to_metric_families(response.text)
+            for sample in family.samples
+            if sample.name == name
+        )
+    return total
+
+
 def sleep_and_wake_up(urls: list[str]):
     for url in urls:
         requests.post(f"{url}/sleep", params={"level": 1}).raise_for_status()
@@ -75,6 +93,8 @@ def sleep_and_wake_up(urls: list[str]):
 
 def test_accuracy():
     """Run the end to end accuracy test."""
+    transfers = decode_metric("vllm:nixl_bytes_transferred_count")
+    failed = decode_metric("vllm:nixl_num_failed_transfers_total")
     run_simple_prompt()
     if SLEEP_WAKE_URLS:
         sleep_and_wake_up(SLEEP_WAKE_URLS)
@@ -86,8 +106,7 @@ def test_accuracy():
             f"model={MODEL_NAME},"
             f"base_url={BASE_URL}/chat/completions,"
             f"num_concurrent={NUM_CONCURRENT},"
-            "tokenizer_backend=huggingface,"
-            "trust_remote_code=True"
+            "tokenizer_backend=huggingface"
         )
         results = lm_eval.simple_evaluate(
             model="local-chat-completions",
@@ -100,14 +119,17 @@ def test_accuracy():
         model_args = (
             f"model={MODEL_NAME},"
             f"base_url={BASE_URL}/completions,"
-            f"num_concurrent={NUM_CONCURRENT},tokenized_requests=False,"
-            "trust_remote_code=True"
+            f"num_concurrent={NUM_CONCURRENT},tokenized_requests=False"
         )
         results = lm_eval.simple_evaluate(
             model="local-completions",
             model_args=model_args,
             tasks=TASK,
         )
+
+    if DECODE_URLS:
+        assert decode_metric("vllm:nixl_bytes_transferred_count") > transfers
+        assert decode_metric("vllm:nixl_num_failed_transfers_total") == failed
 
     measured_value = results["results"][TASK][FILTER]
     expected_value = EXPECTED_VALUES.get(MODEL_NAME)
