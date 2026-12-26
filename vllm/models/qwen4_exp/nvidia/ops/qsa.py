@@ -6,6 +6,7 @@ from functools import lru_cache
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
 )
@@ -680,6 +681,10 @@ def _select_config(
     sm_90 (Hopper) to _select_sm90_config, and sm_100 (B200/GB200) to
     _select_sm100_config.
     """
+    if envs.VLLM_BATCH_INVARIANT:
+        # The tables key the split count on num_rows and the tile on whether
+        # the batch holds a prefill: one split at one tile for every row.
+        return 64, 2, triton.cdiv(num_columns, 64), 1
     base_programs = num_rows * num_kv_heads
     if _is_sm120():
         BLOCK_N, target_splits, num_warps = _select_sm120_config(
@@ -881,7 +886,10 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
-    if qsa_fp8.use_fp8_decode_kernel(q.shape[0] * k_cache.shape[2], k_cache.dtype):
+    # The fp8 decode kernel sizes its split-K from the batch.
+    if not envs.VLLM_BATCH_INVARIANT and qsa_fp8.use_fp8_decode_kernel(
+        q.shape[0] * k_cache.shape[2], k_cache.dtype
+    ):
         return qsa_fp8.qsa_sparse_paged_decode(
             q,
             k_cache,

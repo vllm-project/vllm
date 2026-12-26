@@ -9,6 +9,7 @@ from typing import ClassVar, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
@@ -114,7 +115,12 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             vllm_config.parallel_config
         )
         self.is_nvfp4 = kv_cache_spec.kv_quant_mode.is_nvfp4
-        self.use_flashinfer = not self.is_nvfp4 and is_flashinfer_qsa_supported(
+        if self.is_nvfp4 and envs.VLLM_BATCH_INVARIANT:
+            raise RuntimeError("VLLM batch_invariant mode does not cover nvfp4 QSA.")
+        # FlashInfer's sparse prefill plans its split from the batch.
+        self.use_flashinfer = not (
+            self.is_nvfp4 or envs.VLLM_BATCH_INVARIANT
+        ) and is_flashinfer_qsa_supported(
             kv_cache_spec.dtype,
             self.block_size,
             block_topk,
