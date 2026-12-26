@@ -2401,10 +2401,11 @@ def _flat_sigmoid_bias_topk_is_profitable(
     topk_ids: "torch.Tensor",
     num_expert_group: int,
     topk_group: int,
+    masked: bool = False,
 ) -> bool:
     """Replace the grouped kernel with a register-resident Triton top-k when
     the grouping eliminates nothing and the call is being captured into a
-    CUDA graph.
+    CUDA graph; `masked` (a padding mask) admits larger batches.
 
     The Triton kernel wins on device time under graph replay but loses eagerly,
     where it is a Triton launch from Python against a single C++ dispatch --
@@ -2425,6 +2426,7 @@ def _flat_sigmoid_bias_topk_is_profitable(
         topk_ids,
         num_expert_group,
         topk_group,
+        masked,
     )
 
 
@@ -4462,9 +4464,9 @@ class rocm_aiter_ops:
         topk_group: int,
         need_renorm: bool,
         routed_scaling_factor: float = 1.0,
+        is_padding: torch.Tensor | None = None,
     ) -> None:
-        if correction_bias.dtype != gating_output.dtype:
-            correction_bias = correction_bias.to(gating_output.dtype)
+        """Rows set in the optional boolean `is_padding` get expert id -1."""
         if _flat_sigmoid_bias_topk_is_profitable(
             gating_output,
             correction_bias,
@@ -4472,6 +4474,7 @@ class rocm_aiter_ops:
             topk_ids,
             num_expert_group,
             topk_group,
+            masked=is_padding is not None,
         ):
             from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk import (  # noqa: E501
                 sigmoid_bias_flat_topk,
@@ -4484,8 +4487,15 @@ class rocm_aiter_ops:
                 topk_ids,
                 need_renorm,
                 routed_scaling_factor,
+                is_padding,
             )
             return
+        # AITER's grouped kernel needs the bias in the gating dtype: promote
+        # both to the wider one rather than round the bias.
+        if correction_bias.dtype != gating_output.dtype:
+            dtype = torch.promote_types(gating_output.dtype, correction_bias.dtype)
+            gating_output = gating_output.to(dtype)
+            correction_bias = correction_bias.to(dtype)
         torch.ops.vllm.rocm_aiter_biased_grouped_topk(
             gating_output,
             correction_bias,
@@ -4496,6 +4506,8 @@ class rocm_aiter_ops:
             need_renorm,
             routed_scaling_factor,
         )
+        if is_padding is not None:
+            topk_ids.masked_fill_(is_padding.unsqueeze(1), -1)
 
     @staticmethod
     def grouped_topk(
