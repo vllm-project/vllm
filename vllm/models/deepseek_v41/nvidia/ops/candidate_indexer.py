@@ -345,7 +345,6 @@ class CandidateIndexer(SparseAttnIndexer):
         assert isinstance(metadata, CandidateIndexerMetadata)
         if metadata.candidate is None:
             return super().forward_cuda(hidden_states, q_quant, k, weights)
-        self.topk_indices_buffer.fill_(-1)
         self._forward_candidates(q_quant, weights, metadata.candidate)
         return self.topk_indices_buffer
 
@@ -390,6 +389,7 @@ class CandidateIndexer(SparseAttnIndexer):
                 logits,
                 sparse_block_size=plan.sparse_block_size,
             )
+            # Only the selector can leave holes. Remapping writes every output slot.
             columns.fill_(-1)
             get_indexer_topk(self.topk_backend)(
                 logits,

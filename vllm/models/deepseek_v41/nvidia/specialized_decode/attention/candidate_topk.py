@@ -19,7 +19,10 @@ buffer treats a row as a set.
 
 import torch
 
-from vllm.model_executor.kernels.attention.dsa.candidate_blocks import _max_with_nan
+from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+    _finalize_candidates_kernel,
+    _max_with_nan,
+)
 from vllm.model_executor.layers.indexer_topk import (
     AUTO_COOPERATIVE_MAX_ROWS,
     RADIX_TOPK_WORKSPACE_SIZE,
@@ -71,30 +74,6 @@ def _block_scores_kernel(
         (end > 0) & (blocks == (end - 1) // BLOCK_SIZE), float("inf"), reduced
     )
     tl.store(scores + row * nblocks + blocks, reduced, blocks < limit)
-
-
-@triton.jit(do_not_specialize=["nblocks"])
-def _finalize_candidates_kernel(
-    out,
-    scores,
-    lengths,
-    nblocks,
-    K: tl.constexpr,
-    TILE: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
-    index = tl.load(out + row * K + cols, cols < K, other=-1)
-    valid = (index >= 0) & (index < tl.load(lengths + row))
-    value = tl.load(
-        scores + row * nblocks + index, (cols < K) & valid, other=-float("inf")
-    )
-    # Only -inf blocks become padding, as in select_candidate_blocks.
-    tl.store(
-        out + row * K + cols,
-        tl.where(valid & (value != -float("inf")), index, -1),
-        cols < K,
-    )
 
 
 def supports_cooperative_candidates(num_rows: int, num_blocks: int, k: int) -> bool:
