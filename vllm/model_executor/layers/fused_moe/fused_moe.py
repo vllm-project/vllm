@@ -116,6 +116,7 @@ def fused_moe_kernel_gptq_awq(
     # int4_w4a16 only.
     USE_TD: tl.constexpr = False,
     use_shuffle_w4a16: tl.constexpr = False,
+    PACK_K: tl.constexpr = False,
 ):
     """Implements the fused computation for a Mixture of Experts (MOE) using
     token and expert matrices.
@@ -318,10 +319,21 @@ def fused_moe_kernel_gptq_awq(
                     mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
                     other=0.0,
                 )
-                b = tl.load(b_ptrs)
-                if use_int4_w4a16:
-                    b = (b >> b_shifter) & 0xF
-
+                if PACK_K:
+                    # Adjacent K values share a byte. Unpack in the same
+                    # even/odd order as the tensor descriptor path.
+                    byte_k = k * (BLOCK_SIZE_K // 2) + tl.arange(0, BLOCK_SIZE_K // 2)
+                    packed_b = tl.load(
+                        b_ptr
+                        + off_experts * stride_be
+                        + offs_bn[:, None] * stride_bn
+                        + byte_k[None, :]
+                    )
+                    b = tl.interleave(packed_b & 15, (packed_b >> 4) & 15).T
+                else:
+                    b = tl.load(b_ptrs)
+                    if use_int4_w4a16:
+                        b = (b >> b_shifter) & 0xF
             b_scale_ptrs = (
                 b_scale_ptr
                 + off_experts * stride_bse
@@ -924,6 +936,16 @@ def invoke_fused_moe_wna16_triton_kernel(
         use_int4_w4a16=use_int4_w4a16,
         use_int8_w8a16=use_int8_w8a16,
         USE_TD=use_td,
+        PACK_K=(
+            not use_td
+            and use_int4_w4a16
+            and B.dtype == torch.uint8
+            and B.stride(2) == 1
+            and B.data_ptr() % 4 == 0
+            and B.stride(1) % 4 == B.stride(0) % 4 == 0
+            and config["BLOCK_SIZE_K"] % 8 == 0
+            and A.size(1) % config["BLOCK_SIZE_K"] == 0
+        ),
         **config,
     )
 
