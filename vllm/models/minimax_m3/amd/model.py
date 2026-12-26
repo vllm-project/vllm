@@ -303,6 +303,18 @@ class MiniMAXGemmaRMSNorm(nn.Module):
 _SWIGLU_QUANT_BLOCK_M = 16
 
 
+def _linear_quantizes_in_gemm(linear: nn.Module, num_tokens: int) -> bool:
+    """Whether `linear`'s MXFP8 kernel quantizes its bf16 input inside the
+    GEMM at this token count (one launch already, so no separate quant)."""
+    if not isinstance(_mxfp8_linear_kernel(linear), RocmDotScaledMxfp8LinearKernel):
+        return False
+    n, k = linear.weight.shape
+    return (
+        0 < num_tokens <= _FUSED_QUANT_MAX_M
+        and _select_fused_quant_cfg(num_tokens, n, k) is not None
+    )
+
+
 class MiniMaxM3MLP(nn.Module):
     """Dense SwiGLU-OAI MLP (used by the leading dense layers)."""
 
@@ -357,15 +369,7 @@ class MiniMaxM3MLP(nn.Module):
     def _down_proj_quantizes_in_gemm(self, num_tokens: int) -> bool:
         """Whether down_proj's kernel quantizes its input inside the GEMM at
         this token count; that is already a single launch, so keep it."""
-        if not isinstance(
-            _mxfp8_linear_kernel(self.down_proj), RocmDotScaledMxfp8LinearKernel
-        ):
-            return False
-        n, k = self.down_proj.weight.shape
-        return (
-            0 < num_tokens <= _FUSED_QUANT_MAX_M
-            and _select_fused_quant_cfg(num_tokens, n, k) is not None
-        )
+        return _linear_quantizes_in_gemm(self.down_proj, num_tokens)
 
     def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         pre, self._prequant = self._prequant, None
