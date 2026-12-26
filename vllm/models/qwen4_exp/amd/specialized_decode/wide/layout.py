@@ -71,8 +71,7 @@ LDS_BYTES = 160 * 1024
 # rows a step: the CUDA graph capture sizes in `MIN_TOKENS .. Shard.MAX_TOKENS`
 # get a build
 MIN_TOKENS = 1
-# TP1 stops at 64: the gain over vLLM's TP1 decode falls with the width, and an
-# earlier TP1 build of these kernels was slower than it above 64 rows
+# TP1 stops at 64: the gain over vLLM's TP1 decode falls with the width
 _MAX_TOKENS = {1: 64, 2: 192}
 
 
