@@ -880,6 +880,8 @@ steps:
   - image-build-cpu
   timeout_in_minutes: 35
   source_file_dependencies: &cpu-async-engine-deps
+  - vllm/transformers_utils/processors/kimi_k25_vision_fused.py
+  - tests/transformers_utils/processors/test_kimi_k25_vision_fused.py
   - vllm/assets/
   - vllm/config/
   - vllm/device_allocator/
@@ -984,6 +986,7 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s -m 'cpu_test' tests/multimodal
+  - pytest -v -s tests/transformers_utils/processors/test_kimi_k25_vision_fused.py
   - pytest -v -s tests/config
   - >-
     pytest -v -s
