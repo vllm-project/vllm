@@ -6,7 +6,31 @@
 #include "layernorm_utils.cuh"
 #include "quant_conversions.cuh"
 
+#include <cstdint>
+
 namespace vllm {
+
+__device__ __forceinline__ bool is_ptr_aligned(void const* ptr,
+                                               size_t alignment) {
+  return reinterpret_cast<uintptr_t>(ptr) % alignment == 0;
+}
+
+// Vectorized kernels load/store vec4_t<scalar_t> and q8x4_t<scalar_out_t>.
+// hidden_size and input_stride multiples of 4 keep later tokens aligned only
+// when the base pointers themselves satisfy those vector alignments.
+template <typename scalar_t, typename scalar_out_t>
+__device__ __forceinline__ bool rms_norm_quant_can_vectorize(
+    scalar_out_t const* out, scalar_t const* input, scalar_t const* weight,
+    int32_t const hidden_size, int32_t const input_stride,
+    scalar_t const* residual) {
+  bool const dims_ok = hidden_size % 4 == 0 and input_stride % 4 == 0;
+  bool const ptrs_ok = is_ptr_aligned(input, alignof(vec4_t<scalar_t>)) and
+                       is_ptr_aligned(weight, alignof(vec4_t<scalar_t>)) and
+                       is_ptr_aligned(out, alignof(q8x4_t<scalar_out_t>)) and
+                       (residual == nullptr or
+                        is_ptr_aligned(residual, alignof(vec4_t<scalar_t>)));
+  return dims_ok and ptrs_ok;
+}
 
 template <typename scalar_t, typename scalar_out_t, bool has_residual = false>
 __device__ void rms_norm_dynamic_per_token_quant_vec(
@@ -54,9 +78,12 @@ __global__ void rms_norm_dynamic_per_token_quant_kernel(
     scalar_t const* __restrict__ weight,  // [hidden_size]
     float const* scale_ub, float const var_epsilon, int32_t const hidden_size,
     int32_t const input_stride, scalar_t* __restrict__ residual = nullptr) {
-  // For vectorization, token_input and token_output pointers need to be
-  // aligned at 8-byte and 4-byte addresses respectively.
-  bool const can_vectorize = hidden_size % 4 == 0 and input_stride % 4 == 0;
+  // Vectorization requires hidden_size/input_stride multiples of 4 and
+  // vec4/q8x4 alignment of input, weight, residual, and out. Contiguous
+  // views with a non-zero storage offset can still be misaligned.
+  bool const can_vectorize =
+      rms_norm_quant_can_vectorize<scalar_t, scalar_out_t>(
+          out, input, weight, hidden_size, input_stride, residual);
 
   if (can_vectorize) {
     return rms_norm_dynamic_per_token_quant_vec<scalar_t, scalar_out_t,
@@ -103,30 +130,49 @@ __global__ void rms_norm_per_block_quant_kernel(
     float const* scale_ub, float const var_epsilon, int32_t const hidden_size,
     int32_t const input_stride, scalar_t* __restrict__ residual = nullptr,
     int64_t outer_scale_stride = 1) {
+  // Host dispatch already requires hidden_size, input_stride, and group_size
+  // to be multiples of 4. Fall back to the scalar kernels when any vectorized
+  // pointer is misaligned.
+  bool const can_vectorize =
+      rms_norm_quant_can_vectorize<scalar_t, scalar_out_t>(
+          out, input, weight, hidden_size, input_stride, residual);
+
   float rms;
-  // Compute RMS
-  // Always able to vectorize due to constraints on hidden_size
-  vllm::vectorized::compute_rms<scalar_t, has_residual>(
+  if (can_vectorize) {
+    // Compute RMS
+    vllm::vectorized::compute_rms<scalar_t, has_residual>(
+        &rms, input, hidden_size, input_stride, var_epsilon, residual);
+
+    // Compute Scale
+    vllm::vectorized::compute_dynamic_per_token_scales<
+        scalar_t, scalar_out_t, has_residual, is_scale_transposed, group_size>(
+        nullptr, scales, input, weight, rms, scale_ub, hidden_size,
+        input_stride, residual, outer_scale_stride);
+
+    // RMS Norm + Quant
+    // For int8, don't invert token_scale here: do it inside the
+    // norm_and_quant kernel. We do it because particular elements of
+    // token_scale can be shared between multiple threads, so this way, we
+    // avoid extra synchronization overhead.
+    vllm::vectorized::norm_and_quant<
+        scalar_t, scalar_out_t, std::is_same_v<scalar_out_t, int8_t>,
+        has_residual, is_scale_transposed, group_size>(
+        out, input, weight, rms, scales, hidden_size, input_stride, residual,
+        outer_scale_stride);
+    return;
+  }
+
+  vllm::compute_rms<scalar_t, has_residual>(
       &rms, input, hidden_size, input_stride, var_epsilon, residual);
-
-  // Compute Scale
-  // Always able to vectorize due to constraints on hidden_size and group_size
-  vllm::vectorized::compute_dynamic_per_token_scales<
-      scalar_t, scalar_out_t, has_residual, is_scale_transposed, group_size>(
+  vllm::compute_dynamic_per_token_scales<scalar_t, scalar_out_t, has_residual,
+                                         is_scale_transposed>(
       nullptr, scales, input, weight, rms, scale_ub, hidden_size, input_stride,
-      residual, outer_scale_stride);
-
-  // RMS Norm + Quant
-  // Always able to vectorize due to constraints on hidden_size
-  // For int8, don't invert token_scale here: do it inside the norm_and_quant
-  // kernel. We do it because particular elements of token_scale can be shared
-  // between multiple threads, so this way, we avoid extra synchronization
-  // overhead.
-  vllm::vectorized::norm_and_quant<
-      scalar_t, scalar_out_t, std::is_same_v<scalar_out_t, int8_t>,
-      has_residual, is_scale_transposed, group_size>(
-      out, input, weight, rms, scales, hidden_size, input_stride, residual,
-      outer_scale_stride);
+      residual, group_size, outer_scale_stride);
+  vllm::norm_and_quant<scalar_t, scalar_out_t,
+                       std::is_same_v<scalar_out_t, int8_t>, has_residual,
+                       is_scale_transposed>(out, input, weight, rms, scales,
+                                            hidden_size, input_stride, residual,
+                                            group_size, outer_scale_stride);
 }
 
 }  // namespace vllm
