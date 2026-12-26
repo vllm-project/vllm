@@ -71,6 +71,13 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
         w2.is_shuffled = True
         return w13, w2, w13_scale, w2_scale
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from vllm.model_executor.layers.fused_moe.experts.fused_ep_mxfp8_moe import (
+            make_fused_ep,
+        )
+
+        self.fused_ep = make_fused_ep(self.moe_config, layer, self)
+
     @property
     def quant_dtype(self) -> torch.dtype | str | None:
         return self.quant_config.quant_dtype
