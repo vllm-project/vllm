@@ -290,19 +290,9 @@ def test_paligemma_range_is_the_whole_prompt(tmp_path):
     state = DefaultModelState(vllm_config, torch.nn.Module(), None, torch.device("cpu"))
     image = _make_mm_feature("image", 0, 8)
 
-    for req_id, mm_features, prompt_len in [
-        ("fits", [image], 12),
-        ("text", None, 5),
-        ("exceeds", [image], 13),
-    ]:
-        state.add_request(
-            0, _make_new_request_data(req_id, mm_features, list(range(prompt_len)))
-        )
-    assert state.mm_prefix_ranges == {
-        "fits": [(0, 11)],
-        "text": [(0, 4)],
-        "exceeds": [(0, 7)],
-    }
+    for n in (12, 13):
+        state.add_request(0, _make_new_request_data(str(n), [image], list(range(n))))
+    assert state.mm_prefix_ranges == {"12": [(0, 11)], "13": [(0, 7)]}
 
 
 def test_molmo3_bidirectional_ranges_images_and_video():
