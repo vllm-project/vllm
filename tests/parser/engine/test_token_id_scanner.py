@@ -9,6 +9,7 @@ import pytest
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 from vllm.parser.engine.token_id_scanner import (
+    DROP_TERMINAL,
     PreLexedTerminal,
     TextChunk,
     TokenIDScanner,
@@ -950,6 +951,37 @@ class TestRebuildFromAnchorsLiteralLookalike:
         text_parts = [it.text for it in items if isinstance(it, TextChunk)]
         joined_text = "".join(text_parts)
         assert "<tool_call> syntax" in joined_text
+
+    @pytest.mark.parametrize("prefix", ["", "Use <tool_call>: "])
+    def test_literal_after_real_anchor(self, prefix):
+        """An argument spells the start tag, and the stop token has no text."""
+        eos_id = 0
+        first_char_id = 1000
+        vocab = {TOOL_START_ID: TOOL_START, TOOL_END_ID: TOOL_END, eos_id: "<eos>"}
+        tok = MagicMock()
+        tok.decode.side_effect = lambda ids: (
+            vocab.get(ids[0]) or chr(ids[0] - first_char_id)
+        )
+        scanner = TokenIDScanner(
+            {
+                TOOL_START_ID: "TOOL_START",
+                TOOL_END_ID: "TOOL_END",
+                eos_id: DROP_TERMINAL,
+            },
+            tok,
+        )
+
+        def spell(text):
+            return [first_char_id + ord(char) for char in text]
+
+        args = '{"text":"<tool_call>"}'
+        items = scanner.scan(
+            f"{prefix}{TOOL_START}{args}{TOOL_END}",
+            [*spell(prefix), TOOL_START_ID, *spell(args), TOOL_END_ID, eos_id],
+        )
+
+        expected = [prefix] if prefix else []
+        assert [item.text for item in items] == [*expected, TOOL_START, args, TOOL_END]
 
 
 class TestRebuildFromAnchorsCascadingDeferral:
