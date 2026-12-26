@@ -890,26 +890,19 @@ const KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL: &str = concat!(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn truncated_tool_calls_preserve_ids_and_stop_reason() {
-    const STOP_SEQUENCE: &str = "CUT_HERE";
-    for (streaming, stop_sequence, stop_reason) in [
-        (false, None, "max_tokens"),
-        (false, Some(STOP_SEQUENCE), "stop_sequence"),
-        (true, Some(STOP_SEQUENCE), "stop_sequence"),
-    ] {
-        let mut output = KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL.to_owned();
-        if let Some(stop) = stop_sequence {
-            output.push_str(stop);
-        }
+    for streaming in [false, true] {
         let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
             Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
-            vec![(token_ids(&output), Some(EngineCoreFinishReason::Length))],
+            vec![(
+                token_ids(KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL),
+                Some(EngineCoreFinishReason::Length),
+            )],
         )
         .await;
         let mut request_body = messages_request();
         request_body["tools"] = json!([weather_tool()]);
-        if let Some(stop) = stop_sequence {
-            request_body["stop_sequences"] = json!([stop]);
-        }
+        // Stop sequences do not match in the arguments.
+        request_body["stop_sequences"] = json!(["Paris"]);
         request_body["stream"] = json!(streaming);
         let response = call_messages(&app, request_body).await;
         let status = response.status();
@@ -942,13 +935,13 @@ async fn truncated_tool_calls_preserve_ids_and_stop_reason() {
             assert_eq!(arguments_for_block(0), r#"{"city":"Paris"}"#);
             assert_eq!(arguments_for_block(1), r#"{"city":"#);
             let terminal_delta = &events[events.len() - 2]["delta"];
-            assert_eq!(terminal_delta["stop_reason"], stop_reason);
-            assert_eq!(terminal_delta["stop_sequence"], json!(stop_sequence));
+            assert_eq!(terminal_delta["stop_reason"], "max_tokens");
+            assert_eq!(terminal_delta["stop_sequence"], json!(null));
             assert_eq!(events.last().unwrap()["type"], "message_stop");
         } else {
             let message: serde_json::Value = serde_json::from_str(response_body).unwrap();
-            assert_eq!(message["stop_reason"], stop_reason);
-            assert_eq!(message["stop_sequence"], json!(stop_sequence));
+            assert_eq!(message["stop_reason"], "max_tokens");
+            assert_eq!(message["stop_sequence"], json!(null));
             assert_eq!(
                 message["content"],
                 json!([
@@ -957,6 +950,50 @@ async fn truncated_tool_calls_preserve_ids_and_stop_reason() {
                 ])
             );
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn stop_sequence_ends_the_text_but_not_the_thinking() {
+    for streaming in [false, true] {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+            vec![(
+                token_ids("<think>a STOP</think>ok STOP, b"),
+                Some(EngineCoreFinishReason::Length),
+            )],
+        )
+        .await;
+        let mut request_body = messages_request();
+        request_body["stop_sequences"] = json!(["STOP"]);
+        request_body["stream"] = json!(streaming);
+        let response = call_messages(&app, request_body).await;
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        engine_task.await.unwrap();
+        let response_body = std::str::from_utf8(&bytes).unwrap();
+
+        let (thinking, text, stop) = if streaming {
+            let events = sse_json_payloads(response_body);
+            let collect = |field: &str| -> String {
+                events.iter().filter_map(|event| event["delta"][field].as_str()).collect()
+            };
+            let stop = events[events.len() - 2]["delta"].clone();
+            (collect("thinking"), collect("text"), stop)
+        } else {
+            let message: serde_json::Value = serde_json::from_str(response_body).unwrap();
+            let block = |index: usize, field: &str| {
+                message["content"][index][field].as_str().unwrap_or_default().to_string()
+            };
+            (block(0, "thinking"), block(1, "text"), message.clone())
+        };
+        assert_eq!(
+            (thinking.as_str(), text.as_str()),
+            ("a STOP", "ok "),
+            "stream={streaming}: {response_body}"
+        );
+        assert_eq!(stop["stop_reason"], "stop_sequence");
+        assert_eq!(stop["stop_sequence"], "STOP");
     }
 }
 
