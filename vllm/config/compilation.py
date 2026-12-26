@@ -1318,6 +1318,17 @@ class CompilationConfig:
                 else:
                     assert isinstance(x, int)
                     computed_compile_sizes.append(x)
+        if (
+            computed_compile_sizes
+            and envs.VLLM_BATCH_INVARIANT
+            and self.mode == CompilationMode.VLLM_COMPILE
+            and self.backend == "inductor"
+        ):
+            logger.warning_once(
+                "Ignoring compile_sizes with VLLM_BATCH_INVARIANT=1 because "
+                "static and dynamic Inductor graphs can produce different logprobs."
+            )
+            computed_compile_sizes.clear()
         self.compile_sizes = computed_compile_sizes
 
         # make sure the sizes are in ascending order
