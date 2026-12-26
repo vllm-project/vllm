@@ -30,6 +30,8 @@ MOE_INTER = 512
 MAX_R = 16
 MAX_L = 4
 MAX_T = 32
+# gfx942 (MI300X): the widest launch whose stages fit its 64 KB of LDS
+GFX942_MAX_T = 12
 
 # weight formats a launch is built for
 MOE_FORMATS = ("mxfp4", "bf16")  # routed + shared experts

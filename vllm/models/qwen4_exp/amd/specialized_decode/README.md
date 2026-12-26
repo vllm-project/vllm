@@ -1,6 +1,7 @@
-# Qwen4-35B-A3B specialized decode (MI355X, `--monokernel`)
+# Qwen4-35B-A3B specialized decode (MI355X, MI300X, `--monokernel`)
 
-An opt-in decode path for Qwen4-35B-A3B (Qwen4Exp) at TP1 on MI355X (gfx950). A step that is a
+An opt-in decode path for Qwen4-35B-A3B (Qwen4Exp) at TP1 on MI355X (gfx950), and with a
+narrower scope on MI300X (gfx942, see [MI300X](#mi300x-gfx942)). A step that is a
 pure uniform MTP verify (R requests x num_speculative_tokens + 1 rows) or a pure decode step
 (R x 1) of at most 16 rows, eager or replayed from a FULL CUDA graph, runs its decoder layers as
 persistent FlyDSL launches. Each launch is 256 CTAs x 512 threads, one per CU.
@@ -46,7 +47,8 @@ Unsupported deployments fail at startup and list every reason (`runtime.unsuppor
 - a speculative method other than MTP;
 - more than 3 draft tokens;
 - another model's shapes;
-- a GPU other than gfx950;
+- a GPU other than gfx950 or an MI300X (the other gfx942 GPUs, MI325X included, are not
+  validated);
 - a GPU with fewer than 256 CUs (a partition such as DPX).
 
 ## Layout
@@ -59,15 +61,44 @@ mono/
   kernel.py  the FlyDSL kernel of one launch (build_qwen4_mono_kernel)
   packing.py bf16 tile packing, pointer-table rows
   runner.py  scratch, step epoch, built and flyc.compile'd launchers
-  common/    device runtime (guard, sync, ops, plan, epoch, peer)
+  common/    device runtime (guard, sync, ops, plan, epoch, peer), compile target (arch, gfx942)
 ```
 
-Tests: `tests/models/qwen4_exp/amd_specialized_decode/test_mono_gdn.py`. Each launch is checked against
-a torch reference of vLLM's decoder layer on random weights: both expert formats, f32 and bf16
-SSM states, both conv-state layouts, 1-8 requests x 4 tokens and 1-16 x 1, 3-layer launches that
-share cache tensors with their own slots, launches that open with a QSA layer's half (from its
-attention output, before or after the gate and o_proj) and launches that close with a QSA
+Tests: `tests/models/qwen4_exp/amd_specialized_decode/test_mono_gdn.py` (on an MI300X: the
+bf16-expert cases of every width it serves, and the split plan's launches whole). Each launch is
+checked against a torch reference of vLLM's decoder layer on random weights: both expert formats,
+f32 and bf16 SSM states, both conv-state layouts, 1-8 requests x 4 tokens and 1-16 x 1, 3-layer
+launches that share cache tensors with their own slots, launches that open with a QSA layer's half
+(from its attention output, before or after the gate and o_proj) and launches that close with a QSA
 layer's attention mix.
+
+## MI300X (gfx942)
+
+gfx942 has 64 KB of LDS a workgroup (gfx950: 160 KB) and lacks the 16x16x32 bf16 MFMA, the
+permlane swaps, the MXFP4 MFMA and the OCP FP8 conversions. On an MI300X (the GPU
+`vllm.platforms.rocm` names `AMD_Instinct_MI300X`) the launches therefore serve:
+
+- **the split plan only** (12 launches): the full mode's QSA attention needs 135 KB of LDS
+  and OCP FP8, so vLLM runs the QSA attention, the PLE block, the final mixer and the MTP
+  drafter, as it does on gfx950 when the full mode does not fit;
+- **bf16 routed experts only**: serve the BF16 checkpoint without `--quantization`; MXFP4
+  experts are refused at startup;
+- **steps of at most 12 rows** (`GFX942_MAX_T` in `mono/config.py`): 1-3 requests with 3 draft
+  tokens, 1-12 without speculative decoding; wider steps run the stock forward.
+
+A step replays the CUDA graph of the next captured request count, and the launches are captured
+for the counts whose rows fit. With 3 draft tokens vLLM captures 1, 2, 4, 6, ... requests by
+default, so the launches serve steps of 1 and 2 requests: a step of 3 requests replays the
+4-request graph (16 rows), a stock one here. With 3 added to
+`decode_cudagraph_capture_request_sizes` it has a 12-row graph of its own and runs a launch.
+Without speculative decoding the default counts are 1, 2, 4, 8, 16, ...: the launches serve
+steps of 1-8 requests.
+
+The kernel differs there in four places (`mono/common/arch.py`: `GFX942`): the bf16 MFMA is
+two 16x16x16 MFMAs (`mono/common/gfx942.py`), lane exchanges at offsets 16 / 32 are shuffles,
+the LDS arena is 64 KB with the work areas right above the one accumulator tile in use, and
+out_proj stages its K in two parts from 5 rows. A launch is still 256 CTAs x 512 threads; the
+48 other CUs of an MI300X stay idle.
 
 ## Full mode
 
