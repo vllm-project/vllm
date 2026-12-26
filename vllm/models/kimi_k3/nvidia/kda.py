@@ -1029,6 +1029,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         state_indices = m.spec_state_indices_tensor[: m.num_spec_decodes, 0]
         records = self.recoverssm_records
         assert records is not None
+        assert m.recoverssm_commit is not None
         conv_state, state = self.kv_cache[:2]
         if self.recoverssm_backend == "cute":
             assert self.recoverssm_verify is not None
@@ -1044,6 +1045,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 records=records,
                 query_start_loc=query_start_loc,
                 state_indices=state_indices,
+                record_rows=m.recoverssm_commit.record_rows,
                 num_accepted_tokens=m.num_accepted_tokens,
                 conv_state=conv_state,
                 conv_weight=conv_weight,
@@ -1088,6 +1090,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             records=records,
             query_start_loc=query_start_loc,
             state_indices=state_indices,
+            record_rows=m.recoverssm_commit.record_rows,
             spec_query_len=self.spec_query_len,
             out=out,
         )

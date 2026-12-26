@@ -208,6 +208,7 @@ def _handler(posted, pp_size=2):
             recv.idx_mapping_np,
             recv.need_sampled_mask,
             recv.gen_at_receive_np,
+            deferred_state=recv.deferred_state,
         )
 
     handler._post_recv.side_effect = post
@@ -305,3 +306,67 @@ def test_receive_of_freed_requests_is_still_posted():
 
     assert posted == [2]
     assert outputs is None
+
+
+def test_pp4_reused_request_slot_drops_old_deferred_state():
+    posted: list[int] = []
+    handler = _handler(posted, pp_size=4)
+    old_state = object()
+    batch = _decode_batch(1)
+    batch.idx_mapping = torch.tensor([3])
+    batch.idx_mapping_np = np.array([3], dtype=np.int32)
+    pp_utils.PPHandler.receive(
+        handler, batch, recv_drafts=False, deferred_state=old_state
+    )
+    assert handler.req_idx_gen_np[3] == 0
+    pp_utils.PPHandler.on_req_idx_freed(handler, 3)
+    assert handler.req_idx_gen_np[3] == 1
+    pp_utils.PPHandler._post_recvs(handler, len(handler.queue))
+    handler.queue.rotate(1)
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    assert outputs is None
+
+    new_state = object()
+    pp_utils.PPHandler.receive(
+        handler, batch, recv_drafts=False, deferred_state=new_state
+    )
+    pp_utils.PPHandler._post_recvs(handler, len(handler.queue))
+    handler.queue.rotate(1)
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    assert outputs is not None and outputs["deferred_state"] is new_state
+
+
+def test_deferred_state_follows_deferred_and_pending_recv_lifecycle():
+    posted: list[int] = []
+    handler = _handler(posted)
+    state = object()
+    batch = _decode_batch(2)
+    batch.idx_mapping = np.array([3, 4], dtype=np.int32)
+
+    pp_utils.PPHandler.receive(handler, batch, recv_drafts=False, deferred_state=state)
+    assert handler.queue[-1].deferred_state is state
+
+    pp_utils.PPHandler._post_recvs(handler, len(handler.queue))
+    assert handler.queue[-1].deferred_state is state
+    handler.queue.popleft()
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    assert outputs is not None and outputs["deferred_state"] is state
+
+
+def test_deferred_state_survives_no_forward_and_is_dropped_without_sample():
+    posted: list[int] = []
+    handler = _handler(posted)
+    state = object()
+    batch = _decode_batch(2)
+    batch.idx_mapping = np.array([3, 4], dtype=np.int32)
+    pp_utils.PPHandler.receive(handler, batch, recv_drafts=False, deferred_state=state)
+
+    pp_utils.PPHandler.get_prev_sampled_outputs(handler, has_forward=False)
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    assert outputs is not None and outputs["deferred_state"] is state
+
+    all_prefill = _batch(num_computed=[0], prefill_len=[4096], num_scheduled=[448])
+    assert not pp_utils.PPHandler.receive(
+        handler, all_prefill, recv_drafts=False, deferred_state=state
+    )
+    assert handler.queue[-1] is None

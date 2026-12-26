@@ -22,6 +22,7 @@ from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.mamba2_attn import (
@@ -49,7 +50,11 @@ from vllm.v1.worker.utils import AttentionGroup
 def _recoverssm_attn_groups(layer_name: str) -> list[list[AttentionGroup]]:
     """RecoverSSMState.record_step reads only each group's `layer_names` and
     `metadata_builders`."""
-    group = SimpleNamespace(layer_names=[layer_name], metadata_builders=[object()])
+    group = SimpleNamespace(
+        layer_names=[layer_name],
+        metadata_builders=[object()],
+        get_metadata_builder=lambda _ubatch_id: object(),
+    )
     return [[group]]  # type: ignore[list-item]  # stand-in group
 
 
@@ -270,6 +275,9 @@ def test_mrv2_graph_inputs_keep_state_staging_for_replayssm() -> None:
 def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> None:
     state = object.__new__(MambaHybridModelState)
     state.num_speculative_tokens = 0
+    state.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1)
+    )
     state.model_config = SimpleNamespace(max_model_len=8192)
     state.prefix_caching = False
     state._use_replayssm_trackers = False
@@ -1013,7 +1021,214 @@ def test_recoverssm_commits_accepted_window_after_v2_sampling() -> None:
         num_accepted_tokens=num_accepted_tokens,
     )
 
-    metadata.commit_recoverssm_state.assert_called_once_with(num_sampled)
+    metadata.commit_recoverssm_state.assert_called_once_with(
+        num_sampled, idx_mapping=None
+    )
+
+
+def test_recoverssm_pp_take_step_is_explicit_and_dummy_safe() -> None:
+    state = RecoverSSMState()
+    attn_groups = _recoverssm_attn_groups("layer")
+    dummy = Mock(spec=RecoverSSMMetadata)
+    real = Mock(spec=RecoverSSMMetadata)
+    real.commit_recoverssm_state.return_value = None
+    state.record_step({"layer": dummy}, attn_groups, for_capture=False)
+    state.record_step({"layer": real}, attn_groups, for_capture=False)
+    pending = state.take_step()
+    assert pending == (real,)
+    assert state.take_step() is None
+    state.commit_step(
+        0,
+        torch.tensor([0]),
+        state_indices=None,
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+    )
+    real.commit_recoverssm_state.assert_not_called()
+    num_sampled = torch.tensor([2], dtype=torch.int32)
+    idx_mapping = torch.tensor([0], dtype=torch.int32)
+    state.commit_step(
+        num_sampled,
+        idx_mapping,
+        state_indices=None,
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+        step=pending,
+    )
+    real.commit_recoverssm_state.assert_called_once_with(
+        num_sampled, idx_mapping=idx_mapping
+    )
+    dummy.commit_recoverssm_state.assert_not_called()
+
+    state.record_step({"layer": dummy}, attn_groups, for_capture=True)
+    assert state.take_step() is None
+
+
+def test_recoverssm_immediate_mixed_batch_preserves_explicit_deferred_step() -> None:
+    state = RecoverSSMState()
+    metadata = Mock(spec=RecoverSSMMetadata)
+    metadata.commit_recoverssm_state.return_value = None
+    deferred = (metadata,)
+
+    state.commit_step(
+        0,
+        torch.tensor([0]),
+        state_indices=None,
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+        step=deferred,
+    )
+    state.commit_step(
+        torch.tensor([2]),
+        torch.tensor([0]),
+        state_indices=None,
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+        step=deferred,
+    )
+    metadata.commit_recoverssm_state.assert_called_once()
+
+
+def test_recoverssm_non_full_dummy_step_is_discarded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = object.__new__(MambaHybridModelState)
+    state.num_speculative_tokens = 0
+    state.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1)
+    )
+    state.model_config = SimpleNamespace(max_model_len=8192)
+    state.prefix_caching = False
+    state._use_replayssm_trackers = False
+    state.recoverssm = RecoverSSMState()
+    input_batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=1,
+        num_reqs_after_padding=1,
+        num_tokens_after_padding=1,
+        query_start_loc_np=np.array([0, 1], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        num_scheduled_tokens=np.array([1], dtype=np.int32),
+        max_query_len=1,
+        seq_lens_cpu_upper_bound=torch.tensor([1], dtype=torch.int32),
+        seq_lens=torch.tensor([1], dtype=torch.int32),
+        is_prefilling_np=np.array([False]),
+        prefill_runs_as_decode_np=None,
+        dcp_local_seq_lens=None,
+        positions=torch.tensor([0], dtype=torch.int64),
+        prompt_lens=None,
+        mamba_prefill_checkpoints=None,
+    )
+    dummy_metadata = Mock(spec=RecoverSSMMetadata)
+    monkeypatch.setattr(
+        mamba_hybrid,
+        "build_attn_metadata",
+        lambda **_kwargs: {"layer": dummy_metadata},
+    )
+    groups = _recoverssm_attn_groups("layer")
+    state.prepare_attn(
+        input_batch=input_batch,
+        cudagraph_mode=CUDAGraphMode.PIECEWISE,
+        block_tables=(),
+        slot_mappings=torch.empty(0, dtype=torch.int64),
+        attn_groups=groups,
+        kv_cache_config=Mock(),
+    )
+
+    assert state.take_deferred_postprocess_state() == (dummy_metadata,)
+    dummy_metadata.commit_recoverssm_state.assert_not_called()
+    assert state.take_deferred_postprocess_state() is None
+
+
+@pytest.mark.skipif(not HAS_GPU, reason="Requires CUDA or XPU")
+@pytest.mark.parametrize("is_last_rank", [False, True])
+def test_recoverssm_pp_capture_binds_slots_only_on_non_last_rank(
+    monkeypatch: pytest.MonkeyPatch,
+    is_last_rank: bool,
+) -> None:
+    config = create_vllm_config(max_num_seqs=8, max_num_batched_tokens=32)
+    config.parallel_config.pipeline_parallel_size = 2
+    config.cache_config.use_replayssm = True
+    config.cache_config.use_kda_recoverssm = True
+    config.cache_config.enable_prefix_caching = False
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=2
+    )
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    register_mamba_layers(config, ["layer"], None)
+    builder = KimiK3KDAMetadataBuilder(
+        MambaSpec(block_size=16, shapes=((16, 64),), dtypes=(torch.float16,)),
+        ["layer"],
+        config,
+        torch.device(GPU_DEVICE),
+    )
+    builder.recoverssm_pp_request_slots = None
+    builder.recoverssm_context = Mock()
+    group = AttentionGroup(
+        GDNAttentionBackend,  # type: ignore[type-abstract]
+        ["layer"],
+        builder.kv_cache_spec,
+        kv_cache_group_id=0,
+        metadata_builders=[builder],
+    )
+
+    state = object.__new__(MambaHybridModelState)
+    state.vllm_config = config
+    state.device = torch.device(GPU_DEVICE)
+    state.num_speculative_tokens = 2
+    state.model_config = config.model_config
+    state.prefix_caching = False
+    state._use_replayssm_trackers = False
+    state.recoverssm = RecoverSSMState()
+    state._mamba_num_accepted_tokens_batch = None
+    state.num_accepted_tokens_gpu = torch.ones(8, dtype=torch.int32, device=GPU_DEVICE)
+    batch = SimpleNamespace(
+        num_reqs=4,
+        num_tokens=12,
+        num_reqs_after_padding=4,
+        num_tokens_after_padding=12,
+        query_start_loc_np=np.array([0, 3, 6, 9, 12], dtype=np.int32),
+        query_start_loc=torch.arange(0, 13, 3, dtype=torch.int32, device=GPU_DEVICE),
+        num_scheduled_tokens=np.full(4, 3, dtype=np.int32),
+        max_query_len=3,
+        seq_lens_cpu_upper_bound=torch.full((4,), 10, dtype=torch.int32),
+        seq_lens=torch.full((4,), 10, dtype=torch.int32, device=GPU_DEVICE),
+        is_prefilling_np=np.zeros(4, dtype=bool),
+        prefill_runs_as_decode_np=None,
+        num_draft_tokens_per_req=np.full(4, 2, dtype=np.int32),
+        idx_mapping=torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=GPU_DEVICE),
+        dcp_local_seq_lens=None,
+        positions=torch.zeros(12, dtype=torch.int64, device=GPU_DEVICE),
+        prompt_lens=None,
+        mamba_prefill_checkpoints=None,
+    )
+    monkeypatch.setattr(
+        mamba_hybrid, "get_pp_group", lambda: SimpleNamespace(is_last_rank=is_last_rank)
+    )
+    metadata = state.prepare_attn(
+        batch,
+        CUDAGraphMode.FULL,
+        block_tables=(torch.ones(4, 8, dtype=torch.int32, device=GPU_DEVICE),),
+        slot_mappings=torch.zeros(1, 12, dtype=torch.int64, device=GPU_DEVICE),
+        attn_groups=[[group]],
+        kv_cache_config=KVCacheConfig(
+            num_blocks=32,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroup.from_layers(
+                    {"layer": MambaManager.layer_config(group.kv_cache_spec)}
+                )
+            ],
+        ),
+        for_capture=True,
+    )["layer"]
+    if is_last_rank:
+        assert builder.recoverssm_pp_request_slots is None
+        assert metadata.recoverssm_commit.record_rows is None
+    else:
+        torch.testing.assert_close(
+            builder.recoverssm_pp_request_slots,
+            torch.arange(4, dtype=torch.int32, device=GPU_DEVICE),
+        )
+        assert metadata.recoverssm_commit.record_rows.data_ptr() == (
+            builder.pp_record_rows().data_ptr()
+        )
 
 
 @pytest.mark.skipif(not HAS_GPU, reason="Requires CUDA or XPU")

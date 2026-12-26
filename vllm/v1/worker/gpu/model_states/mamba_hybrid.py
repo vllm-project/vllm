@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -10,6 +10,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.parallel_state import get_pp_group
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -35,7 +36,10 @@ from vllm.v1.worker.mamba_utils import (
     validate_mamba_state_copy_funcs,
 )
 from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
+
+if TYPE_CHECKING:
+    from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
 
 
 @dataclass
@@ -347,6 +351,24 @@ class MambaHybridModelState(DefaultModelState):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
+        if self.recoverssm is not None:
+            for group_list in attn_groups:
+                for group in groups_with_metadata_builders(group_list):
+                    builder = group.get_metadata_builder(0)
+                    if (
+                        self.vllm_config.parallel_config.pipeline_parallel_size > 1
+                        and not get_pp_group().is_last_rank
+                        and hasattr(builder, "recoverssm_pp_request_slots")
+                    ):
+                        builder = cast("KimiK3KDAMetadataBuilder", builder)
+                        builder.recoverssm_pp_request_slots = (
+                            torch.arange(
+                                num_reqs, dtype=torch.int32, device=self.device
+                            )
+                            if for_capture
+                            else input_batch.idx_mapping
+                        )
+                        builder.recoverssm_snapshot_commits = not for_capture
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -393,6 +415,7 @@ class MambaHybridModelState(DefaultModelState):
         idx_mapping: torch.Tensor,
         num_sampled: torch.Tensor | int,
         num_computed_tokens: torch.Tensor | None = None,
+        deferred_state: Any = None,
     ) -> None:
         # Chunked prefill does not sample a token, so num_sampled can be 0.
         # Mamba treats num_accepted_tokens=1 as the neutral non-spec value.
@@ -422,6 +445,7 @@ class MambaHybridModelState(DefaultModelState):
                     self._mamba_state_idx_gpu if self.prefix_caching else None
                 ),
                 num_accepted_tokens=self.num_accepted_tokens_gpu,
+                step=deferred_state,
             )
 
         if not num_reqs:
@@ -447,6 +471,11 @@ class MambaHybridModelState(DefaultModelState):
             idx_mapping,
             num_computed_tokens,
         )
+
+    def take_deferred_postprocess_state(self) -> Any:
+        if self.recoverssm is None:
+            return None
+        return self.recoverssm.take_step()
 
     def _publish_replayssm_trackers(
         self,

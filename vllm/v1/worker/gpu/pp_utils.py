@@ -4,7 +4,7 @@
 
 from collections import deque
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -38,6 +38,7 @@ class PendingRecv:
     # detect requests aborted since then.
     gen_at_receive_np: np.ndarray  # [num_reqs]
     draft_tokens: torch.Tensor | None = None  # [num_reqs, num_speculative_steps]
+    deferred_state: Any = None
 
 
 @dataclass(slots=True)
@@ -51,6 +52,7 @@ class DeferredRecv:
     idx_mapping_np: np.ndarray  # [num_reqs]
     need_sampled_mask: np.ndarray  # [num_reqs]
     gen_at_receive_np: np.ndarray  # [num_reqs]
+    deferred_state: Any = None
 
 
 def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
@@ -377,6 +379,7 @@ class PPHandler:
             num_rejected=slot.num_rejected,
             idx_mapping=idx_mapping,
             draft_tokens=slot.draft_tokens,
+            deferred_state=slot.deferred_state,
         )
 
     def broadcast_drafts(self, draft_tokens: torch.Tensor) -> None:
@@ -388,7 +391,9 @@ class PPHandler:
                 self.broadcasts["drafts"].send({"drafts": draft_tokens})
                 draft_tokens.record_stream(self.broadcast_stream)
 
-    def receive(self, input_batch: InputBatch, recv_drafts: bool) -> bool:
+    def receive(
+        self, input_batch: InputBatch, recv_drafts: bool, deferred_state: Any = None
+    ) -> bool:
         """Returns True iff sampled tokens need to be gathered from *all*
         requests in the batch. `recv_drafts` must match whether the last rank
         calls `broadcast_drafts` for this step."""
@@ -411,6 +416,7 @@ class PPHandler:
             input_batch.idx_mapping_np,
             need_sampled_mask,
             gen_at_receive_np,
+            deferred_state,
         )
         self.queue[-1] = recv
         immediate = not self.broadcasts["sampled"].can_defer_recv()
@@ -459,6 +465,7 @@ class PPHandler:
             recv.need_sampled_mask,
             recv.gen_at_receive_np,
             draft_tokens,
+            recv.deferred_state,
         )
 
     def broadcast(

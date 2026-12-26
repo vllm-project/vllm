@@ -24,7 +24,6 @@ class RecoverSSMState:
         for_capture: bool,
     ) -> None:
         if for_capture:
-            self._step = None
             return
 
         step: list[RecoverSSMMetadata] = []
@@ -35,6 +34,10 @@ class RecoverSSMState:
                     step.append(metadata)
         self._step = tuple(step)
 
+    def take_step(self) -> tuple[RecoverSSMMetadata, ...] | None:
+        step, self._step = self._step, None
+        return step
+
     def commit_step(
         self,
         num_sampled: torch.Tensor | int,
@@ -42,14 +45,25 @@ class RecoverSSMState:
         *,
         state_indices: torch.Tensor | None,
         num_accepted_tokens: torch.Tensor,
+        step: tuple[RecoverSSMMetadata, ...] | None = None,
     ) -> None:
-        step = self._step
-        self._step = None
-        if isinstance(num_sampled, int) or step is None:
+        if isinstance(num_sampled, int):
+            if step is None:
+                self._step = None
+            return
+        if step is None:
+            step = self.take_step()
+            deferred = False
+        else:
+            self._step = None
+            deferred = True
+        if step is None:
             return
 
         for metadata in step:
-            postprocess_meta = metadata.commit_recoverssm_state(num_sampled)
+            postprocess_meta = metadata.commit_recoverssm_state(
+                num_sampled, idx_mapping=idx_mapping if deferred else None
+            )
             if postprocess_meta is None:
                 continue
             assert state_indices is not None
