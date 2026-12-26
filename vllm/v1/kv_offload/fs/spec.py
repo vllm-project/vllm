@@ -28,6 +28,7 @@ class FSOffloadingSpec(OffloadingSpec):
     """Offloads KV directly between device memory and files, with the worker
     backend picked by the fs_backend key (see FSWorkerFactory)."""
 
+    supports_sync_loads = False
     extra_config_keys = OffloadingSpec.extra_config_keys | {
         "root_dir",
         "fs_index_size",
