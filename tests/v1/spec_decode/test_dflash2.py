@@ -10,12 +10,15 @@ import torch
 from tests.config_utils import create_test_vllm_config
 from vllm.config import CacheConfig, CompilationConfig, CompilationMode
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
 from vllm.model_executor.models.qwen3_dflash2 import (
     _grouped_conv,
     _score_edges,
     _score_edges_reference,
 )
+from vllm.model_executor.models.utils import WeightsMapper, map_draft_quant_config
 from vllm.platforms import current_platform
 from vllm.v1.watermarking.gumbel import GumbelWatermarker
 from vllm.v1.watermarking.spec_decode import DraftWatermarker
@@ -254,6 +257,90 @@ def test_beam_fp8_context_cache_matches_backend_and_replays(rows, cache_dtype):
             )
         graph.replay()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_draft_quant_exclusions_alias_fp8_ignored_layers():
+    """fp8 skips live in `ignored_layers` and must alias to the draft root.
+
+    `Fp8Config` keeps checkpoint `modules_to_not_convert` entries in
+    `ignored_layers` and matches them exactly, so globally numbered draft
+    modules are only skipped when both the offset and the `model.` root
+    alias are present. Prefix-rooted names, root-level modules, and checkpoint
+    aliases renamed by the model mapper need the same aliases (#61003).
+    """
+    quant_config = Fp8Config(
+        ignored_layers=[
+            "layers.0.attention_conv.kernel_projection",
+            "model.layers.1.attention_conv.kernel_projection",
+            "midlayer.mlp.gate_proj",
+            "encoder.fc",
+            "fc",
+            "layers.64.already_global",
+            "layers.2.mlp_conv*",
+            "*layers.3.self_attn.k_proj",
+        ]
+    )
+
+    map_draft_quant_config(
+        quant_config,
+        DFlashQwen3Model.hf_to_vllm_mapper,
+        "model",
+        64,
+        5,
+    )
+
+    aliases = quant_config.ignored_layers
+    assert "layers.64.attention_conv.kernel_projection" in aliases
+    assert "model.layers.64.attention_conv.kernel_projection" in aliases
+    assert "model.layers.65.attention_conv.kernel_projection" in aliases
+    assert "layers.64.mlp.gate_proj" in aliases
+    assert "model.layers.64.mlp.gate_proj" in aliases
+    assert aliases.count("model.fc") == 1
+    assert "layers.64.already_global" in aliases
+    assert aliases.count("model.layers.64.already_global") == 1
+    assert "layers.66.mlp_conv*" in aliases
+    assert "model.layers.66.mlp_conv*" in aliases
+    assert "*layers.67.self_attn.k_proj" in aliases
+    assert "model.*layers.67.self_attn.k_proj" not in aliases
+
+    before = list(aliases)
+    map_draft_quant_config(
+        quant_config,
+        DFlashQwen3Model.hf_to_vllm_mapper,
+        "model",
+        64,
+        5,
+    )
+    assert quant_config.ignored_layers == before
+
+
+def test_draft_quant_exclusions_alias_without_prefix():
+    quant_config = Fp8Config(
+        ignored_layers=["layers.0.attention_conv.kernel_projection", "encoder.fc"]
+    )
+
+    map_draft_quant_config(quant_config, DFlashQwen3Model.hf_to_vllm_mapper, "", 64, 5)
+
+    assert "layers.64.attention_conv.kernel_projection" in quant_config.ignored_layers
+    assert "fc" in quant_config.ignored_layers
+    assert "model.fc" not in quant_config.ignored_layers
+
+
+def test_draft_quant_exclusions_cover_other_quant_lists():
+    quant_config = SimpleNamespace(
+        ignored_layers=["layers.0.attn"],
+        modules_to_not_convert=["mlp"],
+        ignore_list=["layers.1.head"],
+        ignore=["re:.*proj", "layers.2.foo"],
+    )
+
+    map_draft_quant_config(quant_config, WeightsMapper(), "model", 8, 3)
+
+    assert "model.layers.8.attn" in quant_config.ignored_layers
+    assert "model.mlp" in quant_config.modules_to_not_convert
+    assert "model.layers.9.head" in quant_config.ignore_list
+    assert "re:.*proj" in quant_config.ignore
+    assert "model.layers.10.foo" in quant_config.ignore
 
 
 def test_selector_edges_match_sequential_reference():
