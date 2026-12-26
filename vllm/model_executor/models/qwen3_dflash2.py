@@ -11,6 +11,7 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
@@ -563,6 +564,28 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             scale=float(draft_config.get("output_multiplier", 1.0)),
             soft_cap=softcap if softcap > 0 else None,
         )
+        # The draft layers as one launch (`--monokernel`, ROCm), set after loading.
+        self.mono = None
+        self.vllm_config = vllm_config
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        if self.vllm_config.kernel_config.monokernel and current_platform.is_rocm():
+            from vllm.models.muse_spark.amd.mono.dflash2 import attach_drafter
+
+            attach_drafter(self)
+
+    def forward(  # type: ignore[override]
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.mono is not None:
+            out = self.mono.try_forward(self.model, input_ids, positions, inputs_embeds)
+            if out is not None:
+                return out
+        return super().forward(input_ids, positions, inputs_embeds)
 
     def compute_candidates(
         self, hidden_states: torch.Tensor

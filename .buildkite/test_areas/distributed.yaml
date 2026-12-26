@@ -596,6 +596,9 @@ steps:
       - vllm/platforms/rocm.py
       - vllm/models/muse_spark/amd/mono/
       - tests/distributed/test_muse_spark_drafter_fp8_kv.py
+      - tests/distributed/test_muse_spark_dflash2_layers.py
+      - vllm/model_executor/models/qwen3_dflash.py
+      - vllm/model_executor/models/qwen3_dflash2.py
       - vllm/models/ergo/amd/
       - vllm/v1/worker/gpu/sample/batch_shard.py
       - vllm/v1/worker/gpu/sample/gumbel.py
@@ -611,6 +614,7 @@ steps:
       - export TORCH_CPP_LOG_LEVEL=INFO
       - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
       - pytest -v -s tests/distributed/test_muse_spark_drafter_fp8_kv.py -m 'distributed(num_gpus=8)'
+      - pytest -v -s tests/distributed/test_muse_spark_dflash2_layers.py -m 'distributed(num_gpus=8)'
       - pytest -v -s tests/models/ergo/test_amd_markov_fp32.py -m 'distributed(num_gpus=8)'
 
 # Key kept from the former A100 step's mirror for job history and retries.
