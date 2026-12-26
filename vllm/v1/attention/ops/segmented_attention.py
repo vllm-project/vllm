@@ -426,13 +426,18 @@ def _segmented_attention_reduce(
     d = db * REDUCE_D + tl.arange(0, REDUCE_D)
     row = ((seq * HK + kh) * ROWS + m) * SPLITS
     lse = tl.load(LSE + row + s)
-    weights = tl.exp2(lse - tl.max(lse, 0))
+    max_lse = tl.max(lse, 0)
+    safe_max = tl.where(max_lse == float("-inf"), 0.0, max_lse)
+    weights = tl.exp2(lse - safe_max)
     part = tl.load(
         PART + (row + s)[:, None] * D + d[None, :],
         mask=d[None, :] < D,
         other=0.0,
     )
-    result = tl.sum(part * weights[:, None], 0) / tl.sum(weights, 0)
+    total_weight = tl.sum(weights, 0)
+    empty = total_weight == 0.0
+    safe_total = tl.where(empty, 1.0, total_weight)
+    result = tl.where(empty, 0.0, tl.sum(part * weights[:, None], 0) / safe_total)
     tl.store(
         OUT + (first + m // G) * O0 + (kh * G + m % G) * O1 + d,
         result,
