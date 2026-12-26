@@ -1080,7 +1080,9 @@ def rocm_fp8_mqa_logits(
             shape [M], dtype int32.
 
     Returns:
-        Logits tensor of shape [M, N], dtype `torch.float32`.
+        Logits tensor of shape [M, N], dtype `torch.float32`. The AITER paths
+        leave entries outside `[cu_seqlen_ks, cu_seqlen_ke)` unset; only the
+        torch fallback fills them with `-inf`. Callers must mask to the window.
 
     """
     from vllm._aiter_ops import rocm_aiter_ops
@@ -1091,7 +1093,7 @@ def rocm_fp8_mqa_logits(
         from aiter.ops.flydsl import flydsl_fp8_mqa_logits
 
         return flydsl_fp8_mqa_logits(
-            q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke
+            q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=False
         )
 
     if get_cdna_version() >= 4 and rocm_aiter_ops.is_enabled():
