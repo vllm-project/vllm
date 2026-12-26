@@ -12,7 +12,6 @@ import torch
 import torch.nn as nn
 from torch.distributed import P2POp
 
-from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import ParallelConfig, set_current_vllm_config
 from vllm.config.utils import hash_config_cached
@@ -456,21 +455,6 @@ class ElasticEPScalingExecutor:
 
         gc.collect()
         torch.accelerator.empty_cache()
-        self._switch_to_fresh_graph_pool()
-
-    def _switch_to_fresh_graph_pool(self) -> None:
-        # Libraries may keep capture-time tensors alive after their graphs are
-        # released (e.g. FlyDSL retains the last launch's DLPack arguments), so
-        # the old pool cannot be erased. Re-capturing into that pool trips the
-        # allocator's "use_count > 0" assert; capture into a fresh one instead.
-        platform_cls = type(current_platform)
-        if platform_cls._global_graph_pool is None:
-            return
-        new_pool = current_platform.graph_pool_handle()
-        platform_cls._global_graph_pool = new_pool
-
-        for wrapper in CUDAGraphWrapper._all_instances:
-            wrapper.graph_pool = new_pool
 
     def switch_and_remove(self) -> None:
         # Removing ranks skipped preparation, so wait for prior cleanup here.

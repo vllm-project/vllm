@@ -216,7 +216,6 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
-        self.pool: tuple[int, int] | None = None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
         self.capture_stream: torch.cuda.Stream | None = None
@@ -501,10 +500,6 @@ class CudaGraphManager:
         """
         if capture_descs is None:
             capture_descs = self._capture_descs
-        # Profiling and elastic EP can replace the shared pool between captures.
-        graph_pool = self.pool or current_platform.get_global_graph_pool()
-        if self.breakable_cg_runner is not None:
-            self.breakable_cg_runner.graph_pool = graph_pool
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
             if self.ubatch_runner is not None:
@@ -560,7 +555,10 @@ class CudaGraphManager:
                             torch.accelerator.synchronize()
                             free_before = torch.accelerator.get_memory_info()[0]
                         with (
-                            capture_pool(graph_pool, self.vllm_config) as pool,
+                            capture_pool(
+                                current_platform.get_global_graph_pool(),
+                                self.vllm_config,
+                            ) as pool,
                             torch.cuda.graph(
                                 graph, pool, stream=self._capture_stream(desc)
                             ),
@@ -1107,19 +1105,11 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
     gc.collect()
     torch.accelerator.empty_cache()
 
-    # Run the whole profiling phase against a throwaway CUDA graph pool by
-    # pointing the global graph pool singleton at it: objects that bind the
-    # pool lazily during profiling (speculator cudagraph managers, breakable
-    # runners created mid-capture) then land on the throwaway pool too. Pools
-    # bound before profiling (piecewise wrappers) are swapped explicitly in
-    # the inner block. Profiling graphs captured into the persistent global
-    # pool and then discarded would drop its use_count to 0, tripping the c10
-    # allocator's create_or_incref_pool assert when the real capture reuses
-    # that pool ("use_count > 0 INTERNAL ASSERT FAILED").
+    # Managers and wrappers resolve the shared pool at capture time. Keep
+    # profiling captures off the pool reserved for the real capture.
     platform_cls = type(current_platform)
     saved_global_pool = platform_cls._global_graph_pool
-    throwaway_pool = current_platform.graph_pool_handle()
-    platform_cls._global_graph_pool = throwaway_pool
+    platform_cls._global_graph_pool = current_platform.graph_pool_handle()
 
     try:
         with set_current_vllm_config(runner.vllm_config):
@@ -1131,15 +1121,9 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         # Don't count profiling captures; the real capture_model() runs later.
         saved_num_cudagraph_captured = compilation_counter.num_cudagraph_captured
         saved_capture_triggers = compilation_counter.num_gpu_runner_capture_triggers
-        original_pools = {
-            wrapper: wrapper.graph_pool for wrapper in CUDAGraphWrapper._all_instances
-        }
         try:
             if not runner.needs_cudagraph_capture():
                 return 0
-            manager.pool = throwaway_pool
-            for wrapper in original_pools:
-                wrapper.graph_pool = throwaway_pool
             manager._max_full_descs_to_capture = _FULL_GRAPH_PROFILING_SAMPLES
             mem_samples: list[int] = []
             manager._capture_mem_samples = mem_samples
@@ -1160,8 +1144,6 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             compilation_counter.num_gpu_runner_capture_triggers = saved_capture_triggers
             runner.release_graphs()
             CUDAGraphWrapper.clear_all_graphs()
-            for wrapper, pool in original_pools.items():
-                wrapper.graph_pool = pool
             # Drop local references before teardown detaches the runner's
             # manager and flushes the allocator.
             del manager
