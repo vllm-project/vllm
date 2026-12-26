@@ -470,8 +470,6 @@ class ECMooncakeScheduler:
             ):
                 continue
             transfer_id = self._request_transfer_id(request, index, media_index)
-            if transfer_id is None and self._uses_unlisted_local_input(request, index):
-                continue
             self._needed_by.setdefault(mm_hash, set()).add(request.request_id)
             self._needs.setdefault(request.request_id, set()).add(mm_hash)
             if transfer_id is not None:
@@ -500,6 +498,9 @@ class ECMooncakeScheduler:
             if record is not None:
                 self._scheduler_pending_work = True
                 all_ready = False
+            elif transfer_id is None and self._uses_unlisted_local_input(request, index):
+                # Reuse existing transfers by hash, but never wait for a new push.
+                continue
             elif getattr(request, "ec_transfer_params", None):
                 # Only requests with EC params expect a push.
                 waiting_id = transfer_id or f"{request.request_id}:{index}"

@@ -327,8 +327,7 @@ def test_mixed_prompt_embeds_only_wait_for_image(ec):
     assert ec.step().dropped == ["h"]
 
 
-@pytest.mark.parametrize("metadata_only", [False, True])
-def test_mixed_video_embeds_only_wait_for_missing_tensors(ec, metadata_only):
+def _mixed_video_request(ec, metadata_only=False):
     req = _request("r", ("image", "t"))
     # Put the video first to exercise hash matching for the image transfer.
     req.mm_features[0].mm_position = PlaceholderRange(offset=4, length=10)
@@ -349,6 +348,34 @@ def test_mixed_video_embeds_only_wait_for_missing_tensors(ec, metadata_only):
         ),
     )
     ec.sched._metadata_resolver._cache["video"] = {"video_grid_thw"}
+    return req
+
+
+@pytest.mark.parametrize("evicted", [False, True])
+def test_unlisted_video_reuses_existing_transfer(ec, evicted):
+    ec.push("v", "video")
+    if evicted:
+        first = _request("first", ("video", "v"))
+        assert not ec.sched.ensure_cache_available(first, 0)
+        ec.step()
+        ec.sched.update_state_after_alloc(first, 0)
+        ec.sched.update_state_after_free(first, 0)
+        ec.step(freed=["video"])
+
+    req = _mixed_video_request(ec)
+    ec.sched.on_new_request(req)
+    ec.push("t", "image")
+    assert not ec.sched.ensure_cache_available(req, 0)
+    assert ec.sched._transfers.get("v").state is SchedulerTransferState.LOADING
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.step()
+    assert ec.sched.ensure_cache_available(req, 0)
+    assert "video" in ec.encoder_cache
+
+
+@pytest.mark.parametrize("metadata_only", [False, True])
+def test_mixed_video_embeds_only_wait_for_missing_tensors(ec, metadata_only):
+    req = _mixed_video_request(ec, metadata_only)
 
     ec.sched.on_new_request(req)
     assert not ec.sched.ensure_cache_available(req, 0)
