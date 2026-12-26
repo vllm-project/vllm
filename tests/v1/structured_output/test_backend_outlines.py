@@ -127,3 +127,46 @@ class TestValidateRegexIsBuildable:
             except VLLMValidationError:
                 ours_ok = False
             assert ours_ok == core_ok
+
+    class TestUnicodePropertyEscapes:
+        """Regression tests for Unicode property escapes supported by
+        regex-automata (outlines_core) but rejected by Python stdlib re."""
+
+        @pytest.mark.parametrize(
+            "regex",
+            [
+                r"\p{L}+",
+                r"\p{N}+",
+                r"\P{L}+",
+                r"\p{General_Category=Letter}+",
+                r"\p{scx=Greek}+",
+                r"\pL+",
+                r"\PL+",
+                r"[\p{L}\d]+",
+                r"[^\p{Z}]+",
+                r"[]\p{L}]+",
+                r"[^]\p{L}]+",
+                r"[\p{L}]+$",
+                r"\\p{L}",
+                r"\p{L}{2,4}",
+            ],
+        )
+        def test_valid_unicode_property_escapes(self, regex):
+            validate_regex_is_buildable(regex)
+
+        @pytest.mark.parametrize(
+            "regex",
+            [
+                r"\p{}",
+                r"\p{L",
+                r"\p",
+                r"^\p{L}+",
+                r"\p{L}*$",
+                r"(\p{L})\1",
+                r"\p{L}(?=a)",
+                r"\p{L}\b",
+            ],
+        )
+        def test_invalid_or_unsupported_with_unicode_property_escapes(self, regex):
+            with pytest.raises(VLLMValidationError):
+                validate_regex_is_buildable(regex)

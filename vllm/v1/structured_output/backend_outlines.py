@@ -336,6 +336,71 @@ def _check_unsupported(parsed) -> None:
                     _check_unsupported(sub)
 
 
+def _mask_unicode_property_escapes(pattern: str) -> str:
+    """Replace Unicode property escapes with placeholders for stdlib ``re``.
+
+    ``outlines_core`` uses Rust's ``regex-automata`` crate, which supports
+    ``\\p{...}``, ``\\P{...}``, ``\\pX``, and ``\\PX``. Python's stdlib
+    ``re._parser`` rejects those escapes, so replace syntactically valid ones
+    solely for the structural pre-check while leaving the original pattern
+    unchanged for compilation and error messages.
+    """
+    out: list[str] = []
+    n = len(pattern)
+    i = 0
+    in_char_class = False
+    allow_literal_rbracket = False
+
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = pattern[i + 1]
+            if nxt in ("p", "P") and i + 2 < n:
+                if pattern[i + 2] == "{":
+                    end = pattern.find("}", i + 3)
+                    inner = pattern[i + 3 : end] if end != -1 else ""
+                    if (
+                        end > i + 3
+                        and "{" not in inner
+                        and "\n" not in inner
+                        and "\r" not in inner
+                    ):
+                        out.append("a" if in_char_class else "[a]")
+                        allow_literal_rbracket = False
+                        i = end + 1
+                        continue
+                elif pattern[i + 2].isascii() and pattern[i + 2].isalpha():
+                    out.append("a" if in_char_class else "[a]")
+                    allow_literal_rbracket = False
+                    i += 3
+                    continue
+            out.append(pattern[i : i + 2])
+            allow_literal_rbracket = False
+            i += 2
+            continue
+
+        if not in_char_class and ch == "[":
+            in_char_class = True
+            allow_literal_rbracket = True
+            if i + 1 < n and pattern[i + 1] == "^":
+                out.append("[^")
+                i += 2
+                continue
+            out.append("[")
+            i += 1
+            continue
+
+        if in_char_class:
+            if ch == "]" and not allow_literal_rbracket:
+                in_char_class = False
+            allow_literal_rbracket = False
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
 def validate_regex_is_buildable(pattern: str) -> None:
     """Validates that the input regex is not using unsupported features
     of the `regex-automata` crate (outlines_core regex engine) and has a
@@ -344,7 +409,7 @@ def validate_regex_is_buildable(pattern: str) -> None:
     https://docs.rs/regex-automata/latest/regex_automata/dfa/trait.Automaton.html#method.universal_start_state
     """
     try:
-        parsed = _parser.parse(pattern)
+        parsed = _parser.parse(_mask_unicode_property_escapes(pattern))
 
     except _constants.error as e:
         raise VLLMValidationError(f"Error parsing regex: {e}") from e
