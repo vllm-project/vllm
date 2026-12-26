@@ -95,6 +95,7 @@ class MockConnector(KVConnectorBase_V1):
         mock.build_kv_connector_stats = cls.build_kv_connector_stats
         mock.get_kv_connector_stats.return_value = None
         mock.get_mem_pool_context.return_value = None
+        mock.get_max_recompute_tokens.return_value = None
         return mock
 
     @classmethod
@@ -137,6 +138,7 @@ class MockHMAConnector(KVConnectorBase_V1, SupportsHMA):
         )
         mock.supports_transfer_polling = False
         mock.get_kv_connector_stats.return_value = None
+        mock.get_max_recompute_tokens.return_value = None
         return mock
 
     def start_load_kv(self, forward_context, **kwargs):
