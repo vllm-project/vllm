@@ -370,6 +370,23 @@ def test_adaptive_prefill_step_ids_do_not_collide_across_outstanding_steps():
     assert controller.pending == {}
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"data_parallel_size": 2},
+        {"num_speculative_tokens": 1},
+        {"enable_chunked_prefill": False},
+        {"scheduling_policy": "priority"},
+    ],
+)
+def test_adaptive_prefill_rejects_unsupported_configs(kwargs):
+    """The feature must refuse configurations it was never validated for
+    (multi-GPU parallelism, speculative decoding, non-FCFS scheduling, ...)
+    rather than silently running in an untested combination."""
+    with pytest.raises(ValueError, match="adaptive_prefill requires"):
+        create_scheduler(adaptive_prefill=True, **kwargs)
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("num_long,late_short", [(3, True), (4, False)])
 def test_adaptive_prefill_progress_with_fixed_step_overhead(
