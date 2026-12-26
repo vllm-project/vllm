@@ -377,7 +377,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 or extra.get("dspark_fused_markov", is_ampere())
             )
             and spec_config.draft_sample_method == "probabilistic"
-            and not spec_config.enable_adaptive_verification
+            # Under adaptive verification, validated for the specialized decode only.
+            and (
+                specialized_decode_requested
+                or not spec_config.enable_adaptive_verification
+            )
             and not vllm_config.model_config.use_fp64_gumbel
             and getattr(vllm_config, "watermark_config", None) is None
             and not vllm_config.parallel_config.enable_batch_sharded_sampling

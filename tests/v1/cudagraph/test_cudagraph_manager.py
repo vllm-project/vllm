@@ -974,6 +974,48 @@ def test_deepseek_v41_metadata_graphs_match_the_forward_graphs(
     assert sorted(n for n, _, _, _ in keys) == list(range(1, max(forward) + 1))
 
 
+def test_deepseek_v41_varlen_metadata_graphs_match_the_forward_graphs(monkeypatch):
+    """Under adaptive verification, a FULL decode step that fills its graph or
+    verifies every draft has a recorded metadata build, whatever its requests."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.runtime import (
+        metadata_graphs,
+    )
+
+    manager = _make_spec_decode_manager(
+        monkeypatch,
+        decode_query_len=4,
+        capture_sizes=[8, 16, 32, 64],
+        max_num_seqs=16,
+        varlen_decode=True,
+    )
+    vllm_config = manager.vllm_config
+    vllm_config.speculative_config = MagicMock(enable_adaptive_verification=True)
+    vllm_config.speculative_config.uses_dynamic_speculative_decoding.return_value = (
+        False
+    )
+    graphs = metadata_graphs.AttnMetadataCudaGraphs(vllm_config, 4)
+    keys = graphs.capture_keys()
+
+    for num_tokens in range(1, 65):
+        for num_reqs in range(-(-num_tokens // 4), min(num_tokens, 16) + 1):
+            desc = manager.dispatch(
+                num_reqs=num_reqs,
+                num_tokens=num_tokens,
+                uniform_token_count=None,
+                num_active_loras=0,
+                max_query_len=4,
+            )
+            assert desc.cg_mode == CUDAGraphMode.FULL
+            batch = SimpleNamespace(
+                has_prefill=False,
+                max_query_len=4,
+                num_tokens=num_tokens,
+                num_tokens_after_padding=desc.num_tokens,
+            )
+            recorded = num_tokens == desc.num_tokens or num_tokens % 4 == 0
+            assert (graphs.key(batch, desc.cg_mode) in keys) == recorded
+
+
 def test_decode_graph_must_hold_every_request(monkeypatch):
     """A decode batch with more requests than its tokens imply (prefill context
     parallel shards the tokens) takes no decode graph too small for it, and
