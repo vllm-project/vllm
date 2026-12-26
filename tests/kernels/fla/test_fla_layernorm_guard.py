@@ -12,6 +12,7 @@ from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
     layer_norm_fwd,
     layernorm_fn,
     rms_norm_ref,
+    rmsnorm_fn,
 )
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import set_random_seed
@@ -593,6 +594,59 @@ def test_rmsnorm_gated_int64_row_offset() -> None:
     rows = torch.tensor([0, *range(num_tokens - 4, num_tokens)], device=device)
     ref = rms_norm_ref(x[rows], weight, None, z=z[rows], eps=1e-6)
     torch.testing.assert_close(out[rows], ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("is_rms_norm", [True, False])
+@pytest.mark.parametrize("norm_before_gate", [False, True])
+@pytest.mark.parametrize("aligned", [True, False])
+@torch.inference_mode()
+def test_strided_row_inputs(
+    is_rms_norm: bool,
+    norm_before_gate: bool,
+    aligned: bool,
+) -> None:
+    torch.manual_seed(0)
+    device = torch.device(DEVICE)
+    dtype = torch.bfloat16
+    num_tokens, hidden_size, group_size = 128, 256, 64
+    offset, pad = (0, 64) if aligned else (1, 65)
+
+    x_strided = torch.randn(num_tokens, hidden_size + pad, device=device, dtype=dtype)[
+        :, offset : offset + hidden_size
+    ]
+    z_strided = torch.randn(num_tokens, hidden_size + pad, device=device, dtype=dtype)[
+        :, offset : offset + hidden_size
+    ]
+    assert not x_strided.is_contiguous() and not z_strided.is_contiguous()
+
+    weight = torch.randn(hidden_size, device=device, dtype=dtype)
+    bias = None if is_rms_norm else torch.randn(hidden_size, device=device, dtype=dtype)
+    fn = rmsnorm_fn if is_rms_norm else layernorm_fn
+
+    out_strided = fn(
+        x_strided,
+        weight,
+        bias,
+        z=z_strided,
+        eps=1e-5,
+        group_size=group_size,
+        norm_before_gate=norm_before_gate,
+    )
+    out_contig = fn(
+        x_strided.contiguous(),
+        weight,
+        bias,
+        z=z_strided.contiguous(),
+        eps=1e-5,
+        group_size=group_size,
+        norm_before_gate=norm_before_gate,
+    )
+
+    assert out_strided.is_contiguous()
+    if aligned:
+        assert torch.equal(out_strided, out_contig)
+    else:
+        torch.testing.assert_close(out_strided, out_contig, rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":
