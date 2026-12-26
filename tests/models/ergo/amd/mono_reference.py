@@ -17,6 +17,7 @@
   order and its bf16 roundings separate the two.
 """
 
+import inspect
 import json
 import tempfile
 import zlib
@@ -97,6 +98,16 @@ def on_gfx950() -> bool:
     return on_gfx950()
 
 
+def w2_rows_ready() -> bool:
+    """Whether the installed amd_kernels lays w2 out in rows
+    (`ergo_relu2_row_skip`)."""
+    try:
+        from amd_kernels.moe import prepare_relu2_norm_expert_weights
+    except ImportError:
+        return False
+    return "w2_rows" in inspect.signature(prepare_relu2_norm_expert_weights).parameters
+
+
 # ---------------------------------------------------------------- the model
 
 
@@ -162,9 +173,10 @@ def _fill(name: str, t: torch.Tensor, rank: int) -> None:
     def randn(scale=1.0, shift=0.0):
         return torch.randn(t.shape, generator=g, device=t.device) * scale + shift
 
-    u8 = t.view(torch.uint8) if t.dtype in (torch.uint8, torch.float4_e2m1fn_x2) else t
-    if t.dtype == torch.uint8 and "scale" in name:
-        t.copy_(torch.randint(117, 122, t.shape, generator=g, device=t.device))
+    byte_types = (torch.uint8, torch.float4_e2m1fn_x2, torch.float8_e8m0fnu)
+    u8 = t.view(torch.uint8) if t.dtype in byte_types else t
+    if u8.dtype == torch.uint8 and "scale" in name:
+        u8.copy_(torch.randint(117, 122, t.shape, generator=g, device=t.device))
     elif u8.dtype == torch.uint8:
         u8.copy_(torch.randint(0, 256, u8.shape, generator=g, device=t.device))
     elif not torch.is_floating_point(t):

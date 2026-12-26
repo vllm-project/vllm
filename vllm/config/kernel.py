@@ -385,11 +385,12 @@ class AmdKernelsConfig:
     Off: no copy, both routes stay on the stock linears."""
 
     ergo_fused_ep_prefill: bool = False
-    """Ergo `moe_fused_ep` route: on token-sharded prefill steps
-    (`VLLM_RESIDUAL_SP_MIN_TOKENS`), run `amd_kernels` fused expert-parallel
-    MoE (`moe.relu2_norm_expert_parallel`, BF16 combine) together with
-    replicated shared-expert weights so the MoE block needs no TP all-gather
-    or reduce-scatter. Requires expert parallelism without EPLB."""
+    """Ergo `moe_fused_ep` route: shard steps of 1024 tokens or more by token
+    and run their MoE as `amd_kernels` fused expert-parallel MoE
+    (`moe.relu2_norm_expert_parallel`, BF16 combine) together with replicated
+    shared-expert weights, so the MoE block needs no TP all-gather or
+    reduce-scatter. Requires expert parallelism without EPLB, and a BF16 or
+    online-MXFP8 shared expert."""
 
     ergo_fused_ep_shared_mxfp8: bool = False
     """With `ergo_fused_ep_prefill` on MX-capable ROCm hardware (CDNA4+), store
@@ -397,12 +398,22 @@ class AmdKernelsConfig:
     activations to MXFP8 (~8.1 GiB vs ~15.8 GiB per GPU at TP8 for BF16). Off
     by default: on real checkpoint layers MXFP8 adds about 2-4% relative error
     on the shared expert's output against BF16's 0.2-0.3%. Falls back to BF16
-    when MXFP8 is unavailable."""
+    when MXFP8 is unavailable. A shared expert quantized to MXFP8 online
+    (`--quantization-config` targets) always gets an MXFP8 replica of its own
+    weights; this field only affects BF16 ones."""
 
-    ergo_prefill_fp8kv_max_query_len: int = Field(default=4096, gt=0)
+    ergo_prefill_fp8kv_max_query_len: int = Field(default=8192, gt=0)
     """Ergo `attn_prefill_fp8kv` route: largest `max_seqlen_q` routed to
-    `amd_kernels` `fp8kv_prefill` (default 4096; raising to 8192 covers
-    8K-token chunked-prefill extends over long FP8 global KV prefixes)."""
+    `amd_kernels` `fp8kv_prefill`."""
+
+    ergo_relu2_row_skip: bool = False
+    """Ergo `moe_experts` route: re-lay each routed expert's down projection
+    in place at load (no extra memory) so that a decode step reads only the
+    intermediate rows whose ReLU² activation is nonzero for some token of an
+    expert's row block; `ergo_fused_ep_prefill` reads the same layout. The
+    route must serve every other MoE call: it needs expert parallelism, and
+    EPLB, weight transfer and `--monokernel` (which runs the smallest decode
+    steps faster) are refused. Off: AITER's layout."""
 
     @field_validator("disabled_routes", mode="before")
     @classmethod
@@ -504,6 +515,19 @@ class KernelConfig:
     tokens. This evens out the ranks' expert work, at the cost of a second,
     sliced copy of the routed experts on every rank, taken from the KV cache:
     their size divided by the TP size, about 67 GiB a GPU for Ergo at TP8."""
+
+    ring_expert_copies: int = Field(default=0, ge=0)
+    """Ergo on ROCm with expert parallelism (TP8): every rank also holds copies
+    of up to this many routed experts of the previous rank's block (H), and each
+    step runs a picked expert with a copy on whichever holder evens out the
+    ranks' expert work (a ring placement; the paths that run it, at present
+    `monokernel` and the amd_kernels `moe_experts` route; on that placement,
+    below 32 copies, `amd_kernels.ergo_fused_ep_prefill` also sends routes of
+    copied experts to their copies from 256 rows a rank). Below the block size
+    (32) the copied experts follow the traffic (re-chosen every 1000 steps); at
+    32 they are the whole block.
+    Memory against speed: the copies take H + 1 slots (32 at H >= 31), each
+    one expert of every MoE layer, from the KV cache. 0: off."""
 
     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see

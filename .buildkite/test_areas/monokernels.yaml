@@ -294,6 +294,7 @@ steps:
   - docker/Dockerfile.rocm_base
   - vllm/models/ergo/amd/
   - vllm/models/ergo/configs.py
+  - vllm/distributed/pp_transport/rocm_sdma.py
   - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
   - vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
@@ -313,6 +314,7 @@ steps:
   - tests/models/ergo/amd/test_mono_numerics.py
   - tests/models/ergo/amd/test_mono_layers.py
   - tests/models/ergo/amd/test_mono_model.py
+  - tests/models/ergo/amd/test_ring_experts.py
   commands:
   # the host checks that need AITER or FlyDSL (not in the CPU image, where
   # the ":cpu: Ergo ROCm MonoKernel (host)" step skips them): the expert
@@ -322,11 +324,13 @@ steps:
     -k "aiters_shuffle or scratch_and_peer or unbuildable or launch_compiles"
   # one layer launch against a float64 reference of the layer
   - pytest -v -s tests/models/ergo/amd/test_mono_launch.py
+  # the moe_experts route on the ring placement, 8 ranks
+  - pytest -v -s tests/models/ergo/amd/test_ring_experts.py
   # one launch, stage by stage, against vLLM's own ops; graph replay
   - pytest -v -s tests/models/ergo/amd/test_mono_numerics.py
   # a whole step of ErgoModel.forward with the launch against the stock layers
   - pytest -v -s tests/models/ergo/amd/test_mono_layers.py
-  # the engine: greedy decodes with --monokernel on and off
+  # the engine: greedy decodes without --monokernel, with it, and on the ring placement
   - pytest -v -s tests/models/ergo/amd/test_mono_model.py
 
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"

@@ -1375,7 +1375,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("true", "1")
     ),
     # Minimum tokens per forward for residual sequence parallelism in supported
-    # models Default: 1024;
+    # models. Default: 1024. Ergo on ROCm (off with QuickReduce quantization):
+    # unset, the model picks its sharded steps; a set value shards every step
+    # of at least that many tokens and floors the fused-EP MoE minimum (0: none).
     "VLLM_RESIDUAL_SP_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1024")
     ),
