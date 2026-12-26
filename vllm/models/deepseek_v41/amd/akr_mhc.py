@@ -587,10 +587,8 @@ def post_load(model, draft: bool) -> None:
     if not draft and (ROUTES.on("mhc_wo_b") or ROUTES.on("mhc_ffn")):
         for layer in ready:
             layer.akr_mhc.post_load_chains()
-    is_reload = getattr(model, "_akr_post_load_done", False)
     device = ready[0].hc_attn_fn.device
-    if not is_reload:
-        warmup_mhc_post_pre_rmsnorm(HC, HIDDEN, device)
+    warmup_mhc_post_pre_rmsnorm(HC, HIDDEN, device)
     if (
         not draft
         and ROUTES.on("mhc_tail")
@@ -601,8 +599,7 @@ def post_load(model, draft: bool) -> None:
         )
     ):
         inner.akr_tail_ready = True
-        if not is_reload:
-            warmup_mhc_post_collapse_rmsnorm(HC, HIDDEN, device)
+        warmup_mhc_post_collapse_rmsnorm(HC, HIDDEN, device)
     logger.info(
         "amd_kernels mHC (%s): %d layers", "draft" if draft else "target", len(ready)
     )

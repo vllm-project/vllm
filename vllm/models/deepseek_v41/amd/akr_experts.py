@@ -126,7 +126,6 @@ def post_load(model, draft: bool) -> None:
         if not draft:
             ROUTES.fail("fused_ep8", ctx)
         return
-    is_reload = getattr(model, "_akr_post_load_done", False)
     u8 = torch.uint8
     for experts in layers:
         # views of the MegaMoE tensors AITER already shuffled (no copy)
@@ -145,6 +144,5 @@ def post_load(model, draft: bool) -> None:
             experts.akr = FusedEp8(ctx, weights)
         else:
             refill_derived(experts.akr, "weights", weights)
-    if not is_reload:
-        ctx.warm_up(first.akr.weights)
+    ctx.warm_up(first.akr.weights)
     logger.info("amd_kernels fused_ep8 on %d layers", len(layers))

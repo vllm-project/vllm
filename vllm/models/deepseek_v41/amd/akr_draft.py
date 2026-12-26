@@ -69,14 +69,13 @@ def post_load(model, draft: bool) -> None:
     if not ROUTES.on("lm_head") or head is None:
         return
     w = getattr(head, "base_layer", head).weight
-    is_reload = getattr(model, "_akr_post_load_done", False)
     if w.dtype == torch.bfloat16 and w.is_cuda and head.tp_size == 1:
         refill_derived(
             head,
             "akr_lm_head",
             prepared(
                 "lm_head",
-                prepare_bf16_gemm(w.data, shuffle=False, warm_up=not is_reload),
+                prepare_bf16_gemm(w.data, shuffle=False),
             ),
         )
     if getattr(head, "akr_lm_head", None) is None:

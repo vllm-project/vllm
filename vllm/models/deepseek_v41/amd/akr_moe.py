@@ -270,7 +270,6 @@ def _shared_gate_up(mlp):
 def post_load(model, draft: bool) -> None:
     from vllm.models.deepseek_v4.amd.model import DeepseekV4MLP, DeepseekV4MoE
 
-    is_reload = getattr(model, "_akr_post_load_done", False)
     route = "draft_router" if draft else "router"
     routers = shared = 0
     first_shared = None
@@ -279,22 +278,7 @@ def post_load(model, draft: bool) -> None:
             # any MoE route on: the shared expert runs serially (see above)
             mod.akr_serial_shared = True
             if ROUTES.on(route):
-                if is_reload and mod.akr_router is not None:
-                    from amd_kernels.moe import router_shuffle_gate
-
-                    # Reload only re-shuffles gate weights; skip 61x kernel warmups.
-                    mod.akr_router.weight.copy_(
-                        router_shuffle_gate(
-                            mod.gate.weight.data, mod.n_activated_experts
-                        )
-                    )
-                    if (
-                        mod.akr_router.bias.data_ptr()
-                        != mod.gate.e_score_correction_bias.data.data_ptr()
-                    ):
-                        mod.akr_router.bias.copy_(mod.gate.e_score_correction_bias.data)
-                else:
-                    refill_derived(mod, "akr_router", prepared(route, _router(mod)))
+                refill_derived(mod, "akr_router", prepared(route, _router(mod)))
                 routers += mod.akr_router is not None
         elif isinstance(mod, DeepseekV4MLP) and ROUTES.on("shared_expert"):
             gate_up = prepared("shared_expert", _shared_gate_up(mod))
@@ -305,7 +289,7 @@ def post_load(model, draft: bool) -> None:
                     refill_derived(mod.akr, "gate_up", gate_up)
                 shared += 1
                 first_shared = first_shared or mod
-    if first_shared is not None and not is_reload:
+    if first_shared is not None:
         first_shared.akr.warmup(first_shared)
     logger.info(
         "amd_kernels MoE block (%s): %s on %d layers, shared expert on %d",

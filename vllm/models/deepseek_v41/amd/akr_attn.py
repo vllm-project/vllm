@@ -334,7 +334,6 @@ def post_load(model, draft: bool) -> None:
         for m in model.modules()
         if isinstance(m, DeepseekV41ROCMAiterMLAAttention) and m.akr is not None
     ]
-    is_reload = getattr(model, "_akr_post_load_done", False)
     for layer in layers:
         st, ind, comp = layer.akr, layer.indexer, layer.compressor
         if ROUTES.on("wq_b"):
@@ -373,7 +372,7 @@ def post_load(model, draft: bool) -> None:
         if comp is not None and comp.akr is not None:
             wk_mod = getattr(ind.wk, "base_layer", ind.wk)
             refill_derived(comp.akr, "wk", compressor_shuffle_wk(wk_mod.weight.data))
-    if layers and ROUTES.on("norm_dual") and not is_reload:
+    if layers and ROUTES.on("norm_dual"):
         layer = layers[0]
         warmup_rmsnorm_dual_mxfp8(
             layer.q_lora_rank, layer.head_dim, layer.q_norm.weight.device
