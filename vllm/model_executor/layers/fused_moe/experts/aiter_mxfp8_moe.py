@@ -85,6 +85,10 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
         return True
 
     @staticmethod
+    def supports_lora() -> bool:
+        return False
+
+    @staticmethod
     def _supports_expert_bias() -> bool:
         return False
 

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -80,16 +82,20 @@ class FourierRotaryEmbedding(RotaryEmbedding):
             )
         )
 
-        inv_freq_idx_selected = torch.ones_like(inv_freq, dtype=torch.bool)
+        # `inv_freq` decreases monotonically, so the selected entries are always
+        # a prefix. Count them in Python and take a slice: indexing with a
+        # boolean mask calls `torch.nonzero()`, which fails on meta tensors
+        # (e.g. under `no_init_weights`), and reading a comparison back would
+        # call `.item()` on one too.
         if self.num_inv_freq is not None:
-            inv_freq_idx_selected[self.num_inv_freq :] = False
-        else:
-            inv_freq_idx_selected = inv_freq > (
-                2.0 * torch.pi / self.max_position_embeddings
-            )
+            return inv_freq[: self.num_inv_freq]
 
-        inv_freq = inv_freq[inv_freq_idx_selected]
-        return inv_freq
+        num_selected = math.ceil(
+            (self.rotary_dim // 2)
+            * math.log(self.max_position_embeddings / (2.0 * math.pi))
+            / math.log(base)
+        )
+        return inv_freq[: max(0, min(self.rotary_dim // 2, num_selected))]
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         """Compute the cos and sin cache."""

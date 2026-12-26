@@ -80,6 +80,8 @@ def test_other_content_is_unchanged(message):
 class _RecordingRenderer(BaseRenderer):
     """Records the messages that the chat path hands to `render_messages`."""
 
+    tokenize_in_chat_template = False
+
     def __init__(self):
         # No super().__init__: the stages below stand in for everything that
         # needs a config or a tokenizer.

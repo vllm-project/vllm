@@ -100,6 +100,7 @@ def async_tensor_h2d(
 
 
 torch_utils.async_tensor_h2d = async_tensor_h2d
+torch_utils._StreamPlaceholder = _StreamPlaceholder  # ty: ignore[invalid-assignment]
 
 if HAS_TRITON:
     # Patch model runner APIs used by the Triton CPU runner.
