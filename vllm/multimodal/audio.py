@@ -455,7 +455,8 @@ def split_audio(
         List of 1D audio chunks.
 
     Raises:
-        AssertionError: If `audio_data` is not 1D.
+        ValueError: If `audio_data` is not 1D, or if the chunk size derived
+            from `sample_rate * max_clip_duration_s` is not positive.
 
     Example:
         >>> audio = np.random.randn(1040000)  # 65 seconds at 16kHz
@@ -476,6 +477,12 @@ def split_audio(
         )
 
     chunk_size = int(sample_rate * max_clip_duration_s)
+    if chunk_size <= 0:
+        raise ValueError(
+            "split_audio requires sample_rate * max_clip_duration_s to be "
+            f"at least 1 sample, got sample_rate={sample_rate}, "
+            f"max_clip_duration_s={max_clip_duration_s}"
+        )
     overlap_size = int(sample_rate * overlap_duration_s)
     chunks = []
     i = 0
