@@ -800,6 +800,18 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             priorities=render_params["priorities"],
         )
 
+    def _is_score_template_document_first(self) -> bool:
+        if not (self.supports_score_template and self.model is not None):
+            return False
+        query_marker = "__VLLM_SCORE_QUERY__"
+        doc_marker = "__VLLM_SCORE_DOC__"
+        template = self.model.get_score_template(query_marker, doc_marker)
+        if template is None:
+            return False
+        doc_idx = template.find(doc_marker)
+        query_idx = template.find(query_marker)
+        return doc_idx != -1 and query_idx != -1 and doc_idx < query_idx
+
     def get_score_prompt(
         self,
         data_1: ScoreData,
@@ -846,8 +858,15 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 else given_format
             )
 
+        doc_first = self._is_score_template_document_first()
+        parse_kwargs: dict[str, Any] = {
+            "content_format": content_format,
+            "media_io_kwargs": media_io_kwargs,
+        }
+        if chat_template is None and doc_first:
+            parse_kwargs["document_first"] = True
         conversation, mm_data, mm_uuids = parse_score_messages(
-            data_1, data_2, model_config, content_format, media_io_kwargs
+            data_1, data_2, model_config, **parse_kwargs
         )
 
         # Limit text before composing the pair, preserving image blocks.
@@ -941,8 +960,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 self._validate_text_length(len(full_prompt), "prompt")
                 prompt_inputs = tokenizer(full_prompt, **encode_kwargs)
             except ChatTemplateResolutionError:
+                fallback_kwargs: dict[str, Any] = {"media_io_kwargs": media_io_kwargs}
+                if doc_first:
+                    fallback_kwargs["document_first"] = True
                 conversation, mm_data, mm_uuids = parse_score_messages(
-                    data_1, data_2, model_config, media_io_kwargs=media_io_kwargs
+                    data_1, data_2, model_config, **fallback_kwargs
                 )
                 prompt_1, prompt_2 = (message["content"] for message in conversation)
                 assert isinstance(prompt_1, str) and isinstance(prompt_2, str)

@@ -261,13 +261,28 @@ def parse_score_messages(
     model_config: ModelConfig,
     content_format: ChatTemplateContentFormat = "string",
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+    document_first: bool = False,
 ) -> tuple[
     list[ConversationMessage], MultiModalDataDict | None, MultiModalUUIDDict | None
 ]:
-    """Parse a scoring pair, retaining content blocks for OpenAI-format templates."""
+    """Parse a scoring pair, retaining content blocks for OpenAI-format templates.
+
+    When `document_first` is True, document multimodal items are registered
+    before query items so `mm_data` and `mm_uuids` match document-first score
+    templates, while `conversation` remains `[query, document]`.
+    """
     mm_tracker = MultiModalItemTracker(model_config, media_io_kwargs)
-    conversation = _parse_score_content("query", data_1, mm_tracker, content_format)
-    conversation += _parse_score_content("document", data_2, mm_tracker, content_format)
+    if document_first:
+        doc_conversation = _parse_score_content(
+            "document", data_2, mm_tracker, content_format
+        )
+        conversation = _parse_score_content("query", data_1, mm_tracker, content_format)
+        conversation += doc_conversation
+    else:
+        conversation = _parse_score_content("query", data_1, mm_tracker, content_format)
+        conversation += _parse_score_content(
+            "document", data_2, mm_tracker, content_format
+        )
     mm_items, mm_uuids = mm_tracker.resolve_items()
     return conversation, mm_items, mm_uuids
 
