@@ -272,7 +272,11 @@ def nearer(x: Bounded, round_to: Callable[[torch.Tensor], torch.Tensor]) -> Boun
     of `x.value`, rounds to a grid point somewhere between the two ends of that
     interval rounded. Both ends are reachable, which makes the result *exact*
     and not a bound: no smaller error is sound and no larger one is needed.
-    Most of the time the three roundings agree and the error is zero.
+    Most of the time the three roundings agree and the error is zero. Exact to
+    float64, that is: an error below float64's own spacing at the value moves
+    neither end and comes back settled. That needs an error more than 2^52
+    times smaller than the value carrying it, which a declaration that is not
+    already exactly zero does not produce.
 
     Nothing here reasons about step sizes, which is the point. A half-step
     argument has to know which side of a binade boundary it is on, because the

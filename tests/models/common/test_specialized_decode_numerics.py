@@ -1076,8 +1076,11 @@ def test_an_exact_tie_is_settled_only_when_the_input_carries_no_error():
     tie = torch.tensor([1.0 + 2.0**-8], dtype=R.F64)
     assert B.emulated_rounding(B.Bounded.exact(tie)).value.item() == 1.0
     assert B.emulated_rounding(B.Bounded.exact(tie)).error.item() == 0.0
-    nudged = B.emulated_rounding(B.Bounded(tie, torch.full_like(tie, 1e-30)))
-    assert nudged.error.item() > 0.0
+    # Well above float64's own spacing at 1 and well below the bf16 step, so
+    # the interval really does straddle the tie: the low end still rounds to
+    # 1, the high end has crossed and rounds to the bf16 above.
+    nudged = B.emulated_rounding(B.Bounded(tie, torch.full_like(tie, 2.0**-30)))
+    assert nudged.error.item() == 2.0**-7
 
 
 def test_an_emulated_rounding_of_an_exactly_zero_value_is_settled():
