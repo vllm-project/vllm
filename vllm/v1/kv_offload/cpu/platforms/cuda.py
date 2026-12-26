@@ -17,6 +17,8 @@ from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.utils.inflight_d2h import register_inflight_d2h
+from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.engines.factory import CopyEngineFactory
 from vllm.v1.kv_offload.cpu.engines.torch import TorchEngineConfig
@@ -93,6 +95,25 @@ def swap_blocks_batch(
         n,
         BYTES_PER_CHUNK=bytes_per_chunk,
     )
+
+
+def _swap_blocks_batch_d2h(
+    src_addrs: torch.Tensor,
+    dst_addrs: torch.Tensor,
+    sizes: torch.Tensor,
+    is_src_access_order_any: bool = False,
+) -> None:
+    """Issue device->CPU `swap_blocks_batch` and track completion so small
+    control-plane D2H readbacks can bypass Copy Engine HoL blocking."""
+    ops.swap_blocks_batch(
+        src_addrs,
+        dst_addrs,
+        sizes,
+        is_src_access_order_any=is_src_access_order_any,
+    )
+    done_event = torch.Event(blocking=False)
+    done_event.record()
+    register_inflight_d2h(done_event.query)
 
 
 def _clear_pending_device_error() -> None:
@@ -179,9 +200,15 @@ class CudaRuntime(DeviceRuntime):
         page_sizes: Sequence[int],
     ) -> Callable[..., None]:
         # device->CPU is bandwidth-bound; the dedicated copy engine beats
-        # Triton. The Triton kernel dereferences CPU pointers on the GPU,
-        # which is only valid for pinned host memory.
-        if device_to_cpu or not host_memory_is_pinned:
+        # Triton. Signal in-flight CUDA D2H offloads so small control-plane
+        # readbacks can bypass Copy Engine HoL blocking via UVA SM writes.
+        if device_to_cpu:
+            if not current_platform.is_confidential_compute() and is_uva_available():
+                return _swap_blocks_batch_d2h
+            return ops.swap_blocks_batch
+        # The Triton kernel dereferences CPU pointers on the GPU, which is
+        # only valid for pinned host memory.
+        if not host_memory_is_pinned:
             return ops.swap_blocks_batch
         # Fall back to the C++ DMA path where Triton isn't usable.
         if not HAS_TRITON:
