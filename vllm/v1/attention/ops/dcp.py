@@ -2056,6 +2056,16 @@ def run_split_fa2_dcp_context_attention(
         device=query_across_dcp.device,
     )
 
+    # FlashAttention 2 mishandles a row with no keys: the kernel returns
+    # early but still stores its LSE at an offset that assumes a padded batch,
+    # so the store lands in another row or past the buffer
+    # (vllm-project/flash-attention#238). The extend region is not ordered,
+    # so a new prompt without context can sit inside it (#77626). Give every
+    # row at least one key to read, and blank the rows without context below;
+    # an LSE of -inf makes the DCP combine skip them.
+    has_context = dcp_context_kv_lens[: cu_seqlens_q.shape[0] - 1] > 0
+    key_lens = torch.clamp(dcp_context_kv_lens, min=1)
+
     if num_decode_tokens > 0:
         _, decode_context_lse = flash_attn_varlen_func(
             q=query_across_dcp[:num_decode_tokens],
@@ -2064,7 +2074,7 @@ def run_split_fa2_dcp_context_attention(
             out=dcp_context_out[:num_decode_tokens],
             cu_seqlens_q=cu_seqlens_q[: num_decode_reqs + 1],
             max_seqlen_q=1,
-            seqused_k=dcp_context_kv_lens[:num_decode_reqs],
+            seqused_k=key_lens[:num_decode_reqs],
             max_seqlen_k=max_dcp_context_kv_len,
             softmax_scale=softmax_scale,
             causal=False,
@@ -2101,7 +2111,7 @@ def run_split_fa2_dcp_context_attention(
             out=dcp_context_out[prefill_start:prefill_end],
             cu_seqlens_q=prefill_query_start_loc,
             max_seqlen_q=max_seqlen_q,
-            seqused_k=dcp_context_kv_lens[prefill_req_slice],
+            seqused_k=key_lens[prefill_req_slice],
             max_seqlen_k=max_dcp_context_kv_len,
             softmax_scale=softmax_scale,
             causal=False,
@@ -2119,4 +2129,10 @@ def run_split_fa2_dcp_context_attention(
         )
         context_lse[:, prefill_start:prefill_end] = prefill_context_lse
 
+    query_lens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+    has_context_tokens = has_context.repeat_interleave(
+        query_lens, output_size=query_across_dcp.shape[0]
+    )
+    dcp_context_out.masked_fill_(~has_context_tokens[:, None, None], 0)
+    context_lse.masked_fill_(~has_context_tokens[None, :], -torch.inf)
     return dcp_context_out, context_lse
