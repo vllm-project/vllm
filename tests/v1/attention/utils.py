@@ -142,7 +142,12 @@ def assert_draft_decode_metadata_matches_rebuild(
     expected_decode_type: type[Any] | None = None,
 ) -> None:
     """Assert fused draft decode metadata reuse matches a step-2 rebuild."""
-    step1 = create_common_attn_metadata(batch_spec, block_size, device)
+    step2_spec = replace(
+        batch_spec, seq_lens=[length + 1 for length in batch_spec.seq_lens]
+    )
+    step1 = create_common_attn_metadata(step2_spec, block_size, device)
+    step1.seq_lens.sub_(1)
+    step1 = replace(step1, seq_lens_cpu_upper_bound=step1.seq_lens.cpu())
     reused = builder.build(common_prefix_len=0, common_attn_metadata=step1)
     step1.seq_lens.add_(1)
     builder.update_draft_decode_metadata(reused)
