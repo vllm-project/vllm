@@ -1124,6 +1124,17 @@ def test_cpu_spec_cpu_bytes_to_use_overrides_default_num_blocks():
     assert spec.num_chunks == baseline.num_chunks
 
 
+@pytest.mark.parametrize("ttl_s", [0, -1, 3601, float("nan"), float("inf")])
+def test_cpu_spec_rejects_out_of_range_default_retention_ttl(ttl_s):
+    with pytest.raises(ValueError, match="default_retention_ttl_s"):
+        _create_spec(extra_config={"default_retention_ttl_s": ttl_s})
+
+
+@pytest.mark.parametrize("spec_cls", [CPUOffloadingSpec, TieringOffloadingSpec])
+def test_default_retention_ttl_is_an_accepted_extra_config_key(spec_cls):
+    assert "default_retention_ttl_s" in spec_cls.get_extra_config_keys({})
+
+
 def test_duplicate_registration_raises():
     with pytest.raises(ValueError, match="is already registered"):
         OffloadingSpecFactory.register_spec(

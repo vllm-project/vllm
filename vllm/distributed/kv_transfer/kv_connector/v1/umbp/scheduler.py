@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -25,7 +25,11 @@ from vllm.v1.core.kv_cache_coordinator import (
     get_kv_cache_coordinator,
     replay_boundaries,
 )
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import (
+    BlockHashInfo,
+    KVCacheBlocks,
+    KVCacheManager,
+)
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -159,8 +163,8 @@ class _EventLookup:
     future: Future[Sequence[bool | None]]
 
 
-_LazyCandidate = tuple[KVCacheBlock, str, int, bytes]
-"""Block, key, group and hash of one lazy store candidate."""
+_LazyCandidate = tuple[int, str, int, bytes]
+"""Block ID, key, group and hash of one lazy store candidate."""
 
 
 class _LookupBlockPool(BlockPool):
@@ -326,7 +330,6 @@ class UMBPStoreConnectorScheduler:
         self._lookup_pool = _LookupBlockPool(
             self.hash_block_size, self.num_hash_lookahead_tokens
         )
-        self._local_cache_lookup: Callable[[int, bytes], bool] | None = None
         if self._lookup_coordinator is not None:
             self._lookup_coordinator.block_pool = self._lookup_pool
             for manager in self._lookup_coordinator.single_type_managers:
@@ -373,7 +376,7 @@ class UMBPStoreConnectorScheduler:
         self._requests: dict[str, Request] = {}
         self._request_trackers: dict[str, RequestTracker] = {}
         self._pending_finished_stores: dict[str, list[BlockTransferPlan]] = {}
-        self._gpu_block_pool: BlockPool | None = None
+        self._kv_cache_manager: KVCacheManager | None = None
         self._store_events: dict[int, _StoreEvent] = {}
         self._kv_events: list[KVCacheEvent] = []
         self._event_objects: dict[tuple[int, bytes], _EventObject] = {}
@@ -445,18 +448,13 @@ class UMBPStoreConnectorScheduler:
                 target += cdiv(max_num_batched_tokens, block_size)
         return 2 * target
 
-    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
-        self._gpu_block_pool = gpu_block_pool
-
-    def bind_local_cache_lookup(self, lookup: Callable[[int, bytes], bool]) -> None:
-        self._local_cache_lookup = lookup
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        self._kv_cache_manager = kv_cache_manager
 
     def _has_local_block(self, group_id: int, block_hash: bytes) -> bool:
-        if self._local_cache_lookup is not None:
-            return self._local_cache_lookup(group_id, block_hash)
-        pool = self._gpu_block_pool
-        return pool is not None and bool(
-            pool.get_cached_block(cast(BlockHash, block_hash), [group_id])
+        kv_cache_manager = self._kv_cache_manager
+        return kv_cache_manager is not None and kv_cache_manager.has_cached_block(
+            cast(BlockHash, block_hash), group_id
         )
 
     def bind_namespace(
@@ -1107,26 +1105,22 @@ class UMBPStoreConnectorScheduler:
                 ),
                 lazy_window_block_ids=lazy_window,
             )
-            if self._gpu_block_pool is not None:
-                self._gpu_block_pool.touch(
-                    [
-                        self._gpu_block_pool.blocks[block_id]
-                        for block_id in dict.fromkeys(
-                            block_id
-                            for plans in event_plan_groups
-                            for block_id in (
-                                plans.block_ids
-                                if isinstance(plans, BlockStoreBatch)
-                                else (plan.block_id for plan in plans)
-                            )
+            if self._kv_cache_manager is not None:
+                self._kv_cache_manager.touch_block_ids(
+                    dict.fromkeys(
+                        block_id
+                        for plans in event_plan_groups
+                        for block_id in (
+                            plans.block_ids
+                            if isinstance(plans, BlockStoreBatch)
+                            else (plan.block_id for plan in plans)
                         )
-                    ]
+                    )
                 )
                 # Transfer ownership from request-finish pins to the event.
                 for plans in finished_stores.values():
-                    self._gpu_block_pool.free_blocks(
-                        self._gpu_block_pool.blocks[block_id]
-                        for block_id in dict.fromkeys(plan.block_id for plan in plans)
+                    self._kv_cache_manager.free_block_ids(
+                        dict.fromkeys(plan.block_id for plan in plans)
                     )
         return meta
 
@@ -1134,9 +1128,9 @@ class UMBPStoreConnectorScheduler:
         self,
     ) -> tuple[list[BlockTransferPlan], tuple[int, ...], bool]:
         """Return plans, their blocks found in the window, and lookup success."""
-        pool = self._gpu_block_pool
+        kv_cache_manager = self._kv_cache_manager
         if (
-            pool is None
+            kv_cache_manager is None
             or self.runtime is None
             or self.codec is None
             or self._lazy_target_blocks <= 0
@@ -1156,50 +1150,46 @@ class UMBPStoreConnectorScheduler:
         expanded_chains: dict[int, int] = {}
         visited_by_group: dict[int, int] = {}
         unhashed = 0
-        walked: list[KVCacheBlock] = []
+        walked: list[BlockHashInfo] = []
         window_position: dict[int, int] = {}
         in_flight_keys = {
             key for event in self._store_events.values() for key in event.iter_keys()
         }
-        aliases = getattr(pool, "cached_block_hashes_by_block", {})
         prefix_groups = self.kv_cache_config.prefix_cacheable_group_ids
         settled = self._lazy_settled
         if recheck:
             settled.clear()
 
         def add_candidate(
-            block: KVCacheBlock,
+            block_id: int,
             key: str,
             group_id: int,
             block_hash: bytes,
         ) -> None:
             observed_keys.add(key)
             if not recheck and self._lazy_confirmed.get(key) == (
-                block.block_id,
+                block_id,
                 block_hash,
             ):
                 return
             if key in seen_keys or key in in_flight_keys:
                 return
             seen_keys.add(key)
-            candidates.append((block, key, group_id, block_hash))
+            candidates.append((block_id, key, group_id, block_hash))
 
-        for covered, block in enumerate(pool.free_block_queue.iter_blocks_after(None)):
-            if covered >= self._lazy_target_blocks:
-                break
-            if block.is_null or block.block_hash is None:
+        for covered, info in enumerate(
+            kv_cache_manager.iter_free_block_hashes(self._lazy_target_blocks)
+        ):
+            if info.block_id == NULL_BLOCK_ID or info.block_hash is None:
                 unhashed += 1
                 continue
-            window_position[block.block_id] = covered
+            window_position[info.block_id] = covered
             # Allocation moves this window nearly every step under load, so
             # most blocks were already resolved by an earlier scan.
-            if settled.get(block.block_id) == block.block_hash:
+            if settled.get(info.block_id) == info.block_hash:
                 continue
-            walked.append(block)
-            block_hashes = (
-                block.block_hash,
-                *aliases.get(block.block_id, ()),
-            )
+            walked.append(info)
+            block_hashes = (info.block_hash, *info.secondary_hashes)
             for block_hash_with_group in block_hashes:
                 group_id, block_hash, key = _decode_lazy_block_hash(
                     self.codec, block_hash_with_group
@@ -1207,9 +1197,9 @@ class UMBPStoreConnectorScheduler:
                 if group_id not in prefix_groups:
                     continue
                 visited_by_group[group_id] = visited_by_group.get(group_id, 0) + 1
-                add_candidate(block, key, group_id, block_hash)
+                add_candidate(info.block_id, key, group_id, block_hash)
 
-            chain_entry = self._lazy_prefix_chains_by_block.get(block.block_id)
+            chain_entry = self._lazy_prefix_chains_by_block.get(info.block_id)
             if chain_entry is None:
                 continue
             chain, chain_index = chain_entry
@@ -1218,12 +1208,12 @@ class UMBPStoreConnectorScheduler:
                 BlockHash(tail_hash), tail_group_id
             )
             if (
-                expected_tail_hash != block.block_hash
-                and expected_tail_hash not in aliases.get(block.block_id, ())
+                expected_tail_hash != info.block_hash
+                and expected_tail_hash not in info.secondary_hashes
             ):
                 # Block IDs are recycled. Do not expand a prefix chain whose
                 # tail identity no longer matches the free-queue block.
-                del self._lazy_prefix_chains_by_block[block.block_id]
+                del self._lazy_prefix_chains_by_block[info.block_id]
                 continue
             start = expanded_chains.get(id(chain), 0)
             if chain_index < start:
@@ -1236,22 +1226,24 @@ class UMBPStoreConnectorScheduler:
             ):
                 if key in seen_keys or key in in_flight_keys:
                     continue
-                prefix_block = pool.blocks[block_id]
+                if block_id == NULL_BLOCK_ID:
+                    continue
+                prefix_info = kv_cache_manager.get_block_hash_info(block_id)
                 expected_hash = make_block_hash_with_group_id(
                     BlockHash(block_hash), group_id
                 )
-                if prefix_block.is_null or (
-                    expected_hash != prefix_block.block_hash
-                    and expected_hash not in aliases.get(block_id, ())
+                if (
+                    expected_hash != prefix_info.block_hash
+                    and expected_hash not in prefix_info.secondary_hashes
                 ):
                     continue
-                add_candidate(prefix_block, key, group_id, block_hash)
+                add_candidate(block_id, key, group_id, block_hash)
 
         logger.debug(
             "UMBP lazy scan target=%d free=%d unhashed=%d walked=%d "
             "keys_by_group=%s candidates=%d",
             self._lazy_target_blocks,
-            getattr(pool.free_block_queue, "num_free_blocks", -1),
+            kv_cache_manager.get_num_free_blocks(),
             unhashed,
             len(walked),
             tuple(sorted(visited_by_group.items())),
@@ -1293,50 +1285,55 @@ class UMBPStoreConnectorScheduler:
         )
         return plans, tuple(window), ok
 
-    def _settle_lazy_blocks(self, walked: Sequence[KVCacheBlock]) -> None:
+    def _settle_lazy_blocks(self, walked: Sequence[BlockHashInfo]) -> None:
         """Mark walked blocks whose keys and prefix chain are all confirmed."""
-        assert self.codec is not None and self._gpu_block_pool is not None
-        pool = self._gpu_block_pool
-        aliases = getattr(pool, "cached_block_hashes_by_block", {})
+        assert self.codec is not None and self._kv_cache_manager is not None
+        kv_cache_manager = self._kv_cache_manager
         prefix_groups = self.kv_cache_config.prefix_cacheable_group_ids
         confirmed = self._lazy_confirmed
         closed: dict[int, int] = {}
-        for block in walked:
-            block_hash = block.block_hash
+        for info in walked:
+            block_id = info.block_id
+            block_hash = info.block_hash
             # Aliases can gain keys while the block is reused, which its
             # primary hash would not show.
-            if block_hash is None or block.block_id in aliases:
+            if block_hash is None or info.secondary_hashes:
                 continue
             group_id, raw_hash, key = _decode_lazy_block_hash(self.codec, block_hash)
             if group_id in prefix_groups and confirmed.get(key) != (
-                block.block_id,
+                block_id,
                 raw_hash,
             ):
                 continue
-            chain_entry = self._lazy_prefix_chains_by_block.get(block.block_id)
+            chain_entry = self._lazy_prefix_chains_by_block.get(block_id)
             if chain_entry is not None:
                 chain, chain_index = chain_entry
                 done = closed.get(id(chain))
                 if done is None:
                     done = 0
-                    for block_id, chain_key, chain_group, chain_hash in chain:
-                        if confirmed.get(chain_key) != (block_id, chain_hash):
+                    for prefix_id, chain_key, chain_group, chain_hash in chain:
+                        if (
+                            confirmed.get(chain_key) != (prefix_id, chain_hash)
+                            and prefix_id != NULL_BLOCK_ID
+                        ):
                             # The walk skips a recycled prefix block, so
                             # nothing is left to store for it.
-                            prefix_block = pool.blocks[block_id]
+                            prefix_info = kv_cache_manager.get_block_hash_info(
+                                prefix_id
+                            )
                             expected = make_block_hash_with_group_id(
                                 BlockHash(chain_hash), chain_group
                             )
-                            if not prefix_block.is_null and (
-                                expected == prefix_block.block_hash
-                                or expected in aliases.get(block_id, ())
+                            if (
+                                expected == prefix_info.block_hash
+                                or expected in prefix_info.secondary_hashes
                             ):
                                 break
                         done += 1
                     closed[id(chain)] = done
                 if done <= chain_index:
                     continue
-            self._lazy_settled[block.block_id] = block_hash
+            self._lazy_settled[block_id] = block_hash
 
     def _lazy_plans_for_hits(
         self,
@@ -1360,19 +1357,19 @@ class UMBPStoreConnectorScheduler:
             return [], False
         plans: list[BlockTransferPlan] = []
         offset = 0
-        for (block, key, group_id, block_hash), width in zip(
+        for (block_id, key, group_id, block_hash), width in zip(
             candidates, widths, strict=True
         ):
             start = offset
             offset += width
             if all(hits[start : start + width]):
-                self._lazy_confirmed[key] = (block.block_id, block_hash)
+                self._lazy_confirmed[key] = (block_id, block_hash)
                 continue
             self._lazy_confirmed.pop(key, None)
             plans.append(
                 BlockTransferPlan(
                     key=key,
-                    block_id=block.block_id,
+                    block_id=block_id,
                     group_id=group_id,
                     block_hash=block_hash,
                     block_size=self.group_block_sizes[group_id],
@@ -1825,12 +1822,10 @@ class UMBPStoreConnectorScheduler:
         )
         if not plans:
             return
-        pool = self._gpu_block_pool
-        assert pool is not None
+        kv_cache_manager = self._kv_cache_manager
+        assert kv_cache_manager is not None
         # Full blocks end before the partial tail, so their pins never overlap.
-        pool.touch(
-            [pool.blocks[block_id] for block_id in dict.fromkeys(plans.block_ids)]
-        )
+        kv_cache_manager.touch_block_ids(dict.fromkeys(plans.block_ids))
         self._pending_finished_stores.setdefault(request.request_id, []).extend(plans)
 
     def _register_lazy_prefix_chains(
@@ -1885,12 +1880,12 @@ class UMBPStoreConnectorScheduler:
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         """Pin finished boundary pages without delaying core request cleanup."""
-        pool = self._gpu_block_pool
+        kv_cache_manager = self._kv_cache_manager
         if (
             not self.store_enabled
             or self.codec is None
             or not partial_tail_offloads
-            or pool is None
+            or kv_cache_manager is None
         ):
             return False
         if request.request_id in self._pending_finished_stores:
@@ -1934,10 +1929,9 @@ class UMBPStoreConnectorScheduler:
                     return False
                 sources.setdefault(group_id, block_ids[group_id][index])
         plans: list[BlockTransferPlan] = []
+        num_gpu_blocks = kv_cache_manager.kv_cache_config.num_blocks
         for group_id, block_id in sources.items():
-            if block_id == NULL_BLOCK_ID or not 0 <= block_id < len(pool.blocks):
-                return False
-            if pool.blocks[block_id].is_null:
+            if block_id == NULL_BLOCK_ID or not 0 <= block_id < num_gpu_blocks:
                 return False
             group_block_size = self.group_block_sizes[group_id]
             plans.append(
@@ -1952,9 +1946,7 @@ class UMBPStoreConnectorScheduler:
             )
         # A Mamba page is a state snapshot, not a token-addressable byte array.
         # Store full pages for both state and attention, matching restore.
-        pool.touch(
-            [pool.blocks[block_id] for block_id in dict.fromkeys(sources.values())]
-        )
+        kv_cache_manager.touch_block_ids(dict.fromkeys(sources.values()))
         self._pending_finished_stores[request.request_id] = plans
         return False
 
@@ -1962,7 +1954,7 @@ class UMBPStoreConnectorScheduler:
         metadata = output.kv_connector_worker_meta
         if not isinstance(metadata, UMBPConnectorWorkerMetadata):
             return
-        pool = self._gpu_block_pool
+        kv_cache_manager = self._kv_cache_manager
         for event_id, result in metadata.store_events.items():
             event = self._store_events.get(event_id)
             if event is None:
@@ -1973,7 +1965,7 @@ class UMBPStoreConnectorScheduler:
             del self._store_events[event_id]
             if event.lazy_block_ids:
                 self._record_lazy_store(event)
-            if pool is not None:
+            if kv_cache_manager is not None:
                 lazy_block_ids = set(event.lazy_block_ids)
                 window = set(event.lazy_window_block_ids)
                 block_ids = [
@@ -1981,26 +1973,18 @@ class UMBPStoreConnectorScheduler:
                     for block_id in dict.fromkeys(event.block_ids())
                     if block_id not in lazy_block_ids
                 ]
-                pool.free_blocks(
-                    pool.blocks[block_id] for block_id in reversed(block_ids)
-                )
+                kv_cache_manager.free_block_ids(reversed(block_ids))
                 # Prefix blocks may come from the MRU end, so they are freed
                 # like a request's, tail first, not to the eviction end.
-                pool.free_blocks(
-                    pool.blocks[block_id]
+                kv_cache_manager.free_block_ids(
+                    block_id
                     for block_id in event.lazy_block_ids
                     if block_id not in window
                 )
                 if event.lazy_window_block_ids:
                     # These were picked because they were next to be evicted.
-                    window_blocks = [
-                        pool.blocks[block_id]
-                        for block_id in event.lazy_window_block_ids
-                    ]
-                    pool.free_blocks(window_blocks)
-                    pool.deprioritize_blocks(
-                        b for b in window_blocks if b.block_hash is not None
-                    )
+                    kv_cache_manager.free_block_ids(event.lazy_window_block_ids)
+                    kv_cache_manager.deprioritize_block_ids(event.lazy_window_block_ids)
             if self.enable_kv_cache_events:
                 self._queue_event_objects(event)
         self._reconcile_kv_events()

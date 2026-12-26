@@ -3,12 +3,11 @@
 """CuTe DSL MNNVL Lamport all-reduce + Mistral 5 wide-residual + RMSNorm (+ MXFP8).
 
 Adapted from vLLM's `all_reduce_mhc.py` (FlashInfer LL/BT MNNVL CuTe DSL kernels)
-for Mistral 5 on Blackwell NVLink systems (e.g. H=5632, num_residual_streams=3,
-residual_in_fp32=True).
+for Mistral 5 on Blackwell NVLink systems (e.g. H=5632, num_residual_streams=3).
 
 Key adaptations over `all_reduce_mhc.py`:
-- FP32 3-stream static wide-residual write/read (diagonal retention, static logits)
-  using `load_f32x8` / `store_f32x8` from `flashinfer.comm.mnnvl_cutedsl`.
+- FP32 or BF16 3-stream static wide-residual write/read (diagonal retention, static
+  logits), with the loads and stores of `flashinfer.comm.mnnvl_cutedsl`.
 - Optional `extra_update` (replicated routed-MoE output on the 36 MoE exits) summed
   in FP32 with the Lamport-reduced shared-expert update inside the consumer.
 - Optional dual-read (`read2`) with independent read logits, RMSNorm weights,
@@ -33,6 +32,7 @@ import torch.distributed._symmetric_memory as symm_mem
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 from cutlass.cute.runtime import make_fake_compact_tensor
 from flashinfer.comm.mnnvl_cutedsl.cute_dsl_primitives import (
+    load_bf16x8_as_f32,
     load_f32x8,
     store_f32x8,
 )
@@ -81,6 +81,7 @@ class MnnvlUnavailableError(RuntimeError):
 class WideResidualVariant:
     """Compile-time specialization key for the consumer kernel."""
 
+    bf16_streams: bool = False
     has_extra_update: bool = False
     store_normed1: bool = True
     quantize1: bool = False
@@ -90,6 +91,10 @@ class WideResidualVariant:
     reduced_input: bool = False  # False = LL one-shot, True = BT two-shot
     cluster_size: int = 2
     threads: int = 352
+
+    @property
+    def stream_alignment(self) -> int:
+        return 16 if self.bf16_streams else 32
 
 
 class _LamportWideResidualDeviceKernel:
@@ -148,6 +153,10 @@ class _LamportWideResidualDeviceKernel:
         cluster_slots = self.cluster_size if self.cluster_size > 1 else 0
         # Generous 16B-aligned budget so SmemAllocator alignment padding never overflows
         return max(2048, n_reads * (self.warps + cluster_slots) * 16)
+
+    def to_stream_dtype(self, value: Any) -> Any:
+        """Round FP32 to what the streams' dtype holds, as `wide_residual.py` does."""
+        return value.to(BFloat16).to(Float32) if self.variant.bf16_streams else value
 
     def source_element(
         self, stage: Any, source_rank: Any, token: Any, fragment: Any
@@ -288,7 +297,7 @@ class _LamportWideResidualDeviceKernel:
         row_h = Int64(token) * self.hidden + col
 
         # ------------------------------------------------------------------
-        # Prefetch read-only static weights + previous FP32 residual streams
+        # Prefetch read-only static weights + previous residual streams
         # before griddepcontrol_wait so HBM reads overlap with publish/NVLink.
         # ------------------------------------------------------------------
         write_f = cute.make_rmem_tensor(cute.make_layout((S,)), Float32)
@@ -305,13 +314,13 @@ class _LamportWideResidualDeviceKernel:
                 Float32(1.0) + cute.math.exp(rl, fastmath=False)
             )
             rd1 = cute.arch.load((read_logit1.iterator + s).llvm_ptr, Float32)
-            read1_f[s] = Float32(1.0) / (
-                Float32(1.0) + cute.math.exp(-rd1, fastmath=False)
+            read1_f[s] = self.to_stream_dtype(
+                Float32(1.0) / (Float32(1.0) + cute.math.exp(-rd1, fastmath=False))
             )
             if cutlass.const_expr(v.read2):
                 rd2 = cute.arch.load((read_logit2.iterator + s).llvm_ptr, Float32)
-                read2_f[s] = Float32(1.0) / (
-                    Float32(1.0) + cute.math.exp(-rd2, fastmath=False)
+                read2_f[s] = self.to_stream_dtype(
+                    Float32(1.0) / (Float32(1.0) + cute.math.exp(-rd2, fastmath=False))
                 )
 
         gamma1_reg = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), BFloat16)
@@ -342,7 +351,8 @@ class _LamportWideResidualDeviceKernel:
                 gamma2_reg.store(packed_u32x4_to_bf16x8(load_global_u32x4(g2_ptr)))
             for s in cutlass.range_constexpr(S):
                 stream_off = (Int64(token) * S + s) * self.hidden + col
-                stream_regs[s, None].store(load_f32x8(streams, stream_off))
+                load = load_bf16x8_as_f32 if v.bf16_streams else load_f32x8
+                stream_regs[s, None].store(load(streams, stream_off))
 
         # ------------------------------------------------------------------
         # Wait for producer (publish / owner-reduce) and poll Lamport mailbox
@@ -456,9 +466,17 @@ class _LamportWideResidualDeviceKernel:
                 mix2.fill(Float32(0.0))
 
             for s in cutlass.range_constexpr(S):
-                x_new = update * write_f[s] + stream_regs[s, None].load() * ret_f[s]
+                x_new = self.to_stream_dtype(
+                    update * write_f[s] + stream_regs[s, None].load() * ret_f[s]
+                )
                 stream_off = (Int64(token) * S + s) * self.hidden + col
-                store_f32x8(new_streams, stream_off, x_new)
+                if cutlass.const_expr(v.bf16_streams):
+                    store_global_u32x4(
+                        Int64((new_streams.iterator + stream_off).toint()),
+                        bf16x8_to_packed_u32x4(x_new.to(BFloat16)),
+                    )
+                else:
+                    store_f32x8(new_streams, stream_off, x_new)
                 mix1.store(mix1.load() + x_new * read1_f[s])
                 if cutlass.const_expr(v.read2):
                     mix2.store(mix2.load() + x_new * read2_f[s])
@@ -692,7 +710,7 @@ class _LamportWideResidualDeviceKernel:
 
 
 class AllReduceWideResidual:
-    """MNNVL Lamport TP all-reduce + Mistral 5 FP32 wide-residual + RMSNorm (+ MXFP8).
+    """MNNVL Lamport TP all-reduce + Mistral 5 wide-residual + RMSNorm (+ MXFP8).
 
     Supports both one-shot LL and two-shot BT protocols over shared `symm_mem`
     mailboxes, with lazily compiled consumer variants and configurable grid geometries.
@@ -866,6 +884,8 @@ class AllReduceWideResidual:
     def warmup_variants(
         self,
         flag_combos: Sequence[tuple[bool, bool, bool, bool, bool, bool]],
+        *,
+        bf16_streams: bool,
     ) -> None:
         geoms = geometries_for_hidden(self.hidden_size)
         for (
@@ -879,6 +899,7 @@ class AllReduceWideResidual:
             for reduced_input, cs, th in geoms:
                 self.get_consumer(
                     WideResidualVariant(
+                        bf16_streams=bf16_streams,
                         has_extra_update=has_extra,
                         store_normed1=store1,
                         quantize1=quant1,
@@ -915,7 +936,9 @@ class AllReduceWideResidual:
                 * H
             )
             fake_streams = make_fake_dynamic_compact_tensor(
-                Float32, alignment=32, divisibility=S * H
+                BFloat16 if variant.bf16_streams else Float32,
+                alignment=variant.stream_alignment,
+                divisibility=S * H,
             )
             fake_extra = (
                 make_fake_dynamic_compact_tensor(BFloat16, alignment=16, divisibility=H)
@@ -975,9 +998,7 @@ class AllReduceWideResidual:
                 fake_gamma1,
                 fake_logit,
                 fake_gamma2,
-                make_fake_dynamic_compact_tensor(
-                    Float32, alignment=32, divisibility=S * H
-                ),
+                fake_streams,
                 fake_norm1,
                 *fake_q1,
                 fake_norm2,
@@ -1055,7 +1076,9 @@ class AllReduceWideResidual:
 
         consumer(
             mb_cute,
-            to_cute_dynamic(streams.flatten(), 32, divisibility=S * H),
+            to_cute_dynamic(
+                streams.flatten(), variant.stream_alignment, divisibility=S * H
+            ),
             (
                 to_cute_dynamic(extra_update.flatten(), 16, divisibility=H)
                 if variant.has_extra_update and extra_update is not None
@@ -1075,7 +1098,9 @@ class AllReduceWideResidual:
                 if variant.read2 and gamma2 is not None
                 else self._dummy_bf16_cute
             ),
-            to_cute_dynamic(new_streams.flatten(), 32, divisibility=S * H),
+            to_cute_dynamic(
+                new_streams.flatten(), variant.stream_alignment, divisibility=S * H
+            ),
             (
                 to_cute_dynamic(out1.flatten(), 16, divisibility=H)
                 if variant.store_normed1 and out1 is not None

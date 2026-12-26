@@ -55,6 +55,7 @@ class Exaone4_5MultiTokenPredictor(ExaoneMoeMultiTokenPredictor):
         self.embed_tokens = VocabParallelEmbedding(
             self.vocab_size,
             text_config.hidden_size,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
         self.fc = ColumnParallelLinear(
