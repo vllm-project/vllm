@@ -3,6 +3,9 @@
 
 import functools
 import math
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from typing import Any
 
 import torch
 
@@ -457,6 +460,19 @@ def _flydsl_moe_available() -> bool:
     return rocm_aiter_ops.fused_moe_supports_gate_mode()
 
 
+@functools.cache
+def _flydsl_output_epilogue_available() -> bool:
+    """Whether AITER's FlyDSL grouped MoE can fold `out * scale + addend` into
+    its gather-reduce (ROCm/aiter#8429)."""
+    try:
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import (  # noqa: F401
+            moe_output_epilogue,
+        )
+    except ImportError:
+        return False
+    return True
+
+
 def _flydsl_moe_views(
     w1: torch.Tensor, w2: torch.Tensor, w1_scale: torch.Tensor, w2_scale: torch.Tensor
 ) -> tuple[torch.Tensor, ...] | None:
@@ -517,6 +533,9 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         # one does not.
         self.preshuffle_weights = True
         self.use_flydsl = self._flydsl_supports_layer()
+        # Decided once: a call that ends on the Triton path leaves the epilogue
+        # unconsumed and the runner applies it.
+        self._output_epilogue = self.use_flydsl and _flydsl_output_epilogue_available()
         # (data_ptrs of the weights and scales, their FlyDSL views)
         self._flydsl_views: tuple[tuple, tuple] | None = None
 
@@ -557,6 +576,19 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
                 return None
             self._flydsl_views = (key, views)
         return self._flydsl_views[1]
+
+    def supports_output_epilogue(self) -> bool:
+        return self._output_epilogue
+
+    def output_epilogue(
+        self,
+        addend: torch.Tensor,
+        scale: float,
+        before: Callable[[], None] | None,
+    ) -> AbstractContextManager[Any]:
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import moe_output_epilogue
+
+        return moe_output_epilogue(addend, scale, before)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.preshuffle_weights:
@@ -734,7 +766,9 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             num_tokens, self.topk, dtype=torch.float32, device=device
         )
         topk_ids = torch.empty(num_tokens, self.topk, dtype=torch.int32, device=device)
-        gating = torch.nan_to_num(router_logits.float(), 0.0, 0.0, 0.0)
+        # No nan_to_num pass: topk_gating never selects a NaN score and gives
+        # it weight 0.
+        gating = router_logits.float()
         rocm_aiter_ops.topk_gating(
             topk_weights,
             topk_ids,

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
@@ -1224,6 +1225,24 @@ class FusedMoEExpertsMonolithic(FusedMoEExperts):
     def supports_precomputed_routing(self) -> bool:
         """Whether `apply_precomputed_routing` is implemented."""
         return False
+
+    def supports_output_epilogue(self) -> bool:
+        """Whether `output_epilogue` is implemented."""
+        return False
+
+    def output_epilogue(
+        self,
+        addend: torch.Tensor,
+        scale: float,
+        before: Callable[[], None] | None,
+    ) -> AbstractContextManager[Any]:
+        """A context in which `apply` may return `out * scale + addend`, each
+        step rounded to the output dtype as separate torch ops would round it.
+        `before` runs right before that write (e.g. waiting for the stream
+        that produces `addend`). The yielded object's `consumed` says whether a
+        call took it; if not, the caller applies the ops itself.
+        """
+        raise NotImplementedError
 
     def apply_precomputed_routing(
         self,

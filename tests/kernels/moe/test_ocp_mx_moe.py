@@ -2430,7 +2430,8 @@ def test_aiter_w4a4_flydsl_minimax_m3(num_tokens: int, monkeypatch: pytest.Monke
     """A MiniMax-M3 TP4-rank W4A4 layer on gfx1250 through AITER's FlyDSL
     grouped MoE is deterministic and as close to an fp32 reference (from the
     dequantized weights, routed by vLLM's top-k) as the Triton/Gluon kernels
-    it replaces, on the same weights."""
+    it replaces, on the same weights; its output epilogue is exact and the
+    Triton path leaves it to the caller."""
     import vllm.distributed.parallel_state as ps
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.fused_moe import FusedMoEConfig
@@ -2569,15 +2570,25 @@ def test_aiter_w4a4_flydsl_minimax_m3(num_tokens: int, monkeypatch: pytest.Monke
                 apply_router_weight_on_input=False,
                 routing_sink=None,
                 **routing_kwargs,
-            ).float()
+            )
 
         flydsl_out, flydsl_again = run(), run()
+        # The runner's routed scale and shared expert add, folded into the
+        # gather-reduce: the same bytes as the two torch ops.
+        assert experts.supports_output_epilogue()
+        shared_out = torch.randn_like(flydsl_out)
+        with experts.output_epilogue(shared_out, 2.0, None) as epilogue:
+            folded = run()
+        assert epilogue.consumed
+        assert torch.equal(folded, shared_out + flydsl_out * 2.0)
         monkeypatch.setattr(aiter_mxfp4_w4a4_moe, "FLYDSL_MOE_MIN_TOKENS", 1 << 30)
-        triton_out = run()
+        with experts.output_epilogue(shared_out, 2.0, None) as epilogue:
+            triton_out = run()
+        assert not epilogue.consumed
 
     assert torch.equal(flydsl_out, flydsl_again)
-    flydsl_error = (flydsl_out - ref).norm() / ref.norm()
-    triton_error = (triton_out - ref).norm() / ref.norm()
+    flydsl_error = (flydsl_out.float() - ref).norm() / ref.norm()
+    triton_error = (triton_out.float() - ref).norm() / ref.norm()
     # Both quantize the activations to MXFP4 with different roundings.
     assert flydsl_error <= 1.1 * triton_error, (flydsl_error, triton_error)
 

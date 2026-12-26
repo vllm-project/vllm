@@ -170,6 +170,12 @@ class SharedExperts(torch.nn.Module):
         return dbo_current_ubatch_id() if self.enable_dbo else 0
 
     @property
+    def pending_output(self) -> torch.Tensor | None:
+        """The tensor `output` will return, without taking it. On the aux
+        stream it may still be being written: `wait` before reading it."""
+        return self._output[self._output_idx]
+
+    @property
     def output(self) -> torch.Tensor:
         assert self._output[self._output_idx] is not None
         output = self._output[self._output_idx]
