@@ -322,6 +322,85 @@ def test_top_k_per_row(
     ), "CUDA top_k_per_row_prefill results don't match torch.topk"
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
+@pytest.mark.parametrize("num_rows,top_k", [(16, 8), (8, 16), (0, 8)])
+def test_top_k_per_row_rejects_mismatched_indices(num_rows: int, top_k: int):
+    """The kernels write numRows * topK int32s at indices.data_ptr() without
+    looking at its shape, so a caller whose declared numRows/topK disagree
+    with the indices tensor must get a clear error instead of a silent
+    out-of-bounds write (#75106)."""
+    set_random_seed(0)
+    torch.set_default_device("cuda:0")
+    vocab_size = 4096
+    logits = torch.randn(8, vocab_size, dtype=torch.float32)
+    indices = torch.empty((8, 8), dtype=torch.int32)  # deliberately [8, 8]
+
+    # numRows declared larger than indices.size(0) (or topK larger than
+    # indices.size(1)) -> previously wrote past the end of the view.
+    seq_lens = torch.full((num_rows,), 100, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="top_k_per_row_decode: indices"):
+        torch.ops._C.top_k_per_row_decode(
+            logits,
+            1,
+            seq_lens,
+            indices,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+    row_starts = torch.zeros(num_rows, dtype=torch.int32)
+    row_ends = torch.full((num_rows,), 100, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="top_k_per_row_prefill: indices"):
+        torch.ops._C.top_k_per_row_prefill(
+            logits,
+            row_starts,
+            row_ends,
+            indices,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+
+    # A non-contiguous output column stride must be rejected as well.
+    indices_t = torch.empty((8, 16), dtype=torch.int32).t()
+    assert indices_t.shape == (16, 8) and indices_t.stride(1) != 1
+    seq_lens = torch.full((16,), 100, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="top_k_per_row_decode: indices"):
+        torch.ops._C.top_k_per_row_decode(
+            logits,
+            1,
+            seq_lens,
+            indices_t,
+            16,
+            logits.stride(0),
+            logits.stride(1),
+            8,
+        )
+
+    # Matching geometry keeps working (no false positive).
+    indices_ok = torch.empty((8, 8), dtype=torch.int32)
+    seq_lens = torch.full((8,), 100, dtype=torch.int32)
+    torch.ops._C.top_k_per_row_decode(
+        logits, 1, seq_lens, indices_ok, 8, logits.stride(0), logits.stride(1), 8
+    )
+    row_starts = torch.zeros(8, dtype=torch.int32)
+    row_ends = torch.full((8,), 100, dtype=torch.int32)
+    torch.ops._C.top_k_per_row_prefill(
+        logits,
+        row_starts,
+        row_ends,
+        indices_ok,
+        8,
+        logits.stride(0),
+        logits.stride(1),
+        8,
+    )
+
+
 def _run_top_k_per_row_decode_test(
     top_k: int,
     batch_size: int,

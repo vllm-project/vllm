@@ -856,6 +856,25 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
   STD_TORCH_CHECK(topK > 0 && topK <= 8192,
                   "top_k_per_row_decode: topK must be in [1, 8192], got ",
                   topK);
+  // The kernel writes numRows * topK int32s starting at indices.data_ptr()
+  // (one row of topK entries per program), so the output must have exactly
+  // that geometry; otherwise it silently writes past the end of the tensor.
+  STD_TORCH_CHECK(
+      indices.dim() == 2 && indices.size(0) == numRows &&
+          indices.size(1) == topK && indices.stride(1) == 1,
+      "top_k_per_row_decode: indices must be [numRows, topK] with unit "
+      "column stride, got shape [",
+      indices.size(0), ", ", indices.size(1), "] for numRows=", numRows,
+      " topK=", topK);
+  STD_TORCH_CHECK(
+      logits.dim() == 2 && logits.size(0) == numRows &&
+          logits.scalar_type() == torch::headeronly::ScalarType::Float &&
+          indices.scalar_type() == torch::headeronly::ScalarType::Int &&
+          seqLens.scalar_type() == torch::headeronly::ScalarType::Int &&
+          logits.get_device_index() == indices.get_device_index() &&
+          seqLens.get_device_index() == logits.get_device_index(),
+      "top_k_per_row_decode: logits must be float32 [numRows, N] and "
+      "indices / seq_lens int32 on the logits device");
   constexpr int kSortingAlgorithmThreshold = 12288;
   constexpr int kSplitWorkThreshold = 200 * 1000;
   constexpr int kNumThreadsPerBlock = 512;
@@ -1056,6 +1075,30 @@ void top_k_per_row_prefill(const torch::stable::Tensor& logits,
                            const torch::stable::Tensor& rowEnds,
                            torch::stable::Tensor& indices, int64_t numRows,
                            int64_t stride0, int64_t stride1, int64_t topK) {
+  STD_TORCH_CHECK(topK > 0 && topK <= 8192,
+                  "top_k_per_row_prefill: topK must be in [1, 8192], got ",
+                  topK);
+  // Same write geometry as top_k_per_row_decode: one row of topK entries per
+  // program, so indices must be exactly [numRows, topK] or the kernel writes
+  // past the end of the tensor (#75106).
+  STD_TORCH_CHECK(
+      indices.dim() == 2 && indices.size(0) == numRows &&
+          indices.size(1) == topK && indices.stride(1) == 1,
+      "top_k_per_row_prefill: indices must be [numRows, topK] with unit "
+      "column stride, got shape [",
+      indices.size(0), ", ", indices.size(1), "] for numRows=", numRows,
+      " topK=", topK);
+  STD_TORCH_CHECK(
+      logits.dim() == 2 && logits.size(0) == numRows &&
+          logits.scalar_type() == torch::headeronly::ScalarType::Float &&
+          indices.scalar_type() == torch::headeronly::ScalarType::Int &&
+          rowStarts.scalar_type() == torch::headeronly::ScalarType::Int &&
+          rowEnds.scalar_type() == torch::headeronly::ScalarType::Int &&
+          indices.get_device_index() == logits.get_device_index() &&
+          rowStarts.get_device_index() == logits.get_device_index() &&
+          rowEnds.get_device_index() == logits.get_device_index(),
+      "top_k_per_row_prefill: logits must be float32 [numRows, N] and "
+      "indices / row_starts / row_ends int32 on the logits device");
   constexpr int kSortingAlgorithmThreshold = 12288;
   constexpr int kNumThreadsPerBlock = 512;
   const torch::stable::accelerator::DeviceGuard device_guard(
