@@ -18,6 +18,9 @@ from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
 from vllm.v1.worker.ubatching import dbo_enabled
 
 logger = init_logger(__name__)
@@ -141,6 +144,11 @@ class FusedEpMxfp8Moe:
         rows = int(dp_metadata.num_tokens_across_dp_cpu.max())
         if rows > _MAX_ROWS:
             return None
+        # vLLM's routers leave CUDA graph and DP padding rows to the kernels on
+        # this path; the launch skips rows without an expert.
+        is_padding = get_moe_padding_mask(hidden_states.shape[0])
+        if is_padding is not None:
+            topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
         return _launch(
             hidden_states.bfloat16().contiguous(),
             None,

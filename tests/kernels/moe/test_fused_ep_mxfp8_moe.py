@@ -25,6 +25,7 @@ class _Launch:
 
     def __call__(self, x, x_scales, w, topk_weights, topk_ids, rows_hint):
         self.calls.append((x.shape[0], rows_hint))
+        self.topk_ids = topk_ids
         return x
 
 
@@ -103,6 +104,17 @@ def test_decision_follows_the_largest_dp_rank(launch):
     assert launch.calls == [(2, 256)]
     # Same local rows, but another rank exceeds the bound.
     assert _apply(layer, [257, 2, 1, 1, 1, 1, 1, 1]) is None
+
+
+def test_padding_rows_go_to_no_expert(launch):
+    layer = _make()
+    ids = torch.arange(8, dtype=torch.int32).repeat(4, 1)
+    with _dp_context([4] * 8):
+        fep.get_forward_context().is_padding = torch.tensor([False, False, True, True])
+        layer.maybe_apply(torch.zeros(4, 6144), torch.zeros(4, 8), ids)
+    assert torch.equal(launch.topk_ids[:2], ids[:2])
+    assert (launch.topk_ids[2:] == -1).all()
+    assert torch.equal(ids, torch.arange(8, dtype=torch.int32).repeat(4, 1))
 
 
 def test_call_without_dp_sizes_stays_staged(launch):
