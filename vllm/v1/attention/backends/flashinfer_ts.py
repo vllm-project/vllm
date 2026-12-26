@@ -16,14 +16,15 @@ The kernel builds its TMA descriptors from the tensors' own strides
 contiguous head_dim. Verified numerically equal to the same data repacked
 into compact planes.
 
-Sliding window. `prims_ts` rejects `window_left >= 0` unless the mask is
-causal, so a non-causal windowed layer cannot be expressed directly. The query
-block always sits at the end of the sequence, so the symmetric window reduces
-to a suffix, and we hand the kernel a block table restricted to the window's
-pages (see `_restrict_to_window`). Because the restriction is page
-aligned, each query token sees up to `page_size - 1` extra tokens at the old
-edge, and all query tokens share one window start rather than each having its
-own (`max_query_len - 1` tokens of drift).
+Sliding window. Both causal and non-causal windowed layers restrict the page
+table to the suffix `[L - w - query_len + 1, L)` (see `_restrict_to_window`) so
+`seq_lens` stays within the constant `max_kv_len` and `_buf_block_table` width
+compiled into each plan. Causal layers also pass `window_left = w - 1` so the
+kernel masks the partial leading page exactly. `prims_ts` rejects
+`window_left >= 0` unless the mask is causal, so non-causal windowed layers
+rely on the page-aligned restriction alone: each query token sees up to
+`page_size - 1` extra tokens at the old edge, and all query tokens share one
+window start (`max_query_len - 1` tokens of drift).
 """
 
 from dataclasses import dataclass
@@ -215,9 +216,9 @@ class FlashInferTSMetadataBuilder(AttentionMetadataBuilder[FlashInferTSMetadata]
             q_dtype=self.q_dtype,
             kv_dtype=self.kv_dtype,
             out_dtype=_ts_output_dtype(self.q_dtype, self.out_dtype),
-            # A dense plan is what makes a non-causal draft block expressible;
-            # it cannot carry a window, which _restrict_to_window applies to
-            # the page table instead.
+            # A dense plan makes a non-causal draft block expressible, but
+            # cannot carry window_left; non-causal layers rely on
+            # _restrict_to_window alone while causal layers also pass window_left.
             mask_type="causal" if causal else "dense",
             window_left=window - 1 if (causal and window is not None) else -1,
         )
@@ -229,10 +230,11 @@ class FlashInferTSMetadataBuilder(AttentionMetadataBuilder[FlashInferTSMetadata]
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Cut the page table down to the pages the window can reach.
 
-        The query block ends the sequence, so a symmetric window around it is
-        the suffix `[L - w - query_len + 1, L)`. Round that start down to a
-        page so the slice is expressible as a page table, then renumber the
-        lengths relative to the new first page.
+        The query block ends the sequence, so both the non-causal symmetric
+        window and the union of per-token causal windows across the query block
+        are covered by the suffix `[L - w - query_len + 1, L)`. Round that
+        start down to a page so the slice is expressible as a page table, then
+        renumber the lengths relative to the new first page.
         """
         assert self.sliding_window is not None
         span = self.sliding_window + query_len - 1
@@ -290,7 +292,17 @@ class FlashInferTSMetadataBuilder(AttentionMetadataBuilder[FlashInferTSMetadata]
 
         seq_lens = common_attn_metadata.seq_lens[:num_reqs]
         block_table = common_attn_metadata.block_table_tensor[:num_reqs]
-        if self.sliding_window is not None and not causal:
+        if query_len == 0:
+            return FlashInferTSMetadata(
+                seq_lens=seq_lens,
+                block_table=block_table,
+                num_reqs=num_reqs,
+                num_actual_tokens=0,
+                query_len=0,
+                wrapper=None,
+            )
+
+        if self.sliding_window is not None:
             seq_lens, block_table = self._restrict_to_window(
                 seq_lens, block_table, query_len
             )
@@ -301,16 +313,6 @@ class FlashInferTSMetadataBuilder(AttentionMetadataBuilder[FlashInferTSMetadata]
             out_lens.copy_(seq_lens)
             out_table.copy_(block_table[:, :num_pages])
             seq_lens, block_table = out_lens, out_table
-
-        if query_len == 0:
-            return FlashInferTSMetadata(
-                seq_lens=common_attn_metadata.seq_lens[:num_reqs],
-                block_table=common_attn_metadata.block_table_tensor[:num_reqs],
-                num_reqs=num_reqs,
-                num_actual_tokens=0,
-                query_len=0,
-                wrapper=None,
-            )
 
         return FlashInferTSMetadata(
             seq_lens=seq_lens,
@@ -477,8 +479,8 @@ class FlashInferTSBackend(AttentionBackend):
 
     @classmethod
     def supports_sliding_window(cls) -> bool:
-        # Causal layers use the kernel's own window_left; non-causal ones get a
-        # page-restricted block table (see the module docstring).
+        # Both causal and non-causal layers restrict the block table to the
+        # window's pages; causal layers also pass window_left for exact masking.
         return True
 
     @classmethod

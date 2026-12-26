@@ -12,7 +12,8 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm.v1.attention.backend import AttentionType
+from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backend import AttentionType, CommonAttentionMetadata
 from vllm.v1.attention.backends.flashinfer_ts import (
     FlashInferTSMetadataBuilder,
 )
@@ -227,3 +228,124 @@ def test_metadata_tensors_keep_their_addresses_across_builds():
         ptrs.add((lens.data_ptr(), table.data_ptr(), tuple(table.shape)))
 
     assert len(ptrs) == 1, f"metadata moved between builds: {ptrs}"
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_build_restricts_sliding_window_for_causal_and_non_causal_batches(causal):
+    """Causal and non-causal sliding-window batches stay within max_kv_len and
+    keep the trailing window pages across padded, short, and long sequences.
+    """
+    max_query_len = 8
+    query_len = 4
+    max_reqs = 8
+    seq_lens = torch.tensor(
+        [0, 512, WINDOW + query_len - 1 + PAGE - 1, 5000, 8192], dtype=torch.int32
+    )
+    num_reqs = seq_lens.numel()
+
+    builder = FlashInferTSMetadataBuilder.__new__(FlashInferTSMetadataBuilder)
+    builder.sliding_window = WINDOW
+    builder.page_size = PAGE
+    builder.query_len = max_query_len
+    pages = builder._window_pages(max_query_len)
+    builder._buf_seq_lens = torch.zeros(max_reqs, dtype=torch.int32)
+    builder._buf_block_table = torch.zeros((max_reqs, pages), dtype=torch.int32)
+    plan = object()
+    builder._plans = {(num_reqs, query_len, causal): plan}
+
+    total_pages = cdiv(int(seq_lens.max()), PAGE)
+    block_table = torch.arange(num_reqs * total_pages, dtype=torch.int32).view(
+        num_reqs, total_pages
+    )
+    query_start_loc = torch.arange(
+        0, (num_reqs + 1) * query_len, query_len, dtype=torch.int32
+    )
+    common = CommonAttentionMetadata(
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        seq_lens=seq_lens,
+        num_reqs=num_reqs,
+        num_actual_tokens=num_reqs * query_len,
+        max_query_len=query_len,
+        max_seq_len=int(seq_lens.max()),
+        block_table_tensor=block_table,
+        slot_mapping=torch.zeros(num_reqs * query_len, dtype=torch.int64),
+        causal=causal,
+    )
+
+    meta = builder.build(0, common)
+
+    assert meta.wrapper is plan
+    assert int(meta.seq_lens.max()) <= builder._max_kv_len()
+    span = WINDOW + query_len - 1
+    for row in range(num_reqs):
+        orig_len = int(seq_lens[row])
+        expected_start = max(0, orig_len - span) // PAGE
+        expected_len = orig_len - expected_start * PAGE
+        assert int(meta.seq_lens[row]) == expected_len
+        required_pages = cdiv(expected_len, PAGE)
+        assert required_pages <= meta.block_table.shape[1]
+        torch.testing.assert_close(
+            meta.block_table[row, :required_pages],
+            block_table[row, expected_start : expected_start + required_pages],
+        )
+    assert meta.seq_lens.data_ptr() == builder._buf_seq_lens.data_ptr()
+    assert meta.block_table.data_ptr() == builder._buf_block_table.data_ptr()
+
+    # A narrower block table (short batch) still stays in bounds without slicing errors.
+    short_lens = torch.tensor([64, 200], dtype=torch.int32)
+    short_bt = torch.arange(4, dtype=torch.int32).view(2, 2)
+    short_q_loc = torch.arange(0, 2 * query_len + 1, query_len, dtype=torch.int32)
+    builder._plans[(2, query_len, causal)] = plan
+    short_meta = builder.build(
+        0,
+        CommonAttentionMetadata(
+            query_start_loc=short_q_loc,
+            query_start_loc_cpu=short_q_loc,
+            seq_lens=short_lens,
+            num_reqs=2,
+            num_actual_tokens=2 * query_len,
+            max_query_len=query_len,
+            max_seq_len=200,
+            block_table_tensor=short_bt,
+            slot_mapping=torch.zeros(2 * query_len, dtype=torch.int64),
+            causal=causal,
+        ),
+    )
+    torch.testing.assert_close(short_meta.seq_lens, short_lens)
+    torch.testing.assert_close(short_meta.block_table[:, :2], short_bt)
+
+
+def test_build_returns_early_on_prefill_query_len_zero_without_mutating_buffers():
+    """Target prefill batches (query_len > builder.query_len) return early
+    without touching persistent buffers or indexing an empty block table.
+    """
+    builder = FlashInferTSMetadataBuilder.__new__(FlashInferTSMetadataBuilder)
+    builder.sliding_window = WINDOW
+    builder.page_size = PAGE
+    builder.query_len = 4
+    pages = builder._window_pages(4)
+    builder._buf_seq_lens = torch.full((2,), 77, dtype=torch.int32)
+    builder._buf_block_table = torch.full((2, pages), 99, dtype=torch.int32)
+    builder._plans = {}
+
+    common = CommonAttentionMetadata(
+        query_start_loc=torch.tensor([0, 16], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 16], dtype=torch.int32),
+        seq_lens=torch.tensor([16], dtype=torch.int32),
+        num_reqs=1,
+        num_actual_tokens=16,
+        max_query_len=16,
+        max_seq_len=16,
+        block_table_tensor=torch.empty((1, 0), dtype=torch.int32),
+        slot_mapping=torch.zeros(16, dtype=torch.int64),
+        causal=True,
+    )
+
+    meta = builder.build(0, common)
+
+    assert meta.query_len == 0
+    assert meta.num_actual_tokens == 0
+    assert meta.wrapper is None
+    assert torch.all(builder._buf_seq_lens == 77)
+    assert torch.all(builder._buf_block_table == 99)
