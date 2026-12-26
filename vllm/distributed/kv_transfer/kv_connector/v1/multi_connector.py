@@ -35,7 +35,9 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     FullAttentionManager,
+    MambaManager,
     SlidingWindowManager,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -308,6 +310,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         parent: "KVTransferConfig", child: dict[str, Any]
     ) -> "KVTransferConfig":
         cfg: dict[str, Any] = {"engine_id": parent.engine_id, **child}
+        if parent.kv_connector_extra_config.get("load_policy") == "range_aware":
+            # Another child's range may complete this child's prefix hit,
+            # including the windows at its end.
+            cfg["kv_connector_extra_config"] = {
+                **child.get("kv_connector_extra_config", {}),
+                "range_aware_load": True,
+            }
         return KVTransferConfig(**cfg)
 
     @classmethod
@@ -684,8 +693,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             if issubclass(g.manager_cls, FullAttentionManager)
         }
         windows = set(range(len(groups))) - full
-        if any(
-            not issubclass(groups[i].manager_cls, SlidingWindowManager) for i in windows
+        # Like a window, a Mamba state or a ring buffer is restored whole at the
+        # end of the prefix, so it needs a full-attention range to end.
+        states = {
+            i
+            for i in windows
+            if issubclass(groups[i].manager_cls, (MambaManager, CircularBufferManager))
+        }
+        if (states and not full) or any(
+            not issubclass(groups[i].manager_cls, SlidingWindowManager)
+            for i in windows - states
         ):
             return None
         if any(
@@ -751,7 +768,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 if group_id in windows
                 or not issubclass(
                     self._kv_cache_config.kv_cache_groups[group_id].manager_cls,
-                    SlidingWindowManager,
+                    (SlidingWindowManager, MambaManager, CircularBufferManager),
                 )
             )
         return RequestLoadPlan(
@@ -1116,6 +1133,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def has_pending_block_frees(self) -> bool:
         return any(c.has_pending_block_frees() for c in self._connectors)
+
+    def can_preempt(self, request_id: str) -> bool:
+        return all(c.can_preempt(request_id) for c in self._connectors)
 
     def has_pending_push_work(self) -> bool:
         return any(c.has_pending_push_work() for c in self._connectors)

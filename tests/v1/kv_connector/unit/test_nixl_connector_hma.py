@@ -126,6 +126,7 @@ def region_pull_worker():
         ],
     )
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
+    worker._group_dcp_sharded = (True, True)
     worker._dcp_replicated_groups = set()
     worker.region_group_ids = [0, 1]
     stage = remote_stage(worker, "P")
@@ -360,6 +361,7 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     worker = region_pull_worker
     worker.tp_rank = tp_rank
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
+    worker._group_dcp_sharded = (True, False)
     worker._dcp_replicated_groups = {1}
     stage = remote_stage(worker, "P")
     worker.remote_group_ids = {"P": [0, 1]}
@@ -404,6 +406,67 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
         if rank == tp_rank:
             expected += [(100 + 45 + i, 100 + 21 + i) for i in range(3)]
         assert reads[rank] == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "local_swa,remote_swa,local_cached_swa,expected_pairs",
+    [
+        # Trailing-aligned pairing skips a leading null block (0) in the
+        # remote sliding-window list instead of left-aligning onto it.
+        ([41, 42], [0, 11, 12], 0, [(141, 111), (142, 112)]),
+        # Exact in-window list after leading-null stripping on P.
+        ([41, 42], [11, 12], 0, [(141, 111), (142, 112)]),
+        # Local prefix hit on the sliding-window group: pair the uncached tail.
+        ([42], [11, 12], 1, [(142, 112)]),
+    ],
+)
+def test_dcp_pull_pairs_unsharded_swa_group_from_tail(
+    region_pull_worker, local_swa, remote_swa, local_cached_swa, expected_pairs
+):
+    """Unsharded head-sharded attention groups (e.g. a GQA sliding-window
+    drafter under a DCP target) are not interleaved across DCP ranks and must
+    pair from the trailing token rather than counting from token 0."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        RemoteMeta,
+        ReqMeta,
+    )
+
+    worker = region_pull_worker
+    worker.dcp_size = 8
+    worker.dcp_rank = 2
+    worker.tp_rank = 2
+    worker._group_spec_types = (MLAAttentionSpec, AttentionSpec)
+    worker._group_dcp_sharded = (True, False)
+    worker._dcp_replicated_groups = set()
+    stage = remote_stage(worker, "P")
+    worker.remote_group_ids = {"P": [0, 1]}
+    stage.pairs = region_pairs_by_index(2, groups=[0, 1])
+    remote = worker.transfer_topo.get_engine_info.return_value
+    remote.remote_tp_size = remote.remote_dcp_size = 8
+    remote.remote_physical_blocks_per_logical = 1
+    worker._remote_physical_blocks_per_group = {"P": [1, 1]}
+    worker.source_ranks["P"] = [(2,), (2,)]
+    stage.xfer_side_handles = {2: 1002}
+    _whole_block_descs(worker, (2,))
+    worker._remote_agents = {"P": {(0, 2): "P-rank2"}}
+    local = [[30, 31], local_swa]
+    meta = ReqMeta(
+        local,
+        local,
+        tp_size=8,
+        local_num_computed_blocks=(0, 0, local_cached_swa),
+        remote=RemoteMeta([[10, 11], remote_swa], "localhost", 1, "P", "P-req"),
+    )
+    worker._read_blocks_for_req("request", meta)
+    call = worker._read_blocks_mixed.call_args
+    pairs = list(
+        zip(
+            call.kwargs["local_block_descs_ids"],
+            call.kwargs["remote_block_descs_ids"],
+        )
+    )
+    assert pairs == [(30, 10), (31, 11), *expected_pairs]
 
 
 @pytest.mark.cpu_test
@@ -1722,6 +1785,33 @@ def test_exchange_clipped_blocks_ssm_single_state():
     # Non-mamba models pass through unchanged.
     fa_sched = make_nixl_scheduler(has_mamba=False)
     assert fa_sched.get_exchange_clipped_blocks(([1, 2],)) == ([1, 2],)
+
+
+@pytest.mark.cpu_test
+def test_exchange_clipped_blocks_swa_strips_leading_nulls():
+    """Sliding-window groups strip leading null-block placeholders freed by
+    remove_skipped_blocks so P and D exchange matching block lists."""
+    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    sched.blocks_per_sw = [0, 3]
+    sched._ssm_spec_blocks = [None, None]
+
+    # 3 blocks total, 1 skipped (0) + 2 active -> strip leading 0.
+    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 5, 6])) == (
+        [1, 2, 3],
+        [5, 6],
+    )
+    # 5 blocks total, 3 skipped + 2 active -> [-3:] has a leading 0 to strip.
+    assert sched.get_exchange_clipped_blocks(([1, 2], [0, 0, 0, 10, 11])) == (
+        [1, 2],
+        [10, 11],
+    )
+    # 6 blocks total, 3 skipped + 3 active -> [-3:] has no leading 0.
+    assert sched.get_exchange_clipped_blocks(([1, 2], [0, 0, 0, 10, 11, 12])) == (
+        [1, 2],
+        [10, 11, 12],
+    )
+    # All-null window yields an empty list instead of sending block 0.
+    assert sched.get_exchange_clipped_blocks(([1], [0, 0])) == ([1], [])
 
 
 # ── Hybrid MLA+SSM (KimiLinear-shaped KDA+MLA) tests ─────────────────────

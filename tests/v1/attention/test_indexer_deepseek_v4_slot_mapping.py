@@ -184,9 +184,10 @@ def test_indexer_draft_decode_metadata_update_is_capture_safe():
     num_reqs = 3
     seq_lens = torch.tensor([17, 33, 65], dtype=torch.int32, device=device)
     decode_seq_lens = torch.zeros((num_reqs, 1), dtype=torch.int32, device=device)
-    block_table = torch.arange(num_reqs * 4, dtype=torch.int32, device=device).view(
-        num_reqs, 4
-    )
+    # Block 0 is the reserved null block; live requests allocate block IDs >= 1.
+    block_table = torch.arange(
+        1, num_reqs * 4 + 1, dtype=torch.int32, device=device
+    ).view(num_reqs, 4)
     num_sms = torch.cuda.get_device_properties(device).multi_processor_count
     # SM100's paged MQA logits only take varlen rows.
     indices = (
@@ -493,6 +494,32 @@ def test_compressed_slot_mapping_inherits_padded_token_slots():
         compress_ratio=2,
     )
     assert compressed.tolist() == [-1, -1, -1, -1, -1, 3 * 4 + 2, -1, 3 * 4 + 3]
+
+
+@requires_accelerator
+def test_compressed_slot_mapping_skips_null_block():
+    """Block 0 is the reserved null block. Even when callers pass non-PAD
+    token slots (e.g. arange_buffer in update_draft_decode_metadata), dummy
+    or padded requests mapped to block 0 must emit PAD (-1) so downstream
+    cache-insert kernels never clobber overlaid physical block 0.
+    """
+    device = torch.device(DEVICE_TYPE)
+    # Req 0: dummy/padded row pointing at null block 0;
+    # Req 1: live request pointing at physical block 5.
+    query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([4, 4], dtype=torch.int32, device=device)
+    block_table = torch.tensor([[0], [5]], dtype=torch.int32, device=device)
+    slot_mapping = torch.arange(8, dtype=torch.int64, device=device)
+    compressed = get_compressed_slot_mapping(
+        8,
+        slot_mapping,
+        query_start_loc,
+        seq_lens,
+        block_table,
+        block_size=4,
+        compress_ratio=2,
+    )
+    assert compressed.tolist() == [-1, -1, -1, -1, -1, 5 * 4 + 0, -1, 5 * 4 + 1]
 
 
 @requires_accelerator
