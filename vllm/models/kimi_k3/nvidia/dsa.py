@@ -15,11 +15,17 @@ import math
 from typing import Any, cast
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from vllm import envs
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
-from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_dcp_group,
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -335,6 +341,7 @@ class KimiK3DSAIndexer(nn.Module):
         index_q_input: torch.Tensor | None,
         positions: torch.Tensor | None = None,
         rotary_emb: nn.Module | None = None,
+        index_kw: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if index_q_input is None:
             # q_lora_rank is None: MultiHeadLatentAttention.forward_native
@@ -348,7 +355,9 @@ class KimiK3DSAIndexer(nn.Module):
         index_q = self.wq_index(index_q_input)[0].view(
             -1, self.index_num_heads, self.index_head_dim
         )
-        index_k, index_weights = self.wkv_index(hidden_states)[0].split(
+        if index_kw is None:
+            index_kw = self.wkv_index(hidden_states)[0]
+        index_k, index_weights = index_kw.split(
             [self.index_head_dim, self.index_num_heads], dim=-1
         )
         if rows is not None:
@@ -420,6 +429,69 @@ class KimiK3DSAIndexer(nn.Module):
             topk_backend=self.topk_backend,
             logits_dtype=self.logits_dtype,
         )
+
+
+class _ShardedDSAInputs:
+    """Project local token rows and exchange each TP rank's gate heads."""
+
+    def __init__(
+        self,
+        qkv_weight: torch.Tensor,
+        index_weight: torch.Tensor,
+        gate_weight: torch.Tensor,
+        group: dist.ProcessGroup,
+    ) -> None:
+        self.group = group
+        self.tp_size = group.size()
+        self.widths = (qkv_weight.shape[0], index_weight.shape[0], gate_weight.shape[0])
+        qkv_width, index_width, gate_width = self.widths
+        self.weight = qkv_weight.new_empty(
+            (qkv_width + index_width + self.tp_size * gate_width, qkv_weight.shape[1])
+        )
+        self.refresh_weights(qkv_weight, index_weight, gate_weight)
+
+    @torch.no_grad()
+    def refresh_weights(
+        self,
+        qkv_weight: torch.Tensor,
+        index_weight: torch.Tensor,
+        gate_weight: torch.Tensor,
+    ) -> None:
+        # Captured graphs keep the packed weight's address across reloads.
+        qkv_width, index_width, gate_width = self.widths
+        qkv, index, gates = self.weight.split(
+            (qkv_width, index_width, self.tp_size * gate_width)
+        )
+        qkv.copy_(qkv_weight)
+        index.copy_(index_weight)
+        gate_shards = list(gates.split(gate_width))
+        # On reload the local gate may already alias the gather destination.
+        local_gate = gate_weight.clone(memory_format=torch.contiguous_format)
+        dist.all_gather(gate_shards, local_gate, group=self.group)
+        qkv_weight.data = qkv
+        index_weight.data = index
+        gate_weight.data = gate_shards[self.group.rank()]
+
+    def project(
+        self, local_hidden: torch.Tensor, num_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        qkv_width, index_width, gate_width = self.widths
+        tp = self.tp_size
+        compact, gates = F.linear(local_hidden, self.weight).split(
+            (qkv_width + index_width, tp * gate_width), dim=-1
+        )
+        # Every destination needs the same A projections and its own gate heads.
+        send = torch.cat(
+            (
+                compact.unsqueeze(0).expand(tp, -1, -1),
+                gates.reshape(-1, tp, gate_width).transpose(0, 1),
+            ),
+            dim=-1,
+        )
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send, group=self.group)
+        qkv, index_kw, gate = recv.flatten(0, 1)[:num_tokens].split(self.widths, -1)
+        return qkv, index_kw, gate
 
 
 class KimiK3DSAAttention(nn.Module):
@@ -700,6 +772,47 @@ class KimiK3DSAAttention(nn.Module):
         self._gate_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         # Set by pack_projections(): the packed input and query weights.
         self._packed: list[torch.Tensor] | None = None
+        self._sharded_inputs: _ShardedDSAInputs | None = None
+
+    def pack_sharded_input_weights(self) -> bool:
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            or self.dsa_indexer.dcp_world_size == 1
+            or self.q_lora_rank is None
+            or type(self.mla_attn) is not MultiHeadLatentAttentionWrapper
+            or (self._sharded_inputs is None and is_weights_pre_processed())
+            or self.weights_offloaded
+            or not hasattr(self, "g_proj")
+        ):
+            return False
+        linears = (self.fused_qkv_a_proj, self.dsa_indexer.wkv_index, self.g_proj)
+        if not all(
+            isinstance(layer.quant_method, UnquantizedLinearMethod)
+            and layer.weight.dtype == torch.bfloat16
+            for layer in linears
+        ):
+            return False
+        qkv, index, gate = (layer.weight for layer in linears)
+        if self._sharded_inputs is None:
+            group = get_tp_group().device_group
+            self._sharded_inputs = _ShardedDSAInputs(qkv, index, gate, group)
+            logger.info_once(
+                "Kimi DSA token-sharded A projections enabled on TP%d", group.size()
+            )
+        else:
+            self._sharded_inputs.refresh_weights(qkv, index, gate)
+        return True
+
+    def forward_sharded_inputs(
+        self, positions: torch.Tensor, local_hidden: torch.Tensor
+    ) -> torch.Tensor:
+        assert self._sharded_inputs is not None
+        projected = self._sharded_inputs.project(local_hidden, positions.shape[0])
+        # With all three projections supplied, MLA only reads the carrier's rows
+        # and device to size its attention output and indexer workspace.
+        return self.mla_attn.forward_impl(
+            positions, projected[0], projected_inputs=projected
+        )
 
     def pack_projections(self) -> None:
         """Enable the fused forward (as DeepseekV32Attention): pack
