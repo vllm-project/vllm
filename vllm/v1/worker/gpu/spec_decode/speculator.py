@@ -19,6 +19,12 @@ from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
+from vllm.model_executor.offloader import (
+    NoopOffloader,
+    PrefetchOffloader,
+    get_offloader,
+    set_offloader,
+)
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.watermarking import create_watermarker
@@ -308,7 +314,17 @@ class DraftModelSpeculator(BaseSpeculator):
             ).keys()
         )
 
-        self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        # PrefetchOffloader only supports a single wrap_modules call (for the
+        # target model's decoder stack), so keep draft model layers on GPU.
+        prev_offloader = get_offloader()
+        disable_prefetch = isinstance(prev_offloader, PrefetchOffloader)
+        if disable_prefetch:
+            set_offloader(NoopOffloader())
+        try:
+            self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        finally:
+            if disable_prefetch:
+                set_offloader(prev_offloader)
         self._validate_local_argmax_reduction()
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
