@@ -11,7 +11,7 @@
 //! llm-multimodal; until that lands the connector keeps the spec-declared
 //! `FrameSampling::EvenRounded` and this module has no caller outside tests.
 
-use llm_multimodal::vision::transforms::round_half_to_even;
+use super::round_half_to_even;
 
 /// The picked source-frame indices of the reference `sample_frames`:
 /// `count = min(total, max(min_frames, min(max_frames, floor(total /

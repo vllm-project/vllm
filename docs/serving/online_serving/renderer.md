@@ -23,53 +23,10 @@ vllm serve <model> --enable-scale-out
     - Render completion requests
 - [Chat Completions Render API](renderer.md) (`/v1/chat/completions/render`)
     - Render chat completions
+- [Messages Render API](renderer.md) (`/v1/messages/render`)
+    - Render an Anthropic Messages request
 - [Responses Render API](renderer.md) (`/v1/responses/render`)
     - Render a self-contained Responses request
-
-## Rust raw-JSON gRPC rendering
-
-The experimental Rust frontend can render a raw OpenAI Chat Completions JSON
-request without running inference. Start the Rust render server with
-`vllm-rs render <model> --grpc-port 50051` to enable the `vllm.Render` gRPC
-service alongside its HTTP render endpoints. The gRPC service is disabled
-unless `--grpc-port` is set.
-
-Call `Render.Render` with `api = API_CHAT` and the UTF-8 JSON request in the
-`body` bytes field. Only Chat Completions are supported by this raw RPC;
-Completions, Anthropic Messages, Responses, and an unspecified API are rejected.
-For example, this protobuf text-format request supplies the raw body:
-
-```protobuf
-api: API_CHAT
-body: "{\"model\":\"<model>\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}"
-mm_payload: MM_PAYLOAD_TENSORS
-```
-
-Choose returned multimodal data with the **proto `mm_payload` field**:
-
-| Value | Returned media |
-| --- | --- |
-| `MM_PAYLOAD_UNSPECIFIED` (default) | Same as `MM_PAYLOAD_TENSORS`. |
-| `MM_PAYLOAD_TENSORS` | Preprocessed inline tensors, hashes, and placeholder ranges. |
-| `MM_PAYLOAD_NONE` | Hashes and placeholder ranges, without inline tensors. |
-
-The JSON body's `mm_payload` and `return_mm_kwargs` fields do not select the
-gRPC output mode. `MM_PAYLOAD_NONE` is useful for routing on the prompt layout;
-its media cannot be forwarded directly to `Inference.Generate` without tensor
-data. Metadata-only mode is currently available on the Python HTTP render routes
-([#65018](https://github.com/vllm-project/vllm/pull/65018)). The Rust gRPC
-service rejects unknown enum values. The existing typed `Render.RenderChat` RPC keeps its
-`omit_media_kwargs` boolean unchanged.
-
-The response returns prompt token IDs, an effective structured-output
-constraint, a reasoning gate, and preprocessed media. **It does not yet return
-lowered sampling or stopping parameters**, including temperature, max_tokens,
-stop, bad_words, or n. To preserve the request's generation behavior, supply
-equivalent generation parameters separately when constructing the
-`Inference.Generate` request. Copying only the render response is insufficient;
-for example, a temperature and multiple samples requested in JSON would not be
-preserved by those fields alone. This remaining contract work is tracked in
-[#65503](https://github.com/vllm-project/vllm/issues/65503).
 
 ## Get Responses prompt token IDs
 
@@ -199,6 +156,10 @@ exposes placeholder-metadata or `keep_on_cpu` fields (for example
 `image_grid_thw`), the response also includes `mm_metadata`. Each
 `mm_metadata` entry is a base64-encoded `MultiModalKwargsItem` containing
 only those fields, not encoder inputs such as `pixel_values`.
+
+The Python generate endpoint delegates validation of preprocessed features to
+the active model's multimodal processor before sending them to the engine.
+Forward the field layouts as returned by render.
 
 The arrays in `mm_hashes`, `mm_placeholders`, `kwargs_data`, and
 `mm_metadata` use the same per-modality item order. Downstream workers
@@ -415,8 +376,20 @@ print(prefill_response["choices"][0]["token_ids"])
 ```
 
 Single-process clients can keep passing the full render response to
-`/inference/v1/generate` unchanged; `mm_metadata` is optional and ignored
-when `kwargs_data` is present.
+`/inference/v1/generate` unchanged. If both payloads contain the same field,
+`mm_metadata` supplies the effective value. For Qwen2-VL and Qwen2.5-VL images,
+the Python frontend rejects malformed decoded tensors or grid and placeholder
+mismatches with HTTP 400 before engine submission. Image grids must describe
+exactly one frame. Both frontends return HTTP 400 for a reserved `self` field
+in `kwargs_data` or `mm_metadata` for any model or modality.
+
+### Return the handoff from the encoder
+
+For tokenized prompts with unexpanded media markers, send `content_parts`
+and `return_prompt_features: true` to E's non-streaming Generate endpoint.
+Forward its `prompt_token_ids` as `token_ids`, layout-only `features`, and
+`ec_transfer_params` to P/PD.
+See [Token-level HTTP handoff](../../features/disagg_encoder.md#token-level-http-handoff).
 
 ### Payload shape
 
@@ -465,3 +438,42 @@ Prefill omits `kwargs_data` and sends `mm_metadata` with
   "sampling_params": {"max_tokens": 64}
 }
 ```
+
+## Render fingerprint
+
+A worker that accepts token IDs from a separate render server must be
+configured the same way, or it runs a prompt it would not have produced.
+`GET /inference/v1/render_fingerprint` reports a digest of the server's render
+inputs. Like the other `/inference` routes, `--api-key` protects it:
+
+```json
+{
+  "render_fingerprint": "rf1:<sha256>:vllm-py/<version>;renderer=hf;tokenizer=tokenizers/<version>",
+  "presence": "hub",
+  "manifest": {"schema": 1, "files": {"tokenizer.json": "<sha256>"}, "flags": {"tokenizer_mode": "auto"}}
+}
+```
+
+- The digest is the SHA-256 of the manifest, serialized as canonical JSON
+  ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)). `files` lists a fixed
+  set of tokenizer, template and config files by the hash of their bytes
+  (`null` when absent), and `flags` holds the flags that change rendering.
+  Two servers with the same files and flags report the same digest.
+- `reasoning_parser` is the parser the operator set. A parser a model selects
+  by default (`openai_gptoss` for gpt-oss) is left out, so it is `null` there.
+- The renderer tag after the digest names the implementation, the renderer
+  that ran and the tokenizer library. It is outside the digest.
+- `presence` is `hub` when the file list came from the Hugging Face Hub, and
+  `local` for a local path or offline mode.
+
+`vllm launch render` always serves the route. `vllm serve` serves it when the
+scale-out endpoints are enabled. To find why two servers differ, compare
+their manifests.
+
+The route returns `501` when the server has no fingerprint:
+
+- `VLLM_USE_MODELSCOPE` is set.
+- The server has no tokenizer (`--skip-tokenizer-init`, `--tokens-only`).
+- A source cannot be fetched, or a flag value has no canonical encoding (an
+  integer above 2^53 in `--default-chat-template-kwargs`, for example). The
+  server logs a warning and starts without a fingerprint.

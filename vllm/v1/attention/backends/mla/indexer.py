@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +27,7 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
+    get_num_sms,
     get_paged_mqa_logits_metadata,
     get_paged_mqa_page_sizes,
     has_deep_gemm,
@@ -101,10 +101,12 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "aiter with VLLM_ROCM_USE_AITER=1."
             )
         return True
-    if use_fp4 and not current_platform.is_device_capability_family(100):
+    if use_fp4 and not (
+        current_platform.is_device_capability_family(100) or current_platform.is_xpu()
+    ):
         raise ValueError(
             "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
-            "(sm_10x, e.g. B200/GB200); sm_120 (consumer Blackwell) and "
+            "(sm_10x, e.g. B200/GB200) or XPU; sm_120 (consumer Blackwell) and "
             "earlier architectures are not supported."
         )
     return use_fp4
@@ -226,8 +228,9 @@ class DeepseekV32IndexerBackend(AttentionBackend):
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         # Only the varlen paged MQA logits kernel takes per-request query
-        # lengths from device tensors natively. Hopper can instead flatten each
-        # query into a single-token row using device-built metadata.
+        # lengths from device tensors natively. Hopper and SM120 can instead
+        # flatten each query into a single-token row using device-built
+        # metadata.
         return _supports_varlen_paged_mqa_logits() or (
             _supports_flattened_device_query_lens()
         )
@@ -742,6 +745,8 @@ class DeepseekV32IndexerMetadata:
     prefill: DeepseekV32IndexerPrefillMetadata | None = None
     positions: torch.Tensor | None = None
     block_table: torch.Tensor | None = None
+    # See CommonAttentionMetadata.pcp_partitioned.
+    pcp_partitioned: bool = False
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
@@ -887,6 +892,7 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
             positions=positions,
+            pcp_partitioned=common_attn_metadata.pcp_partitioned,
         )
 
     def update_draft_decode_metadata(
@@ -940,9 +946,15 @@ def _supports_varlen_paged_mqa_logits() -> bool:
 
 
 def _supports_flattened_device_query_lens() -> bool:
+    # SM120 shares Hopper's fp32-scale MQA logits path (see
+    # `mqa_logits_use_mx_scales`, which is SM100-only), and DeepGEMM schedules
+    # any `next_n` on SM120 via multi-atom tiles (see `native_next_n_supported`).
     return (
         current_platform.is_cuda()
-        and current_platform.is_device_capability_family(90)
+        and (
+            current_platform.is_device_capability_family(90)
+            or current_platform.is_device_capability_family(120)
+        )
         and has_deep_gemm()
     )
 
@@ -965,6 +977,8 @@ def _supports_native_decode(next_n: int) -> bool:
     the KV tile once per row.
     """
     if not (current_platform.is_cuda() and has_deep_gemm()):
+        if current_platform.is_xpu():
+            return next_n == 1
         return next_n in (1, 2)
     if current_platform.is_device_capability_family(100):
         return True
@@ -1094,9 +1108,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             self.indexer_uses_fp4,
         )
 
-        sm_count = num_compute_units(self.device.index)
-        self.num_sms = sm_count
-
         self.offsets_buffer = torch.arange(
             next_n, device=self.device, dtype=torch.int32
         )
@@ -1157,7 +1168,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # See: DeepGMM/csrc/apis/attention.hpp. Sized for one slot per SM;
         # build() narrows it to whatever the kernel actually schedules.
         self.scheduler_metadata_buffer = torch.empty(
-            (self.num_sms + 1, 2), dtype=torch.int32, device=self.device
+            (num_compute_units(self.device.index) + 1, 2),
+            dtype=torch.int32,
+            device=self.device,
         )
 
         # Each compressed state must live on a single rank, so the DCP
@@ -1209,41 +1222,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         seq_lens: torch.Tensor,
         num_decodes: int,
         seq_lens_is_buffer_view: bool,
-        global_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if (
-            _FUSED_DCP_LOCALIZE
-            and seq_lens_is_buffer_view
-            and seq_lens.dtype == torch.int32
-            and seq_lens.dim() == 1
-            and seq_lens.is_contiguous()
-        ):
-            # One launch for the global copy (if any) and the in-place
-            # localization; the same integer formula as get_dcp_local_seq_lens.
-            n = seq_lens.numel()
-            from vllm.v1.worker.gpu.input_batch import np1_claim
-
-            if n > 0 and not np1_claim(
-                ("dcploc", seq_lens.data_ptr()),
-                n,
-                (seq_lens if global_out is None else global_out).data_ptr(),
-                self.dcp_world_size,
-                self.dcp_rank,
-                self.cp_kv_cache_interleave_size,
-            ):
-                _fused_dcp_localize_kernel[(triton.cdiv(n, 128),)](
-                    seq_lens,
-                    seq_lens if global_out is None else global_out,
-                    n,
-                    self.dcp_world_size,
-                    self.dcp_rank,
-                    self.cp_kv_cache_interleave_size,
-                    WRITE_GLOBAL=global_out is not None,
-                    BLOCK=128,
-                )
-            return seq_lens
-        if global_out is not None:
-            global_out[: seq_lens.numel()].copy_(seq_lens.reshape(-1))
         local_seq_lens = get_dcp_local_seq_lens(
             seq_lens,
             self.dcp_world_size,
@@ -1570,9 +1549,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         if self.compress_ratio > 1:
             padded_num_tokens = num_tokens
             local_slot_mapping = slot_mapping
-            if self.use_pcp:
+            if common_attn_metadata.pcp_partitioned:
                 # The gathered layout holds each rank's local tokens, padded, in
                 # rank order, so this rank's segment lines up with query_start_loc.
+                assert slot_mapping.shape[0] % self.pcp_world_size == 0
                 padded_num_tokens = slot_mapping.shape[0] // self.pcp_world_size
                 local_slot_mapping = slot_mapping[
                     self.pcp_rank * padded_num_tokens : (self.pcp_rank + 1)
@@ -1590,7 +1570,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 dcp_world_size=self.dcp_world_size,
                 cp_interleave=self.cp_kv_cache_interleave_size,
             )
-            if self.pcp_world_size > 1:
+            if common_attn_metadata.pcp_partitioned:
                 compressed_slot_mapping = get_pcp_group().all_gather(
                     self.compressed_slot_mapping_buffer[:padded_num_tokens],
                     dim=0,
@@ -1610,6 +1590,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 num_prefill_tokens=0,
                 prefill=None,
                 decode=None,
+                pcp_partitioned=common_attn_metadata.pcp_partitioned,
             )
 
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
@@ -1617,7 +1598,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
                 require_uniform=not (self.use_flattening or self.supports_varlen),
-                treat_short_extends_as_decodes=not self.use_pcp,
+                treat_short_extends_as_decodes=not common_attn_metadata.pcp_partitioned,
             )
         )
 
@@ -1685,7 +1666,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             req_idx = None
             shard_rows = None
-            if self.use_pcp and self.dcp_world_size > 1:
+            if common_attn_metadata.pcp_partitioned and self.dcp_world_size > 1:
                 # The gathered KV must be packed identically on every PCP rank:
                 # chunk by request from its DCP shard rows, which every rank
                 # holds. A dummy batch bypasses the PCP manager and has one
@@ -1835,7 +1816,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 )
 
             decode_indices = None
-            fused_global_out = None
             if self.supports_varlen:
                 from vllm.v1.attention.ops.metadata import (
                     _indexer_decode_metadata_kernel,
@@ -1846,51 +1826,32 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     num_decodes,
                     num_decode_tokens + triton.cdiv(capacity - num_decode_tokens, 256),
                 )
-                from vllm.v1.worker.gpu.input_batch import np1_claim
-
-                np1_done = np1_claim(
-                    ("idxmd", self.decode_seq_lens_buffer.data_ptr()),
-                    query_start_loc.data_ptr(),
-                    seq_lens.data_ptr(),
-                    block_table.data_ptr(),
+                _indexer_decode_metadata_kernel[(grid,)](
+                    query_start_loc,
+                    seq_lens,
+                    block_table,
+                    self.decode_seq_lens_buffer,
+                    self.expanded_block_table_buffer,
+                    self.decode_lens_buffer,
+                    self.decode_indices_buffer,
+                    self.per_req_decode_lens_buffer,
                     num_decodes,
                     num_decode_tokens,
                     capacity,
                     block_table.stride(0),
                     self.expanded_block_table_buffer.stride(0),
-                    block_table.shape[1],
+                    BLOCK_COLS=block_table.shape[1],
+                    num_warps=4,
                 )
-                if not np1_done:
-                    _indexer_decode_metadata_kernel[(grid,)](
-                        query_start_loc,
-                        seq_lens,
-                        block_table,
-                        self.decode_seq_lens_buffer,
-                        self.expanded_block_table_buffer,
-                        self.decode_lens_buffer,
-                        self.decode_indices_buffer,
-                        self.per_req_decode_lens_buffer,
-                        num_decodes,
-                        num_decode_tokens,
-                        capacity,
-                        block_table.stride(0),
-                        self.expanded_block_table_buffer.stride(0),
-                        BLOCK_COLS=block_table.shape[1],
-                        num_warps=4,
-                    )
                 seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]
                 block_table = self.expanded_block_table_buffer[:num_decode_tokens]
                 decode_lens = self.decode_lens_buffer[:num_decode_tokens]
                 decode_indices = self.decode_indices_buffer[:num_decode_tokens]
                 requires_padding = False
                 if global_seq_lens_for_decode is not None and max_decode_len > 1:
-                    if _FUSED_DCP_LOCALIZE and dcp_local_seq_lens is not None:
-                        # The DCP localization below stores this copy too.
-                        fused_global_out = self.global_decode_seq_lens_buffer
-                    else:
-                        self.global_decode_seq_lens_buffer[:num_decode_tokens].copy_(
-                            seq_lens
-                        )
+                    self.global_decode_seq_lens_buffer[:num_decode_tokens].copy_(
+                        seq_lens
+                    )
                     global_seq_lens_for_decode = self.global_decode_seq_lens_buffer[
                         :num_decode_tokens
                     ]
@@ -1926,7 +1887,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             # causal length is localized individually; see the comment above.
             if dcp_local_seq_lens is not None:
                 seq_lens = self._dcp_localize_decode_seq_lens(
-                    seq_lens, num_decodes, seq_lens_is_buffer_view, fused_global_out
+                    seq_lens, num_decodes, seq_lens_is_buffer_view
                 )
 
             # For DeepseekV4 (compress_ratio > 1), the indexer KV cache stores
@@ -1954,7 +1915,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 metadata = get_paged_mqa_logits_metadata(
                     seq_lens,
                     self.kv_cache_spec.num_states,
-                    self.num_sms,
+                    get_num_sms(),
                     indices=decode_indices,
                 )
                 schedule_metadata = self.scheduler_metadata_buffer[: metadata.shape[0]]
@@ -1985,6 +1946,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             prefill=prefill_metadata,
             decode=decode_metadata,
             block_table=common_attn_metadata.block_table_tensor,
+            pcp_partitioned=common_attn_metadata.pcp_partitioned,
         )
 
         return attn_metadata
@@ -2034,10 +1996,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         decode.decode_lens.fill_(1)
 
         if current_platform.is_cuda() and has_deep_gemm():
+            # One slot per SM: drafts decode one token, so no KV multicast.
             schedule_metadata = get_paged_mqa_logits_metadata(
                 decode.seq_lens,
                 self.kv_cache_spec.num_states,
-                self.num_sms,
+                decode.schedule_metadata.shape[0] - 1,
                 indices=decode.indices,
             )
             assert schedule_metadata.shape == decode.schedule_metadata.shape
@@ -2201,30 +2164,3 @@ def build_prefill_chunk_metadata(
 
 _PREPARE_UNIFORM_DECODE_KERNEL = PrepareUniformDecodeKernel()
 _BUILD_PREFILL_CHUNK_METADATA_KERNEL = BuildPrefillChunkMetadataKernel()
-
-
-# Fuse the decode DCP localization (nine elementwise ops and a copy) and the
-# global-bounds copy into one launch. K31_NL1=0 restores the stock path.
-_FUSED_DCP_LOCALIZE = os.environ.get("K31_NL1", "1") != "0"
-
-
-@triton.jit
-def _fused_dcp_localize_kernel(
-    seq_ptr,
-    global_ptr,
-    n,
-    dcp_size,
-    dcp_rank,
-    interleave,
-    WRITE_GLOBAL: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-    seq = tl.load(seq_ptr + offs, mask=mask, other=0)
-    if WRITE_GLOBAL:
-        tl.store(global_ptr + offs, seq, mask=mask)
-    base = seq // interleave // dcp_size * interleave
-    rem = seq - base * dcp_size
-    rem = tl.minimum(tl.maximum(rem - dcp_rank * interleave, 0), interleave)
-    tl.store(seq_ptr + offs, base + rem, mask=mask)

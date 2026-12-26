@@ -22,7 +22,6 @@ import vllm.envs as envs
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
 from ..common.host import fake, prepare_shared_carveout, stream, to_cute
-from ..common.policy import tp16_low_latency
 from ..gemm.projection import PreparedProjection, weight_map
 from ..mla.query import MlaQuery
 from ..mla.query_wide import MlaAbsorb, MlaQuant, absorb_bmm, fi_heads, split_query
@@ -233,15 +232,14 @@ def compile_norm(batch, heads, pitch):
 
 
 @cache
-def compile_wait(batch, heads, dcp, q_heads, fp8, cap=64, max_ctas=32):
+def compile_wait(batch, heads, dcp, q_heads, fp8, cap=64):
     """QueryWait of one batch of rows under DCP (else None; `cap`: the q mailbox
-    rows; `max_ctas`: its CTA cap, QueryWait). Shared by every DSA layer: the
-    mailbox is a launch argument."""
+    rows). Shared by every DSA layer: the mailbox is a launch argument."""
     if not dcp:
         return None
     q_bytes = 1 if fp8 else 2
     mailbox = fake((cap, q_heads, 576 * q_bytes), None, torch.uint8)
-    wait = QueryWait(batch, dcp * heads, q_heads, q_bytes, max_ctas)
+    wait = QueryWait(batch, dcp * heads, q_heads, q_bytes)
     return cute.compile(wait, mailbox, make_fake_stream())
 
 
@@ -270,30 +268,26 @@ def compile_front(
     index_kv,
     device,
     normalized=False,
-    w_dtype=torch.bfloat16,
 ):
     """The fused index front of one batch of rows (`wq`, `index_kv`: the
     layouts of the wq_b weight and the indexer cache): from the packed rows (q_a
     RMSNorm, wq_b, DsaIndex), or (`normalized`: IndexFrontMma only) from the q_c
     rows. Shared by every DSA layer of those layouts: the weight, cache and outputs
-    are launch arguments. `w_dtype`: the head weights' (FP32 for FP32 indexer
-    logits)."""
+    are launch arguments."""
     kind, mx = front_kernel(batch), mqa_logits_use_mx_scales()
     args = batch, heads, pitch, wq, index_kv, device, normalized
-    return _compile_front(*args, kind, mx, w_dtype)
+    return _compile_front(*args, kind, mx)
 
 
 @cache
-def _compile_front(
-    batch, heads, pitch, wq, index_kv, device, normalized, kind, mx, w_dtype
-):
+def _compile_front(batch, heads, pitch, wq, index_kv, device, normalized, kind, mx):
     _, key = gate_columns(heads)
     wq, index_kv = fake(*wq), fake(*index_kv)
     projected = fake((batch, pitch), (pitch, 1))
     slots = fake((batch,), (1,), torch.int64, 8)
     norm = fake((DIM,), (1,), torch.float32, 4)
     q_out = fake((batch, HEADS, DIM), None, torch.uint8)
-    w_out = fake((batch, HEADS), None, w_dtype, 4)
+    w_out = fake((batch, HEADS), None, torch.bfloat16, 4)
     eps = cutlass.Float32(1e-6)
     tail = (norm, norm, index_kv, slots, q_out, w_out, eps, eps)
     if kind == "cluster" and not normalized:
@@ -314,9 +308,8 @@ def _compile_front(
     return prepare_shared_carveout(kernel, device, 100)
 
 
-def compile_index(batch, heads, pitch, index_kv, w_dtype=torch.bfloat16):
-    """DsaIndex of one batch of rows into the indexer cache `index_kv` (fake);
-    `w_dtype`: the head weights' (FP32 for FP32 indexer logits)."""
+def compile_index(batch, heads, pitch, index_kv):
+    """DsaIndex of one batch of rows into the indexer cache `index_kv` (fake)."""
     _, key = gate_columns(heads)
     index = DsaIndex(key, key + DIM, mx=mqa_logits_use_mx_scales())
     projected = fake((batch, pitch), (pitch, 1))
@@ -324,18 +317,10 @@ def compile_index(batch, heads, pitch, index_kv, w_dtype=torch.bfloat16):
     iq = fake((batch, HEADS * DIM), (HEADS * DIM, 1))
     norm = fake((DIM,), (1,), torch.float32, 4)
     q_out = fake((batch, HEADS, DIM), None, torch.uint8)
-    w_out = fake((batch, HEADS), None, w_dtype, 4)
+    w_out = fake((batch, HEADS), None, torch.bfloat16, 4)
     eps = cutlass.Float32(1e-6)
     i_args = (projected, iq, norm, norm, index_kv, slots, q_out, w_out, eps)
     return cute.compile(index, *i_args, make_fake_stream())
-
-
-# K31_TP16_INDEXER: the TP16 x DCP16 8-row indexer chain (IndexFront here, the
-# scorer / select / merge in IndexerStage.merge_rows) from indexer_tp16, bitwise
-# equal to the default chain. Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE at TP16.
-_TP16_INDEXER = tp16_low_latency("K31_TP16_INDEXER")
-if _TP16_INDEXER:
-    from .indexer_tp16 import glue as _tp16_glue
 
 
 class QueryStage:
@@ -389,9 +374,6 @@ class QueryStage:
             self.q_rows = q_rows_buffer(device, max(pitches), q_b.shape[0])
             if any(absorb_bmm(self.heads, b) for b in split):
                 absorb_rows(device, max(pitches), self.heads)
-        if _TP16_INDEXER:
-            eps = wrapper.q_a_layernorm.variance_epsilon
-            _tp16_glue.register_query_stage(self, eps, knorm.eps)
 
     def run_query(self, kernel, projected, cache, slots, publish=()):
         """MlaQuery: query rows, the KV insert at `slots` and q_c (`publish`:
@@ -432,12 +414,6 @@ class QueryStage:
         """The fused index front: the FP8 indexer query and head weights straight
         from the packed rows (`normalized`: from the q_c rows), and the key into
         the indexer cache."""
-        if (
-            _TP16_INDEXER
-            and not normalized
-            and _tp16_glue.try_front(self, projected, index_slots)
-        ):
-            return
         batch, s = projected.shape[0], stream(self.device)
         rows = to_cute(self.q_fp8[:batch]), to_cute(self.head_w[:batch], 4)
         key = to_cute(self.indexer.k_cache.kv_cache), to_cute(index_slots[:batch], 8)

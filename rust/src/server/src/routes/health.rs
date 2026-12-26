@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -14,6 +13,7 @@ use vllm_llm::NotReady;
 
 use crate::error::{ApiError, bail_invalid_query};
 use crate::state::AppState;
+use crate::utils::Json;
 
 pub async fn health(State(state): State<Arc<AppState>>) -> StatusCode {
     if state.llm().is_healthy() {

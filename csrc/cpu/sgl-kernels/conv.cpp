@@ -66,8 +66,10 @@ struct tinygemm_kernel {
   }
 };
 
-#if defined(ARM_BF16_SUPPORT)
-#include "conv_arm.h"
+#if defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256)
+#include "../sve/conv_sve.hpp"
+#elif defined(ARM_BF16_SUPPORT)
+#include "../neon/conv_neon.hpp"
 #endif
 
 #if defined(CPU_CAPABILITY_AVX512)
@@ -237,7 +239,9 @@ void causal_conv1d_fwd_kernel_impl(
     int64_t seqlen,
     int64_t width,
     int64_t num_seq_blocks,
-    int64_t conv_state_slot_stride) {
+    int64_t conv_state_slot_stride,
+    int64_t num_cache_lines,
+    int64_t pad_slot_id) {
   // handle 32 x 64 per block
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n() * 2;
@@ -261,8 +265,18 @@ void causal_conv1d_fwd_kernel_impl(
         int64_t nb_start = nb * BLOCK_N;
         int64_t nb_size = std::min(dim - nb_start, BLOCK_N);
 
-        const bool has_initial_states_value = has_conv_states ? has_initial_state[bs] : false;
         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
+        if (has_conv_indices && conv_state_index == pad_slot_id) {
+          for (int64_t m = 0; m < mb_size; ++m) {
+            std::memset(out + bs * seqlen * dim + (mb_start + m) * dim + nb_start, 0, nb_size * sizeof(scalar_t));
+          }
+          data_index_step(mb, num_seq_blocks, nb, NB);
+          continue;
+        }
+        if (has_conv_states) {
+          TORCH_CHECK(conv_state_index >= 0 && conv_state_index < num_cache_lines, "conv state index out of range");
+        }
+        const bool has_initial_states_value = has_conv_states && has_initial_state != nullptr && has_initial_state[bs];
 
         switch (width << 4 | nb_size >> 4) {
           case 0x42:
@@ -285,8 +299,17 @@ void causal_conv1d_fwd_kernel_impl(
   if (has_conv_states) {
     at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
       for (int64_t bs = begin; bs < end; ++bs) {
+        int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
+        if (has_conv_indices && conv_state_index == pad_slot_id) {
+          continue;
+        }
         update_conv_state(
-            conv_states + bs * conv_state_slot_stride, input + bs * seqlen * dim, width, dim, seqlen, has_initial_state[bs]);
+            conv_states + conv_state_index * conv_state_slot_stride,
+            input + bs * seqlen * dim,
+            width,
+            dim,
+            seqlen,
+            has_initial_state != nullptr && has_initial_state[bs]);
       }
     });
   }
@@ -320,7 +343,9 @@ void causal_conv1d_fwd_varlen_kernel_impl(
     int64_t dim,
     int64_t width,
     int64_t num_seq_blocks,
-    int64_t conv_state_slot_stride) {
+    int64_t conv_state_slot_stride,
+    int64_t num_cache_lines,
+    int64_t pad_slot_id) {
   // handle 32 x 64 per block
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n() * 2;
@@ -345,8 +370,18 @@ void causal_conv1d_fwd_varlen_kernel_impl(
         int64_t nb_start = nb * BLOCK_N;
         int64_t nb_size = std::min(dim - nb_start, BLOCK_N);
 
-        const bool has_initial_states_value = has_conv_states ? has_initial_state[bs] : false;
         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
+        if (has_conv_indices && conv_state_index == pad_slot_id) {
+          for (int64_t m = 0; m < mb_size; ++m) {
+            std::memset(out + batch_offset * dim + (mb_start + m) * dim + nb_start, 0, nb_size * sizeof(scalar_t));
+          }
+          data_index_step(mb, num_seq_blocks, nb, NB);
+          continue;
+        }
+        if (has_conv_states) {
+          TORCH_CHECK(conv_state_index >= 0 && conv_state_index < num_cache_lines, "conv state index out of range");
+        }
+        const bool has_initial_states_value = has_conv_states && has_initial_state != nullptr && has_initial_state[bs];
 
         switch (width << 4 | nb_size >> 4) {
           case 0x42:
@@ -370,6 +405,9 @@ void causal_conv1d_fwd_varlen_kernel_impl(
     at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
       for (int64_t bs = begin; bs < end; ++bs) {
         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
+        if (has_conv_indices && conv_state_index == pad_slot_id) {
+          continue;
+        }
         int32_t seqlen = query_start_loc[bs + 1] - query_start_loc[bs];
         int32_t batch_offset = query_start_loc[bs];
         update_conv_state(
@@ -378,7 +416,7 @@ void causal_conv1d_fwd_varlen_kernel_impl(
             width,
             dim,
             seqlen,
-            has_initial_state[bs]);
+            has_initial_state != nullptr && has_initial_state[bs]);
       }
     });
   }
@@ -397,7 +435,9 @@ void causal_conv1d_update_kernel_impl(
     int64_t dim,
     int64_t seqlen,
     int64_t width,
-    int64_t conv_state_slot_stride) {
+    int64_t conv_state_slot_stride,
+    int64_t num_cache_lines,
+    int64_t pad_slot_id) {
   // handle 32 x 64 per block
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n() * 2;
@@ -420,6 +460,12 @@ void causal_conv1d_update_kernel_impl(
 
         const bool has_initial_states_value = true;
         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
+        if (has_conv_indices && conv_state_index == pad_slot_id) {
+          std::memset(out + bs * dim + nb_start, 0, nb_size * sizeof(scalar_t));
+          data_index_step(bs, batch, nb, NB);
+          continue;
+        }
+        TORCH_CHECK(conv_state_index >= 0 && conv_state_index < num_cache_lines, "conv state index out of range");
 
         switch (width << 4 | nb_size >> 4) {
           case 0x42:
@@ -445,6 +491,9 @@ void causal_conv1d_update_kernel_impl(
     for (int64_t bs = begin; bs < end; ++bs) {
       // update old states, range [1, width - 1)
       int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
+      if (has_conv_indices && conv_state_index == pad_slot_id) {
+        continue;
+      }
       for (int64_t w = 1; w < width - 1; ++w) {
         std::memcpy(CONV_STATE_INDEXR(w - 1), CONV_STATE_INDEXR(w), dim * sizeof(scalar_t));
       }
@@ -696,7 +745,8 @@ at::Tensor causal_conv1d_fwd_cpu(
   }
 
 // IMPORTANT: To make the kernal compatible with vLLM KV cache layout 
-  int64_t conv_state_slot_stride = conv_states->stride(0);
+  const int64_t conv_state_slot_stride = conv_states.has_value() ? conv_states->stride(0) : 0;
+  const int64_t num_cache_lines = conv_states.has_value() ? conv_states->size(0) : 0;
 
   // block size for sequence blocks, 32
   constexpr int64_t BLOCK_M = block_size_m();
@@ -725,7 +775,9 @@ at::Tensor causal_conv1d_fwd_cpu(
           dim,
           width,
           num_seq_blocks,
-          conv_state_slot_stride);
+          conv_state_slot_stride,
+          num_cache_lines,
+          pad_slot_id);
     } else {
       causal_conv1d_fwd_kernel_impl<scalar_t>(
           out.data_ptr<scalar_t>(),
@@ -741,7 +793,9 @@ at::Tensor causal_conv1d_fwd_cpu(
           seqlen,
           width,
           num_seq_blocks,
-          conv_state_slot_stride);
+          conv_state_slot_stride,
+          num_cache_lines,
+          pad_slot_id);
     }
   });
   return out;
@@ -888,7 +942,9 @@ at::Tensor causal_conv1d_update_cpu(
         dim,
         seqlen,
         width,
-        conv_state_slot_stride);
+        conv_state_slot_stride,
+        conv_states.size(0),
+        pad_slot_id);
   });
   return out;
 }

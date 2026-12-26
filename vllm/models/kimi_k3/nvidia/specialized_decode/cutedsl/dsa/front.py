@@ -14,8 +14,7 @@ K quarter (384 columns) in shared memory, bulk-loaded before the PDL wait. After
 - the partial [B, 128] sums go (one bulk copy per owner) to the CTA owning each
   row (a quarter of the rows each), which adds the four in order, rounds to BF16
   (the projection's output) and quantizes the head as DsaIndex does: FP8 with a
-  power-of-two scale, folded into the head weight (the output's dtype: BF16, or
-  FP32 for FP32 indexer logits);
+  power-of-two scale, folded into the BF16 head weight;
 - CTA head * 4 + part (< B) also inserts that row's indexer key (DsaIndex's code)."""
 
 import cutlass
@@ -223,7 +222,7 @@ class IndexFront:
                 quantize_fp4_query(values, 4, at(q_out, b, 0, 0), head, lane, lane)
                 if lane == 0:
                     wv = Float32(projected[b, self.weight + head])
-                    w_out[b, head] = w_out.element_type(wv * Float32(FP4_WEIGHT))
+                    w_out[b, head] = BFloat16(wv * Float32(FP4_WEIGHT))
             else:
                 self.fp8_head(values, projected, q_out, w_out, b, head, lane)
         token = head * CLUSTER + part
@@ -248,4 +247,4 @@ class IndexFront:
         if lane == 0:
             wv = Float32(projected[b, self.weight + head])
             fold = (wv * scale) * Float32((HEADS * DIM) ** -0.5)
-            w_out[b, head] = w_out.element_type(fold)
+            w_out[b, head] = BFloat16(fold)

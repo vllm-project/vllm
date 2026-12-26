@@ -4,7 +4,7 @@
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use hf_hub::api::tokio::ApiBuilder;
 use tokio::runtime::Runtime;
-use vllm_tokenizer::{TiktokenTokenizer, Tokenizer};
+use vllm_tokenizer::{TiktokenOptions, TiktokenTokenizer, Tokenizer};
 
 const MODEL_ID: &str = "moonshotai/Kimi-K2.5";
 const SAMPLE_TEXT: &str = "\
@@ -25,10 +25,15 @@ struct BenchFixture {
 
 impl BenchFixture {
     fn load() -> Self {
-        let path = tiktoken_model();
-        let riptoken = TiktokenTokenizer::new_riptoken(&path).expect("load riptoken tokenizer");
+        let (path, vocab_size) = tiktoken_model();
+        let options = TiktokenOptions {
+            model_type: Some("kimi_k25"),
+            vocab_size: Some(vocab_size),
+        };
+        let riptoken =
+            TiktokenTokenizer::new_riptoken(&path, options).expect("load riptoken tokenizer");
         let tiktoken_rs =
-            TiktokenTokenizer::new_tiktoken_rs(&path).expect("load tiktoken-rs tokenizer");
+            TiktokenTokenizer::new_tiktoken_rs(&path, options).expect("load tiktoken-rs tokenizer");
 
         let text = SAMPLE_TEXT.repeat(32);
         let riptoken_token_ids =
@@ -55,18 +60,28 @@ impl BenchFixture {
     }
 }
 
-fn tiktoken_model() -> std::path::PathBuf {
+/// The BPE file and the model's `vocab_size`.
+fn tiktoken_model() -> (std::path::PathBuf, u32) {
     Runtime::new().expect("build tokio runtime").block_on(async {
         let repo = ApiBuilder::from_env()
             .with_progress(false)
             .build()
             .expect("build hf-hub api")
             .model(MODEL_ID.to_string());
-        repo.get("config.json").await.expect("fetch config.json from hf-hub");
+        let config_path = repo.get("config.json").await.expect("fetch config.json from hf-hub");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(config_path).expect("read config.json"))
+                .expect("parse config.json");
+        let vocab_size = config
+            .get("vocab_size")
+            .or_else(|| config.get("text_config")?.get("vocab_size"))
+            .and_then(serde_json::Value::as_u64)
+            .expect("config.json defines vocab_size") as u32;
         repo.get("tokenizer_config.json")
             .await
             .expect("fetch tokenizer_config.json from hf-hub");
-        repo.get("tiktoken.model").await.expect("fetch tiktoken.model from hf-hub")
+        let path = repo.get("tiktoken.model").await.expect("fetch tiktoken.model from hf-hub");
+        (path, vocab_size)
     })
 }
 

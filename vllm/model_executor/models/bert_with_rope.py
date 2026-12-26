@@ -643,18 +643,6 @@ class GteNewModel(BertWithRope, SupportsLoRA):
         return super().load_weights(self.ignore_unnecessary_layers(weights))
 
 
-class SnowflakeGteNewModel(GteNewModel):
-    # for Snowflake/snowflake-arctic-embed-m-v2.0
-
-    hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_substr={
-            "layer": "layers",
-            "attention.qkv_proj": "attn.qkv_proj",
-            "attention.o_proj": "attn.out_proj",
-        }
-    )
-
-
 class JinaRobertaModel(BertWithRope):
     # for https://huggingface.co/jinaai/jina-embeddings-v3
 

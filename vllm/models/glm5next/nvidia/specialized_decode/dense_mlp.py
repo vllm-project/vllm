@@ -80,7 +80,7 @@ class _MmaGemv:
         self.slices = k // SLICE  # warps per tile
         self.warps = self.slices * tiles
         self.threads = 32 * self.warps
-        assert 32 * self.slices >= 16 * tokens and self.threads <= 1024
+        assert self.threads <= 1024
         self.ctas = rows // (16 * tiles)
         self.staged = STEPS - in_regs
         # Weights, then the quantized slices (reused for the partial sums).
@@ -244,10 +244,12 @@ class _MmaGemv:
         partial = act
         store_words(partial + (warp * 32 + lane) * 4, tuple(total), shared=True)
         cute.arch.barrier()
-        self.epilogue(
-            partial + tile * self.slices * 128, out, cta * self.tiles + tile,
-            tid % (32 * self.slices),
-        )  # fmt: skip
+        per_tile = 32 * self.slices
+        for first in cutlass.range_constexpr(0, 16 * self.tokens, per_tile):
+            self.epilogue(
+                partial + tile * self.slices * 128, out, cta * self.tiles + tile,
+                first + tid % per_tile,
+            )  # fmt: skip
 
     def _summed(self, partial, src, i):
         """Partial sum `i` of lane `src`, over the tile's warps."""
@@ -317,7 +319,6 @@ class DenseMlp:
         return 1 <= tokens <= MAX_TOKENS and all(
             k % SLICE == 0
             and rows % (16 * tiles) == 0
-            and 16 * tokens <= 32 * (k // SLICE)
             and 32 * (k // SLICE) * tiles <= 1024
             for rows, k, (tiles, _, _) in shapes
         )

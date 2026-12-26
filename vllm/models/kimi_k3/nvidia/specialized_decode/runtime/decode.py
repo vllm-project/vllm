@@ -3,7 +3,6 @@
 """The specialized decode executor over the stock Kimi K3 backbone: one routing
 decision per step, then every layer's prepared providers in one loop."""
 
-import os
 from functools import partial
 from typing import Any, NamedTuple
 
@@ -24,7 +23,6 @@ from ..cutedsl.attn_res.prepared import (
     statistics_rows,
 )
 from ..cutedsl.common.embedding import PreparedEmbedding
-from ..cutedsl.common.policy import STEP_CAP, W112
 from ..cutedsl.common.twoshot import TwoShot
 from ..cutedsl.kda.prepared import PreparedKda
 from ..cutedsl.moe.dense import PreparedDenseMLP
@@ -130,22 +128,10 @@ class SpecializedDecode:
         # Verify steps decode q tokens per request at M = requests * q tokens; FULL
         # verify graphs round each capture size up to whole requests.
         rounded = {round_up(s, q) for s in config.capture_sizes}
-        # W112: TP8 verify steps up to STEP_CAP rows also take the full step
-        # (`providers.step_cap`); the layers' attention kinds bound it.
-        limit, present = PREPARED_MAX, None
-        parallel = get_current_vllm_config().parallel_config
-        if W112 and not parallel.enable_expert_parallel:
-            decoders = backbone.layers[backbone.start_layer : backbone.end_layer]
-            present = {attention_kind(d.self_attn) for d in decoders}
-            limit = STEP_CAP
-        verify = {m for m in rounded if m <= limit}
+        verify = {m for m in rounded if m <= PREPARED_MAX}
         # Steps up to the model's specialized-vs-stock crossover (wider: stock).
-        cap = step_cap(config.dsa, config.dcp > 1, get_tp_group().world_size, present)
-        cap = min(cap, limit)
-        # K31_NVFP4_WIDE=1 (opt-in, NVFP4 checkpoints): no prepared steps, since
-        # their routed engine is MXFP4-only.
-        if os.environ.get("K31_NVFP4_WIDE") == "1":
-            cap = 0
+        cap = step_cap(config.dsa, config.dcp > 1)
+        cap = min(cap, PREPARED_MAX)
         # The decode loop runs only while a CUDA graph is captured (`plan`), so only
         # the captured sizes are prepared; BATCHES when none are known.
         batches = {b for b in verify if b <= cap} or {b for b in BATCHES if b <= cap}
@@ -222,10 +208,9 @@ class SpecializedDecode:
             (self.final if index == end else self.before[index]).bind_aux()
         self.bind_statistics_ahead(layers)
         empty = partial(torch.empty, device=self.device, dtype=torch.bfloat16)
-        rows = max((PREPARED_MAX, *self.batches))
-        self.hidden = (empty((rows, 7168)), empty((rows, 7168)))
-        self.prefix = empty((rows, 7168))
-        self.blocks = empty((rows, backbone.num_attn_res_blocks, 7168))
+        self.hidden = (empty((64, 7168)), empty((64, 7168)))
+        self.prefix = empty((64, 7168))
+        self.blocks = empty((64, backbone.num_attn_res_blocks, 7168))
 
     def bind_statistics_ahead(self, layers):
         """For the `statistics_rows` of this (TP, DCP), each KDA layer that follows
@@ -269,7 +254,6 @@ class SpecializedDecode:
         to the KV cache dtype's DEP_ROWS rows runs `run_wide` with the DEP_KINDS
         attention layers specialized at TP1 (runtime.dep.DepAttention), the rest
         stock."""
-        from ..cutedsl.gemm.k7 import dep_gemms
         from .dep import (
             DEP_KINDS,
             DEP_ROWS,
@@ -291,24 +275,15 @@ class SpecializedDecode:
         if not self.wide:
             return
         providers = {"dsa": DepAttention, "kda": DepKda}
-        from . import node_tp
-
-        # KDA in_proj column-parallel over each node's DP ranks on a P/D decode
-        # instance (collective; before the KDA providers), else None.
-        node = node_tp.build(self)
         side = None  # the DEP MoE layers' side stream (one per rank)
-        # The GEMMs prepared here take the DEP split-K engine tables (k7).
-        with dep_gemms():
-            for layer in self.layers:
-                kind = attention_kind(layer.self_attn)
-                if kind in DEP_KINDS:
-                    self.attention[layer.layer_idx] = providers[kind](layer, self)
-                if layer.is_moe_layer and dep_moe_supported(layer.mlp):
-                    side = side or torch.cuda.Stream()
-                    moe = DepMoe(layer.mlp, self.wide, side)
-                    self.wide_moe[layer.layer_idx] = moe
-        if node is not None:  # every provider built: drop the full in_proj weights
-            node_tp.free_full_weights(self)
+        for layer in self.layers:
+            kind = attention_kind(layer.self_attn)
+            if kind in DEP_KINDS:
+                self.attention[layer.layer_idx] = providers[kind](layer, self)
+            if layer.is_moe_layer and dep_moe_supported(layer.mlp):
+                side = side or torch.cuda.Stream()
+                moe = DepMoe(layer.mlp, self.wide, side)
+                self.wide_moe[layer.layer_idx] = moe
 
     def wide_batches(self, kind):
         """The wide step rows whose `kind` attention layers run the specialized
@@ -332,16 +307,14 @@ class SpecializedDecode:
                 pack_dsa_projection(d.self_attn)
         self.packed = packed
         prefetch = self.prefetch = PrefetchController(self, layers, packed)
-        nvwide = os.environ.get("K31_NVFP4_WIDE") == "1"
-        # K31_NVFP4_WIDE: no prepared steps; the prepared MoE scratch is unused.
-        state = self.moe_state = MoEScratch(tp, device, batches or (1,))
+        state = self.moe_state = MoEScratch(tp, device, batches)
         mailbox, tail_box, moe_layers = (
             OprojMailbox(*owner),
             MoeTailBox(*owner),
             list(packed),
         )
-        twoshot = TwoShot(*owner, cap=STEP_CAP)
-        front_box = OprojMailbox(*owner, (1, STEP_CAP, 3584 + 2 * 896))
+        twoshot = TwoShot(*owner)
+        front_box = OprojMailbox(*owner, (1, 64, 3584 + 2 * 896))
         small_batch = small_batch_chain.SmallBatchBox(*owner)
         self.attention = {}
         self.feed_forward = {}
@@ -352,31 +325,13 @@ class SpecializedDecode:
         for layer in layers:
             index, module = layer.layer_idx, layer.mlp
             boxes = (mailbox, small_batch, twoshot)
-            kind = attention_kind(layer.self_attn)
-            if not nvwide or (*batches, *self.wide_batches(kind)):
-                # K31_NVFP4_WIDE: kinds with no specialized rows run stock.
-                self.attention[index] = Attention(layer, self, prefetch, *boxes)
+            self.attention[index] = Attention(layer, self, prefetch, *boxes)
             if not layer.is_moe_layer:
                 reduce = all_reduce if module.down_proj.reduce_results else None
                 self.feed_forward[index] = PreparedDenseMLP(module, batches, reduce)
                 continue
-            if nvwide:
-                # No MXFP4 engine: wide trtllm plans (stock routed experts), else stock.
-                self.feed_forward[index] = None
-                if wide_state is not None:
-                    self.wide_moe[index] = WideMoE(
-                        module,
-                        None,
-                        wide_state,
-                        beta,
-                        linear_beta,
-                        packed=packed[index],
-                    )
-                continue
             args = (module, packed[index], front_box, state.front, batches, beta)
             shared = dict(plan=state.plan, counters=state.shared, q=self.q)
-            if state.wide_experts is not None:  # W112 rows past PREPARED_MAX
-                shared.update(listed=state.wide_experts)
             front = SharedFront(*args, linear_beta, **shared)
             routed = module.experts.routed_experts
             w13, w2 = (
@@ -430,8 +385,6 @@ class SpecializedDecode:
                 self.feed_forward[layer.layer_idx].process_weights_after_loading(
                     layer.mlp
                 )
-            if layer.layer_idx not in self.attention:
-                continue  # K31_NVFP4_WIDE: this attention kind runs stock
             core = self.attention[layer.layer_idx].core
             # KDA keeps derived copies; MLA reads the backbone's tensors
             if isinstance(core, PreparedKda):
@@ -497,8 +450,6 @@ class SpecializedDecode:
         q = self.q if any(getattr(md, "num_spec_decodes", 0) for md in rows) else 1
         # Wide steps verify (TP8 / TP16); DEP steps also decode one token each.
         if b % q or (wide and q == 1 and not self.dep):
-            return None
-        if q == 1 and b > PREPARED_MAX and not wide:  # W112: verify steps only
             return None
         metadata = [decode_metadata(d.self_attn, context, q, b) for d in self.layers]
         if any(md is None for md in metadata):

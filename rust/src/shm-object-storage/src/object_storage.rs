@@ -8,7 +8,6 @@
 //! half lives in the Python engine's worker processes.
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 
 use hmac::{Hmac, Mac as _};
 use sha2::{Digest as _, Sha256};
@@ -49,9 +48,11 @@ struct CachedEntry<Metadata> {
 /// Each object is one chunk whose payload is `[4-byte reader_count][bytes]`.
 /// Readers increment `reader_count` after each read. The writer counts the
 /// handles it hands out per chunk in `writer_flag`, and a chunk is reclaimable
-/// once `reader_count >= writer_flag * n_readers`, i.e. every reader has read
-/// every handout. Reclamation is FIFO and only happens when a `put` runs out
-/// of space, so one unread chunk at the head blocks all later ones.
+/// once it is not touched and `reader_count >= writer_flag * n_readers`, i.e.
+/// every reader has read every handout. A handle is touched from `put` or
+/// `get_cached` until it is handed out, so it cannot be reclaimed in between.
+/// Reclamation is FIFO and only happens when a `put` runs out of space, so one
+/// unread chunk at the head blocks all later ones.
 ///
 /// Handles are `(address, monotonic_id)` signed with an HMAC over
 /// `(key, address, monotonic_id)`, keyed by the secret at the start of the
@@ -124,14 +125,15 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         self.key_index.len()
     }
 
-    /// Get the cached handle and metadata together, bumping its writer flag.
+    /// Get the cached handle and metadata together, touching the item until
+    /// a matching `untouch`.
     pub fn get_cached(&mut self, key: &str) -> Option<(usize, u32, Metadata)>
     where
         Metadata: Clone,
     {
         let entry = self.key_index.get(key)?;
         let hit = (entry.address, entry.monotonic_id, entry.metadata.clone());
-        self.increment_writer_flag(entry.monotonic_id);
+        self.touch(key);
         Some(hit)
     }
 
@@ -150,13 +152,37 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
     /// HMAC-SHA256 over `sha256(key) + address_le8 + monotonic_id_le4`,
     /// keyed by the secret stored at the start of the shared memory.
     pub fn make_signature(&self, key: &str, address: usize, monotonic_id: u32) -> [u8; 32] {
-        let mut payload = Sha256::digest(key.as_bytes()).to_vec();
-        payload.extend_from_slice(&(address as u64).to_le_bytes());
-        payload.extend_from_slice(&monotonic_id.to_le_bytes());
+        self.signature_mac(key, address, monotonic_id).finalize().into_bytes().into()
+    }
+
+    fn signature_mac(&self, key: &str, address: usize, monotonic_id: u32) -> HmacSha256 {
         let mut mac = HmacSha256::new_from_slice(&self.ring_buffer.auth_secret())
             .expect("HMAC accepts keys of any size");
-        mac.update(&payload);
-        mac.finalize().into_bytes().into()
+        mac.update(&Sha256::digest(key.as_bytes()));
+        mac.update(&(address as u64).to_le_bytes());
+        mac.update(&monotonic_id.to_le_bytes());
+        mac
+    }
+
+    /// Whether `(address, monotonic_id)` is the handle of the object cached
+    /// under `key` and `signature` signs it, as readers verify it.
+    pub fn is_handle(
+        &self,
+        key: &str,
+        address: usize,
+        monotonic_id: u32,
+        signature: &[u8],
+    ) -> bool {
+        self.key_index.get(key).is_some_and(|entry| {
+            (entry.address, entry.monotonic_id) == (address, monotonic_id)
+                && (self.signature_mac(key, address, monotonic_id)).verify_slice(signature).is_ok()
+        })
+    }
+
+    /// Count one more handout of the handle with monotonic id `monotonic_id`,
+    /// checked with `is_handle`: every reader will read it once more.
+    pub fn hand_out(&mut self, monotonic_id: u32) {
+        *self.writer_flag.entry(monotonic_id).or_insert(0) += 1;
     }
 
     /// Protect a cached item from eviction until a matching `untouch`.
@@ -182,7 +208,8 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         }
     }
 
-    /// Store a key-value pair in the object storage.
+    /// Store a key-value pair in the object storage, touching the item until
+    /// a matching `untouch`.
     ///
     /// Attempts to free `2 * max_object_size` bytes using FIFO order when the
     /// ring buffer runs out of space during a put() operation.
@@ -192,32 +219,26 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         body: &[u8],
         metadata: Metadata,
     ) -> std::result::Result<(usize, u32), PutFailure> {
-        match self.put_with::<std::convert::Infallible>(
-            key,
-            body.len(),
-            metadata,
-            NonZeroUsize::MIN,
-            |buf| {
-                buf.copy_from_slice(body);
-                Ok(())
-            },
-        ) {
+        match self.put_with::<std::convert::Infallible>(key, body.len(), metadata, |buf| {
+            buf.copy_from_slice(body);
+            Ok(())
+        }) {
             Ok(result) => result,
         }
     }
 
     /// Store a key-value pair, serializing the payload into the chunk in
-    /// place through `write` instead of copying a pre-built buffer. Each
-    /// handout accounts for one handle issued for the resulting chunk.
+    /// place through `write` instead of copying a pre-built buffer, and touch
+    /// the item until a matching `untouch`.
     ///
-    /// On a `write` error the chunk is left unrecorded — it has no
-    /// writer-flag entry, so the next eviction pass reclaims it immediately.
+    /// On a `write` error the chunk is left unrecorded — it is untouched and
+    /// has no writer-flag entry, so the next eviction pass reclaims it
+    /// immediately.
     pub fn put_with<E>(
         &mut self,
         key: &str,
         payload_len: usize,
         metadata: Metadata,
-        handouts: NonZeroUsize,
         write: impl FnOnce(&mut [u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<std::result::Result<(usize, u32), PutFailure>, E> {
         if self.key_index.contains_key(key) {
@@ -246,7 +267,7 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         // Write data to buffer: `[reader_count = 0][payload]`.
         self.ring_buffer.write_payload(address, 0, &0_i32.to_le_bytes());
         self.ring_buffer.write_payload_with(address, FLAG_BYTES, payload_len, write)?;
-        self.writer_flag.insert(monotonic_id, handouts.get() as u64);
+        self.touched.insert(monotonic_id, 1);
 
         // Update key index
         self.key_index.insert(
@@ -259,11 +280,6 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         );
         self.id_index.insert(monotonic_id, key.to_string());
         Ok(Ok((address, monotonic_id)))
-    }
-
-    /// Set the in-use flag for the writer.
-    fn increment_writer_flag(&mut self, id: u32) {
-        *self.writer_flag.entry(id).or_insert(0) += 1;
     }
 
     /// Free unused buffers in the ring buffer.
@@ -301,6 +317,14 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         }
     }
 
+    /// Count one read of the chunk at `address` by every reader, as the
+    /// engine's workers do for each scheduled request carrying its handle.
+    #[cfg(feature = "test-util")]
+    pub fn record_reads(&mut self, address: usize) {
+        let count = self.ring_buffer.reader_count(address) + self.n_readers as i32;
+        self.ring_buffer.write_payload(address, 0, &count.to_le_bytes());
+    }
+
     /// Set the reader count of the chunk at `address`, simulating reader
     /// reads from the Python engine workers, for tests.
     #[cfg(test)]
@@ -334,24 +358,34 @@ mod tests {
         vec![0xAB; len]
     }
 
+    /// Put `key` and hand its handle out once, as for one sent request.
+    fn put_handed_out(storage: &mut SingleWriterShmObjectStorage<()>, key: &str) -> usize {
+        let (address, id) = storage.put(key, &body(108), ()).unwrap();
+        storage.hand_out(id);
+        storage.untouch(id);
+        address
+    }
+
     #[test]
-    fn put_get_cached_and_touch_track_protection() {
+    fn put_and_get_cached_touch_until_handed_out() {
         let mut storage = create_storage(4096, 1024);
 
         let (address, id) = storage.put("hash-a", &body(100), ()).unwrap();
         assert!(storage.is_cached("hash-a"));
         assert!(!storage.is_cached("hash-b"));
-        assert_eq!(storage.writer_flag[&id], 1);
+        assert_eq!(storage.touched[&id], 1);
+        assert!(!storage.writer_flag.contains_key(&id));
 
-        // Hit path bumps the writer flag and returns the same address.
+        // Hit path touches the item again and returns the same address.
         assert_eq!(storage.get_cached("hash-a"), Some((address, id, ())));
-        assert_eq!(storage.writer_flag[&id], 2);
+        assert_eq!(storage.touched[&id], 2);
         assert_eq!(storage.get_cached("hash-b"), None);
 
-        // Touch does not bump the writer flag, and ignores unknown keys.
-        assert_eq!(storage.touch("hash-a"), Some(id));
-        assert_eq!(storage.touch("hash-b"), None);
+        // Only handing the handle out counts a read owed by every reader.
+        storage.hand_out(id);
+        storage.hand_out(id);
         assert_eq!(storage.writer_flag[&id], 2);
+        assert_eq!(storage.touched[&id], 2);
 
         // The payload starts with a zeroed reader-count flag.
         assert_eq!(storage.ring_buffer.reader_count(address), 0);
@@ -379,16 +413,44 @@ mod tests {
     }
 
     #[test]
+    fn is_handle_checks_the_mapping_and_the_signature() {
+        let mut storage = create_storage(320, 256);
+        let (address, id) = storage.put("hash-a", &body(108), ()).unwrap();
+        let signature = storage.make_signature("hash-a", address, id);
+
+        assert!(storage.is_handle("hash-a", address, id, &signature));
+        assert!(!storage.is_handle("hash-a", address + 8, id, &signature));
+        assert!(!storage.is_handle("hash-a", address, id + 1, &signature));
+        assert!(!storage.is_handle("hash-a", address, id, &signature[1..]));
+        let forged = storage.make_signature("hash-b", address, id);
+        assert!(!storage.is_handle("hash-a", address, id, &forged));
+
+        // An evicted handle names no cached object.
+        storage.hand_out(id);
+        storage.untouch(id);
+        storage.set_reader_count(address, 1);
+        put_handed_out(&mut storage, "hash-b");
+        let (address_c, id_c) = storage.put("hash-c", &body(108), ()).unwrap();
+        assert!(!storage.is_cached("hash-a"));
+        assert!(!storage.is_handle("hash-a", address, id, &signature));
+
+        // A handle is only valid under the key it was signed for.
+        let signature_c = storage.get_signature("hash-c").unwrap();
+        assert!(storage.is_handle("hash-c", address_c, id_c, &signature_c));
+        assert!(!storage.is_handle("hash-b", address_c, id_c, &signature_c));
+    }
+
+    #[test]
     fn put_rejects_duplicate_key_without_touching_flags() {
         let mut storage = create_storage(4096, 1024);
         let (_, id) = storage.put("hash-a", &body(10), ()).unwrap();
-        let flags_before = storage.writer_flag[&id];
 
         assert_eq!(
             storage.put("hash-a", &body(10), ()),
             Err(PutFailure::DuplicateKey)
         );
-        assert_eq!(storage.writer_flag[&id], flags_before);
+        assert_eq!(storage.touched[&id], 1);
+        assert!(!storage.writer_flag.contains_key(&id));
     }
 
     #[test]
@@ -418,7 +480,11 @@ mod tests {
         let metadata = Arc::new(());
         let cached_metadata = Arc::downgrade(&metadata);
         let (address_a, id_a) = storage.put("hash-a", &body(108), metadata).unwrap();
-        storage.put("hash-b", &body(108), Arc::new(())).unwrap();
+        storage.hand_out(id_a);
+        storage.untouch(id_a);
+        let (_, id_b) = storage.put("hash-b", &body(108), Arc::new(())).unwrap();
+        storage.hand_out(id_b);
+        storage.untouch(id_b);
 
         // Both chunks are unread: eviction is blocked and the put fails.
         assert_eq!(
@@ -440,15 +506,14 @@ mod tests {
     #[test]
     fn touch_blocks_eviction_until_every_touch_is_released() {
         let mut storage = create_storage(320, 256);
-        let (address_a, id_a) = storage.put("hash-a", &body(108), ()).unwrap();
-        storage.put("hash-b", &body(108), ()).unwrap();
+        let address_a = put_handed_out(&mut storage, "hash-a");
+        put_handed_out(&mut storage, "hash-b");
 
-        // Two concurrent requests touch hash-a, and one looks it up. The
-        // lookup is read as well, so only the touches block eviction.
-        storage.touch("hash-a");
-        storage.touch("hash-a");
+        // Two concurrent requests look hash-a up. Its only handout is read,
+        // so only their touches block eviction.
+        let (_, id_a, ()) = storage.get_cached("hash-a").unwrap();
         storage.get_cached("hash-a");
-        storage.set_reader_count(address_a, 2);
+        storage.set_reader_count(address_a, 1);
         assert_eq!(
             storage.put("hash-c", &body(108), ()),
             Err(PutFailure::BufferFull)
@@ -470,24 +535,21 @@ mod tests {
     fn eviction_respects_writer_flag_threshold() {
         let mut storage = create_storage(320, 256);
         storage.set_n_readers(2);
-        let (address_a, _) = storage
-            .put_with("hash-a", 108, (), NonZeroUsize::new(3).unwrap(), |buf| {
-                buf.fill(0xAB);
-                Ok::<_, std::convert::Infallible>(())
-            })
-            .unwrap()
-            .unwrap();
-        storage.put("hash-b", &body(108), ()).unwrap();
+        let address_a = put_handed_out(&mut storage, "hash-a");
+        put_handed_out(&mut storage, "hash-b");
 
-        // Three initial handouts plus one later hit require eight worker reads.
-        storage.get_cached("hash-a");
-        storage.set_reader_count(address_a, 7);
+        // Three handouts of hash-a to two readers require six reads.
+        let (_, id_a, ()) = storage.get_cached("hash-a").unwrap();
+        storage.hand_out(id_a);
+        storage.hand_out(id_a);
+        storage.untouch(id_a);
+        storage.set_reader_count(address_a, 5);
         assert_eq!(
             storage.put("hash-c", &body(108), ()),
             Err(PutFailure::BufferFull)
         );
 
-        storage.set_reader_count(address_a, 8);
+        storage.set_reader_count(address_a, 6);
         storage.put("hash-c", &body(108), ()).unwrap();
         assert!(!storage.is_cached("hash-a"));
     }

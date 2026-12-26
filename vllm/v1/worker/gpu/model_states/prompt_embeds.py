@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections import deque
+
+import numpy as np
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.utils.platform_utils import is_pin_memory_available, is_uva_available
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
@@ -12,12 +16,16 @@ TOKEN_BLOCK = 16
 
 
 class PromptEmbedsState:
-    """GPU-side state for user-provided prompt embeddings.
+    """State for user-provided prompt embeddings.
 
-    Each request's embeddings are copied to the GPU once at `add_request`,
-    off the per-step hot path. A per-request pointer table (UVA) then lets a
+    Embeddings stay in pinned host memory that the GPU reads through UVA (or
+    are copied to the GPU without UVA). A per-request pointer table lets a
     single triton kernel overlay all scheduled prompt-embeds rows onto
     `inputs_embeds` each step, with no python loops or per-request H2D copies.
+
+    `free_after_prefill` drops a request's embeddings once its prompt is
+    computed. It must not be set when recomputing failed KV loads, which can
+    roll a running request back into its prompt.
     """
 
     def __init__(
@@ -26,14 +34,22 @@ class PromptEmbedsState:
         hidden_size: int,
         dtype: torch.dtype,
         device: torch.device,
+        free_after_prefill: bool,
     ):
         self.hidden_size = hidden_size
+        self.free_after_prefill = free_after_prefill
         self.dtype = dtype
         self.device = device
 
+        # UVA is also reported as available on CPU, which cannot pin memory.
+        self.use_uva = is_pin_memory_available() and is_uva_available()
         # req_id -> (embeds, is_token_ids mask or None). Holds the references
         # that keep the pointer table below valid.
-        self.gpu_tensors: dict[str, tuple[torch.Tensor, torch.Tensor | None]] = {}
+        self.tensors: dict[str, tuple[torch.Tensor, torch.Tensor | None]] = {}
+        # The pinned host allocator doesn't see the kernel's reads, so removed
+        # tensors are kept until the last kernel that may read them is done.
+        self.last_apply_event: torch.Event | None = None
+        self.pending_free: deque[tuple[torch.Event, tuple]] = deque()
 
         # Indexed by req_state index. Stale entries after removal are
         # harmless: add_request rewrites all fields for every index it claims.
@@ -42,25 +58,39 @@ class PromptEmbedsState:
         self.embeds_lens = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        self.remove_request(new_req_data.req_id)
         prompt_embeds = new_req_data.prompt_embeds
-        if prompt_embeds is None:
-            self.gpu_tensors.pop(new_req_data.req_id, None)
+        if prompt_embeds is None or len(prompt_embeds) == 0:
             self.embeds_lens.np[req_index] = 0
             return
 
-        embeds = async_tensor_h2d(prompt_embeds, device=self.device, dtype=self.dtype)
-        embeds = embeds.contiguous()
+        embeds = self._device_readable(prompt_embeds, self.dtype)
         is_token_ids = new_req_data.prompt_is_token_ids
         mask = None
         if is_token_ids is not None:
-            mask = async_tensor_h2d(is_token_ids, device=self.device, dtype=torch.uint8)
-        self.gpu_tensors[new_req_data.req_id] = (embeds, mask)
-        self.embeds_ptrs.np[req_index] = embeds.data_ptr()
-        self.mask_ptrs.np[req_index] = 0 if mask is None else mask.data_ptr()
-        self.embeds_lens.np[req_index] = embeds.shape[0]
+            mask = self._device_readable(torch.tensor(is_token_ids), torch.uint8)
+        self.tensors[new_req_data.req_id] = (embeds, mask)
+        # Pointers to where prompt position 0 would be: the kernel reads only
+        # positions from num_computed_tokens on, none below the offset.
+        offset = new_req_data.prompt_embeds_offset
+        row_bytes = embeds.stride(0) * embeds.element_size()
+        self.embeds_ptrs.np[req_index] = embeds.data_ptr() - offset * row_bytes
+        self.mask_ptrs.np[req_index] = 0 if mask is None else mask.data_ptr() - offset
+        self.embeds_lens.np[req_index] = offset + embeds.shape[0]
+
+    def _device_readable(self, x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        if not self.use_uva:
+            return async_tensor_h2d(x, device=self.device, dtype=dtype).contiguous()
+        if not (x.is_pinned() and x.dtype == dtype and x.is_contiguous()):
+            x = torch.empty(x.shape, dtype=dtype, pin_memory=True).copy_(x)
+        # With UVA, a pinned host pointer is also a valid device pointer.
+        return x
 
     def remove_request(self, req_id: str) -> None:
-        self.gpu_tensors.pop(req_id, None)
+        tensors = self.tensors.pop(req_id, None)
+        event = self.last_apply_event
+        if tensors is not None and event is not None and not event.query():
+            self.pending_free.append((event, tensors))
 
     def apply_staged_writes(self) -> None:
         self.embeds_ptrs.copy_to_uva()
@@ -74,7 +104,9 @@ class PromptEmbedsState:
         inputs_embeds: torch.Tensor,
     ) -> None:
         """Overlay prompt embeddings onto `inputs_embeds` for the batch."""
-        if not self.gpu_tensors:
+        while self.pending_free and self.pending_free[0][0].query():
+            self.pending_free.popleft()
+        if not self.tensors:
             return
         # The kernel reinterprets raw source pointers as inputs_embeds' dtype.
         assert inputs_embeds.dtype == self.dtype
@@ -94,15 +126,27 @@ class PromptEmbedsState:
             TOKEN_BLOCK=TOKEN_BLOCK,
             BLOCK_SIZE=1024,
         )
+        self.last_apply_event = torch.Event()
+        self.last_apply_event.record()
+        if self.free_after_prefill:
+            idx_mapping = input_batch.idx_mapping_np[:num_reqs]
+            ends = (
+                input_batch.num_computed_tokens_np[:num_reqs]
+                + input_batch.num_scheduled_tokens[:num_reqs]
+            )
+            embeds_lens = self.embeds_lens.np[idx_mapping]
+            for i in np.flatnonzero((embeds_lens > 0) & (ends >= embeds_lens)):
+                self.remove_request(input_batch.req_ids[i])
+                self.embeds_lens.np[idx_mapping[i]] = 0
 
 
 @triton.jit
 def _apply_prompt_embeds_kernel(
     inputs_embeds_ptr,
     inputs_embeds_stride,
-    embeds_ptrs_ptr,  # uint64 [max_num_reqs], device pointers (0-len = unused)
+    embeds_ptrs_ptr,  # uint64 [max_num_reqs], device-readable pointers
     mask_ptrs_ptr,  # uint64 [max_num_reqs], 0 = no is-token-ids mask
-    embeds_lens_ptr,  # int32 [max_num_reqs]
+    embeds_lens_ptr,  # int32 [max_num_reqs], prompt-embeds end position
     idx_mapping_ptr,
     query_start_loc_ptr,
     num_computed_tokens_ptr,

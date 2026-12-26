@@ -15,6 +15,7 @@ from vllm.config import (
     get_layers_from_vllm_config,
 )
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
@@ -30,9 +31,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
 )
-from vllm.v1.worker.gpu.input_batch import np1_current
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.utils import (
@@ -52,6 +53,8 @@ if TYPE_CHECKING:
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
+
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +159,30 @@ def get_kv_cache_layer_configs(
     if vllm_config.attention_config.hisparse_config is not None:
         layer_configs = resolve_hisparse_specs(vllm_config, layer_configs, attn_layers)
     return layer_configs
+
+
+def warn_if_kv_cache_dtype_recipe_unused(vllm_config: VllmConfig) -> None:
+    """KV cache dtype recipes assume interleaved full-attention and
+    sliding-window layers; otherwise one of the two dtypes goes unused."""
+    cache_config = vllm_config.cache_config
+    if cache_config.sliding_window_cache_dtype is None:
+        return
+    attn_layers = get_layers_from_vllm_config(vllm_config, Attention)
+    is_sliding = [layer.sliding_window is not None for layer in attn_layers.values()]
+    if any(is_sliding) and not all(is_sliding):
+        return
+    layout, dtype = (
+        ("only sliding-window", cache_config.sliding_window_cache_dtype)
+        if any(is_sliding)
+        else ("no sliding-window", cache_config.cache_dtype)
+    )
+    logger.warning_once(
+        "The KV cache dtype recipe targets models that interleave "
+        "full-attention and sliding-window layers, but this model has %s "
+        "attention layers. Use --kv-cache-dtype %s instead.",
+        layout,
+        dtype,
+    )
 
 
 def get_shared_kv_cache_layers(vllm_config: VllmConfig) -> dict[str, str]:
@@ -406,7 +433,7 @@ def init_kv_cache(
     block_tables: "BlockTables | None" = None,
     attn_groups: Iterable[AttentionGroup] = (),
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, Any]:
+) -> KVCacheViews:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
         if vllm_config.attention_config.hisparse_config is not None:
@@ -428,9 +455,10 @@ def init_kv_cache(
                 kernel_block_sizes,
                 allocate=allocate,
             )
-    return bind_kv_caches(
+    bind_kv_caches(
         kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
     )
+    return kv_caches
 
 
 def bind_kv_caches(
@@ -462,22 +490,6 @@ def build_slot_mappings_by_layer(
     return slot_mappings_by_layer
 
 
-def _share_num_computed_enabled() -> bool:
-    """K31_HP_NC (default 1 = on): the KV cache groups of one build share the
-    device `seq_lens - query_lens` (CommonAttentionMetadata's num_computed_tokens
-    cache): every group's seq_lens and query_start_loc are the same tensors, so
-    each group's own computation gives the same values."""
-    import os
-
-    try:
-        return int(os.environ.get("K31_HP_NC", "1") or 0) > 0
-    except ValueError:
-        return False
-
-
-_SHARE_NUM_COMPUTED = _share_num_computed_enabled()
-
-
 def build_attn_metadata(
     attn_groups: list[list[AttentionGroup]],
     num_reqs: int,
@@ -503,6 +515,7 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    pcp_partitioned: bool = False,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -522,19 +535,10 @@ def build_attn_metadata(
 
     attn_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None
-    # The first group's num_computed_tokens, shared (K31_HP_NC).
-    num_computed_tokens: torch.Tensor | None = None
-    # K31_NP1 wrote this step's num_computed_tokens (seq_lens - query_lens).
-    np1 = np1_current()
-    np1_ncomp = np1 is not None and np1.claim(
-        ("ncomp",),
-        (num_reqs, seq_lens.data_ptr(), query_start_loc_gpu.data_ptr()),
-    )
-    if np1_ncomp:
-        num_computed_tokens = np1.tensors["ncomp"]
     # Mamba groups with the same spec and builder differ only in their state
-    # indices, so later groups re-gather those from the first group's metadata.
-    # Also at capture, so FULL graphs share the batch-level buffers.
+    # indices (when no detached prefill checkpoints are attached), so later
+    # groups re-gather those from the first group's metadata. Also at capture,
+    # so FULL graphs share the batch-level buffers.
     cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
@@ -576,6 +580,7 @@ def build_attn_metadata(
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
             causal=group_causal,
+            pcp_partitioned=pcp_partitioned,
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
             positions=positions,
@@ -586,14 +591,14 @@ def build_attn_metadata(
             _token_to_req_indices_cache=token_to_req_indices,
             **common_attn_metadata_extra_kwargs,
         )
-        if (_SHARE_NUM_COMPUTED or np1_ncomp) and num_computed_tokens is not None:
-            common_attn_metadata._num_computed_tokens_cache = num_computed_tokens
 
         for attn_group in groups:
             attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
             reuse_key = None
-            if attn_metadata_builder.supports_update_block_table and isinstance(
-                attn_group.kv_cache_spec, MambaSpec
+            if (
+                attn_metadata_builder.supports_update_block_table
+                and isinstance(attn_group.kv_cache_spec, MambaSpec)
+                and common_attn_metadata.mamba_prefill_checkpoints is None
             ):
                 reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))
             if reuse_key in cached_metadata:
@@ -621,12 +626,4 @@ def build_attn_metadata(
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
         token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
-        if _SHARE_NUM_COMPUTED:
-            num_computed_tokens = common_attn_metadata._num_computed_tokens_cache
-        if (
-            np1 is not None
-            and not np1_ncomp
-            and common_attn_metadata._num_computed_tokens_cache is not None
-        ):
-            np1.observe(("ncomp",), common_attn_metadata._num_computed_tokens_cache)
     return attn_metadata
