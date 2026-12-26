@@ -165,6 +165,13 @@ def build_compressed_token_map(tokenizer) -> tuple[list[int], int]:
     key_to_new: dict[str, int] = {}
     lookup = [0] * len(tokenizer)
     for token_id in range(len(tokenizer)):
+        # Some tokenizer backends (e.g. the fastokens shim) report a len()
+        # larger than the reachable token space: ids past the end decode to
+        # "" with id_to_token() == None. They never appear in input_ids, and
+        # keying them would add a phantom compressed id that breaks the
+        # engram_compressed_vocab_size startup check. Skip them.
+        if backend.id_to_token(token_id) is None:
+            continue
         text = backend.decode([token_id], skip_special_tokens=False)
         if "\ufffd" in text:
             # A partial UTF-8 byte token: nothing to normalize, so key it
