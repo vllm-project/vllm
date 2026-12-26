@@ -1,0 +1,103 @@
+{
+    "triton_version": "3.9.0",
+    "1": {
+        "fc1": {
+            "SPLIT_DOTS": true,
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 64,
+            "num_warps": 8,
+            "num_stages": 2,
+            "USE_TD": false
+        },
+        "fc2": {
+            "SPLIT_DOTS": true,
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 64,
+            "num_warps": 8,
+            "num_stages": 2,
+            "USE_TD": false
+        }
+    },
+    "4": {
+        "fc1": {
+            "SPLIT_DOTS": true,
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 256,
+            "BLOCK_SIZE_K": 64,
+            "num_warps": 16,
+            "num_stages": 2,
+            "USE_TD": true
+        },
+        "fc2": {
+            "SPLIT_DOTS": true,
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 256,
+            "BLOCK_SIZE_K": 64,
+            "num_warps": 16,
+            "num_stages": 2,
+            "USE_TD": true
+        }
+    },
+    "513": {
+        "fc1": {
+            "SPLIT_DOTS": true,
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 64,
+            "num_warps": 16,
+            "num_stages": 2,
+            "USE_TD": false
+        },
+        "fc2": {
+            "SPLIT_DOTS": true,
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 64,
+            "num_warps": 16,
+            "num_stages": 2,
+            "USE_TD": false
+        }
+    },
+    "1025": {
+        "fc1": {
+            "SPLIT_DOTS": true,
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 256,
+            "BLOCK_SIZE_K": 64,
+            "num_warps": 16,
+            "num_stages": 2,
+            "USE_TD": false
+        },
+        "fc2": {
+            "SPLIT_DOTS": true,
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 256,
+            "BLOCK_SIZE_K": 64,
+            "num_warps": 16,
+            "num_stages": 2,
+            "USE_TD": false
+        }
+    },
+    "2017": {
+        "fc1": {
+            "SPLIT_DOTS": false,
+            "BLOCK_SIZE_M": 128,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 64,
+            "num_warps": 16,
+            "num_stages": 2,
+            "USE_TD": false
+        },
+        "fc2": {
+            "SPLIT_DOTS": false,
+            "BLOCK_SIZE_M": 128,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 64,
+            "num_warps": 16,
+            "num_stages": 2,
+            "USE_TD": false
+        }
+    }
+}

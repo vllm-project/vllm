@@ -10,13 +10,18 @@ from vllm.models.ergo.strict_thinking import (
     ErgoStrictThinkingLogitsProcessor,
     apply_strict_thinking,
 )
+from vllm.platforms import current_platform
 from vllm.tokenizers.ergo import REASONING_END, REASONING_START, ErgoTokenizer
 from vllm.v1.worker.gpu.sample.logits_processor import (
     LogitsContext,
     LogitsProcRequestState,
 )
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+pytestmark = pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CUDA, ROCm or XPU required",
+)
+DEVICE = current_platform.device_type
 
 
 def _ref_strict_thinking(
@@ -56,7 +61,7 @@ def _ref_strict_thinking(
 def test_apply_strict_thinking_matches_reference(
     dtype: torch.dtype, num_excluded: int, slice_offset: int
 ):
-    dev = torch.device("cuda")
+    dev = torch.device(DEVICE)
     g = torch.Generator(device=dev).manual_seed(42)
     vocab, end_id, max_reqs, max_len = 2048, 7, 32, 512
     rows_per_req = [9, 1, 5, 9, 2, 9, 3, 9, 4, 9, 6, 9]
@@ -149,7 +154,7 @@ def test_apply_strict_thinking_matches_reference(
 
 
 def test_apply_strict_thinking_empty_batch():
-    dev = torch.device("cuda")
+    dev = torch.device(DEVICE)
     z32 = torch.empty((0,), device=dev, dtype=torch.int32)
     z4 = torch.zeros((4,), device=dev, dtype=torch.int32)
     apply_strict_thinking(
@@ -194,11 +199,11 @@ def _make_processor(monkeypatch, dev: torch.device, vocab_size: int = 128):
 
 def test_processor_rejects_out_of_range_special_ids(monkeypatch):
     with pytest.raises(ValueError, match="within \\[0, 8\\)"):
-        _make_processor(monkeypatch, torch.device("cuda"), vocab_size=8)
+        _make_processor(monkeypatch, torch.device(DEVICE), vocab_size=8)
 
 
 def test_processor_lifecycle(monkeypatch):
-    dev = torch.device("cuda")
+    dev = torch.device(DEVICE)
     proc, st = _make_processor(monkeypatch, dev)
     slot, start_id, end_id = 2, 5, 7
 
