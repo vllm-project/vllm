@@ -431,6 +431,7 @@ steps:
 
 - label: ":nvidia: (B200) ZAYA1"
   key: zaya-unit-tests-b200
+  gpu_memory_gib: 24
   timeout_in_minutes: 40
   device: b200-k8s
   source_file_dependencies:
@@ -997,6 +998,7 @@ steps:
 
 - label: ":nvidia: (B200) Mistral Large 4"
   key: mistral-large-4-unit-tests-b200
+  gpu_memory_gib: 10
   automatic_shard: true
   timeout_in_minutes: 30
   device: b200-k8s

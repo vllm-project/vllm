@@ -430,6 +430,7 @@ steps:
 
 - label: ":nvidia: (B200) MiniMax-M3 Model Tests"
   key: minimax-m3-model-tests-b200
+  gpu_memory_gib: 18
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
