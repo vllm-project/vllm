@@ -460,6 +460,8 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
 
         # DeepEP produces int64 indexes.
         topk_ids = topk_ids.to(dtype=torch.int32)
+        if apply_router_weight_on_input:
+            topk_weights = torch.ones_like(topk_weights)
 
         M = hidden_states.shape[0]
         chunk_size = self._get_chunk_size()
