@@ -440,7 +440,12 @@ def _shard_grammar_output(
 
 
 @triton.jit(
-    do_not_specialize=["max_num_logits_per_req", "num_src_cols", "packed_stride"]
+    do_not_specialize=[
+        "max_num_logits_per_req",
+        "num_src_cols",
+        "packed_stride",
+        "sampled_token_ids_stride",
+    ]
 )
 def _pack_sampler_output_kernel(
     packed_ptr,
