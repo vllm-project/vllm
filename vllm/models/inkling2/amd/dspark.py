@@ -46,6 +46,7 @@ from .ops.dspark import (
     rope_,
     silu_and_mul,
 )
+from .ops.linear import bf16_linear
 from .ops.norm import fused_add_rms_norm, rms_norm
 
 
@@ -151,7 +152,7 @@ class Inkling2DraftSelfAttention(nn.Module):
     def forward(
         self, positions: torch.Tensor, x: torch.Tensor, cos_sin_cache: torch.Tensor
     ) -> torch.Tensor:
-        qkv = nn.functional.linear(x, self.qkv_proj.weight)
+        qkv = bf16_linear(x, self.qkv_proj.weight)
         qk_norm_rope_(
             qkv,
             positions,
@@ -201,7 +202,7 @@ class Inkling2DraftSelfAttention(nn.Module):
                 window=self.window,
                 num_splits=num_splits,
             )
-        return nn.functional.linear(out, self.o_proj.weight)
+        return bf16_linear(out, self.o_proj.weight)
 
     def store_context_kv(
         self,
@@ -210,7 +211,7 @@ class Inkling2DraftSelfAttention(nn.Module):
         cos_sin_cache: torch.Tensor,
         slot_mapping: torch.Tensor | None,
     ) -> None:
-        k, v = nn.functional.linear(context, self.kv_proj_ctx.weight).split(
+        k, v = bf16_linear(context, self.kv_proj_ctx.weight).split(
             [self.kv_size, self.kv_size], -1
         )
         k = self.k_norm_ctx(k.reshape(-1, self.head_dim))
@@ -239,8 +240,8 @@ class Inkling2DraftMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = silu_and_mul(nn.functional.linear(x, self.gate_up_proj.weight))
-        return nn.functional.linear(x, self.down_proj.weight)
+        x = silu_and_mul(bf16_linear(x, self.gate_up_proj.weight))
+        return bf16_linear(x, self.down_proj.weight)
 
 
 class Inkling2DraftLayer(nn.Module):

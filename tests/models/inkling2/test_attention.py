@@ -8,6 +8,7 @@ The attention reference uses scale-after-add relative bias::
     rel_bias(i, j, h) = rel_logits[i, h, i - j] if 0 <= i - j < rel_extent else 0
 """
 
+from functools import partial
 from types import SimpleNamespace
 from typing import cast
 
@@ -725,7 +726,12 @@ def test_inkling2_reload_refills_rel_proj(is_local):
 
     proj = torch.randn(16, REL_EXTENT, device="cuda").bfloat16()
     layer = cast(
-        Inkling2Attention, SimpleNamespace(rel_logits_proj=proj, is_local=is_local)
+        Inkling2Attention,
+        SimpleNamespace(
+            rel_logits_proj=proj,
+            is_local=is_local,
+            fuse_taps=False,
+        ),
     )
     Inkling2Attention.process_weights_after_loading(layer)
     captured = layer.rel_proj_shifted
@@ -914,3 +920,124 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
     expected = _gated_reference(batch, seqs, window_left)
     torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
     assert (out[nt:] == 0).all()
+
+
+# ---------------------------------------------------------------------------
+# bf16 projections through the ROCm GEMM dispatch
+# ---------------------------------------------------------------------------
+
+
+def _projection_layer(hidden, heads, kv_heads, head_dim, d_rel, width, fuse):
+    """An `Inkling2Attention` stand-in carrying only what `_project` reads."""
+    from vllm.models.inkling2.amd.attention import Inkling2Attention
+    from vllm.models.inkling2.amd.sconv import Inkling2ShortConv
+
+    q_size, kv_size = heads * head_dim, kv_heads * head_dim
+    split_sizes = [q_size, heads * d_rel, q_size, heads, kv_size, kv_size]
+    pad = -sum(split_sizes) % 8
+    if pad:
+        split_sizes.append(pad)
+    q_side = sum(split_sizes[:4])
+    weight = torch.randn(sum(split_sizes), hidden, dtype=torch.bfloat16, device="cuda")
+    taps = kv_heads * width
+    sconvs = [
+        SimpleNamespace(
+            dense_taps=True,
+            dynamic=True,
+            weight_proj=torch.randn(taps, hidden, dtype=torch.bfloat16, device="cuda"),
+        )
+        for _ in range(2)
+    ]
+    for sconv in sconvs:
+        sconv.dynamic_taps = partial(
+            Inkling2ShortConv.dynamic_taps, cast(Inkling2ShortConv, sconv)
+        )
+    layer = SimpleNamespace(
+        split_sizes=split_sizes,
+        qkvr=SimpleNamespace(weight=weight),
+        k_sconv=sconvs[0],
+        v_sconv=sconvs[1],
+        fuse_taps=fuse,
+        tap_rows=taps if fuse else 0,
+        fused_kv_rows=-(-(kv_size + taps) // 16) * 16,
+    )
+    q_pad = -q_side % 16
+    if q_side + q_pad > sum(split_sizes):
+        q_pad = -q_side % 8
+    layer.q_side_splits = [*split_sizes[:4], q_pad]
+    attn = cast(Inkling2Attention, layer)
+    for name in ("_project", "_fuse_kv_taps"):
+        setattr(layer, name, partial(getattr(Inkling2Attention, name), attn))
+    if fuse:
+        layer._fuse_kv_taps()
+    return attn
+
+
+@requires_rocm
+@pytest.mark.parametrize("rows", [1, 4, 128, 144, 1640, 1648])
+@pytest.mark.parametrize("tokens", [1, 2, 5, 8, 12, 16, 64])
+@torch.inference_mode()
+def test_bf16_linear_matches_f_linear_on_row_slices(rows, tokens):
+    """The dispatch helper must agree with `F.linear`, including when the
+    weight is a row slice of a wider one (the full-layer q/k/v weights)."""
+    from vllm.models.inkling2.amd.ops.linear import bf16_linear
+
+    hidden = 4608
+    torch.manual_seed(rows * 1000 + tokens)
+    whole = torch.randn(2048, hidden, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda")
+    for start in (0, 7):
+        weight = whole[start : start + rows]
+        out = bf16_linear(x, weight)
+        ref = torch.nn.functional.linear(x, weight)
+        assert out.shape == ref.shape
+        err = (out.float() - ref.float()).norm() / ref.float().norm().clamp(min=1e-6)
+        assert err < 2e-2, (start, err.item())
+
+
+@requires_rocm
+@pytest.mark.parametrize("tokens", [1, 5, 16, 64])
+@torch.inference_mode()
+def test_inkling2_project_fused_taps_match_unfused(tokens):
+    """Folding the K/V dynamic taps into the K/V projections must give the
+    same k, v and tap deltas as projecting them separately."""
+    hidden, heads, kv_heads, head_dim, d_rel, width = 4608, 6, 1, HEAD_DIM, 16, 4
+    torch.manual_seed(tokens)
+    args = (hidden, heads, kv_heads, head_dim, d_rel, width)
+    fused = _projection_layer(*args, fuse=True)
+    plain = _projection_layer(*args, fuse=False)
+    plain.qkvr.weight.copy_(fused.qkvr.weight)
+    for a, b in ((plain.k_sconv, fused.k_sconv), (plain.v_sconv, fused.v_sconv)):
+        a.weight_proj.copy_(b.weight_proj)
+
+    xs = [
+        torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda")
+        for _ in range(3)
+    ]
+    got = fused._project(*xs)
+    ref = plain._project(*xs)
+    names = ("q", "r", "gate", "sinks", "k", "v", "k_dynamic", "v_dynamic")
+    for name, a, b in zip(names, got, ref):
+        assert a.shape == b.shape, name
+        assert a.stride(1) == 1, name  # attention_prologue requires it
+        err = (a.float() - b.float()).norm() / b.float().norm().clamp(min=1e-6)
+        assert err < 2e-2, (name, err.item())
+
+
+@requires_rocm
+@pytest.mark.parametrize("tokens", [1, 12, 16, 64])
+@torch.inference_mode()
+def test_inkling2_q_side_padding_is_discarded(tokens):
+    """The q-side GEMM pads N with K rows; q/r/gate/sinks must not change."""
+    hidden, heads, kv_heads, head_dim, d_rel, width = 4608, 6, 1, HEAD_DIM, 16, 4
+    torch.manual_seed(tokens)
+    layer = _projection_layer(
+        hidden, heads, kv_heads, head_dim, d_rel, width, fuse=False
+    )
+    q_side = sum(layer.split_sizes[:4])
+    assert sum(layer.q_side_splits) % 16 == 0
+    x = torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda")
+    ref = torch.nn.functional.linear(x, layer.qkvr.weight[:q_side])
+    got = layer._project(x, x.clone(), x.clone())
+    err = (torch.cat(got[:4], dim=-1).float() - ref.float()).norm() / ref.float().norm()
+    assert err < 2e-2, err.item()
