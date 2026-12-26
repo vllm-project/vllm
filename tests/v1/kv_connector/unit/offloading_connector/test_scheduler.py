@@ -1460,8 +1460,11 @@ def _dcp_partial_tail_store(
     *,
     recurrent_blocks: list[int],
     num_tokens: int = 60,
+    kv_transfer_params: dict[str, Any] | None = None,
 ):
-    _make_dcp_shaped_request(scheduler, num_tokens=num_tokens)
+    _make_partial_tail_request(
+        scheduler, kv_transfer_params=kv_transfer_params, num_tokens=num_tokens
+    )
     req_status = scheduler._req_status["req"]
     req_status.group_states[0].block_ids[:] = [11, 12]
     req_status.group_states[1].block_ids[:] = recurrent_blocks
@@ -1478,6 +1481,22 @@ def _dcp_partial_tail_store(
             )
         ),
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "cap, expected_blocks", [(0, []), (48, [[24]]), (56, [[24], [12, 25]])]
+)
+def test_mixed_handoff_respects_offload_cap(cap, expected_blocks):
+    """A capped prompt tail must not suppress an eligible aligned handoff."""
+    scheduler = _make_dcp_shaped_hybrid_scheduler()
+    jobs = _dcp_partial_tail_store(
+        scheduler,
+        [(1, 24, 48), (1, 25, 56)],
+        recurrent_blocks=[0, 0, 24, 25],
+        kv_transfer_params={"max_offload_tokens": cap},
+    )
+    assert [job.src_spec.block_ids.tolist() for job in jobs.values()] == expected_blocks
 
 
 @pytest.mark.cpu_test
