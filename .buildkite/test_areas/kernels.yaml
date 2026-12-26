@@ -1136,6 +1136,7 @@ steps:
       - tests/conftest.py
       - vllm/model_executor/kernels/linear/
       - vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py
+      - vllm/model_executor/layers/fused_moe/experts/rdna3_nvfp4/
       - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
       - vllm/model_executor/layers/fused_moe/utils.py
       - vllm/model_executor/layers/quantization/modelopt.py
@@ -1153,6 +1154,30 @@ steps:
         tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_moe_correctness
         tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_per_token_quant_dequant
         tests/kernels/quantization/test_nvfp4_emulation.py::test_modelopt_per_token_nvfp4_backend
+        tests/kernels/quantization/test_nvfp4_emulation.py::test_rdna_nvfp4_moe_selection
+        tests/kernels/quantization/test_nvfp4_emulation.py::test_rdna_nvfp4_moe_replay
+
+- label: ":amd: (Strix Halo) FlyDSL NVFP4 MoE"
+  key: amd-rdna3-nvfp4-moe
+  automatic_shard: true
+  dind: false
+  device: gfx1151
+  num_devices: 1
+  timeout_in_minutes: 20
+  depends_on:
+  - image-build-amd
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - tests/kernels/quantization/test_nvfp4_emulation.py
+  - tests/kernels/quantization/nvfp4_utils.py
+  - vllm/model_executor/kernels/rdna3_nvfp4.py
+  - vllm/model_executor/layers/fused_moe/experts/rdna3_nvfp4/
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/quantization/modelopt.py
+  - vllm/platforms/rocm.py
+  commands:
+  - python -c 'from vllm.model_executor.kernels.rdna3_nvfp4 import rdna3_nvfp4_support as check; assert check()[0], check()[1]'
+  - pytest -v -s tests/kernels/quantization/test_nvfp4_emulation.py -k rdna_nvfp4_moe
 
 - label: ":nvidia: (DGX Spark) [Nightly] Kernels (sm_12x subset)"
   key: kernels-dgx-spark

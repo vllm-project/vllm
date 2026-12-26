@@ -79,3 +79,43 @@ kernels:
   automatic selection and a warning is logged.
 - If the backend has a kernel but it cannot run on the device or implement the
   layer, startup fails.
+
+## NVFP4 MoE experts on AMD RDNA 3 and 3.5
+
+With ROCm on `gfx110x` or `gfx115x` and FlyDSL 0.4.1 or newer,
+`--moe-backend auto` selects FlyDSL for eligible NVFP4 experts.
+To require this backend, run:
+
+```bash
+vllm serve nvidia/Qwen3-30B-A3B-NVFP4 --dtype bfloat16 --moe-backend flydsl
+```
+
+The kernels read packed checkpoint weights directly. Both projections use
+BF16 activations. The gate/up kernel supports SiLU (SwiGLU), tanh-approximated
+GELU (GeGLU) and SiTU with separate gate and up halves. SiTU requires a
+positive finite `activation_situ_beta`. A positive `activation_situ_linear_beta`
+also soft-caps the up projection. An absent or nonpositive value leaves it
+unchanged. The kernel requires separate gate/up halves and a single expert rank.
+On gfx1151, Inkling 2 Mini converts its interleaved rows and scales at load
+time when explicitly launched with `--moe-backend flydsl`. Its MXFP8 layers
+stay on Triton. Inkling's `auto` setting keeps both formats on Triton.
+
+The hidden and per-partition intermediate dimensions must be multiples of 16.
+Each expert's packed gate/up projection must be smaller than 2 GiB.
+The combined weights can exceed 2 GiB because expert offsets use 64 bits.
+ModelOpt layers can also restore preprocessed FlyDSL weights.
+
+For W4A4 checkpoints, this weight-only fallback skips activation rounding.
+With `VLLM_STRICT_QUANT_SCHEME=1` or per-token activation quantization,
+automatic selection skips the FlyDSL MoE backend for W4A4. W4A16 checkpoints
+remain eligible in strict mode.
+
+The selector uses four schedules: STRIPS, BATCHED, MIXED and LONG. Small
+batches use the STRIPS dot-product schedule, choosing direct route-major or
+strip-ordered blocks from the token count. The MIXED schedule covers busy
+experts on WMMA tiles and keeps light experts on a persistent dot gate,
+including the former MEDIUM range. On `gfx1151`, the selector matches the
+hidden and intermediate dimensions, expert count and top-k to a tuned
+configuration. Other shapes and devices keep the default policy. The GPU
+rebuilds expert worklists from the current routing IDs, so graph replay can
+change expert assignments at a fixed shape.
