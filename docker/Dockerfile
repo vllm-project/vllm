@@ -103,6 +103,13 @@ ARG UV_KEYRING_PROVIDER=${PIP_KEYRING_PROVIDER}
 
 # Flag enables built-in KV-connector dependency libs into docker images
 ARG INSTALL_KV_CONNECTORS=false
+# Mooncake commit to build the CUDA 13 wheel of the KV connectors from. Empty:
+# install the release pinned in requirements/kv_connectors.txt.
+# This one is v0.3.14 plus a mount of caller-owned buffers, the counterpart of
+# kvcache-ai/Mooncake#5953 (in no release yet).
+# tools/mooncake_patches/*.patch are applied on top of it.
+ARG MOONCAKE_REPO=https://github.com/wzhao18/Mooncake.git
+ARG MOONCAKE_COMMIT=b81a4e67c75c125f8864e73a4cfffc6007dfaec9
 
 #################### TOOLCHAIN IMAGE ####################
 # Keep the compiler toolchain independent of Python requirements.
@@ -1210,6 +1217,20 @@ RUN --mount=type=bind,source=.git,target=/git \
     && { git -c safe.directory='*' --git-dir=/git merge-base HEAD origin/main > .ci-merge-base || rm -f .ci-merge-base; }
 #################### TEST IMAGE ####################
 
+#################### MOONCAKE WHEEL ####################
+FROM toolchain AS mooncake-build
+ARG PYTHON_VERSION
+ARG INSTALL_KV_CONNECTORS
+ARG MOONCAKE_REPO
+ARG MOONCAKE_COMMIT
+COPY tools/build_mooncake_wheel.sh /tmp/build_mooncake_wheel.sh
+COPY tools/mooncake_patches /tmp/mooncake_patches
+RUN mkdir -p /mooncake-dist \
+    && if [ "$INSTALL_KV_CONNECTORS" = "true" ] && [ -n "$MOONCAKE_COMMIT" ]; then \
+        /tmp/build_mooncake_wheel.sh "$MOONCAKE_REPO" "$MOONCAKE_COMMIT" /mooncake-dist \
+            /tmp/mooncake_patches; \
+    fi
+
 #################### OPENAI API SERVER ####################
 # base openai image with additional requirements, for any subsequent openai-style images
 FROM vllm-base AS vllm-openai-base
@@ -1236,8 +1257,9 @@ RUN --mount=type=cache,target=/opt/uv/cache \
     --mount=type=bind,source=requirements/kv_connectors_cu12.txt,target=/tmp/vllm-requirements/kv_connectors_cu12.txt,ro \
     --mount=type=bind,source=requirements/test/kv_connectors_cuda.overrides,target=/tmp/vllm-requirements/kv_connectors.overrides,ro \
     --mount=type=bind,source=tools/install_kv_connectors.sh,target=/tmp/install_kv_connectors.sh,ro \
+    --mount=type=bind,from=mooncake-build,source=/mooncake-dist,target=/tmp/mooncake-dist,ro \
     if [ "$INSTALL_KV_CONNECTORS" = "true" ]; then \
-        /tmp/install_kv_connectors.sh /tmp/vllm-requirements; \
+        /tmp/install_kv_connectors.sh /tmp/vllm-requirements /tmp/mooncake-dist; \
     fi
 
 # Install the AWS EFA userspace with the KV connectors: NIXL's LIBFABRIC plugin

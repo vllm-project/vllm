@@ -2,9 +2,10 @@
 # Install the optional KV connectors into the release image. Run by the
 # vllm-openai-base stage of docker/Dockerfile when INSTALL_KV_CONNECTORS=true.
 #
-# Usage: install_kv_connectors.sh <requirements_dir>
-#   requirements_dir  holds kv_connectors.txt, kv_connectors_cu12.txt and
-#                     kv_connectors.overrides
+# Usage: install_kv_connectors.sh <requirements_dir> [mooncake_wheel_dir]
+#   requirements_dir    holds kv_connectors.txt, kv_connectors_cu12.txt and
+#                       kv_connectors.overrides
+#   mooncake_wheel_dir  a CUDA 13 wheel here replaces the PyPI one
 # Env: CUDA_VERSION (e.g. 13.2.1)
 set -euo pipefail
 
@@ -52,5 +53,7 @@ uv pip install --system -c /tmp/kv-constraints.txt -r "${KV_REQUIREMENTS}" \
 if [ "${CUDA_MAJOR}" = "13" ]; then
     MOONCAKE_VERSION=$(python3 -c "import importlib.metadata as m; print(m.version('mooncake-transfer-engine'))")
     uv pip uninstall --system mooncake-transfer-engine
-    uv pip install --system -c /tmp/kv-constraints.txt "mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"
+    MOONCAKE_WHEEL=$(find "${2:-/nonexistent}" -name '*.whl' 2>/dev/null || true)
+    uv pip install --system -c /tmp/kv-constraints.txt \
+        "${MOONCAKE_WHEEL:-mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}}"
 fi

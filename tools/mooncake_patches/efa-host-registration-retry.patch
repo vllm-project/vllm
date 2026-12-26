@@ -1,0 +1,188 @@
+EFA: pin host memory by shares before its first use, retry failed registrations
+
+registerLocalMemoryInternal registers a host buffer of 4 GiB or more on all
+NICs from parallel threads. Each fi_mr_reg pins the same pages. Pages that
+preTouchMemory faulted in with a plain write can be in movable memory (CMA) and
+have to be migrated before a long-term pin. The threads block each other's
+migration. All but one of them can fail with ENOMEM, although every NIC has
+room for the buffer, and the one that does not fail migrates every page alone.
+That took up to 5 minutes for a 63 GiB chunk.
+
+- preTouchMemory now pins each thread's block once before writing to it, on a
+  different NIC per thread. Pages that the pin faults in are allocated where
+  they can stay, so nothing has to be migrated. If a page exists already, the
+  blocks are disjoint and the threads do not block each other.
+- After the parallel registration, register NICs that still failed again one by
+  one. The buffer keeps its plan and stays reachable through every NIC. Before,
+  a THP-backed buffer fell back to one share per NIC, and a buffer at the 4KB
+  page budget failed for good.
+- If a buffer at the 4KB page budget still cannot be registered, give each NIC
+  one 2MB-aligned share of it (kBasePartitioned), like the THP plan already
+  does. A share is reachable through one NIC only.
+
+diff --git a/mooncake-transfer-engine/include/transport/efa_transport/efa_transport.h b/mooncake-transfer-engine/include/transport/efa_transport/efa_transport.h
+index 7321d9f..4c8e1c4 100644
+--- a/mooncake-transfer-engine/include/transport/efa_transport/efa_transport.h
++++ b/mooncake-transfer-engine/include/transport/efa_transport/efa_transport.h
+@@ -95,8 +95,16 @@ class EfaTransport : public Transport {
+     // every chunk on every NIC; when that registration fails, the buffer is
+     // retried (already pre-touched) with kThpPartitioned, which keeps 2MB but
+     // gives each NIC only its share of the buffer, and then with kBasePages,
+-    // the 4KB partitioned plan used for non-THP memory.
+-    enum class ThpPlan { kAuto, kThpPartitioned, kBasePages };
++    // the 4KB partitioned plan used for non-THP memory. That plan splits only
++    // buffers above the per-NIC PTE budget, so host memory below it still goes
++    // to every NIC. When that fails too, kBasePartitioned gives each NIC one
++    // share of the buffer at the 4KB budget; there is no further retry.
++    enum class ThpPlan {
++        kAuto,
++        kThpPartitioned,
++        kBasePages,
++        kBasePartitioned
++    };
+ 
+     // Internal version with force_sequential option to avoid nested
+     // parallelism.
+diff --git a/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp b/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp
+index 1e6f3a2..764579b 100644
+--- a/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp
++++ b/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp
+@@ -856,6 +856,18 @@ int EfaContext::unregisterMemoryRegion(void* addr) {
+ }
+ 
+ int EfaContext::preTouchMemory(void* addr, size_t length) {
++    // Pin the range once, before the first write to it. The kernel then
++    // allocates the pages from memory that may stay pinned. A page allocated
++    // by a plain write can be in movable memory (CMA) and must be migrated
++    // before it can be pinned. That is slow, can split huge pages, and fails
++    // when several NICs pin the same page at once. An error is ignored here,
++    // the registrations that follow report it.
++    struct fid_mr* mr = nullptr;
++    if (fi_mr_reg(domain_, addr, length, FI_READ | FI_WRITE, 0, 0, 0, &mr,
++                  nullptr) == 0) {
++        fi_close(&mr->fid);
++    }
++
+     volatile char* p = static_cast<char*>(addr);
+     const long sc = sysconf(_SC_PAGESIZE);
+     const size_t page_size = sc > 0 ? static_cast<size_t>(sc) : 4096;
+diff --git a/mooncake-transfer-engine/src/transport/efa_transport/efa_transport.cpp b/mooncake-transfer-engine/src/transport/efa_transport/efa_transport.cpp
+index 5a06e9a..f0d234c 100644
+--- a/mooncake-transfer-engine/src/transport/efa_transport/efa_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/efa_transport/efa_transport.cpp
+@@ -191,16 +191,22 @@ int EfaTransport::preTouchMemory(void* addr, size_t length) {
+     threads.reserve(num_threads);
+     std::vector<int> thread_results(num_threads, 0);
+ 
++    // Cut at 2MB boundaries, so that no two threads pin the same huge page.
++    const uintptr_t begin = (uintptr_t)addr;
++    auto cut = [&](size_t i) {
++        if (i == 0) return begin;
++        if (i == num_threads) return begin + length;
++        return (begin + i * block_size) / kThpPageSize * kThpPageSize;
++    };
+     for (size_t thread_i = 0; thread_i < num_threads; ++thread_i) {
+-        void* block_addr = static_cast<char*>(addr) + thread_i * block_size;
+-        // The last thread also takes the remainder.
+-        size_t block_len = thread_i + 1 == num_threads
+-                               ? length - thread_i * block_size
+-                               : block_size;
+-        threads.emplace_back([this, thread_i, block_addr, block_len,
++        const uintptr_t block = std::max(cut(thread_i), begin);
++        const uintptr_t block_end = std::max(cut(thread_i + 1), begin);
++        if (block_end == block) continue;
++        threads.emplace_back([this, thread_i, block, block_end,
+                               &thread_results]() {
+-            int ret = context_list_[0]->preTouchMemory(block_addr, block_len);
+-            thread_results[thread_i] = ret;
++            thread_results[thread_i] =
++                context_list_[thread_i % context_list_.size()]->preTouchMemory(
++                    (void*)block, block_end - block);
+         });
+     }
+ 
+@@ -251,6 +257,8 @@ int EfaTransport::registerLocalMemoryInternal(
+     // segment above ~88GB cannot be registered at all.
+     bool pre_touched = thp_plan != ThpPlan::kAuto;
+     bool thp_budget = thp_plan == ThpPlan::kThpPartitioned;
++    const bool partitioned = thp_plan == ThpPlan::kThpPartitioned ||
++                             thp_plan == ThpPlan::kBasePartitioned;
+     if (thp_budget) {
+         page_size = kThpPageSize;  // checked THP-backed by the kAuto attempt
+     } else if (thp_plan == ThpPlan::kAuto && page_size < kThpPageSize &&
+@@ -272,7 +280,7 @@ int EfaTransport::registerLocalMemoryInternal(
+     // PTE-aware splitting still kicks in for large buffers on 4KB pages.
+     size_t chunk_limit = (max_mr > 0) ? std::min(max_mr, pte_limit) : pte_limit;
+     const size_t num_nics = context_list_.size();
+-    if (thp_plan == ThpPlan::kThpPartitioned && num_nics > 1) {
++    if (partitioned && num_nics > 1) {
+         // One 2MB-aligned share per NIC, so each NIC maps ~length / num_nics.
+         size_t share = (length + num_nics - 1) / num_nics;
+         share = (share + kThpPageSize - 1) / kThpPageSize * kThpPageSize;
+@@ -336,8 +344,8 @@ int EfaTransport::registerLocalMemoryInternal(
+     // Otherwise fall back to disjoint per-NIC partition.
+     size_t num_chunks = chunks.size();
+     size_t total_pages_per_nic = length / page_size;
+-    bool use_full_coverage = (total_pages_per_nic <= getMaxPteEntries()) &&
+-                             thp_plan != ThpPlan::kThpPartitioned;
++    bool use_full_coverage =
++        (total_pages_per_nic <= getMaxPteEntries()) && !partitioned;
+ 
+     // Narrow a single-chunk DEVICE buffer to the NICs the topology reports as
+     // closest to its GPU (MC_EFA_NIC_SELECTION=local, the default). See
+@@ -402,7 +410,7 @@ int EfaTransport::registerLocalMemoryInternal(
+                 nic_assignments[ci].push_back(n);
+             }
+         }
+-        if (thp_plan == ThpPlan::kThpPartitioned) {
++        if (partitioned) {
+             LOG(WARNING) << "Disjoint NIC partition: full-coverage "
+                             "registration failed";
+         } else {
+@@ -467,8 +475,23 @@ int EfaTransport::registerLocalMemoryInternal(
+     // the first chunk fails, nothing has been published to metadata yet, so
+     // retry: first at 2MB with the buffer partitioned across NICs (a single
+     // NIC has nothing to partition), then with the 4KB partitioned plan.
++    //
++    // Host memory at the 4KB budget has no plan to fall back to when it is
++    // registered on every NIC, so give it one retry with one share per NIC. A
++    // share is then reachable through a single NIC.
++    const bool can_partition_base =
++        (pre_touched || resolved_name.rfind("cpu", 0) == 0) && !partitioned &&
++        page_size < kThpPageSize && num_nics > 1 && length > kThpPageSize &&
++        (num_chunks == 1 || use_full_coverage);
+     auto nextThpPlan = [&](size_t ci) {
+-        if (!thp_budget || ci != 0) return thp_plan;
++        if (ci != 0) return thp_plan;
++        if (!thp_budget) {
++            if (!can_partition_base) return thp_plan;
++            LOG(WARNING) << "EFA: registering " << addr << " (" << length
++                         << " bytes) with the 4KB PTE budget failed, retrying "
++                            "with the buffer partitioned across NICs";
++            return ThpPlan::kBasePartitioned;
++        }
+         ThpPlan next = thp_plan == ThpPlan::kAuto && num_nics > 1
+                            ? ThpPlan::kThpPartitioned
+                            : ThpPlan::kBasePages;
+@@ -529,6 +552,21 @@ int EfaTransport::registerLocalMemoryInternal(
+                 thread.join();
+             }
+ 
++            // Pinning may have to migrate pages first. Threads pinning the same
++            // pages block each other's migration, and all but one of them can
++            // fail with ENOMEM. That clears once they are done, so register the
++            // failed NICs again one by one.
++            for (size_t j = 0; j < ret_codes.size(); ++j) {
++                if (ret_codes[j] == 0 || !is_host_mem) continue;
++                ret_codes[j] =
++                    context_list_[assigned_nics[j]]->registerMemoryRegion(
++                        chunk_addr, chunk_len, ar);
++                if (ret_codes[j] != 0) break;
++                LOG(INFO) << "EFA: registered chunk " << ci << " of " << addr
++                          << " with EFA context " << assigned_nics[j]
++                          << " on a sequential retry";
++            }
++
+             for (size_t j = 0; j < ret_codes.size(); ++j) {
+                 if (ret_codes[j] != 0) {
+                     LOG(ERROR)

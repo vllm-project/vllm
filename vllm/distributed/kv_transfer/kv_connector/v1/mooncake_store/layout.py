@@ -6,6 +6,7 @@
 """Store keys and tensor layouts for MooncakeStoreConnector."""
 
 import hashlib
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -23,6 +24,103 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, group_kernel_blocks
 from vllm.v1.kv_cache_layout import KVCacheLayout
+
+
+# ---------------------------------------------------------------------------
+# K31 (serving-engine v5) opt-in: bin-exact Store objects.
+#
+# Mooncake's master allocates every object as ONE region from an OffsetAllocator
+# whose size classes are a 3-bit-mantissa float (8 bins per power of two), and its
+# default build rounds each allocation UP to its bin (offset_allocator.cpp
+# allocate(): roundupSize = floatToUint(minBinIndex)). The master's usage metric
+# counts requested bytes, so this waste is invisible: a 1024-token attention chunk
+# (15.09 MiB) occupies a 16 MiB region (-6.0 %), a KDA group state (163.9 MiB)
+# a 176 MiB one (-7.4 %). VLLM_K31_STORE_BIN_SPLIT stores each such value as two
+# keys: the largest exact bin size <= the value, plus the remainder (< 1/8 of the
+# value, so its own rounding costs < 0.1 %). The parts share the chunk hash (the
+# Mooncake group id = lifecycle unit), get a distinct namespace tag (an instance
+# without the flag never shares keys with one that has it) and a "@part:<p>" key
+# field; a chunk is present only when every part is. Bitwise: parts are byte
+# ranges of the same scatter-gather value.
+#   VLLM_K31_STORE_BIN_SPLIT = "" / "0" (off) | "1" / "all" | "attention" | "mamba"
+_K31_BIN_SPLIT = os.environ.get("VLLM_K31_STORE_BIN_SPLIT", "").strip().lower()
+# Bins are exact in units of 2**6 B, the multiplier of a <= 256 GiB segment (and
+# of every smaller one).
+_K31_BIN_QUANTUM = 64
+
+
+def k31_bin_split_family_enabled(family: str) -> bool:
+    if _K31_BIN_SPLIT in ("", "0", "off", "false"):
+        return False
+    if _K31_BIN_SPLIT in ("1", "all", "true", "on"):
+        return True
+    return family in {f.strip() for f in _K31_BIN_SPLIT.split(",")}
+
+
+# VLLM_K31_STORE_KDA_SPLIT_LAYERS=<k> (opt-in, mamba family): store each KDA
+# group state as one key per k layers (k=2: 2 x 7.47 MB, the size class of a
+# 1024-token attention chunk), so no store object needs a large contiguous hole
+# (a 23-layer group key needs a 176 MiB region; in-server HT2 evicted at 0.85
+# usage). Composes with VLLM_K31_STORE_BIN_SPLIT (each layer part bin-split).
+try:
+    _K31_KDA_SPLIT_LAYERS = int(os.environ.get("VLLM_K31_STORE_KDA_SPLIT_LAYERS", "0") or 0)
+except ValueError:
+    _K31_KDA_SPLIT_LAYERS = 0
+
+
+def k31_bin_split_tag(family: str) -> str:
+    """Namespace suffix of a group whose values may be split (empty when off)."""
+    tag = "@k31bin:2" if k31_bin_split_family_enabled(family) else ""
+    if family == "mamba" and _K31_KDA_SPLIT_LAYERS > 0:
+        tag += f"@k31kda:{_K31_KDA_SPLIT_LAYERS}"
+    return tag
+
+
+def k31_bin_floor(size: int) -> int:
+    """Largest Mooncake OffsetAllocator bin size <= size (bytes, 64-B quantum)."""
+    units = size // _K31_BIN_QUANTUM
+    if units < 8:
+        return units * _K31_BIN_QUANTUM
+    step = 1 << (units.bit_length() - 1 - 3)
+    return (units // step) * step * _K31_BIN_QUANTUM
+
+
+def k31_bin_split_sizes(size: int) -> tuple[int, ...]:
+    """(size,) when size is already a bin, else (largest bin <= size, rest)."""
+    head = k31_bin_floor(size)
+    if head <= 0 or head >= size:
+        return (size,)
+    return (head, size - head)
+
+
+def k31_cut_regions(
+    regions: Sequence[tuple[int, int, int]], part_sizes: Sequence[int]
+) -> list[tuple[list[int], list[int], list[int]]]:
+    """Cut an ordered (base, block_stride, size) region list into consecutive
+    byte-range parts of `part_sizes` (a region crossing a cut is split)."""
+    if sum(part_sizes) != sum(r[2] for r in regions):
+        raise ValueError("Store value parts do not cover the value")
+    parts: list[tuple[list[int], list[int], list[int]]] = []
+    it = iter(regions)
+    cur = None
+    for want in part_sizes:
+        bases: list[int] = []
+        strides: list[int] = []
+        sizes: list[int] = []
+        while want > 0:
+            if cur is None:
+                cur = list(next(it))
+            take = min(want, cur[2])
+            bases.append(cur[0])
+            strides.append(cur[1])
+            sizes.append(take)
+            want -= take
+            if take == cur[2]:
+                cur = None
+            else:
+                cur = [cur[0] + take, cur[1], cur[2] - take]
+        parts.append((bases, strides, sizes))
+    return parts
 
 
 def _schema_fingerprint(parts: tuple[object, ...]) -> str:
@@ -378,6 +476,11 @@ class TPShardedStoreLayout(StoreLayout):
         self._shard_slots = {
             shard_id: slot for slot, shard_id in enumerate(self.store_shard_ids)
         }
+        # K31 bin split: each (chunk, shard) value is stored as `_k31_parts`
+        # keys; virtual shard id = shard * parts + part, and virtual slot =
+        # slot * parts + part. 1 = historical keys.
+        self._k31_part_sizes: tuple[int, ...] | None = None
+        self._k31_parts = 1
         # Segments indexed `[chunk][slot][segment]`, zero-padded to the longest
         # slot when slots differ in segment count (`_segment_counts` is set).
         self._chunk_addr_bases = np.empty((0, 0, 0), dtype=np.uint64)
@@ -385,27 +488,68 @@ class TPShardedStoreLayout(StoreLayout):
         self._chunk_sizes = self._chunk_addr_bases
         self._segment_counts: np.ndarray | None = None
 
+    def _k31_init_bin_split(
+        self, family: str, value_bytes: int, layer_bytes: Sequence[int] | None = None
+    ) -> None:
+        """Decide the part sizes of every (chunk, shard) value (uniform within a
+        layout) from the spec-derived value size, before any key is built.
+        `layer_bytes` (value bytes per layer, in value order) enables the KDA
+        per-k-layer split for the mamba family."""
+        if value_bytes <= 0:
+            return
+        pieces: list[int] = [value_bytes]
+        if family == "mamba" and _K31_KDA_SPLIT_LAYERS > 0 and layer_bytes:
+            k = _K31_KDA_SPLIT_LAYERS
+            pieces = [
+                sum(layer_bytes[j : j + k]) for j in range(0, len(layer_bytes), k)
+            ]
+        if k31_bin_split_family_enabled(family):
+            pieces = [p for piece in pieces for p in k31_bin_split_sizes(piece)]
+        if len(pieces) > 1:
+            assert sum(pieces) == value_bytes
+            self._k31_part_sizes = tuple(pieces)
+            self._k31_parts = len(pieces)
+
     @property
     def local_shard_ids(self) -> tuple[StoreShardId, ...]:
-        return self.store_shard_ids
+        if self._k31_parts == 1:
+            return self.store_shard_ids
+        return tuple(
+            shard_id * self._k31_parts + part
+            for shard_id in self.store_shard_ids
+            for part in range(self._k31_parts)
+        )
 
     def key_for(self, shard_id: StoreShardId, chunk_hash: BlockHash) -> str:
+        if self._k31_parts == 1:
+            return PoolKey.build_key_string(
+                self._shard_key_prefixes[shard_id], chunk_hash.hex()
+            )
+        real, part = divmod(shard_id, self._k31_parts)
         return PoolKey.build_key_string(
-            self._shard_key_prefixes[shard_id], chunk_hash.hex()
+            f"{self._shard_key_prefixes[real]}@part:{part}", chunk_hash.hex()
         )
 
     def lookup_key_prefixes(
         self,
         rank_namespaces: Sequence[RankNamespace],
     ) -> tuple[str, ...]:
+        suffixes = (
+            ("",)
+            if self._k31_parts == 1
+            else tuple(f"@part:{p}" for p in range(self._k31_parts))
+        )
         return tuple(
-            PoolKey.build_prefix(metadata, tp_rank=shard_id)
+            PoolKey.build_prefix(metadata, tp_rank=shard_id) + suffix
             for metadata in self._range_metadata
             for shard_id in range(self.store_tp_size)
+            for suffix in suffixes
         )
 
     def _slots(self, shard_ids: np.ndarray) -> np.ndarray:
-        """Local slots of Store shards, rejecting shards of other ranks."""
+        """Local slots of Store shards, rejecting shards of other ranks. With
+        the K31 bin split, shard ids and slots are virtual (one per part)."""
+        shard_ids, parts = np.divmod(shard_ids, self._k31_parts)
         range_indices, shards = np.divmod(shard_ids, self.store_tp_size)
         local_shards = shards - self._first_shard
         if np.any(
@@ -415,12 +559,34 @@ class TPShardedStoreLayout(StoreLayout):
             | (range_indices >= len(self._range_metadata))
         ):
             raise ValueError("Store shard is not owned by this TP rank")
-        return range_indices * self.shards_per_rank + local_shards
+        return (
+            range_indices * self.shards_per_rank + local_shards
+        ) * self._k31_parts + parts
 
     def _set_segment_templates(
         self,
         templates: Sequence[Sequence[tuple[list[int], list[int], list[int]]]],
     ) -> None:
+        if self._k31_part_sizes is not None:
+            # K31 bin split: cut each (chunk, slot) value into its parts, slot
+            # `slot * parts + part`. Parts hold different segment counts; the
+            # zero padding below (`_segment_counts`) handles the ragged rows.
+            split: list[list[tuple[list[int], list[int], list[int]]]] = []
+            for chunk in templates:
+                row: list[tuple[list[int], list[int], list[int]]] = []
+                for bases, strides, sizes in chunk:
+                    if sum(sizes) != sum(self._k31_part_sizes):
+                        raise ValueError(
+                            "K31 bin split: Store value size differs from its spec"
+                        )
+                    row.extend(
+                        k31_cut_regions(
+                            list(zip(bases, strides, sizes, strict=True)),
+                            self._k31_part_sizes,
+                        )
+                    )
+                split.append(row)
+            templates = split
         counts = np.asarray(
             [[len(bases) for bases, _, _ in chunk] for chunk in templates],
             dtype=np.int64,
@@ -482,9 +648,11 @@ class TPShardedStoreLayout(StoreLayout):
                 raise ValueError("Invalid Store chunk boundary")
             block_index, block_offset = divmod(start, self.block_size)
             chunk_index = block_offset // self.store_chunk_size
-            slot = self._shard_slots.get(shard_id)
+            real_shard, part = divmod(shard_id, self._k31_parts)
+            slot = self._shard_slots.get(real_shard)
             if slot is None:
                 raise ValueError("Store shard is not owned by this TP rank")
+            slot = slot * self._k31_parts + part
             if block_index >= len(block_ids):
                 raise ValueError("Store chunk has no local cache block")
             block_id = block_ids[block_index]
@@ -550,6 +718,29 @@ class AttentionStoreLayout(TPShardedStoreLayout):
                 "Attention head slots must be divisible by the Store shard count"
             )
         self.heads_per_store_shard = global_num_head_slots // store_tp_size
+        # K31 bin split: one Store value holds a range's layers (all layers
+        # without layer ranges).
+        layer_value_bytes = [
+            int(Fraction(self.store_chunk_size, 1) / spec.tokens_per_state)
+            * self.heads_per_store_shard
+            * spec.state_content_size_bytes
+            for spec in self.layer_specs
+        ]
+        value_bytes = sum(layer_value_bytes)
+        if range_objects is not None and k31_bin_split_family_enabled("attention"):
+            range_bytes: dict[int, int] = {}
+            for (range_index, _), nbytes in zip(
+                sorted(range_objects.layers.values(), key=lambda slot: slot[1]),
+                layer_value_bytes,
+            ):
+                range_bytes[range_index] = range_bytes.get(range_index, 0) + nbytes
+            if len(set(range_bytes.values())) > 1:
+                raise ValueError(
+                    "VLLM_K31_STORE_BIN_SPLIT needs Store layer ranges of equal "
+                    f"size, got value bytes {range_bytes}"
+                )
+            value_bytes = next(iter(range_bytes.values()), 0)
+        self._k31_init_bin_split("attention", value_bytes)
 
     @staticmethod
     def resolve_store_shard_count(
@@ -813,6 +1004,14 @@ class MambaStoreLayout(TPShardedStoreLayout):
             self._state_segments(spec, local_tp_size, self.shards_per_rank)
             for spec in self.layer_specs
         )
+        per_layer = [
+            sum(
+                self._shard_slice(segment, 0, self.shards_per_rank)[1]
+                for segment in segments
+            )
+            for segments in self._segments
+        ]
+        self._k31_init_bin_split("mamba", sum(per_layer), per_layer)
 
     @staticmethod
     def _state_segments(

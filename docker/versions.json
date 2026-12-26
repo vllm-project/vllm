@@ -46,6 +46,12 @@
     "INSTALL_KV_CONNECTORS": {
       "default": "false"
     },
+    "MOONCAKE_REPO": {
+      "default": "https://github.com/wzhao18/Mooncake.git"
+    },
+    "MOONCAKE_COMMIT": {
+      "default": "b81a4e67c75c125f8864e73a4cfffc6007dfaec9"
+    },
     "SCCACHE_BUCKET_NAME": {
       "default": "vllm-build-sccache"
     },
