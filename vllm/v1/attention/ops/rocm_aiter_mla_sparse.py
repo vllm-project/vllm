@@ -1602,7 +1602,7 @@ def _paged_mqa_scores_op(
 ) -> ModuleType | None:
     from vllm._aiter_ops import rocm_aiter_ops
 
-    if not (_ON_GFX942 and rocm_aiter_ops.is_mla_enabled()):
+    if not (rocm_aiter_ops.is_mla_enabled() and on_mi300x()):
         return None
     try:
         from aiter.ops.asm import paged_mqa_scores as op
