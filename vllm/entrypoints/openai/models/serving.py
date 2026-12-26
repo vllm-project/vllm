@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from asyncio import Lock
-from collections import defaultdict
 from http import HTTPStatus
+from weakref import WeakValueDictionary
 
 from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
@@ -119,7 +119,8 @@ class OpenAIServingModels:
             self.lora_resolvers.append(
                 LoRAResolverRegistry.get_resolver(lora_resolver_name)
             )
-        self.lora_resolver_lock: dict[str, Lock] = defaultdict(Lock)
+        # Weak values: a lock lives only while an operation holds or awaits it.
+        self.lora_resolver_lock = WeakValueDictionary[str, Lock]()
 
         self.model_config = self.engine_client.model_config
         self.renderer = self.engine_client.renderer
@@ -174,7 +175,7 @@ class OpenAIServingModels:
         lora_name = request.lora_name
 
         # Ensure atomicity based on the lora name
-        async with self.lora_resolver_lock[lora_name]:
+        async with self.lora_resolver_lock.setdefault(lora_name, Lock()):
             error_check_ret = await self._check_load_lora_adapter_request(request)
             if error_check_ret is not None:
                 return error_check_ret
@@ -242,7 +243,7 @@ class OpenAIServingModels:
         lora_name = request.lora_name
 
         # Ensure atomicity based on the lora name
-        async with self.lora_resolver_lock[lora_name]:
+        async with self.lora_resolver_lock.setdefault(lora_name, Lock()):
             error_check_ret = await self._check_unload_lora_adapter_request(request)
             if error_check_ret is not None:
                 return error_check_ret
@@ -317,7 +318,7 @@ class OpenAIServingModels:
             ErrorResponse (400) if adapter(s) are found but none load.
 
         """
-        async with self.lora_resolver_lock[lora_name]:
+        async with self.lora_resolver_lock.setdefault(lora_name, Lock()):
             # First check if this LoRA is already loaded
             if lora_name in self.lora_requests:
                 return self.lora_requests[lora_name]
