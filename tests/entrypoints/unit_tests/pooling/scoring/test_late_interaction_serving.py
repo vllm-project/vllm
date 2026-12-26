@@ -82,6 +82,9 @@ class _ScoringEngine:
         self.inference_started.set()
         return self._result(request_id)
 
+    async def encode_batch(self, inputs, trace_headers=None):
+        return [self.encode(request_id=x.request_id) for x in inputs]
+
     async def _result(self, request_id: str):
         await self.inference_complete.wait()
         yield PoolingRequestOutput(

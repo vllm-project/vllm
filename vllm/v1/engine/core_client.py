@@ -318,6 +318,12 @@ class EngineCoreClient(ABC):
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         raise NotImplementedError
 
+    async def add_requests_async(self, requests: list[EngineCoreRequest]) -> None:
+        """Add requests that the engine admits before its next scheduling step
+        where the client supports it; otherwise one by one."""
+        for request in requests:
+            await self.add_request_async(request)
+
     async def profile_async(
         self,
         is_start: bool = True,
@@ -1411,6 +1417,16 @@ class AsyncMPClient(MPClient):
         await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
         self._ensure_output_queue_task()
 
+    async def add_requests_async(self, requests: list[EngineCoreRequest]) -> None:
+        if len(requests) <= 1:
+            await super().add_requests_async(requests)
+            return
+        for request in requests:
+            request.client_index = self.client_index
+        batch = [_with_packed_prompt(request) for request in requests]
+        await self._send_input(EngineCoreRequestType.ADD_BATCH, batch)
+        self._ensure_output_queue_task()
+
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
             await self._send_input(EngineCoreRequestType.ABORT, request_ids)
@@ -1762,6 +1778,9 @@ class DPAsyncMPClient(AsyncMPClient):
         await self._send_input(EngineCoreRequestType.ADD, request, chosen_engine)
 
         self._ensure_output_queue_task()
+
+    # Each request may go to a different engine.
+    add_requests_async = EngineCoreClient.add_requests_async
 
     def get_core_engine_for_request(self, request: EngineCoreRequest):
         return self.core_engine

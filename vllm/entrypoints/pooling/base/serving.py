@@ -13,7 +13,7 @@ from fastapi.responses import Response
 
 from vllm import PoolingRequestOutput, envs
 from vllm.config import VllmConfig
-from vllm.engine.protocol import EngineClient
+from vllm.engine.protocol import EncodeInput, EngineClient
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.serving import BaseServing
 from vllm.entrypoints.serve.engine.types import AnyRequest
@@ -191,7 +191,7 @@ class PoolingBaseServing(ABC, BaseServing):
         if ctx.engine_inputs is None:
             raise ValueError("Engine inputs not available")
 
-        generators: list[AsyncGenerator[PoolingRequestOutput, None]] = []
+        inputs: list[EncodeInput] = []
 
         trace_headers = (
             None
@@ -217,18 +217,30 @@ class PoolingBaseServing(ABC, BaseServing):
                 lora_request=ctx.lora_request,
             )
 
-            generator = self.engine_client.encode(
-                request_id=prompt_request_id,
-                prompt=engine_input["prompts"],
-                pooling_params=engine_input["params"],
-                lora_request=engine_input["lora_requests"],
-                priority=engine_input["priorities"],
-                trace_headers=trace_headers,
+            inputs.append(
+                EncodeInput(
+                    prompt=engine_input["prompts"],
+                    pooling_params=engine_input["params"],
+                    request_id=prompt_request_id,
+                    lora_request=engine_input["lora_requests"],
+                    priority=engine_input["priorities"],
+                )
             )
 
-            generators.append(generator)
-
-        return generators
+        if len(inputs) > 1:
+            # One engine message for all inputs.
+            return await self.engine_client.encode_batch(inputs, trace_headers)
+        return [
+            self.engine_client.encode(
+                request_id=x.request_id,
+                prompt=x.prompt,
+                pooling_params=x.pooling_params,
+                lora_request=x.lora_request,
+                priority=x.priority,
+                trace_headers=trace_headers,
+            )
+            for x in inputs
+        ]
 
     async def _collect_batch(
         self,

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -43,6 +43,18 @@ class StreamingInput:
 
     prompt: PromptType | EngineInput
     sampling_params: SamplingParams | None = None
+
+
+@dataclass(slots=True)
+class EncodeInput:
+    """One input of a pooling call (the fields the pooling serving layer
+    passes to `encode`)."""
+
+    prompt: PromptType | EngineInput
+    pooling_params: PoolingParams
+    request_id: str
+    lora_request: LoRARequest | None = None
+    priority: int = 0
 
 
 class EngineClient(ABC):
@@ -133,6 +145,24 @@ class EngineClient(ABC):
     ) -> AsyncGenerator[PoolingRequestOutput, None]:
         """Generate outputs for a request from a pooling model."""
         ...
+
+    async def encode_batch(
+        self,
+        inputs: Sequence[EncodeInput],
+        trace_headers: Mapping[str, str] | None = None,
+    ) -> list[AsyncGenerator[PoolingRequestOutput, None]]:
+        """`encode` for each input of one call."""
+        return [
+            self.encode(
+                x.prompt,
+                x.pooling_params,
+                x.request_id,
+                lora_request=x.lora_request,
+                trace_headers=trace_headers,
+                priority=x.priority,
+            )
+            for x in inputs
+        ]
 
     @abstractmethod
     async def abort(self, request_id: str | Iterable[str]) -> None:

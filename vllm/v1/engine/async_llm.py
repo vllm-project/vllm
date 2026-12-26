@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import contextlib
 import os
 import socket
 import time
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from copy import copy
 from functools import partial
 from typing import Any
@@ -23,7 +24,7 @@ from vllm.distributed.weight_transfer.base import (
     staging_finished,
 )
 from vllm.engine.arg_utils import AsyncEngineArgs
-from vllm.engine.protocol import EngineClient, StreamingInput
+from vllm.engine.protocol import EncodeInput, EngineClient, StreamingInput
 from vllm.entrypoints.serve.elastic_ep.middleware import (
     get_elastic_ep_rank_retired,
     set_elastic_ep_rank_retired,
@@ -463,6 +464,47 @@ class AsyncLLM(EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
     ) -> RequestOutputCollector:
         """Add new request to the AsyncLLM."""
+        return await self._add_new_request(
+            request_id=request_id,
+            prompt=prompt,
+            params=params,
+            arrival_time=arrival_time,
+            lora_request=lora_request,
+            tokenization_kwargs=tokenization_kwargs,
+            trace_headers=trace_headers,
+            priority=priority,
+            data_parallel_rank=data_parallel_rank,
+            session_id=session_id,
+            prompt_text=prompt_text,
+            reasoning_ended=reasoning_ended,
+            reasoning_parser_kwargs=reasoning_parser_kwargs,
+            kv_hints=kv_hints,
+        )
+
+    async def _add_new_request(
+        self,
+        request_id: str,
+        prompt: EngineCoreRequest
+        | PromptType
+        | EngineInput
+        | AsyncGenerator[StreamingInput, None],
+        params: SamplingParams | PoolingParams,
+        arrival_time: float | None = None,
+        lora_request: LoRARequest | None = None,
+        tokenization_kwargs: dict[str, Any] | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        priority: int = 0,
+        data_parallel_rank: int | None = None,
+        session_id: str | None = None,
+        prompt_text: str | None = None,
+        reasoning_ended: bool | None = None,
+        reasoning_parser_kwargs: dict[str, Any] | None = None,
+        kv_hints: KvHintsEnvelope | None = None,
+        *,
+        hold: list[EngineCoreRequest] | None = None,
+    ) -> RequestOutputCollector:
+        """`add_request`; with `hold`, a pooling request is registered and
+        appended to `hold` instead of being sent."""
         if self.errored:
             raise EngineDeadError()
 
@@ -581,7 +623,7 @@ class AsyncLLM(EngineClient):
         params = request.params
 
         if is_pooling or params.n == 1:
-            await self._add_request(request, prompt_text, None, 0, queue)
+            await self._add_request(request, prompt_text, None, 0, queue, hold)
             return queue
 
         parent_params = params
@@ -620,17 +662,30 @@ class AsyncLLM(EngineClient):
         parent_req: ParentRequest | None,
         index: int,
         queue: RequestOutputCollector,
+        hold: list[EngineCoreRequest] | None = None,
     ):
-        if parent_req is None and not self.output_processor.has_request(
-            request.request_id
-        ):
+        is_new = not self.output_processor.has_request(request.request_id)
+        if parent_req is None and is_new:
             self.check_admission(request_id=request.request_id)
 
         # Register locally before the first await so concurrent tasks see this request.
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
+        if hold is not None:
+            hold.append(request)
+            return
 
         # Add the EngineCoreRequest to EngineCore (separate process).
-        await self.engine_core.add_request_async(request)
+        try:
+            await self.engine_core.add_request_async(request)
+        except BaseException:
+            # The caller gets no output collector back, so it cannot abort the
+            # request, and no output will arrive to remove the state. Streaming
+            # input sessions are cleaned up by their own handler.
+            if is_new and not request.resumable:
+                self.output_processor.abort_requests(
+                    [request.request_id], internal=True
+                )
+            raise
 
         if self.log_requests:
             logger.info("Added request %s.", request.request_id)
@@ -1174,6 +1229,72 @@ class AsyncLLM(EngineClient):
         finally:
             if q is not None:
                 q.close()
+
+    async def encode_batch(
+        self,
+        inputs: Sequence[EncodeInput],
+        trace_headers: Mapping[str, str] | None = None,
+    ) -> list[AsyncGenerator[PoolingRequestOutput, None]]:
+        """Like `encode` for each input, but the requests reach the engine in
+        one message, which it admits before its next step.
+
+        The requests are added before this returns. A generator that is never
+        iterated does not abort its request; the request runs to completion.
+        """
+        requests: list[EngineCoreRequest] = []
+        queues: list[RequestOutputCollector] = []
+        try:
+            for x in inputs:
+                queue = await self._add_new_request(
+                    x.request_id,
+                    x.prompt,
+                    x.pooling_params,
+                    lora_request=x.lora_request,
+                    trace_headers=trace_headers,
+                    priority=x.priority,
+                    hold=requests,
+                )
+                queues.append(queue)
+            await self.engine_core.add_requests_async(requests)
+        except BaseException as e:
+            # No generator is returned, so nothing else can abort these. Some
+            # may have reached the engine (one ADD each on DP).
+            for queue in queues:
+                queue.close()
+            with contextlib.suppress(Exception):  # keep the original error
+                await self.abort([r.request_id for r in requests], internal=True)
+            # The same exception types as encode.
+            if isinstance(e, Exception) and not isinstance(
+                e,
+                (EngineDeadError, VLLMClientError, GracefulHTTPError, GenerationError),
+            ):
+                raise EngineGenerateError() from e
+            raise
+        if self.log_requests:
+            logger.info("Added requests %s.", ",".join(q.request_id for q in queues))
+        return [self._batch_outputs(queue) for queue in queues]
+
+    async def _batch_outputs(
+        self, q: RequestOutputCollector
+    ) -> AsyncGenerator[PoolingRequestOutput, None]:
+        """The output loop of `encode` for a request added by `encode_batch`."""
+        try:
+            finished = False
+            while not finished:
+                out = q.get_nowait() or await q.get()
+                assert isinstance(out, PoolingRequestOutput)
+                finished = out.finished
+                yield out
+        except asyncio.CancelledError:
+            await self.abort(q.request_id, internal=True)
+            raise
+        except (EngineDeadError, VLLMClientError, GracefulHTTPError, GenerationError):
+            raise
+        except Exception as e:
+            await self.abort(q.request_id, internal=True)
+            raise EngineGenerateError() from e
+        finally:
+            q.close()
 
     @property
     def tokenizer(self) -> TokenizerLike | None:

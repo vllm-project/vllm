@@ -442,6 +442,8 @@ class EngineCoreRequestType(enum.Enum):
     WAKEUP = b"\x05"
     # Enter fault recovery at a busy-loop step boundary.
     FT_PAUSE = b"\x06"
+    # Several ADDs from one caller, admitted before the next scheduling step.
+    ADD_BATCH = b"\x07"
 
 
 class ReconfigureDistributedRequest(msgspec.Struct):
