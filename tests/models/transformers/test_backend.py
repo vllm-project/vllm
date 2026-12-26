@@ -39,6 +39,7 @@ from vllm.config import (
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -50,7 +51,7 @@ from vllm.model_executor.model_loader.reload import (
     start_reload,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.transformers import causal
+from vllm.model_executor.models.transformers import causal, moe
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
     _OpaqueBaseModel,
@@ -89,6 +90,7 @@ from ...single_rank_group import SingleRankGroup, override_parallel_groups
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
 from ..registry import HF_EXAMPLE_MODELS
 from ..utils import check_embeddings_close, check_logprobs_close
+from .fusers.test_linear import GLUMLP, UntraceableMLP
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -1058,6 +1060,111 @@ def test_attention_scale_rejects_unresolvable_expression():
 
     with pytest.raises(ValueError, match="Cannot resolve attention scaling expression"):
         fuser.scale(Attention())
+
+
+def experts_kwargs(model_type: str, **overrides) -> dict[str, Any]:
+    """The `FusedMoE` kwargs read from the experts of a tiny model."""
+    model = build_model(model_type, **overrides)
+    experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
+    return moe.experts_moe_kwargs(experts, model.config.get_text_config())
+
+
+SWIGLU_OAI = {
+    "activation": "swigluoai_uninterleave",
+    "swiglu_limit": 7.0,
+    "swiglu_alpha": 1.702,
+    "swiglu_beta": 1.0,
+}
+
+
+@pytest.mark.parametrize(
+    ("model_type", "overrides", "expected"),
+    [
+        (
+            "gemma4_text",
+            {"enable_moe_block": True, "num_experts": 4, "moe_intermediate_size": 32},
+            {"activation": "gelu_tanh"},
+        ),
+        # `nn.SiLU`, which `ACT2CLS` only has as "swish"
+        ("qwen3_moe", {"hidden_act": "swish"}, {"activation": "silu"}),
+        # Interleaves gate and up
+        ("gpt_oss", {}, {"activation": "swigluoai"}),
+        # The rest override `_apply_gate`: Beam's computes what the default one does
+        ("beam", {}, {"activation": "silu"}),
+        (
+            "inkling2_text",
+            {},
+            {
+                "activation": "situ",
+                "activation_situ_beta": 4.0,
+                "activation_situ_linear_beta": 25.0,
+            },
+        ),
+        # No `act_fn`: the gate applies SiLU itself
+        ("hy_v4", {"pad_token_id": 0}, {"activation": "silu", "swiglu_limit": 10.0}),
+        ("minimax_m3_vl_text", {}, SWIGLU_OAI),
+        # Its experts call the SwiGLU-OAI alpha `alpha`
+        ("openai_privacy_filter", {"pad_token_id": 0}, SWIGLU_OAI),
+        # Clips after the activation, by a per-layer limit
+        (
+            "bailing_hybrid",
+            {"pad_token_id": 0, "first_k_dense_replace": 0, "swiglu_limits": [7.0] * 4},
+            {"activation": "swiglustep", "swiglu_limit": 7.0},
+        ),
+    ],
+)
+def test_moe_activation_is_the_experts_own(model_type, overrides, expected):
+    """The `FusedMoE` activation kwargs are those of each experts family's gate."""
+    assert experts_kwargs(model_type, **overrides) == expected
+
+
+def test_moe_activation_fails_without_a_fused_moe_equivalent(monkeypatch):
+    """Experts that `FusedMoE` can't run fail instead of running SiLU."""
+    with pytest.raises(ValueError, match="which `FusedMoE` doesn't have"):
+        experts_kwargs("qwen3_moe", hidden_act="relu")
+    with pytest.raises(ValueError, match="only clips SiLU"):
+        experts_kwargs("deepseek_v4", hidden_act="gelu")
+    # A gate with none of the parameters it can be read by
+    monkeypatch.setattr(
+        "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeExperts._apply_gate",
+        lambda _, gate_up: gate_up.chunk(2, dim=-1)[0],
+    )
+    with pytest.raises(ValueError, match="can't read the gate of Qwen3MoeExperts"):
+        experts_kwargs("qwen3_moe")
+
+
+def test_moe_activation_of_naive_experts():
+    """`nn.ModuleList` experts run the activation of their GLU, if it can be read."""
+    readable, unreadable = GLUMLP(), UntraceableMLP()
+    readable.act_fn = unreadable.act_fn = nn.GELU()
+    kwargs = moe.experts_moe_kwargs(nn.ModuleList([readable]), PreTrainedConfig())
+    assert kwargs == {"activation": "gelu"}
+    with pytest.raises(ValueError, match="can't read the gate of UntraceableMLP"):
+        moe.experts_moe_kwargs(nn.ModuleList([unreadable]), PreTrainedConfig())
+
+
+def test_moe_layer_runs_non_gated_experts(monkeypatch, tp_init, default_vllm_config):
+    """Nemotron-H's experts have no gate: their `up_proj` is the whole of `w13`."""
+    model = build_model(
+        "nemotron_h",
+        layers_block_type=["full_attention", "moe"],
+        architectures=["NemotronHForCausalLM"],
+    )
+    stub = moe.MoEMixin.__new__(moe.MoEMixin)
+    nn.Module.__init__(stub)
+    stub.model, stub.config, stub.text_config = model, model.config, model.config
+    stub.parallel_config, stub.quant_config = ParallelConfig(), None
+    stub.hf_to_vllm_mapper = WeightsMapper()
+    stub._decoder_layers = None
+    monkeypatch.setattr(Base, "replace_modules", lambda self: None)
+    stub.replace_modules()
+
+    experts = stub.moe_layers[0].routed_experts
+    assert experts.moe_config.activation is MoEActivation.RELU2_NO_MUL
+    names = [name for _, name, *_ in experts.get_expert_mapping(include_fused=True)]
+    assert names[:4] == [
+        f"experts.{name}" for name in ("up_proj", "down_proj", "w1", "w2")
+    ]
 
 
 class _ImageOnlyMRoPEModel:
