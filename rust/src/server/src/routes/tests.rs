@@ -17020,6 +17020,168 @@ async fn tokenize_chat_continue_final_vs_new_assistant_differs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn tokenize_chat_max_tokenize_tokens_enforcement() {
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-tokenize-chat-max-tokens",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    // Configure max_tokenize_tokens = 5.
+    let state = Arc::new(
+        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat).with_api_server_options(
+            ApiServerOptions {
+                max_tokenize_tokens: Some(5),
+                ..Default::default()
+            },
+        ),
+    );
+    let mut app = build_router(state);
+
+    // 1. Oversized rendered chat payload is rejected early by pre-check.
+    // `fake_chat_tokenizer()` has a max token byte length of 18 (`<｜fim▁begin｜>`).
+    // `"user: " + "a".repeat(120) + "\nassistant:"` is 137 bytes -> 137 / 18 = 7 > 5.
+    let (status, err_json) = post_json(
+        &mut app,
+        "/tokenize",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "a".repeat(120)}],
+            "add_generation_prompt": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_json["error"]["param"], "input_tokens");
+    let err_msg = err_json["error"]["message"].as_str().unwrap();
+    assert!(
+        err_msg.contains("at least 7 input tokens"),
+        "expected 'at least 7 input tokens' in error message: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("maximum context length is 5 tokens"),
+        "expected 'maximum context length is 5 tokens' in error message: {err_msg}"
+    );
+
+    // 2. Rendered chat payload passes pre-check (`"user: hi\nassistant:"` is 19 bytes ->
+    // 19 / 18 = 1 <= 5), but actual token count (19) exceeds the limit of 5.
+    // Post-check catches this and rejects with the exact token count (without "at least ").
+    let (status, err_json) = post_json(
+        &mut app,
+        "/tokenize",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "add_generation_prompt": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_json["error"]["param"], "input_tokens");
+    let err_msg = err_json["error"]["message"].as_str().unwrap();
+    assert!(
+        !err_msg.contains("at least "),
+        "did not expect 'at least ' in post-check error message: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("maximum context length is 5 tokens"),
+        "expected 'maximum context length is 5 tokens' in error message: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("19 input tokens, which exceeds this limit"),
+        "expected exact token count in error message: {err_msg}"
+    );
+
+    // 3. Valid request within max_tokenize_tokens succeeds.
+    // Configure another server with limit = 100.
+    let (chat2, _engine_task2) = test_models_with_engine_outputs_and_backend(
+        b"engine-tokenize-chat-max-tokens-ok",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let state2 = Arc::new(
+        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat2).with_api_server_options(
+            ApiServerOptions {
+                max_tokenize_tokens: Some(100),
+                ..Default::default()
+            },
+        ),
+    );
+    let mut app2 = build_router(state2);
+
+    let (status, ok_json) = post_json(
+        &mut app2,
+        "/tokenize",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "add_generation_prompt": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ok_json["count"].as_u64().unwrap() <= 100);
+    assert!(!ok_json["tokens"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_chat_max_tokenize_tokens_ignores_dropped_reasoning() {
+    // Minimal Qwen3-style template: only emit `reasoning_content` for assistant
+    // messages after the last user turn.
+    let template = r#"
+{%- set ns = namespace(last_user_idx=-1) -%}
+{%- for msg in messages -%}
+  {%- if msg.role == 'user' -%}
+    {%- set ns.last_user_idx = loop.index0 -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- for msg in messages -%}
+  {%- if msg.role == 'assistant' and loop.index0 > ns.last_user_idx and msg.reasoning_content -%}
+    <think>{{ msg.reasoning_content }}</think>
+  {%- endif -%}
+  {{ msg.role }}: {{ msg.content }}
+{%- endfor -%}
+"#;
+    let backend = hf_chat_backend(template).await;
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-tokenize-chat-dropped-reasoning",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::with_chat_renderer(backend.chat_renderer())),
+    )
+    .await;
+    let state = Arc::new(
+        AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
+            ApiServerOptions {
+                max_tokenize_tokens: Some(64),
+                ..Default::default()
+            },
+        ),
+    );
+    let mut app = build_router(state);
+
+    // Raw `reasoning` is 4000 bytes (4000 / 18 = 222 > 64), but the template
+    // drops it because a newer user turn follows.
+    let (status, ok_json) = post_json(
+        &mut app,
+        "/tokenize",
+        json!({
+            "model": "test-model",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello", "reasoning": "r".repeat(4000)},
+                {"role": "user", "content": "next"},
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ok_json}");
+    assert!(ok_json["count"].as_u64().unwrap() <= 64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn tokenize_chat_replays_assistant_refusal_as_its_text() {
     let (mut app, _engine_task) = test_app().await;
     let mut tokenize = async |assistant: serde_json::Value| {
