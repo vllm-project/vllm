@@ -8,6 +8,7 @@ state machine: job submission, transfer completion polling, and lookup.
 """
 
 import ctypes
+import itertools
 import threading
 import time
 import uuid
@@ -646,6 +647,25 @@ class TestMockObjTierBasic:
         assert len(results) == 1
         assert results[0].success
 
+    def test_drain_jobs_keeps_waiting_after_the_slow_drain_warning(
+        self, monkeypatch, caplog_vllm
+    ):
+        # Every clock reading is 10 s after the previous one.
+        clock = itertools.count(step=10)
+        monkeypatch.setattr(
+            "vllm.v1.kv_offload.tiering.obj.manager.time",
+            SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda s: None),
+        )
+        finish = self.agent.check_xfer_state
+        states = iter(["PROC"] * 5)
+        self.agent.check_xfer_state = lambda h: next(states, None) or finish(h)
+        self.tier.submit_store(make_job(1, [key(1)], [0]))
+
+        self.tier.drain_jobs()
+
+        assert "still draining" in caplog_vllm.text
+        assert not self.tier._transfers
+
 
 class TestMockObjTierMultiBlock:
     def test_store_multiple_blocks(self, make_tier):
@@ -917,15 +937,42 @@ class TestMockObjTierFailures:
         assert agent.check_xfer_state.call_count == 2
         assert release_xfer.call_count == 2
 
+    def test_shutdown_keeps_primary_memory_until_transfers_finish(
+        self, monkeypatch, tiering_manager
+    ):
+        manager, obj_tier, agent = tiering_manager
+        monkeypatch.setattr(
+            "vllm.v1.kv_offload.tiering.obj.manager._SHUTDOWN_DRAIN_TIMEOUT_S", 0.0
+        )
+        finish = agent.check_xfer_state
+        agent.check_xfer_state = lambda h: "PROC"
+        release_xfer = MagicMock()
+        monkeypatch.setattr(agent, "release_xfer_handle", release_xfer)
+        obj_tier.submit_store(make_job(1, [key(1)], [0]))
+
+        with pytest.raises(TimeoutError):
+            manager.shutdown()
+        release_xfer.assert_not_called()
+        assert obj_tier._primary_reg is not None
+        assert manager.primary_tier.get_kv_memoryview().nbytes > 0
+
+        agent.check_xfer_state = finish
+        manager.shutdown()
+        release_xfer.assert_called_once()
+        with pytest.raises(ValueError, match="released"):
+            _ = manager.primary_tier.get_kv_memoryview().nbytes
+
 
 class TestMockObjTierShutdown:
-    def test_shutdown_clears_in_flight_transfers(self, make_tier):
+    def test_shutdown_waits_for_in_flight_transfers(self, make_tier):
+        """A store that is still running when shutdown() starts is not lost."""
         tier, agent = make_tier(num_blocks=4)
-        # Keep transfer in flight by never completing it
-        agent.check_xfer_state = lambda h: "PROC"
+        finish = agent.check_xfer_state
+        states = iter(["PROC", "PROC"])
+        agent.check_xfer_state = lambda h: next(states, None) or finish(h)
         tier.submit_store(make_job(1, [key(1)], [0]))
-        assert len(tier._transfers) == 1
         tier.shutdown()
+        assert len(agent._stored_obj_keys) == 1
         assert len(tier._transfers) == 0
         assert tier._dram_prepped_handle is None
         assert tier._primary_reg is None
