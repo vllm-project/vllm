@@ -672,3 +672,27 @@ def test_create_manager_keeps_custom_constructor_compatible(enable_events):
 
     expected = [ECStored(mm_hashes=["img1"], medium="GPU")] if enable_events else []
     assert manager.take_events() == expected
+
+
+def test_embed_only_modality_does_not_inflate_encoder_compute_budget():
+    config = _scheduler_config(max_num_batched_tokens=2048)
+
+    compute_budget, cache_size = compute_mm_encoder_budget(
+        config,
+        {"image": 4096},
+        mm_max_cache_toks_per_item={"image": 4096, "video": 76800},
+    )
+    assert compute_budget == 4096
+    assert cache_size == 76800
+
+
+def test_pure_embed_only_modalities_have_zero_compute_budget_and_nonzero_cache():
+    config = _scheduler_config(max_num_batched_tokens=2048)
+
+    compute_budget, cache_size = compute_mm_encoder_budget(
+        config,
+        {},
+        mm_max_cache_toks_per_item={"video": 76800},
+    )
+    assert compute_budget == 0
+    assert cache_size == 76800
