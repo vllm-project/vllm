@@ -92,6 +92,10 @@ class FSWorkerFactory:
         return cls.get_worker_cls(extra_config).kv_cache_access(extra_config)
 
     @classmethod
+    def supports_sleep_mode(cls, extra_config: Mapping[str, Any]) -> bool:
+        return cls.get_worker_cls(extra_config).supports_sleep_mode(extra_config)
+
+    @classmethod
     def create_worker(
         cls,
         extra_config: Mapping[str, Any],
@@ -118,4 +122,7 @@ FSWorkerFactory.register_backend(
 )
 FSWorkerFactory.register_backend(
     "hipfile", "vllm.v1.kv_offload.fs.hipfile.worker", "HipFileOffloadingWorker"
+)
+FSWorkerFactory.register_backend(
+    "nixl", "vllm.v1.kv_offload.fs.nixl.worker", "NIXLOffloadingWorker"
 )

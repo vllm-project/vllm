@@ -16,9 +16,12 @@ from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs import worker as fs_worker
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.worker import (
+    AbandonedIOError,
     FileOp,
     FSOffloadingWorker,
     ThreadPoolFSWorker,
+    new_temp_path,
+    publish_temp_file,
 )
 
 
@@ -55,10 +58,14 @@ class RecordingFSWorker(FSOffloadingWorker):
         )
         super().__init__(file_mapper=mapper, blocks_per_file=blocks_per_file)
         self.recorded: list[tuple[str, list[FileOp]]] = []
+        self.error: Exception | None = None
 
     def submit_io(self, file_ops, is_store, ready_event):
         self.recorded.extend(file_ops)
-        return [_DoneCompletion() for _ in file_ops]
+        return [
+            _FailedCompletion(self.error) if self.error else _DoneCompletion()
+            for _ in file_ops
+        ]
 
 
 def test_store_preserves_layers_with_different_page_sizes(monkeypatch):
@@ -151,6 +158,43 @@ def test_offset_spanning_two_files(monkeypatch):
     assert len(ops1) == 2
     assert ops1[0].file_offset == 0 * block_size
     assert ops1[1].file_offset == 1 * block_size
+
+
+class _FailedCompletion(_DoneCompletion):
+    def __init__(self, error: Exception):
+        self.error = error
+
+    def result(self, timeout=None) -> None:
+        raise self.error
+
+
+@pytest.mark.parametrize("is_store", [False, True])
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_only_abandoned_io_is_fatal(monkeypatch, abandoned, is_store):
+    """I/O the backend abandoned may still use the KV cache, so its job is
+    reported fatal, and compute never runs after an abandoned load, which may
+    still write it. Other failures are not fatal."""
+    import torch
+
+    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
+    error = AbandonedIOError("gave up") if abandoned else OSError("failed")
+    worker = RecordingFSWorker(blocks_per_file=1)
+    worker.error = error
+    device_ptrs = _make_device_ptrs(
+        n_blocks=1, n_data_refs=1, block_size=64, block_indices=(0,)
+    )
+    if is_store:
+        worker.submit_store(1, device_ptrs, FSLoadStoreSpec(_keys(1)))
+    else:
+        worker.submit_load(1, FSLoadStoreSpec(_keys(1)), device_ptrs)
+
+    if abandoned and not is_store:
+        with pytest.raises(AbandonedIOError):
+            worker.make_compute_wait({1})
+    else:
+        worker.make_compute_wait({1})
+    [result] = worker.get_finished()
+    assert not result.success and result.fatal is abandoned
 
 
 _OP = FileOp(device_ptr=0, size_bytes=4, file_offset=4)
@@ -250,6 +294,41 @@ def test_missing_file_raises_without_warning(posix_worker, tmp_path, monkeypatch
     with pytest.raises(FileNotFoundError):
         _load(posix_worker, tmp_path / "block.bin")
     warning.assert_not_called()
+
+
+def test_new_temp_path_skips_existing_file(tmp_path):
+    """File names are content hashes, so an existing file is not stored
+    again; otherwise the temp file sits next to the final path."""
+    existing = tmp_path / "existing.bin"
+    existing.write_bytes(b"x")
+    assert new_temp_path(str(existing)) is None
+    final = tmp_path / "sub" / "new.bin"
+    tmp = new_temp_path(str(final))
+    assert tmp is not None and tmp.startswith(f"{final}_") and tmp.endswith(".tmp")
+    assert final.parent.is_dir() and not final.exists()
+
+
+@pytest.mark.parametrize("error", [None, FileExistsError, PermissionError])
+def test_publish_temp_file(tmp_path, monkeypatch, error):
+    """A temp file is renamed into place. A shared filesystem that refuses
+    the rename with EEXIST already holds the block from another writer, so
+    the temp file is dropped; any other error is raised to the caller."""
+    final, tmp = tmp_path / "b.bin", tmp_path / "b.bin_1.tmp"
+    tmp.write_bytes(b"new")
+    if error is not None:
+        final.write_bytes(b"old")
+
+        def replace(src, dst):
+            raise error(src)
+
+        monkeypatch.setattr(fs_worker.os, "replace", replace)
+    if error is PermissionError:
+        with pytest.raises(PermissionError):
+            publish_temp_file(str(tmp), str(final))
+        return
+    publish_temp_file(str(tmp), str(final))
+    assert final.read_bytes() == (b"new" if error is None else b"old")
+    assert not tmp.exists()
 
 
 class _ControlledCompletion:

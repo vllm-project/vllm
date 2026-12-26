@@ -42,6 +42,58 @@ class FileOp:
     file_offset: int
 
 
+class AbandonedIOError(RuntimeError):
+    """The backend gave up on I/O that may still use the job's device memory."""
+
+
+def new_temp_path(path: str) -> str | None:
+    """Return a unique temp path to store the file `path` through, or None if
+    `path` exists: file names are content hashes, so it holds the block."""
+    if os.path.exists(path):
+        return None
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return f"{path}_{uuid.uuid4().hex}.tmp"
+
+
+def remove_temp_file(tmp_path: str) -> None:
+    try:
+        os.remove(tmp_path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning("Failed to remove temp file %s: %s", tmp_path, e)
+
+
+def publish_temp_file(tmp_path: str, path: str) -> None:
+    """Rename a fully written temp file into place, so readers never see a
+    partial block."""
+    try:
+        os.replace(tmp_path, path)
+    except FileExistsError:
+        # Some shared filesystems fail the rename with EEXIST instead of
+        # replacing: another writer already published this block.
+        remove_temp_file(tmp_path)
+
+
+def remove_if_short(file_path: str, ops: list[FileOp]) -> None:
+    """After a failed load, remove the file if it ends before the last byte
+    ops need.
+
+    Stores skip existing files, so a short one would fail every load.
+    The size is checked at the path, not on the fd that was read: another
+    process may have replaced the file since it was opened.
+    """
+    required_size = max(op.file_offset + op.size_bytes for op in ops)
+    try:
+        if os.path.getsize(file_path) < required_size:
+            os.remove(file_path)
+            logger.warning("Removed short block file %s", file_path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning("Failed to check or remove block file %s: %s", file_path, e)
+
+
 DEFAULT_MAX_THREADS = 400
 
 
@@ -51,6 +103,7 @@ class _Transfer:
     completions: list[IOCompletion]
     num_bytes: int
     start_time: float
+    is_store: bool
 
 
 class FSOffloadingWorker(OffloadingWorker):
@@ -64,6 +117,11 @@ class FSOffloadingWorker(OffloadingWorker):
     extra_config_keys: ClassVar[frozenset[str]] = frozenset()
 
     @classmethod
+    def supports_sleep_mode(cls, extra_config: Mapping[str, Any]) -> bool:
+        """Whether the backend can follow the KV cache remap of sleep mode."""
+        return True
+
+    @classmethod
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
         """How this backend accesses the device KV cache."""
         return KVCacheAccess.IN_PROCESS
@@ -73,17 +131,24 @@ class FSOffloadingWorker(OffloadingWorker):
         self._blocks_per_file = blocks_per_file
         self._transfers: dict[int, _Transfer] = {}
 
-    def _completions(self, job_ids: set[int]) -> Generator[IOCompletion]:
+    def _job_transfers(self, job_ids: set[int]) -> Generator[_Transfer]:
         for job_id in job_ids:
-            transfer = self._transfers.get(job_id)
-            if transfer is not None:
-                yield from transfer.completions
+            if (transfer := self._transfers.get(job_id)) is not None:
+                yield transfer
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """The I/O runs on host threads, so the host waits out the copies."""
-        for completion in self._completions(job_ids):
-            with contextlib.suppress(Exception):
-                completion.result()  # get_finished() reports the failure.
+        for transfer in self._job_transfers(job_ids):
+            for completion in transfer.completions:
+                try:
+                    completion.result()
+                except AbandonedIOError:
+                    # A load may still write the KV cache: never compute after
+                    # it. A store only loses cache data.
+                    if not transfer.is_store:
+                        raise
+                except Exception:
+                    pass  # get_finished() reports the failure.
 
     @abstractmethod
     def submit_io(
@@ -125,6 +190,7 @@ class FSOffloadingWorker(OffloadingWorker):
             completions=completions,
             num_bytes=num_bytes,
             start_time=time.perf_counter(),
+            is_store=True,
         )
         return True
 
@@ -144,6 +210,7 @@ class FSOffloadingWorker(OffloadingWorker):
             completions=completions,
             num_bytes=num_bytes,
             start_time=time.perf_counter(),
+            is_store=False,
         )
         return True
 
@@ -152,13 +219,14 @@ class FSOffloadingWorker(OffloadingWorker):
         finished_ids: list[int] = []
         for job_id, t in self._transfers.items():
             if all(c.done() for c in t.completions):
-                success = True
+                success, fatal = True, False
                 for c in t.completions:
                     try:
                         c.result()
-                    except Exception:
+                    except Exception as e:
                         logger.exception("I/O failed for job %d", job_id)
                         success = False
+                        fatal |= isinstance(e, AbandonedIOError)
                 elapsed = time.perf_counter() - t.start_time
                 results.append(
                     TransferResult(
@@ -166,6 +234,7 @@ class FSOffloadingWorker(OffloadingWorker):
                         success=success,
                         transfer_size=t.num_bytes,
                         transfer_time=elapsed,
+                        fatal=fatal,
                     )
                 )
                 finished_ids.append(job_id)
@@ -175,12 +244,13 @@ class FSOffloadingWorker(OffloadingWorker):
 
     def wait(self, job_ids: set[int]) -> None:
         first_error: Exception | None = None
-        for completion in self._completions(job_ids):
-            try:
-                completion.result()
-            except Exception as exc:
-                if first_error is None:
-                    first_error = exc
+        for transfer in self._job_transfers(job_ids):
+            for completion in transfer.completions:
+                try:
+                    completion.result()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
         if first_error is not None:
             raise first_error
 
@@ -291,25 +361,8 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         try:
             self.read_block(file_path, ops)
         except Exception:
-            self._remove_if_short(file_path, ops)
+            remove_if_short(file_path, ops)
             raise
-
-    def _remove_if_short(self, file_path: str, ops: list[FileOp]) -> None:
-        """Remove the file if it ends before the last byte ops need.
-
-        Stores skip existing files, so a short one would fail every load.
-        The size is checked at the path, not on the fd that was read: another
-        process may have replaced the file since it was opened.
-        """
-        required_size = max(op.file_offset + op.size_bytes for op in ops)
-        try:
-            if os.path.getsize(file_path) < required_size:
-                os.remove(file_path)
-                logger.warning("Removed short block file %s", file_path)
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            logger.warning("Failed to check or remove block file %s: %s", file_path, e)
 
     def submit_io(
         self,
@@ -462,29 +515,14 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
         """Write to a temp file, then atomically rename it into place, so
         readers never see a partially written file."""
-        # File names are content hashes: an existing file holds this block.
-        if os.path.exists(file_path):
+        tmp_path = new_temp_path(file_path)
+        if tmp_path is None:
             return
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
         try:
             self._write(tmp_path, ops)
-            try:
-                os.replace(tmp_path, file_path)
-            except FileExistsError:
-                # Some shared filesystems fail the rename with EEXIST instead
-                # of replacing; another writer already published this block.
-                with contextlib.suppress(OSError):
-                    os.remove(tmp_path)
+            publish_temp_file(tmp_path, file_path)
         except Exception:
-            try:
-                os.remove(tmp_path)
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup_exc:
-                logger.warning(
-                    "Failed to remove temp file %s: %s", tmp_path, cleanup_exc
-                )
+            remove_temp_file(tmp_path)
             raise
 
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
