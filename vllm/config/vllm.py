@@ -1509,6 +1509,12 @@ class VllmConfig:
                 "VLLM_RELOAD_MODE=auto or layerwise."
             )
 
+    def _v2_kv_connector_capabilities(self):
+        from vllm.distributed.kv_transfer.kv_connector.v2 import factory as v2_factory
+
+        assert self.kv_transfer_config is not None
+        return v2_factory.get_capabilities(self.kv_transfer_config, self)
+
     def _verify_kv_transfer_compat(self) -> None:
         """Reject configurations that silently corrupt KV transfers."""
         if (
@@ -1517,16 +1523,31 @@ class VllmConfig:
         ):
             return
 
-        if self.model_config is not None and self.model_config.enable_sleep_mode:
-            # Lazy import to avoid circular dependencies
-            from vllm.distributed.kv_transfer.kv_connector.factory import (
-                KVConnectorFactory,
+        if self.kv_transfer_config.uses_api_v2:
+            from vllm.distributed.kv_transfer.kv_connector.v2 import (
+                factory as v2_factory,
             )
 
-            connector_cls = KVConnectorFactory.get_connector_class(
-                self.kv_transfer_config
-            )
-            if not connector_cls.supports_sleep_mode(self.kv_transfer_config):
+            v2_factory.validate_config(self)
+
+        if self.model_config is not None and self.model_config.enable_sleep_mode:
+            if self.kv_transfer_config.uses_api_v2:
+                supports_sleep = (
+                    self._v2_kv_connector_capabilities().supports_sleep_mode
+                )
+            else:
+                # Lazy import to avoid circular dependencies
+                from vllm.distributed.kv_transfer.kv_connector.factory import (
+                    KVConnectorFactory,
+                )
+
+                connector_cls = KVConnectorFactory.get_connector_class(
+                    self.kv_transfer_config
+                )
+                supports_sleep = connector_cls.supports_sleep_mode(
+                    self.kv_transfer_config
+                )
+            if not supports_sleep:
                 raise ValueError(
                     f"{self.kv_transfer_config.kv_connector} does not support "
                     "sleep mode."
@@ -2305,23 +2326,30 @@ class VllmConfig:
                 and self.kv_transfer_config.is_kv_transfer_instance
                 and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
             ):
-                # Lazy import to avoid circular dependencies
-                from vllm.distributed.kv_transfer.kv_connector.factory import (
-                    KVConnectorFactory,
-                )
+                if self.kv_transfer_config.uses_api_v2:
+                    caps = self._v2_kv_connector_capabilities()
+                    requires_piecewise = caps.requires_piecewise_for_cudagraph
+                    connector_label = self.kv_transfer_config.kv_connector
+                else:
+                    # Lazy import to avoid circular dependencies
+                    from vllm.distributed.kv_transfer.kv_connector.factory import (
+                        KVConnectorFactory,
+                    )
 
-                connector_cls = KVConnectorFactory.get_connector_class(
-                    self.kv_transfer_config
-                )
-                if connector_cls.requires_piecewise_for_cudagraph(
-                    self.kv_transfer_config.kv_connector_extra_config
-                ):
+                    connector_cls = KVConnectorFactory.get_connector_class(
+                        self.kv_transfer_config
+                    )
+                    requires_piecewise = connector_cls.requires_piecewise_for_cudagraph(
+                        self.kv_transfer_config.kv_connector_extra_config
+                    )
+                    connector_label = connector_cls.__name__
+                if requires_piecewise:
                     logger.warning_once(
                         "KV connector %s requires PIECEWISE CUDA graph mode "
                         "due to layerwise async operations that cannot be "
                         "captured in CUDA graphs. "
                         "Overriding cudagraph_mode from %s to PIECEWISE.",
-                        connector_cls.__name__,
+                        connector_label,
                         self.compilation_config.cudagraph_mode.name,
                     )
                     self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
@@ -2643,24 +2671,38 @@ class VllmConfig:
         if self.scheduler_config.disable_hybrid_kv_cache_manager is None:
             # Auto-disable HMA only when the connector config does not support it.
             if self.kv_transfer_config is not None:
-                from vllm.distributed.kv_transfer.kv_connector.factory import (
-                    KVConnectorFactory,
-                )
-
-                if not KVConnectorFactory.supports_hma_config(self.kv_transfer_config):
-                    need_disable_hybrid_kv_cache_manager = True
-                    logger.warning(
-                        "Turning off hybrid kv cache manager because "
-                        "`--kv-transfer-config` selects a KV connector that "
-                        "does not support it. Impact: hybrid SSM models "
-                        "(e.g. Zamba2, NemotronH) require HMA and will fail at "
-                        "startup without it; models with sliding window "
-                        "attention will run with reduced performance. "
-                        "To add HMA support to a KV connector, subclass "
-                        "`SupportsHMA` defined in kv_connector/v1/base.py "
-                        "(for MultiConnector, all child connectors must "
-                        "support HMA)."
+                if self.kv_transfer_config.uses_api_v2:
+                    supports_hma = self._v2_kv_connector_capabilities().supports_hma
+                else:
+                    from vllm.distributed.kv_transfer.kv_connector.factory import (
+                        KVConnectorFactory,
                     )
+
+                    supports_hma = KVConnectorFactory.supports_hma_config(
+                        self.kv_transfer_config
+                    )
+
+                if not supports_hma:
+                    need_disable_hybrid_kv_cache_manager = True
+                    if self.kv_transfer_config.uses_api_v2:
+                        logger.warning(
+                            "Turning off hybrid kv cache manager because "
+                            "KV connector API V2 (%s) does not support HMA yet.",
+                            self.kv_transfer_config.kv_connector,
+                        )
+                    else:
+                        logger.warning(
+                            "Turning off hybrid kv cache manager because "
+                            "`--kv-transfer-config` selects a KV connector that "
+                            "does not support it. Impact: hybrid SSM models "
+                            "(e.g. Zamba2, NemotronH) require HMA and will fail at "
+                            "startup without it; models with sliding window "
+                            "attention will run with reduced performance. "
+                            "To add HMA support to a KV connector, subclass "
+                            "`SupportsHMA` defined in kv_connector/v1/base.py "
+                            "(for MultiConnector, all child connectors must "
+                            "support HMA)."
+                        )
             self.scheduler_config.disable_hybrid_kv_cache_manager = (
                 need_disable_hybrid_kv_cache_manager
             )

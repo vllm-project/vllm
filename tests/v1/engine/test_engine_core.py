@@ -466,6 +466,7 @@ def test_engine_core_concurrent_batches():
 def _mock_batch_queue_core() -> MagicMock:
     """A mock EngineCore for step_with_batch_queue, without PP admission."""
     core = MagicMock()
+    core.kv_channel = None
     core.batch_queue = deque()
     core.batch_queue_size = 2
     core.deferred_step = None

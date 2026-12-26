@@ -172,6 +172,19 @@ def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | N
     return None
 
 
+def get_max_load_tokens(kv_transfer_params: dict[str, Any] | None) -> int | None:
+    """Parse the request's external load cap, preserving zero and rejecting
+    booleans."""
+    raw = kv_transfer_params.get("max_load_tokens") if kv_transfer_params else None
+    if type(raw) is int and raw >= 0:
+        return raw
+    if raw is not None:
+        logger.warning(
+            "max_load_tokens must be a non-negative int, got %r; ignoring", raw
+        )
+    return None
+
+
 def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:
     """Drop speculative scratch slots and keep only the running-state slot."""
     if not blocks:
@@ -213,6 +226,14 @@ def get_kv_connector_cache_layout(vllm_config: VllmConfig | None = None):
         return None
     kv_config = vllm_config.kv_transfer_config
     if kv_config is not None:
+        if kv_config.uses_api_v2:
+            from vllm.distributed.kv_transfer.kv_connector.v2 import (
+                factory as v2_factory,
+            )
+
+            return v2_factory.get_capabilities(
+                kv_config, vllm_config
+            ).required_kvcache_layout
         connector_cls = KVConnectorFactory.get_connector_class(kv_config)
         required_kvcache_layout = connector_cls.get_required_kvcache_layout(vllm_config)
         if required_kvcache_layout is not None:
@@ -230,6 +251,12 @@ def kv_connector_may_load_foreign_kv(vllm_config: VllmConfig) -> bool:
     kv_config = vllm_config.kv_transfer_config
     if kv_config is None:
         return False
+    if kv_config.uses_api_v2:
+        from vllm.distributed.kv_transfer.kv_connector.v2 import factory as v2_factory
+
+        return not v2_factory.get_capabilities(
+            kv_config, vllm_config
+        ).only_restores_canonical_kv
     connector_cls = KVConnectorFactory.get_connector_class(kv_config)
     return not connector_cls.only_restores_canonical_kv(kv_config)
 

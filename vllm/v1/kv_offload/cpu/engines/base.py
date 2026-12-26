@@ -11,9 +11,12 @@ configuration of a mechanism -- are supplied by the runtime in `platforms/`.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import torch
 
 
 class CopyShutdownError(Exception):
@@ -118,6 +121,12 @@ class CopyStream(ABC):
             RuntimeError: The transfer failed.
 
         """
+
+    def completion_event(self) -> "torch.Event | None":
+        """An event that completes with the last submitted transfer and that
+        another thread can wait on without spinning; None if the mechanism
+        has none."""
+        return None
 
 
 class CopyEngine(ABC):
