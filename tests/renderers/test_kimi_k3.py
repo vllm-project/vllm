@@ -185,25 +185,25 @@ def test_apply_chat_template_translates_standard_thinking_kwargs():
 
 
 def test_apply_chat_template_reports_encoder_assertion_as_validation_error():
-    """An effort the checkpoint's encoder asserts on is a client error."""
-
     class AssertingTokenizer(StubTokenizer):
         def apply_chat_template(self, conversation, **kwargs) -> list[int]:
-            raise AssertionError("Unsupported thinking_effort='medium'")
+            raise AssertionError("Invalid conversation")
 
     renderer = _make_renderer(AssertingTokenizer([]), model_type="kimi_k31")
-    params = ChatParams(chat_template_kwargs={"reasoning_effort": "medium"})
+    params = ChatParams()
 
-    with pytest.raises(VLLMValidationError, match="Unsupported thinking_effort"):
+    with pytest.raises(VLLMValidationError, match="Invalid conversation"):
         renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
 
 
+@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31"])
 @pytest.mark.parametrize("reasoning_effort", ["low", "high", "max"])
 def test_apply_chat_template_translates_supported_reasoning_effort(
+    model_type: str,
     reasoning_effort: str,
 ):
     tokenizer = StubTokenizer([7, 8, 9])
-    renderer = _make_renderer(tokenizer)
+    renderer = _make_renderer(tokenizer, model_type=model_type)
     params = ChatParams(chat_template_kwargs={"reasoning_effort": reasoning_effort})
 
     renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
@@ -213,12 +213,14 @@ def test_apply_chat_template_translates_supported_reasoning_effort(
     assert "reasoning_effort" not in kwargs
 
 
+@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31"])
 @pytest.mark.parametrize("reasoning_effort", ["minimal", "medium", "xhigh"])
 def test_apply_chat_template_rejects_unsupported_reasoning_effort(
+    model_type: str,
     reasoning_effort: str,
 ):
     tokenizer = StubTokenizer([7, 8, 9])
-    renderer = _make_renderer(tokenizer)
+    renderer = _make_renderer(tokenizer, model_type=model_type)
     params = ChatParams(chat_template_kwargs={"reasoning_effort": reasoning_effort})
 
     with pytest.raises(VLLMValidationError, match="thinking_effort") as exc_info:
@@ -226,33 +228,6 @@ def test_apply_chat_template_rejects_unsupported_reasoning_effort(
 
     assert exc_info.value.parameter == "thinking_effort"
     assert exc_info.value.value == reasoning_effort
-    assert tokenizer.calls == []
-
-
-@pytest.mark.parametrize("effort_key", ["reasoning_effort", "thinking_effort"])
-def test_apply_chat_template_accepts_medium_effort_for_k31(effort_key: str):
-    # K3.1's encoder accepts `medium`, which K3's rejects.
-    tokenizer = StubTokenizer([7, 8, 9])
-    renderer = _make_renderer(tokenizer, model_type="kimi_k31")
-    params = ChatParams(chat_template_kwargs={effort_key: "medium"})
-
-    renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
-
-    assert tokenizer.calls[-1]["thinking_effort"] == "medium"
-
-
-@pytest.mark.parametrize("thinking_effort", ["none", "minimal", "xhigh"])
-def test_apply_chat_template_rejects_unsupported_k31_thinking_effort(
-    thinking_effort: str,
-):
-    tokenizer = StubTokenizer([7, 8, 9])
-    renderer = _make_renderer(tokenizer, model_type="kimi_k31")
-    params = ChatParams(chat_template_kwargs={"thinking_effort": thinking_effort})
-
-    with pytest.raises(VLLMValidationError, match="thinking_effort") as exc_info:
-        renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
-
-    assert exc_info.value.value == thinking_effort
     assert tokenizer.calls == []
 
 
@@ -271,12 +246,14 @@ def test_apply_chat_template_validates_canonical_native_thinking_effort():
     assert tokenizer.calls[-1]["thinking_effort"] == "low"
 
 
+@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31"])
 @pytest.mark.parametrize("thinking_effort", ["none", "minimal", "medium", "xhigh"])
 def test_apply_chat_template_rejects_unsupported_native_thinking_effort(
+    model_type: str,
     thinking_effort: str,
 ):
     tokenizer = StubTokenizer([7, 8, 9])
-    renderer = _make_renderer(tokenizer)
+    renderer = _make_renderer(tokenizer, model_type=model_type)
     params = ChatParams(chat_template_kwargs={"thinking_effort": thinking_effort})
 
     with pytest.raises(VLLMValidationError, match="thinking_effort") as exc_info:
