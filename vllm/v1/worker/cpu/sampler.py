@@ -436,41 +436,31 @@ class CPUSamplingMaskTensors(NamedTuple):
         num_reqs, vocab_size = num_sampled_tokens.shape[0], logits.shape[1]
         max_num_kept = min(max_num_kept, vocab_size, MAX_COMPACT_SUPPORT)
         num_output_rows = num_reqs * rows_per_request
-        token_ids = torch.empty(
-            (num_output_rows, max_num_kept),
-            dtype=torch.int32,
-            device=logits.device,
-        )
+        token_ids = torch.empty((num_output_rows, max_num_kept), dtype=torch.int32)
         packed_mask = torch.zeros(
-            (num_output_rows, (vocab_size + 7) // 8),
-            dtype=torch.uint8,
-            device=logits.device,
+            (num_output_rows, (vocab_size + 7) // 8), dtype=torch.uint8
         )
-        counts = torch.zeros(num_output_rows, dtype=torch.int32, device=logits.device)
-        bit_weights = 1 << torch.arange(8, dtype=torch.int16, device=logits.device)
+        counts = torch.zeros(num_output_rows, dtype=torch.int32)
 
-        for output_row in range(num_output_rows):
-            req_idx, slot_idx = divmod(output_row, rows_per_request)
-            if slot_idx >= int(num_sampled_tokens[req_idx]):
-                continue
-            source_row = int(cu_num_logits[req_idx]) + slot_idx
-            support = torch.isfinite(logits[source_row])
-            kept_ids = torch.nonzero(support).flatten()
-            counts[output_row] = kept_ids.numel()
-            num_compact = min(kept_ids.numel(), max_num_kept)
-            token_ids[output_row, :num_compact] = kept_ids[:num_compact]
+        slots = torch.arange(rows_per_request)
+        sampled = slots < num_sampled_tokens[:, None]
+        output_rows = sampled.flatten().nonzero().squeeze(1)
+        source_rows = (cu_num_logits[:num_reqs, None] + slots)[sampled]
+        support = torch.isfinite(logits)[source_rows]
+        row_counts = support.sum(dim=1, dtype=torch.int32)
+        counts[output_rows] = row_counts
+        packed_mask[output_rows] = torch.from_numpy(
+            np.packbits(support.numpy(), axis=1, bitorder="little")
+        )
 
-            padded = torch.zeros(
-                packed_mask.shape[1] * 8,
-                dtype=torch.bool,
-                device=logits.device,
-            )
-            padded[:vocab_size] = support
-            packed_mask[output_row] = (
-                (padded.view(-1, 8).to(torch.int16) * bit_weights)
-                .sum(dim=1)
-                .to(torch.uint8)
-            )
+        kept = support
+        if (row_counts > max_num_kept).any():
+            kept = support & (support.cumsum(1, dtype=torch.int32) <= max_num_kept)
+        # nonzero() is row-major: a column's rank is its offset from the row start.
+        rows, cols = kept.nonzero(as_tuple=True)
+        kept_counts = row_counts.clamp(max=max_num_kept)
+        ranks = torch.arange(rows.numel()) - (kept_counts.cumsum(0) - kept_counts)[rows]
+        token_ids[output_rows[rows], ranks] = cols.int()
 
         return cls(
             token_ids,
