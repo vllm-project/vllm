@@ -4249,6 +4249,199 @@ def test_cache_reset_fence_held_too_long_warns_on_idle_steps(monkeypatch):
         scheduler.shutdown()
 
 
+def _cpu_chunk_ids(jobs: dict[int, TransferJob], *, is_load: bool) -> list[int]:
+    ids: list[int] = []
+    for job in jobs.values():
+        spec = job.src_spec if is_load else job.dst_spec
+        assert isinstance(spec, CPULoadStoreSpec)
+        ids.extend(spec.block_ids.tolist())
+    return ids
+
+
+def _collect_connector_stats(
+    outputs: dict[int, Any], stats: OffloadingConnectorStats
+) -> None:
+    for result in outputs.values():
+        step_stats = result.scheduler_stats
+        if step_stats is not None and step_stats.kv_connector_stats:
+            payload = step_stats.kv_connector_stats
+            stats.aggregate(
+                payload
+                if isinstance(payload, OffloadingConnectorStats)
+                else OffloadingConnectorStats(data=payload)
+            )
+
+
+def test_cache_reset_holds_stores_until_flushed_jobs_report():
+    """Stores must not reuse CPU chunks freed by a cache reset until every
+    worker reports the flushed transfers; running requests resume afterwards."""
+    scheduler, _ = _make_tiering_engine_scheduler(
+        [{"type": "example"}],
+        num_workers=4,
+        cpu_bytes_to_use=4 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+    )
+    stats = OffloadingConnectorStats()
+    try:
+        # Fill all 4 CPU chunks and complete across all 4 workers.
+        req1 = create_request(
+            request_id=1,
+            num_tokens=16,
+            common_prefix_len=16,
+            block_size=4,
+            max_tokens=1,
+        )
+        scheduler.add_request(req1)
+        for reqs in ([req1], []):
+            out = scheduler.schedule()
+            meta = out.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            worker_meta = (
+                OffloadingWorkerMetadata(
+                    completed_jobs=dict.fromkeys(meta.store_jobs, 4)
+                )
+                if meta.store_jobs
+                else None
+            )
+            _collect_connector_stats(
+                scheduler.update_from_output(
+                    out,
+                    create_model_runner_output(
+                        reqs, kv_connector_worker_meta=worker_meta
+                    ),
+                ),
+                stats,
+            )
+
+        # Start an async load of all 4 CPU chunks and leave it in flight.
+        assert scheduler.reset_prefix_cache(reset_connector=False)
+        req2 = create_request(
+            request_id=2,
+            num_tokens=16,
+            common_prefix_len=16,
+            block_size=4,
+            max_tokens=1,
+        )
+        scheduler.add_request(req2)
+        out = scheduler.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata) and meta.load_jobs
+        flushed_jobs = set(meta.load_jobs)
+        flushed_ids = sorted(_cpu_chunk_ids(meta.load_jobs, is_load=True))
+        assert len(flushed_ids) == 4
+        _collect_connector_stats(
+            scheduler.update_from_output(out, create_model_runner_output([])), stats
+        )
+
+        scheduler.finish_requests([req2.request_id], RequestStatus.FINISHED_ABORTED)
+        # req2 still holds GPU blocks until its load finishes, so GPU prefix
+        # reset returns False while the connector cache is still reset.
+        scheduler.reset_prefix_cache(reset_connector=True)
+
+        # Run a new multi-step request while the reset fence drains across workers.
+        req3 = create_request(
+            request_id=3, num_tokens=16, common_prefix_len=0, block_size=4, max_tokens=3
+        )
+        scheduler.add_request(req3)
+        for step_idx, worker_count in enumerate((3, 1)):
+            out = scheduler.schedule()
+            meta = out.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            if step_idx == 0:
+                assert meta.jobs_to_flush == flushed_jobs
+            assert not meta.store_jobs
+            _collect_connector_stats(
+                scheduler.update_from_output(
+                    out,
+                    create_model_runner_output(
+                        [req3],
+                        finished_recving={req2.request_id} if step_idx == 1 else None,
+                        kv_connector_worker_meta=OffloadingWorkerMetadata(
+                            completed_jobs=dict.fromkeys(flushed_jobs, worker_count)
+                        ),
+                    ),
+                ),
+                stats,
+            )
+
+        # All 4 workers reported; the still-running request resumes storing.
+        out = scheduler.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata) and meta.store_jobs
+        assert sorted(_cpu_chunk_ids(meta.store_jobs, is_load=False)) == flushed_ids
+        _collect_connector_stats(
+            scheduler.update_from_output(
+                out,
+                create_model_runner_output(
+                    [req3],
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(meta.store_jobs, 4)
+                    ),
+                ),
+            ),
+            stats,
+        )
+
+        # The stored chunks are now readable on a subsequent lookup.
+        assert scheduler.reset_prefix_cache(reset_connector=False)
+        req4 = create_request(
+            request_id=3, num_tokens=16, common_prefix_len=0, block_size=4, max_tokens=1
+        )
+        req4.request_id = "id-4"
+        scheduler.add_request(req4)
+        out = scheduler.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        assert sorted(_cpu_chunk_ids(meta.load_jobs, is_load=True)) == flushed_ids
+
+        counters = stats.reduce()
+        assert not counters.get(_ConnectorMetricName.ALLOCATION_FAILURE)
+        assert not counters.get(_ConnectorMetricName.DROPPED_CHUNKS)
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("fatal_before_reset", [False, True])
+def test_cache_reset_never_stores_after_a_flushed_job_fails_fatally(
+    fatal_before_reset: bool,
+):
+    scheduler, _ = _make_tiering_engine_scheduler([{"type": "example"}], num_workers=2)
+    stats = OffloadingConnectorStats()
+    try:
+        flushed = _store_in_flight(scheduler)
+        if fatal_before_reset:
+            _report_jobs(scheduler, scheduler.schedule(), flushed, fatal=True)
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+        if not fatal_before_reset:
+            _report_jobs(scheduler, scheduler.schedule(), flushed, fatal=True)
+        assert scheduler.has_requests()
+        _report_jobs(scheduler, scheduler.schedule(), flushed)
+        assert not scheduler.has_requests()
+
+        for req_id in (10, 11):
+            req = create_request(
+                request_id=req_id, num_tokens=16, block_size=4, max_tokens=2
+            )
+            scheduler.add_request(req)
+            while scheduler.has_requests():
+                out = scheduler.schedule()
+                meta = out.kv_connector_metadata
+                assert isinstance(meta, OffloadingConnectorMetadata)
+                assert not meta.store_jobs
+                scheduled = [req] if req.request_id in out.num_scheduled_tokens else []
+                _collect_connector_stats(
+                    scheduler.update_from_output(
+                        out, create_model_runner_output(scheduled)
+                    ),
+                    stats,
+                )
+            assert scheduler.reset_prefix_cache(reset_connector=True)
+            assert not scheduler.has_requests()
+
+        assert not stats.reduce().get(_ConnectorMetricName.ALLOCATION_FAILURE)
+    finally:
+        scheduler.shutdown()
+
+
 def test_scheduler_reports_allocation_failure(request_runner):
     runner = request_runner(
         block_size=4,
@@ -10169,7 +10362,7 @@ def test_stale_sliding_window_block_after_cache_reset(
         ],
     )
     runner.manager.prepare_store.side_effect = (
-        lambda keys, positions, req_context, trigger: generate_store_output(keys)
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
     )
 
     runner.new_request(token_ids=[0] * block_size * 3)
@@ -10275,7 +10468,7 @@ def test_sliding_window_cache_reset_next_to_full_attention(
         ],
     )
     runner.manager.prepare_store.side_effect = (
-        lambda keys, positions, req_context, trigger: generate_store_output(keys)
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
     )
 
     runner.new_request(token_ids=[0] * block_size * 3)

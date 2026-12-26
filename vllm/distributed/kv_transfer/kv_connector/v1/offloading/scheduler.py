@@ -2542,11 +2542,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
 
         store_jobs: dict[int, TransferJob] = {}
-        if self._offloading_enabled and self.access_mode.can_write:
-            # Chunks skipped while offloading was off are still offered:
-            # stored indices have not moved. A manager that cannot write is
-            # offered no chunks, so it issues no store, and no GPU block is
-            # fenced for a transfer that would never happen.
+        if (
+            self._offloading_enabled
+            and self.access_mode.can_write
+            and not self._reset_fence
+            and not self._reset_store_fatal
+        ):
+            # Chunks skipped while offloading is off or a reset fence is held
+            # are still offered once stores resume: stored indices have not
+            # moved. A manager that cannot write, or after a flushed job failed
+            # fatally, is offered no chunks, so it issues no store and no GPU
+            # block is fenced for a transfer that would never happen.
             for handler in self._store_handlers.values():
                 sink = _StoreJobSink(self, handler.trigger)
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
