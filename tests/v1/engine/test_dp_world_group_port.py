@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The DP world group picks its port when it binds, not ahead of time."""
+"""Rendezvous ports for the stateless DP group and the worker world group."""
 
 import multiprocessing as mp
 import socket
+import time
 import traceback
 from multiprocessing.queues import Queue
 
 import pytest
 import torch
+from torch.distributed import DistNetworkError
 
+from vllm import envs
+from vllm.config.parallel import ParallelConfig
 from vllm.distributed.utils import create_tcp_store
 from vllm.utils.network_utils import get_open_port
 
@@ -24,7 +28,6 @@ def _join_dp_world_group(
         import torch.distributed as dist
 
         from vllm.config import VllmConfig, set_current_vllm_config
-        from vllm.config.parallel import ParallelConfig
         from vllm.distributed.parallel_state import init_distributed_environment
 
         parallel_config = ParallelConfig(
@@ -107,3 +110,76 @@ def test_dp_world_group_survives_a_taken_preallocated_port(with_coord_store: boo
     finally:
         if squatter is not None:
             squatter.close()
+
+
+def _check_stateless_dp_group() -> None:
+    config = ParallelConfig(cpu_distributed_timeout_seconds=RESULT_TIMEOUT_S)
+    group = config.stateless_init_dp_group()
+    try:
+        value = torch.tensor([config.data_parallel_rank + 1])
+        group.allreduce(value).wait()
+        assert value.item() == 3
+    finally:
+        group.shutdown()
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_gloo_available(), reason="gloo backend required"
+)
+@pytest.mark.parametrize("occupied", [False, True], ids=["free", "occupied"])
+def test_stateless_dp_group_port(monkeypatch, occupied: bool) -> None:
+    """Offline DP ranks must agree on the port or report the bind conflict."""
+    # An earlier in-process engine may have cached the environment variables.
+    envs.disable_envs_cache()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        monkeypatch.setenv("VLLM_DP_MASTER_IP", "127.0.0.1")
+        monkeypatch.setenv("VLLM_DP_MASTER_PORT", str(listener.getsockname()[1]))
+        monkeypatch.setenv("VLLM_DP_SIZE", "2")
+        monkeypatch.delenv("VLLM_DP_RANK_LOCAL", raising=False)
+
+        if occupied:
+            listener.listen()
+            listener.settimeout(1)
+
+        monkeypatch.setenv("VLLM_DP_RANK", "1")
+        peer = mp.get_context("spawn").Process(target=_check_stateless_dp_group)
+        conn = None
+        peer.start()
+        try:
+            monkeypatch.setenv("VLLM_DP_RANK", "0")
+            if occupied:
+                # Wait until rank 1 has connected to the occupied port. A
+                # leader-only retry on another port would then wait for a
+                # peer that cannot follow.
+                leader = ParallelConfig(cpu_distributed_timeout_seconds=15)
+                deadline = time.monotonic() + RESULT_TIMEOUT_S
+                while conn is None:
+                    try:
+                        conn, _ = listener.accept()
+                    except TimeoutError:
+                        if not peer.is_alive():
+                            pytest.fail(
+                                "rank 1 exited before connecting to the "
+                                f"occupied port (exitcode {peer.exitcode})"
+                            )
+                        if time.monotonic() >= deadline:
+                            pytest.fail(
+                                "rank 1 did not connect to the occupied port "
+                                f"within {RESULT_TIMEOUT_S}s"
+                            )
+                with pytest.raises(DistNetworkError, match="EADDRINUSE"):
+                    leader.stateless_init_dp_group()
+            else:
+                # Rank 1 is waiting to connect; release the reserved port
+                # so rank 0 can bind it.
+                listener.close()
+                _check_stateless_dp_group()
+                peer.join(timeout=RESULT_TIMEOUT_S)
+                assert peer.exitcode == 0
+        finally:
+            if peer.is_alive():
+                peer.kill()
+            peer.join()
+            if conn is not None:
+                conn.close()
