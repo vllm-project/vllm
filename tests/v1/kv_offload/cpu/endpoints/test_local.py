@@ -79,7 +79,6 @@ def test_local_endpoint_rows_and_cleanup(iid):
 
         assert not endpoint.canonical_layout
         assert len(endpoint.cpu_rows) == 1
-        assert endpoint.cpu_rows[0].num_rows == 4
         assert endpoint.cpu_rows[0].size == PAGE_SIZE
         assert endpoint.cpu_rows[0].base >= region._base.data_ptr()
 

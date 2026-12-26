@@ -58,7 +58,7 @@ def resolve_device_pointers(
     GPU blocks_per_chunk is always 1, so resolution is a direct
     vectorized lookup: base_ptr + block_id * row_stride.
     """
-    block_ids = device_spec.block_ids
+    block_ids = device_spec.block_ids.astype(np.uint64)
     group_sizes = device_spec.group_sizes
     block_indices = device_spec.block_indices
     group_data_refs = kv_caches.group_data_refs
@@ -66,35 +66,26 @@ def resolve_device_pointers(
     assert len(group_sizes) == len(group_data_refs)
     assert len(block_indices) == len(group_sizes)
 
-    num_copy_ops = sum(gs * len(refs) for gs, refs in zip(group_sizes, group_data_refs))
-
-    ptrs = np.empty(num_copy_ops, dtype=np.uint64)
-    sizes = np.empty(num_copy_ops, dtype=np.uint64)
-
+    ptrs, sizes = [], []
     blk_offset = 0
-    op_idx = 0
-
     for group_size, data_refs in zip(group_sizes, group_data_refs):
-        if group_size == 0:
-            continue
         group_block_ids = block_ids[blk_offset : blk_offset + group_size]
-        group_block_ids_u64 = group_block_ids.astype(np.uint64)
-        for data_ref in data_refs:
-            tensor = kv_caches.tensors[data_ref.tensor_idx].tensor
-            base_ptr = np.uint64(tensor.data_ptr())
-            row_stride = np.uint64(tensor.stride(0))
-            end_idx = op_idx + group_size
-            ptrs[op_idx:end_idx] = base_ptr + group_block_ids_u64 * row_stride
-            sizes[op_idx:end_idx] = data_ref.page_size_bytes
-            op_idx = end_idx
+        tensors = [kv_caches.tensors[ref.tensor_idx].tensor for ref in data_refs]
+        base_ptrs = np.array([t.data_ptr() for t in tensors], dtype=np.uint64)
+        row_strides = np.array([t.stride(0) for t in tensors], dtype=np.uint64)
+        page_sizes = np.array([r.page_size_bytes for r in data_refs], dtype=np.uint64)
+
+        # One row per ref, one column per block
+        group_ptrs = base_ptrs[:, None] + row_strides[:, None] * group_block_ids
+        ptrs.append(group_ptrs.ravel())
+        sizes.append(page_sizes.repeat(group_size))
         blk_offset += group_size
 
     assert blk_offset == len(block_ids)
-    assert op_idx == num_copy_ops
 
     return DevicePointers(
-        ptrs=ptrs,
-        sizes=sizes,
+        ptrs=np.concatenate(ptrs),
+        sizes=np.concatenate(sizes),
         group_block_counts=tuple(group_sizes),
         group_data_ref_counts=tuple(len(refs) for refs in group_data_refs),
         block_indices=tuple(block_indices),
