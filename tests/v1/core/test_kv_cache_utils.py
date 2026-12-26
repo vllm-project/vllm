@@ -40,9 +40,12 @@ from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.distributed.kv_events import (
+    MEDIUM_CPU,
+    MEDIUM_GPU,
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
+    KVEventAggregator,
     KVEventBatch,
 )
 from vllm.lora.request import LoRARequest
@@ -1401,7 +1404,7 @@ def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
             "locality",
             "ownership",
         ],
-        "AllBlocksCleared": [],
+        "AllBlocksCleared": ["medium", "locality", "ownership"],
     }, (
         "KV cache events changed: update the decoder in "
         "rust/src/engine-core-client/src/protocol/kv_events.rs and the messages "
@@ -1435,6 +1438,8 @@ def test_kv_event_batch_matches_rust_frontend_vector():
                 [("salt", b"digest", ("img", 3)), None, None],
             ),
             BlockRemoved([7], "GPU"),
+            AllBlocksCleared(MEDIUM_GPU),
+            AllBlocksCleared(MEDIUM_CPU, locality="LOCAL", ownership="kvcr"),
             AllBlocksCleared(),
         ],
         0,
@@ -1446,6 +1451,26 @@ def test_kv_event_batch_matches_rust_frontend_vector():
         "rust/src/engine-core-client/src/protocol/kv_events.rs and "
         "rust/src/engine-core-client/src/tests/kv_event_batch_vector.json."
     )
+
+
+def test_all_blocks_cleared_medium_wire_shape_and_aggregation():
+    assert msgspec.msgpack.decode(msgspec.msgpack.encode(AllBlocksCleared())) == {
+        "type": "AllBlocksCleared"
+    }
+    assert msgspec.msgpack.decode(
+        msgspec.msgpack.encode(AllBlocksCleared(medium=MEDIUM_GPU))
+    ) == {"type": "AllBlocksCleared", "medium": "GPU"}
+
+    agg = KVEventAggregator(num_workers=2)
+    agg.add_events([AllBlocksCleared(MEDIUM_GPU), AllBlocksCleared(MEDIUM_CPU)])
+    agg.add_events(
+        [
+            AllBlocksCleared(MEDIUM_GPU),
+            AllBlocksCleared(MEDIUM_CPU, ownership="kvcr"),
+            AllBlocksCleared(MEDIUM_CPU, locality="LOCAL"),
+        ]
+    )
+    assert agg.get_common_events() == [AllBlocksCleared(MEDIUM_GPU)]
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])

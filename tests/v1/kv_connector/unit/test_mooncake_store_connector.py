@@ -19,7 +19,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 from tests.v1.kv_connector.unit.test_multi_connector import _lookahead_connector_config
 from vllm import SamplingParams
 from vllm.config import KVEventsConfig, set_current_vllm_config
-from vllm.distributed.kv_events import BlockStored
+from vllm.distributed.kv_events import AllBlocksCleared, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
@@ -664,6 +664,7 @@ def test_store_events_persist_across_polls():
     connector = object.__new__(mooncake_store_connector.MooncakeStoreConnector)
     connector.connector_scheduler = MagicMock()
     connector._kv_cache_events = None
+    connector._pending_store_clear = False
     complete = _make_block_stored(b"complete", group_idx=0)
     pending = _make_block_stored(b"pending", group_idx=0)
 
@@ -685,6 +686,38 @@ def test_store_events_persist_across_polls():
 # ============================================================
 # reset_cache() — RL hard-reset path via typed LookupKey protocol
 # ============================================================
+
+
+@pytest.mark.parametrize(
+    "enabled, success", [(True, True), (True, False), (False, True)]
+)
+def test_reset_cache_publishes_store_clear_before_new_events(enabled, success):
+    config = _make_vllm_config()
+    config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=enabled, publisher="null"
+    )
+    with (
+        set_current_vllm_config(config),
+        patch.object(scheduler, "LookupKeyClient") as client,
+    ):
+        connector = mooncake_store_connector.MooncakeStoreConnector(
+            config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
+        )
+    client.return_value.reset.return_value = success
+    assert connector.reset_cache() is success
+
+    expected = []
+    if enabled and success:
+        expected.append(AllBlocksCleared(medium="cpu"))
+    if enabled:
+        event = _make_block_stored(b"after-reset", group_idx=0)
+        batch = mooncake_store_connector.MooncakeStoreKVEvents(num_workers=2)
+        batch.add_events([event])
+        connector.update_connector_output(KVConnectorOutput(kv_cache_events=batch))
+        assert list(connector.take_events()) == expected
+        connector.update_connector_output(KVConnectorOutput(kv_cache_events=batch))
+        assert list(connector.take_events()) == [event]
+    assert list(connector.take_events()) == []
 
 
 def test_reset_cache_scheduler_role_delegates_to_reset_store():
