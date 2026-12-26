@@ -536,17 +536,17 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         Requests without a `remote_decoder` opt out of cascades of newly
         stored primary chunks, since there is no destination to receive them.
         """
-        source = _parse_source(req_context.kv_transfer_params)
-        if source is not None:
-            self._kv_to_req_ids.setdefault(source.kv_request_id, set()).add(
-                req_context.req_id
-            )
         context = super().on_new_request(req_context)
         if not context.receives_stores:
             dest = _parse_dest(req_context.kv_transfer_params)
             if dest is not None and dest.kv_request_id and not self._init_failed:
                 self._skipped_prefill_ids.add(dest.kv_request_id)
             return context
+        source = _parse_source(req_context.kv_transfer_params)
+        if source is not None:
+            self._kv_to_req_ids.setdefault(source.kv_request_id, set()).add(
+                req_context.req_id
+            )
         if source is not None:
             session = self._get_or_create_session(source.peer_id)
             self._fetching[req_context.req_id] = _FetchingRequest(

@@ -4123,6 +4123,19 @@ def test_decoder_fetch_is_rejected_for_skipped_prefill(drain_peers, monkeypatch)
 
 
 @pytest.mark.parametrize("drain_peers", [True], indirect=True)
+def test_async_init_does_not_record_kv_to_req_ids(drain_peers):
+    _, warming = drain_peers
+    decode = ReqContext(
+        req_id="decode-warming",
+        kv_transfer_params=_remote_prefiller_kv_params("A", 1, "kv-warming"),
+    )
+    assert not warming.on_new_request(decode).receives_stores
+    assert "kv-warming" not in warming._kv_to_req_ids
+    warming.on_request_finished(decode)
+    assert "kv-warming" not in warming._kv_to_req_ids
+
+
+@pytest.mark.parametrize("drain_peers", [True], indirect=True)
 def test_p2p_registration_only_enables_new_requests(drain_peers):
     ready, warming = drain_peers
     old = ReqContext(
