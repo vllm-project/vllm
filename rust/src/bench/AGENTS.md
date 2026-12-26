@@ -26,9 +26,9 @@ cargo test -p vllm-bench -- --ignored
 - `src/main.rs` — Entry point, mimalloc, tokio runtime, mode dispatch (compare/sweep/multi-run/multi-turn/single, `mm-processor` subcommand)
 - `src/cli.rs` — clap derive CLI args (~50+ flags)
 - `src/config.rs` — Validated config from CLI; `GoodputConfig`, `RampUpConfig`, sampling param merging
-- `src/error.rs` — `BenchError` enum (Http, Json, Tokenizer, Config, EndpointTimeout, Backend, Io)
+- `src/error.rs` — `BenchError` enum (Http, Json, Tokenizer, TokenizeUnavailable, Config, EndpointTimeout, Backend, Io)
 - `src/benchmark.rs` — Core benchmark orchestrator (spawn-per-request with tokio + Semaphore; fetches speculative decoding metrics from `/metrics`)
-- `src/multi_turn.rs` — Multi-turn conversation orchestrator (channel-based worker pool, sequential turns per conversation)
+- `src/multi_turn.rs` — Multi-turn conversation orchestrator (one Tokio task per conversation, sequential turns within each task, shared semaphore limiting in-flight requests)
 - `src/sweep.rs` — Concurrency/rate parameter sweep (`--sweep-max-concurrency`, `--sweep-request-rate`)
 - `src/multi_run.rs` — N-run aggregation with mean/std/min/max/CV (`--num-runs`)
 - `src/compare.rs` — Side-by-side diff of two result JSON files (`--compare`)
