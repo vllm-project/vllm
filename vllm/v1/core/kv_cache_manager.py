@@ -523,9 +523,36 @@ class KVCacheManager:
         shared_prefix_boundary = (
             num_new_computed_tokens + num_uncached if num_uncached else 0
         )
+        shared_prefix_boundary = max(
+            shared_prefix_boundary,
+            self._declared_prefix_boundary(request, num_new_computed_tokens),
+        )
 
         blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
+
+    def _declared_prefix_boundary(self, request: Request, num_hit_tokens: int) -> int:
+        """Last boundary in the prefix that the request declares as shared
+        (`shared_prefix_tokens`), or 0 if the hit already covers it.
+
+        Detecting a shared prefix takes a second request, which recomputes it.
+        A declared one is pinned by the first request.
+        """
+        num_shared = request.shared_prefix_tokens
+        if num_shared < 0:
+            num_shared += request.num_prompt_tokens
+        if not 0 < num_shared < request.num_prompt_tokens:
+            return 0
+        # The hash of a block also covers the lookahead tokens behind it.
+        num_shared -= self.block_pool.num_hash_lookahead_tokens
+        # Without sub-block checkpoints, every group hits on the common grid only.
+        alignment = (
+            self.block_pool.hash_block_size
+            if self.mamba_shared_prefix_checkpoint
+            else self.coordinator.scheduler_block_size
+        )
+        boundary = num_shared // alignment * alignment
+        return boundary if boundary > num_hit_tokens else 0
 
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None
@@ -580,8 +607,10 @@ class KVCacheManager:
 
         num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
-        # Per-group lookups do not detect an uncached shared prefix (boundary 0).
-        return blocks, num_local, 0, min(per_group_hits) < num_local
+        # Per-group lookups do not detect an uncached shared prefix.
+        shared_prefix_boundary = self._declared_prefix_boundary(request, num_local)
+        hit_diverged = min(per_group_hits) < num_local
+        return blocks, num_local, shared_prefix_boundary, hit_diverged
 
     def allocate_slots(
         self,

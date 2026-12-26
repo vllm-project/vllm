@@ -464,6 +464,8 @@ class PrefillSplitSpec:
     long_prefill_threshold: int = 0
     lookahead: int = 0
     shared_prefix_checkpoint: bool = False
+    # What the target request declares.
+    shared_prefix_tokens: int = 0
     prompt_len: int = 100
     resumed_output_len: int = 0
     # Synchronous external KV hit (may be non-hash-aligned, e.g. 33 / 331).
@@ -789,6 +791,28 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         expected_steps=((0, 128, 96), (128, 200, None)),
         expected_mamba_cached=(96, 128),
     ),
+    # --- 8. Declared shared prefix (`shared_prefix_tokens`) ---
+    PrefillSplitSpec(
+        # The hash at 128 covers the last token, which the next turn changes.
+        id="declared_prefix_stops_before_prompt_checkpoint",
+        prompt_len=129,
+        lookahead=1,
+        shared_prefix_tokens=-1,
+        retention_interval=0,
+        shared_prefix_checkpoint=True,
+        expected_steps=((0, 112, None), (112, 129, 128)),
+        expected_mamba_cached=(112, 128),
+    ),
+    PrefillSplitSpec(
+        id="declared_prefix_at_prompt_checkpoint_needs_no_stop",
+        prompt_len=100,
+        lookahead=1,
+        shared_prefix_tokens=-1,
+        retention_interval=0,
+        shared_prefix_checkpoint=True,
+        expected_steps=((0, 100, 96),),
+        expected_mamba_cached=(96,),
+    ),
 )
 
 
@@ -950,6 +974,7 @@ def test_mamba_prefill_split_declarative_matrix(
         scheduler.add_request(blocker)
 
     target = _new_req("target", base_tokens[: spec.prompt_len], max_tokens=2)
+    target.shared_prefix_tokens = spec.shared_prefix_tokens
     if spec.resumed_output_len > 0:
         target.append_output_token_ids(
             base_tokens[spec.prompt_len : spec.prompt_len + spec.resumed_output_len]

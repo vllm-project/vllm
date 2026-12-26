@@ -745,8 +745,12 @@ class Scheduler(SchedulerInterface):
             if last_cache_position < tail_boundary < request.num_prompt_tokens
             else 0,
             # Marconi shared-prefix junction: cache its state so sibling
-            # requests sharing the prefix can reuse it.
-            junction_stop if start < junction < end else 0,
+            # requests sharing the prefix can reuse it. The backend may already
+            # save it internally as the prompt checkpoint.
+            junction_stop
+            if start < junction < end
+            and not (use_internal_checkpoint and junction == checkpoint_position)
+            else 0,
         )
         # Stop at the earliest mandatory position strictly inside the chunk.
         end = min((s for s in stops if start < s < end), default=end)
