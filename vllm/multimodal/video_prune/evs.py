@@ -12,6 +12,8 @@ import typing
 
 import torch
 
+from vllm.multimodal.inputs import PlaceholderRange
+
 
 def compute_retained_tokens_count(
     tokens_per_frame: int, num_frames: int, q: float
@@ -159,6 +161,8 @@ def recompute_mrope_positions(
     vision_start_token_id: int,
     image_token_id: int,
     video_token_id: int,
+    *,
+    multimodal_ranges: list[PlaceholderRange] | None = None,
 ) -> tuple[torch.LongTensor, int]:
     """Update part of input mrope positions.
     Original mrope_positions are computed incorrectly, so once we prune media
@@ -175,12 +179,8 @@ def recompute_mrope_positions(
     do not reflect location of media position in sequence - they are computed
     like the media is in the 0-th position in the sequence.
 
-    Method works as follows: it recomputes mrope_positions starting from the
-    `num_computed_tokens` for `total_len_of_multimodal_embeddings` and then
-    shifts all text tokens that goes after total_len_of_multimodal_embeddings.
-
-    It also handles case when multimodal_embeddings is partial
-    (e.g. one media is split into two prefill stages)
+    With placeholder ranges, only the gathered slices need updating. Otherwise
+    infer media boundaries from the prompt and shift the following text.
 
     Args:
         input_ids: (N,) All input tokens of the prompt (entire sequence).
@@ -195,11 +195,13 @@ def recompute_mrope_positions(
             frames' embeddings, interleaved with embeddings for timestamp tokens,
             and vision start / end tokens. The expected channels are
             [t, h, w, is_vision_start, is_vision].
-        mrope_positions: Existing mrope positions (4, N) for entire sequence.
+        mrope_positions: Existing mrope positions (3, N) for entire sequence.
         num_computed_tokens: A number of computed tokens so far.
         vision_start_token_id: Token indicating start of vision media.
         image_token_id: Image token id
         video_token_id: Video token id
+        multimodal_ranges: Full placeholder ranges in the request for Qwen3-VL
+            slices, including any timestamps before the first vision token.
 
     Returns:
         Tuple of (mrope_positions, mrope_position_delta).
@@ -211,15 +213,32 @@ def recompute_mrope_positions(
     )  # (3, N)
     N = input_ids.numel()
 
+    if multimodal_ranges is not None:
+        # Qwen3-VL packs all retained video IDs into the first frame, but the
+        # embeddings keep their original frame order. The initial positions
+        # already account for each full grid, including frames with no tokens.
+        for span, mm_pos in zip(multimodal_ranges, multimodal_positions, strict=True):
+            start = max(span.offset, num_computed_tokens)
+            # Keep the exact grid endpoint (vision_end or the last image
+            # patch). The embedding may have rounded its position in BF16.
+            end = min(start + mm_pos.shape[1], span.offset + span.length - 1)
+            if start < end:
+                positions[:, start:end] = (
+                    mm_pos[:3, : end - start] + mrope_positions[0, span.offset]
+                )
+
+        # Earlier rows can round past the final position.
+        delta = int(positions[:, -1].max().item()) + 1 - N if N else 0
+        return positions, delta
+
+    if not multimodal_positions:
+        delta = int((positions.max().item() + 1) - N) if positions.numel() else -N
+        return positions, delta
+
     image_mask = input_ids.eq(image_token_id)
     video_mask = input_ids.eq(video_token_id)
     media_mask = image_mask | video_mask
     text_mask = ~media_mask
-
-    # Early exit: no media in this chunk
-    if len(multimodal_positions) == 0:
-        delta = int((positions.max().item() + 1) - N) if positions.numel() else -N
-        return positions, delta
 
     total_mm_tokens = torch.count_nonzero(media_mask)
     seen_mm_tokens = torch.count_nonzero(media_mask[:num_computed_tokens])
