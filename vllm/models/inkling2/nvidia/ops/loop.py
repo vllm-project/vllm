@@ -23,12 +23,14 @@ def _pair_rms_norm_kernel(
     Out,
     stride_dest_s,
     T,
+    S,
     eps,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    s = tl.program_id(0).to(tl.int64)
-    t = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    s = pid % S
+    t = pid // S
     cols = tl.arange(0, BLOCK)
     mask = cols < D
     dest = tl.load(Dest + s * stride_dest_s + t * D + cols, mask, other=0)
@@ -48,13 +50,14 @@ def pair_rms_norm(dest: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     assert dest.stride(1) == d and dest.stride(2) == 1
     assert dest.dtype == message.dtype == torch.float32
     out = message.new_empty((num_streams, num_tokens, 2 * d), dtype=torch.bfloat16)
-    if num_tokens:
-        _pair_rms_norm_kernel[(num_streams, num_tokens)](
+    if num_streams * num_tokens:
+        _pair_rms_norm_kernel[(num_streams * num_tokens,)](
             dest,
             message,
             out,
             dest.stride(0),
             num_tokens,
+            num_streams,
             1e-6,
             D=d,
             BLOCK=triton.next_power_of_2(d),
@@ -82,14 +85,16 @@ def _blend_rms_norm_kernel(
     stride_dest_s,
     stride_w_s,
     T,
+    S,
     norm_eps,
     D: tl.constexpr,
 ):
     # A power-of-two head and a masked tail instead of one padded block: D is
     # 9 * 2^k, so the tail is exact and its mask folds away.
     HEAD: tl.constexpr = triton.next_power_of_2(D + 1) // 2
-    s = tl.program_id(0).to(tl.int64)
-    t = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    s = pid % S
+    t = pid // S
     row = s * T + t
     Dest += s * stride_dest_s + t * D
     Message += row * D
@@ -130,8 +135,8 @@ def blend_rms_norm(
     assert gain_forget.is_contiguous() and gain_forget.dtype == torch.float32
     assert norm_weight.shape == (num_streams, d) and norm_weight.stride(1) == 1
     out = message.new_empty((num_streams, num_tokens, d), dtype=torch.bfloat16)
-    if num_tokens:
-        _blend_rms_norm_kernel[(num_streams, num_tokens)](
+    if num_streams * num_tokens:
+        _blend_rms_norm_kernel[(num_streams * num_tokens,)](
             dest,
             message,
             gain_forget,
@@ -140,6 +145,7 @@ def blend_rms_norm(
             dest.stride(0),
             norm_weight.stride(0),
             num_tokens,
+            num_streams,
             norm_eps,
             D=d,
             # Few rows are latency-bound and gain from more warps per row. The
