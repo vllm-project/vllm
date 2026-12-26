@@ -10,9 +10,9 @@ set -euo pipefail
 
 TARGET="${1:-all}"
 case "${TARGET}" in
-  cuda-13-0 | cuda-13-0-efa | rocm | xpu | cpu | all) ;;
+  cuda-13-0 | cuda-13-0-efa | cuda-13-5 | rocm | xpu | cpu | all) ;;
   *)
-    echo "Usage: $0 {cuda-13-0|cuda-13-0-efa|rocm|xpu|cpu|all}"
+    echo "Usage: $0 {cuda-13-0|cuda-13-0-efa|cuda-13-5|rocm|xpu|cpu|all}"
     exit 2
     ;;
 esac
@@ -125,9 +125,16 @@ if target_enabled cuda-13-0; then
     "vllm/vllm-openai:v${RELEASE_VERSION}-x86_64-zstd"
 fi
 
+# ---- Rubin CUDA 13.5 ----
+# Opt-in: skipped if no CUDA 13.5 image was built, fails on a partial build.
+# Publishes vllm/vllm-openai:v<ver>-cu135 and :latest-cu135.
+
+if target_enabled cuda-13-5; then
+  publish_optional_family "-cu135"
+fi
+
 # ---- AWS EFA variant (docker/Dockerfile.efa) ----
-# No cu135 entry: Rubin CUDA 13.5 is nightly-only and is not promoted to
-# DockerHub for the base variant either.
+# No cu135-efa entry: the CUDA 13.5 EFA variant is nightly-only.
 
 if target_enabled cuda-13-0-efa; then
   publish_optional_family "-efa"
