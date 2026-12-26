@@ -2341,33 +2341,70 @@ class Gemma4ForConditionalGeneration(
         self,
         audio_input: Gemma4AudioInputs,
     ) -> list[torch.Tensor]:
-        input_features, input_features_mask = batch_audio_features(
-            audio_input["input_features_padded"],
-            audio_input["input_features_mask"],
-        )
+        input_features = audio_input["input_features_padded"]
+        input_features_mask = audio_input["input_features_mask"]
+
+        if isinstance(input_features, torch.Tensor) or self._enable_mm_lora:
+            # Equal-length batches are already stacked; with MM LoRA, keep a
+            # single padded batch so the tower/connector token mapping matches
+            # the encoder call.
+            input_features, input_features_mask = batch_audio_features(
+                input_features, input_features_mask
+            )
+            groups = [list(range(len(input_features)))]
+        else:
+            assert isinstance(input_features_mask, list)
+            # Ragged clips are padded to the longest clip. Bucket similar
+            # durations (within 4x) so short clips do not run the audio tower
+            # over the longest clip's padding.
+            max_bucket_ratio = 4
+            order = sorted(
+                range(len(input_features)),
+                key=lambda i: input_features[i].shape[0],
+            )
+            groups = []
+            for idx in order:
+                if (
+                    groups
+                    and input_features[idx].shape[0]
+                    <= input_features[groups[-1][0]].shape[0] * max_bucket_ratio
+                ):
+                    groups[-1].append(idx)
+                else:
+                    groups.append([idx])
 
         assert self.audio_tower is not None
         assert self.embed_audio is not None
-        # Run audio tower — mask convention: True=valid, False=padding.
-        audio_outputs = self.audio_tower(input_features, input_features_mask)
-        if isinstance(audio_outputs, tuple):
-            audio_encodings, audio_mask = audio_outputs
-        else:
-            audio_encodings = audio_outputs.last_hidden_state
-            audio_mask = audio_outputs.attention_mask
+        per_audio: list[tuple[int, torch.Tensor]] = []
+        for indices in groups:
+            if isinstance(input_features, torch.Tensor):
+                group_features, group_mask = input_features, input_features_mask
+            else:
+                group_features, group_mask = batch_audio_features(
+                    [input_features[i] for i in indices],
+                    [input_features_mask[i] for i in indices],
+                )
 
-        # Project into LM embedding space.
-        audio_features = self.embed_audio(inputs_embeds=audio_encodings)
+            # Run audio tower — mask convention: True=valid, False=padding.
+            audio_outputs = self.audio_tower(group_features, group_mask)
+            if isinstance(audio_outputs, tuple):
+                audio_encodings, audio_mask = audio_outputs
+            else:
+                audio_encodings = audio_outputs.last_hidden_state
+                audio_mask = audio_outputs.attention_mask
 
-        # Strip padding per-batch element: only keep valid (non-padding)
-        # tokens.
-        # Boolean-mask indexing needs the selected count on the host.
-        per_audio = []
-        with gpu_sync_allowed():
-            for enc, mask in zip(audio_features, audio_mask, strict=True):
-                per_audio.append(enc[mask])  # [num_real, hidden_size]
+            # Project into LM embedding space.
+            audio_features = self.embed_audio(inputs_embeds=audio_encodings)
 
-        return per_audio
+            with gpu_sync_allowed():
+                # Strip padding per-batch element: only keep valid (non-padding)
+                # tokens. Boolean-mask indexing needs the selected count on the
+                # host.
+                for local_idx, orig_idx in enumerate(indices):
+                    per_audio.append(
+                        (orig_idx, audio_features[local_idx][audio_mask[local_idx]])
+                    )
+        return [embedding for _, embedding in sorted(per_audio)]
 
     # ------------------------------------------------------------------ #
     # MultiModalEmbeddings interface
