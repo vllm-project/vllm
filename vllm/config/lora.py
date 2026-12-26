@@ -173,11 +173,21 @@ class LoRAConfig:
             )
         return self
 
+    def targets_moe_experts(self) -> bool:
+        """Whether `target_modules` may adapt routed MoE expert weights."""
+        if self.target_modules is None:
+            return True
+        routed = {"experts", "routed_experts", "w1", "w2", "w3", "w13"}
+        return any(
+            t in routed or t.endswith((".experts", ".routed_experts"))
+            for t in self.target_modules
+        )
+
     def verify_with_parallel_config(self, parallel_config: ParallelConfig) -> None:
         from vllm.lora.dp_manager import resolve_dp_lora_mode
 
         resolve_dp_lora_mode(self, parallel_config)
-        if parallel_config.enable_eplb:
+        if parallel_config.enable_eplb and self.targets_moe_experts():
             raise ValueError(
                 "EPLB is not supported with LoRA: redundant experts are not "
                 "supported, and LoRA weights are not moved during expert "
@@ -198,9 +208,11 @@ class LoRAConfig:
             )
 
     def verify_with_kernel_config(self, kernel_config: KernelConfig) -> None:
-        """Reject MegaMoE backends, which do not support LoRA."""
+        """Reject MegaMoE backends when LoRA targets routed MoE experts."""
         moe_backend = kernel_config.moe_backend
-        if moe_backend in MEGA_MOE_BACKENDS or moe_backend == "aiter_mega_moe":
+        if (
+            moe_backend in MEGA_MOE_BACKENDS or moe_backend == "aiter_mega_moe"
+        ) and self.targets_moe_experts():
             raise ValueError(
                 f"LoRA is not supported with moe_backend={moe_backend!r}. "
                 "Disable LoRA or select a MoE backend that supports LoRA."

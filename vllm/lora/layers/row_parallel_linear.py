@@ -29,6 +29,18 @@ class RowParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
         # There is only one LoRA layer.
         self.n_slices = 1
 
+    @property
+    def input_is_parallel(self) -> bool:
+        return self.base_layer.input_is_parallel
+
+    @property
+    def reduce_results(self) -> bool:
+        return self.base_layer.reduce_results
+
+    @reduce_results.setter
+    def reduce_results(self, value: bool) -> None:
+        self.base_layer.reduce_results = value
+
     def slice_lora_a(self, lora_a: torch.Tensor) -> torch.Tensor:
         shard_size = self.input_size
         start_idx = self.tp_rank * shard_size
@@ -120,6 +132,8 @@ class RowParallelLinearWithShardedLoRA(RowParallelLinearWithLoRA):
     This yields a combined partial sum from the row parallel base
     layer and column partitioned output from the LoRA.
     """
+
+    supports_direct_lora_apply = False
 
     def slice_lora_b(self, lora_b: torch.Tensor) -> torch.Tensor:
         shard_size = self.lora_b_stacked[0].shape[2]

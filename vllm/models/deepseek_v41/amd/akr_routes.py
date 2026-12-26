@@ -95,16 +95,13 @@ def stock_mxfp8(linear) -> tuple[torch.Tensor, torch.Tensor, Any] | None:
     )
     from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 
+    if not takes_rocm_mxfp8_input(linear):
+        return None
+    linear = getattr(linear, "base_layer", linear)
     kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
     w = getattr(linear, "weight", None)
     scale = getattr(linear, "weight_scale", None)
-    if (
-        not takes_rocm_mxfp8_input(linear)
-        or w is None
-        or scale is None
-        or w.dtype != torch.float8_e4m3fn
-        or w.dim() != 2
-    ):
+    if w is None or scale is None or w.dtype != torch.float8_e4m3fn or w.dim() != 2:
         return None
     # the FlyDSL kernel keeps only its preshuffled weight
     shuffled = (
@@ -163,3 +160,15 @@ def quant_activation(codes, scale, orig_dtype) -> QuantizedActivation:
     from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 
     return QuantizedActivation(codes, scale, orig_dtype, codes.shape, kMxfp8Dynamic)
+
+
+def apply_lora_if_wrapped(linear: Any, x: Any, output: torch.Tensor) -> torch.Tensor:
+    """Apply LoRA delta in place when an amd_kernels route serves a wrapped linear."""
+    from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+
+    if isinstance(linear, BaseLinearLayerWithLoRA):
+        assert linear.supports_direct_lora_apply, (
+            f"{type(linear).__name__} requires stock forward() for TP LoRA sharding"
+        )
+        return linear._apply_lora_to_output(x, output)
+    return output

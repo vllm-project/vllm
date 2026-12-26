@@ -27,9 +27,11 @@ from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsEagle3,
     SupportsEncoderCudaGraph,
+    SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
 )
+from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -125,6 +127,7 @@ class DeepseekV41ForCausalLM(
     SupportsEncoderCudaGraph,
     SupportsPP,
     SupportsEagle3,
+    SupportsLoRA,
 ):
     """Multimodal entry point for DeepSeek-V4.1 checkpoints with a vision tower.
 
@@ -147,6 +150,7 @@ class DeepseekV41ForCausalLM(
     # ``language_model.model.layers.N.attn.wq_a`` and silently fall back to
     # the global spec.
     packed_modules_mapping = DeepseekV41LLMForCausalLM.packed_modules_mapping
+    lora_skip_prefixes = ["mtp.", "vision.", "aligner."]
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix=dict(_VL_PREFIX_MAPPING),
@@ -340,3 +344,11 @@ class DeepseekV41ForCausalLM(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(self.hf_to_vllm_mapper.apply(weights))
+
+    def get_mm_mapping(self) -> MultiModelKeys:
+        """Get the module prefixes in the multimodal model."""
+        return MultiModelKeys.from_string_field(
+            language_model="language_model",
+            connector="aligner",
+            tower_model="vision.",
+        )

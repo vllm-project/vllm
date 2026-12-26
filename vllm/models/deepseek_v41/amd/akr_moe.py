@@ -65,13 +65,15 @@ def shared_takes_codes(m: int) -> bool:
 def router_topk(moe, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
     """fp32 top-k weights, int32 expert ids and whether those ids are already
     EPLB physical slots, or None for the stock router."""
+    from vllm.lora.layers.base import BaseLayerWithLoRA
     from vllm.model_executor.layers.fused_moe.router.base_router import (
         get_moe_padding_mask,
     )
 
     router = moe.akr_router
     if (
-        x.dtype != torch.bfloat16
+        isinstance(moe.gate, BaseLayerWithLoRA)
+        or x.dtype != torch.bfloat16
         or x.dim() != 2
         or x.stride(1) != 1
         or not decode_rows(x.shape[0])
@@ -102,6 +104,7 @@ class SharedExpert:
     def __init__(self, mlp, gate_up) -> None:
         self.gate_up = gate_up  # `prepare_mxfp8_gate_up_swiglu_mxfp8` handle
         self.limit = mlp.act_fn.swiglu_limit
+        self._in_warmup = False
 
     def serves(self, m: int) -> bool:
         return shared_plan(m) is not None
@@ -125,8 +128,13 @@ class SharedExpert:
             or not x.is_contiguous()
         ):
             return None
+        from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+
+        gate_up_has_lora = not self._in_warmup and isinstance(
+            mlp.gate_up_proj, BaseLinearLayerWithLoRA
+        )
         out = None
-        if plan == "swiglu":
+        if plan == "swiglu" and not gate_up_has_lora:
             gate_up = self.gate_up
             if x_quant is not None and m <= SWIGLU_CODES_MAX_ROWS:
                 args: tuple = (x_quant.data, x_quant.scale)
@@ -135,7 +143,12 @@ class SharedExpert:
             if covered(gate_up.op, gate_up.blocker(*args)):
                 out = gate_up(*args)
         if out is None:
-            gate_up, _ = mlp.gate_up_proj(x if x_quant is None else x_quant)
+            use_quant = x_quant is not None and getattr(
+                mlp.gate_up_proj, "supports_direct_lora_apply", True
+            )
+            if use_quant and x_quant.source is None:
+                x_quant.source = x
+            gate_up, _ = mlp.gate_up_proj(x_quant if use_quant else x)
             if not covered(
                 "clamp_silu_mul_mxfp8", clamp_silu_mul_mxfp8_blocker(gate_up)
             ):
@@ -158,20 +171,29 @@ class SharedExpert:
     def warmup(self, mlp) -> None:
         from amd_kernels.activation import warmup_clamp_silu_mul_mxfp8
 
-        weight = self.gate_up.weight
-        hidden = weight.shape[1]
-        warmup_clamp_silu_mul_mxfp8(weight.shape[0] // 2, weight.device)
-        for bound, _ in SHARED_PLAN:
-            x = torch.zeros(bound, hidden, dtype=torch.bfloat16, device=weight.device)
-            self.chain(mlp, x, None)
-            if bound <= SWIGLU_CODES_MAX_ROWS:
-                codes = torch.zeros(
-                    bound, hidden, dtype=torch.float8_e4m3fn, device=weight.device
+        self._in_warmup = True
+        try:
+            weight = self.gate_up.weight
+            hidden = weight.shape[1]
+            warmup_clamp_silu_mul_mxfp8(weight.shape[0] // 2, weight.device)
+            for bound, _ in SHARED_PLAN:
+                x = torch.zeros(
+                    bound, hidden, dtype=torch.bfloat16, device=weight.device
                 )
-                scale = torch.full(
-                    (bound, hidden // 32), 127, dtype=torch.uint8, device=weight.device
-                )
-                self.chain(mlp, x, quant_activation(codes, scale, x.dtype))
+                self.chain(mlp, x, None)
+                if bound <= SWIGLU_CODES_MAX_ROWS:
+                    codes = torch.zeros(
+                        bound, hidden, dtype=torch.float8_e4m3fn, device=weight.device
+                    )
+                    scale = torch.full(
+                        (bound, hidden // 32),
+                        127,
+                        dtype=torch.uint8,
+                        device=weight.device,
+                    )
+                    self.chain(mlp, x, quant_activation(codes, scale, x.dtype))
+        finally:
+            self._in_warmup = False
 
 
 def wants_x_quant(moe, m: int) -> bool:
@@ -221,7 +243,11 @@ def forward_parts(
 def _router(moe):
     from amd_kernels.moe import prepare_router_topk
 
+    from vllm.lora.layers.base import BaseLayerWithLoRA
+
     gate = moe.gate
+    if isinstance(gate, BaseLayerWithLoRA):
+        return None
     bias = gate.e_score_correction_bias
     if (
         gate.weight.dtype != torch.bfloat16
