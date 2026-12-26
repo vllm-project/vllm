@@ -44,6 +44,14 @@ pub(crate) impl ModelMetadata<'_> {
     }
 }
 
+/// Return the final non-empty path segment of `model_id` across `/` and `\`.
+fn model_id_leaf(model_id: &str) -> &str {
+    model_id
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(model_id)
+}
+
 /// Model-specific multimodal facts: processor specs consulted before the
 /// `llm-multimodal` registry, model type aliases, and default item limits.
 #[derive(Clone, Default)]
@@ -86,8 +94,8 @@ impl MultimodalRegistry {
     /// Cap `modality` at `limit` items per prompt for a checkpoint whose
     /// config `model_type` is `model_type`, when `--limit-mm-per-prompt` gives
     /// it no count, as Python's `BaseProcessingInfo.default_mm_limits` does.
-    /// Keyed by `model_type` rather than the resolved spec, which may also
-    /// match a model by its path.
+    /// Keyed by `model_type` rather than the resolved spec, which may serve
+    /// multiple model types or match a model by name when `model_type` is absent.
     pub fn set_default_item_limit(
         &mut self,
         model_type: &str,
@@ -153,6 +161,13 @@ impl MultimodalRegistry {
 
     /// The first registered spec matching `metadata`, else the
     /// `llm-multimodal` registry's.
+    ///
+    /// When the checkpoint declares a `model_type`, match on config metadata
+    /// without `model_id` so substring checks (for example `qwen` + `vl`
+    /// matching `/data/vllm/Qwen3-8B`) cannot override it. Negative `model_id`
+    /// exclusions on the matched spec (such as legacy `llava` checkpoints whose
+    /// id names `llava-next`) are still checked against the final path segment.
+    /// Without `model_type`, fall back to matching against that final segment.
     fn lookup_spec_unaliased(
         &self,
         metadata: &ModelMetadata<'_>,
@@ -160,11 +175,26 @@ impl MultimodalRegistry {
         static LLM_MULTIMODAL_REGISTRY: LazyLock<ModelRegistry> =
             LazyLock::new(|| ModelRegistry::for_format(EncoderInputFormat::Reference));
 
-        self.specs
-            .iter()
-            .copied()
-            .find(|spec| spec.matches(metadata))
-            .or_else(|| LLM_MULTIMODAL_REGISTRY.lookup(metadata))
+        let find_spec = |candidate: &ModelMetadata<'_>| {
+            self.specs
+                .iter()
+                .copied()
+                .find(|spec| spec.matches(candidate))
+                .or_else(|| LLM_MULTIMODAL_REGISTRY.lookup(candidate))
+        };
+
+        let leaf_metadata = ModelMetadata {
+            model_id: model_id_leaf(metadata.model_id),
+            ..*metadata
+        };
+        if metadata.config_model_type().is_some_and(|model_type| !model_type.is_empty()) {
+            let config_only = ModelMetadata {
+                model_id: "",
+                ..*metadata
+            };
+            return find_spec(&config_only).filter(|spec| spec.matches(&leaf_metadata));
+        }
+        find_spec(&leaf_metadata)
     }
 
     /// The default item cap per prompt for `modality` of a loaded model, if
@@ -314,5 +344,81 @@ mod tests {
         assert_eq!(limit("test_model_type", MmModality::Video), Some(7));
         assert_eq!(limit("test_model_type", MmModality::Image), None);
         assert_eq!(limit("other_model_type", MmModality::Video), None);
+    }
+
+    #[test]
+    fn model_type_takes_precedence_over_path_substrings() {
+        let registry = crate::multimodal::models::test_helpers::builtin();
+        let tokenizer = TestTokenizer::new(&[]);
+        let lookup = |model_id: &str, config: serde_json::Value| {
+            registry
+                .lookup_spec(&ModelMetadata {
+                    model_id,
+                    tokenizer: &tokenizer,
+                    config: &config,
+                })
+                .map(|spec| spec.name())
+        };
+
+        // Text-only Qwen under a directory containing "vl" (e.g. "vllm").
+        assert_eq!(
+            lookup("/data/vllm/Qwen3-8B", json!({"model_type": "qwen3"})),
+            None
+        );
+        assert_eq!(
+            lookup(
+                "/data/models/Qwen3-8B-vllm/",
+                json!({"model_type": "qwen3"})
+            ),
+            None
+        );
+        assert_eq!(
+            lookup("/models/llava/Qwen3-8B", json!({"model_type": "qwen3"})),
+            None
+        );
+
+        // Explicit multimodal model_types still resolve through aliases and specs.
+        assert_eq!(
+            lookup("/data/models/custom", json!({"model_type": "qwen3_vl"})),
+            Some("qwen3_vl")
+        );
+        assert_eq!(
+            lookup("/data/models/custom", json!({"model_type": "qwen3_vl_moe"})),
+            Some("qwen3_vl")
+        );
+        assert_eq!(
+            lookup(
+                "qwen3-eval/Qwen2.5-VL-3B-Instruct",
+                json!({"model_type": "qwen2_5_vl"})
+            ),
+            Some("qwen_vl")
+        );
+        assert_eq!(
+            lookup("llava-hf/llava-1.5-7b-hf", json!({"model_type": "llava"})),
+            Some("llava")
+        );
+        // Negative leaf-name exclusion still applies for legacy LLaVA-NeXT configs.
+        assert_eq!(
+            lookup(
+                "llava-hf/llava-v1.6-mistral-7b-hf-llava-next",
+                json!({"model_type": "llava"})
+            ),
+            None
+        );
+        assert_eq!(
+            lookup(
+                "llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
+                json!({"model_type": "llava_onevision"})
+            ),
+            None
+        );
+
+        // Without model_type, fallback checks only the final path segment.
+        assert_eq!(lookup("/data/vllm/Qwen3-8B", json!({})), None);
+        assert_eq!(
+            lookup("/data/models/Qwen3-VL-8B/", json!({})),
+            Some("qwen3_vl")
+        );
+        assert_eq!(lookup("C:\\data\\vllm\\Qwen3-8B", json!({})), None);
     }
 }

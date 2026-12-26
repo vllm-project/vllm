@@ -3630,6 +3630,29 @@ mod tests {
     /// A model's default item cap applies to a modality that
     /// `--limit-mm-per-prompt` gives no count, as in Python.
     #[test]
+    fn text_only_qwen_under_vllm_path_stays_text_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(&config_path, r#"{"model_type":"qwen3"}"#).unwrap();
+
+        let info = MultimodalModelInfo::from_paths(
+            "/data/vllm/Qwen3-8B".to_string(),
+            Some("qwen3".to_string()),
+            MultimodalConfigFiles {
+                config: Some(&config_path),
+                ..Default::default()
+            },
+            Arc::new(TestTokenizer::new()),
+            HashMap::new(),
+            &HashMap::new(),
+            &MediaAccess::default(),
+            &models::test_helpers::builtin(),
+        )
+        .expect("text-only qwen3 under /data/vllm should not fail multimodal loading");
+        assert!(info.is_none());
+    }
+
+    #[test]
     fn validate_mm_limits_applies_the_model_default_without_a_configured_count() {
         let videos = |count| std::iter::repeat_with(video_url_part).take(count).collect::<Vec<_>>();
         let count_less_options = MmLimitSpec::Options {
@@ -3653,13 +3676,13 @@ mod tests {
             qwen3_vl_info_with_limits(HashMap::from([(MmModality::Video, MmLimitSpec::Count(64))]));
         assert!(configured.validate_mm_limits(&videos(64)).is_ok());
 
-        // The default follows the checkpoint's architecture, not a path that
-        // happens to select the `qwen3_vl` spec.
+        // The default follows the checkpoint's architecture, not the resolved
+        // `qwen3_vl` spec (which also serves `lfm3_vl` without the 32-video cap).
         let mut config = qwen3_vl_config();
-        config["model_type"] = "qwen2_5_vl".into();
+        config["model_type"] = "lfm3_vl".into();
         let context = MultimodalModelContext {
-            model_id: "qwen3-eval/Qwen2.5-VL-3B-Instruct".to_string(),
-            model_type: Some("qwen2_5_vl".to_string()),
+            model_id: "org/LFM3-VL-3B".to_string(),
+            model_type: Some("lfm3_vl".to_string()),
             config,
             tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
         };
@@ -3667,7 +3690,7 @@ mod tests {
             context.resolve_model_spec(&models::test_helpers::builtin()).unwrap().name(),
             "qwen3_vl"
         );
-        let path_matched = from_context(
+        let shared_spec = from_context(
             context,
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
@@ -3676,7 +3699,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(path_matched.validate_mm_limits(&videos(999)).is_ok());
+        assert!(shared_spec.validate_mm_limits(&videos(999)).is_ok());
     }
 
     fn parse_limits(json: &str) -> MmLimitPerPrompt {

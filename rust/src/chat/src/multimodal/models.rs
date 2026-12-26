@@ -38,7 +38,10 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         .alias_model_type("qwen4_moe", "qwen4_exp")
         // Qwen2.5-VL ships Qwen2-VL's preprocessing unchanged; the vision
         // differences are model-side.
-        .alias_model_type("qwen2_5_vl", "qwen2_vl");
+        .alias_model_type("qwen2_5_vl", "qwen2_vl")
+        // Qwen3-VL-MoE shares Qwen3-VL's preprocessing; llm-multimodal only
+        // checks `qwen3_vl` by config model_type.
+        .alias_model_type("qwen3_vl_moe", "qwen3_vl");
 
     // The video limit of Python's `Qwen3VLProcessingInfo`, for the model types
     // it serves. Their HF processor gives every frame its own markers and, from

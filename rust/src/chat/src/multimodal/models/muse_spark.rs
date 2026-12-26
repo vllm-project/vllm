@@ -491,7 +491,8 @@ mod tests {
         let spec = lookup_spec(&metadata(&tokenizer, &config)).unwrap();
         assert_eq!(spec.name(), "muse_spark");
 
-        let config = json!({"model_type": "unknown"});
+        // Without `model_type`, lookup falls back to the final segment of `model_id`.
+        let config = json!({});
         let id_metadata = ModelMetadata {
             model_id: "example/Muse-Spark-Omni",
             ..metadata(&tokenizer, &config)
