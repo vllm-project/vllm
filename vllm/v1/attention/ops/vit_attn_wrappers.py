@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention backend wrappers for multimodal encoder (ViT) attention."""
 
+import itertools
 from typing import Any
 
 import einops
@@ -197,19 +198,32 @@ def vit_torch_sdpa_wrapper(
     if cu_seqlens is None:
         return apply_sdpa(q, k, v, scale=scale, enable_gqa=enable_gqa).contiguous()
 
-    outputs = []
-
-    # `torch.split` needs Python int sizes.
     with gpu_sync_allowed():
         lens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
-    q_chunks = torch.split(q, lens, dim=1)
-    k_chunks = torch.split(k, lens, dim=1)
-    v_chunks = torch.split(v, lens, dim=1)
-    for q_i, k_i, v_i in zip(q_chunks, k_chunks, v_chunks):
-        output_i = apply_sdpa(q_i, k_i, v_i, scale=scale, enable_gqa=enable_gqa)
-        outputs.append(output_i)
-    context_layer = torch.cat(outputs, dim=1)
-    return context_layer
+    total_len = sum(lens)
+    if min(lens, default=0) < 0 or (q.shape[1], k.shape[1], v.shape[1]) != (
+        total_len,
+        total_len,
+        total_len,
+    ):
+        raise ValueError("cu_seqlens must be non-decreasing and match QKV length")
+    # Attend each run of equal-length sequences (e.g. video frames) in one call.
+    outputs, start = [], 0
+    for seq_len, run in itertools.groupby(lens):
+        if seq_len == 0:
+            continue
+        count = sum(1 for _ in run)
+        end = start + seq_len * count
+        q_i, k_i, v_i = (
+            x[:, start:end].unflatten(1, (count, seq_len)).flatten(0, 1)
+            for x in (q, k, v)
+        )
+        output = apply_sdpa(q_i, k_i, v_i, scale=scale, enable_gqa=enable_gqa)
+        outputs.append(output.unflatten(0, (q.shape[0], count)).flatten(1, 2))
+        start = end
+    if not outputs:
+        return q.new_empty((q.shape[0], 0, q.shape[2], v.shape[3]))
+    return outputs[0].contiguous() if len(outputs) == 1 else torch.cat(outputs, dim=1)
 
 
 def vit_flashinfer_wrapper(

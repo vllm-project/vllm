@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright 2025 The Qwen Team and HuggingFace Inc.
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from itertools import accumulate
 
 import torch
@@ -74,7 +74,7 @@ class OmniEVIEVisionEncoder(Qwen3_VisionTransformer):
         )
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
-    def _position_ids(self, t: int, h: int, w: int) -> torch.Tensor:
+    def _position_ids(self, h: int, w: int) -> torch.Tensor:
         merge = self.spatial_merge_size
         rows, cols = torch.meshgrid(
             torch.arange(h, device=self.device),
@@ -86,11 +86,10 @@ class OmniEVIEVisionEncoder(Qwen3_VisionTransformer):
             positions.reshape(h // merge, merge, w // merge, merge, 2)
             .transpose(1, 2)
             .reshape(-1, 2)
-            .repeat(t, 1)
         )
 
-    def _interpolate(self, t: int, h: int, w: int) -> torch.Tensor:
-        positions = self._position_ids(t, h, w)
+    def _interpolate(self, h: int, w: int) -> torch.Tensor:
+        positions = self._position_ids(h, w)
         # Keep interpolation weights and the weighted sum in FP32.
         coordinates = positions.float() * (self.num_grid_per_side - 1)
         divisors = positions.new_empty(2)
@@ -109,15 +108,29 @@ class OmniEVIEVisionEncoder(Qwen3_VisionTransformer):
         pos_embeds = (self.pos_embed(indices) * weights[..., None]).sum(1)
         return pos_embeds.to(self.dtype)
 
+    @staticmethod
+    def _expand_frames(
+        grid_thw: Sequence[Sequence[int]],
+        spatial: Callable[[int, int], torch.Tensor],
+    ) -> torch.Tensor:
+        # All temporal patches of a video share the same spatial grid.
+        frames = []
+        for t, h, w in grid_thw:
+            frames.extend([spatial(h, w)] * t)
+        return frames[0] if len(frames) == 1 else torch.cat(frames)
+
     def fast_pos_embed_interpolate(
         self, grid_thw: Sequence[Sequence[int]]
     ) -> torch.Tensor:
-        return torch.cat([self._interpolate(t, h, w) for t, h, w in grid_thw])
+        return self._expand_frames(grid_thw, self._interpolate)
+
+    def _rotary_cos_sin(self, h: int, w: int) -> torch.Tensor:
+        positions = self._position_ids(h, w).float()
+        frequencies = (positions[..., None] * self.inv_freq).flatten(1)
+        return torch.stack((frequencies.cos(), frequencies.sin()), dim=1)
 
     def rot_pos_emb(self, grid_thw: Sequence[Sequence[int]]):
-        positions = torch.cat([self._position_ids(t, h, w) for t, h, w in grid_thw])
-        frequencies = (positions.float()[..., None] * self.inv_freq).flatten(1)
-        return frequencies.cos(), frequencies.sin()
+        return self._expand_frames(grid_thw, self._rotary_cos_sin).unbind(1)
 
     def prepare_encoder_metadata(
         self,
@@ -139,15 +152,18 @@ class OmniEVIEVisionEncoder(Qwen3_VisionTransformer):
         ):
             raise ValueError("OmniEVIE does not support encoder CUDA graph metadata.")
         lengths = [h * w for t, h, w in grid_thw_list for _ in range(t)]
+        cu_seqlens = None
+        if len(lengths) > 1:
+            # SDPA reads segment lengths on CPU, without synchronizing the GPU.
+            cu_seqlens = torch.tensor(
+                [0, *accumulate(lengths)], dtype=torch.int32, device="cpu"
+            )
         cos, sin = self.rot_pos_emb(grid_thw_list)
         return {
             "pos_embeds": self.fast_pos_embed_interpolate(grid_thw_list),
             "rotary_pos_emb_cos": cos,
             "rotary_pos_emb_sin": sin,
-            # SDPA reads segment lengths on CPU, without synchronizing the GPU.
-            "cu_seqlens": torch.tensor(
-                [0, *accumulate(lengths)], dtype=torch.int32, device="cpu"
-            ),
+            "cu_seqlens": cu_seqlens,
             "max_seqlen": None,
             "sequence_lengths": None,
         }
