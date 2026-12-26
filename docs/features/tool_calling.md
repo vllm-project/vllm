@@ -694,6 +694,20 @@ Enable tool calling with `--enable-auto-tool-choice`,
 alias for both parsers. The `muse_glimmer` entry points keep their original channel semantics, including
 recipient-less tool-parser content.
 
+For Glimmer on the Python Chat Completions frontend, use
+`--enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer`
+with the standard Glimmer template and XGrammar. On a fresh assistant turn,
+`tool_choice="required"` constrains a complete generation to one declared
+function. A named choice restricts it to that function. The grammar allows
+reasoning before the call and binds the channel and ATEM invocation together.
+Automatic calls retain their existing behavior.
+
+Use explicit top-level parameter properties. Required fields are emitted in
+declaration order, with optional fields in their declared positions. This
+constrains the call structure and field names only. Validate the decoded
+values against the tool schema before execution and discard truncated calls.
+Do not combine forced calls with a structured response format.
+
 The parsers route `to=self` and recipient-less messages to reasoning,
 `to=user` and `to=commentary` messages to content, and tool recipients to
 ATEM tool-call extraction. `to=developer` messages are omitted. Framing
