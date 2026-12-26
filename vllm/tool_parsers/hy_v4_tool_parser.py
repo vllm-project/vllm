@@ -627,23 +627,40 @@ class HYV4ToolExtractor:
         """Return first ``marker`` index in ``text[start:end]`` outside arg value."""
         limit = len(text) if end is None else min(end, len(text))
         idx = start
-        in_val = False
         while idx <= limit:
-            if in_val:
-                close_pos = text.find(self.arg_value_end_token, idx, limit)
-                if close_pos == -1:
-                    return -1
-                idx = close_pos + len(self.arg_value_end_token)
-                in_val = False
-            else:
-                marker_pos = text.find(marker, idx, limit)
-                if marker_pos == -1:
-                    return -1
-                open_pos = text.find(self.arg_value_start_token, idx, limit)
-                if open_pos == -1 or marker_pos < open_pos:
+            marker_pos = text.find(marker, idx, limit)
+            if marker_pos == -1:
+                return -1
+            open_pos = text.find(self.arg_value_start_token, idx, limit)
+            if open_pos == -1 or marker_pos < open_pos:
+                return marker_pos
+
+            val_body = open_pos + len(self.arg_value_start_token)
+            close_pos = text.find(self.arg_value_end_token, val_body, limit)
+            next_key = text.find(self.arg_key_start_token, val_body, limit)
+            next_val = text.find(self.arg_value_start_token, val_body, limit)
+            reopen_pos = -1
+            for cand in (next_key, next_val):
+                if cand != -1 and (reopen_pos == -1 or cand < reopen_pos):
+                    reopen_pos = cand
+
+            # If another <arg_key> or <arg_value> opens before </arg_value>,
+            # the current <arg_value> omitted its closing tag.
+            if reopen_pos != -1 and (close_pos == -1 or reopen_pos < close_pos):
+                if marker_pos < reopen_pos:
                     return marker_pos
-                idx = open_pos + len(self.arg_value_start_token)
-                in_val = True
+                idx = reopen_pos
+                continue
+
+            if close_pos == -1:
+                after = text[marker_pos + len(marker) : limit].lstrip()
+                if after.startswith(self.tool_call_start_token) and (
+                    self.tool_call_end_token in after[len(self.tool_call_start_token) :]
+                ):
+                    return marker_pos
+                return -1
+
+            idx = close_pos + len(self.arg_value_end_token)
         return -1
 
     def _extract_tool_call_bodies(self, text: str, *, strict: bool) -> list[str]:
@@ -1155,12 +1172,27 @@ class HYV4ToolExtractor:
                     val_content_start = av_start + len(self.arg_value_start_token)
                     if self._current_arg_is_string:
                         raw_value = tail[val_content_start:]
-                        # Guided decoding can split ``</arg_value>`` across
-                        # deltas; hold back a partial closing tag so it is not
-                        # streamed as part of the value.
-                        keep = len(raw_value) - partial_tag_overlap(
-                            raw_value, self.arg_value_end_token
+                        # Guided decoding can split closing tags across deltas;
+                        # also hold back a trailing </tool_call> until following
+                        # tokens show whether it is literal text inside the
+                        # argument or the end of a call missing </arg_value>.
+                        keep = min(
+                            len(raw_value)
+                            - partial_tag_overlap(raw_value, self.arg_value_end_token),
+                            len(raw_value)
+                            - partial_tag_overlap(raw_value, self.tool_call_end_token),
                         )
+                        tc_pos = raw_value.find(self.tool_call_end_token)
+                        if tc_pos != -1:
+                            after_tc = raw_value[
+                                tc_pos + len(self.tool_call_end_token) :
+                            ].lstrip()
+                            if (
+                                not after_tc
+                                or self.tool_call_start_token.startswith(after_tc)
+                                or after_tc.startswith(self.tool_call_start_token)
+                            ):
+                                keep = min(keep, tc_pos)
                         partial_value = raw_value[:keep]
             else:
                 # key not yet closed
@@ -1193,17 +1225,22 @@ class HYV4ToolExtractor:
 
         if is_complete:
             # Tool call finished - send everything remaining.
-            # Preserve duplicate occurrences; JSON consumers use the last value.
+            # If an unclosed <arg_value> remained at </tool_call>, leave its
+            # JSON string unterminated (matching token streaming on malformed
+            # output) rather than silently dropping it or merging the next call.
             final_args = dict(self._completed_args)
-            final_json = (
-                "{"
-                + ", ".join(
-                    f"{json.dumps(k, ensure_ascii=False)}: "
-                    f"{json.dumps(v, ensure_ascii=False)}"
-                    for k, v in self._completed_arg_pairs
+            if partial_key is not None and partial_value is not None:
+                final_json = snapshot[:-1]
+            else:
+                final_json = (
+                    "{"
+                    + ", ".join(
+                        f"{json.dumps(k, ensure_ascii=False)}: "
+                        f"{json.dumps(v, ensure_ascii=False)}"
+                        for k, v in self._completed_arg_pairs
+                    )
+                    + "}"
                 )
-                + "}"
-            )
             if self._streamed_json_len < len(final_json):
                 argument_diff = final_json[self._streamed_json_len :]
             self._streamed_json_len = len(final_json)
