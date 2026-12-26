@@ -428,7 +428,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu"
       "csrc/rocm/quickreduce/torch_bindings.cpp"
-      "csrc/rocm/quickreduce/custom_quickreduce.cu")
+      "csrc/rocm/quickreduce/custom_quickreduce.cu"
+      "csrc/rocm/host_shm_all_reduce/torch_bindings.cpp"
+      "csrc/rocm/host_shm_all_reduce/host_shm_all_reduce.cu")
   endif()
 
   if(VLLM_GPU_LANG STREQUAL "CUDA")
