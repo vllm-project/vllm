@@ -283,7 +283,7 @@ Set `--remote-generation-url` to the worker’s gRPC address. This requires `--m
 vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url http://worker:50051 --max-model-len 512
 ```
 
-Chat requests can include images. The frontend fetches each image and works out how many tokens it takes, and the worker preprocesses it, so use the same `--mm-processor-kwargs` on both sides. For most models the image size is enough. For Llama 4, Step3-VL, Mistral 3, Nemotron-VL and LLaVA with a Pixtral vision tower, the frontend preprocesses the image too, which costs CPU time there. Video and audio return a 400.
+Chat requests can include images, videos and audio. The frontend fetches each item and works out how many tokens it takes, and the worker preprocesses it, so use the same `--mm-processor-kwargs` on both sides. For most models the size of an image is enough. For the images of Llama 4, Step3-VL, Mistral 3, Nemotron-VL and LLaVA with a Pixtral vision tower, and for all videos and audio, the frontend preprocesses the item too, which costs CPU time there. For a video that includes decoding it, so the frontend needs FFmpeg as the worker does. The worker gets nothing but the encoded media, so a video's `fps` and an item's `max_long_side_pixel` return a 400. The media counts against the worker's gRPC message limit, 32 MiB unless `VLLM_HTTP_MAX_REQUEST_BODY_SIZE` is set there.
 
 The frontend passes [`X-data-parallel-rank`](#targeting-a-data-parallel-rank-x-data-parallel-rank) on to the worker, which routes by it and rejects a rank that none of its engines has.
 

@@ -105,7 +105,7 @@ impl ExampleLlm {
         Ok(Self {
             info: LlmInfo {
                 max_model_len: 32768,
-                mm_input_format: MmInputFormat::Images,
+                mm_input_format: MmInputFormat::Encoded,
                 supports_lora: false,
                 allow_missing_mm_embeddings: false,
                 is_kv_consumer: false,

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use itertools::izip;
 use llm_multimodal::registry::ModelRegistryError;
 use llm_multimodal::{
-    ImageFetchConfig, ImageFrame, ImageSource, MediaConnector, MediaContentPart, Modality,
-    PreprocessedEncoderInputs, PromptReplacement, VisionPreprocessingContext,
+    ImageFetchConfig, ImageFrame, ImageSource, MediaConnector, Modality, PreprocessedEncoderInputs,
+    PromptReplacement, VisionPreprocessingContext,
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
@@ -208,33 +208,4 @@ impl MultimodalModelInfo {
         );
         support.spec.prompt_replacements_for(&self.context, &batch)
     }
-}
-
-/// The caller's uuid for an image a remote worker preprocesses, which must need
-/// no more than its encoded bytes.
-pub(super) fn encoded_image_uuid(part: &MediaContentPart) -> Result<Option<String>> {
-    let (uuid, max_long_side_pixel) = match part {
-        MediaContentPart::ImageUrl {
-            uuid,
-            max_long_side_pixel,
-            ..
-        }
-        | MediaContentPart::ImageBase64 {
-            uuid,
-            max_long_side_pixel,
-            ..
-        } => (uuid, *max_long_side_pixel),
-        MediaContentPart::ImageData { uuid, .. } => (uuid, None),
-        _ => {
-            return Err(Error::UnsupportedMultimodalContent(
-                "media other than images with a remote worker",
-            ));
-        }
-    };
-    if max_long_side_pixel.is_some() {
-        return Err(Error::UnsupportedMultimodalContent(
-            "max_long_side_pixel with a remote worker",
-        ));
-    }
-    Ok(uuid.clone())
 }

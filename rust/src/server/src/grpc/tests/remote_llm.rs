@@ -129,7 +129,12 @@ fn normalize_engine_request(request: EngineCoreRequest) -> EngineCoreRequest {
 /// Builds the HTTP router over `llm`, shared by `remote_llm_app` and
 /// `local_app` so both expose identical frontend options and rendering.
 fn frontend_app(llm: impl vllm_llm::Llm) -> axum::Router {
-    let chat = ChatLlm::from_shared_backend(llm, Arc::new(FrontendBackend::default()));
+    frontend_app_of(llm, FakeMultimodalBackend::default())
+}
+
+/// [`frontend_app`] of a frontend for the model of `backend`.
+fn frontend_app_of(llm: impl vllm_llm::Llm, backend: FakeMultimodalBackend) -> axum::Router {
+    let chat = ChatLlm::from_shared_backend(llm, Arc::new(FrontendBackend(backend)));
     let state = AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
         ApiServerOptions {
             enable_prompt_tokens_details: true,
@@ -254,9 +259,8 @@ where
 
 /// The frontend's text and chat backend. Unlike `FakeMultimodalBackend`, whose
 /// chat renderer returns an empty prompt, it renders the messages' text and
-/// images, so that chat-style requests have prompt tokens. The worker needs no
+/// media, so that chat-style requests have prompt tokens. The worker needs no
 /// such renderer: it receives token IDs.
-#[derive(Default)]
 struct FrontendBackend(FakeMultimodalBackend);
 
 impl TextBackend for FrontendBackend {
@@ -275,7 +279,7 @@ impl TextBackend for FrontendBackend {
 
 impl ChatBackend for FrontendBackend {
     fn chat_renderer(&self) -> DynChatRenderer {
-        Arc::new(JoinedTextRenderer)
+        Arc::new(JoinedTextRenderer(self.0.model_info.clone().into_support()))
     }
 
     fn mm_support(&self) -> Option<vllm_chat::multimodal::MmSupport> {
@@ -291,10 +295,13 @@ impl ChatBackend for FrontendBackend {
     }
 }
 
-struct JoinedTextRenderer;
+struct JoinedTextRenderer(vllm_chat::multimodal::MmSupport);
 
 impl ChatRenderer for JoinedTextRenderer {
     fn render(&self, request: &ChatRequest) -> vllm_chat::Result<RenderedPrompt> {
+        let placeholder = |modality| {
+            Ok(self.0.placeholder_token(modality).expect("a modality of the model").to_string())
+        };
         let text = request
             .messages
             .iter()
@@ -302,7 +309,8 @@ impl ChatRenderer for JoinedTextRenderer {
                 Some(ChatContent::Parts(parts)) => parts
                     .iter()
                     .map(|part| match part {
-                        ChatContentPart::ImageUrl { .. } => Ok("<|image_pad|>".to_string()),
+                        ChatContentPart::ImageUrl { .. } => placeholder(MmModality::Image),
+                        ChatContentPart::AudioUrl { .. } => placeholder(MmModality::Audio),
                         part => ChatContent::Parts(vec![part.clone()]).try_flatten_to_text(),
                     })
                     .collect(),
@@ -505,29 +513,33 @@ fn pretty(value: &serde_json::Value) -> String {
 }
 
 /// Runs `body` against `uri` twice, over `GrpcLlm` and over a local engine,
-/// both running `script`, and checks that the engine requests and the
+/// both serving the model of `backend` and running `script`, and checks that the engine requests and the
 /// responses are the same apart from error messages. Returns the remote status
 /// and normalized body.
 async fn post_matching_local(
+    backend: FakeMultimodalBackend,
     uri: &str,
     body: serde_json::Value,
     script: Script,
 ) -> serde_json::Value {
     let (remote_tx, remote_request) = tokio::sync::oneshot::channel();
-    let (app, server_task, engine_task) = remote_llm_app(
-        FakeMultimodalBackend::default(),
+    let (llm, server_task, engine_task) = remote_llm(
+        backend.clone(),
+        default_ready_response(),
+        true,
         serve_request(script, |request| remote_tx.send(request).unwrap()),
     )
     .await;
-    let mut remote = post_json(app, uri, &body).await;
+    let mut remote = post_json(frontend_app_of(llm, backend.clone()), uri, &body).await;
     finish_engine(engine_task).await;
     server_task.abort();
 
     let (local_tx, local_request) = tokio::sync::oneshot::channel();
-    let (app, engine_task) = local_app(serve_request(script, |request| {
+    let (llm, engine_task) = local_llm(serve_request(script, |request| {
         local_tx.send(request).unwrap()
     }))
     .await;
+    let app = frontend_app_of(llm, backend);
     // Dropping the app drops the engine client, which can lose a pending abort.
     let mut local = post_json(app.clone(), uri, &body).await;
     finish_engine(engine_task).await;
@@ -1114,7 +1126,7 @@ async fn remote_llm_http_routes_match_local() {
         ];
 
         for (uri, body, script, expected_text) in cases {
-            let response = post_matching_local(uri, body, script).await;
+            let response = post_matching_local(Default::default(), uri, body, script).await;
             assert_eq!(response["status"], 200, "{uri} (stream={stream}) failed");
             // A stream carries each token as its own delta.
             let serialized = response["body"].to_string();
@@ -1623,12 +1635,46 @@ fn chat_with_content(content: serde_json::Value) -> serde_json::Value {
 #[serial]
 async fn remote_llm_chat_with_images_matches_local() {
     post_matching_local(
+        Default::default(),
         "/v1/chat/completions",
         chat_with_content(json!([
             {"type": "text", "text": "first:"},
             {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI, "detail": "high"}},
             {"type": "text", "text": " second:"},
             {"type": "image_url", "image_url": {"url": WIDE_PNG_DATA_URI}, "uuid": "wide-image"},
+        ])),
+        hel_until_length,
+    )
+    .await;
+}
+
+/// A 2 ms WAV of silence.
+const TINY_WAV_DATA_URI: &str = "data:audio/wav;base64,UklGRmQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+
+/// Audio reaches the worker as images do, beside them in one request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_chat_with_audio_and_images_matches_local() {
+    let backend = FakeMultimodalBackend::new(
+        json!({"model_type": "muse_spark", "audio_config": {"patch_sizes": [16, 6, 5, 4]}}),
+        TestTokenizer::new()
+            .with_regular_token("<|audio|>", 200038)
+            .with_regular_token("<|image_start|>", 200080)
+            .with_regular_token("<|image_end|>", 200081)
+            .with_regular_token("<|image|>", 200090)
+            .with_regular_token("<|patch|>", 200092)
+            .with_regular_token("<|soft_audio_start|>", 201463)
+            .with_regular_token("<|soft_audio_end|>", 201464),
+        Default::default(),
+    );
+    post_matching_local(
+        backend,
+        "/v1/chat/completions",
+        chat_with_content(json!([
+            {"type": "audio_url", "audio_url": {"url": TINY_WAV_DATA_URI}},
+            {"type": "image_url", "image_url": {"url": WIDE_PNG_DATA_URI}},
+            {"type": "text", "text": " again:"},
+            {"type": "audio_url", "audio_url": {"url": TINY_WAV_DATA_URI}, "uuid": "silence"},
         ])),
         hel_until_length,
     )

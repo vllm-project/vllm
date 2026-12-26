@@ -79,7 +79,7 @@ impl MultimodalModelInfo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::assert_matches;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -189,7 +189,7 @@ mod tests {
         .expect("Qwen3-ASR multimodal support")
     }
 
-    fn wav_i16_mono(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+    pub fn wav_i16_mono(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
         let data_bytes = samples.len() as u32 * 2;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"RIFF");

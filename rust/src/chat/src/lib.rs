@@ -86,9 +86,8 @@ use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
 /// Chat request preparation shared by inference and render-only frontends.
 pub struct ChatRequestProcessor {
     backend: DynChatBackend,
-    /// The form media is prepared in. As [`MmInputFormat::Images`], a chat
-    /// request's images are left encoded for a remote worker, and other media
-    /// is rejected.
+    /// The form media is prepared in. As [`MmInputFormat::Encoded`], a chat
+    /// request's media is left encoded for a remote worker.
     mm_input_format: MmInputFormat,
     /// Effective runtime context length. Absent for render-only frontends
     /// without a configured `--max-model-len`.
@@ -349,15 +348,15 @@ impl ChatRequestProcessor {
     ///
     /// It bypasses the shm multimodal processor cache, whose handles only the
     /// engine's workers can consume, so the media features carry their tensors.
-    /// Encoded images are not returned, so a processor that leaves images
-    /// encoded rejects media before fetching it.
+    /// Encoded media is not returned, so a processor that leaves media encoded
+    /// rejects it before fetching it.
     pub async fn prepare_for_render(
         &self,
         request: ChatRequest,
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
     ) -> Result<PreparedChatRequest> {
-        if matches!(self.mm_input_format, MmInputFormat::Images) && request.has_multimodal() {
+        if matches!(self.mm_input_format, MmInputFormat::Encoded) && request.has_multimodal() {
             return Err(Error::UnsupportedMultimodalRenderer);
         }
         self.prepare(request, n, text_processor, None).await

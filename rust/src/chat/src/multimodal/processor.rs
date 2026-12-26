@@ -3,7 +3,7 @@
 
 //! What processes a model's media, and what is the same whichever backend does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use itertools::izip;
@@ -11,14 +11,14 @@ use llm_multimodal::{MediaConnector, MediaContentPart};
 use tracing::info;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmModality, PlaceholderRange};
-use vllm_llm::EncodedImage;
+use vllm_llm::EncodedMedia;
 use vllm_text::tokenizer::DynTokenizer;
 
-use super::tracker::{AsyncMultiModalTracker, RawMediaInput};
+use super::tracker::AsyncMultiModalTracker;
 use super::{
     MediaAccess, MmCachePins, MmLimitPerPrompt, MultimodalConfigFiles, MultimodalModelInfo,
-    MultimodalRegistry, RawMediaAtPlaceholder, image::encoded_image_uuid, media_connector,
-    media_part_limit_modality, preprocessed,
+    MultimodalRegistry, RawMediaAtPlaceholder, media_connector, media_part_limit_modality,
+    preprocessed,
 };
 use crate::error::{
     Error, Result, bail_invalid_preprocessed_multimodal, bail_multimodal, multimodal,
@@ -175,7 +175,7 @@ async fn process_placed_by_expanding<P: MmProcessor + ?Sized>(
             .ok_or_else(|| processor.unsupported_modality(modality))?;
         prompt.extend_from_slice(&support.marker_token_ids);
         media.push(item.part);
-        declared.push((item.offset, item.length, item.expected_mm_hash));
+        declared.push((modality, item.offset, item.length, item.expected_mm_hash));
     }
     let mut processed = processor
         .process(
@@ -195,21 +195,22 @@ async fn process_placed_by_expanding<P: MmProcessor + ?Sized>(
             declared.len()
         );
     }
-    for (index, (feature, (offset, length, mm_hash))) in
+    for (index, (feature, (modality, offset, length, mm_hash))) in
         izip!(&mut processed.features, declared).enumerate()
     {
+        let kind = modality.as_str();
         if let Some(expected) = mm_hash
             && feature.mm_hash.as_deref() != Some(&expected)
         {
             bail_invalid_preprocessed_multimodal!(
-                "image placeholder[{index}] mm_hash mismatch: wire declared `{expected}`, worker computed `{}`",
+                "{kind} placeholder[{index}] mm_hash mismatch: wire declared `{expected}`, worker computed `{}`",
                 feature.mm_hash.as_deref().unwrap_or_default()
             );
         }
         let own = &mut feature.mm_position;
         if length != own.length {
             bail_invalid_preprocessed_multimodal!(
-                "image placeholder[{index}] length {length} does not match expected {}",
+                "{kind} placeholder[{index}] length {length} does not match expected {}",
                 own.length
             );
         }
@@ -217,7 +218,7 @@ async fn process_placed_by_expanding<P: MmProcessor + ?Sized>(
             != processed.prompt_token_ids[own.offset..own.offset + own.length]
         {
             bail_invalid_preprocessed_multimodal!(
-                "image placeholder[{index}] prompt token_ids at [{offset}..{}) do not match the model's expansion",
+                "{kind} placeholder[{index}] prompt token_ids at [{offset}..{}) do not match the model's expansion",
                 offset + length
             );
         }
@@ -376,34 +377,23 @@ impl MmSupport {
         Ok(processed)
     }
 
-    /// Encoded images for a remote worker, their markers expanded.
+    /// Encoded media for a remote worker, their markers expanded.
     pub(crate) async fn prepare_encoded(
         &self,
         request: MmRequest<'_>,
-    ) -> Result<(Vec<u32>, Vec<EncodedImage>)> {
+    ) -> Result<(Vec<u32>, Vec<EncodedMedia>)> {
         self.check_items(request.media.iter().filter_map(media_part_limit_modality))?;
-        let uuids = request
+        let keys = request
             .media
             .iter()
-            .map(encoded_image_uuid)
-            .collect::<Result<Vec<Option<String>>>>()?;
+            .map(encoded_media_key)
+            .collect::<Result<Vec<(MmModality, Option<String>)>>>()?;
         let fetched = AsyncMultiModalTracker::new(Arc::clone(&self.connector))
-            .fetch_images(request.media)
+            .fetch_encoded(request.media)
             .await?;
-        let mut images = Vec::with_capacity(fetched.len());
-        for input in fetched {
-            let RawMediaInput::Fetched(raw, _) = input else {
-                bail_multimodal!("an image for a remote worker was not fetched");
-            };
-            images.push(raw.bytes);
-        }
         // The worker gets the bytes alone, so they are all the layout goes by.
-        let media = images.iter().map(|bytes| MediaContentPart::ImageData {
-            data: bytes.to_vec(),
-            mime_type: None,
-            uuid: None,
-            detail: None,
-        });
+        let media =
+            izip!(&fetched, &keys).map(|(bytes, (modality, _))| encoded_part(*modality, bytes));
         let layout = self
             .processor
             .layout(MmRequest {
@@ -411,23 +401,34 @@ impl MmSupport {
                 ..request
             })
             .await?;
-        if layout.items.len() != images.len() {
+        if layout.items.len() != fetched.len() {
             bail_multimodal!(
-                "number of expanded image placeholders {} does not match number of images {}",
+                "number of expanded media placeholders {} does not match number of media items {}",
                 layout.items.len(),
-                images.len()
+                fetched.len()
             );
         }
-        let images = izip!(images, uuids, layout.items)
-            .map(|(bytes, uuid, item)| EncodedImage {
+        // The layout is in prompt order, the media in request order: the two
+        // agree within a modality.
+        let mut waiting = HashMap::<MmModality, VecDeque<_>>::new();
+        for (bytes, (modality, uuid)) in izip!(fetched, keys) {
+            waiting.entry(modality).or_default().push_back((bytes, uuid));
+        }
+        let encoded = layout.items.into_iter().map(|item| {
+            let (bytes, uuid) =
+                waiting.get_mut(&item.modality).and_then(VecDeque::pop_front).ok_or_else(|| {
+                    multimodal!("a placeholder without its {} item", item.modality.as_str())
+                })?;
+            Ok(EncodedMedia {
+                modality: item.modality,
                 bytes,
                 uuid,
                 mm_hash: item.mm_hash,
                 offset: item.range.offset,
                 length: item.range.length,
             })
-            .collect();
-        Ok((layout.prompt_token_ids, images))
+        });
+        Ok((layout.prompt_token_ids, encoded.collect::<Result<_>>()?))
     }
 
     /// Check features the caller preprocessed. `prompt_len` includes all
@@ -517,7 +518,7 @@ impl MmSupport {
         self.tokenizer.encode(&rewritten, false).map_err(|error| multimodal!("{error}"))
     }
 
-    /// Process images whose placeholders the caller has expanded anywhere in
+    /// Process media whose placeholders the caller has expanded anywhere in
     /// the prompt, and merge their features into `features`.
     pub(crate) async fn append_at_placeholders(
         &self,
@@ -539,23 +540,12 @@ impl MmSupport {
                     message: "media item with a placeholder must carry a media payload".to_owned(),
                 }
             })?;
-            if modality != MmModality::Image {
-                bail_invalid_preprocessed_multimodal!(
-                    "media placeholder is only supported for image media, got `{}`",
-                    modality.as_str()
-                );
-            }
             // A uuid keys the item in place of the hash of its bytes, so a warm
             // cache would serve it without the bytes `mm_hash` identifies.
-            let has_uuid = matches!(
-                &item.part,
-                MediaContentPart::ImageUrl { uuid: Some(_), .. }
-                    | MediaContentPart::ImageBase64 { uuid: Some(_), .. }
-                    | MediaContentPart::ImageData { uuid: Some(_), .. }
-            );
-            if item.expected_mm_hash.is_some() && has_uuid {
+            if item.expected_mm_hash.is_some() && part_uuid(&item.part).is_some() {
                 bail_invalid_preprocessed_multimodal!(
-                    "image placeholder[{index}] cannot carry both mm_hash and uuid"
+                    "{} placeholder[{index}] cannot carry both mm_hash and uuid",
+                    modality.as_str()
                 );
             }
             preprocessed::validate_placeholder_span(
@@ -570,7 +560,7 @@ impl MmSupport {
             features
                 .iter()
                 .map(|feature| feature.modality)
-                .chain(std::iter::repeat_n(MmModality::Image, media.len())),
+                .chain(media.iter().filter_map(|item| media_part_limit_modality(&item.part))),
         )?;
         let text_tokens = prompt_token_ids.len().saturating_sub(media_tokens);
         let appended = self
@@ -589,5 +579,70 @@ impl MmSupport {
         features.extend(appended);
         features.sort_by_key(|feature| feature.mm_position.offset);
         preprocessed::validate_overlaps(features)
+    }
+}
+
+fn part_uuid(part: &MediaContentPart) -> Option<&String> {
+    match part {
+        MediaContentPart::Text { .. } => None,
+        MediaContentPart::ImageUrl { uuid, .. }
+        | MediaContentPart::ImageBase64 { uuid, .. }
+        | MediaContentPart::ImageData { uuid, .. }
+        | MediaContentPart::ImageEmbeds { uuid, .. }
+        | MediaContentPart::VideoUrl { uuid, .. }
+        | MediaContentPart::VideoData { uuid, .. }
+        | MediaContentPart::AudioUrl { uuid, .. }
+        | MediaContentPart::AudioBase64 { uuid, .. }
+        | MediaContentPart::AudioData { uuid, .. } => uuid.as_ref(),
+    }
+}
+
+/// The modality and the caller's uuid of an item a remote worker preprocesses,
+/// which must need no more than its encoded bytes.
+fn encoded_media_key(part: &MediaContentPart) -> Result<(MmModality, Option<String>)> {
+    let option = match part {
+        MediaContentPart::ImageUrl {
+            max_long_side_pixel: Some(_),
+            ..
+        }
+        | MediaContentPart::ImageBase64 {
+            max_long_side_pixel: Some(_),
+            ..
+        }
+        | MediaContentPart::VideoUrl {
+            max_long_side_pixel: Some(_),
+            ..
+        } => Some("max_long_side_pixel with a remote worker"),
+        MediaContentPart::VideoUrl { fps: Some(_), .. } => Some("video fps with a remote worker"),
+        MediaContentPart::ImageEmbeds { .. } => Some("image_embeds"),
+        _ => None,
+    };
+    if let Some(option) = option {
+        return Err(Error::UnsupportedMultimodalContent(option));
+    }
+    let modality = media_part_limit_modality(part)
+        .ok_or_else(|| multimodal!("media item without a payload"))?;
+    Ok((modality, part_uuid(part).cloned()))
+}
+
+fn encoded_part(modality: MmModality, bytes: &[u8]) -> MediaContentPart {
+    let (data, mime_type, uuid) = (bytes.to_vec(), None, None);
+    match modality {
+        MmModality::Image => MediaContentPart::ImageData {
+            data,
+            mime_type,
+            uuid,
+            detail: None,
+        },
+        MmModality::Video => MediaContentPart::VideoData {
+            data,
+            mime_type,
+            uuid,
+        },
+        MmModality::Audio => MediaContentPart::AudioData {
+            data,
+            mime_type,
+            uuid,
+        },
     }
 }

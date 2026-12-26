@@ -1055,9 +1055,9 @@ pub(crate) async fn finalize_rendered_prompt(
                 MmInputs::Features(processed.features),
             )
         }
-        MmInputFormat::Images => {
-            let (prompt, images) = support.prepare_encoded(mm_request).instrument(span).await?;
-            (prompt, MmInputs::Images(images))
+        MmInputFormat::Encoded => {
+            let (prompt, media) = support.prepare_encoded(mm_request).instrument(span).await?;
+            (prompt, MmInputs::Encoded(media))
         }
     };
 
@@ -1219,58 +1219,92 @@ impl MultimodalModelInfo {
             token_budget,
             mm_cache,
         } = request;
-        let (parts, expectations): (Vec<_>, Vec<_>) = media
-            .into_iter()
-            .map(|item| (item.part, (item.offset, item.length, item.expected_mm_hash)))
-            .unzip();
+        // The items of each modality are fetched and processed together, so
+        // keep what the caller declared of each beside its index.
+        let mut declared = HashMap::<MmModality, Vec<_>>::new();
+        let mut parts = Vec::with_capacity(media.len());
+        for (index, item) in media.into_iter().enumerate() {
+            let modality = media_part_limit_modality(&item.part)
+                .ok_or_else(|| multimodal!("media item without a payload"))?;
+            declared.entry(modality).or_default().push((
+                index,
+                item.offset,
+                item.length,
+                item.expected_mm_hash,
+            ));
+            parts.push(item.part);
+        }
         let vision_context = VisionPreprocessingContext { token_budget };
 
         let fetched = self.fetch_raw_media(parts, mm_cache).await?;
         // Check hashes before preprocessing, so a mismatched item writes
         // nothing to the processor cache. An item with `mm_hash` carries no
         // uuid, so the tracker keyed it by the `content:` hash of its bytes.
-        for (index, ((_, key), (_, _, expected_mm_hash))) in
-            fetched.images.iter().zip(&expectations).enumerate()
-        {
-            if let Some(expected) = expected_mm_hash
-                && key != expected
+        let keys = [
+            (
+                MmModality::Image,
+                fetched.images.iter().map(|(_, key)| key).collect::<Vec<_>>(),
+            ),
+            (
+                MmModality::Video,
+                fetched.videos.iter().map(|(_, key)| key).collect(),
+            ),
+            (
+                MmModality::Audio,
+                fetched.audios.iter().map(|(_, key)| key).collect(),
+            ),
+        ];
+        for (modality, keys) in keys {
+            for (key, (index, _, _, expected)) in
+                izip!(keys, declared.get(&modality).into_iter().flatten())
             {
-                bail_invalid_preprocessed_multimodal!(
-                    "image placeholder[{index}] mm_hash mismatch: wire declared `{expected}`, worker computed `{key}`"
-                );
+                if let Some(expected) = expected
+                    && key != expected
+                {
+                    bail_invalid_preprocessed_multimodal!(
+                        "{} placeholder[{index}] mm_hash mismatch: wire declared `{expected}`, worker computed `{key}`",
+                        modality.as_str()
+                    );
+                }
             }
         }
 
-        // Every part is an image, so preprocessing yields one image batch.
         let prepared = self.prepare_fetched(fetched, model_dtype, vision_context, mm_cache).await?;
-        let Ok([images]) = <[PreparedMedia; 1]>::try_from(prepared) else {
-            bail_multimodal!("images at placeholders did not preprocess to one image batch");
-        };
-        if images.replacements.len() != expectations.len() {
-            bail_multimodal!(
-                "number of prepared images {} does not match number of image placeholders {}",
-                images.replacements.len(),
-                expectations.len()
-            );
+        let mut features = Vec::new();
+        for media in prepared {
+            let modality = match media.modality {
+                Modality::Image | Modality::ImageEmbeds => MmModality::Image,
+                Modality::Video => MmModality::Video,
+                Modality::Audio => MmModality::Audio,
+            };
+            let declared = declared.remove(&modality).unwrap_or_default();
+            if media.replacements.len() != declared.len() {
+                bail_multimodal!(
+                    "number of prepared {modality:?} items {} does not match number of placeholders {}",
+                    media.replacements.len(),
+                    declared.len()
+                );
+            }
+            let ranges = izip!(&media.replacements, &declared)
+                .map(|(expansion, &(index, offset, length, _))| {
+                    verify_placeholder_tokens(
+                        modality,
+                        index,
+                        offset,
+                        length,
+                        expansion,
+                        media.placeholder.embed_token_id,
+                        prompt_token_ids,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            features.extend(izip!(
+                declared.into_iter().map(|(index, ..)| index),
+                media.into_features(ranges)?
+            ));
         }
-
-        let ranges = images
-            .replacements
-            .iter()
-            .zip(expectations)
-            .enumerate()
-            .map(|(index, (expansion, (offset, length, _)))| {
-                verify_placeholder_tokens(
-                    index,
-                    offset,
-                    length,
-                    expansion,
-                    images.placeholder.embed_token_id,
-                    prompt_token_ids,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        images.into_features(ranges)
+        features.sort_by_key(|(index, _)| *index);
+        Ok(features.into_iter().map(|(_, feature)| feature).collect())
     }
 
     /// Run media fetch, per-modality preprocessing, prompt expansion, and
@@ -1487,21 +1521,21 @@ impl MultimodalModelInfo {
         Ok(processed.features)
     }
 
-    async fn expand_encoded_images(
+    async fn prepare_encoded(
         &self,
         media: Vec<MediaContentPart>,
         prompt_token_ids: &mut Vec<u32>,
         max_model_len: Option<usize>,
-    ) -> Result<Vec<vllm_llm::EncodedImage>> {
+    ) -> Result<Vec<vllm_llm::EncodedMedia>> {
         let request = MmRequest {
             prompt_token_ids: prompt_token_ids.clone(),
             media,
             max_model_len,
             mm_cache: None,
         };
-        let (prompt, images) = self.clone().into_support().prepare_encoded(request).await?;
+        let (prompt, media) = self.clone().into_support().prepare_encoded(request).await?;
         *prompt_token_ids = prompt;
-        Ok(images)
+        Ok(media)
     }
 
     fn validate_mm_limits(&self, media: &[MediaContentPart]) -> Result<()> {
@@ -1568,6 +1602,7 @@ impl MultimodalModelInfo {
 /// the prompt tokens in the span must be exactly what that expansion would
 /// have produced. The range's `is_embed` mask follows from those tokens.
 fn verify_placeholder_tokens(
+    modality: MmModality,
     index: usize,
     offset: usize,
     length: usize,
@@ -1578,7 +1613,8 @@ fn verify_placeholder_tokens(
     let expected = replacement_range(offset, expansion, embed_token_id)?;
     if length != expected.length {
         bail_invalid_preprocessed_multimodal!(
-            "image placeholder[{index}] length {length} does not match expected {}",
+            "{} placeholder[{index}] length {length} does not match expected {}",
+            modality.as_str(),
             expected.length
         );
     }
@@ -1593,7 +1629,8 @@ fn verify_placeholder_tokens(
         .any(|(&actual, &expected)| actual != expected as u32)
     {
         bail_invalid_preprocessed_multimodal!(
-            "image placeholder[{index}] prompt token_ids at [{token_start}..{token_end}) do not match the model's expansion"
+            "{} placeholder[{index}] prompt token_ids at [{token_start}..{token_end}) do not match the model's expansion",
+            modality.as_str()
         );
     }
     Ok(expected)
@@ -4352,7 +4389,7 @@ mod tests {
     #[tokio::test]
     async fn encoded_images_expand_as_the_worker_expands_them() {
         use llm_multimodal::ImageDetail;
-        use vllm_llm::EncodedImage;
+        use vllm_llm::EncodedMedia;
 
         let by_size = specs_by_size();
 
@@ -4404,7 +4441,8 @@ mod tests {
 
                 let uuid = Some("caller-uuid".to_owned());
                 let expected = izip!(&images, features)
-                    .map(|(data, feature)| EncodedImage {
+                    .map(|(data, feature)| EncodedMedia {
+                        modality: MmModality::Image,
                         bytes: data.clone().into(),
                         uuid: uuid.clone(),
                         mm_hash: feature.mm_hash.unwrap(),
@@ -4416,7 +4454,7 @@ mod tests {
                 for detail in [None, Some(ImageDetail::Low), Some(ImageDetail::High)] {
                     let mut tokens = prompt.clone();
                     let encoded = info
-                        .expand_encoded_images(
+                        .prepare_encoded(
                             parts(detail, uuid.clone()),
                             &mut tokens,
                             Some(max_model_len),
@@ -4570,10 +4608,81 @@ mod tests {
         assert_eq!(worker_failures.len(), 2);
     }
 
-    /// Media the frontend cannot send a worker as encoded images is the
-    /// caller's error.
+    /// Images and audio expand as the worker expands them, also where the
+    /// prompt has the images before the audio that came first in the request.
     #[tokio::test]
-    async fn encoded_images_reject_other_media_and_unsent_options() {
+    async fn encoded_images_and_audio_expand_as_the_worker_expands_them() {
+        let image = |data: Vec<u8>| MediaContentPart::ImageData {
+            data,
+            mime_type: None,
+            uuid: None,
+            detail: None,
+        };
+        let audio = |data: Vec<u8>| MediaContentPart::AudioData {
+            data,
+            mime_type: None,
+            uuid: None,
+        };
+        let wav = |samples| audio::tests::wav_i16_mono(16_000, &vec![0; samples]);
+
+        let info = muse_spark_info();
+        let written = info.clone().into_support();
+        let default = MmSupport {
+            processor: Arc::new(ProcessOnly(info)),
+            ..written.clone()
+        };
+        let marker = |modality| written.processor.modalities()[&modality].marker_token_ids.clone();
+        let [image_marker, audio_marker] = [MmModality::Image, MmModality::Audio].map(marker);
+        let prompt = [
+            &[10][..],
+            &image_marker,
+            &image_marker,
+            &[20],
+            &audio_marker,
+            &[30],
+            &audio_marker,
+        ]
+        .concat();
+        let request = || MmRequest {
+            prompt_token_ids: prompt.clone(),
+            media: vec![
+                audio(wav(1_600)),
+                image(solid_png(64, 64)),
+                audio(wav(16_000)),
+                image(solid_png(112, 56)),
+            ],
+            max_model_len: None,
+            mm_cache: None,
+        };
+        let dtype = ModelDtype::Float32;
+        let local = written.prepare(request(), dtype).await.unwrap();
+        assert_eq!(local.features.len(), 4);
+
+        for support in [&written, &default] {
+            let (tokens, encoded) = support.prepare_encoded(request()).await.unwrap();
+            assert_eq!(tokens, local.prompt_token_ids);
+            let placed = encoded.into_iter().map(|item| RawMediaAtPlaceholder {
+                part: match item.modality {
+                    MmModality::Audio => audio(item.bytes.to_vec()),
+                    _ => image(item.bytes.to_vec()),
+                },
+                offset: item.offset,
+                length: item.length,
+                expected_mm_hash: Some(item.mm_hash),
+            });
+            let mut features = Vec::new();
+            support
+                .append_at_placeholders(&mut features, placed.collect(), &tokens, dtype, None, None)
+                .await
+                .unwrap();
+            assert_eq!(features, local.features);
+        }
+    }
+
+    /// An option the frontend cannot send a worker beside the encoded media is
+    /// the caller's error.
+    #[tokio::test]
+    async fn encoded_media_reject_unsent_options() {
         let image = |max_long_side_pixel| MediaContentPart::ImageUrl {
             url: Arc::new(format!(
                 "data:image/png;base64,{}",
@@ -4587,7 +4696,7 @@ mod tests {
             url: Arc::new("https://example.com/a.mp4".to_owned()),
             detail: None,
             uuid: None,
-            fps: None,
+            fps: Some(1.0),
             max_long_side_pixel: None,
         };
         let mut errors = String::new();
@@ -4597,13 +4706,12 @@ mod tests {
         ] {
             let mut tokens = vec![1];
             tokens.extend_from_slice(&info.image.as_ref().unwrap().placeholder.marker_token_ids);
-            let error =
-                info.expand_encoded_images(vec![part], &mut tokens, None).await.unwrap_err();
+            let error = info.prepare_encoded(vec![part], &mut tokens, None).await.unwrap_err();
             assert!(error.kind().is_invalid_request(), "{error:?}");
             errors.push_str(&format!("{error}\n"));
         }
         expect![[r#"
-            unsupported multimodal content: media other than images with a remote worker
+            unsupported multimodal content: video fps with a remote worker
             unsupported multimodal content: max_long_side_pixel with a remote worker
         "#]]
         .assert_eq(&errors);

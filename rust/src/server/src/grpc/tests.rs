@@ -295,21 +295,64 @@ impl ChatRenderer for FakeTextBackend {
     }
 }
 
+#[derive(Clone)]
 struct FakeMultimodalBackend {
+    tokenizer: DynTokenizer,
     model_info: vllm_chat::multimodal::MultimodalModelInfo,
+}
+
+impl FakeMultimodalBackend {
+    fn new(
+        config: serde_json::Value,
+        tokenizer: TestTokenizer,
+        limit_mm_per_prompt: MmLimitPerPrompt,
+    ) -> Self {
+        let tokenizer: DynTokenizer = Arc::new(tokenizer);
+        let config_path = std::env::temp_dir().join(format!(
+            "vllm-grpc-multimodal-config-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&config_path, config.to_string()).expect("write multimodal test config");
+        let model_info = vllm_chat::multimodal::MultimodalModelInfo::from_paths(
+            "multimodal-test".to_string(),
+            config["model_type"].as_str().map(str::to_string),
+            vllm_chat::multimodal::MultimodalConfigFiles {
+                config: Some(&config_path),
+                ..Default::default()
+            },
+            tokenizer.clone(),
+            limit_mm_per_prompt,
+            &std::collections::HashMap::new(),
+            &Default::default(),
+            &crate::builtin_registry().multimodal,
+        )
+        .expect("load multimodal info")
+        .expect("multimodal info is registered");
+        let _ = fs::remove_file(config_path);
+        Self {
+            tokenizer,
+            model_info,
+        }
+    }
+
+    fn qwen2_vl(limit_mm_per_prompt: MmLimitPerPrompt) -> Self {
+        Self::new(
+            serde_json::json!({"model_type": "qwen2_vl", "image_token_id": QWEN_IMAGE_TOKEN_ID}),
+            TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID),
+            limit_mm_per_prompt,
+        )
+    }
 }
 
 impl Default for FakeMultimodalBackend {
     fn default() -> Self {
-        Self {
-            model_info: qwen_multimodal_model_info(Default::default()),
-        }
+        Self::qwen2_vl(Default::default())
     }
 }
 
 impl TextBackend for FakeMultimodalBackend {
     fn tokenizer(&self) -> DynTokenizer {
-        Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID))
+        self.tokenizer.clone()
     }
 
     fn model_id(&self) -> &str {
@@ -386,40 +429,7 @@ fn multimodal_backend() -> Arc<dyn ChatTextBackend> {
 fn multimodal_backend_with_limits(
     limit_mm_per_prompt: MmLimitPerPrompt,
 ) -> Arc<dyn ChatTextBackend> {
-    Arc::new(FakeMultimodalBackend {
-        model_info: qwen_multimodal_model_info(limit_mm_per_prompt),
-    })
-}
-
-fn qwen_multimodal_model_info(
-    limit_mm_per_prompt: MmLimitPerPrompt,
-) -> vllm_chat::multimodal::MultimodalModelInfo {
-    let config_path = std::env::temp_dir().join(format!(
-        "vllm-grpc-qwen-config-{}.json",
-        uuid::Uuid::new_v4()
-    ));
-    fs::write(
-        &config_path,
-        r#"{"model_type":"qwen2_vl","image_token_id":151655}"#,
-    )
-    .expect("write qwen test config");
-    let model_info = vllm_chat::multimodal::MultimodalModelInfo::from_paths(
-        "qwen2-vl-test".to_string(),
-        Some("qwen2_vl".to_string()),
-        vllm_chat::multimodal::MultimodalConfigFiles {
-            config: Some(&config_path),
-            ..Default::default()
-        },
-        Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID)),
-        limit_mm_per_prompt,
-        &std::collections::HashMap::new(),
-        &Default::default(),
-        &crate::builtin_registry().multimodal,
-    )
-    .expect("load multimodal info")
-    .expect("qwen multimodal info is registered");
-    let _ = fs::remove_file(config_path);
-    model_info
+    Arc::new(FakeMultimodalBackend::qwen2_vl(limit_mm_per_prompt))
 }
 
 /// Build the gRPC service + mock engine that serves a single request with the
@@ -1822,7 +1832,7 @@ async fn raw_image_at_placeholder_rejects_mismatched_hash_span_and_tokens() {
         ),
         ("prompt token_ids", wrong_tokens, vec![valid_item.clone()]),
         (
-            "only supported for image media",
+            "`video` input is not supported by this model",
             valid_tokens.clone(),
             vec![video],
         ),

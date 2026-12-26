@@ -76,7 +76,7 @@ impl GrpcLlm {
     pub fn new(channel: Channel, max_model_len: NonZeroU32) -> Self {
         let info = LlmInfo {
             max_model_len: max_model_len.get(),
-            mm_input_format: MmInputFormat::Images,
+            mm_input_format: MmInputFormat::Encoded,
             supports_lora: false,
             allow_missing_mm_embeddings: false,
             is_kv_consumer: false,
