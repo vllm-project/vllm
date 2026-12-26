@@ -104,9 +104,13 @@ class OffloadingConnectorWorker:
         self._report_ready = self.spec.async_init
         self._load_submit_thread: threading.Thread | None = None
         self._load_submit_error: BaseException | None = None
-        self._load_submit_lock = threading.Lock()
-        self._worker_lock = threading.Lock()
-        self._store_lock = threading.Lock()
+        # Job maps and completion metadata shared with the submit thread.
+        self._connector_state_lock = threading.Lock()
+        # Load-direction calls into the offloading worker, including submit_load.
+        self._load_worker_lock = threading.Lock()
+        # Store-direction calls into the offloading worker, including submit_store.
+        # A call that touches both directions takes the load lock first.
+        self._store_worker_lock = threading.Lock()
         self._load_submit_ready = threading.Event()
         self._load_submit_queue: queue.SimpleQueue[
             OffloadingConnectorMetadata | None
@@ -263,12 +267,12 @@ class OffloadingConnectorWorker:
             # Loads may still be reading chunks that stores reuse after a reset.
             flushed_loads = jobs_to_flush & self._load_jobs.keys()
             if flushed_loads:
-                with self._worker_lock, self._store_lock:
+                with self._load_worker_lock, self._store_worker_lock:
                     self.worker.make_compute_wait(flushed_loads)
             for job in flushed:
                 self._submit_store(job)
             if remaining := jobs_to_flush - flushed_loads:
-                with self._worker_lock, self._store_lock:
+                with self._load_worker_lock, self._store_worker_lock:
                     self.worker.make_compute_wait(remaining)
 
             for job in unflushed_deferred:
@@ -280,10 +284,10 @@ class OffloadingConnectorWorker:
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
         device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
-        with self._store_lock:
+        with self._store_worker_lock:
             submitted = self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec)
         if not submitted:
-            with self._load_submit_lock:
+            with self._connector_state_lock:
                 self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
     def submit_deferred_stores(self) -> None:
@@ -338,7 +342,7 @@ class OffloadingConnectorWorker:
             except BaseException as error:
                 self._load_submit_error = error
             finally:
-                with self._load_submit_lock:
+                with self._connector_state_lock:
                     self._load_submit_pending -= 1
                     if self._load_submit_pending == 0:
                         self._load_submit_idle.set()
@@ -363,7 +367,7 @@ class OffloadingConnectorWorker:
             self._submit_loads(metadata)
             return
         self._ensure_load_submit_thread()
-        with self._load_submit_lock:
+        with self._connector_state_lock:
             self._load_submit_pending += 1
             self._load_submit_idle.clear()
         self._load_submit_queue.put(metadata)
@@ -379,11 +383,11 @@ class OffloadingConnectorWorker:
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             load = _LoadJob(None if entry.sync else entry.req_id, entry.dst_spec)
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
-            with self._load_submit_lock:
+            with self._connector_state_lock:
                 self._load_jobs[job_id] = load
             if entry.sync:
                 sync_job_ids.add(job_id)
-            with self._worker_lock:
+            with self._load_worker_lock:
                 success = self.worker.submit_load(
                     job_id,
                     entry.src_spec,
@@ -392,20 +396,20 @@ class OffloadingConnectorWorker:
                 )
             if success:
                 continue
-            with self._load_submit_lock:
+            with self._connector_state_lock:
                 self._load_jobs.pop(job_id, None)
                 self._connector_worker_meta.mark_completed(job_id, success=False)
                 req_id = self._finish_failed_load(job_id, load)
                 self._rejected_loads[req_id] = load
         if sync_job_ids:
-            with self._worker_lock, self._store_lock:
+            with self._load_worker_lock, self._store_worker_lock:
                 self.worker.wait(sync_job_ids)
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():
             if not self._is_store_writer:
                 # Gate before queueing: no _unsubmitted_store_jobs entry.
-                with self._load_submit_lock:
+                with self._connector_state_lock:
                     self._connector_worker_meta.mark_completed(job_id)
                 continue
             # NOTE(orozery): ON_COMPUTE stores are deferred to the beginning of
@@ -429,7 +433,7 @@ class OffloadingConnectorWorker:
         """
         assert self.worker is not None
         self._raise_load_submit_error()
-        with self._load_submit_lock:
+        with self._connector_state_lock:
             finished_recving: set[str] = set()
             for req_id, load in self._rejected_loads.items():
                 # take_failed_recving() may already have drained this rejection.
@@ -441,19 +445,19 @@ class OffloadingConnectorWorker:
                     self._failed_recving.add(req_id)
                 finished_recving.add(req_id)
             self._rejected_loads.clear()
-        if not self._worker_lock.acquire(blocking=False):
+        if not self._load_worker_lock.acquire(blocking=False):
             return set(), finished_recving
-        if not self._store_lock.acquire(blocking=False):
-            self._worker_lock.release()
+        if not self._store_worker_lock.acquire(blocking=False):
+            self._load_worker_lock.release()
             return set(), finished_recving
         try:
             transfer_results = self.worker.get_finished()
         finally:
-            self._store_lock.release()
-            self._worker_lock.release()
+            self._store_worker_lock.release()
+            self._load_worker_lock.release()
         for transfer_result in transfer_results:
             job_id = transfer_result.job_id
-            with self._load_submit_lock:
+            with self._connector_state_lock:
                 is_load = job_id in self._load_jobs
                 if transfer_result.fatal and is_load:
                     # The copy may still write the load's destination blocks.
@@ -499,20 +503,20 @@ class OffloadingConnectorWorker:
 
     def take_failed_recving(self) -> set[ReqId]:
         """Drain the requests whose load failed since the last call."""
-        with self._load_submit_lock:
+        with self._connector_state_lock:
             failed_recving, self._failed_recving = self._failed_recving, set()
         return failed_recving
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Drain the destination blocks that failed to load."""
-        with self._load_submit_lock:
+        with self._connector_state_lock:
             block_ids, self._load_error_block_ids = self._load_error_block_ids, set()
         return block_ids
 
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
         """Return job completions, and readiness under async_init, since the
         last call."""
-        with self._load_submit_lock:
+        with self._connector_state_lock:
             if (
                 self._report_ready
                 and self.worker is not None
