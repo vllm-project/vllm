@@ -54,6 +54,14 @@ class ECConnectorRole(enum.Enum):
     WORKER = 1
 
 
+class ECLookupResult(enum.Enum):
+    """Availability of an encoder embedding after a GPU cache miss."""
+
+    MISS = enum.auto()
+    HIT = enum.auto()
+    HIT_PENDING = enum.auto()
+
+
 class ECConnectorMetadata(ABC):  # noqa: B024
     """Abstract Metadata used to communicate between the
     Scheduler ECConnector and Worker ECConnector.
@@ -303,6 +311,20 @@ class ECConnectorBase(ABC):
 
         """
         pass
+
+    def lookup_cache_item(self, identifier: str) -> ECLookupResult:
+        """Tell the scheduler how to handle a GPU encoder cache miss.
+
+        - `HIT` means the connector can load the embedding.
+        - `MISS` allows local encoding if the input data is available.
+        - `HIT_PENDING` means the embedding exists but is not yet readable.
+          Schedule only the tokens before this input and retry on a later step.
+
+        Connectors that only report hits and misses can use `has_cache_item`.
+        """
+        if self.has_cache_item(identifier):
+            return ECLookupResult.HIT
+        return ECLookupResult.MISS
 
     def get_cache_publication_rows(
         self, request: "Request", input_id: int

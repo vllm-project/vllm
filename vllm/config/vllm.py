@@ -1461,6 +1461,14 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
+        if (
+            self.aux_output_config.intermediate_hidden_state_layers
+            and self.parallel_config.pipeline_parallel_size > 1
+        ):
+            raise ValueError(
+                "Nonnegative hidden_state_layer_ids are incompatible with "
+                "pipeline parallelism (PP > 1)."
+            )
         # DCP shards only the KV cache: every DCP rank routes the full batch, and
         # rows are keyed by logical token position and DCP-scaled block hashes.
         # PCP shards the tokens themselves, which capture cannot restore.
@@ -2105,22 +2113,11 @@ class VllmConfig:
         if self.model_config is not None and self.model_config.enforce_eager:
             self.compilation_config.mode = CompilationMode.NONE
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            if self.parallel_config.enable_fault_tolerance:
-                # Keep JIT warmup: in-inference Triton compilation latency
-                # spikes can delay peer-fault detection past its deadline.
-                logger.warning_once(
-                    "Enforce eager set, disabling torch.compile and CUDAGraphs. "
-                    "This is equivalent to setting -cc.mode=none "
-                    "-cc.cudagraph_mode=none"
-                )
-            else:
-                logger.warning_once(
-                    "Enforce eager set, disabling torch.compile, CUDAGraphs, and "
-                    "JIT kernel warmup. This is equivalent to setting "
-                    "-cc.mode=none -cc.cudagraph_mode=none and "
-                    "--kernel_config.enable_jit_warmup=False"
-                )
-                self.kernel_config.enable_jit_warmup = False
+            logger.warning_once(
+                "Enforce eager set, disabling torch.compile and CUDAGraphs. "
+                "This is equivalent to setting -cc.mode=none "
+                "-cc.cudagraph_mode=none"
+            )
 
         if os.environ.get("TORCH_COMPILE_DISABLE") == "1":
             logger.warning_once(

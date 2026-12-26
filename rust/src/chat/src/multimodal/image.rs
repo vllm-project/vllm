@@ -116,14 +116,14 @@ impl MultimodalModelInfo {
         preprocessing_context: VisionPreprocessingContext,
     ) -> Result<PreprocessedEncoderInputs> {
         let processor = Arc::clone(&support.processor);
-        let images = image_frames
-            .iter()
-            .map(|frame| frame.image().cloned())
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let image_frames = image_frames.to_vec();
 
         // TODO: is it still necessary given that we've already in a dedicated runtime?
         tokio::task::spawn_blocking(move || {
-            let images = images.iter().collect::<Vec<_>>();
+            let images = image_frames
+                .iter()
+                .map(|frame| frame.image())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(processor.preprocess_with_context(&images, &preprocessing_context)?)
         })
         .await

@@ -25,6 +25,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import (
     ECCPUScheduler,
 )
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
+    bypasses_encoder,
     get_encoder_output_width,
 )
 from vllm.distributed.ec_transfer.ec_connector.tiering.config import (
@@ -57,7 +58,6 @@ class ECTieringScheduler(ECCPUScheduler):
     def __init__(self, vllm_config: VllmConfig) -> None:
         self._tiering_manager: ECTieringManager | None = None
         self._filesystem: ECFileSystemTierManager | None = None
-        self._collect_stats = True
         tiering_config = ECTieringConfig.from_vllm_config(vllm_config)
         fs_config = tiering_config.filesystem_tier
         # Filesystem prefetch already pins CPU entries on behalf of waiting
@@ -92,9 +92,6 @@ class ECTieringScheduler(ECCPUScheduler):
             super().shutdown()
             raise
 
-    def set_collect_stats(self, collect_stats: bool) -> None:
-        self._collect_stats = collect_stats
-
     def get_ec_connector_stats(self) -> ECCPUConnectorStats | None:
         if self._filesystem is not None and self._collect_stats:
             snapshot, failures = self._filesystem.take_io_metrics()
@@ -111,7 +108,7 @@ class ECTieringScheduler(ECCPUScheduler):
         if self._tiering_manager is None or not self._is_consumer:
             return
         for feature in request.mm_features:
-            if feature.modality == "prompt_embeds":
+            if bypasses_encoder(self._vllm_config, feature.modality):
                 continue
             # A GPU hit at arrival can be evicted before admission.
             num_tokens = feature.mm_position.get_num_embeds()
@@ -231,7 +228,7 @@ class ECTieringScheduler(ECCPUScheduler):
         }
         all_ready = True
         for feature in request.mm_features:
-            if feature.modality == "prompt_embeds":
+            if bypasses_encoder(self._vllm_config, feature.modality):
                 continue
             position = feature.mm_position
             if position.offset + position.length <= num_computed_tokens:

@@ -67,6 +67,8 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
     """Non-gated experts with the tanh-clamped squared ReLU. The kernel owns the
     activation and the top-k reduction."""
 
+    kept_constants = ("clamped_relu2_limit", "alpha")
+
     def __init__(
         self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig
     ) -> None:
@@ -75,8 +77,16 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
         self._aux_stream: torch.cuda.Stream | None = None
         self._use_unfused_finalize = False
         self._tactics: dict[int, tuple] | None = None
-        self.clamped_relu2_limit: torch.Tensor | None = None
-        self.alpha: torch.Tensor | None = None
+        limit = moe_config.activation_clamped_relu2_limit
+        assert limit is not None and limit > 0, (
+            "CuTe MXFP4 experts need a positive ClampedRelu2 limit"
+        )
+        self.clamped_relu2_limit = torch.tensor(
+            [limit], dtype=torch.float32, device=moe_config.device
+        )
+        self.alpha = torch.ones(
+            moe_config.num_local_experts, dtype=torch.float32, device=moe_config.device
+        )
 
     @staticmethod
     def prepare_mxfp4_weights(
@@ -118,10 +128,6 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
                 "CuTe MXFP4 experts require linear expert placement, "
                 f"got {layer.expert_placement_strategy!r}"
             )
-        limit = self.moe_config.activation_clamped_relu2_limit
-        assert limit is not None and limit > 0, (
-            "CuTe MXFP4 experts need a positive ClampedRelu2 limit"
-        )
         weight = layer.w13_weight
         assert isinstance(weight, torch.Tensor), (
             "CuTe MXFP4 experts require packed weights"
@@ -130,14 +136,6 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
         assert isinstance(down_weight, torch.Tensor), (
             "CuTe MXFP4 experts require packed GEMM2 weights, "
             f"got {type(down_weight).__name__}"
-        )
-        self.clamped_relu2_limit = torch.tensor(
-            [limit], dtype=torch.float32, device=weight.device
-        )
-        self.alpha = torch.ones(
-            self.moe_config.num_local_experts,
-            dtype=torch.float32,
-            device=weight.device,
         )
         self._run_moe = resolve_obj_by_qualname(
             "flashinfer.fused_moe.cute_dsl_fused_moe"
@@ -346,7 +344,7 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
             "CuTe MXFP4 experts got an empty batch; "
             "the modular kernel should return early for M == 0"
         )
-        assert self._run_moe is not None and self.alpha is not None, (
+        assert self._run_moe is not None, (
             "CuTe MXFP4 experts must be initialized before graph capture"
         )
         assert activation == MoEActivation.CLAMPED_RELU2_NO_MUL, (
