@@ -532,18 +532,21 @@ class KVCacheManager:
     ) -> tuple[KVCacheBlocks, int, int, bool]:
         """Local prefix-cache lookup for a request scheduled with a KV connector.
 
-        Hybrid (Mamba + full-attention) models can have per-group prefix hits
-        diverge under block pressure: the full-attention tail may be evicted
-        while a deeper Mamba state survives, or vice versa. Report the
-        full-attention hit as the local prefix only when all attention groups
-        agree. The connector transfers the remaining suffix, and Mamba state
-        is transferred unconditionally by
-        nixl's `_apply_prefix_caching` - and flag when that hit ran deeper
-        than a lagging group. Such a hit only has a valid Mamba state at its
-        boundary if the connector supplies it, so the caller must fall back to
-        `get_computed_blocks` to reconcile when no external tokens are found.
+        Hybrid (Mamba or sliding-window + full-attention) models can have
+        per-group prefix hits diverge: under block pressure or after a P/D
+        transfer that only sent the trailing sliding window of an earlier turn
+        (e.g. DeepSeek-V4 C4 compressor state, #73007), full-attention groups
+        may hold a deeper prefix than a lagging Mamba or sliding-window group.
+        Report the full-attention hit as the local prefix — the connector
+        transfers the uncached full-attention suffix along with the trailing
+        recurrent state / sliding-window blocks for the new prompt end — and
+        flag when that hit ran deeper than a lagging group. Such a hit only
+        has valid state at its boundary if the connector supplies external
+        tokens, so the caller must fall back to `get_computed_blocks` to
+        reconcile when no external tokens are found.
 
-        Non-hybrid models and divergent attention hits use the reconciled lookup.
+        Use the shortest full-attention hit. Reconcile if a non-FA group hits
+        deeper or a group the connector cannot restore falls short.
 
         Returns:
             The `get_computed_blocks` triple (blocks, number of local computed
@@ -552,9 +555,9 @@ class KVCacheManager:
         """
         coordinator = self.coordinator
         if not (
-            self.kv_cache_config.has_mamba_layers
-            and isinstance(coordinator, HybridKVCacheCoordinator)
-            and coordinator.full_attention_group_id is not None
+            isinstance(coordinator, HybridKVCacheCoordinator)
+            and coordinator.full_attention_group_ids
+            and coordinator.restorable_hybrid_group_ids
         ):
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
@@ -562,26 +565,45 @@ class KVCacheManager:
             return self.empty_kv_cache_blocks, 0, 0, False
 
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        fa_group_id = coordinator.full_attention_group_id
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
-        if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits) or any(
-            hit < per_group_hits[fa_group_id]
-            for hit, group in zip(
-                per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
-            )
-            if group.prefix_cacheable
-            and not issubclass(group.manager_cls, MambaManager)
+        fa_group_ids = coordinator.full_attention_group_ids
+        num_local = min(per_group_hits[gid] for gid in fa_group_ids)
+
+        non_fa_group_ids = (
+            *coordinator.restorable_hybrid_group_ids,
+            *coordinator.non_restorable_group_ids,
+        )
+        if any(per_group_hits[gid] > num_local for gid in non_fa_group_ids) or any(
+            per_group_hits[gid] < num_local
+            for gid in coordinator.non_restorable_group_ids
         ):
-            # Attention KV must cover the local boundary; only a shorter Mamba
-            # state can be supplied by the connector.
+            # Either a non-FA group hit deeper than full attention (FA tail
+            # blocks were evicted) or a non-restorable group lagged behind FA;
+            # fall back to the reconciled boundary every group agrees on.
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        num_local = per_group_hits[fa_group_id]
-        blocks = self.create_kv_cache_blocks(computed)
+        if any(per_group_hits[gid] > num_local for gid in fa_group_ids):
+            coordinator.truncate_full_attention_blocks(
+                request.block_hashes, computed, num_local
+            )
+
+        # Drop stale local blocks from lagging sliding-window groups so
+        # external allocation populates the full trailing window cleanly
+        # without null gaps. If no external tokens arrive, `hit_diverged`
+        # triggers a reconciled fallback via `get_computed_blocks`.
+        computed_groups: list[list[KVCacheBlock]] = list(computed)
+        hit_diverged = False
+        for gid in coordinator.restorable_hybrid_group_ids:
+            if per_group_hits[gid] < num_local:
+                hit_diverged = True
+                if gid in coordinator.sliding_window_group_ids:
+                    computed_groups[gid] = []
+
+        blocks = self.create_kv_cache_blocks(tuple(computed_groups))
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
-        return blocks, num_local, 0, min(per_group_hits) < num_local
+        return blocks, num_local, 0, hit_diverged
 
     def allocate_slots(
         self,
