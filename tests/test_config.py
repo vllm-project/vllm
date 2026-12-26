@@ -880,6 +880,33 @@ def test_connector_names():
         "NixlConnector",
         "OffloadingConnector",
     ]
+    nested_multi_connector_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "MultiConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "connectors": [
+                            {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+                            {
+                                "kv_connector": "OffloadingConnector",
+                                "kv_role": "kv_both",
+                            },
+                        ]
+                    },
+                }
+            ]
+        },
+    )
+    assert nested_multi_connector_config.connector_names() == [
+        "NixlConnector",
+        "OffloadingConnector",
+    ]
+    assert nested_multi_connector_config.has_connector("NixlConnector")
+    assert nested_multi_connector_config.has_connector("OffloadingConnector")
 
 
 @pytest.mark.parametrize("explicit_interleave", [None, 1, 8, 3, 32])

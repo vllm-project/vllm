@@ -18,20 +18,9 @@ def hisparse_host_pool_gib(
 ) -> float | None:
     if kv_transfer_config is None:
         return None
-    if kv_transfer_config.kv_connector == "MultiConnector":
-        connectors = kv_transfer_config.kv_connector_extra_config.get("connectors", [])
-    else:
-        connectors = [
-            {
-                "kv_connector": kv_transfer_config.kv_connector,
-                "kv_connector_extra_config": (
-                    kv_transfer_config.kv_connector_extra_config
-                ),
-            }
-        ]
     entries = [
         connector.get("kv_connector_extra_config", {})
-        for connector in connectors
+        for connector in kv_transfer_config._leaf_connectors()
         if connector.get("kv_connector") == "HiSparseConnector"
     ]
     if len(entries) > 1:
@@ -165,16 +154,9 @@ class KVTransferConfig:
         return any(role in get_args(KVConsumer) for role in self._connector_roles())
 
     def _connector_roles(self) -> list[str | None]:
-        """The kv_role of each connector. MultiConnector does not pass its own
-        kv_role to its connectors, so only theirs count."""
-        if self.kv_connector is None:
-            return []
-        if self.kv_connector == "MultiConnector":
-            return [
-                child.get("kv_role")
-                for child in self.kv_connector_extra_config.get("connectors", [])
-            ]
-        return [self.kv_role]
+        """The kv_role of each leaf connector. MultiConnector does not pass its
+        own kv_role to its connectors, so only theirs count."""
+        return [child.get("kv_role") for child in self._leaf_connectors()]
 
     def get_from_extra_config(self, key, default) -> Any:
         return self.kv_connector_extra_config.get(key, default)
@@ -182,25 +164,53 @@ class KVTransferConfig:
     def uses_custom_mem_pool(self) -> bool:
         """Whether a connector allocates the KV cache from its own memory pool
         (custom_mem_pool), directly or in MultiConnector."""
-        configs = [self.kv_connector_extra_config]
-        if self.kv_connector == "MultiConnector":
-            configs += [
-                child.get("kv_connector_extra_config", {})
-                for child in self.kv_connector_extra_config.get("connectors", [])
-            ]
-        return any(config.get("custom_mem_pool") for config in configs)
+        extras = [self.kv_connector_extra_config]
+        extras += [
+            child.get("kv_connector_extra_config") or {}
+            for child in self._iter_connector_dicts()
+        ]
+        return any(config.get("custom_mem_pool") for config in extras)
 
-    def _connector_children(self) -> list[dict[str, Any]]:
-        if self.kv_connector == "MultiConnector":
-            return self.kv_connector_extra_config.get("connectors", [])
-        return [{"kv_connector": self.kv_connector}]
+    def _iter_connector_dicts(self) -> list[dict[str, Any]]:
+        """Every nested connector dict under a MultiConnector, wrappers included."""
+        if self.kv_connector != "MultiConnector":
+            return []
+        found: list[dict[str, Any]] = []
+
+        def walk(children: list[dict[str, Any]]) -> None:
+            for child in children:
+                found.append(child)
+                if child.get("kv_connector") == "MultiConnector":
+                    extra = child.get("kv_connector_extra_config") or {}
+                    walk(extra.get("connectors", []))
+
+        walk(self.kv_connector_extra_config.get("connectors", []))
+        return found
+
+    def _leaf_connectors(self) -> list[dict[str, Any]]:
+        """Configured connectors with nested MultiConnectors expanded to leaves."""
+        if self.kv_connector is None:
+            return []
+        if self.kv_connector != "MultiConnector":
+            return [
+                {
+                    "kv_connector": self.kv_connector,
+                    "kv_role": self.kv_role,
+                    "kv_connector_extra_config": self.kv_connector_extra_config,
+                }
+            ]
+        return [
+            child
+            for child in self._iter_connector_dicts()
+            if child.get("kv_connector") != "MultiConnector"
+        ]
 
     def connector_names(self) -> list[str]:
         """The `kv_connector` of each configured connector, with a
         MultiConnector's children in its place."""
         return [
             name
-            for child in self._connector_children()
+            for child in self._leaf_connectors()
             if (name := child.get("kv_connector")) is not None
         ]
 
@@ -228,9 +238,4 @@ class KVTransferConfig:
         connector_names = (
             nixl_pull_names if connector_name in nixl_pull_names else (connector_name,)
         )
-        if self.kv_connector in connector_names:
-            return True
-        return self.kv_connector == "MultiConnector" and any(
-            child.get("kv_connector") in connector_names
-            for child in self.kv_connector_extra_config.get("connectors", [])
-        )
+        return any(name in connector_names for name in self.connector_names())

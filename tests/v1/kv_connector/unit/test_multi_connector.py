@@ -6,7 +6,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 import torch
@@ -22,7 +22,7 @@ from tests.v1.kv_connector.unit.utils import (
     set_mtp_config,
 )
 from vllm import LLM, SamplingParams
-from vllm.config import KVTransferConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -2591,6 +2591,84 @@ def test_multi_connector_role_follows_children(
     assert config.is_kv_producer is producer
 
 
+def _nested_multi_connector_config(
+    leaf_role: str, wrapper_role: str = "kv_producer"
+) -> KVTransferConfig:
+    return KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=wrapper_role,
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "MultiConnector",
+                    "kv_role": wrapper_role,
+                    "kv_connector_extra_config": {
+                        "connectors": [
+                            {
+                                "kv_connector": "ExampleConnector",
+                                "kv_role": leaf_role,
+                            }
+                        ]
+                    },
+                }
+            ]
+        },
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("leaf_role", "wrapper_role", "consumer", "producer"),
+    [
+        ("kv_consumer", "kv_producer", True, False),
+        ("kv_producer", "kv_consumer", False, True),
+        ("kv_both", "kv_producer", True, True),
+    ],
+    ids=["nested-consumer", "nested-producer", "nested-both"],
+)
+def test_nested_multi_connector_role_follows_leaf_children(
+    leaf_role, wrapper_role, consumer, producer
+):
+    """Nested MultiConnector wrappers keep their own kv_role, but only leaf
+    connector roles decide whether the composite loads or saves KV."""
+    config = _nested_multi_connector_config(leaf_role, wrapper_role)
+    assert config.is_kv_consumer is consumer
+    assert config.is_kv_producer is producer
+
+
+@pytest.mark.cpu_test
+def test_mixed_multi_connector_roles_include_nested_and_bidirectional_children():
+    """A mixed composite is a consumer if any leaf loads KV, including a
+    nested consumer, and a producer if any leaf saves KV."""
+    config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "NixlConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {"bidirectional_kv_xfer": True},
+                },
+                {
+                    "kv_connector": "MultiConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {
+                        "connectors": [
+                            {
+                                "kv_connector": "ExampleConnector",
+                                "kv_role": "kv_consumer",
+                            }
+                        ]
+                    },
+                },
+            ]
+        },
+    )
+    assert config.is_kv_consumer is True
+    assert config.is_kv_producer is True
+
+
 @pytest.mark.parametrize("multi", [False, True])
 @pytest.mark.parametrize(
     ("kv_role", "bidirectional", "expected"),
@@ -2620,6 +2698,48 @@ def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, expected):
     )
     assert scheduler.connector is not None
     assert scheduler.connector.has_unordered_loads is expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("bidirectional", [False, True])
+def test_multi_connector_bidirectional_producer_receive_capability(
+    nested, bidirectional
+):
+    """A producer-only NIXL child with bidirectional_kv_xfer receives KV into
+    local blocks. The MultiConnector wrapper, including a nested wrapper, must
+    report unordered loads so deferred block release can engage. The wrapper
+    stays a producer: bidirectional transfer does not change kv_role."""
+    child: dict[str, Any] = {
+        "kv_connector": "NixlConnector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {"bidirectional_kv_xfer": bidirectional},
+    }
+    if nested:
+        child = {
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_producer",
+            "kv_connector_extra_config": {"connectors": [child]},
+        }
+    vllm_config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"connectors": [child]},
+    )
+    assert vllm_config.kv_transfer_config is not None
+    assert vllm_config.kv_transfer_config.is_kv_consumer is False
+    assert vllm_config.kv_transfer_config.is_kv_producer is True
+
+    with patch.object(
+        VllmConfig,
+        "max_concurrent_batches",
+        new_callable=PropertyMock,
+        return_value=2,
+    ):
+        scheduler = create_scheduler(vllm_config)
+    assert scheduler.connector is not None
+    assert scheduler.connector.has_unordered_loads is bidirectional
+    assert scheduler.defer_block_free is bidirectional
 
 
 @pytest.mark.skipif(
