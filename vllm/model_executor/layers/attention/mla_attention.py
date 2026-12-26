@@ -514,7 +514,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         prefill_backend_cls: type[MLAPrefillBackend] | None = None,
         kv_sharing_target_layer_name: str | None = None,
         writes_shared_kv_cache: bool = False,
-        q_proj: nn.Module | None = None,
         **extra_impl_args,
     ):
         super().__init__()
@@ -664,13 +663,17 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             **extra_impl_args,
         )
         self.impl = impl  # type: ignore[assignment]
-        self.dcp_q_replicate = (
-            impl.dcp_world_size > 1
-            and isinstance(q_proj, ColumnParallelLinear)
-            and q_proj.tp_size < kv_b_proj.tp_size
+        parallel_config = get_current_vllm_config().parallel_config
+        q_tp_size = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
+        self.dcp_q_replicate = q_tp_size < parallel_config.tensor_parallel_size
+        # ShardQ (see vllm.v1.attention.ops.shardq). An impl that supports it may
+        # still skip it, e.g. when its kernels gain nothing from more heads.
+        self.use_shardq = (
+            shardq_eligible
+            and impl.supports_shardq
+            and get_pcp_group(ParallelGroup.ATTENTION).world_size > 1
+            and impl.use_shardq
         )
-        # ShardQ (see vllm.v1.attention.ops.shardq), if the impl supports it.
-        self.use_shardq = shardq_eligible and impl.use_shardq
         impl.use_shardq = self.use_shardq
         # Indexer cache bytes per token, for DCP ShardQ (0: no indexer).
         self.shardq_index_entry_bytes = 0

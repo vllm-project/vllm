@@ -154,7 +154,7 @@ model
 
 Each group inherits the settings it shares with its parent. An explicit size on the child takes precedence. For example, the indexer inherits attention's KV cache sharding unless you set `-dcp.indexer`. Draft models use their own settings.
 
-Support for group overrides depends on the model and attention backend.
+Support for group overrides depends on the model and attention backend. Startup fails if no layer uses an override.
 
 | Example | Effect |
 | ------- | ------ |

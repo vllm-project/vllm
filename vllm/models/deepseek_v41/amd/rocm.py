@@ -17,6 +17,7 @@ from vllm.config import (
 )
 from vllm.config.cache import CacheDType
 from vllm.distributed import (
+    get_pcp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
@@ -111,7 +112,7 @@ def _indexer_shardq_enabled(vllm_config: VllmConfig) -> bool:
     parallel = vllm_config.parallel_config
     cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
     return (
-        parallel.for_group(ParallelGroup.ATTENTION).prefill_context_parallel_size > 1
+        get_pcp_group(ParallelGroup.ATTENTION).world_size > 1
         and parallel.decode_context_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
         and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL

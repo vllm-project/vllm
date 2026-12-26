@@ -10,9 +10,8 @@ from vllm import ir
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, CUDAGraphMode, ParallelGroup, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
@@ -54,8 +53,6 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
-
-logger = init_logger(__name__)
 
 
 class DeepseekV32Indexer(nn.Module):
@@ -151,11 +148,8 @@ def _use_sp_shardq(config: VllmConfig) -> bool:
         or config.attention_config.hisparse_config is not None
         or config.lora_config is not None
     ):
-        logger.warning_once(
-            "Ignoring -pcp.q_proj. It requires CUDA, PP=1 and no HiSparse or LoRA."
-        )
-        return False
-    return True
+        raise ValueError("pcp.q_proj requires CUDA, PP=1 and no HiSparse or LoRA.")
+    return get_pcp_group(ParallelGroup.Q_PROJ).world_size > 1
 
 
 class _ReplicatedQProjection(ColumnParallelLinear):
@@ -315,10 +309,9 @@ class DeepseekV32Attention(MLAAttention):
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
         self.q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
-        # The ROCm forward projects only this TP rank's heads.
-        q_group = get_tp_group(
-            ParallelGroup.Q_PROJ if current_platform.is_cuda() else None
-        )
+        if self.dcp_q_replicate and not current_platform.is_cuda():
+            raise ValueError("-tp.q_proj requires CUDA for this model.")
+        q_group = get_tp_group(ParallelGroup.Q_PROJ)
         q_proj = _ReplicatedQProjection if self.use_sp_shardq else ColumnParallelLinear
         self.q_b_proj = q_proj(
             q_lora_rank,
@@ -329,9 +322,6 @@ class DeepseekV32Attention(MLAAttention):
             disable_tp=self.use_sp_shardq,
             tp_rank=q_group.rank_in_group,
             tp_size=q_group.world_size,
-        )
-        self.dcp_q_replicate = (
-            self.impl.dcp_world_size > 1 and self.q_b_proj.tp_size < tp_size
         )
         self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=config.rms_norm_eps)
 
