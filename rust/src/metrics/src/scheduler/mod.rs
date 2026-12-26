@@ -19,6 +19,7 @@ use prometheus_client::registry::Registry;
 use crate::buckets::BucketConfig;
 
 mod cudagraph;
+mod ec_connector;
 mod engine_state;
 mod kv_cache_residency;
 mod kv_connector;
@@ -31,6 +32,8 @@ mod state;
 pub use cudagraph::{
     CudagraphHandles, CudagraphLabels, CudagraphMetrics, CudagraphRuntimeMode, CudagraphStats,
 };
+use ec_connector::EcConnectorMetrics;
+pub use ec_connector::{EcConnectorHandles, EcConnectorStats, EcCpuSample, EcCpuStats};
 pub use engine_state::{
     EngineSleepStateHandles, EngineSleepStateLabels, EngineStateMetrics, LoraAdapterNames,
     LoraInfoExporter, LoraInfoLabels, SLEEP_STATES,
@@ -67,6 +70,8 @@ pub struct SchedulerSeriesConfig<'a> {
     /// The configured KV connectors, by `kv_connector` name, with a
     /// `MultiConnector`'s children in its place.
     pub kv_connectors: &'a [String],
+    /// The configured encoder cache connector, by `ec_connector` name.
+    pub ec_connector: Option<&'a str>,
     /// Whether `--kv-cache-metrics` enables the KV-cache residency metrics.
     pub kv_cache_metrics: bool,
 }
@@ -87,6 +92,7 @@ pub struct SchedulerMetrics {
     pub cudagraph: CudagraphMetrics,
     pub kv_cache_residency: KvCacheResidencyMetrics,
     kv_connector: KvConnectorMetrics,
+    ec_connector: EcConnectorMetrics,
 
     /// Non-Prometheus interval accumulators for periodic text-log helpers.
     pub log_stats: Family<EngineLabels, SchedulerLogStatsAccumulator>,
@@ -108,6 +114,7 @@ impl SchedulerMetrics {
             cudagraph: CudagraphMetrics::register(registry, buckets),
             kv_cache_residency: KvCacheResidencyMetrics::register(registry, buckets),
             kv_connector: KvConnectorMetrics::register(registry, buckets),
+            ec_connector: EcConnectorMetrics::register(registry),
             log_stats: Family::default(),
             kv_cache_device: OnceLock::new(),
         }
@@ -138,6 +145,7 @@ impl SchedulerMetrics {
             engine,
         };
         self.kv_connector.create_series(&labels, config);
+        self.ec_connector.create_series(&labels, config);
         SchedulerStatsHandles {
             state: self.state.resolve(&labels),
             engine_sleep_state: self.engine_state.resolve(&labels),
@@ -151,6 +159,10 @@ impl SchedulerMetrics {
                 .then(|| self.kv_cache_residency.resolve(&labels)),
             kv_connector: KvConnectorHandles {
                 metrics: self.kv_connector.clone(),
+                labels: labels.clone(),
+            },
+            ec_connector: EcConnectorHandles {
+                metrics: self.ec_connector.clone(),
                 labels,
             },
         }
@@ -170,6 +182,7 @@ pub struct SchedulerStatsHandles {
     /// evictions.
     pub kv_cache_residency: Option<KvCacheResidencyHandles>,
     pub kv_connector: KvConnectorHandles,
+    pub ec_connector: EcConnectorHandles,
 
     // Non-Prometheus interval accumulator for periodic text-log helpers.
     pub log_stats: SchedulerLogStatsAccumulator,

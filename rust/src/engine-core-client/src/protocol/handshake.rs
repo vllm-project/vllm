@@ -180,6 +180,9 @@ pub struct EngineCoreReadyResponse {
     /// `MultiConnector`'s children in its place.
     #[serde(default)]
     pub kv_connectors: Vec<String>,
+    /// The configured encoder cache connector (`ECTransferConfig.ec_connector`).
+    #[serde(default)]
+    pub ec_connector: Option<String>,
     /// Whether `--kv-cache-metrics` enables the sampled KV-cache residency
     /// metrics.
     #[serde(default)]
