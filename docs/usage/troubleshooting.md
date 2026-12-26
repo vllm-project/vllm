@@ -10,6 +10,13 @@ This document outlines some troubleshooting strategies you can consider. If you 
 If the model isn't already downloaded to disk, vLLM will download it from the internet which can take time and depend on your internet connection.
 It's recommended to download the model first using the [`hf` CLI](https://huggingface.co/docs/huggingface_hub/en/guides/cli) and passing the local path to the model to vLLM. This way, you can isolate the issue.
 
+Model downloads use a file lock to avoid concurrent writes. If a restart waits
+without downloading, use `lslocks` on Linux to check whether a previous process
+still holds the model's lock. Stopping that process releases its locks; deleting
+the lock file while its owner is running does not safely release the lock.
+During process cleanup, another Ctrl+C interrupts the graceful wait and
+force-kills any remaining managed processes before propagating the interrupt.
+
 ## Hangs loading a model from disk
 
 If the model is large, it can take a long time to load it from disk. Pay attention to where you store the model. Some clusters have shared filesystems across nodes, e.g. a distributed filesystem or a network filesystem, which can be slow.
