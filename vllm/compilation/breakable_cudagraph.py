@@ -28,7 +28,8 @@ import gc
 import logging
 import threading
 import weakref
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Generator, Hashable
+from contextlib import contextmanager
 from typing import Any, ClassVar, TypeVar
 
 import torch
@@ -218,9 +219,34 @@ class BreakableCUDAGraphCapture:
 
     # --- replay ----------------------------------------------------------
 
+    @classmethod
+    @contextmanager
+    def on_ready_during_replay(
+        cls, ready: Callable[[], bool], callback: Callable[[], None]
+    ) -> Generator[None, None, None]:
+        """Run callback once on the submitting thread if ready during replay."""
+        previous = getattr(cls._tls, "pending", None)
+        cls._tls.pending = (ready, callback)
+        try:
+            yield
+        finally:
+            cls._tls.pending = previous
+
     def replay(self) -> None:
-        for r in self.segments:
-            r()
+        pending = getattr(self._tls, "pending", None)
+        if pending is None:
+            for r in self.segments:
+                r()
+            return
+
+        ready, callback = pending
+        for i, run in enumerate(self.segments):
+            # Check every two graph/eager pairs to limit driver queries.
+            if callback is not None and i % 4 == 0 and ready():
+                self._tls.pending = None
+                callback()
+                callback = None
+            run()
 
     # --- introspection ---------------------------------------------------
 

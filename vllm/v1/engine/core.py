@@ -103,6 +103,7 @@ from vllm.v1.engine import (
     ReconfigureRankType,
     UtilityOutput,
     UtilityResult,
+    cc_prefill,
     checkpoint_resources,
 )
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
@@ -242,6 +243,7 @@ class EngineCore:
             self.batch_queue = deque(maxlen=self.batch_queue_size)
         # Step awaiting prior outputs before sampling (see step_with_batch_queue).
         self.deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
+        self._on_prefill_ready: Callable[[], None] | None = None
         # Not with DP, whose busy loop runs a dummy batch on idle steps.
         parallel_config = vllm_config.parallel_config
         self._pp_admission = (
@@ -787,7 +789,10 @@ class EngineCore:
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
-            with self.log_error_detail(scheduler_output):
+            replay = cc_prefill.during_prefill(
+                batch_queue, scheduler_output, self._on_prefill_ready
+            )
+            with self.log_error_detail(scheduler_output), replay:
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
                 )
@@ -840,7 +845,11 @@ class EngineCore:
             # Schedule the newly arrived request into the free slot.
             return None, model_executed
 
-        # Block until the next result is available.
+        return self._finish_oldest_batch(), model_executed
+
+    def _finish_oldest_batch(self) -> dict[int, EngineCoreOutputs]:
+        batch_queue = self.batch_queue
+        assert batch_queue
         future, scheduler_output, exec_model_fut = batch_queue.pop()
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
@@ -888,7 +897,7 @@ class EngineCore:
             future = self.model_executor.sample_tokens(grammar_output, non_block=True)
             batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
-        return engine_core_outputs, model_executed
+        return engine_core_outputs
 
     def _process_aborts_queue(self):
         if not self.aborts_queue.empty():
@@ -1473,6 +1482,9 @@ class EngineCoreProc(EngineCore):
                 internal_dp_balancing,
             )
 
+            if cc_prefill.can_publish_early(self):
+                self._on_prefill_ready = self._publish_oldest_batch
+
             # Initialize fault tolerance settings.
             self.enable_fault_tolerance = (
                 vllm_config.parallel_config.enable_fault_tolerance
@@ -1975,15 +1987,21 @@ class EngineCoreProc(EngineCore):
             stats.iteration_records = records
             self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
 
+    def _publish_oldest_batch(self) -> None:
+        self._publish_outputs(self._finish_oldest_batch())
+
+    def _publish_outputs(self, outputs: dict[int, EngineCoreOutputs]) -> None:
+        for output in outputs.items():
+            self.output_queue.put_nowait(output)
+
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
         get_watch_dog().feed()
 
         # Step the engine core.
         outputs, model_executed = self.step_fn()
-        # Put EngineCoreOutputs into the output queue.
-        for output in outputs.items() if outputs else ():
-            self.output_queue.put_nowait(output)
+        if outputs:
+            self._publish_outputs(outputs)
         # Post-step hook.
         self.post_step(model_executed)
 
