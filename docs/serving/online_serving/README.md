@@ -309,6 +309,10 @@ the detected format, which can be one of:
 If the result is not what you expect, you can set the `--chat-template-content-format` CLI argument
 to override which format to use.
 
+If your Hugging Face chat template reads extra fields on user content parts, such as
+`source_lang_code` and `target_lang_code`, use `--chat-template-content-format openai`.
+The string format omits these fields.
+
 ## Ray Serve LLM
 
 Ray Serve LLM enables scalable, production-grade serving of the vLLM engine. It integrates tightly with vLLM and extends it with features such as auto-scaling, load balancing, and back-pressure.

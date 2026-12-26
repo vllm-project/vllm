@@ -496,6 +496,7 @@ fn image_part(uuid: &str) -> ChatContentPart {
         image_url: format!("data:image/png;base64,{uuid}"),
         detail: None,
         uuid: Some(uuid.to_string()),
+        extra_fields: Default::default(),
     }
 }
 

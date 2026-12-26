@@ -326,7 +326,7 @@ fn append_user_blocks(messages: &mut Vec<ChatMessage>, blocks: Vec<UserInputBloc
 }
 
 fn parts_to_content(mut parts: Vec<ChatContentPart>) -> ChatContent {
-    if let [ChatContentPart::Text { text }] = parts.as_mut_slice() {
+    if let [ChatContentPart::Text { text, .. }] = parts.as_mut_slice() {
         ChatContent::Text(std::mem::take(text))
     } else {
         ChatContent::Parts(parts)

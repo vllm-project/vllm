@@ -437,7 +437,7 @@ fn render_content(
         ChatContent::Parts(parts) => {
             for (part_index, part) in parts.iter().enumerate() {
                 match part {
-                    ChatContentPart::Text { text } => out.ordinary(text)?,
+                    ChatContentPart::Text { text, .. } => out.ordinary(text)?,
                     ChatContentPart::ImageUrl { .. } => {
                         out.media(
                             "<|vision_start|><|image_pad|><|vision_end|>",

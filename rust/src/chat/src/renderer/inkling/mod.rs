@@ -298,7 +298,7 @@ impl InklingChatRenderer {
         part: &ChatContentPart,
     ) -> Result<()> {
         match part {
-            ChatContentPart::Text { text } => {
+            ChatContentPart::Text { text, .. } => {
                 self.write_text_block(out, role_token_id, author_name, text)
             }
             ChatContentPart::ImageUrl { .. } => {
@@ -382,7 +382,10 @@ impl InklingChatRenderer {
         // text-only result keeps the single-block framing.
         let mut text = None::<String>;
         for part in parts {
-            if let ChatContentPart::Text { text: part_text } = part {
+            if let ChatContentPart::Text {
+                text: part_text, ..
+            } = part
+            {
                 text.get_or_insert_default().push_str(part_text);
                 continue;
             }

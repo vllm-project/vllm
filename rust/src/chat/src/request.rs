@@ -42,23 +42,31 @@ pub enum ChatRole {
     Custom(String),
 }
 
-/// One text-only chat content part in OpenAI-style block format.
+/// One OpenAI-style chat content part.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatContentPart {
     /// One plain-text content block.
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
+    },
     /// One image URL/data URL content block.
     ImageUrl {
         image_url: String,
         detail: Option<ImageDetail>,
         uuid: Option<String>,
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
     },
     /// One video URL/data URL content block.
     VideoUrl {
         video_url: String,
         uuid: Option<String>,
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
     },
     /// One `input_audio` content block carrying base64-encoded audio bytes.
     InputAudio {
@@ -67,11 +75,15 @@ pub enum ChatContentPart {
         /// the media connector detects it from the bytes.
         format: Option<InputAudioFormat>,
         uuid: Option<String>,
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
     },
     /// One audio URL/data URL content block.
     AudioUrl {
         audio_url: String,
         uuid: Option<String>,
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
     },
     /// A reference to a tool by name, as tool search returns it in a tool
     /// result. Renderers that support it expand or name the referenced tool;
@@ -82,10 +94,47 @@ pub enum ChatContentPart {
     // ImageEmbeds...
 }
 
+const KNOWN_CHAT_CONTENT_PART_FIELDS: &[&str] = &[
+    "audio_embeds",
+    "audio_url",
+    "closed",
+    "data",
+    "file",
+    "image_embeds",
+    "image_pil",
+    "image_url",
+    "input_audio",
+    "name",
+    "prompt_cache_breakpoint",
+    "refusal",
+    "text",
+    "thinking",
+    "type",
+    "uuid",
+    "video_embeds",
+    "video_url",
+];
+
+/// Template metadata excluding the union of known fields, as in Python's
+/// `_collect_extra_fields`. Filter once when a content part is constructed.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "IndexMap<String, Value>")]
+pub struct ExtraContentFields(IndexMap<String, Value>);
+
+impl From<IndexMap<String, Value>> for ExtraContentFields {
+    fn from(mut fields: IndexMap<String, Value>) -> Self {
+        fields.retain(|name, _| !KNOWN_CHAT_CONTENT_PART_FIELDS.contains(&name.as_str()));
+        Self(fields)
+    }
+}
+
 impl ChatContentPart {
     /// Construct one text content part with plain string content.
     pub fn text(text: impl Into<String>) -> Self {
-        Self::Text { text: text.into() }
+        Self::Text {
+            text: text.into(),
+            extra_fields: Default::default(),
+        }
     }
 
     /// Construct one image URL content part with the given URL string.
@@ -94,6 +143,7 @@ impl ChatContentPart {
             image_url: image_url.into(),
             detail: None,
             uuid: None,
+            extra_fields: Default::default(),
         }
     }
 
@@ -102,6 +152,7 @@ impl ChatContentPart {
         Self::VideoUrl {
             video_url: video_url.into(),
             uuid: None,
+            extra_fields: Default::default(),
         }
     }
 
@@ -111,6 +162,7 @@ impl ChatContentPart {
             data: data.into(),
             format,
             uuid: None,
+            extra_fields: Default::default(),
         }
     }
 
@@ -119,6 +171,7 @@ impl ChatContentPart {
         Self::AudioUrl {
             audio_url: audio_url.into(),
             uuid: None,
+            extra_fields: Default::default(),
         }
     }
 
@@ -131,7 +184,7 @@ impl ChatContentPart {
     /// "unsupported content" error otherwise.
     pub(crate) fn as_text(&self) -> Result<&str> {
         match self {
-            Self::Text { text } => Ok(text),
+            Self::Text { text, .. } => Ok(text),
             Self::ImageUrl { .. } => Err(Error::UnsupportedMultimodalContent("image_url")),
             Self::VideoUrl { .. } => Err(Error::UnsupportedMultimodalContent("video_url")),
             Self::InputAudio { .. } => Err(Error::UnsupportedMultimodalContent("input_audio")),
@@ -142,7 +195,7 @@ impl ChatContentPart {
 
     /// Return whether this part is a text block with empty content.
     pub(crate) fn is_empty_text(&self) -> bool {
-        matches!(self, Self::Text { text } if text.is_empty())
+        matches!(self, Self::Text { text, .. } if text.is_empty())
     }
 
     /// Return whether this part contains any multimodal content.
@@ -203,8 +256,13 @@ impl ChatContent {
             (_, other) => {
                 let mut parts = std::mem::replace(self, Self::Text(String::new())).into_parts();
                 let mut other = other.into_parts().into_iter();
-                if let Some(ChatContentPart::Text { text }) = parts.last_mut()
-                    && let Some(ChatContentPart::Text { text: next }) = other.as_slice().first()
+                if let Some(ChatContentPart::Text { text, extra_fields }) = parts.last_mut()
+                    && extra_fields.0.is_empty()
+                    && let Some(ChatContentPart::Text {
+                        text: next,
+                        extra_fields: next_extra_fields,
+                    }) = other.as_slice().first()
+                    && next_extra_fields.0.is_empty()
                 {
                     text.push_str(SEPARATOR);
                     text.push_str(next);
@@ -218,7 +276,7 @@ impl ChatContent {
 
     fn into_parts(self) -> Vec<ChatContentPart> {
         match self {
-            Self::Text(text) => vec![ChatContentPart::Text { text }],
+            Self::Text(text) => vec![ChatContentPart::text(text)],
             Self::Parts(parts) => parts,
         }
     }
@@ -227,7 +285,9 @@ impl ChatContent {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Text(text) => text.is_empty(),
-            Self::Parts(parts) => parts.iter().all(ChatContentPart::is_empty_text),
+            Self::Parts(parts) => parts.iter().all(|part| {
+                matches!(part, ChatContentPart::Text { text, extra_fields } if text.is_empty() && extra_fields.0.is_empty())
+            }),
         }
     }
 
@@ -1069,6 +1129,7 @@ impl ChatRole {
 #[cfg(test)]
 mod tests {
     use expect_test::expect;
+    use indexmap::IndexMap;
     use itertools::Itertools as _;
     use serde_json::{json, to_value};
 
@@ -1090,6 +1151,7 @@ mod tests {
         let content = ChatContent::Parts(vec![ChatContentPart::VideoUrl {
             video_url: "https://example.com/demo.mp4".to_string(),
             uuid: Some("video-1".to_string()),
+            extra_fields: Default::default(),
         }]);
 
         let value = to_value(&content).unwrap();
@@ -1136,7 +1198,7 @@ mod tests {
                 ChatContent::Text(text) => format!("{text:?}"),
                 ChatContent::Parts(parts) => {
                     let parts = parts.iter().map(|part| match part {
-                        ChatContentPart::Text { text } => format!("{text:?}"),
+                        ChatContentPart::Text { text, .. } => format!("{text:?}"),
                         _ => "<image>".to_string(),
                     });
                     format!("[{}]", parts.collect::<Vec<_>>().join(", "))
@@ -1157,6 +1219,39 @@ mod tests {
             [<image>]
             "a""#]]
         .assert_eq(&appended.join("\n"));
+    }
+
+    #[test]
+    fn chat_content_append_keeps_text_parts_with_extra_fields_separate() {
+        let first = ChatContentPart::Text {
+            text: "Hello".to_string(),
+            extra_fields: IndexMap::from([("source_lang_code".to_string(), json!("en"))]).into(),
+        };
+        let second = ChatContentPart::Text {
+            text: "Hola".to_string(),
+            extra_fields: IndexMap::from([("target_lang_code".to_string(), json!("es"))]).into(),
+        };
+        let mut content = ChatContent::Parts(vec![first.clone()]);
+
+        content.append(ChatContent::Parts(vec![second.clone()]));
+
+        assert_eq!(content, ChatContent::Parts(vec![first, second]));
+    }
+
+    #[test]
+    fn chat_content_append_keeps_empty_text_parts_with_extra_fields() {
+        let part = ChatContentPart::Text {
+            text: String::new(),
+            extra_fields: IndexMap::from([("source_lang_code".to_string(), json!("en"))]).into(),
+        };
+        let mut content = ChatContent::Text("existing".to_string());
+
+        content.append(ChatContent::Parts(vec![part.clone()]));
+
+        assert_eq!(
+            content,
+            ChatContent::Parts(vec![ChatContentPart::text("existing"), part,])
+        );
     }
 
     #[test]

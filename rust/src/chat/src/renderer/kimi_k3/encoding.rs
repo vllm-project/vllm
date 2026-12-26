@@ -498,7 +498,7 @@ fn write_content(
             let mut text_run = String::new();
             for (content_part_index, part) in parts.iter().enumerate() {
                 match part {
-                    ChatContentPart::Text { text } => text_run.push_str(text),
+                    ChatContentPart::Text { text, .. } => text_run.push_str(text),
                     ChatContentPart::ImageUrl { .. } => {
                         write_text_with_images(out, &std::mem::take(&mut text_run))?;
                         out.image(message_index, content_part_index)?;

@@ -637,6 +637,7 @@ pub(super) mod tests {
             data: String::new(),
             format: Some(InputAudioFormat::Wav),
             uuid: uuid.map(str::to_owned),
+            extra_fields: Default::default(),
         };
         let req = ChatRequest {
             messages: vec![ChatMessage::user(vec![part(Some("aud-uuid")), part(None)])],
