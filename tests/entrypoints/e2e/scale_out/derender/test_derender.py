@@ -3,6 +3,8 @@
 
 """Tests for the /derender endpoints (postprocessing counterpart to /render)."""
 
+import json
+
 import httpx
 import pytest
 import pytest_asyncio
@@ -1545,6 +1547,68 @@ async def test_e2e_parsed_tool_call(parser_client, parser_tokenizer):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+async def test_hermes_cut_second_name(parser_client, parser_tokenizer, finish_reason):
+    """Finalizing a cut name must not append arguments to the previous call."""
+    messages = [{"role": "user", "content": "Weather in Paris?"}]
+    prompt = await _e2e_render_chat(parser_client, PARSER_MODEL, messages)
+    output = (
+        '</think><tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}'
+        '</tool_call><tool_call>{"name":"get'
+    )
+    ids = _encode(parser_tokenizer, output)
+    resp = await parser_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "model": PARSER_MODEL,
+            "prompt_token_ids": prompt["token_ids"],
+            "chat_request": {
+                "model": PARSER_MODEL,
+                "messages": messages,
+                "tools": _E2E_TOOLS,
+            },
+            "stream": True,
+            "generate_chunk": _make_generate_response(ids, finish_reason=finish_reason),
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    choice = resp.json()["chunk"]["choices"][0]
+    assert choice["finish_reason"] == (
+        "length" if finish_reason == "length" else "tool_calls"
+    )
+    assert not choice["delta"].get("content")
+    calls = choice["delta"]["tool_calls"]
+    assert {call["index"] for call in calls} == {0}
+    functions = [call["function"] for call in calls]
+    assert [f["name"] for f in functions if f.get("name")] == ["get_weather"]
+    assert json.loads("".join(f.get("arguments") or "" for f in functions)) == {
+        "city": "Paris"
+    }
+
+
+@pytest.mark.asyncio
+async def test_hermes_tool_tag_in_prose(parser_client, parser_tokenizer):
+    text = "Wrap each call in a <tool_call> tag, then close it."
+    ids = _encode(parser_tokenizer, "</think>" + text)
+    resp = await parser_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "model": PARSER_MODEL,
+            "generate_response": _e2e_generate_response(ids),
+            "chat_request": {
+                "model": PARSER_MODEL,
+                "messages": [{"role": "user", "content": "Explain the format."}],
+                "tools": _E2E_TOOLS,
+            },
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    message = resp.json()["choices"][0]["message"]
+    assert message["content"] == text
+    assert not message.get("tool_calls")
+
+
+@pytest.mark.asyncio
 async def test_e2e_parsed_reasoning_and_tool_call(parser_client, parser_tokenizer):
     """Reasoning + tool call in the same output."""
     messages = [{"role": "user", "content": "Weather in Paris?"}]
@@ -1614,7 +1678,13 @@ QWEN3_MODEL = "Qwen/Qwen3-0.6B"
 
 @pytest.fixture(scope="module")
 def qwen3_server():
-    args = ["--reasoning-parser", "qwen3"]
+    args = [
+        "--reasoning-parser",
+        "qwen3",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "qwen3_coder",
+    ]
     with RemoteLaunchRenderServer(QWEN3_MODEL, args) as remote_server:
         yield remote_server
 
@@ -1659,6 +1729,81 @@ async def test_e2e_parser_uses_caller_prompt_token_ids(qwen3_client):
     message = resp.json()["choices"][0]["message"]
     assert message["content"] == " is 42."
     assert message["reasoning"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("name", "parameters", "ending"),
+    [
+        (
+            "get_weather",
+            {"city": "Paris"},
+            "</function>\n</tool_call><tool_call>\n<function=get",
+        ),
+        ("get_weather", {"city": "Paris"}, "</tool_call>"),
+        ("get_weather", {"city": "Paris"}, "</tool_call>\n<tool_call>"),
+        ("get_weather", {"city": "Paris"}, "</tool_call>\n<tool_call>\n<function"),
+        ("get_weather", {"city": "Paris"}, "</tool_call>Done."),
+        (
+            "write_file",
+            {"content": "Use </tool_call> on its own line.", "path": "notes.md"},
+            "</function>\n</tool_call>",
+        ),
+    ],
+    ids=[
+        "truncated-name",
+        "missing-function-end",
+        "next-opener",
+        "next-prefix",
+        "trailing-prose",
+        "literal-tool-end",
+    ],
+)
+async def test_qwen3_tool_call_boundaries(
+    qwen3_client, stream, name, parameters, ending
+):
+    """Only a closing tag outside a parameter can finish the call."""
+    messages = [{"role": "user", "content": "Call the tool."}]
+    tools = [{"type": "function", "function": {"name": n}} for n in (name, "get")]
+    prompt = await _e2e_render_chat(qwen3_client, QWEN3_MODEL, messages, tools=tools)
+    args = "".join(
+        f"<parameter={key}>{value}</parameter>\n" for key, value in parameters.items()
+    )
+    output = f"</think><tool_call>\n<function={name}>\n{args}{ending}"
+    ids = _encode(get_tokenizer(QWEN3_MODEL), output)
+    generated = _make_generate_response(ids, finish_reason="length")
+    resp = await qwen3_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "model": QWEN3_MODEL,
+            "prompt_token_ids": prompt["token_ids"],
+            "chat_request": {
+                "model": QWEN3_MODEL,
+                "messages": messages,
+                "tools": tools,
+            },
+            "stream": stream,
+            ("generate_chunk" if stream else "generate_response"): generated,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    choice = (data["chunk"] if stream else data)["choices"][0]
+    message = choice["delta" if stream else "message"]
+    # Batch content stops at the first call. Streaming forwards later text.
+    if stream and ending.endswith("Done."):
+        assert message["content"] == "Done."
+    else:
+        assert not message.get("content")
+    calls = message["tool_calls"]
+    if stream:
+        assert {call["index"] for call in calls} == {0}
+    functions = [call["function"] for call in calls]
+    assert [f["name"] for f in functions if f.get("name")] == [name]
+    arguments = "".join(f.get("arguments") or "" for f in functions)
+    assert json.loads(arguments) == parameters
+    assert choice["finish_reason"] == "length"
 
 
 # ---------------------------------------------------------------------------

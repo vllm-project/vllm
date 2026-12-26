@@ -71,6 +71,16 @@ class TestNonStreaming:
         args = json.loads(result.tool_calls[0].function.arguments)
         assert args == {"city": "Tokyo"}
 
+    def test_wrapper_after_spaced_parameter_end(self, parser, mock_request):
+        text = (
+            "<tool_call><function=get_weather>"
+            "<parameter=city>Tokyo</parameter ></tool_call><tool_call>"
+        )
+        result = parser.extract_tool_calls(text, mock_request)
+        (call,) = result.tool_calls
+        assert call.function.name == "get_weather"
+        assert json.loads(call.function.arguments) == {"city": "Tokyo"}
+
     def test_parallel_tool_calls(self, parser, mock_request):
         text = (
             "<tool_call>\n"

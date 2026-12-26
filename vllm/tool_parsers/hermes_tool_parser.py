@@ -5,6 +5,7 @@ import json
 from collections.abc import Sequence
 
 import regex as re
+from pydantic_core import from_json
 
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
@@ -31,13 +32,21 @@ from vllm.utils.mistral import is_mistral_tokenizer
 logger = init_logger(__name__)
 
 
+def _is_tool_call_prefix(body: str) -> bool:
+    if not body.startswith("{"):
+        return re.fullmatch(r"<function=[\w.-]*", body, partial=True) is not None
+    # Only an unexpected EOF can be repaired by appending more tokens.
+    try:
+        from_json(body)
+    except ValueError as exc:
+        return str(exc).startswith("EOF while parsing")
+    return False
+
+
 class Hermes2ProToolParser(ToolParser):
     structural_tag_model = "hermes"
     tool_call_start_token: str = "<tool_call>"
     tool_call_end_token: str = "</tool_call>"
-    tool_call_regex = re.compile(
-        r"<tool_call>(.*?)</tool_call>|<tool_call>(.*)", re.DOTALL
-    )
     scratch_pad_regex = re.compile(r"<scratch_pad>(.*?)</scratch_pad>", re.DOTALL)
 
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
@@ -72,52 +81,44 @@ class Hermes2ProToolParser(ToolParser):
         model_output: str,
         request: ChatCompletionRequest,
     ) -> ExtractedToolCallInformation:
-        # sanity check; avoid unnecessary processing
-        if self.tool_call_start_token not in model_output:
-            return ExtractedToolCallInformation(
-                tools_called=False, tool_calls=[], content=model_output
-            )
-
-        else:
-            try:
-                # there are two possible captures - between tags, or between a
-                # tag and end-of-string so the result of
-                # findall is an array of tuples where one is a function call and
-                # the other is None
-                function_call_tuples = self.tool_call_regex.findall(model_output)
-
-                # load the JSON, and then use it to build the Function and
-                # Tool Call
-                raw_function_calls = [
-                    json.loads(match[0] if match[0] else match[1])
-                    for match in function_call_tuples
-                ]
-                tool_calls = [
-                    ToolCall(
-                        type="function",
-                        function=FunctionCall(
-                            name=function_call["name"],
-                            # function call args are JSON but as a string
-                            arguments=json.dumps(
-                                function_call["arguments"], ensure_ascii=False
-                            ),
-                        ),
-                    )
-                    for function_call in raw_function_calls
-                ]
-
-                content = model_output[: model_output.find(self.tool_call_start_token)]
-                return ExtractedToolCallInformation(
-                    tools_called=True,
-                    tool_calls=tool_calls,
-                    content=content if content else None,
-                )
-
-            except Exception:
-                logger.exception("Error in extracting tool call from response.")
+        try:
+            regions = self._extract_tool_call_jsons(model_output)
+            raw_function_calls = [
+                json.loads(body) for body, complete in regions if complete
+            ]
+            if not raw_function_calls and (
+                not regions or not _is_tool_call_prefix(regions[0][0])
+            ):
                 return ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=model_output
                 )
+            content = model_output.partition(self.tool_call_start_token)[0]
+            tool_calls = [
+                ToolCall(
+                    type="function",
+                    function=FunctionCall(
+                        name=function_call["name"],
+                        # function call args are JSON but as a string
+                        arguments=json.dumps(
+                            function_call["arguments"], ensure_ascii=False
+                        ),
+                    ),
+                )
+                for function_call in raw_function_calls
+            ]
+
+            return ExtractedToolCallInformation(
+                tools_called=bool(tool_calls),
+                tool_calls=tool_calls,
+                content=content or None,
+                content_is_final=True,
+            )
+
+        except (ValueError, KeyError, TypeError, RecursionError):
+            logger.debug("Invalid tool call in response.", exc_info=True)
+            return ExtractedToolCallInformation(
+                tools_called=False, tool_calls=[], content=model_output
+            )
 
     def _extract_content(self, current_text: str) -> str | None:
         """Return unsent non-tool-call text, or None.
@@ -228,16 +229,11 @@ class Hermes2ProToolParser(ToolParser):
 
             for i, (tc_json, is_complete) in enumerate(tool_call_jsons):
                 if i >= len(self.prev_tool_call_arr):
-                    self.prev_tool_call_arr.append({})
-                    self.streamed_args_for_tool.append("")
-
-                # Stream back tool name.
-                if "name" not in self.prev_tool_call_arr[i]:
                     name = self._extract_tool_name(tc_json)
                     if not name:
-                        # Can't skip to tool i+1 if i isn't ready
                         break
-                    self.prev_tool_call_arr[i]["name"] = name
+                    self.prev_tool_call_arr.append({"name": name})
+                    self.streamed_args_for_tool.append("")
                     tool_call_deltas.append(
                         DeltaToolCall(
                             index=i,
