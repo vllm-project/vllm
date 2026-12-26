@@ -23,6 +23,8 @@ class _MooncakeEPBufferState:
     max_num_ep_ranks: int
     connected_ep_size: int
     active_ep_size: int
+    num_rdma_bytes: int
+    num_experts_per_rank: int
 
 
 class MooncakeEPAll2AllManager(All2AllManagerBase):
@@ -45,10 +47,21 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
         super().__init__(cpu_group, tcp_store_group)
         self.support_fault_tolerance = True
 
+    def _compute_max_num_ep_ranks(self) -> int:
+        parallel_config = get_current_vllm_config().parallel_config
+        return (
+            self.world_size
+            * parallel_config.elastic_ep_max_dp_size
+            // parallel_config.data_parallel_size
+            if parallel_config.enable_elastic_ep
+            else self.world_size
+        )
+
     @property
     def max_num_ep_ranks(self) -> int:
-        assert MooncakeEPAll2AllManager._buffer is not None
-        return MooncakeEPAll2AllManager._buffer.max_num_ep_ranks
+        if MooncakeEPAll2AllManager._buffer is not None:
+            return MooncakeEPAll2AllManager._buffer.max_num_ep_ranks
+        return self._compute_max_num_ep_ranks()
 
     def _init_buffer(
         self,
@@ -58,14 +71,7 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
     ) -> None:
         from mooncake.mooncake_ep_buffer import Buffer
 
-        parallel_config = get_current_vllm_config().parallel_config
-        max_num_ep_ranks = (
-            self.world_size
-            * parallel_config.elastic_ep_max_dp_size
-            // parallel_config.data_parallel_size
-            if parallel_config.enable_elastic_ep
-            else self.world_size
-        )
+        max_num_ep_ranks = self._compute_max_num_ep_ranks()
         max_num_global_experts = max_num_ep_ranks * num_experts_per_rank
         num_rdma_bytes = Buffer.get_rdma_size_hint(
             num_max_dispatch_tokens_per_rank=max_num_tokens_per_dp_rank,
@@ -92,6 +98,8 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
             max_num_ep_ranks=max_num_ep_ranks,
             connected_ep_size=self.world_size,
             active_ep_size=self.world_size,
+            num_rdma_bytes=num_rdma_bytes,
+            num_experts_per_rank=num_experts_per_rank,
         )
 
     def _connect_to_ep_size(self, ep_size: int, *, make_active: bool) -> None:
@@ -185,6 +193,33 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
                     token_hidden_size=kwargs["token_hidden_size"],
                     num_experts_per_rank=kwargs["num_local_experts"],
                 )
+            else:
+                from mooncake.mooncake_ep_buffer import Buffer
+
+                num_experts_per_rank = kwargs["num_local_experts"]
+                if num_experts_per_rank != state.num_experts_per_rank:
+                    raise ValueError(
+                        f"Mooncake EP buffer was initialized for "
+                        f"{state.num_experts_per_rank} local experts, "
+                        f"but layer requested {num_experts_per_rank}."
+                    )
+                required_rdma_bytes = Buffer.get_rdma_size_hint(
+                    num_max_dispatch_tokens_per_rank=kwargs[
+                        "max_num_tokens_per_dp_rank"
+                    ],
+                    hidden=kwargs["token_hidden_size"],
+                    num_ranks=state.max_num_ep_ranks,
+                    num_experts=state.max_num_ep_ranks * num_experts_per_rank,
+                )
+                if required_rdma_bytes > state.num_rdma_bytes:
+                    raise ValueError(
+                        f"Mooncake EP buffer was initialized with "
+                        f"{state.num_rdma_bytes} RDMA bytes, which is "
+                        f"insufficient for requested {required_rdma_bytes} "
+                        f"bytes (max_num_tokens_per_dp_rank="
+                        f"{kwargs['max_num_tokens_per_dp_rank']}, "
+                        f"token_hidden_size={kwargs['token_hidden_size']})."
+                    )
 
             assert MooncakeEPAll2AllManager._buffer is not None
             handle = MooncakeEPAll2AllManager._buffer.buffer

@@ -127,6 +127,7 @@ if current_platform.is_cuda_alike():
         from .prepare_finalize.mooncake_ep import (
             MOONCAKE_EP_QUANT_BLOCK_SHAPE,
             MooncakeEPPrepareAndFinalize,
+            get_mooncake_ep_max_tokens_per_rank,
         )
     if has_nixl_ep():
         from .prepare_finalize.nixl_ep import (
@@ -509,12 +510,6 @@ def maybe_make_prepare_finalize(
                 physical_to_global,
                 local_expert_global_ids,
             ) = routing_tables
-        all_to_all_args = dict(
-            max_num_tokens_per_dp_rank=moe.max_num_tokens,
-            token_hidden_size=moe.hidden_dim,
-            num_local_experts=moe.num_local_experts,
-        )
-        handle = all2all_manager.get_handle(all_to_all_args)
 
         # Note: We may want to use FP8 dispatch just to reduce
         # data movement.
@@ -522,12 +517,26 @@ def maybe_make_prepare_finalize(
             quant_config.quant_dtype == current_platform.fp8_dtype()
             and quant_config.block_shape == MOONCAKE_EP_QUANT_BLOCK_SHAPE
         )
+        max_num_ep_ranks = all2all_manager.max_num_ep_ranks
+        max_tokens_per_rank = get_mooncake_ep_max_tokens_per_rank(
+            moe.max_num_tokens,
+            moe.moe_parallel_config.sp_size,
+            max_num_ep_ranks,
+            use_fp8_dispatch,
+        )
+        all_to_all_args = dict(
+            max_num_tokens_per_dp_rank=max_tokens_per_rank,
+            token_hidden_size=moe.hidden_dim,
+            num_local_experts=moe.num_local_experts,
+        )
+        handle = all2all_manager.get_handle(all_to_all_args)
+        max_num_ep_ranks = all2all_manager.max_num_ep_ranks
 
         prepare_finalize = MooncakeEPPrepareAndFinalize(
             handle,
-            max_tokens_per_rank=moe.max_num_tokens,
-            num_dispatchers=all2all_manager.max_num_ep_ranks,
-            expert_capacity=moe.num_local_experts * all2all_manager.max_num_ep_ranks,
+            max_tokens_per_rank=max_tokens_per_rank,
+            num_dispatchers=max_num_ep_ranks,
+            expert_capacity=moe.num_local_experts * max_num_ep_ranks,
             use_fp8_dispatch=use_fp8_dispatch,
             global_to_physical=global_to_physical,
         )
