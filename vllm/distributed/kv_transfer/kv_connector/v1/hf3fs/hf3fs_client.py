@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
-import multiprocessing
+import multiprocessing.shared_memory
 import os
 import threading
 from functools import cache, wraps
@@ -11,6 +11,7 @@ from types import ModuleType
 import torch
 
 from vllm.platforms import current_platform
+from vllm.utils.host_memory import pin_tensor, unpin_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,7 @@ class Hf3fsClient:
         self.entries = entries
 
         self._closed = False
+        self._registered_shm: list[torch.Tensor] = []
 
         self.file = None
         self.shm_r = None
@@ -125,20 +127,6 @@ class Hf3fsClient:
 
             self.shm_r_tensor = torch.frombuffer(self.shm_r.buf, dtype=torch.uint8)
             self.shm_w_tensor = torch.frombuffer(self.shm_w.buf, dtype=torch.uint8)
-
-            numel = self.bs * self.entries
-            self.r_pinned = torch.empty(
-                numel,
-                dtype=torch.uint8,
-                device="cpu",
-                pin_memory=True,
-            )
-            self.w_pinned = torch.empty(
-                numel,
-                dtype=torch.uint8,
-                device="cpu",
-                pin_memory=True,
-            )
 
             self.numa = -1
             self.ior_r = make_ioring(
@@ -174,6 +162,9 @@ class Hf3fsClient:
             else:
                 self.stream = torch.Stream(device=device)
 
+            self.r_pinned = self._pinned_buffer(self.shm_r_tensor)
+            self.w_pinned = self._pinned_buffer(self.shm_w_tensor)
+
         except Exception:
             self._release_resources()
             raise
@@ -181,6 +172,17 @@ class Hf3fsClient:
         logger.debug(
             "Initialized HF3FS client with file: %s, size: %s bytes", path, size
         )
+
+    def _pinned_buffer(self, shm: torch.Tensor) -> torch.Tensor:
+        if self._cuda_ops is not None:
+            try:
+                pin_tensor(shm)
+            except Exception as e:
+                logger.warning("Cannot pin HF3FS shm, using a staging buffer: %s", e)
+            else:
+                self._registered_shm.append(shm)
+                return shm
+        return torch.empty(shm.numel(), dtype=shm.dtype, device="cpu", pin_memory=True)
 
     def _release_resources(self) -> None:
         """Release all acquired resources safely."""
@@ -190,6 +192,15 @@ class Hf3fsClient:
             if obj is not None:
                 del obj
                 setattr(self, attr, None)
+
+        while self._registered_shm:
+            try:
+                unpin_tensor(self._registered_shm.pop())
+            except Exception as e:
+                logger.warning("Failed to unregister HF3FS shm: %s", e)
+
+        for attr in ("r_pinned", "w_pinned", "shm_r_tensor", "shm_w_tensor"):
+            setattr(self, attr, None)
 
         for attr in ("shm_r", "shm_w"):
             shm = getattr(self, attr, None)
@@ -294,11 +305,8 @@ class Hf3fsClient:
     def _read_shm(self, tensors: list[torch.Tensor]) -> None:
         """Copy packed pages from the read shm into `tensors`.
 
-        shm -> pinned host buffer -> device. The pinned -> device copies are
-        issued asynchronously on `self.stream`, but the method blocks until
-        they complete. The sync is required: the H2D copies must finish
-        before `rlock` is released and the next `batch_read` reuses
-        `r_pinned`/`shm_r`.
+        CUDA reads registered shm directly. Otherwise stage in pinned memory.
+        H2D must finish before `rlock` is released and the buffers are reused.
         `self.stream` does not wait on other streams: the caller must ensure
         no pending device work still touches `tensors`.
         """
@@ -327,10 +335,8 @@ class Hf3fsClient:
     def _write_shm(self, tensors: list[torch.Tensor], event: torch.Event) -> None:
         """Pack `tensors` into the write shm once `event` has completed.
 
-        device -> pinned host buffer -> shm. The device -> pinned copies are
-        issued asynchronously on `self.stream`, but the method blocks until
-        they complete. The sync is required: the D2H copies must finish
-        before `w_pinned` is packed into shm.
+        CUDA writes registered shm directly. Otherwise stage in pinned memory.
+        D2H must finish before the data is handed to HF3FS.
         """
         if self._cuda_ops is not None:
             with torch.cuda.stream(self.stream):
