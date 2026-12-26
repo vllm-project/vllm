@@ -949,7 +949,7 @@ mod tests {
             .flat_map(|prompt| &prompt.scored_positions)
             .chain(collected.logprobs.iter().flat_map(|logprobs| &logprobs.positions))
             .flat_map(|position| &position.entries)
-            .map(|entry| (entry.token_id, entry.token.as_str()))
+            .map(|entry| (entry.token_id, entry.token()))
             .collect();
         expect_test::expect![[r#"
             (
@@ -1032,7 +1032,7 @@ mod tests {
             .unwrap()
             .positions
             .iter()
-            .map(|position| position.entries.iter().map(|entry| entry.token.clone()).collect())
+            .map(|position| position.entries.iter().map(|entry| entry.token().to_owned()).collect())
             .collect();
         (collected.text, tokens)
     }
@@ -1102,7 +1102,7 @@ mod tests {
             decode_prompt_logprobs(Some(tokenizer.as_ref()), &prompt, &logprobs(&prompt[1..]))
                 .unwrap();
         let tokens = std::iter::once(decoded.first_token.as_str())
-            .chain(decoded.scored_positions.iter().map(|row| row.entries[0].token.as_str()))
+            .chain(decoded.scored_positions.iter().map(|row| row.entries[0].token()))
             .collect::<Vec<_>>();
         assert_eq!(tokens, [" ", "", "🐱", "!"]);
     }
@@ -1175,7 +1175,7 @@ mod tests {
                         .iter()
                         .chain(collected.logprobs.iter().flat_map(|logprobs| &logprobs.positions))
                         .flat_map(|position| &position.entries)
-                        .map(|entry| entry.token.clone()),
+                        .map(|entry| entry.token().to_owned()),
                 )
                 .collect();
             results.push((

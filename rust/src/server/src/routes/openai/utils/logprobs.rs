@@ -123,7 +123,7 @@ pub fn prompt_logprobs_to_maps(prompt_logprobs: Option<&DecodedPromptLogprobs>) 
                             PromptLogprob {
                                 logprob: clamp_logprob(entry.logprob),
                                 rank: entry.rank,
-                                decoded_token: detokenized.then(|| entry.token.clone()),
+                                decoded_token: detokenized.then(|| entry.token().to_owned()),
                             },
                         )
                     })
@@ -212,7 +212,7 @@ pub fn format_token(entry: &DecodedTokenLogprob, as_token_id: bool) -> String {
     if as_token_id {
         format!("token_id:{}", entry.token_id)
     } else {
-        entry.token.clone()
+        entry.token().to_owned()
     }
 }
 
@@ -235,7 +235,7 @@ fn position_top_logprobs_map(
     map
 }
 
-fn position_to_chat_logprobs_content(
+pub fn position_to_chat_logprobs_content(
     position: &DecodedPositionLogprobs,
     top_logprobs: i32,
     return_tokens_as_token_ids: bool,
@@ -249,12 +249,12 @@ fn position_to_chat_logprobs_content(
     Ok(ChatLogProbsContent {
         token: format_token(chosen, return_tokens_as_token_ids),
         logprob: clamp_logprob(chosen.logprob),
-        bytes: Some(chosen.bytes.clone()),
+        bytes: Some(chosen.bytes().to_vec()),
         top_logprobs: chat_top_logprob_entries(position, top_logprobs)
             .map(|entry| TopLogProb {
                 token: format_token(entry, return_tokens_as_token_ids),
                 logprob: clamp_logprob(entry.logprob),
-                bytes: Some(entry.bytes.clone()),
+                bytes: Some(entry.bytes().to_vec()),
             })
             .collect(),
     })
@@ -281,7 +281,9 @@ pub fn clamp_logprob(logprob: f32) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs, DecodedTokenLogprob};
+    use vllm_text::{
+        DecodedLogprobs, DecodedPositionLogprobs, DecodedTokenLogprob, DecodedTokenText,
+    };
 
     use super::{
         clamp_logprob, decoded_logprobs_to_openai, decoded_logprobs_to_openai_chat,
@@ -372,7 +374,7 @@ mod tests {
     fn colliding_logprobs() -> DecodedLogprobs {
         let mut logprobs = sample_logprobs();
         for entry in &mut logprobs.positions[0].entries {
-            entry.token = String::new();
+            entry.text = None;
         }
         let sampled = logprobs.positions[0].entries[2].clone();
         logprobs.positions[0].entries.insert(0, sampled);
@@ -403,8 +405,8 @@ mod tests {
         // over the shared entry.
         let mut logprobs = sample_logprobs();
         let entries = &mut logprobs.positions[0].entries;
-        entries[0].token = String::new();
-        entries[1].token = String::new();
+        entries[0].text = None;
+        entries[1].text = None;
         let sampled = entries[0].clone();
         entries.insert(0, sampled);
 
@@ -519,10 +521,12 @@ mod tests {
     fn chat_logprob_bytes_are_the_raw_token_bytes() {
         let entry = |token_id: u32, bytes: &[u8]| DecodedTokenLogprob {
             token_id,
-            token: String::from_utf8_lossy(bytes).into_owned(),
-            bytes: bytes.to_vec(),
             logprob: -1.0,
             rank: 1,
+            text: Some(Box::new(DecodedTokenText {
+                token: String::from_utf8_lossy(bytes).into_owned(),
+                bytes: bytes.to_vec(),
+            })),
         };
         // 你 = E4 BD A0, one byte per token; 300 is the character U+FFFD.
         let logprobs = DecodedLogprobs {
