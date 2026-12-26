@@ -22,7 +22,6 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
-from vllm.v1.attention.backends.utils import create_fast_prefill_custom_backend
 from vllm.v1.hisparse.binding import (
     init_hisparse_kv_cache,
     resolve_hisparse_specs,
@@ -45,9 +44,6 @@ from vllm.v1.worker.utils import (
     groups_with_metadata_builders,
     map_kv_caches_to_kernel_blocks,
     prepare_kernel_block_sizes,
-)
-from vllm.v1.worker.utils import (
-    build_slot_mappings_by_layer as build_slot_mappings_by_layer,
 )
 
 if TYPE_CHECKING:
@@ -280,9 +276,7 @@ def init_attn_backend(
                     f"{attn_backend.get_name()}."
                 )
             if layer_name in fast_prefill_eligible_layers:
-                attn_backend = create_fast_prefill_custom_backend(
-                    "FastPrefill", attn_backend
-                )
+                attn_backend = attn_backend.get_fast_prefill_backend_cls()
 
             layer_kv_cache_spec = kv_cache_group_spec.kv_cache_specs[layer_name]
 
@@ -480,6 +474,17 @@ def bind_kv_caches(
     )
     bind_kv_cache_to_layers(bindable_caches, forward_context)
     return kv_caches
+
+
+def build_slot_mappings_by_layer(
+    slot_mappings: torch.Tensor, kv_cache_config: KVCacheConfig
+) -> dict[str, torch.Tensor]:
+    slot_mappings_by_layer: dict[str, torch.Tensor] = {}
+    kv_cache_groups = kv_cache_config.kv_cache_groups
+    for slot_mapping, kv_cache_group in zip(slot_mappings, kv_cache_groups):
+        for layer_name in kv_cache_group.layer_names:
+            slot_mappings_by_layer[layer_name] = slot_mapping
+    return slot_mappings_by_layer
 
 
 def build_attn_metadata(

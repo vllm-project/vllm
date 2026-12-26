@@ -2373,16 +2373,17 @@ def fp32_router_gemm(
     return output
 
 
-def hy_v4_ihc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
+def ihc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
     return (
         hc_mult == 4
         and hidden_size % 64 == 0
         and hidden_size <= 8192
-        and hasattr(torch.ops._C, "hy_v4_ihc_boundary")
+        and hasattr(torch.ops._C, "ihc_boundary")
+        and current_platform.has_device_capability(90)
     )
 
 
-def hy_v4_ihc_boundary(
+def ihc_boundary(
     residual: torch.Tensor,
     x: torch.Tensor | None,
     post: torch.Tensor | None,
@@ -2396,13 +2397,14 @@ def hy_v4_ihc_boundary(
     variance_eps: float,
     round_before_norm: bool = False,
     fp8_out: bool = False,
+    post_eps: float | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     tuple[torch.Tensor, torch.Tensor] | None,
 ]:
-    """HY V4 iHC boundary: optional post step, then pre and RMSNorm.
+    """IHC boundary: optional post step, then pre and RMSNorm.
 
     Returns `(residual, hidden_states, post_gates, hidden_fp8)`. With `x`
     and `post` the residual is a new tensor holding `post * x + residual`;
@@ -2411,9 +2413,10 @@ def hy_v4_ihc_boundary(
     kernel, unless `round_before_norm` rounds it to BF16 first, as the
     unfused path does. With `fp8_out`, `hidden_fp8` equals
     `per_token_group_quant_fp8_packed_for_deepgemm(hidden_states, 128)`;
-    otherwise it is None.
+    otherwise it is None. The post gates add `post_eps`, which defaults to
+    `hc_eps`.
     """
-    hidden, post_out, residual_out, q, s = torch.ops._C.hy_v4_ihc_boundary(
+    hidden, post_out, residual_out, q, s = torch.ops._C.ihc_boundary(
         residual,
         x,
         post,
@@ -2423,6 +2426,7 @@ def hy_v4_ihc_boundary(
         norm_weight,
         magnitude,
         hc_eps,
+        hc_eps if post_eps is None else post_eps,
         rms_eps,
         variance_eps,
         round_before_norm,
@@ -2591,7 +2595,7 @@ def grouped_topk(
     )
 
 
-if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "grouped_topk"):
+if hasattr(torch.ops._moe_C, "grouped_topk"):
 
     @register_fake("_moe_C::grouped_topk")
     def _grouped_topk_fake(
@@ -2668,7 +2672,7 @@ def moe_wna16_marlin_gemm(
     )
 
 
-if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "moe_wna16_marlin_gemm"):
+if hasattr(torch.ops._moe_C, "moe_wna16_marlin_gemm"):
 
     @register_fake("_moe_C::moe_wna16_marlin_gemm")
     def moe_wna16_marlin_gemm_fake(

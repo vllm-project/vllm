@@ -21,6 +21,7 @@ logger = init_logger(__name__)
 
 _NO_AVAILABLE_HANDLE = -200
 _MC_KEY_NOT_FOUND = -704
+_MC_REPLICA_NOT_READY = -703
 _MC_BUFFER_TOO_SMALL = -600
 _MR_MIN_SLAB_BYTES = 64 * 1024 * 1024
 _MR_ALIGN = 4096
@@ -309,7 +310,10 @@ class MooncakeAuxObjectStore:
                 views[i] = memoryview(slab_arr[i * slot_cap : i * slot_cap + rc])
             elif rc == _MC_BUFFER_TOO_SMALL or rc > slot_cap:
                 oversized_idx.append(i)
-            elif rc not in (0, _MC_KEY_NOT_FOUND) and unexpected_err is None:
+            elif (
+                rc not in (0, _MC_KEY_NOT_FOUND, _MC_REPLICA_NOT_READY)
+                and unexpected_err is None
+            ):
                 unexpected_err = (key_list[i], rc)
         if unexpected_err is not None:
             raise RuntimeError(
