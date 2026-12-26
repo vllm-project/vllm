@@ -236,6 +236,19 @@ limit as `/v1/completions`. It accepts up to 1,024 conversations in the outer
 starting the server to change the limit. Larger batches receive HTTP 400
 before any conversation is preprocessed.
 
+For non-streaming batch chat, each choice's `index` identifies its conversation
+in `messages`. You can request input IDs and scores independently.
+
+- `return_token_ids=true` includes the input `prompt_token_ids` and generated
+  `token_ids` on each choice.
+- `prompt_logprobs=k` includes `prompt_logprobs` on each choice. The first
+  entry is `null`. Each later entry includes the actual input token's score.
+  A positive `k` also includes the top `k` candidates. Use `0` for the actual
+  token alone. Setting `echo=true` alone does not return prompt scores.
+
+For a batch of one, the response also includes the requested prompt fields
+at the top level. For larger batches, those top-level fields remain `null`.
+
 With `--enable-prompt-tokens-details`, `/v1/chat/completions/batch` sums `cached_tokens`, `created_cache_tokens` and per-modality `multimodal_tokens` across conversations in `usage.prompt_tokens_details`; an unreported cache count makes that total `null`, and disabling the flag leaves the details `null`.
 
 With `--reasoning-parser`, `/v1/chat/completions/batch` sums `reasoning_tokens` across conversations in `usage.completion_tokens_details`, as `/v1/chat/completions` does for one conversation, also when `include_reasoning` is `false`.
