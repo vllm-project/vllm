@@ -2393,6 +2393,10 @@ class VllmConfig:
                 "Modify ECEventsConfig.enable_ec_cache_events "
                 "to True to enable."
             )
+        if self.kv_events_config is not None:
+            self.kv_events_config.verify_with_parallel_config(self.parallel_config)
+        if self.ec_events_config is not None:
+            self.ec_events_config.verify_with_parallel_config(self.parallel_config)
         current_platform.check_and_update_config(self)
 
         # Model and platform hooks can disable chunked prefill or change its budget.
