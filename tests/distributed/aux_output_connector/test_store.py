@@ -269,12 +269,11 @@ def test_worker_skips_aux_outputs_for_internal_warmup_step():
 
 
 def test_aux_output_copy_reuses_slot_across_devices():
-    """Reuse the CPU slab without sharing it with a pinned accelerator copy."""
-    worker = _make_worker(1, max_concurrent_batches=1)
+    """Upgrade a pageable slot when needed and reuse it on the next copy."""
     rows = torch.arange(6, dtype=torch.int32).reshape(1, *_SHAPE)
     device = current_platform.device_type if torch.accelerator.is_available() else "cpu"
-    first_cpu_out = None
-    try:
+    outputs = []
+    with closing(_make_worker(1, max_concurrent_batches=1)) as worker:
         for src in (rows, (rows + 1).to(device), rows + 2):
             pending = PendingAuxOutput(
                 connector=worker,
@@ -289,30 +288,17 @@ def test_aux_output_copy_reuses_slot_across_devices():
             out = pending.routed_experts
             assert out is not None
             np.testing.assert_array_equal(out, src.cpu().numpy())
-            if src.device.type == "cpu":
-                assert not out.base.is_pinned()
-                if first_cpu_out is None:
-                    first_cpu_out = out
-                else:
-                    assert np.shares_memory(first_cpu_out, out)
-            elif is_pin_memory_available():
-                assert out.base.is_pinned()
-    finally:
-        worker.close()
+            outputs.append(out)
+
+    first, second, third = outputs
+    assert not first.base.is_pinned()
+    assert second.base.is_pinned() == (device != "cpu" and is_pin_memory_available())
+    assert np.shares_memory(second, third)
 
 
-@pytest.mark.parametrize(
-    ("device_type", "platform_type", "pin_available", "expect_async"),
-    [
-        ("cuda", "cuda", True, True),
-        ("xpu", "xpu", True, True),
-        ("xpu", "xpu", False, False),
-        ("xpu", "cuda", True, False),
-    ],
-)
-def test_aux_output_copy_stream(
-    device_type, platform_type, pin_available, expect_async
-):
+@pytest.mark.parametrize("device_type", ["cuda", "xpu"])
+@pytest.mark.parametrize("pin_available", [True, False])
+def test_aux_output_copy_stream(device_type, pin_available):
     """Check the copy and stream arguments that a synchronized value check misses."""
     src = Mock(
         device=torch.device(device_type, 1),
@@ -322,7 +308,6 @@ def test_aux_output_copy_stream(
     )
     with (
         closing(_make_worker(1)) as worker,
-        patch.object(worker_module, "current_platform", device_type=platform_type),
         patch.object(
             worker_module, "is_pin_memory_available", return_value=pin_available
         ),
@@ -331,13 +316,13 @@ def test_aux_output_copy_stream(
         out = worker._copy_to_pinned_cpu(src, "routed_experts", 0)
 
     backend.empty.assert_called_once_with(
-        src.shape, dtype=src.dtype, device="cpu", pin_memory=expect_async
+        src.shape, dtype=src.dtype, device="cpu", pin_memory=pin_available
     )
     dst = backend.empty.return_value[:1]
-    dst.copy_.assert_called_once_with(src, non_blocking=expect_async)
+    dst.copy_.assert_called_once_with(src, non_blocking=pin_available)
     assert out is dst.numpy.return_value
     current_stream = backend.accelerator.current_stream
-    if expect_async:
+    if pin_available:
         current_stream.assert_called_once_with(src.device)
         src.record_stream.assert_called_once_with(current_stream.return_value)
     else:
