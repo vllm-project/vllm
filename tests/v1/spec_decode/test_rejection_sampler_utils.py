@@ -1070,8 +1070,63 @@ def test_synthetic_rejection_sample(
         )
 
 
+@pytest.mark.parametrize("use_fp64", [False, True])
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@pytest.mark.parametrize(
+    "kept,peaked_draft",
+    [([1234], True), ([1234, 3001], True), ([100, 3001], False)],
+    ids=["one_token", "two_tokens", "draft_is_target"],
+)
+def test_recovery_with_empty_residual_samples_the_target(
+    kept: list[int], peaked_draft: bool, has_draft_logits: bool, use_fp64: bool
+):
+    """A rejected draft whose probability covers the target's everywhere leaves
+    max(p - q, 0) empty in FP32. The recovered token is then drawn from p, so it
+    stays in the target's support; otherwise the residual decides as before."""
+    num_trials, num_speculative_steps = 64, 2
+    # The sampler's top-k/top-p masks every token outside `kept`.
+    target = torch.full((VOCAB_SIZE,), float("-inf"), device=DEVICE)
+    target[kept] = torch.tensor([3.0, 0.0][: len(kept)], device=DEVICE)
+    if peaked_draft:
+        # A draft peaked on the target's best token: q rounds to 1 there.
+        draft = torch.randn(VOCAB_SIZE, device=DEVICE)
+        draft[kept[0]] = 100.0
+    else:
+        # q == p, over two vocab blocks.
+        draft = target.clone()
+    inputs = _build_rejection_sample_inputs(
+        target,
+        draft,
+        num_speculative_steps,
+        temperature=1.0,
+        num_trials=num_trials,
+        draft_temperature=None if has_draft_logits else 0.0,
+    )
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=num_speculative_steps,
+        # Reject the first draft of every request.
+        synthetic_conditional_rates=torch.zeros(num_speculative_steps, device=DEVICE),
+        use_fp64=use_fp64,
+    )
+    assert (num_sampled == 1).all()
+    if peaked_draft:
+        assert (inputs["draft_sampled"].view(num_trials, -1)[:, 1] == kept[0]).all()
+        # One kept token: the residual is empty and p is that token. Two: the
+        # residual is the second token's mass alone.
+        assert (sampled[:, 0] == kept[-1]).all(), sampled[:, 0].unique()
+    else:
+        assert torch.isin(sampled[:, 0], torch.tensor(kept, device=DEVICE)).all(), (
+            sampled[:, 0].unique()
+        )
+
+
+@pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
+@pytest.mark.parametrize("fill", [float("nan"), float("-inf")])
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
-def test_all_nan_target_logits_in_range(temperature: float):
+def test_all_nan_target_logits_in_range(
+    temperature: float, fill: float, skip_masked_vocab_blocks: bool
+):
     """Regression test for NaN breaking tl.argmax index bounds.
 
     An all-NaN target logits row makes every per-block local max NaN.
@@ -1081,7 +1136,8 @@ def test_all_nan_target_logits_in_range(temperature: float):
     (stochastic). The vocab size below gives a non-power-of-2 block count
     (3 blocks of 8192, padded to 4) so the padded region exists. Post-fix,
     NaN is mapped to -inf, so the kernels must complete without error and
-    emit in-range token ids.
+    emit in-range token ids. All -inf rows, whose blocks the resample kernel
+    may skip, must too.
     """
     torch.manual_seed(0)
     device = DEVICE
@@ -1090,7 +1146,7 @@ def test_all_nan_target_logits_in_range(temperature: float):
     vocab_size = 20000  # 3 vocab blocks of 8192, padded to 4
 
     target_logits_1d = torch.full(
-        (vocab_size,), float("nan"), device=device, dtype=torch.float32
+        (vocab_size,), fill, device=device, dtype=torch.float32
     )
     draft_logits_1d = torch.randn(vocab_size, device=device, dtype=torch.float32)
 
@@ -1102,7 +1158,11 @@ def test_all_nan_target_logits_in_range(temperature: float):
         num_trials=num_trials,
     )
 
-    sampled, num_sampled = _rejection_sample(**inputs, num_speculative_steps=K)
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=K,
+        skip_masked_vocab_blocks=skip_masked_vocab_blocks,
+    )
 
     assert ((num_sampled >= 1) & (num_sampled <= K + 1)).all()
     steps = torch.arange(K + 1, device=device).unsqueeze(0)
