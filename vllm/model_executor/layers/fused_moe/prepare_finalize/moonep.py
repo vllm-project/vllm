@@ -206,8 +206,8 @@ class MoonEPBufferPool:
 class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     """Prepare/Finalize using MoonEP balanced dispatch/combine.
 
-    `prepare` pads the batch to the selected buffer's static token
-    capacity, dispatches, runs `prefetch_weight` for the planned redundant
+    `prepare` selects a shared capacity, dispatches, runs
+    `prefetch_weight` for the planned redundant
     experts, and stashes the `plan` for `finalize` (the same pattern
     DeepEP-HT uses for its handle). Downstream expert compute must consume
     the expert-grouped `[NvS, H]` layout via `cu_seqlens`.
@@ -297,6 +297,8 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         capacity: int,
+        *,
+        pad: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         num_tokens = a1.shape[0]
         if num_tokens > capacity:
@@ -317,13 +319,13 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             invalid, torch.zeros_like(topk_weights), topk_weights
         ).contiguous()
         topk_ids = topk_ids.contiguous()
-        if num_tokens == capacity:
+        if not pad or num_tokens == capacity:
             return a1, topk_ids, topk_weights, num_tokens
-        pad = capacity - num_tokens
+        extra = capacity - num_tokens
         return (
-            F.pad(a1, (0, 0, 0, pad)),
-            F.pad(topk_ids, (0, 0, 0, pad)),
-            F.pad(topk_weights, (0, 0, 0, pad)),
+            F.pad(a1, (0, 0, 0, extra)),
+            F.pad(topk_ids, (0, 0, 0, extra)),
+            F.pad(topk_weights, (0, 0, 0, extra)),
             num_tokens,
         )
 
@@ -364,24 +366,40 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             num_tokens = int(dp_meta.num_tokens_across_dp_cpu.max())
         capacity, self._buffer = self.buffer_pool.get(num_tokens)
 
+        # The optional entry point accepts [T, ...] inputs including T=0.
+        # Its plan owns the source length for combine, and packs destination
+        # rows in [E+B] weight order, without gaps or alignment padding.
+        dispatch_valid = getattr(self._buffer, "dispatch_valid_rows", None)
+        valid_rows = callable(dispatch_valid)
         a1, topk_ids, topk_weights, self._num_tokens = self._pad_to_capacity(
-            a1, topk_ids, topk_weights, capacity
+            a1, topk_ids, topk_weights, capacity, pad=not valid_rows
         )
-        tokens_per_expert = torch.bincount(
-            topk_ids.reshape(-1).to(dtype=torch.int64),
-            minlength=num_experts,
-        ).to(dtype=torch.int32)
-
-        hidden_nvsh, route_weights_nvs, cu_seqlens, plan = self._buffer.dispatch(
-            a1,
-            topk_weights,
-            topk_ids,
-            tokens_per_expert,
-        )
+        weight_layout = self._resolve_weight_layout()
+        if valid_rows:
+            hidden_nvsh, route_weights_nvs, plan = dispatch_valid(
+                a1, topk_weights, topk_ids
+            )
+            expert_num_tokens = plan.local_counts
+            if (
+                expert_num_tokens.shape != (weight_layout.full_gate_weight.size(0),)
+                or expert_num_tokens.device != a1.device
+                or expert_num_tokens.dtype not in (torch.int32, torch.int64)
+            ):
+                raise ValueError("Expected device row counts in [E+B] weight order")
+            cu_seqlens = expert_num_tokens.cumsum(dim=0, dtype=torch.int32)
+        else:
+            # Legacy planning consumes exactly S*K routes, including padding.
+            tokens_per_expert = torch.bincount(
+                topk_ids.reshape(-1).to(dtype=torch.int64),
+                minlength=num_experts,
+            ).to(dtype=torch.int32)
+            hidden_nvsh, route_weights_nvs, cu_seqlens, plan = self._buffer.dispatch(
+                a1, topk_weights, topk_ids, tokens_per_expert
+            )
+            expert_num_tokens = torch.diff(cu_seqlens, prepend=cu_seqlens.new_zeros(1))
         self._plan = plan
         self._cu_seqlens = cu_seqlens
 
-        weight_layout = self._resolve_weight_layout()
         self._buffer.prefetch_weight(
             plan=plan,
             full_gate_weight=weight_layout.full_gate_weight,
@@ -389,11 +407,6 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             full_down_weight=weight_layout.full_down_weight,
         )
 
-        # Segment sizes per [E+B] weight row. NOTE: this is per *row*, not
-        # per local expert, and NvS rows are expert-grouped rather than
-        # token-major — only MoonEP-aware expert implementations can consume
-        # this activation layout.
-        expert_num_tokens = torch.diff(cu_seqlens, prepend=cu_seqlens.new_zeros(1))
         expert_tokens_meta = mk.ExpertTokensMetadata(
             expert_num_tokens=expert_num_tokens,
             expert_num_tokens_cpu=None,
