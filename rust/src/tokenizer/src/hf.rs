@@ -374,20 +374,20 @@ impl Tokenizer for HuggingFaceTokenizer {
         &self,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
-        min_bytes_to_buffer: usize,
+        min_chars_to_buffer: usize,
     ) -> Box<dyn IncrementalDecoder + '_> {
         match self.backend {
             Backend::FastokensByteLevel { .. } => Box::new(ByteDecodeStream::new(
                 self,
                 prompt_token_ids,
                 skip_special_tokens,
-                min_bytes_to_buffer,
+                min_chars_to_buffer,
             )),
             Backend::Hf { .. } | Backend::Fastokens(_) => Box::new(DecodeStream::new(
                 self,
                 prompt_token_ids,
                 skip_special_tokens,
-                min_bytes_to_buffer,
+                min_chars_to_buffer,
             )),
         }
     }

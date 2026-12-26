@@ -236,11 +236,6 @@ impl AttributedTextBuffer {
         &self.text
     }
 
-    /// Return the decoded text length in bytes.
-    pub(super) fn len(&self) -> usize {
-        self.text.len()
-    }
-
     /// Record a token awaiting visible decoded output.
     pub(super) fn record_pending_token(&mut self, token_id: u32) {
         self.pending_start.get_or_insert(self.attributions.len());
@@ -302,8 +297,21 @@ impl AttributedTextBuffer {
         }
     }
 
+    /// Hold back whole characters while keeping attribution offsets in bytes.
+    pub(super) fn take_chunk(&mut self, min_chars_to_buffer: usize) -> Option<DecodedText> {
+        if min_chars_to_buffer == 0 {
+            return self.take_ready(self.text.len());
+        }
+        let mut cutoff = self.text.len().saturating_sub(min_chars_to_buffer);
+        if cutoff != 0 && !self.text.as_bytes()[cutoff..].is_ascii() {
+            cutoff =
+                self.text.char_indices().nth_back(min_chars_to_buffer - 1).map_or(0, |(i, _)| i);
+        }
+        self.take_ready(cutoff)
+    }
+
     /// Emit decoded text and attributions ready through `cutoff`.
-    pub(super) fn take_ready(&mut self, cutoff: usize) -> Option<DecodedText> {
+    fn take_ready(&mut self, cutoff: usize) -> Option<DecodedText> {
         let chunk_start = self.emitted_byte_offset;
         let cutoff_u32 = offset_as_u32(cutoff);
         let mut attribution_end = self.emitted_attribution_count;

@@ -90,13 +90,13 @@ impl TextDecodeOptions {
     /// If we are excluding stop strings from output, we need to buffer
     /// the output so that we don't return the beginning of a stop string
     /// when streaming the outputs.
-    fn min_bytes_to_buffer(&self) -> usize {
+    fn min_chars_to_buffer(&self) -> usize {
         match self.include_stop_str_in_output {
             true => 0,
             false => self
                 .stop_strings
                 .as_ref()
-                .and_then(|stops| stops.iter().map(|ss| ss.len()).max())
+                .and_then(|stops| stops.iter().map(|ss| ss.chars().count()).max())
                 .unwrap_or(1)
                 .saturating_sub(1),
         }
@@ -270,7 +270,7 @@ pub async fn decoded_text_event_stream(
                 Some(tokenizer) => tokenizer.create_decode_stream(
                     prompt_token_ids,
                     decode_options.skip_special_tokens.unwrap_or(true),
-                    decode_options.min_bytes_to_buffer(),
+                    decode_options.min_chars_to_buffer(),
                 ),
                 None => Box::new(TokenOnlyDecoder),
             };
@@ -1408,6 +1408,53 @@ mod tests {
         let output = run_to_completion(ascii_tokens("hello"), opts(&[""], 0)).await;
         assert_eq!(output.text, "hello");
         assert_eq!(output.finish_reason, FinishReason::Length);
+    }
+
+    #[tokio::test]
+    async fn stream_stop_string_holds_back_characters_across_updates() {
+        // One byte per update. Record only when text becomes visible, including
+        // the update that completes a multibyte character.
+        for (stop, expected) in [
+            ("끝", &[(1, "A"), (2, "B")][..]),
+            ("세계", &[(2, "A"), (5, "B")]),
+            ("세계!", &[(5, "A"), (8, "B")]),
+        ] {
+            let input = format!("AB{stop}");
+            let outputs = input
+                .bytes()
+                .enumerate()
+                .map(|(i, byte)| {
+                    GenerateOutput::for_test(
+                        (i == 0).then(|| Arc::from([])),
+                        vec![byte.into()],
+                        None,
+                    )
+                })
+                .collect();
+            let events = run_intermediate(outputs, opts(&["?", stop], 0)).await;
+            let mut visible = Vec::new();
+            let mut reason = None;
+            let mut bytes = 0;
+            for event in &events {
+                if let DecodedTextEvent::TextDelta {
+                    decoded,
+                    sampled,
+                    finished,
+                } = event
+                {
+                    bytes += sampled.token_ids.len();
+                    if !decoded.text.is_empty() {
+                        visible.push((bytes, decoded.text.as_str()));
+                    }
+                    reason = finished.as_ref().map(|f| &f.finish_reason);
+                }
+            }
+            assert_eq!(visible, expected, "{stop}");
+            assert_eq!(
+                reason,
+                Some(&FinishReason::Stop(Some(StopReason::Text(stop.into()))))
+            );
+        }
     }
 
     #[tokio::test]

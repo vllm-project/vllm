@@ -373,7 +373,7 @@ impl Tokenizer for PanickingTokenizer {
         &self,
         _prompt_token_ids: &[u32],
         _skip_special_tokens: bool,
-        _min_bytes_to_buffer: usize,
+        _min_chars_to_buffer: usize,
     ) -> Box<dyn IncrementalDecoder + '_> {
         panic!("unexpected tokenizer call: create_decode_stream")
     }

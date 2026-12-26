@@ -11,20 +11,20 @@ pub(super) fn decoders<'a>(
     tokenizer: &'a dyn Tokenizer,
     prompt: &[u32],
     skip_special_tokens: bool,
-    min_bytes_to_buffer: usize,
+    min_chars_to_buffer: usize,
 ) -> [Box<dyn IncrementalDecoder + 'a>; 2] {
     [
         Box::new(DecodeStream::new(
             tokenizer,
             prompt,
             skip_special_tokens,
-            min_bytes_to_buffer,
+            min_chars_to_buffer,
         )),
         Box::new(ByteDecodeStream::new(
             tokenizer,
             prompt,
             skip_special_tokens,
-            min_bytes_to_buffer,
+            min_chars_to_buffer,
         )),
     ]
 }
@@ -123,10 +123,11 @@ fn prompt_tokens_provide_context_without_re_emission() {
 #[test]
 fn next_chunk_with_hold_back() {
     let tokenizer = TestTokenizer::new();
-    // A cutoff inside a multibyte character holds the whole character back.
-    for (input, hold_back, streamed, pending) in
-        [("Hello!", 3, "Hel", "lo!"), ("你好A", 2, "你", "好A")]
-    {
+    for (input, hold_back, streamed, pending) in [
+        ("Hello!", 3, "Hel", "lo!"),
+        ("你好A", 2, "你", "好A"),
+        ("A세계", 2, "A", "세계"),
+    ] {
         for mut decoder in decoders(&tokenizer, &[], false, hold_back) {
             let mut chunks = String::new();
             for byte in input.bytes() {
