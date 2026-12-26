@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from itertools import islice
@@ -148,6 +149,9 @@ class SchedulerOffloadConfig(NamedTuple):
     retention_interval: int | None = None
     dcp_world_size: int = 1
     sync_load_budget_bytes: int = 0
+    # A request waits for pending chunks at most as long as prefilling them takes
+    # at this speed; None sets no bound.
+    prefill_tokens_per_s: float | None = None
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
 
@@ -312,6 +316,16 @@ class SchedulerOffloadConfig(NamedTuple):
             )
             sync_load_budget_bytes = 0
 
+        prefill_tokens_per_s = spec.extra_config.get("prefill_tokens_per_s")
+        if prefill_tokens_per_s is not None and (
+            type(prefill_tokens_per_s) not in (int, float)
+            or not 0 < prefill_tokens_per_s < math.inf
+        ):
+            raise ValueError(
+                "prefill_tokens_per_s must be a finite number greater than 0, "
+                f"got {prefill_tokens_per_s!r}"
+            )
+
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -323,6 +337,7 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             sync_load_budget_bytes=sync_load_budget_bytes,
+            prefill_tokens_per_s=prefill_tokens_per_s,
             # Sized for the pipeline stage with the most bytes per token.
             kv_bytes_per_token=max(
                 sum(
@@ -416,6 +431,9 @@ class CommittedLoadPlan(NamedTuple):
     # Each key's end-token position, parallel to `keys`.
     positions: tuple[int, ...]
     inputs: LoadPlanInputs
+    # Time to prefill the tokens from the first chunk that was pending at the
+    # commit; None if the wait has no bound.
+    max_wait_s: float | None
 
 
 @dataclass(slots=True)
@@ -527,6 +545,9 @@ class RequestOffloadState:
     # A load for this request failed; all its later lookups, including after
     # preemption, skip the offloaded cache so a faulting load is not retried.
     load_failed: bool = False
+    # The wait for pending chunks reached its bound: until the request gets its
+    # GPU blocks, it loads only what is readable.
+    wait_bound_reached: bool = False
     # Committed again instead of re-walked while its inputs hold; dropped once
     # the load is prepared or the plan is released.
     committed_plan: CommittedLoadPlan | None = None
