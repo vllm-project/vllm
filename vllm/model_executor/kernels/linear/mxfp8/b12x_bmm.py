@@ -142,6 +142,7 @@ def _b12x_mxfp8_bmm_inv_rope(
         heads_per_group,
         nope_dim,
         rope_dim,
+        o.device.index,
     ):
         return ops.dsv41_fused_inv_rope_wo_a_sm120(
             o,
