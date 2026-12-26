@@ -293,6 +293,24 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 is_sequence_parallel=self.is_sequence_parallel,
             )
 
+    def column_combine(
+        self, output: torch.Tensor, num_tokens: int, num_blocks: int
+    ) -> mk.ColumnCombine | None:
+        from vllm.distributed.device_communicators.all2all import (
+            AgRsAll2AllManager,
+        )
+
+        if dbo_enabled():
+            return None
+        all2all_manager = getattr(
+            get_ep_group().device_communicator, "all2all_manager", None
+        )
+        if not isinstance(all2all_manager, AgRsAll2AllManager):
+            return None
+        return all2all_manager.fp8_column_combine(
+            output, num_tokens, num_blocks, self.is_sequence_parallel
+        )
+
 
 class MoEPrepareAndFinalizeNaiveDPEPMonolithic(mk.FusedMoEPrepareAndFinalizeMonolithic):
     """Naive Prepare/Finalize for Dp/Ep case for Modular Kernels.

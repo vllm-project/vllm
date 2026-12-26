@@ -31,6 +31,7 @@ from vllm.utils.import_utils import (
 from vllm.utils.math_utils import round_up
 
 from .base_device_communicator import All2AllManagerBase, Cache
+from .fp8_combine import Fp8ColumnCombine
 
 if TYPE_CHECKING:
     from flashinfer.fused_moe import QuantFormat
@@ -159,8 +160,7 @@ class AgRsAll2AllManager(All2AllManagerBase):
             hidden_states.shape[0] // dist_group.world_size,
             dist_group,
         )
-        hidden_states = dist_group.reduce_scatterv(hidden_states, dim=0, sizes=sizes)
-        return hidden_states
+        return dist_group.device_communicator.moe_combine(hidden_states, sizes)
 
     def allocate_combine_input(
         self,
@@ -191,12 +191,37 @@ class AgRsAll2AllManager(All2AllManagerBase):
             hidden_states.shape[0] // dist_group.world_size,
             dist_group,
         )
-        return dist_group.reduce_scatterv_into_output(
-            hidden_states,
-            output,
-            dim=0,
-            sizes=sizes,
+        return dist_group.device_communicator.moe_combine(hidden_states, sizes, output)
+
+    def fp8_column_combine(
+        self,
+        output: torch.Tensor,
+        num_tokens: int,
+        num_blocks: int,
+        is_sequence_parallel: bool = False,
+    ) -> Fp8ColumnCombine | None:
+        """`combine_into_output` of `num_tokens` dispatched rows as an
+        `Fp8ColumnCombine`, where `moe_combine` would take the FP8 combine
+        (`moe_combine_uses_fp8`) and `num_tokens` is at least
+        VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS; otherwise None, and the
+        step takes `combine_into_output`."""
+        if num_tokens < envs.VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS:
+            return None
+        dist_group = self._get_comm_group(is_sequence_parallel)
+        device_communicator = dist_group.device_communicator
+        if device_communicator is None:
+            return None
+        sizes = self._get_sizes(num_tokens // dist_group.world_size, dist_group)
+        assert sum(sizes) == num_tokens
+        assert sizes[dist_group.rank_in_group] == output.shape[0]
+        combine_input = torch.empty(
+            (num_tokens, output.shape[1]), dtype=output.dtype, device="meta"
         )
+        if not device_communicator.moe_combine_uses_fp8(combine_input, sizes):
+            return None
+        pynccl_comm = device_communicator.pynccl_comm
+        assert pynccl_comm is not None and not pynccl_comm.disabled
+        return Fp8ColumnCombine(pynccl_comm, sizes, output, num_blocks)
 
     def destroy(self):
         pass

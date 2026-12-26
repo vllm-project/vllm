@@ -159,6 +159,8 @@ if TYPE_CHECKING:
     VLLM_FP8_MOE_REQUANT: Literal["none", "mxfp4"] = "none"
     VLLM_FP8_MOE_REQUANT_ACT: Literal["a8w4", "a4w4", "a16w4"] = "a8w4"
     VLLM_ROCM_AITER_MOE_DISPATCH_POLICY: int = 0
+    VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS: int = 0
+    VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4: bool | None = None
     VLLM_ROCM_USE_AITER_MOE_SITUV2: Literal["auto", "a4w4", "a8w4", "a16w4"] = "auto"
     VLLM_ROCM_USE_AITER_RMSNORM: bool = True
@@ -254,6 +256,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
+    VLLM_MOE_AG_RS_FP8_COMBINE: bool = False
+    VLLM_MOE_AG_RS_FP8_COMBINE_MIN_TOKENS: int = 0
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -1461,6 +1465,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_AITER_MOE_DISPATCH_POLICY": lambda: int(
         os.getenv("VLLM_ROCM_AITER_MOE_DISPATCH_POLICY", "0")
     ),
+    # DeepSeek-V4.1 a4w4 AITER MoE with data parallelism and no expert
+    # parallelism, with VLLM_MOE_AG_RS_FP8_COMBINE=1: compute GEMM2 in this many
+    # column blocks (blocks of output columns; 2 or 4, 0 = off) and FP8-combine
+    # each block while the next one is computed. Applies to the steps that take
+    # the FP8 combine, so not where the ROCm AITER custom reduce-scatter runs
+    # (see VLLM_MOE_AG_RS_FP8_COMBINE). Needs an AITER whose _fused_moe_impl
+    # takes _stage2_override and, for the layer's shapes, a two-stage AITER MoE
+    # config (AITER raises for a one-stage one). The MoE of a DSpark/MTP draft
+    # model is left out only if it is not a4w4 (#72389); otherwise it is
+    # rearranged and overlapped too.
+    "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS": lambda: int(
+        env_with_choices(
+            "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS", "0", ["0", "2", "4"]
+        )()
+        or 0
+    ),
+    # With VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS, overlap steps of at least
+    # this many tokens summed over the ranks. Smaller steps, and steps that do
+    # not take the FP8 combine, compute GEMM2 by column blocks, copy the blocks
+    # back and take the stock combine.
+    "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS", "1024")
+    ),
     # use aiter rms norm op if aiter ops are enabled.
     "VLLM_ROCM_USE_AITER_RMSNORM": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_RMSNORM", "True").lower() in ("true", "1")
@@ -2087,6 +2114,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # when the installed FlashInfer MoeAlltoAll kernel supports it.
     "VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE", "0"))
+    ),
+    # MoE with all2all_backend="allgather_reducescatter": combine the expert
+    # outputs by exchanging FP8 e4m3 values with one fp32 scale per row and 128
+    # columns (about half the bytes of BF16) and summing in fp32, instead of a
+    # reduce-scatter. Lossy; validate accuracy per model.
+    # The ROCm AITER custom reduce-scatter keeps precedence where it runs: FULL
+    # CUDA graphs of uniform batches with equal rows per rank, up to
+    # AITER_CUSTOM_RS_MAX_SIZE. Model Runner V2 does not mark its captured FULL
+    # graphs as uniform, so there the decode graphs use the FP8 combine too.
+    "VLLM_MOE_AG_RS_FP8_COMBINE": lambda: bool(
+        int(os.getenv("VLLM_MOE_AG_RS_FP8_COMBINE", "0"))
+    ),
+    # With VLLM_MOE_AG_RS_FP8_COMBINE, use the reduce-scatter for steps with
+    # fewer tokens than this, summed over the ranks.
+    "VLLM_MOE_AG_RS_FP8_COMBINE_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_MOE_AG_RS_FP8_COMBINE_MIN_TOKENS", "0")
     ),
     # Control the maximum number of tokens per expert supported by the
     # NVFP4 MoE CUTLASS Kernel. This value is used to create a buffer for

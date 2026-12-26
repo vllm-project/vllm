@@ -26,6 +26,7 @@ from vllm.platforms import current_platform
 from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
+from .fp8_combine import fp8_combine, fp8_combine_supported
 
 logger = init_logger(__name__)
 
@@ -672,12 +673,50 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ) -> torch.Tensor:
         return self._reduce_scatterv(input_, dim, sizes, output)
 
+    def moe_combine(
+        self,
+        input_: torch.Tensor,
+        sizes: list[int],
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        input_ = input_.contiguous()
+        fp8 = self.moe_combine_uses_fp8(input_, sizes)
+        return self._reduce_scatterv(input_, 0, sizes, output, fp8=fp8)
+
+    def moe_combine_uses_fp8(
+        self, input_: torch.Tensor, sizes: list[int] | None
+    ) -> bool:
+        """Whether `moe_combine` of the contiguous `input_` (rows split by
+        `sizes`) takes the FP8 combine: opted in, not batch-invariant,
+        `fp8_combine_supported`, and not taken by the ROCm AITER custom
+        reduce-scatter, which keeps precedence. `input_` may be on the meta
+        device. Same on every rank."""
+        return (
+            envs.VLLM_MOE_AG_RS_FP8_COMBINE
+            and not envs.VLLM_BATCH_INVARIANT
+            and fp8_combine_supported(input_)
+            and not self._aiter_custom_rs_accepts(input_, sizes)
+        )
+
+    def _aiter_custom_rs_accepts(
+        self, input_tensor: torch.Tensor, sizes: list[int] | None
+    ) -> bool:
+        """Whether `_reduce_scatterv` of the contiguous `input_tensor` along
+        dim 0 takes the ROCm AITER custom reduce-scatter."""
+        if sizes is not None and all(s == sizes[0] for s in sizes):
+            sizes = None
+        if not self._can_use_aiter_ag_rs(sizes):
+            return False
+        assert self.aiter_ar_comm is not None
+        return self.aiter_ar_comm.should_custom_rs(input_tensor, dim=0)
+
     def _reduce_scatterv(
         self,
         input_: torch.Tensor,
         dim: int,
         sizes: list[int] | None,
         output: torch.Tensor | None = None,
+        fp8: bool = False,
     ) -> torch.Tensor:
         world_size = self.world_size
         pynccl_comm = self.pynccl_comm
@@ -728,18 +767,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 return output.copy_(result)
             return result.movedim(0, dim).contiguous()
 
-        if self._can_use_aiter_ag_rs(sizes):
+        if self._aiter_custom_rs_accepts(input_tensor, sizes):
             aiter_comm = self.aiter_ar_comm
             assert aiter_comm is not None
-            if aiter_comm.should_custom_rs(input_tensor, dim=0):
-                if output is None:
-                    output = torch.empty(
-                        output_shape,
-                        dtype=input_tensor.dtype,
-                        device=input_tensor.device,
-                    )
-                aiter_comm.custom_reduce_scatter(input_tensor, output, dim=0)
-                return output.movedim(0, dim).contiguous()
+            if output is None:
+                output = torch.empty(
+                    output_shape,
+                    dtype=input_tensor.dtype,
+                    device=input_tensor.device,
+                )
+            aiter_comm.custom_reduce_scatter(input_tensor, output, dim=0)
+            return output.movedim(0, dim).contiguous()
+
+        if fp8:
+            sizes = sizes or [chunk_size] * world_size
+            return fp8_combine(pynccl_comm, input_tensor, sizes, output)
 
         # Symmetric memory is only used when all ranks have uniform sizes.
         # ncclCommWindowRegister is collective: asymmetric pool allocations

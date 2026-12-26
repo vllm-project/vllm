@@ -947,6 +947,26 @@ steps:
         tests/kernels/quantization/test_triton_w4a16.py
         tests/kernels/quantization/test_rocm_compressed_tensors_w4a16.py
 
+- label: ":amd: (MI355) AITER MoE Combine Overlap"
+  key: amd-moe-combine-overlap-mi355
+  dind: false
+  device: mi355_2
+  timeout_in_minutes: 30
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/_aiter_ops.py
+  - vllm/envs.py
+  - vllm/distributed/device_communicators/all2all.py
+  - vllm/distributed/device_communicators/fp8_combine.py
+  - vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
+  - vllm/model_executor/layers/fused_moe/modular_kernel.py
+  - vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py
+  - tests/kernels/moe/test_decode_moe_combine_overlap.py
+  commands:
+  - pytest -v -s tests/kernels/moe/test_decode_moe_combine_overlap.py
+
 - label: ":nvidia: (B200) MiniMax-M3 Attention Kernels"
   key: kernels-minimax-m3-attention-b200
   automatic_shard: true
