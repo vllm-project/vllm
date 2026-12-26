@@ -1739,3 +1739,206 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
     assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+
+def test_thp_range_is_pmd_aligned(monkeypatch):
+    alignment = 2 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
+    start, length = region_module._thp_range(0x1000, 8 << 20)
+
+    assert start == alignment - 0x1000
+    assert length == 6 << 20
+    assert (0x1000 + start) % alignment == 0
+    assert start + length <= 8 << 20
+
+
+def test_thp_range_uses_larger_pmd_size(monkeypatch):
+    alignment = 512 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
+    start, length = region_module._thp_range(0x1000, 2 * alignment)
+
+    assert start == alignment - 0x1000
+    assert length == alignment
+    assert (0x1000 + start) % alignment == 0
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [("default", False), ("shm", False), ("thp", True)],
+)
+def test_parse_use_thp(backend, expected):
+    assert region_module.parse_use_thp({"cpu_memory_backend": backend}) is expected
+
+
+def test_parse_use_thp_rejects_unknown_backend():
+    with pytest.raises(ValueError, match="Invalid cpu_memory_backend"):
+        region_module.parse_use_thp({"cpu_memory_backend": "hugetlbfs"})
+
+
+def test_parse_use_thp_rejects_non_linux(monkeypatch):
+    monkeypatch.setattr(region_module.sys, "platform", "darwin")
+    with pytest.raises(ValueError, match="only supported on Linux"):
+        region_module.parse_use_thp({"cpu_memory_backend": "thp"})
+
+
+def test_enable_thp_restores_process_flag_on_madvise_failure(monkeypatch):
+    restored = []
+    monkeypatch.setattr(region_module, "_MADV_HUGEPAGE", -1)
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: 2 << 20)
+    monkeypatch.setattr(region_module, "_clear_process_thp_disable", lambda: True)
+    monkeypatch.setattr(
+        region_module, "_restore_process_thp_disable", lambda: restored.append(True)
+    )
+    mapping = mmap.mmap(-1, 4 << 20)
+    try:
+        with pytest.raises(RuntimeError, match="Could not request"):
+            region_module._enable_thp(mapping, len(mapping))
+    finally:
+        mapping.close()
+    assert restored == [True]
+
+
+def test_region_restores_thp_disable_on_later_setup_failure(iid, monkeypatch):
+    restored = []
+    state = {"disabled": True}
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: 2 << 20)
+    monkeypatch.setattr(
+        region_module, "_is_process_thp_disabled", lambda: state["disabled"]
+    )
+
+    def _fake_enable(_mmap_obj, total_size, offset=0):
+        state["disabled"] = False
+        return offset, total_size
+
+    monkeypatch.setattr(region_module, "_enable_thp", _fake_enable)
+    monkeypatch.setattr(
+        region_module,
+        "_restore_process_thp_disable",
+        lambda: restored.append(True),
+    )
+
+    def _failing_barrier():
+        raise RuntimeError("barrier failed")
+
+    with pytest.raises(RuntimeError, match="barrier failed"):
+        _make_region(iid, use_thp=True, barrier=_failing_barrier)
+    assert restored == [True]
+
+
+def test_region_requests_thp_when_enabled(iid, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size, offset=0: calls.append((total_size, offset))
+        or (offset, total_size),
+    )
+
+    with _region(iid, use_thp=True) as region:
+        assert region.use_thp
+        total_size = region.total_size_bytes
+        mmap_offset = region._mmap_offset
+
+    assert calls == [(total_size, mmap_offset)]
+
+
+def test_thp_region_aligns_base_and_segment_starts(iid, monkeypatch):
+    alignment = 2 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size, offset=0: (offset, total_size),
+    )
+
+    with _region(
+        iid,
+        use_thp=True,
+        num_chunks=4,
+        num_workers=1,
+        cpu_page_size=1 << 20,
+        num_segments=4,
+    ) as region:
+        assert len(region._segments) == 2
+        assert all(offset % alignment == 0 for _, offset, _ in region._segments)
+        assert region.base_tensor.data_ptr() % alignment == 0
+        assert region._mmap_offset % PAGE_SIZE == 0
+
+
+def test_thp_worker_and_scheduler_views_share_logical_byte_zero(iid, monkeypatch):
+    """A nonzero mmap offset must not shift worker/canonical views into padding."""
+    alignment = 2 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size, offset=0: (offset, total_size),
+    )
+
+    # Force a nonzero _mmap_offset while keeping a legal PMD alignment. If the
+    # OS returns an aligned mapping, shift the address used to compute the
+    # offset (mapping and _base slicing still use the actual mmap address).
+    real_ctypes = region_module.ctypes
+    real_addressof = real_ctypes.addressof
+    addressof_state = {"calls": 0}
+
+    class _CtypesProxy:
+        def __getattr__(self, name):
+            return getattr(real_ctypes, name)
+
+        def addressof(self, obj):
+            address = real_addressof(obj)
+            addressof_state["calls"] += 1
+            if addressof_state["calls"] == 1 and address % alignment == 0:
+                return address + PAGE_SIZE
+            return address
+
+    monkeypatch.setattr(region_module, "ctypes", _CtypesProxy())
+    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    kwargs = dict(
+        engine_id=iid,
+        num_chunks=4,
+        kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        num_segments=1,
+        unlink_owner=False,
+        populate=False,
+        mmap_path=path,
+        use_thp=True,
+    )
+    scheduler = worker = None
+    try:
+        addressof_state["calls"] = 0
+        scheduler = SharedOffloadRegion(rank=None, **kwargs)
+        addressof_state["calls"] = 0
+        worker = SharedOffloadRegion(rank=0, **kwargs)
+        assert scheduler._mmap_offset != 0
+        assert worker._mmap_offset != 0
+
+        worker_view = worker.create_next_worker_view(PAGE_SIZE)
+        scheduler_view = scheduler.create_kv_memoryview()
+        assert worker_view.data_ptr() == worker.base_tensor.data_ptr()
+        worker_view[0, 0] = 42
+        assert scheduler_view[0, 0] == 42
+
+        canonical_view = worker.create_next_canonical_view(PAGE_SIZE)
+        canonical_view[0, 0] = 43
+        assert scheduler_view[0, 0] == 43
+    finally:
+        if worker is not None:
+            worker.cleanup()
+        if scheduler is not None:
+            scheduler.cleanup()
+        _cleanup_file(path)
+
+
+def test_region_does_not_request_thp_by_default(iid, monkeypatch):
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        MagicMock(side_effect=AssertionError("THP must stay opt-in")),
+    )
+
+    with _region(iid) as region:
+        assert not region.use_thp

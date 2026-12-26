@@ -484,6 +484,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                         join_only=True,
                         num_segments=REGION_SEGMENTS,
                         populate=False,
+                        use_thp=self.use_thp,
                     )
 
                 # Create primary tier (CPU-based)
@@ -652,6 +653,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             num_segments=REGION_SEGMENTS,
             populate_shard=None if self.async_init else prefault_shard,
             populate=not self.async_init,
+            use_thp=self.use_thp,
             registrar=runtime,
         )
         endpoint = LocalCPUEndpoint(
