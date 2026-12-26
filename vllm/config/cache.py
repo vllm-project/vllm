@@ -50,6 +50,7 @@ CacheDType = Literal[
     "fp8_e5m2",
     "fp8_inc",
     "fp8_ds_mla",
+    "mxfp4_ds_mla",
     "nvfp4_ds_mla",
     "turboquant_k8v4",
     "turboquant_4bit_nc",
@@ -278,6 +279,7 @@ class CacheConfig:
     "nvfp4" / "nvfp4_4over6" and sliding-window layers in "fp8".
     On dense MLA models, "nvfp4" stores the latent as NVFP4 and the RoPE dims as
     fp8 (FLASHINFER_MLA on SM100/SM103).
+    "mxfp4_ds_mla" uses the gfx950 DeepSeek V4.1 compressed-cache layout.
     """
     is_attention_free: bool = False
     """Whether the model is attention-free. This is primarily set in
