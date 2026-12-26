@@ -55,6 +55,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.common import (
     ApplyRotaryEmb,
 )
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -1172,13 +1173,15 @@ class PaddleOCRVLForConditionalGeneration(
         pixel_values: torch.Tensor,
         image_grid_thw: Sequence[Sequence[int]] | torch.Tensor,
     ) -> torch.Tensor:
-        metadata = self.visual.vision_model.prepare_encoder_metadata(
-            image_grid_thw,
-            device=pixel_values.device,
-            dtype=self.visual.dtype,
-        )
-        vision_outputs = self.visual(pixel_values, encoder_metadata=metadata)
-        return self.mlp_AR.forward_packed(vision_outputs, metadata["merge_index"])
+        with get_offloader().onload(self.visual):
+            metadata = self.visual.vision_model.prepare_encoder_metadata(
+                image_grid_thw,
+                device=pixel_values.device,
+                dtype=self.visual.dtype,
+            )
+            vision_outputs = self.visual(pixel_values, encoder_metadata=metadata)
+        with get_offloader().onload(self.mlp_AR):
+            return self.mlp_AR.forward_packed(vision_outputs, metadata["merge_index"])
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         attn_backend = self.visual.vision_model.encoder.attn_backend

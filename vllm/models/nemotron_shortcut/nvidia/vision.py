@@ -55,6 +55,7 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.parse import (
@@ -1247,19 +1248,24 @@ class NemotronShortcutForConditionalGeneration(
                 assert isinstance(pixels, (list, tuple))
                 timestamps = kwargs["video_timestamps"]
                 assert isinstance(timestamps, (torch.Tensor, list, tuple))
-                for frames, frame_times in zip(pixels, timestamps):
-                    if self.video_temporal_patch_size == 1:
-                        embeds = torch.cat(self._embed_images(frames))
-                    else:
-                        tubelets = group_frames_into_tubelets(
-                            list(frames), self.video_temporal_patch_size
-                        )
-                        embeds = torch.cat(self._embed_images(tubelets, video=True))
-                    if self.video_pruning_rate:
-                        embeds = self._prune_video(
-                            embeds, frames[0].shape[-2:], frame_times
-                        )
-                    embeddings.append(embeds)
+                offloader = get_offloader()
+                with (
+                    offloader.onload(self.vision_tower),
+                    offloader.onload(self.multi_modal_projector),
+                ):
+                    for frames, frame_times in zip(pixels, timestamps):
+                        if self.video_temporal_patch_size == 1:
+                            embeds = torch.cat(self._embed_images(frames))
+                        else:
+                            tubelets = group_frames_into_tubelets(
+                                list(frames), self.video_temporal_patch_size
+                            )
+                            embeds = torch.cat(self._embed_images(tubelets, video=True))
+                        if self.video_pruning_rate:
+                            embeds = self._prune_video(
+                                embeds, frames[0].shape[-2:], frame_times
+                            )
+                        embeddings.append(embeds)
         return embeddings
 
     def _prune_video(

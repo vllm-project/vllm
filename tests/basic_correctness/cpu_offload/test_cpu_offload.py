@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import partial
 from operator import attrgetter
 
 import pytest
@@ -14,6 +15,7 @@ from vllm.model_executor.offloader import (
     get_offloader,
     set_offloader,
 )
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from ...models.utils import check_logprobs_close
@@ -182,6 +184,128 @@ def test_tower_weight_offloading(
     finally:
         set_offloader(original_offloader)
         envs.disable_envs_cache()
+
+
+def _check_tower_placement(model, tower_name, offloaded):
+    params = list(model.get_submodule(tower_name).parameters())
+    assert params
+    assert all(_is_offloaded(p) == offloaded for p in params)
+
+
+def _check_tower_offloading_without_uva(
+    vllm_runner,
+    monkeypatch,
+    model,
+    tower_name,
+    prompt,
+    mm_data,
+    init_weights=None,
+    **model_kwargs,
+):
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    outputs = []
+    for offload_kwargs in (
+        {},
+        {"cpu_offload_gb": 4, "cpu_offload_params": {tower_name}},
+    ):
+        with vllm_runner(
+            model,
+            enforce_eager=True,
+            gpu_memory_utilization=0.4,
+            max_model_len=4096,
+            max_num_seqs=1,
+            **model_kwargs,
+            **offload_kwargs,
+        ) as vllm_model:
+            vllm_model.apply_model(
+                partial(
+                    _check_tower_placement,
+                    tower_name=tower_name,
+                    offloaded=bool(offload_kwargs),
+                )
+            )
+            if init_weights is not None:
+                vllm_model.apply_model(init_weights)
+            outputs.append(
+                vllm_model.generate_greedy_logprobs(
+                    [prompt], max_tokens=16, num_logprobs=5, **mm_data
+                )
+            )
+
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="resident",
+        name_1="offloaded",
+    )
+
+
+def test_offloaded_tower_used_outside_forward(vllm_runner, monkeypatch, image_assets):
+    _check_tower_offloading_without_uva(
+        vllm_runner,
+        monkeypatch,
+        "openbmb/MiniCPM-V-4.7-1B",
+        "vpm",
+        "<|im_start|>user\n<|image_pad|>What is in the image?<|im_end|>\n"
+        "<|im_start|>assistant\n",
+        {"images": [image_assets[0].pil_image]},
+    )
+
+
+def _init_audio_tower(model):
+    generator = torch.Generator().manual_seed(0)
+    for p in model.audio_tower.parameters():
+        p.data.copy_(torch.randn(p.shape, generator=generator) * 0.02)
+
+
+def test_offloaded_tower_keeps_inputs_on_device(vllm_runner, monkeypatch, audio_assets):
+    _check_tower_offloading_without_uva(
+        vllm_runner,
+        monkeypatch,
+        "nvidia/audio-flamingo-3-hf",
+        "audio_tower",
+        "<|im_start|>user\n<sound>Transcribe the input speech.<|im_end|>\n"
+        "<|im_start|>assistant\n",
+        {"audios": [audio_assets[0].audio_and_sample_rate]},
+        init_weights=_init_audio_tower,
+        load_format="dummy",
+        hf_overrides={
+            "audio_config": {"num_hidden_layers": 2},
+            "text_config": {"num_hidden_layers": 2},
+        },
+    )
+
+
+def test_uva_offloader_offloads_module_list_items(monkeypatch):
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+    envs.disable_envs_cache()
+    device = current_platform.device_type
+    layers = nn.ModuleList([nn.Linear(8, 8, device=device) for _ in range(3)])
+    x = torch.randn(2, 8, device=device)
+    expected = [layer(x) for layer in layers]
+    offloader = UVAOffloader(1 << 30, {"projectors.0", "projectors.2"})
+    offloader.wrap_modules(iter([layers]), prefix="projectors")
+
+    for layer, offloaded in zip(layers, (True, False, True)):
+        assert all(_is_offloaded(p) == offloaded for p in layer.parameters())
+    assert all(torch.equal(layer(x), out) for layer, out in zip(layers, expected))
+
+
+def test_uva_offloader_onload_restores_cpu_weights_on_error(monkeypatch):
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+    envs.disable_envs_cache()
+    layer = nn.Linear(8, 8, device=current_platform.device_type)
+    x = torch.randn(2, 8, device=current_platform.device_type)
+    expected = layer(x)
+    offloader = UVAOffloader(cpu_offload_max_bytes=1 << 30)
+    offloader.wrap_modules(iter([layer]))
+
+    with pytest.raises(RuntimeError, match="stop"), offloader.onload(layer):
+        assert torch.equal(nn.functional.linear(x, layer.weight, layer.bias), expected)
+        raise RuntimeError("stop")
+
+    assert all(p.device.type == "cpu" for p in layer.parameters())
 
 
 @pytest.mark.parametrize(

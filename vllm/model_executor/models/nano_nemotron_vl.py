@@ -1406,12 +1406,8 @@ class NemotronH_Nano_VL_V2(
         input_audio_features = audio_input.input_audio_features
         feature_attention_mask = audio_input.feature_attention_mask
         audio_num_clips = audio_input.audio_num_clips
-        target_device = next(self.sound_encoder.parameters()).device
 
-        input_audio_features = input_audio_features.to(
-            dtype=self.llm_dtype, device=target_device
-        )
-        feature_attention_mask = feature_attention_mask.to(device=target_device)
+        input_audio_features = input_audio_features.to(self.llm_dtype)
         sound_embeds = self.sound_encoder(input_audio_features, feature_attention_mask)
 
         valid_input_lens = feature_attention_mask.sum(dim=1)

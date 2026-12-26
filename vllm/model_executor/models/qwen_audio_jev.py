@@ -41,6 +41,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -856,24 +857,24 @@ class JevForAudioDecision(
     def _encode_audio(self, speech: Sequence[torch.Tensor]) -> list[torch.Tensor]:
         """Each audio's embeddings. Long audios are encoded in independent
         windows, batched as unpadded varlen sequences."""
-        param = self.audio_encoder.conv1.conv.weight
+        dtype = self.audio_encoder.conv1.conv.weight.dtype
         window_counts: list[int] = []
         chunks: list[torch.Tensor] = []
         for value in speech:
             starts = range(0, len(value), self.window_size)
             window_counts.append(len(starts))
             for start in starts:
-                chunks.append(
-                    value[start : start + self.window_size].to(
-                        param.device, param.dtype
-                    )
-                )
+                chunks.append(value[start : start + self.window_size].to(dtype))
 
         adapted_chunks: list[torch.Tensor] = []
-        for start in range(0, len(chunks), self.max_windows_per_batch):
-            group = chunks[start : start + self.max_windows_per_batch]
-            encoded, encoded_lengths = self.audio_encoder(group)
-            adapted_chunks.extend(self.audio_adaptor.adapt(encoded, encoded_lengths))
+        offloader = get_offloader()
+        with offloader.onload(self.audio_encoder), offloader.onload(self.audio_adaptor):
+            for start in range(0, len(chunks), self.max_windows_per_batch):
+                group = chunks[start : start + self.max_windows_per_batch]
+                encoded, encoded_lengths = self.audio_encoder(group)
+                adapted_chunks.extend(
+                    self.audio_adaptor.adapt(encoded, encoded_lengths)
+                )
 
         result: list[torch.Tensor] = []
         cursor = 0

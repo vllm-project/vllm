@@ -43,6 +43,7 @@ from vllm.model_executor.models.vision import (
     get_load_balance_assignment,
     is_vit_use_data_parallel,
 )
+from vllm.model_executor.offloader import get_offloader
 from vllm.models.deepseek_v4.common.ops.vision import (
     vision_qk_rotary,
     vision_rms_norm,
@@ -444,16 +445,18 @@ def encode_images(
     merge_metadata = build_packed_merge_metadata(
         vit_grid, r, device=patches.device, dtype=aligner.w1.weight.dtype
     )
-    hidden_states = vision_model.forward_packed(
-        patches,
-        vit_metadata["vit_cos"],
-        vit_metadata["vit_sin"],
-        vit_metadata["cu_seqlens"],
-        vit_metadata["max_seqlen"],
-    )
-    rows = aligner.forward_packed(
-        hidden_states, merge_metadata["merge_idx"], merge_metadata["merge_mask"]
-    )
+    with get_offloader().onload(vision_model):
+        hidden_states = vision_model.forward_packed(
+            patches,
+            vit_metadata["vit_cos"],
+            vit_metadata["vit_sin"],
+            vit_metadata["cu_seqlens"],
+            vit_metadata["max_seqlen"],
+        )
+    with get_offloader().onload(aligner):
+        rows = aligner.forward_packed(
+            hidden_states, merge_metadata["merge_idx"], merge_metadata["merge_mask"]
+        )
     return list(rows.split([-(-h // r) * -(-w // r) for h, w in vit_grid]))
 
 

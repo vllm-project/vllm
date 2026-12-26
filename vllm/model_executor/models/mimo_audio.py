@@ -1333,9 +1333,7 @@ class MimoAudioEncoder(nn.Module):
         )
         return padded_audio
 
-    def get_audio_feature(
-        self, mel_specs: list[torch.Tensor]
-    ) -> tuple[torch.Tensor, list[int]]:
+    def forward(self, mel_specs: list[torch.Tensor]) -> tuple[torch.Tensor, list[int]]:
         """Encode mel spectrograms into LLM embedding space.
 
         Args:

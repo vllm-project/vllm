@@ -30,6 +30,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -1651,19 +1652,20 @@ class MiniCPMV4_6ForConditionalGeneration(
 
     def _run_vpm_layers(
         self,
-        layers: Iterable[nn.Module],
+        layers: nn.ModuleList,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
         varlen: Idefics2VarlenMetadata | None,
     ) -> torch.Tensor:
-        if varlen is not None:
-            hidden_states = varlen.pack(hidden_states)
-            for layer in layers:
-                hidden_states = layer(hidden_states, varlen=varlen)
-            hidden_states = varlen.unpack(hidden_states)
-        else:
-            for layer in layers:
-                hidden_states = layer(hidden_states, attention_mask=attention_mask)
+        with get_offloader().onload(layers):
+            if varlen is not None:
+                hidden_states = varlen.pack(hidden_states)
+                for layer in layers:
+                    hidden_states = layer(hidden_states, varlen=varlen)
+                hidden_states = varlen.unpack(hidden_states)
+            else:
+                for layer in layers:
+                    hidden_states = layer(hidden_states, attention_mask=attention_mask)
         return hidden_states
 
     def get_vision_hidden_states(
@@ -1705,11 +1707,12 @@ class MiniCPMV4_6ForConditionalGeneration(
         for i in range(B):
             patch_attn_mask[i, : num_patches[i]] = True
 
-        hidden_states = self.vpm.embeddings(
-            self.input_norm(all_pixel_values, target_dtype),
-            patch_attention_mask=patch_attn_mask.unsqueeze(1),
-            tgt_sizes=tgt_sizes,
-        )
+        with get_offloader().onload(self.vpm.embeddings):
+            hidden_states = self.vpm.embeddings(
+                self.input_norm(all_pixel_values, target_dtype),
+                patch_attention_mask=patch_attn_mask.unsqueeze(1),
+                tgt_sizes=tgt_sizes,
+            )
 
         varlen = None
         attention_mask = None
@@ -1758,7 +1761,8 @@ class MiniCPMV4_6ForConditionalGeneration(
         )
 
         # 4. Post layernorm
-        hidden_states = self.vpm.post_layernorm(hidden_states)
+        with get_offloader().onload(self.vpm.post_layernorm):
+            hidden_states = self.vpm.post_layernorm(hidden_states)
 
         # 5. MLP merger → list of per-slice tensors
         return self.merger(hidden_states, tgt_sizes)
