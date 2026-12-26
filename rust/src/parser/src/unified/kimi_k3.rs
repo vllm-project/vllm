@@ -935,7 +935,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(piece) => Some(piece.text.as_str()),
+                    UnifiedParserEvent::Text { text: piece, .. } => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()

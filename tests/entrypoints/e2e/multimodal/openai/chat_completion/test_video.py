@@ -12,6 +12,8 @@ from vllm.assets.base import VLLM_S3_BUCKET_URL
 from vllm.multimodal.utils import encode_video_url, fetch_video
 from vllm.platforms import current_platform
 
+pytestmark = pytest.mark.skip_rust_frontend("does not support --media-io-kwargs")
+
 MODEL_NAME = "llava-hf/llava-onevision-qwen2-0.5b-ov-hf"
 MAXIMUM_VIDEOS = 3
 

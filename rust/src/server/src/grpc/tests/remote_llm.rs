@@ -10,12 +10,14 @@ use std::num::NonZeroU32;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use expect_test::expect;
+use itertools::Itertools as _;
 use serde_json::json;
 use tower::Service as _;
 use vllm_chat::ChatMessage;
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
 };
+use vllm_engine_core_client::protocol::output::RequestError;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::stats::PrefillStats;
@@ -1179,155 +1181,129 @@ async fn remote_llm_non_stream_disconnect_aborts_the_worker_request() {
     server_task.abort();
 }
 
-/// Sends "h" and then finishes the request with an engine error.
-fn h_then_engine_error<'a>(
-    _dealer: &'a mut DealerSocket,
-    push: &'a mut PushSocket,
-    request_id: String,
-) -> TestFuture<'a> {
-    boxed_test_future(async move {
-        send_outputs(
-            push,
-            RequestBatchOutputs {
-                outputs: vec![
-                    first_output_with_cached_tokens(&request_id),
-                    request_output(&request_id, vec![], Some(EngineCoreFinishReason::Error)),
-                ],
+/// Finishes the request with an engine error, after the token "h" if
+/// `after_token`.
+fn engine_error(
+    after_token: bool,
+    error: Option<RequestError>,
+) -> impl for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket, String) -> TestFuture<'a>
++ Clone
++ Send
++ 'static {
+    move |_dealer, push, request_id| {
+        boxed_test_future(async move {
+            let failed = EngineCoreOutput {
+                error: error.map(Box::new),
+                ..request_output(&request_id, vec![], Some(EngineCoreFinishReason::Error))
+            };
+            let outputs = after_token
+                .then(|| first_output_with_cached_tokens(&request_id))
+                .into_iter()
+                .chain([failed])
+                .collect();
+            let batch = RequestBatchOutputs {
+                outputs,
                 ..Default::default()
-            }
-            .into(),
-        )
-        .await;
-    })
+            };
+            send_outputs(push, batch.into()).await;
+        })
+    }
 }
 
-/// An engine error after the first token is a 500 for a non-streaming request
-/// and an error event after the first chunk for a streaming one, as with a
-/// local engine.
-///
-/// Unlike a local engine, which answers "Internal server error", the message
-/// carries the worker's status message. Pinned here as the current behavior.
+/// An error the worker's engine reports, before or after the first token, reads
+/// the same as from a local engine: status, message, usage and all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn remote_llm_engine_error_reaches_the_client() {
-    let mut summary = Vec::new();
-    for stream in [false, true] {
-        let body = json!({
-            "model": "test-model",
-            "messages": chat_messages(),
-            "max_tokens": 8,
-            "stream": stream,
-        });
-        let response = post_matching_local("/v1/chat/completions", body, h_then_engine_error).await;
-        if stream {
-            let events = response["body"].as_array().expect("sse events");
-            summary.push(json!({
-                "status": response["status"],
-                "event_count": events.len(),
-                "error": events.last().expect("terminal error event")["error"],
-            }));
-        } else {
-            summary.push(json!({
-                "status": response["status"],
-                "error": response["body"]["error"],
-            }));
+async fn remote_llm_engine_errors_match_local() {
+    let error = |code: &str, retryable| {
+        Some(RequestError {
+            code: code.to_string(),
+            message: format!("{code} message"),
+            retryable,
+        })
+    };
+    let errors = [
+        None,
+        error(RequestError::VALIDATION_ERROR, false),
+        error("engine_paused", true),
+        error("engine_bug", false),
+    ];
+    let chat = |stream| json!({"model": "test-model", "messages": chat_messages(), "max_tokens": 8, "stream": stream});
+    let requests = [
+        ("/v1/chat/completions", chat(false)),
+        ("/v1/chat/completions", chat(true)),
+        (
+            "/v1/responses",
+            json!({"model": "test-model", "input": "hello", "max_output_tokens": 8, "stream": true}),
+        ),
+    ];
+
+    let mut lines = Vec::new();
+    for (after_token, error) in [false, true].into_iter().cartesian_product(errors) {
+        let code = error.as_ref().map_or("none", |error| &error.code);
+        lines.push(format!("{code}, after a token: {after_token}"));
+        for (uri, body) in &requests {
+            let script = engine_error(after_token, error.clone());
+            let (app, server_task, engine_task) = remote_llm_app(
+                FakeTextBackend::default(),
+                serve_request(script.clone(), drop),
+            )
+            .await;
+            let mut remote = post_json(app, uri, body).await;
+            finish_engine(engine_task).await;
+            server_task.abort();
+            let (app, engine_task) = local_app(serve_request(script, drop)).await;
+            let mut local = post_json(app, uri, body).await;
+            finish_engine(engine_task).await;
+
+            normalize(&mut remote.1);
+            normalize(&mut local.1);
+            assert_eq!(remote, local, "{uri} {body}");
+
+            let (status, body) = remote;
+            let last = body.as_array().map_or(&body, |events| events.last().expect("events"));
+            let failed = last.get("response").unwrap_or(last);
+            lines.push(format!(
+                "  {uri}: {} {} total_tokens={}",
+                status.as_u16(),
+                failed["error"],
+                failed["usage"]["total_tokens"]
+            ));
         }
     }
-
     expect![[r#"
-        [
-          {
-            "status": 500,
-            "error": {
-              "message": "failed to collect chat completion response: remote error: code: 'Internal error', message: \"engine failed during generation\"",
-              "type": "InternalServerError",
-              "param": null,
-              "code": 500
-            }
-          },
-          {
-            "status": 200,
-            "event_count": 3,
-            "error": {
-              "message": "chat stream failed: remote error: code: 'Internal error', message: \"engine failed during generation\"",
-              "type": "InternalServerError",
-              "param": null,
-              "code": 500
-            }
-          }
-        ]"#]]
-    .assert_eq(&pretty(&json!(summary)));
-}
-
-/// An engine error mid-stream ends a streaming `/v1/responses` with
-/// `response.failed`. A local engine reports the usage and that the model
-/// failed. Over `GrpcLlm` the worker turns the error into a gRPC status, so
-/// the usage never arrives and the message differs. Pinned here as the current
-/// behavior.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn remote_llm_responses_stream_engine_error_differs_from_local() {
-    let body = json!({"model": "test-model", "input": "hello", "stream": true});
-    let (app, server_task, engine_task) = remote_llm_app(
-        FakeTextBackend::default(),
-        serve_request(h_then_engine_error, drop),
-    )
-    .await;
-    let (_, remote) = post_json(app, "/v1/responses", &body).await;
-    finish_engine(engine_task).await;
-    server_task.abort();
-    let (app, engine_task) = local_app(serve_request(h_then_engine_error, drop)).await;
-    let (_, local) = post_json(app, "/v1/responses", &body).await;
-    finish_engine(engine_task).await;
-
-    let [remote, local] = [remote, local].map(|events| {
-        let last = events.as_array().and_then(|e| e.last()).expect("events").clone();
-        let response = &last["response"];
-        json!({
-            "type": last["type"],
-            "status": response["status"],
-            "usage": response["usage"],
-            "error": response["error"],
-        })
-    });
-    expect![[r#"
-        {
-          "remote": {
-            "type": "response.failed",
-            "status": "failed",
-            "usage": null,
-            "error": {
-              "code": "server_error",
-              "message": "The response stream failed before generation completed."
-            }
-          },
-          "local": {
-            "type": "response.failed",
-            "status": "failed",
-            "usage": {
-              "input_tokens": 5,
-              "input_tokens_details": {
-                "cached_tokens": 2,
-                "cache_write_tokens": 3,
-                "input_tokens_per_turn": [],
-                "cached_tokens_per_turn": []
-              },
-              "output_tokens": 1,
-              "output_tokens_details": {
-                "reasoning_tokens": 0,
-                "tool_output_tokens": 0,
-                "output_tokens_per_turn": [],
-                "tool_output_tokens_per_turn": []
-              },
-              "total_tokens": 6
-            },
-            "error": {
-              "code": "server_error",
-              "message": "The model failed to generate a response."
-            }
-          }
-        }"#]]
-    .assert_eq(&pretty(&json!({"remote": remote, "local": local})));
+        none, after a token: false
+          /v1/chat/completions: 500 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/chat/completions: 200 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=5
+        validation_error, after a token: false
+          /v1/chat/completions: 400 {"message":"validation_error message","type":"BadRequestError","param":null,"code":400} total_tokens=null
+          /v1/chat/completions: 200 {"message":"validation_error message","type":"BadRequestError","param":null,"code":400} total_tokens=null
+          /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=5
+        engine_paused, after a token: false
+          /v1/chat/completions: 503 {"message":"engine_paused message","type":"ServiceUnavailableError","param":null,"code":503} total_tokens=null
+          /v1/chat/completions: 200 {"message":"engine_paused message","type":"ServiceUnavailableError","param":null,"code":503} total_tokens=null
+          /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=5
+        engine_bug, after a token: false
+          /v1/chat/completions: 500 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/chat/completions: 200 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=5
+        none, after a token: true
+          /v1/chat/completions: 500 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/chat/completions: 200 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=6
+        validation_error, after a token: true
+          /v1/chat/completions: 400 {"message":"validation_error message","type":"BadRequestError","param":null,"code":400} total_tokens=null
+          /v1/chat/completions: 200 {"message":"validation_error message","type":"BadRequestError","param":null,"code":400} total_tokens=null
+          /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=6
+        engine_paused, after a token: true
+          /v1/chat/completions: 503 {"message":"engine_paused message","type":"ServiceUnavailableError","param":null,"code":503} total_tokens=null
+          /v1/chat/completions: 200 {"message":"engine_paused message","type":"ServiceUnavailableError","param":null,"code":503} total_tokens=null
+          /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=6
+        engine_bug, after a token: true
+          /v1/chat/completions: 500 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/chat/completions: 200 {"message":"Internal server error","type":"InternalServerError","param":null,"code":500} total_tokens=null
+          /v1/responses: 200 {"code":"server_error","message":"The model failed to generate a response."} total_tokens=6"#]].assert_eq(&lines.join("\n"));
 }
 
 /// What `ScriptedInference` answers `GenerateStream` with: a status before the
@@ -1550,9 +1526,9 @@ async fn remote_llm_rejects_unsupported_fields() {
 
     expect![[r#"
         n: 400 BadRequestError param="n > 1" "`n > 1` is not supported"
-        vllm_xargs: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\""
-        kv_transfer_params: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\""
-        X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\"""#]].assert_eq(&lines.join("\n"));
+        vllm_xargs: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called"
+        kv_transfer_params: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called"
+        X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called""#]].assert_eq(&lines.join("\n"));
 }
 
 /// A worker whose model is shorter than the frontend's limit rejects a prompt
@@ -1593,7 +1569,7 @@ async fn remote_llm_worker_rejection_is_a_bad_request() {
             "status": 400,
             "body": {
               "error": {
-                "message": "code: 'Client specified an invalid argument', message: \"This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.\"",
+                "message": "This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.",
                 "type": "BadRequestError",
                 "param": null,
                 "code": 400
@@ -1604,7 +1580,7 @@ async fn remote_llm_worker_rejection_is_a_bad_request() {
             "status": 400,
             "body": {
               "error": {
-                "message": "code: 'Client specified an invalid argument', message: \"This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.\"",
+                "message": "This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.",
                 "type": "BadRequestError",
                 "param": null,
                 "code": 400

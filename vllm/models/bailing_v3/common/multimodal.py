@@ -25,6 +25,7 @@ from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsMRoPE,
     SupportsMultiModal,
     SupportsPP,
@@ -498,6 +499,7 @@ class BailingMoeV3VLForConditionalGeneration(
     IsHybrid,
     SupportsMultiModal,
     SupportsPP,
+    SupportsEagle3,
     SupportsMRoPE,
 ):
     """Native vLLM wrapper for `BailingMoeV3VLConfig` checkpoints."""
@@ -696,7 +698,7 @@ class BailingMoeV3VLForConditionalGeneration(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         if intermediate_tensors is not None:
             inputs_embeds = None
         return self.language_model(

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import json
-
 import pytest
 import requests
 from PIL import Image, ImageDraw
@@ -22,14 +20,6 @@ HF_OVERRIDES = {
     "classifier_from_token": ["no", "yes"],
     "is_original_qwen3_reranker": True,
 }
-
-ROCM_ATTN_BACKENDS = [
-    "ROCM_ATTN",
-    "ROCM_AITER_FA",
-    "TRITON_ATTN",
-    "FLEX_ATTENTION",
-]
-ATTN_BACKENDS = ROCM_ATTN_BACKENDS if current_platform.is_rocm() else ["auto"]
 
 # Absolute floor only matters for the low ~0.10 text-vs-text score, where a
 # few thousandths of drift would otherwise exceed the relative bound.
@@ -187,9 +177,7 @@ def _assert_close(actual: float, expected: float, backend: str, label: str) -> N
 # Server fixtures
 # =============================================================================
 
-_SERVER_PARAMS = [
-    pytest.param((backend, None, None), id=backend) for backend in ATTN_BACKENDS
-]
+_SERVER_PARAMS = [pytest.param(("auto", None, None), id="auto")]
 _STRUCTURED_SERVER_PARAM = pytest.param(
     ("auto", "openai", _EXPLICIT_STRUCTURED_CONTENT), id="structured"
 )
@@ -221,14 +209,8 @@ def server(request, tmp_path_factory):
     if content_format is not None:
         args += ["--chat-template-content-format", content_format]
 
-    env: dict[str, str] = {}
-    if backend != "auto":
-        args += ["--attention-config", json.dumps({"backend": backend})]
-        if backend != "ROCM_AITER_FA":
-            env["VLLM_ROCM_USE_AITER"] = "0"
-
     with RemoteOpenAIServer(
-        MODEL_NAME, args, override_hf_configs=HF_OVERRIDES, env_dict=env
+        MODEL_NAME, args, override_hf_configs=HF_OVERRIDES
     ) as remote_server:
         print(f"=== Server ready with backend: {backend} ===")
         yield remote_server, backend

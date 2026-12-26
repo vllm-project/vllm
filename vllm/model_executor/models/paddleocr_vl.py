@@ -1275,8 +1275,8 @@ class PaddleOCRVLForConditionalGeneration(
         del max_frames_per_batch, path, axis_keys
         vision_cfg = self.config.vision_config
         m = self.visual.spatial_merge_size
-        per_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-        grid_config = [(1, m, per_item_output * m) for _ in range(max_batch_size)]
+        # Capture the exact token budget; cu_seqlens is padded separately.
+        grid_config = [(1, m, token_budget * m)]
         total_patches = sum(t * h * w for t, h, w in grid_config)
 
         dummy_pixel_values = torch.zeros(

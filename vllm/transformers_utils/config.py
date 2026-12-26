@@ -198,6 +198,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     ergo="ErgoConfig",
     k3_dspark="K3DSparkConfig",
     funaudiochat="FunAudioChatConfig",
+    qwen_audio_jev="QwenAudioJevConfig",
     hy_v4="HYV4Config",
     hy_v4_vl="HYV4VLConfig",
     hy_v4_flash="HYV4FlashConfig",
