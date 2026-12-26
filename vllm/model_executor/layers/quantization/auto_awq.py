@@ -13,6 +13,7 @@ from vllm import _custom_ops as ops
 from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
+    MPLinearKernel,
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
 )
@@ -324,11 +325,12 @@ class AutoAWQConfig(QuantizationConfig):
             if current_platform.is_cpu() or current_platform.is_xpu():
                 return AutoAWQMarlinLinearMethod(self)
 
-            # On CUDA and ROCm, use it when Marlin-style kernels are supported
-            # and not in batch invariant mode (the kernels are not batch
-            # invariant).
+            # On CUDA and ROCm, use it when Marlin-style kernels are supported.
+            # In batch-invariant mode it falls back to dequantizing unless the
+            # selected kernel is batch invariant, which only CUDA selection
+            # prefers; ROCm keeps AutoAWQLinearMethod.
             use_marlin = (
-                not envs.VLLM_BATCH_INVARIANT
+                not (envs.VLLM_BATCH_INVARIANT and current_platform.is_rocm())
                 and current_platform.is_cuda_alike()
                 and check_marlin_supported(
                     self.quant_type, self.group_size, self.zero_point
@@ -466,10 +468,23 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
         )
 
         kernel_type = choose_mp_linear_kernel(mp_linear_kernel_config)
-
-        if kernel_type.__name__ not in self._kernel_backends_being_used:
-            logger.debug("Using %s for AutoAWQMarlinLinearMethod", kernel_type.__name__)
-            self._kernel_backends_being_used.add(kernel_type.__name__)
+        # Marlin picks its tiling from the number of tokens. In batch-invariant
+        # mode run the selection only if it is batch invariant (Humming), else
+        # AutoAWQLinearMethod on the checkpoint layout.
+        self.kernel: MPLinearKernel | None = None
+        if envs.VLLM_BATCH_INVARIANT and not kernel_type.supports_batch_invariance():
+            self.fallback = AutoAWQLinearMethod(self.quant_config)
+        else:
+            self.kernel = kernel_type(
+                mp_linear_kernel_config,
+                w_q_param_name="qweight",
+                w_s_param_name="scales",
+                w_zp_param_name="qzeros",
+            )
+        backend = type(self.kernel or self.fallback).__name__
+        if backend not in self._kernel_backends_being_used:
+            logger.debug("Using %s for AutoAWQMarlinLinearMethod", backend)
+            self._kernel_backends_being_used.add(backend)
 
         # Weights are loaded in AWQ checkpoint format (packed along output dim).
         # Conversion to GPTQ-like format happens in process_weights_after_loading.
@@ -516,13 +531,6 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
         layer.register_parameter("qzeros", qzeros)
         layer.register_parameter("scales", scales)
 
-        self.kernel = kernel_type(
-            mp_linear_kernel_config,
-            w_q_param_name="qweight",
-            w_s_param_name="scales",
-            w_zp_param_name="qzeros",
-        )
-
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if is_weights_pre_processed():
             if not self.supports_pre_processed_weights:
@@ -530,6 +538,8 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
                     "Pre-processed AWQ/GPTQ weights require Marlin with "
                     "FP16 or BF16 activations"
                 )
+            return
+        if self.kernel is None:
             return
         # AWQ checkpoints use a non-standard packing order and pack qweight
         # along the output dimension. Convert to the standard format
@@ -546,6 +556,8 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.kernel is None:
+            return self.fallback.apply(layer, x, bias)
         return self.kernel.apply_weights(layer, x, bias)
 
 
