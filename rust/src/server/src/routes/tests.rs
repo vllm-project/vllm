@@ -11403,6 +11403,114 @@ async fn prompt_tokens_details_report_created_cache_tokens() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn stream_chat_first_chunk_reports_prompt_tokens_details() {
+    for (enable_details, force_usage, continuous_usage) in [
+        (true, false, false),
+        (false, false, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+            b"engine-openai",
+            |request_id| {
+                RequestBatchOutputs {
+                    outputs: vec![
+                        EngineCoreOutput {
+                            prefill_stats: Some(Box::new(PrefillStats {
+                                num_prompt_tokens: 5,
+                                num_cached_tokens: 2,
+                                num_local_cached_tokens: 2,
+                                num_cache_creation_tokens: 3,
+                                ..Default::default()
+                            })),
+                            ..request_output(request_id, vec![b'h' as u32], None)
+                        },
+                        request_output(
+                            request_id,
+                            vec![b'i' as u32],
+                            Some(EngineCoreFinishReason::Stop),
+                        ),
+                    ],
+                    ..Default::default()
+                }
+                .into()
+            },
+            |_| {},
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let mut app = build_router(Arc::new(
+            AppState::new(vec!["model".to_string()], chat).with_api_server_options(
+                ApiServerOptions {
+                    enable_prompt_tokens_details: enable_details,
+                    force_include_usage: force_usage,
+                    ..Default::default()
+                },
+            ),
+        ));
+        let response = app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "model",
+                            "messages": [{"role": "user", "content": "hello"}],
+                            "stream": true,
+                            "stream_options": {
+                                "include_usage": true,
+                                "continuous_usage_stats": continuous_usage,
+                            },
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.await.expect("mock engine task");
+        let text = std::str::from_utf8(&body).expect("utf8 body");
+        let chunks = sse_json_payloads(text);
+        let first = chunks.first().expect("first chunk");
+        let last = chunks.last().expect("final usage chunk");
+        assert_eq!(first["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(last["choices"], json!([]));
+        let details = json!({"cached_tokens": 2, "created_cache_tokens": 3});
+        if continuous_usage || force_usage {
+            assert_eq!(first["usage"]["completion_tokens"], 0, "{text}");
+            if enable_details {
+                assert_eq!(first["usage"]["prompt_tokens_details"], details, "{text}");
+            } else {
+                assert!(
+                    first["usage"].get("prompt_tokens_details").is_none(),
+                    "{text}"
+                );
+            }
+        } else {
+            assert!(first["usage"].is_null(), "{text}");
+        }
+        for chunk in &chunks[1..chunks.len() - 1] {
+            assert!(
+                chunk["usage"].get("prompt_tokens_details").is_none(),
+                "{text}"
+            );
+        }
+        if enable_details {
+            assert_eq!(last["usage"]["prompt_tokens_details"], details, "{text}");
+        } else {
+            assert!(
+                last["usage"].get("prompt_tokens_details").is_none(),
+                "{text}"
+            );
+        }
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn non_stream_completions_echo_prepends_prompt_text() {
     let (app, engine_task) = test_app_with_engine_handle().await;
     let response = app

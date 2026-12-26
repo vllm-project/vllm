@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_llm::TokenUsage;
+use vllm_llm::{PromptCacheUsage, TokenUsage};
 
 use super::types::Usage;
 
@@ -62,11 +62,19 @@ impl ContinuousUsage {
 
     /// Build a streaming usage snapshot without prompt cache details.
     pub(crate) fn to_usage(&self) -> Usage {
+        self.to_usage_with_prompt_details(None)
+    }
+
+    /// Build a streaming usage snapshot with the prompt totals available at start.
+    pub(crate) fn to_usage_with_prompt_details(
+        &self,
+        prompt_cache_usage: Option<PromptCacheUsage>,
+    ) -> Usage {
         let usage = TokenUsage {
             prompt_token_count: self.prompt_tokens,
             output_token_count: self.output_tokens,
-            prompt_cache_usage: Default::default(),
+            prompt_cache_usage: prompt_cache_usage.unwrap_or_default(),
         };
-        Usage::from_token_usage(usage, false, self.reasoning_tokens)
+        Usage::from_token_usage(usage, prompt_cache_usage.is_some(), self.reasoning_tokens)
     }
 }
