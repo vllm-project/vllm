@@ -7,21 +7,23 @@ import json
 from dataclasses import replace
 
 from vllm.parser.qwen3 import (
-    _PARAM_RE,
-    _PARTIAL_PARAM_RE,
     CHATML_TURN_BOUNDARIES,
     Qwen3Parser,
+    _find_pending_param_end,
     _param_value_extender,
+    _qwen3_parse_params,
     qwen3_config,
 )
 
 
 def _mimo_arg_converter(raw_args: str, partial: bool) -> str:
-    params = {m.group(1): m.group(2) for m in _PARAM_RE.finditer(raw_args)}
-    if partial:
-        match = _PARTIAL_PARAM_RE.search(_PARAM_RE.sub("", raw_args))
-        if match and match.group(1):
-            params[match.group(1)] = match.group(2)
+    params, open_param = _qwen3_parse_params(raw_args, partial, trim_newlines=False)
+    if open_param is not None and open_param.group(1):
+        value = open_param.group(2)
+        pending = _find_pending_param_end(value)
+        if pending is not None:
+            value = value[:pending]
+        params[open_param.group(1)] = value
     return json.dumps(params, ensure_ascii=False)
 
 
