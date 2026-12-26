@@ -38,7 +38,7 @@ from vllm.multimodal.video_decoders import (
     VideoSourceMetadata,
     VideoTargetMetadata,
 )
-from vllm.transformers_utils.processor import get_processor_config
+from vllm.transformers_utils.processor import cached_get_processor_config
 
 AUDIO_TARGET_SAMPLE_RATE = 24000
 
@@ -498,7 +498,9 @@ class MuseSparkOmniProcessingInfo(BaseProcessingInfo):
     @cached_property
     def processor_config(self) -> dict[str, Any]:
         model_config = self.ctx.model_config
-        return get_processor_config(model_config.model, revision=model_config.revision)
+        return cached_get_processor_config(
+            model_config.model, revision=model_config.revision
+        )
 
     @property
     def audio_sample_rate(self) -> int:
