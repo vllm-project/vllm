@@ -505,6 +505,13 @@ class Scheduler(SchedulerInterface):
             self.mamba_partial_cache_hit
             and self.kv_cache_manager.mamba_shared_prefix_checkpoint
         )
+        # Sparse retention (prefix_cache_retention_interval == 0) only caches
+        # semantic boundaries (replay / shared-prefix), never interior block
+        # boundaries, so interior prefill chunks need not floor to block_size.
+        self.mamba_sparse_retention = (
+            self.need_mamba_block_aligned_split
+            and kv_cache_config.prefix_cache_retention_interval == 0
+        )
 
         # Counts of non-empty steps scheduled / processed. update_from_output
         # is called once per scheduled step in FIFO order, so these stay in sync.
@@ -700,19 +707,36 @@ class Scheduler(SchedulerInterface):
         )
         if use_internal_checkpoint:
             last_cache_position = 0
-        # Invariant: slot p holds the state after exactly (p + 1) * block_size
-        # tokens. State is written at chunk ends, so chunk ends must be block
-        # aligned. Exempt: the prompt's last chunk, whose slot decode advances
-        # to the boundary. A block too wide for one chunk advances sub-block
-        # and re-aligns at the next boundary.
+        # Under dense retention, slot p holds the state after (p + 1) *
+        # block_size tokens, so interior chunk ends must be block-aligned.
+        # Under sparse retention (prefix_cache_retention_interval == 0),
+        # interior block boundaries are discarded by reachable_block_mask and
+        # crossed mid-block slots are skipped via _mid_block_states, so
+        # interior chunks only align to the finer internal-checkpoint grid
+        # (when active) instead of discarding up to block_size - 1 tokens.
+        sparse_retention = getattr(self, "mamba_sparse_retention", False)
         if end < prefill_end:
-            max_prefill_tokens = self.max_num_scheduled_tokens
-            long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
-            if long_prefill_threshold > 0:
-                max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
-            aligned_end = end // block_size * block_size
-            if aligned_end > start or block_size <= max_prefill_tokens:
-                end = aligned_end
+            interior_align = block_size
+            if sparse_retention:
+                if (
+                    self.mamba_has_prefill_checkpoint_blocks
+                    and self.mamba_partial_cache_hit
+                ):
+                    ckpt_align = self.mamba_prefill_checkpoint_alignment or 1
+                    fine_align = lcm(self.hash_block_size, ckpt_align)
+                    interior_align = fine_align if fine_align < block_size else 1
+                else:
+                    interior_align = 1
+            if interior_align > 1:
+                max_prefill_tokens = self.max_num_scheduled_tokens
+                long_prefill_threshold = (
+                    self.scheduler_config.long_prefill_token_threshold
+                )
+                if long_prefill_threshold > 0:
+                    max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
+                aligned_end = end // interior_align * interior_align
+                if aligned_end > start or interior_align <= max_prefill_tokens:
+                    end = aligned_end
 
         next_block_boundary = (start // block_size + 1) * block_size
         tail_boundary = (
@@ -735,10 +759,13 @@ class Scheduler(SchedulerInterface):
             else block_floored
         )
         stops = (
-            # Same invariant: a chunk starting mid-block stops at the boundary
-            # rather than running past it.
+            # Dense retention must land on the block end before crossing it;
+            # sparse retention skips interior boundaries because crossed
+            # mid-block slots are tracked in MambaManager._mid_block_states.
             next_block_boundary
-            if start % block_size != 0 and not use_internal_checkpoint
+            if start % block_size != 0
+            and not use_internal_checkpoint
+            and not sparse_retention
             else 0,
             # Never run past the last cacheable block boundary mid-chunk.
             last_cache_position,
