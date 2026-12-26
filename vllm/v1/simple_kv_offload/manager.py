@@ -851,6 +851,9 @@ class SimpleCPUOffloadScheduler:
         """Return confirmed eager blocks, cursor advances, and event metadata."""
         assert self._kv_cache_manager is not None
         gpu_block_ids: list[int] = []
+        # A block table can repeat a GPU block (e.g. SWA reuse), and in-flight
+        # tracking only covers earlier requests.
+        selected_gpu_block_ids: set[int] = set()
         advanced_per_group = [0] * len(self.cpu_kv_cache_config.kv_cache_groups)
         block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = (
             [] if self.enable_kv_cache_events else None
@@ -898,7 +901,8 @@ class SimpleCPUOffloadScheduler:
                     gpu_block_id
                 ).block_hash
                 if (
-                    self._classify_store_candidate(gpu_block_id, primary_block_hash)
+                    gpu_block_id in selected_gpu_block_ids
+                    or self._classify_store_candidate(gpu_block_id, primary_block_hash)
                     is not _StoreAdmission.READY
                 ):
                     advanced_per_group[g] += 1
@@ -906,6 +910,7 @@ class SimpleCPUOffloadScheduler:
                 if len(gpu_block_ids) >= num_free:
                     break
                 assert primary_block_hash is not None
+                selected_gpu_block_ids.add(gpu_block_id)
                 gpu_block_ids.append(gpu_block_id)
                 advanced_per_group[g] += 1
                 if block_meta is not None:
