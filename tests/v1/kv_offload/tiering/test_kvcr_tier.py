@@ -37,6 +37,7 @@ from vllm.v1.kv_offload.base import (
     Medium,
     OffloadKey,
     ReqContext,
+    RequestOffloadingContext,
     ScheduleEndContext,
     make_offload_key,
 )
@@ -217,6 +218,36 @@ def _deliver_raises(
     request_id: str | None = None,
 ) -> OpHandle:
     raise RuntimeError("deliver rejected")
+
+
+def _pin_parent(job_id: int) -> Any:
+    class Parent:
+        def on_new_request(self, req_context):
+            return RequestOffloadingContext()
+
+        def claim_hits(self, requested_keys, req_context, *, promote=True):
+            assert promote is False
+            job = TieringTransferJob(
+                job_id=job_id,
+                keys=requested_keys,
+                chunk_ids=np.array([1], dtype=np.int32),
+                kind=JobKind.SERVE,
+                req_context=req_context,
+            )
+            return ClaimResult(
+                job,
+                pending_keys=[],
+                missing_keys=[],
+                rejected_keys=[],
+            )
+
+        def on_request_finished(self, req_context):
+            pass
+
+        def on_demand(self, demanded_keys, at):
+            pass
+
+    return Parent()
 
 
 def _make_tier(
@@ -563,7 +594,7 @@ def test_kvcr_tier_serves_primary_pin_request(
     class Parent:
         def on_new_request(self, req_context):
             lifecycle.append("new")
-            return SimpleNamespace()
+            return RequestOffloadingContext()
 
         def lookup(self, keys, req_context):
             return [
@@ -799,6 +830,362 @@ def test_kvcr_tier_reports_failed_load_when_deliver_raises(monkeypatch):
     tier.submit_load(_job(12, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
 
     assert list(tier.get_finished_jobs()) == [JobResult(12, False)]
+
+
+def test_kvcr_poll_failure_preserves_queued_and_defers_failed_promotion(
+    monkeypatch,
+):
+    """A dead progress thread preserves queued failures and defers promotion reuse."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    key = OffloadKey(b"k0")
+    close_started = threading.Event()
+    allow_close = threading.Event()
+    orig_close = kvcr.close
+
+    def close():
+        close_started.set()
+        assert allow_close.wait(timeout=5)
+        orig_close()
+
+    monkeypatch.setattr(kvcr, "close", close)
+    try:
+        tier.submit_store(_store_job(11, ReqContext(req_id="store"), key, 2))
+        tier.submit_load(_job(12, ReqContext(req_id="load"), key, 3))
+        kvcr.completed.clear()
+
+        monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+        tier.submit_load(_job(13, ReqContext(req_id="rejected"), key, 4))
+
+        def poll_raises():
+            raise RuntimeError("progress thread died")
+
+        monkeypatch.setattr(kvcr, "poll_completed", poll_raises)
+        results = {result.job_id: result for result in tier.get_finished_jobs()}
+
+        assert set(results) == {11, 12, 13}
+        assert all(not result.success for result in results.values())
+        assert results[11].deferred_release is None
+        assert results[13].deferred_release is None
+        deferred_release = results[12].deferred_release
+        assert deferred_release is not None
+        assert close_started.wait(timeout=1)
+        assert not deferred_release.is_set()
+
+        allow_close.set()
+        assert deferred_release.wait(timeout=1)
+        tier.drain_jobs()
+    finally:
+        allow_close.set()
+
+
+def test_kvcr_poll_failure_latches_and_gates_new_work(monkeypatch):
+    """After polling fails, the dead KVCR instance is not used again."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    key = OffloadKey(b"k0")
+    finish_ctx = ReqContext(
+        req_id="finished",
+        num_computed_tokens=16,
+        num_in_flight_tokens=0,
+        num_prompt_tokens=16,
+        num_tokens=16,
+    )
+    tier.on_request_keys([key], [16], finish_ctx)
+    bindings = kvcr.constructor_bindings
+    assert bindings is not None
+    bindings.request_pin((BlockKey(b"k0"),))
+    polls = 0
+
+    def poll_raises():
+        nonlocal polls
+        polls += 1
+        raise RuntimeError("progress thread died")
+
+    monkeypatch.setattr(kvcr, "poll_completed", poll_raises)
+    assert list(tier.get_finished_jobs()) == []
+    assert polls == 1
+    assert list(tier.get_finished_jobs()) == []
+    assert polls == 1
+
+    assert tier.get_stats() is None
+    assert tier.lookup([key], ReqContext(req_id="lookup"))[0] is LookupResult.MISS
+    parent = Mock()
+    tier.serve_external_requests(parent)
+    parent.assert_not_called()
+    assert bindings.poll_pin_results() == []
+    tier.on_request_finished(finish_ctx)
+    assert kvcr.align_sequence_calls == []
+    assert kvcr.discard_hint_calls == []
+    hint_ctx = ReqContext(
+        req_id="hinted",
+        kv_hints=KvHintsEnvelope(protocol_version="0.1", message_id="msg", actions=[]),
+    )
+    tier.on_new_request(hint_ctx)
+    assert kvcr.submit_hint_calls == []
+
+    tier.submit_store(_store_job(21, ReqContext(req_id="store"), key, 2))
+    tier.submit_load(_job(22, ReqContext(req_id="load"), key, 3))
+    assert kvcr.deliver_calls == []
+    assert kvcr.deposit_calls == []
+    results = list(tier.get_finished_jobs())
+    assert {(job.job_id, job.success) for job in results} == {
+        (21, False),
+        (22, False),
+    }
+    assert polls == 1
+    tier.drain_jobs()
+
+
+def test_kvcr_stats_failure_fails_inflight_jobs(monkeypatch):
+    """A stored progress failure observed from stats becomes job failures."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="store")
+    key = OffloadKey(b"k0")
+
+    tier.submit_store(_store_job(21, ctx, key, 2))
+    kvcr.completed.clear()
+
+    def stats_raises():
+        raise RuntimeError("progress thread died")
+
+    monkeypatch.setattr(kvcr, "get_stats", stats_raises)
+    assert tier.get_stats() is None
+
+    results = list(tier.get_finished_jobs())
+    assert [(job.job_id, job.success) for job in results] == [(21, False)]
+
+
+def test_kvcr_hint_failure_latches_without_raising(monkeypatch):
+    """A pre-latch hint failure enters the same failure path as polling."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    key = OffloadKey(b"k0")
+    tier.submit_store(_store_job(41, ReqContext(req_id="store"), key, 2))
+    kvcr.completed.clear()
+    hint_calls = 0
+
+    def submit_hint_raises(*args, **kwargs):
+        nonlocal hint_calls
+        hint_calls += 1
+        raise RuntimeError("progress loop died")
+
+    monkeypatch.setattr(kvcr, "submit_hint", submit_hint_raises)
+    hint = KvHintsEnvelope(protocol_version="0.1", message_id="msg", actions=[])
+    tier.on_new_request(ReqContext(req_id="hinted", kv_hints=hint))
+    assert hint_calls == 1
+
+    results = list(tier.get_finished_jobs())
+    assert [(job.job_id, job.success) for job in results] == [(41, False)]
+    tier.on_new_request(ReqContext(req_id="hinted-again", kv_hints=hint))
+    assert hint_calls == 1
+    assert tier.lookup([key], ReqContext(req_id="lookup"))[0] is LookupResult.MISS
+    tier.drain_jobs()
+
+
+def test_kvcr_close_timeout_keeps_memory_held_and_drain_raises(monkeypatch):
+    """Drain enforces the close deadline even while close() is blocked."""
+    monkeypatch.setattr(kvcr_manager, "_FAILED_CLOSE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(kvcr_manager, "_FAILED_CLOSE_RETRY_S", 0.001)
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    key = OffloadKey(b"k0")
+    tier.submit_load(_job(51, ReqContext(req_id="load"), key, 2))
+    kvcr.completed.clear()
+    close_started = threading.Event()
+    allow_close = threading.Event()
+    close_calls = 0
+
+    def close_never_finishes():
+        nonlocal close_calls
+        close_calls += 1
+        close_started.set()
+        assert allow_close.wait(timeout=5)
+        raise RuntimeError("not quiescent after close")
+
+    monkeypatch.setattr(kvcr, "close", close_never_finishes)
+
+    def poll_raises():
+        raise RuntimeError("progress thread died")
+
+    monkeypatch.setattr(kvcr, "poll_completed", poll_raises)
+    (result,) = tier.get_finished_jobs()
+    assert not result.success
+    deferred_release = result.deferred_release
+    assert deferred_release is not None
+    assert close_started.wait(timeout=1)
+    close_thread = tier._kvcr_close_thread
+    assert close_thread is not None
+    drain_errors: list[Exception] = []
+
+    def drain():
+        try:
+            tier.drain_jobs()
+        except Exception as exc:
+            drain_errors.append(exc)
+
+    drain_thread = threading.Thread(target=drain)
+    drain_thread.start()
+    try:
+        drain_thread.join(timeout=1)
+        assert not drain_thread.is_alive()
+        assert len(drain_errors) == 1
+        assert isinstance(drain_errors[0], RuntimeError)
+        assert "did not stop native operations" in str(drain_errors[0])
+        assert not deferred_release.is_set()
+        with pytest.raises(RuntimeError, match="did not stop native operations"):
+            tier.shutdown()
+    finally:
+        allow_close.set()
+        drain_thread.join(timeout=5)
+        close_thread.join(timeout=5)
+
+    assert close_calls == 1
+    assert not deferred_release.is_set()
+
+
+def test_kvcr_poll_failure_holds_active_pin_until_close(monkeypatch):
+    """A pin fails only after KVCR cleanup releases the primary memory."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    key = BlockKey(b"k0")
+
+    bindings = kvcr.constructor_bindings
+    assert bindings is not None
+    bindings.request_pin((key,))
+    tier.serve_external_requests(_pin_parent(31))
+    [(_, pin_result)] = bindings.poll_pin_results()
+    assert pin_result is not None
+    pin_handle, _ = pin_result
+    close_started = threading.Event()
+    allow_close = threading.Event()
+
+    def close():
+        close_started.set()
+        assert allow_close.wait(timeout=5)
+        assert bindings.release_pin(pin_handle)
+
+    monkeypatch.setattr(kvcr, "close", close)
+
+    def poll_raises():
+        raise RuntimeError("progress thread died")
+
+    monkeypatch.setattr(kvcr, "poll_completed", poll_raises)
+    try:
+        assert list(tier.get_finished_jobs()) == []
+        assert close_started.wait(timeout=1)
+        assert list(tier.get_finished_jobs()) == []
+
+        tier.submit_store(
+            _store_job(32, ReqContext(req_id="late"), OffloadKey(b"k1"), 2)
+        )
+        assert kvcr.deposit_calls == []
+
+        allow_close.set()
+        tier.drain_jobs()
+        results = list(tier.get_finished_jobs())
+        assert {(job.job_id, job.success) for job in results} == {
+            (31, False),
+            (32, False),
+        }
+    finally:
+        allow_close.set()
+
+
+def test_kvcr_poll_failure_reaps_pins_close_did_not_release(monkeypatch):
+    """Pins not released by KVCR close still fail after native work stops."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    key = BlockKey(b"k0")
+
+    bindings = kvcr.constructor_bindings
+    assert bindings is not None
+    bindings.request_pin((key,))
+    tier.serve_external_requests(_pin_parent(33))
+    [(_, pin_result)] = bindings.poll_pin_results()
+    assert pin_result is not None
+    pin_handle, _ = pin_result
+
+    def poll_raises():
+        raise RuntimeError("progress thread died")
+
+    monkeypatch.setattr(kvcr, "poll_completed", poll_raises)
+    drain_errors: list[Exception] = []
+    drained = threading.Event()
+
+    def drain():
+        try:
+            tier.drain_jobs()
+        except Exception as exc:
+            drain_errors.append(exc)
+        finally:
+            drained.set()
+
+    drain_thread = threading.Thread(target=drain)
+    try:
+        assert list(tier.get_finished_jobs()) == []
+        drain_thread.start()
+        assert drained.wait(timeout=1)
+        assert not drain_errors
+        assert list(tier.get_finished_jobs()) == [JobResult(33, False)]
+    finally:
+        bindings.release_pin(pin_handle)
+        if drain_thread.ident is not None:
+            drain_thread.join(timeout=5)
+
+
+def test_kvcr_pin_release_and_poll_preserve_results(monkeypatch):
+    """A concurrent pin release is not lost while poll swaps the result list."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+    key = BlockKey(b"k0")
+
+    bindings = kvcr.constructor_bindings
+    assert bindings is not None
+    bindings.request_pin((key,))
+    tier.serve_external_requests(_pin_parent(34))
+    [(_, pin_result)] = bindings.poll_pin_results()
+    assert pin_result is not None
+    pin_handle, _ = pin_result
+
+    original_job_result = kvcr_manager.JobResult
+    append_started = threading.Event()
+    allow_append = threading.Event()
+
+    def paused_job_result(*args, **kwargs):
+        append_started.set()
+        assert allow_append.wait(timeout=5)
+        return original_job_result(*args, **kwargs)
+
+    monkeypatch.setattr(kvcr_manager, "JobResult", paused_job_result)
+
+    def release():
+        assert bindings.release_pin(pin_handle)
+
+    release_thread = threading.Thread(target=release)
+    release_thread.start()
+    assert append_started.wait(timeout=1)
+    poll_results: list[JobResult] = []
+    poll_done = threading.Event()
+
+    def poll():
+        poll_results.extend(tier.get_finished_jobs())
+        poll_done.set()
+
+    poll_thread = threading.Thread(target=poll)
+    poll_thread.start()
+    try:
+        assert not poll_done.wait(timeout=0.2)
+    finally:
+        allow_append.set()
+        release_thread.join(timeout=5)
+        poll_thread.join(timeout=5)
+
+    assert poll_done.is_set()
+    assert poll_results == [original_job_result(34, True)]
 
 
 def test_kvcr_tier_skips_lookups_after_failed_delivery(monkeypatch):
