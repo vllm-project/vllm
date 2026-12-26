@@ -59,6 +59,7 @@ from vllm.v1.engine import (
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.engine.suffix_corpus import SuffixCorpusDocument
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
 from vllm.v1.engine.utils import (
     CoreEngineActorManager,
@@ -200,6 +201,14 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     def add_request(self, request: EngineCoreRequest) -> None:
+        raise NotImplementedError
+
+    def add_suffix_corpus_entries(self, entries: list[SuffixCorpusDocument]) -> None:
+        raise NotImplementedError
+
+    async def add_suffix_corpus_entries_async(
+        self, engine_index: int, entries: list[SuffixCorpusDocument]
+    ) -> None:
         raise NotImplementedError
 
     def profile(
@@ -457,6 +466,9 @@ class InprocClient(EngineCoreClient):
     def abort_requests(self, request_ids: list[str]) -> None:
         if len(request_ids) > 0:
             self.engine_core.abort_requests(request_ids)
+
+    def add_suffix_corpus_entries(self, entries: list[SuffixCorpusDocument]) -> None:
+        self.engine_core.add_suffix_corpus_entries(entries)
 
     def shutdown(self, timeout: float | None = None) -> None:
         if self._finalizer.detach() is not None:
@@ -805,6 +817,7 @@ class MPClient(EngineCoreClient):
             self.core_engines: list[EngineIdentity] = [
                 rank.to_bytes(2, "little") for rank in self.engine_ranks_managed
             ]
+            self._suffix_corpus_engines: set[EngineIdentity] = set()
 
             # Wait for ready messages from each engine on the input socket.
             # There is no deadline unless one is set explicitly: the launcher
@@ -829,7 +842,7 @@ class MPClient(EngineCoreClient):
                     )
                 identity, payload = sync_input_socket.recv_multipart()
                 identities.remove(identity)
-                self._apply_ready_response(payload)
+                self._apply_ready_response(payload, identity)
 
             self.core_engine: EngineIdentity = self.core_engines[0]
             self.utility_results: dict[int, AnyFuture] = {}
@@ -909,7 +922,9 @@ class MPClient(EngineCoreClient):
     def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         return self._kv_cache_groups
 
-    def _apply_ready_response(self, payload: bytes) -> None:
+    def _apply_ready_response(
+        self, payload: bytes, identity: EngineIdentity | None = None
+    ) -> None:
         """Decode an EngineCoreReadyResponse and sync any post-initialization
         config changes (e.g. auto-fitted max_model_len) back to the frontend."""
         vllm_config = self.vllm_config
@@ -918,6 +933,11 @@ class MPClient(EngineCoreClient):
             if payload
             else None
         )
+        if identity is not None:
+            if response is not None and response.suffix_corpus_capacity > 0:
+                self._suffix_corpus_engines.add(identity)
+            else:
+                self._suffix_corpus_engines.discard(identity)
         self._effective_attention_block_sizes.add(
             response.effective_attention_block_size if response is not None else None
         )
@@ -1135,6 +1155,13 @@ class SyncMPClient(MPClient):
     def abort_requests(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
             self._send_input(EngineCoreRequestType.ABORT, request_ids)
+
+    def add_suffix_corpus_entries(self, entries: list[SuffixCorpusDocument]) -> None:
+        if (
+            self.core_engine in self._suffix_corpus_engines
+            and not self.resources.engine_dead
+        ):
+            self._send_input(EngineCoreRequestType.SUFFIX_CORPUS, entries)
 
     def profile(
         self,
@@ -1414,6 +1441,17 @@ class AsyncMPClient(MPClient):
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
             await self._send_input(EngineCoreRequestType.ABORT, request_ids)
+
+    async def add_suffix_corpus_entries_async(
+        self, engine_index: int, entries: list[SuffixCorpusDocument]
+    ) -> None:
+        engine = engine_index.to_bytes(2, "little")
+        if (
+            engine in self._suffix_corpus_engines
+            and engine in self.core_engines
+            and not self.resources.engine_dead
+        ):
+            await self._send_input(EngineCoreRequestType.SUFFIX_CORPUS, entries, engine)
 
     async def pause_scheduler_async(
         self, mode: PauseMode = "abort", clear_cache: bool = True
@@ -2146,7 +2184,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                 )
             identity, payload = sync_input_socket.recv_multipart()
             new_engine_identities.discard(identity)
-            self._apply_ready_response(payload)
+            self._apply_ready_response(payload, identity)
 
     def _make_reconfig_request(
         self,

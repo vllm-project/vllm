@@ -5,9 +5,12 @@ import os
 import socket
 import time
 from collections.abc import AsyncGenerator, Iterable, Mapping
+from contextlib import suppress
 from copy import copy
 from functools import partial
 from typing import Any
+
+from zmq import ZMQError
 
 import vllm.envs as envs
 from vllm import TokensPrompt
@@ -79,6 +82,7 @@ from vllm.v1.engine.output_processor import (
     StreamingInputOutputCollector,
 )
 from vllm.v1.engine.parallel_sampling import ParentRequest
+from vllm.v1.engine.suffix_corpus import get_suffix_corpus_capacity
 from vllm.v1.executor import Executor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
 from vllm.v1.kv_hints import KvHintsEnvelope
@@ -202,6 +206,7 @@ class AsyncLLM(EngineClient):
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
             admission_stats=self.admission_stats,
+            suffix_corpus_capacity=get_suffix_corpus_capacity(vllm_config),
         )
 
         # EngineCore (starts the engine in background process).
@@ -851,6 +856,14 @@ class AsyncLLM(EngineClient):
                 if out is not STREAM_FINISHED:
                     yield out
 
+            # A consumer that closes at or before the final yield does not publish.
+            if q.suffix_corpus_entry is not None:
+                engine_index, entry = q.suffix_corpus_entry
+                with suppress(EngineDeadError, ZMQError):
+                    await self.engine_core.add_suffix_corpus_entries_async(
+                        engine_index, [entry]
+                    )
+
         # If the request is disconnected by the client, generate()
         # is cancelled or the generator is garbage collected. So,
         # we abort the request if we end up here.
@@ -959,6 +972,7 @@ class AsyncLLM(EngineClient):
                             weight_version=outputs.weight_version,
                             packed_logprobs=outputs.packed_logprobs,
                             first_output_idx=start,
+                            engine_index=outputs.engine_index,
                         )
                         # NOTE: RequestOutputs are pushed to their queues.
                         assert not processed_outputs.request_outputs

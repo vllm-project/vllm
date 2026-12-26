@@ -35,10 +35,12 @@ mod output_channel;
 mod readiness;
 mod state;
 mod stream;
+mod suffix_corpus;
 
 pub use health::NotReady;
 pub use state::RequestObserver;
 pub use stream::{EngineCoreOutputStream, EngineCoreStreamDelivery, EngineCoreStreamOutput};
+pub use suffix_corpus::SuffixCorpusAdmission;
 
 /// How often [`EngineCoreClient::wait_for_staging`] polls the workers, as
 /// Python's `_STAGING_POLL_INTERVAL_S`: each poll costs the engines a step of
@@ -862,6 +864,7 @@ impl EngineCoreClient {
             sample_logprobs_width,
             self.abort_tx.clone(),
             rx,
+            self.inner.suffix_corpus_admission(&engine_id, &req),
         );
 
         // The engine that receives it wakes the other ranks if they are idle.

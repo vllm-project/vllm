@@ -52,6 +52,7 @@ from vllm.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.engine.suffix_corpus import SuffixCorpusEntry
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
@@ -142,6 +143,10 @@ class BaseSpeculator(ABC):
     def on_requests_finished(self, finished_req_ids: set[str]) -> None:
         """Requests finished (not preempted), before their request-state slots
         are freed so their token history is still readable. No-op by default."""
+        return
+
+    def ingest_corpus_entries(self, entries: list["SuffixCorpusEntry"]) -> None:
+        """Ingest ordered token sequences approved by the frontend."""
         return
 
     def reset_state(self) -> None:

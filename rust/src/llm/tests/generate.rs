@@ -299,6 +299,7 @@ async fn generate_streams_outputs() {
             prompt_token_ids: vec![11, 22].into(),
             prompt_logprobs: Some(prompt_logprobs()),
             prompt_token_id_logprobs: None,
+            suffix_corpus_admission: None,
         }))
     );
     assert_eq!(first.token_ids, vec![1, 2]);
@@ -611,6 +612,7 @@ async fn collect_output_rejects_partial_sampling_mask() {
             prompt_token_ids: Arc::from([11_u32, 22]),
             prompt_logprobs: None,
             prompt_token_id_logprobs: None,
+            suffix_corpus_admission: None,
         })),
         token_ids: vec![33, 44],
         logprobs: None,

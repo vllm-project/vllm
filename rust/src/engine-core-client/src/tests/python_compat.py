@@ -600,6 +600,7 @@ class EngineCoreReadyResponse:
     kv_cache_metrics: bool = False
     supported_tasks: tuple[str, ...] = ()
     pooling_task: str | None = None
+    suffix_corpus_capacity: int = 0
 
 
 ready_response = EngineCoreReadyResponse(
@@ -651,6 +652,7 @@ ready_response = EngineCoreReadyResponse(
     cache_config_info={"block_size": "16", "mamba_block_size": "None"},
     config_hash="0123456789",
     enable_expert_parallel=True,
+    suffix_corpus_capacity=1024,
     supports_prompt_logprobs=False,
     allow_missing_mm_embeddings=True,
     is_kv_consumer=True,
