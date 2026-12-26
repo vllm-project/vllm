@@ -721,7 +721,7 @@ at::Tensor convert_scale_packed(at::Tensor& scale) {
 // mat1 : [*, K]
 // mat2 : [N, K] ([K, N] if use_fma_gemm)
 // bias : [N]
-// out  : [*, N]
+// out  : [M, N]
 //
 void
 weight_packed_linear(at::Tensor& out, const at::Tensor& mat1, const at::Tensor& mat2, const std::optional<at::Tensor>& bias, bool is_vnni) {
@@ -734,26 +734,46 @@ weight_packed_linear(at::Tensor& out, const at::Tensor& mat1, const at::Tensor& 
 
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(mat1);
   CHECK_INPUT(mat2);
-  const int64_t ndim = mat1.ndimension();
-  auto input_sizes = mat1.sizes().vec();
-  int64_t N = use_fma_gemm ? mat2.size(1) : mat2.size(0);
-  int64_t K = use_fma_gemm ? mat1.size(1) : mat2.size(1);
-  int64_t M = use_fma_gemm ? mat1.size(0) : mat1.numel() / K;
   CHECK_DIM(2, mat2);
+  const int64_t ndim = mat1.ndimension();
   if (use_fma_gemm) {
     CHECK_DIM(2, mat1);
   } else {
+    TORCH_CHECK(ndim >= 2, "mat1 must be at least 2D");
+  }
+  int64_t N = use_fma_gemm ? mat2.size(1) : mat2.size(0);
+  int64_t K = use_fma_gemm ? mat1.size(1) : mat2.size(1);
+  if (use_fma_gemm) {
+    CHECK_EQ(mat2.size(0), K);
+  } else {
     CHECK_EQ(mat1.size(ndim - 1), K);
+  }
+  int64_t M = mat1.size(0);
+  if (!use_fma_gemm) {
+    for (int64_t d = 1; d < ndim - 1; ++d) {
+      M *= mat1.size(d);
+    }
   }
 
   auto dispatch_type = mat1.scalar_type();
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(out);
+  CHECK_DIM(2, out);
+  CHECK_EQ(out.size(0), M);
+  CHECK_EQ(out.size(1), N);
+  CHECK_EQ(out.scalar_type(), dispatch_type);
+
   // strides
   int64_t out_strideM = out.stride(0);
   int64_t mat1_strideM = mat1.stride(-2);
+  if (M > 1) {
+    CHECK_GE(out_strideM, N);
+  }
 
   const bool has_bias = bias.has_value();
   const float* bias_data = nullptr;
   if (has_bias) {
+    CHECK_INPUT(bias.value());
+    CHECK_DIM(1, bias.value());
     CHECK_EQ(bias.value().size(0), N);
     bias_data = bias.value().data_ptr<float>();
   }
