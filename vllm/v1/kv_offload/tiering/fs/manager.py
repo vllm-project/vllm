@@ -48,6 +48,7 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     batch_store_block,
     probe_o_direct,
 )
+from vllm.v1.kv_offload.tiering.fs.io_errors import classify_errno
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 
 if TYPE_CHECKING:
@@ -317,6 +318,7 @@ class FileSystemTierManager(SecondaryTierManager):
                         transfer_time=finished.transfer_time,
                         transfer_bytes=transfer_bytes,
                         finished_at=finished.finished_at,
+                        failure_kind=classify_errno(finished.error_errno),
                     )
                 )
                 continue
@@ -328,6 +330,11 @@ class FileSystemTierManager(SecondaryTierManager):
                     transfer_time=finished.transfer_time,
                     transfer_bytes=transfer_bytes,
                     finished_at=finished.finished_at,
+                    failure_kind=(
+                        None
+                        if finished.success
+                        else classify_errno(finished.error_errno)
+                    ),
                 )
             )
         return results
