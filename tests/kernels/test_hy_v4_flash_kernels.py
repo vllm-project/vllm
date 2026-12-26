@@ -6,6 +6,7 @@ The NVIDIA fused kernels, the ROCm IndexPool ops and the shared Engram kernels
 are each checked on the platform that runs them.
 """
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -667,15 +668,37 @@ def _engram_reference(weights, hidden, hashes, hc, head_dim):
 @requires_gpu
 @pytest.mark.parametrize("num_tokens", [0, 1, 37])
 @pytest.mark.parametrize(
-    "fp8,cpu_offload",
-    [(True, False), (False, False), (True, True)],
-    ids=["fp8", "bf16", "fp8-uva"],
+    "fp8,cpu_offload,use_thp,register_failure",
+    [
+        (True, False, False, False),
+        (False, False, False, False),
+        (True, True, False, False),
+        (True, True, True, False),
+        (False, True, True, False),
+        (True, True, True, True),
+    ],
+    ids=[
+        "fp8",
+        "bf16",
+        "fp8-uva",
+        "fp8-uva-thp",
+        "bf16-uva-thp",
+        "fp8-uva-thp-register-failure",
+    ],
 )
 def test_engram_layer_matches_reference(
-    num_tokens, fp8, cpu_offload, dist_init, tmp_path
+    num_tokens,
+    fp8,
+    cpu_offload,
+    use_thp,
+    register_failure,
+    dist_init,
+    tmp_path,
+    monkeypatch,
 ):
     """A checkpoint-loaded Engram layer matches the eager math, passes
     rows without live buckets through bit-exactly, and zeroes dead heads."""
+    from tests.utils import huge_page_advised_bytes
     from vllm.config import (
         EngramConfig,
         ModelConfig,
@@ -683,10 +706,13 @@ def test_engram_layer_matches_reference(
         set_current_vllm_config,
     )
     from vllm.models.hy_v4_flash.common.engram import FlashEngram, FlashEngramLayout
+    from vllm.utils import host_memory
     from vllm.utils.platform_utils import is_uva_available
 
     if cpu_offload and not is_uva_available():
         pytest.skip("Engram CPU offload requires UVA")
+    if register_failure:
+        monkeypatch.setattr(host_memory, "register_host_range", lambda pointer, size: 1)
     checkpoint_config = _engram_config(engram_fp8_embedding=fp8)
     checkpoint_config.architectures = ["HYV4FlashForCausalLM"]
     checkpoint_config.save_pretrained(tmp_path)
@@ -694,7 +720,7 @@ def test_engram_layer_matches_reference(
         model_config=ModelConfig(
             model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
         ),
-        engram_config=EngramConfig(cpu_offload=cpu_offload),
+        engram_config=EngramConfig(cpu_offload=cpu_offload, use_thp=use_thp),
     )
     config = vllm_config.model_config.hf_text_config
     layout = FlashEngramLayout(config)
@@ -707,9 +733,34 @@ def test_engram_layer_matches_reference(
     ):
         layer = FlashEngram(vllm_config, layout, layer_id, "engram")
     weights = _engram_checkpoint(config, sizes, layout.head_dim, fp8)
+    # Requests torch's pinned allocator has served, cache hits included.
+    pinned_before = torch.cuda.host_memory_stats().get("active_requests.allocated", 0)
     for name, value in weights.items():
         source = value.cpu() if name.startswith("multi_head_embedding.") else value
         assert layer.load_weight(name, source) is not None
+    if cpu_offload:
+        embedding = layer.multi_head_embedding.embedding
+        assert embedding.weight.device.type == "cpu"
+        assert embedding.weight.is_pinned()
+        planes = [embedding.weight]
+        if fp8:
+            assert embedding.weight_scale_inv.is_pinned()
+            planes.append(embedding.weight_scale_inv)
+        pinned_after = torch.cuda.host_memory_stats().get(
+            "active_requests.allocated", 0
+        )
+        if register_failure:
+            # The fallback went through torch's pinned allocator.
+            assert pinned_after > pinned_before
+        else:
+            # Registered at exact size, not torch's power-of-two allocator.
+            assert pinned_after == pinned_before
+        huge = (use_thp or current_platform.is_rocm()) and not register_failure
+        for plane in planes:
+            ptr = plane.data_ptr()
+            assert huge_page_advised_bytes(ptr, ptr + plane.nbytes) == (
+                plane.nbytes if huge else 0
+            )
 
     hidden = torch.randn(num_tokens, config.hc_mult, config.hidden_size, device="cuda")
     hidden = hidden.bfloat16()
@@ -736,6 +787,126 @@ def test_engram_layer_matches_reference(
     torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=3e-2)
     dead = (hashes < 0).all(-1)
     torch.testing.assert_close(out[dead], hidden[dead], rtol=0, atol=0)
+
+
+def _flash_thp_vllm_config(tmp_path):
+    from vllm.config import EngramConfig, ModelConfig, VllmConfig
+
+    checkpoint_config = _engram_config()
+    checkpoint_config.architectures = ["HYV4FlashForCausalLM"]
+    checkpoint_config.save_pretrained(tmp_path)
+    return VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        engram_config=EngramConfig(cpu_offload=True, use_thp=True),
+    )
+
+
+@requires_gpu
+def test_flash_thp_post_load_warns_without_huge_pages(
+    dist_init, tmp_path, monkeypatch, caplog
+):
+    """A table too small for huge pages warns after loading, delivered by
+    finalize_model_weights, without evicting or re-collapsing pinned pages."""
+    from safetensors.torch import save_file
+
+    import vllm.model_executor.model_loader.weight_utils as weight_utils_module
+    from vllm.config import set_current_vllm_config
+    from vllm.logger import init_logger
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+    from vllm.models.hy_v4_flash.common.engram import FlashEmbedding
+    from vllm.utils import host_memory
+
+    vllm_config = _flash_thp_vllm_config(tmp_path)
+    save_file({"w": torch.zeros(4)}, str(tmp_path / "model.safetensors"))
+    # Silence the construction-time eviction so a post-load drop would show.
+    monkeypatch.setattr(weight_utils_module, "_thp_checkpoint_cache_dropped", True)
+    host_logger = init_logger("test.flash_thp_warn")
+    drop_logger = init_logger("test.flash_thp_warn_drop")
+    monkeypatch.setattr(host_memory, "logger", host_logger)
+    monkeypatch.setattr(weight_utils_module, "logger", drop_logger)
+    caplog.set_level(logging.INFO, logger=host_logger.name)
+    caplog.set_level(logging.INFO, logger=drop_logger.name)
+    with set_current_vllm_config(vllm_config), torch.device("cuda"):
+        embedding = FlashEmbedding([4], 3, torch.bfloat16, True, True)
+        embedding.load_weights(
+            [("embedding.weight", torch.arange(12).reshape(4, 3).bfloat16())]
+        )
+        collapses: list[int] = []
+        monkeypatch.setattr(
+            host_memory, "collapse_huge_pages", lambda ptr, n: collapses.append(n)
+        )
+        parent = torch.nn.Module()
+        parent.embedding = embedding
+        finalize_model_weights(parent)
+    assert "No huge pages" in caplog.text
+    assert "slower lookups" in caplog.text
+    assert "10x" not in caplog.text
+    assert "transparent_hugepage/enabled" in caplog.text
+    assert "Released" not in caplog.text
+    assert collapses == []
+
+
+@requires_gpu
+def test_flash_thp_post_load_healthy_skips_drop_and_warning(
+    dist_init, tmp_path, monkeypatch, caplog
+):
+    """Full huge-page coverage neither evicts the cache nor warns."""
+    import vllm.model_executor.model_loader.weight_utils as weight_utils_module
+    from vllm.config import set_current_vllm_config
+    from vllm.logger import init_logger
+    from vllm.models.hy_v4_flash.common.engram import FlashEmbedding
+    from vllm.utils import host_memory
+
+    vllm_config = _flash_thp_vllm_config(tmp_path)
+    monkeypatch.setattr(weight_utils_module, "_thp_checkpoint_cache_dropped", True)
+    host_logger = init_logger("test.flash_thp_healthy")
+    drop_logger = init_logger("test.flash_thp_healthy_drop")
+    monkeypatch.setattr(host_memory, "logger", host_logger)
+    monkeypatch.setattr(weight_utils_module, "logger", drop_logger)
+    caplog.set_level(logging.INFO, logger=host_logger.name)
+    caplog.set_level(logging.INFO, logger=drop_logger.name)
+    with set_current_vllm_config(vllm_config), torch.device("cuda"):
+        embedding = FlashEmbedding([4], 3, torch.bfloat16, True, True)
+        embedding.load_weights(
+            [("embedding.weight", torch.arange(12).reshape(4, 3).bfloat16())]
+        )
+        # Simulate the kernel having backed the whole table with huge pages.
+        monkeypatch.setattr(
+            host_memory, "huge_page_coverage", lambda ptr, nbytes: (nbytes, nbytes)
+        )
+        embedding.process_weights_after_loading()
+    assert "No huge pages" not in caplog.text
+    assert "Released" not in caplog.text
+    assert "in huge pages (100%)" in caplog.text
+
+
+@requires_gpu
+def test_flash_thp_prefault_evicts_checkpoint_cache_once(
+    dist_init, tmp_path, monkeypatch, caplog
+):
+    """Construction evicts the checkpoint cache once per process, not per table."""
+    from safetensors.torch import save_file
+
+    import vllm.model_executor.model_loader.weight_utils as weight_utils_module
+    from vllm.config import set_current_vllm_config
+    from vllm.logger import init_logger
+    from vllm.models.hy_v4_flash.common.engram import FlashEmbedding
+
+    vllm_config = _flash_thp_vllm_config(tmp_path)
+    save_file({"w": torch.zeros(4)}, str(tmp_path / "model.safetensors"))
+    monkeypatch.setattr(weight_utils_module, "_thp_checkpoint_cache_dropped", False)
+    drop_logger = init_logger("test.flash_thp_once")
+    monkeypatch.setattr(weight_utils_module, "logger", drop_logger)
+    caplog.set_level(logging.INFO, logger=drop_logger.name)
+    with set_current_vllm_config(vllm_config), torch.device("cuda"):
+        for _ in range(2):
+            FlashEmbedding([4], 3, torch.bfloat16, True, True)
+    released = [r for r in caplog.records if "Released" in r.getMessage()]
+    assert len(released) == 1
+    assert str(tmp_path) in released[0].getMessage()
+    assert weight_utils_module._thp_checkpoint_cache_dropped is True
 
 
 def _hadamard(n, device):

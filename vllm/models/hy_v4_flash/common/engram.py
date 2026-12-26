@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Flash frozen n-gram embeddings with TP head sharding and V2 lookback."""
 
+import math
 from collections.abc import Iterable
 
 import numpy as np
@@ -10,6 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -19,13 +21,18 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model_loader_cls
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.model_loader.weight_utils import (
+    default_weight_loader,
+    drop_checkpoint_cache_for_thp,
+)
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.hy_v4_flash.common.engram_ops import (
     gated_update,
     lookup_norm,
     ngram_hashes,
 )
+from vllm.platforms import current_platform
+from vllm.utils.host_memory import allocate_registered_host_memory, finalize_huge_pages
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
@@ -198,7 +205,7 @@ class FlashNgramHashState(nn.Module):
 
 
 class FlashEmbedding(nn.Module):
-    def __init__(self, sizes, dim, dtype, cpu_offload):
+    def __init__(self, sizes, dim, dtype, cpu_offload, use_thp=False):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.head_start, self.head_end = head_range(
@@ -210,16 +217,20 @@ class FlashEmbedding(nn.Module):
         self.n_hash_cols = len(sizes)
         self.dim = dim
         self.cpu_offload = cpu_offload
+        self.use_thp = use_thp
+        if cpu_offload and use_thp:
+            # Evict the checkpoint cache before the table prefaults so the
+            # construction-time faults can land on huge pages.
+            config = get_current_vllm_config_or_none()
+            if config is not None:
+                drop_checkpoint_cache_for_thp(config)
         if cpu_offload and not is_uva_available():
             raise RuntimeError("Flash Engram CPU offload requires UVA")
         rows = self.vocab_end - self.vocab_start
-        storage = {"device": "cpu", "pin_memory": True} if cpu_offload else {}
         self.embedding = nn.Module()
         self.embedding.weight = nn.Parameter(
-            torch.empty(
-                (0,) if dtype is None else (rows, dim),
-                dtype=dtype or torch.bfloat16,
-                **storage,
+            self._host_storage(
+                (0,) if dtype is None else (rows, dim), dtype or torch.bfloat16
             ),
             requires_grad=False,
         )
@@ -227,7 +238,7 @@ class FlashEmbedding(nn.Module):
         self.embedding.register_parameter("weight_scale_inv", None)
         if self.fp8:
             self.embedding.weight_scale_inv = nn.Parameter(
-                torch.empty(rows, dtype=torch.bfloat16, **storage), requires_grad=False
+                self._host_storage((rows,), torch.bfloat16), requires_grad=False
             )
         for parameter in self.embedding.parameters():
             set_weight_attrs(parameter, {"weight_loader": self._load_shard})
@@ -240,6 +251,17 @@ class FlashEmbedding(nn.Module):
             dtype,
             cpu_offload,
         )
+
+    def _host_storage(self, shape, dtype, device=None):
+        if self.cpu_offload:
+            table = allocate_registered_host_memory(
+                math.prod(shape) * dtype.itemsize,
+                huge_pages=self.use_thp or current_platform.is_rocm(),
+            )
+            if table is not None:
+                return table.view(dtype).view(shape)
+            return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+        return torch.empty(shape, dtype=dtype, device=device)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = set()
@@ -282,11 +304,10 @@ class FlashEmbedding(nn.Module):
         elif self.embedding.weight.numel() and not self.fp8:
             raise ValueError("BF16 Engram table must not have FP8 row scales")
         if parameter.numel() == 0:
-            parameter.data = torch.empty(
+            parameter.data = self._host_storage(
                 (self.vocab_end - self.vocab_start, *expected[1:]),
-                dtype=value.dtype,
+                value.dtype,
                 device=parameter.device,
-                pin_memory=self.cpu_offload,
             )
         default_weight_loader(parameter, value[self.vocab_start : self.vocab_end])
         if is_weight:
@@ -313,6 +334,17 @@ class FlashEmbedding(nn.Module):
             if self.fp8:
                 self._uva_scale = view(self.embedding.weight_scale_inv)
         return self._uva_weight, self._uva_scale
+
+    def process_weights_after_loading(self) -> None:
+        """Report the host table's huge-page coverage after every load."""
+        weight = self.embedding.weight
+        if (
+            self.use_thp
+            and self.cpu_offload
+            and weight.device.type == "cpu"
+            and weight.is_pinned()
+        ):
+            finalize_huge_pages(weight)
 
 
 class FlashEngram(nn.Module):
@@ -358,7 +390,7 @@ class FlashEngram(nn.Module):
                 torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
             )
         self.multi_head_embedding = FlashEmbedding(
-            sizes, layout.head_dim, dtype, storage.cpu_offload
+            sizes, layout.head_dim, dtype, storage.cpu_offload, storage.use_thp
         )
         self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
         local = self.multi_head_embedding

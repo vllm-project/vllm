@@ -77,6 +77,7 @@ except ImportError:
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.model_executor.models.utils import WeightsMapper
 
 logger = init_logger(__name__)
@@ -934,6 +935,29 @@ def drop_checkpoint_cache(
             dropped_bytes / 1024**3,
             checkpoint_dir,
         )
+
+
+_thp_checkpoint_cache_dropped = False
+
+
+def drop_checkpoint_cache_for_thp(vllm_config: "VllmConfig") -> None:
+    """Evict the checkpoint page cache once per process before THP host tables
+    prefault, so construction-time faults find contiguous memory. Per-tensor
+    allocators call this; the guard keeps them from evicting repeatedly.
+
+    The guard is process-global: meta/IPC construction consumes it without
+    prefaulting, and later models in the same process get no eviction.
+    """
+    global _thp_checkpoint_cache_dropped
+    if _thp_checkpoint_cache_dropped:
+        return
+    _thp_checkpoint_cache_dropped = True
+    model_config = vllm_config.model_config
+    drop_checkpoint_cache(
+        model_config.model_weights or model_config.model,
+        revision=model_config.revision,
+        cache_dir=vllm_config.load_config.download_dir,
+    )
 
 
 def _get_checkpoints_size_bytes(files: list[str]) -> int:

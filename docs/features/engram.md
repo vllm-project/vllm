@@ -114,6 +114,39 @@ step's rows to the GPU before the forward, as
 [disk offload](#disk-offload-qwen4exp) does. Each DP replica then keeps its
 own table, even with `dp_shared_memory`.
 
+### Huge pages (`use_thp`)
+
+`use_thp` backs the CPU-offloaded tables with transparent huge pages instead
+of ordinary pinned pages, on DeepSeek-V4.1, Qwen4Exp/Qwen4 MoE PLE, and Flash
+Engram. Fewer host page-table entries and TLB misses can speed up the random
+row gathers these tables do at decode time.
+
+```bash
+vllm serve <model> --engram-config.cpu_offload true --engram-config.use_thp true
+```
+
+- Requires `cpu_offload=true` and `dp_shared_memory=false`: with huge pages each
+  DP replica keeps its own private table (one copy per replica instead of one
+  per node), so `use_thp` turns off the DP-sharing default. It is incompatible
+  with `disk_offload` (no host table is allocated) and `peer_group_size`.
+- The host must enable transparent huge pages (`/sys/kernel/mm/transparent_hugepage/enabled`
+  set to `madvise` or `always`); with `never`, pages stay base-sized but the table
+  is still exact-size registered and pinned. The ordinary `pin_memory` fallback
+  is only used if huge-page allocation, prefaulting, or CUDA registration fails.
+- Best-effort: if allocation or registration fails, vLLM falls back to ordinary
+  pinned memory and serving continues.
+- Huge pages are prefaulted at startup, adding load time proportional to table
+  size. Before prefaulting, vLLM evicts the checkpoint page cache (once per
+  process) so the faults can land on huge pages. On Linux >= 6.1 it also issues
+  a best-effort `MADV_COLLAPSE`, retrying a chunk a few times on transient
+  `EAGAIN`; older kernels keep the pages they faulted.
+- After loading, vLLM re-measures the table's huge-page coverage from
+  `/proc/self/smaps` and logs it. The table is already pinned, so it is not
+  re-collapsed. If no huge pages survived it logs a warning that lookups will
+  be slower (one TLB miss per row) and reports the active
+  `transparent_hugepage/enabled` mode.
+- CUDA/ROCm only. On ROCm huge pages are used regardless of `use_thp`.
+
 ## Disk offload (Qwen4Exp)
 
 `disk_offload` keeps Qwen4Exp PLE tables in the checkpoint files: no table
