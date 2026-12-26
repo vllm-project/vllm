@@ -76,6 +76,10 @@ def sync_cudagraph_and_dp_padding(
     tensor[6][dp_rank] = int(allow_skip_drafts)
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
+        # The clone leaves the skip_drafts vote rank-local, but DPSyncState
+        # requires every field to be identical on all ranks. Without a
+        # reduction the group cannot agree to skip, so the vote is dropped.
+        tensor[6] = 0
     else:
         get_dp_group().cpu_all_reduce_(tensor)
 
