@@ -30,6 +30,7 @@ from vllm.model_executor.models.vision import (
     get_load_balance_assignment,
     is_vit_use_data_parallel,
 )
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 from .audio import AutoEncoder
@@ -339,14 +340,7 @@ class MuseSparkOmniMixin:
             return []
         vision_params = next(self.vision_model.parameters(), None)
         if vision_params is not None:
-            vision_items = [
-                x.to(
-                    device=vision_params.device,
-                    dtype=vision_params.dtype,
-                    non_blocking=True,
-                )
-                for x in vision_items
-            ]
+            vision_items = [x.to(vision_params.dtype) for x in vision_items]
 
         if self._use_vision_dp:
             h_vision = self._run_dp_sharded_navit(vision_items)
@@ -389,17 +383,18 @@ class MuseSparkOmniMixin:
             else:
                 input_features = [input_features]
         results: list[torch.Tensor] = []
-        for wav in input_features:
-            if audio_params is not None:
-                wav = wav.to(device=audio_params.device, dtype=audio_params.dtype)
-            audio_embeds = self.audio_encoder([wav])
-            if isinstance(audio_embeds, list) and len(audio_embeds) > 0:
-                audio_embed = audio_embeds[0]
-            else:
-                audio_embed = audio_embeds
-            # Audio takes tok_embeddings_norm, not perception_emb_norm.
-            audio_embed = self.model.tok_embeddings_norm(audio_embed)
-            results.append(audio_embed)
+        with get_offloader().onload(self.audio_encoder):
+            for wav in input_features:
+                if audio_params is not None:
+                    wav = wav.to(audio_params.dtype)
+                audio_embeds = self.audio_encoder([wav])
+                if isinstance(audio_embeds, list) and len(audio_embeds) > 0:
+                    audio_embed = audio_embeds[0]
+                else:
+                    audio_embed = audio_embeds
+                # Audio takes tok_embeddings_norm, not perception_emb_norm.
+                audio_embed = self.model.tok_embeddings_norm(audio_embed)
+                results.append(audio_embed)
         return results
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
@@ -469,7 +464,7 @@ class MuseSparkOmniMixin:
         if len(local_vision_items) > 0:
             local_output = self.vision_model(local_vision_items)
         else:
-            device = next(self.vision_model.parameters()).device
+            device = vision_items[0].device
             dtype = next(self.vision_model.parameters()).dtype
             local_output = torch.empty(
                 0, self._adapter_output_dim, device=device, dtype=dtype

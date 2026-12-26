@@ -827,7 +827,7 @@ class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
             batch_size, 1, max_seq_len, max_seq_len
         )
         audio_attention_mask = audio_attention_mask_.to(
-            dtype=self.apm.conv1.weight.dtype, device=self.apm.conv1.weight.device
+            dtype=self.apm.conv1.weight.dtype, device=wavforms.device
         )
 
         if chunk_length > 0:

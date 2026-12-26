@@ -18,6 +18,7 @@ import dataclasses
 import itertools
 import math
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from functools import wraps
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, cast
 
 import numpy as np
@@ -67,6 +68,7 @@ from vllm.model_executor.models.gemma3n_mm import batch_audio_features
 from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.transformers.utils import recursive_replace_linear
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -93,6 +95,7 @@ from vllm.multimodal.processing.processor import (
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -1526,6 +1529,15 @@ def _get_device_memory_info(device: torch.device) -> tuple[int, int]:
     return (1 << 60, 1 << 60)
 
 
+def _onload_vision_tower(process_fn: Callable) -> Callable:
+    @wraps(process_fn)
+    def wrapper(self: Any, *args: Any) -> list[torch.Tensor]:
+        with get_offloader().onload(self.vision_tower):
+            return process_fn(self, *args)
+
+    return wrapper
+
+
 def _pool_vision_hidden_states(
     vt: Any,
     hidden_states: torch.Tensor,
@@ -1922,7 +1934,7 @@ class Gemma4ForConditionalGeneration(
             )
             local_outputs = process_fn(local_mm_kwargs)
 
-        device = next(self.parameters()).device
+        device = current_platform.device_type
         local_len_tensor = torch.zeros(total_items, dtype=torch.int64, device=device)
         for idx, output in zip(local_indices, local_outputs):
             local_len_tensor[idx] = output.shape[0]
@@ -2035,6 +2047,7 @@ class Gemma4ForConditionalGeneration(
             )
         return self._process_image_input_local(image_input)
 
+    @_onload_vision_tower
     def _process_image_input_local(
         self,
         image_input: Gemma4ImageInputs,
@@ -2236,6 +2249,7 @@ class Gemma4ForConditionalGeneration(
             )
         return self._process_video_input_local(video_input)
 
+    @_onload_vision_tower
     def _process_video_input_local(
         self,
         video_input: Gemma4VideoInputs,

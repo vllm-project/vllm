@@ -68,6 +68,7 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
+from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -1741,7 +1742,8 @@ class MistralContrastiveEmbeddingModel(
                 img_feats = self.get_image_features(mm_input["data"])
                 multimodal_embeddings += self._pad_mm_embeddings(img_feats)
             elif modality == "videos":
-                vid_feats = self.get_video_features(mm_input["data"])
+                with get_offloader().onload(self.vision_model):
+                    vid_feats = self.get_video_features(mm_input["data"])
                 multimodal_embeddings += self._pad_mm_embeddings(vid_feats)
         return multimodal_embeddings
 

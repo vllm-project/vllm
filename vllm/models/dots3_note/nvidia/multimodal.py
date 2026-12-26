@@ -179,7 +179,7 @@ class Dots3NoteForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
             return ()
         merge_size = self.visual.spatial_merge_size
         sizes = (image_grid_thw.prod(-1) // merge_size**2).tolist()
-        meta = self.visual.prepare_meta(image_grid_thw)
+        meta = self.visual.prepare_meta(image_grid_thw, pixel_values.device)
         image_embeds = self.visual(pixel_values, meta)
         return image_embeds.split(sizes)
 

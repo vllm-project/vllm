@@ -6,6 +6,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Generator
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING
 
 import torch.nn as nn
@@ -80,6 +81,10 @@ class BaseOffloader(ABC):
 
         """
         pass
+
+    def onload(self, module: nn.Module) -> AbstractContextManager[None]:
+        """Keep `module` usable on the device outside its wrapped `forward`."""
+        return nullcontext()
 
     def post_init(self):
         """Called after model construction completes.

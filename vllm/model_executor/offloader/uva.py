@@ -3,7 +3,7 @@
 """UVA-based CPU offloading using Unified Virtual Addressing."""
 
 from collections.abc import Generator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 import torch
 import torch.nn as nn
@@ -47,6 +47,7 @@ class UVAOffloader(BaseOffloader):
         self.cpu_offload_max_bytes = cpu_offload_max_bytes
         self.cpu_offload_bytes = 0
         self.cpu_offload_params = cpu_offload_params or set()
+        self.onload_device = torch.device(current_platform.device_type)
 
         self.pin_memory = should_pin_memory()
         self.uva_offloading = (
@@ -71,6 +72,21 @@ class UVAOffloader(BaseOffloader):
             )
         return modules
 
+    @contextmanager
+    def onload(self, module: nn.Module) -> Generator[None, None, None]:
+        if self.uva_offloading:
+            yield
+            return
+        offloaded = [(p, p.data) for p in module.parameters() if p.device.type == "cpu"]
+        try:
+            with nullcontext() if self.pin_memory else gpu_sync_allowed():
+                for p, data in offloaded:
+                    p.data = data.to(self.onload_device, non_blocking=True)
+            yield
+        finally:
+            for p, data in offloaded:
+                p.data = data
+
     def targets(self, param_name: str) -> bool:
         """Whether `cpu_offload_params` selects the parameter `param_name`."""
         # Dots match full segments only: "experts.w2_weight" matches
@@ -81,6 +97,11 @@ class UVAOffloader(BaseOffloader):
 
     def _maybe_offload_to_cpu(self, module: nn.Module, prefix: str = "") -> nn.Module:
         """Offload module parameters to CPU using UVA if budget allows."""
+        if isinstance(module, nn.ModuleList):
+            for name, child in module.named_children():
+                self._maybe_offload_to_cpu(child, f"{prefix}{name}.")
+            return module
+
         if (params := next(module.parameters(), None)) is None:
             return module
 
@@ -118,6 +139,7 @@ class UVAOffloader(BaseOffloader):
                 )
                 continue
 
+            self.onload_device = p.device
             cpu_data = p.data.to(device="cpu")
             if self.pin_memory:
                 cpu_data = cpu_data.pin_memory()
