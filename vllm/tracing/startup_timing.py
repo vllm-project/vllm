@@ -8,12 +8,14 @@ and autotune runs, and the builds in FlashInfer's JIT build log, are recorded
 as kernel events. Per phase, a kind's time is the wall time its events cover;
 totals sum every event.
 
-`dump` logs a one-line summary (the full breakdown at DEBUG) and, when
+`dump` attaches kernel times and events to recording OpenTelemetry spans,
+logs a one-line summary (the full breakdown at DEBUG) and, when
 `VLLM_STARTUP_TIMING_DIR` is set, writes one JSON file per worker there.
 `python -m vllm.tracing.startup_timing DIR` reduces a directory of them to the
 slowest process per metric.
 """
 
+import atexit
 import contextlib
 import functools
 import inspect
@@ -21,6 +23,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Generator
 from contextvars import ContextVar
@@ -29,6 +32,7 @@ from typing import Any
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.tracing.otel import Span, otel_span
 
 logger = init_logger(__name__)
 
@@ -48,17 +52,17 @@ _KIND_NAMES = {
     "triton_cache_load": "Triton cache load",
 }
 
-# (path, start time, perf_counter at start) of each open phase, outermost first.
-_open: ContextVar[tuple[tuple[str, float, float], ...]] = ContextVar(
+# (path, start time, perf_counter at start, recording span), outermost first.
+_open: ContextVar[tuple[tuple[str, float, float, Span | None], ...]] = ContextVar(
     "startup_open_phases", default=()
 )
 _phases: list[dict[str, Any]] = []
 _events: list[dict[str, Any]] = []
-_recording = False
+_spans: list[tuple[dict[str, Any], Span]] = []
+_recording: contextlib.ExitStack | None = None
 _rank = 0
 _started_at = 0.0
 _owns_flashinfer_log = False
-_previous_triton_listeners: tuple[Any, Any] = (None, None)
 
 
 def _event(kind: str, name: str, seconds: float, end: float | None = None):
@@ -86,91 +90,107 @@ def _chain(ours: Callable, previous: Callable | None) -> Callable:
     return both
 
 
-def _set_recording(enable: bool) -> None:
-    global _recording, _owns_flashinfer_log, _previous_triton_listeners
-    if _recording == enable:
-        return
-    _recording = enable
-    log = _own_flashinfer_log()
-    if enable and log and _FLASHINFER_JIT_LOG_ENV not in os.environ:
+def start(rank: int) -> None:
+    """Record phases and kernel events of the worker with `rank` until `dump`,
+    discarding any earlier recording that was not dumped."""
+    global _rank, _started_at, _recording, _owns_flashinfer_log
+    _stop()
+    _rank = rank
+    _started_at = time.time()
+    _recording = contextlib.ExitStack()
+    # End pending spans before the tracer shuts down if startup fails.
+    atexit.register(_recording.close)
+    if _FLASHINFER_JIT_LOG_ENV not in os.environ:
         with contextlib.suppress(OSError):
-            os.makedirs(os.path.dirname(log), exist_ok=True)
-            os.environ[_FLASHINFER_JIT_LOG_ENV] = log
-            _owns_flashinfer_log = True
-    elif not enable and _owns_flashinfer_log:
-        os.environ.pop(_FLASHINFER_JIT_LOG_ENV, None)
-        _owns_flashinfer_log = False
+            if log := _own_flashinfer_log(_recording):
+                os.environ[_FLASHINFER_JIT_LOG_ENV] = log
+                _owns_flashinfer_log = True
     from vllm.triton_utils import HAS_TRITON, triton
 
     if not HAS_TRITON or not hasattr(triton, "knobs"):
         return
-    knobs = triton.knobs
-    if enable:
-        _previous_triton_listeners = (
-            getattr(knobs.compilation, "listener", None),
-            getattr(knobs.autotuning, "listener", None),
-        )
-        knobs.compilation.listener = _chain(
-            _on_triton_compile, _previous_triton_listeners[0]
-        )
-        knobs.autotuning.listener = _chain(
-            _on_triton_autotune, _previous_triton_listeners[1]
-        )
-    else:
-        knobs.compilation.listener, knobs.autotuning.listener = (
-            _previous_triton_listeners
-        )
+    for knobs, listener in (
+        (triton.knobs.compilation, _on_triton_compile),
+        (triton.knobs.autotuning, _on_triton_autotune),
+    ):
+        previous = getattr(knobs, "listener", None)
+        _recording.callback(setattr, knobs, "listener", previous)
+        knobs.listener = _chain(listener, previous)
 
 
-def start(rank: int) -> None:
-    """Record phases and kernel events of the worker with `rank` until `dump`,
-    discarding any earlier recording that was not dumped."""
-    global _rank, _started_at
-    _set_recording(False)
-    _rank = rank
+def _stop() -> None:
+    global _recording, _owns_flashinfer_log
+    if _owns_flashinfer_log:
+        os.environ.pop(_FLASHINFER_JIT_LOG_ENV, None)
+        _owns_flashinfer_log = False
+    if _recording is not None:
+        recording, _recording = _recording, None
+        atexit.unregister(recording.close)
+        with contextlib.suppress(Exception):
+            recording.close()
+    _spans.clear()
     _phases.clear()
     _events.clear()
-    _started_at = time.time()
-    _set_recording(True)
 
 
-def _add_phase(path: str, start: float, t0: float) -> None:
-    _phases.append({"name": path, "start": start, "seconds": time.perf_counter() - t0})
+def _add_phase(path: str, start: float, t0: float, span: Span | None) -> None:
+    p = {"name": path, "start": start, "seconds": time.perf_counter() - t0}
+    _phases.append(p)
+    if span is not None:
+        span.set_attribute("vllm.worker.rank", _rank)
+        _spans.append((p, span))
+
+
+def phase(name: str):
+    """Time `name`, nested in the enclosing phase; recorded if it ends while
+    recording or is still open at `dump`."""
+    return _phase(name, functools.partial(otel_span, name, __name__))
 
 
 @contextlib.contextmanager
-def phase(name: str) -> Generator[None, None, None]:
-    """Time `name`, nested in the enclosing phase; recorded if it ends while
-    recording or is still open at `dump`."""
+def _phase(name: str, start_span: Callable) -> Generator[None, None, None]:
     outer = _open.get()
     path = f"{outer[-1][0]}/{name}" if outer else name
-    opened = (path, time.time(), time.perf_counter())
-    token = _open.set((*outer, opened))
+    span = None
     try:
-        yield
+        with start_span() as span:
+            opened = (path, time.time(), time.perf_counter(), span)
+            token = _open.set((*outer, opened))
+            try:
+                yield
+            finally:
+                _open.reset(token)
+                if _recording is not None:
+                    _add_phase(*opened)
     finally:
-        _open.reset(token)
-        if _recording:
-            _add_phase(*opened)
+        if span is not None:
+            if _recording is None:
+                span.end()
+            else:
+                # Keep the original end time while waiting for the build log.
+                _recording.callback(span.end, end_time=time.time_ns())
 
 
-def wrap(func: Any, name: str) -> Callable:
+def wrap(func: Any, name: str, start_span: Callable) -> Callable:
     name = name or func.__qualname__
     if inspect.iscoroutinefunction(func):
 
         @functools.wraps(func)
         async def async_wrapper(*args, **kwargs):
-            with phase(name):
+            with _phase(name, start_span):
                 return await func(*args, **kwargs)
 
         return async_wrapper
-    return phase(name)(func)
+    return _phase(name, start_span)(func)
 
 
-def _own_flashinfer_log() -> str | None:
+def _own_flashinfer_log(recording: contextlib.ExitStack) -> str | None:
     if directory := envs.VLLM_STARTUP_TIMING_DIR:
+        os.makedirs(directory, exist_ok=True)
         name = f"{socket.gethostname()}-{os.getpid()}-flashinfer_jit.jsonl"
         return os.path.join(directory, name)
+    if any(span is not None for _, _, _, span in _open.get()):
+        return recording.enter_context(tempfile.NamedTemporaryFile()).name
     return None
 
 
@@ -205,7 +225,7 @@ def dump() -> dict[str, Any] | None:
     Logs a summary on rank 0 and writes the JSON file when
     `VLLM_STARTUP_TIMING_DIR` is set. Does nothing if not recording.
     """
-    if not _recording:
+    if _recording is None:
         return None
     try:
         for opened in _open.get():
@@ -223,6 +243,11 @@ def dump() -> dict[str, Any] | None:
             "phases": _phases.copy(),
             "events": _events.copy(),
         }
+        if _spans and out["events"]:
+            try:
+                _annotate_spans(out["events"])
+            except Exception:
+                logger.warning("Failed to trace startup timing", exc_info=True)
         if _rank == 0:
             logger.info("%s", summary_line(out))
             logger.debug("Startup timing:\n%s", format_metrics(_metrics(out)))
@@ -235,9 +260,7 @@ def dump() -> dict[str, Any] | None:
         logger.warning("Failed to report startup timing", exc_info=True)
         return None
     finally:
-        _set_recording(False)
-        _phases.clear()
-        _events.clear()
+        _stop()
 
 
 def _busy(phase: dict[str, Any], events: list[dict[str, Any]], kind: str) -> float:
@@ -253,6 +276,28 @@ def _busy(phase: dict[str, Any], events: list[dict[str, Any]], kind: str) -> flo
         busy += max(0.0, end - max(begin, reached))
         reached = max(reached, end)
     return busy
+
+
+def _annotate_spans(events: list[dict[str, Any]]) -> None:
+    for p, span in _spans:
+        for kind in _KIND_NAMES:
+            if seconds := _busy(p, events, kind):
+                span.set_attribute(f"vllm.startup.{kind}.seconds", seconds)
+
+    # Count covered time in every overlapping phase, but emit each event once.
+    innermost_first = sorted(_spans, key=lambda pair: pair[0]["start"], reverse=True)
+    for event in events:
+        for p, span in innermost_first:
+            if p["start"] <= event["end"] <= p["start"] + p["seconds"]:
+                span.add_event(
+                    event["kind"],
+                    {
+                        "vllm.kernel.name": event["name"],
+                        "vllm.kernel.duration_seconds": event["seconds"],
+                    },
+                    timestamp=int(event["end"] * 1e9),
+                )
+                break
 
 
 def summary_line(data: dict[str, Any]) -> str:
