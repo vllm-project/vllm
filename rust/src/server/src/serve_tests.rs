@@ -12,8 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures::StreamExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use vllm_chat::{ChatTemplateContentFormatOption, ParserSelection, RendererSelection};
@@ -30,20 +31,38 @@ use crate::config::{
     AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, EngineCoreConfig,
     HttpListenerMode, ServerConfig,
 };
+use crate::grpc::pb;
+use crate::grpc::pb::inference_client::InferenceClient;
 use crate::{LlmSource, Server, connect_engine_core};
 
-/// An `Llm` that cannot take requests, fails for good when its generation
-/// readiness is checked, and records whether it was shut down.
+/// An `Llm` that cannot take requests unless it holds them open, fails for
+/// good when its generation readiness is checked, and records whether it was
+/// shut down.
 struct TestLlm {
     info: LlmInfo,
     health: watch::Sender<bool>,
     readiness: watch::Sender<bool>,
     shut_down: Arc<AtomicBool>,
+    hold_requests: bool,
 }
 
 impl TestLlm {
     /// The `Llm`, and a flag that turns `true` once it is shut down.
     fn tracked() -> (Box<dyn Llm>, Arc<AtomicBool>) {
+        let (llm, shut_down) = Self::new();
+        (Box::new(llm), shut_down)
+    }
+
+    /// An `Llm` whose requests never produce output.
+    fn holding_requests() -> Box<dyn Llm> {
+        let (llm, _) = Self::new();
+        Box::new(Self {
+            hold_requests: true,
+            ..llm
+        })
+    }
+
+    fn new() -> (Self, Arc<AtomicBool>) {
         let shut_down = Arc::new(AtomicBool::new(false));
         let llm = Self {
             info: LlmInfo {
@@ -68,8 +87,9 @@ impl TestLlm {
             health: watch::channel(true).0,
             readiness: watch::channel(true).0,
             shut_down: shut_down.clone(),
+            hold_requests: false,
         };
-        (Box::new(llm), shut_down)
+        (llm, shut_down)
     }
 }
 
@@ -100,8 +120,11 @@ impl Llm for TestLlm {
     async fn generate_n(
         &self,
         _request: GenerateRequest,
-        _n: NonZeroU32,
+        n: NonZeroU32,
     ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
+        if self.hold_requests {
+            return Ok((0..n.get()).map(|_| futures::stream::pending().boxed()).collect());
+        }
         Err(vllm_llm::Error::Unavailable {
             message: "no engine can take the request".to_string(),
         })
@@ -261,6 +284,87 @@ async fn engine_death_answers_in_flight_requests_before_exit() {
     );
     let error = server.join().expect("join server").expect_err("engine death is fatal");
     assert_eq!(error.to_string(), "LLM became permanently unhealthy");
+}
+
+/// Once shutdown starts, the gRPC listener refuses new connections while a
+/// call that is still open drains, as the HTTP listener does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_refuses_new_connections_while_shutdown_drains() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let mut config = server_config(model_dir.path(), &socket);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("pick a free port")
+        .port();
+    config.grpc_listener_mode = Some(HttpListenerMode::BindTcp {
+        host: "127.0.0.1".to_string(),
+        port,
+    });
+    config.shutdown_timeout = Duration::from_secs(60);
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(
+        Server::new(
+            config,
+            LlmSource::Provided(TestLlm::holding_requests()),
+            crate::builtin_registry(),
+        )
+        .serve(shutdown.clone()),
+    );
+
+    let addr = format!("127.0.0.1:{port}");
+    let mut channel = None;
+    for _ in 0..500 {
+        if let Ok(connected) = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .expect("grpc endpoint")
+            .connect()
+            .await
+        {
+            channel = Some(connected);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut client = InferenceClient::new(channel.expect("server should listen for gRPC"));
+    let stream = client
+        .generate_stream(pb::GenerateRequest {
+            request_id: "held".to_string(),
+            model: "test-model".to_string(),
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: vec![1, 2, 3],
+            })),
+            response: Some(pb::ResponseOptions {
+                output_text: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("start generation");
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(
+            TcpStream::connect(&addr).await,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+        ) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("new connections must be refused once shutdown starts");
+
+    drop((stream, client));
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server must stop once the open call is gone")
+        .expect("join server")
+        .expect("serve");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
