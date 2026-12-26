@@ -523,6 +523,7 @@ def test_hybrid_lookup_uses_latest_mamba_checkpoint(lookup_async, monkeypatch):
         pool = scheduler._lookup_coordinator.block_pool
         for operation in (
             "get_new_blocks",
+            "cache_full_blocks",
             "_insert_block_hash",
             "touch",
             "free_blocks",

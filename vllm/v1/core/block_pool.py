@@ -269,6 +269,8 @@ class BlockPool:
         )
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
+        # Keep the first block per key; let insert() track duplicate IDs.
+        primary = self.cached_block_hash_to_block._cache
         for i, blk in enumerate(new_full_blocks):
             # Some blocks may be null or masked out when enabling sparse attention
             # like sliding window attention, or Mamba models with prefix caching.
@@ -278,7 +280,6 @@ class BlockPool:
             block_hash = new_block_hashes[i]
             num_hash_tokens = (num_cached_blocks + i + 1) * block_size
 
-            # Update and added the full block to the cache.
             block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
             if blk.block_hash is not None:
                 # The only valid case where a "new full block" already has a
@@ -289,13 +290,16 @@ class BlockPool:
                 )
                 removed_hashes = self._remove_cached_block_hashes(blk)
                 self._emit_block_removed_events(removed_hashes)
-            self._insert_block_hash(
-                block_hash_with_group_id,
-                blk,
-                num_tokens=num_hash_tokens,
-            )
+
+            # Fresh and promoted blocks both start without any cache entries.
+            assert blk.block_hash_num_tokens is None
+            blk.block_hash = block_hash_with_group_id
+            blk.block_hash_num_tokens = num_hash_tokens
+            block_id = blk.block_id
+            if primary.setdefault(block_hash_with_group_id, block_id) != block_id:
+                self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
             if not materialized:
-                self._unmaterialized_block_ids.add(blk.block_id)
+                self._unmaterialized_block_ids.add(block_id)
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 
@@ -730,12 +734,7 @@ class BlockPool:
                     block.ref_cnt = 1
                     self.metrics_collector.on_block_allocated(block)
             else:
-                for block in ret:
-                    # Most blocks were never cached, so skip the call when possible.
-                    if block.block_hash is not None:
-                        self._maybe_evict_cached_block(block)
-                    assert block.ref_cnt == 0
-                    block.ref_cnt = 1
+                self._evict_and_claim(ret)
         else:
             for block in ret:
                 assert block.ref_cnt == 0
@@ -747,6 +746,31 @@ class BlockPool:
         if len(ret) > 1:
             ret.sort(key=_GET_BLOCK_ID)
         return ret
+
+    def _evict_and_claim(self, blocks: list[KVCacheBlock]) -> None:
+        """Evict the prefix-cache entries of freshly popped `blocks` and take a
+        reference to each. Same effect as calling `_maybe_evict_cached_block`
+        per cached block, without its list allocations.
+
+        Removed events are emitted in the order of `blocks`.
+        """
+        pop_entry = self.cached_block_hash_to_block.pop
+        secondary = self.cached_block_hashes_by_block
+        emit_events = self.enable_kv_cache_events
+        for block in blocks:
+            block_hash = block.block_hash
+            if block_hash is not None:
+                block_id = block.block_id
+                if secondary and block_id in secondary:
+                    self._maybe_evict_cached_block(block)
+                else:
+                    removed = pop_entry(block_hash, block_id) is not None
+                    block.block_hash = None
+                    block.block_hash_num_tokens = None
+                    if emit_events and removed:
+                        self._emit_block_removed_events([block_hash])
+            assert block.ref_cnt == 0
+            block.ref_cnt = 1
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
