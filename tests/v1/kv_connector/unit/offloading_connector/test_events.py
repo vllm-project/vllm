@@ -101,6 +101,10 @@ def _request(*, block_hashes: list[BlockHash], token_count: int, req_id: str = "
     req.block_hashes = block_hashes
     req.all_token_ids = list(range(1, token_count + 1))
     req.lora_request = None
+    req.cache_salt = None
+    req.mm_features = []
+    req.prompt_embeds = None
+    req._prompt_embeds_per_block_hashes = {}
     return req
 
 
@@ -1897,3 +1901,414 @@ def test_events_preserve_lookahead_tokens(partial):
     assert event.lookahead_token_ids == [
         list(range(i, i + 5)) for i in range(step, end + 1, step)
     ]
+
+
+@pytest.mark.cpu_test
+def test_events_match_gpu_block_pool_extra_keys_for_cache_salt():
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    hash_fn = get_hash_fn_by_name("sha256_cbor")
+    init_none_hash(hash_fn)
+    block_size = 16
+    req = Request(
+        request_id="req-salted-1",
+        prompt_token_ids=list(range(100, 132)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        cache_salt="tenant-alpha-salt",
+        block_hasher=get_request_block_hasher(block_size, hash_fn),
+    )
+
+    pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    [gpu_ev] = pool.take_events()
+
+    spec = _FULL_ATTENTION_EVENT_SPEC
+    group = _group_config(block_size=block_size, blocks_per_chunk=2)
+    tracker = OffloadingEventsTracker(
+        OffloadingKVEventsConfig(
+            enable_kv_cache_events=True,
+            self_describing_kv_events=True,
+        ),
+        group_specs={0: spec},
+    )
+    tracker.on_new_request(req, (group,))
+    key = make_offload_key(req.block_hashes[1], 0)
+    tracker.record_store(req, group, chunk_idx=0, offload_key=key)
+    [offload_ev] = tracker.take_events(
+        [
+            OffloadingEvent(
+                keys=[key],
+                medium=Medium.STORAGE,
+                removed=False,
+                req_id=req.request_id,
+                positions=[32],
+            )
+        ]
+    )
+    assert offload_ev.extra_keys == gpu_ev.extra_keys == [("tenant-alpha-salt",), None]
+
+
+@pytest.mark.cpu_test
+def test_events_preserve_extra_keys_from_request_context():
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    hash_fn = get_hash_fn_by_name("sha256_cbor")
+    init_none_hash(hash_fn)
+    block_size = 16
+    req = Request(
+        request_id="req-ctx-salt",
+        prompt_token_ids=list(range(10, 42)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        cache_salt="tenant-beta-salt",
+        block_hasher=get_request_block_hasher(block_size, hash_fn),
+    )
+    group = _group_config(block_size=block_size, blocks_per_chunk=2)
+    tracker = _tracker()
+    tracker.on_new_request(req, (group,))
+    key = make_offload_key(req.block_hashes[1], 0)
+    [ev] = tracker.take_events(
+        [
+            OffloadingEvent(
+                keys=[key],
+                medium=Medium.STORAGE,
+                removed=False,
+                req_id=req.request_id,
+                positions=[32],
+            )
+        ]
+    )
+    assert ev.extra_keys == [("tenant-beta-salt",), None]
+
+
+@pytest.mark.cpu_test
+def test_partial_tail_preserves_cache_salt_extra_keys():
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    partial_req = Request(
+        "partial-salt",
+        list(range(12)),
+        SamplingParams(max_tokens=1),
+        None,
+        cache_salt="tenant-gamma",
+        block_hasher=hasher,
+    )
+    partial_group = _group_config(block_size=8, blocks_per_chunk=2, tokens_per_hash=4)
+    tracker = _tracker()
+    partial_key = make_offload_key(partial_req.block_hashes[1], 0)
+    tracker.record_partial_store(partial_req, partial_group, 8, partial_key)
+    [partial_ev] = tracker.take_events([_stored_event([partial_key])])
+    assert partial_ev.extra_keys == [("tenant-gamma",), None]
+
+
+@pytest.mark.cpu_test
+def test_recurrent_checkpoint_slices_extra_keys_and_lookahead():
+    from vllm.lora.request import LoRARequest
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    mamba_group = _group_config(
+        block_size=4, blocks_per_chunk=2, mamba=True, sliding_window_size_in_chunks=1
+    )
+    tracker = _tracker()
+
+    # Drops block 0's cache_salt when keeping only block 1.
+    salted_mamba = Request(
+        "mamba-salt",
+        list(range(8)),
+        SamplingParams(max_tokens=1),
+        None,
+        cache_salt="tenant-delta",
+        block_hasher=hasher,
+    )
+    tracker.on_new_request(salted_mamba, (mamba_group,))
+    mamba_key = make_offload_key(salted_mamba.block_hashes[1], 0)
+    tracker.record_store(salted_mamba, mamba_group, 0, mamba_key)
+    [mamba_ev] = tracker.take_events([_stored_event([mamba_key])])
+    assert mamba_ev.extra_keys is None
+
+    # Keeps LoRA extra key present on the last block.
+    lora_mamba = Request(
+        "mamba-lora",
+        list(range(8)),
+        SamplingParams(max_tokens=1),
+        None,
+        lora_request=LoRARequest("adapter-a", 1, "/tmp/adapter-a"),
+        block_hasher=hasher,
+    )
+    tracker.on_new_request(lora_mamba, (mamba_group,))
+    lora_key = make_offload_key(lora_mamba.block_hashes[1], 0)
+    tracker.record_store(lora_mamba, mamba_group, 0, lora_key)
+    [lora_ev] = tracker.take_events([_stored_event([lora_key])])
+    assert lora_ev.extra_keys == [("adapter-a",)]
+
+    # Slices lookahead_token_ids to match the single checkpoint hash.
+    la_tracker = _tracker()
+    la_tracker.num_hash_lookahead_tokens = 2
+    la_req = Request(
+        "mamba-lookahead",
+        list(range(10)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(4, sha256, 2),
+    )
+    la_tracker.on_new_request(la_req, (mamba_group,))
+    la_key = make_offload_key(la_req.block_hashes[1], 0)
+    la_tracker.record_store(la_req, mamba_group, 0, la_key)
+    [la_ev] = la_tracker.take_events([_stored_event([la_key])])
+    assert len(la_ev.block_hashes) == 1
+    assert la_ev.lookahead_token_ids == [[8, 9]]
+
+
+@pytest.mark.cpu_test
+def test_windowed_slice_drops_leading_extra_keys():
+    from vllm.lora.request import LoRARequest
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    window_group = _group_config(
+        block_size=4, blocks_per_chunk=2, sliding_window_size_in_chunks=1
+    )
+    window_req = Request(
+        "window-salt",
+        list(range(8)),
+        SamplingParams(max_tokens=1),
+        None,
+        cache_salt="tenant-eps",
+        lora_request=LoRARequest("adapter", 1, "/tmp/adapter"),
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    tracker = _tracker()
+    tracker.on_new_request(window_req, (window_group,))
+    window_key = make_offload_key(window_req.block_hashes[1], 0)
+    tracker.record_store(window_req, window_group, 0, window_key, live_suffix_start=1)
+    [window_ev] = tracker.take_events(
+        [_stored_event([window_key], req_id=window_req.request_id)]
+    )
+    assert window_ev.extra_keys == [("adapter",)]
+
+
+@pytest.mark.cpu_test
+def test_events_match_gpu_block_pool_extra_keys_for_multimodal_and_lookahead():
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    hash_fn = get_hash_fn_by_name("sha256_cbor")
+    init_none_hash(hash_fn)
+    block_size = 4
+    lookahead = 2
+    # MM span [4, 6) falls strictly inside block 1's lookahead window (block 0
+    # covers [0, 4) with hash window [0, 6)), distinguishing lookahead vs plain.
+    pixel_values = torch.zeros(1)
+    pixel_ref = weakref.ref(pixel_values)
+    mm_feat = MultiModalFeatureSpec(
+        data={"pixel_values": pixel_values},
+        modality="image",
+        identifier="img-hash-1",
+        mm_position=PlaceholderRange(offset=4, length=2),
+    )
+    req = Request(
+        request_id="req-mm-la",
+        prompt_token_ids=list(range(10)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        mm_features=[mm_feat],
+        block_hasher=get_request_block_hasher(block_size, hash_fn, lookahead),
+    )
+    pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    [gpu_ev] = pool.take_events()
+
+    group = _group_config(block_size=block_size, blocks_per_chunk=2)
+    tracker = _tracker()
+    tracker.num_hash_lookahead_tokens = lookahead
+    tracker.on_new_request(req, (group,))
+    key = make_offload_key(req.block_hashes[1], 0)
+    tracker.on_request_removed(req.request_id)
+    del req, mm_feat, pixel_values
+    gc.collect()
+    assert pixel_ref() is None
+
+    [offload_ev] = tracker.take_events(
+        [
+            OffloadingEvent(
+                keys=[key],
+                medium=Medium.STORAGE,
+                removed=False,
+                req_id="req-mm-la",
+                positions=[8],
+            )
+        ]
+    )
+    assert (
+        offload_ev.extra_keys
+        == gpu_ev.extra_keys
+        == [
+            (("img-hash-1", 4),),
+            (("img-hash-1", 0),),
+        ]
+    )
+
+
+@pytest.mark.cpu_test
+def test_events_preserve_prompt_embeds_extra_keys_without_pinning_tensor():
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    hash_fn = get_hash_fn_by_name("sha256_cbor")
+    init_none_hash(hash_fn)
+    block_size = 4
+    embeds = torch.arange(32, dtype=torch.float32).reshape(8, 4)
+    embeds_ref = weakref.ref(embeds)
+    req = Request(
+        request_id="req-embeds",
+        prompt_token_ids=None,
+        prompt_embeds=embeds,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(block_size, hash_fn),
+    )
+    pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    [gpu_ev] = pool.take_events()
+
+    group = _group_config(block_size=block_size, blocks_per_chunk=2)
+    tracker = _tracker()
+    tracker.on_new_request(req, (group,))
+    key = make_offload_key(req.block_hashes[1], 0)
+    tracker.on_request_removed(req.request_id)
+    del req, embeds
+    gc.collect()
+    assert embeds_ref() is None
+
+    [offload_ev] = tracker.take_events(
+        [
+            OffloadingEvent(
+                keys=[key],
+                medium=Medium.STORAGE,
+                removed=False,
+                req_id="req-embeds",
+                positions=[8],
+            )
+        ]
+    )
+    assert offload_ev.extra_keys == gpu_ev.extra_keys
+
+
+@pytest.mark.cpu_test
+def test_events_preserve_prompt_embeds_tail_and_blocks_past_embeddings():
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    hash_fn = get_hash_fn_by_name("sha256_cbor")
+    init_none_hash(hash_fn)
+    block_size = 4
+    embeds = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    embeds_ref = weakref.ref(embeds)
+    req = Request(
+        request_id="req-embeds-tail",
+        prompt_token_ids=None,
+        prompt_embeds=embeds,
+        sampling_params=SamplingParams(max_tokens=6),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(block_size, hash_fn),
+    )
+    # Append 6 decode tokens: block 1 ([4, 8)) straddles the 6-embedding end,
+    # and block 2 ([8, 12)) starts completely past prompt_embeds.
+    for token_id in range(6):
+        req.append_output_token_ids(token_id)
+
+    pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    blocks = pool.get_new_blocks(3)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=3,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    [gpu_ev] = pool.take_events()
+
+    group = _group_config(block_size=block_size, blocks_per_chunk=3)
+    tracker = _tracker()
+    tracker.on_new_request(req, (group,))
+    key = make_offload_key(req.block_hashes[2], 0)
+    tracker.on_request_removed(req.request_id)
+    del req, embeds
+    gc.collect()
+    assert embeds_ref() is None
+
+    [offload_ev] = tracker.take_events(
+        [
+            OffloadingEvent(
+                keys=[key],
+                medium=Medium.STORAGE,
+                removed=False,
+                req_id="req-embeds-tail",
+                positions=[12],
+            )
+        ]
+    )
+    assert offload_ev.extra_keys == gpu_ev.extra_keys
+    assert offload_ev.extra_keys is not None and len(offload_ev.extra_keys) == 3
+    assert all(entry is not None for entry in offload_ev.extra_keys)
