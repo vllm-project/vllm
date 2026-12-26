@@ -26,6 +26,57 @@ pytestmark = pytest.mark.skipif(
 DEVICE = current_platform.device_type
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="DeepGEMM requires CUDA")
+@pytest.mark.parametrize("num_tokens", [0, 1, 8, 17, 129, 1024, 65536])
+@pytest.mark.parametrize("q_size", [1024, 1536])
+@pytest.mark.parametrize(
+    "use_ue8m0,packed", [(False, False), (True, False), (True, True)]
+)
+def test_deepseek_v4_query_quant_matches_separate(
+    num_tokens, q_size, use_ue8m0, packed
+):
+    """Preserve strided query input, normalization rounding and native scales."""
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+        per_token_group_quant_fp8_packed_for_deepgemm,
+    )
+    from vllm.models.deepseek_v4.common.ops.query_quant import fused_q_kv_rmsnorm_quant
+
+    torch.manual_seed(0)
+    x = torch.randn(num_tokens + 1, q_size + 512, device=DEVICE, dtype=torch.bfloat16)[
+        1:
+    ]
+    x[:1] = 0
+    x[1:2] *= 1e-20
+    q, kv = x.split([q_size, 512], -1)
+    qw = torch.randn(q_size, device=DEVICE, dtype=x.dtype)
+    kvw = torch.randn(512, device=DEVICE, dtype=x.dtype)
+    result, kv_out = fused_q_kv_rmsnorm_quant(
+        q, kv, qw, kvw, 1e-6, use_ue8m0=use_ue8m0, packed=packed
+    )
+    assert result.orig_shape == q.shape and result.orig_dtype == q.dtype
+    assert result.data.stride() == (q_size, 1)
+    if not num_tokens:
+        assert result.scale.numel() == kv_out.numel() == 0
+        return
+    q_ref, kv_ref = fused_q_kv_rmsnorm(q, kv, qw, kvw, 1e-6)
+    if packed:
+        q_ref, scale_ref = per_token_group_quant_fp8_packed_for_deepgemm(
+            q_ref, 128, use_ue8m0=True
+        )
+    else:
+        q_ref, scale_ref = per_token_group_quant_fp8(
+            q_ref,
+            128,
+            use_ue8m0=use_ue8m0,
+            column_major_scales=True,
+            tma_aligned_scales=True,
+        )
+    torch.testing.assert_close(kv_out, kv_ref, rtol=0, atol=0)
+    torch.testing.assert_close(result.data.float(), q_ref.float(), rtol=0, atol=0)
+    torch.testing.assert_close(result.scale, scale_ref, rtol=0, atol=0)
+
+
 def _ref_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
     x_f32 = x.to(torch.float32)
     variance = x_f32.pow(2).mean(dim=-1, keepdim=True)
