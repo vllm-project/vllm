@@ -13,6 +13,13 @@ from vllm.parser.engine.registered_adapters import (
     GraniteParserToolAdapter,
     Qwen3ParserReasoningAdapter,
 )
+from vllm.parser.qwen3 import (
+    CHATML_TURN_BOUNDARIES,
+    THINK_END,
+    THINK_START,
+    TOOL_CALL_END,
+    TOOL_CALL_START,
+)
 from vllm.reasoning.basic_parsers import BaseThinkingReasoningParser
 from vllm.tool_parsers.hermes_tool_parser import Hermes2ProToolParser
 
@@ -357,6 +364,172 @@ def test_parse_delta_reasoning_only_thinking_disabled(tokenizer, request_obj):
     assert "Hello" in content
     assert "assist" in content
     assert len(tool_calls) == 0
+
+
+def _non_configured_special(tokenizer):
+    """A tokenizer special the qwen3 engine neither configures as a
+    terminal nor treats as a turn boundary: the engine drops it from
+    content, so the pass-through path must too."""
+    markers = {THINK_START, THINK_END, TOOL_CALL_START, TOOL_CALL_END}
+    return next(
+        t
+        for t, _i in zip(tokenizer.all_special_tokens, tokenizer.all_special_ids)
+        if t and t not in CHATML_TURN_BOUNDARIES and t not in markers
+    )
+
+
+def test_parse_delta_specials_not_content_thinking_disabled(tokenizer, request_obj):
+    """Regression test for vllm-project/vllm#70373 (thinking disabled).
+
+    The prompt closes the reasoning phase before any output, so the
+    engine is never fed: the pass-through path must keep turn boundaries
+    and dropped specials out of content.
+    """
+    extra = _non_configured_special(tokenizer)
+
+    class Qwen3Parser(DelegatingParser):
+        reasoning_parser_cls = Qwen3ParserReasoningAdapter
+
+    prompt_token_ids = tokenizer.encode(
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+        add_special_tokens=False,
+    )
+
+    parser = Qwen3Parser(tokenizer, chat_template_kwargs={"enable_thinking": False})
+    results = stream_text(
+        parser,
+        tokenizer,
+        "The sea is vast." + extra + "bye now<|im_end|>",
+        request_obj,
+        prompt_token_ids=prompt_token_ids,
+    )
+    reasoning, content, tool_calls = collect_fields(results)
+
+    assert reasoning == ""
+    assert content == "The sea is vast.bye now"
+    assert len(tool_calls) == 0
+
+    # Several specials in one delta are all stripped.
+    out = parser.parse_delta(
+        "a<|im_end|>b<|im_start|>c",
+        [
+            tokenizer.convert_tokens_to_ids("<|im_end|>"),
+            tokenizer.convert_tokens_to_ids("<|im_start|>"),
+        ],
+        request_obj,
+        prompt_token_ids=None,
+        finished=False,
+    )
+    assert out is not None
+    assert out.content == "abc"
+
+
+def test_parse_delta_specials_not_content_after_reasoning(tokenizer, request_obj):
+    """Regression test for vllm-project/vllm#70373 (thinking enabled).
+
+    Once the reasoning-end marker is consumed the engine is no longer
+    fed; its non-content specials must not leak into the pass-through
+    path.
+    """
+    extra = _non_configured_special(tokenizer)
+
+    class Qwen3Parser(DelegatingParser):
+        reasoning_parser_cls = Qwen3ParserReasoningAdapter
+
+    parser = Qwen3Parser(tokenizer)
+    results = stream_text(
+        parser,
+        tokenizer,
+        f"let me think{THINK_END}The sea is vast." + extra + "bye now<|im_end|>",
+        request_obj,
+        prompt_token_ids=[],
+    )
+    reasoning, content, tool_calls = collect_fields(results)
+
+    assert reasoning == "let me think"
+    assert content == "The sea is vast.bye now"
+    assert len(tool_calls) == 0
+
+
+def test_parse_delta_specials_not_content_with_tool_parser(tokenizer, request_obj):
+    """Regression test for vllm-project/vllm#70373 (legacy tool parser).
+
+    The tool-call phase passes non-tool text through raw once reasoning
+    has ended; the engine is not fed there either, so its non-content
+    specials must be stripped on that path too.
+    """
+    extra = _non_configured_special(tokenizer)
+
+    class Qwen3HermesParser(DelegatingParser):
+        reasoning_parser_cls = Qwen3ParserReasoningAdapter
+        tool_parser_cls = Hermes2ProToolParser
+
+    prompt_token_ids = tokenizer.encode(
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+        add_special_tokens=False,
+    )
+
+    parser = Qwen3HermesParser(
+        tokenizer, chat_template_kwargs={"enable_thinking": False}
+    )
+    results = stream_text(
+        parser,
+        tokenizer,
+        "The sea is vast." + extra + "bye now<|im_end|>",
+        request_obj,
+        prompt_token_ids=prompt_token_ids,
+    )
+    reasoning, content, tool_calls = collect_fields(results)
+
+    assert reasoning == ""
+    assert content == "The sea is vast.bye now"
+    assert len(tool_calls) == 0
+
+
+def test_parse_delta_literal_special_spelling_is_content(tokenizer, request_obj):
+    """A literal special-token spelling produced as ordinary text is
+    content: the engine matches specials by token id, and so does the
+    pass-through strip.
+    """
+    extra = _non_configured_special(tokenizer)
+    extra_id = tokenizer.convert_tokens_to_ids(extra)
+
+    class Qwen3Parser(DelegatingParser):
+        reasoning_parser_cls = Qwen3ParserReasoningAdapter
+
+    prompt_token_ids = tokenizer.encode(
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+        add_special_tokens=False,
+    )
+
+    parser = Qwen3Parser(tokenizer, chat_template_kwargs={"enable_thinking": False})
+    parser.parse_delta(
+        "warm",
+        tokenizer.encode("warm", add_special_tokens=False),
+        request_obj,
+        prompt_token_ids=prompt_token_ids,
+        finished=False,
+    )
+
+    out = parser.parse_delta(
+        "x" + extra + "y",
+        tokenizer.encode("xy", add_special_tokens=False),
+        request_obj,
+        prompt_token_ids=None,
+        finished=False,
+    )
+    assert out is not None
+    assert out.content == "x" + extra + "y"
+
+    out = parser.parse_delta(
+        "q" + extra + "q",
+        [extra_id],
+        request_obj,
+        prompt_token_ids=None,
+        finished=False,
+    )
+    assert out is not None
+    assert out.content == "qq"
 
 
 def test_parse_delta_finished_no_flush_without_tool_call_delta(tokenizer, request_obj):
