@@ -10,6 +10,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from pydantic import ValidationError
 
 import vllm.config.parallel as parallel_config_module
 import vllm.distributed.eplb.eplb_state as eplb_state_module
@@ -677,7 +678,9 @@ class _PhaseRecordingPolicy(AbstractEplbPolicy):
         return old_global_expert_indices
 
 
-def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
+def _two_layer_rocm_state(
+    monkeypatch, policy: AbstractEplbPolicy, min_rearrange_gain: float = 0.05
+):
     """A synchronous EPLB state on ROCm over two ranks with one two-layer,
     four-expert model; returns the state, its model state and the mocked
     weight rearrangement."""
@@ -690,7 +693,11 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
         enable_expert_parallel=True,
         enable_eplb=True,
         eplb_config=EPLBConfig(
-            window_size=4, step_interval=8, use_async=False, communicator="torch_gloo"
+            window_size=4,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+            min_rearrange_gain=min_rearrange_gain,
         ),
     )
     monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
@@ -725,28 +732,42 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
 
 
 @pytest.mark.parametrize(
-    ("policy_cls", "layer_loads", "expect_rearrange"),
+    ("policy_cls", "layer_loads", "min_rearrange_gain", "expect_rearrange"),
     [
         # Each layer is 3:1 between the ranks, but the hot rank alternates, so
         # the layer-summed rank loads are equal. The swap balances every layer.
-        (_SwapMiddleExpertsPolicy, [[3, 3, 1, 1], [1, 1, 3, 3]], True),
+        (_SwapMiddleExpertsPolicy, [[3, 3, 1, 1], [1, 1, 3, 3]], 0.05, True),
         # Already balanced in every layer: the swap gains nothing.
-        (_SwapMiddleExpertsPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], False),
+        (_SwapMiddleExpertsPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], 0.05, False),
+        # The swap gains 1.4 -> 1.2 (14%): applied at the default 5%
+        # threshold, skipped at 20%.
+        (_SwapMiddleExpertsPolicy, [[4, 3, 2, 1], [4, 3, 2, 1]], 0.05, True),
+        (_SwapMiddleExpertsPolicy, [[4, 3, 2, 1], [4, 3, 2, 1]], 0.2, False),
+        # 0 turns the gate off: even a swap that does not help is applied.
+        (_SwapMiddleExpertsPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], 0.0, True),
         # A policy that gates itself decides alone.
-        (_SelfGatedSwapPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], True),
+        (_SelfGatedSwapPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], 0.05, True),
     ],
 )
 def test_rocm_rearrange_gate_uses_per_layer_imbalance(
-    monkeypatch, policy_cls, layer_loads, expect_rearrange
+    monkeypatch, policy_cls, layer_loads, min_rearrange_gain, expect_rearrange
 ):
     state, model_state, rearrange_weights = _two_layer_rocm_state(
-        monkeypatch, policy_cls()
+        monkeypatch, policy_cls(), min_rearrange_gain
     )
     model_state.expert_load_window[0] = torch.tensor(layer_loads)
 
     state.rearrange()
 
     assert rearrange_weights.called == expect_rearrange
+
+
+def test_min_rearrange_gain_bounds():
+    assert EPLBConfig().min_rearrange_gain == 0.05
+    assert EPLBConfig(min_rearrange_gain=0).min_rearrange_gain == 0
+    for bad in (-0.1, 1.0):
+        with pytest.raises(ValidationError):
+            EPLBConfig(min_rearrange_gain=bad)
 
 
 def test_rearrange_hands_prefill_load_apart(monkeypatch):
