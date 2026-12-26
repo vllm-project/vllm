@@ -4333,6 +4333,11 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 valid_prefix_tokens = idx * self.block_size
+                null_block = self.kv_cache_manager.block_pool.null_block
+                if not evict_blocks and null_block.block_id in req_block_ids[:idx]:
+                    # Some earlier blocks were never loaded, and the request might
+                    # use them. Recompute all its tokens to be safe.
+                    valid_prefix_tokens = 0
                 total_affected_tokens += req_num_computed_tokens - valid_prefix_tokens
                 affected_req_ids.add(req_id)
                 if evict_blocks:
