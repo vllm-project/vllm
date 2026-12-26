@@ -847,7 +847,12 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             return min(window[0], request.num_tokens - 1)
         # Hashes of generated tokens may only become available after admission.
         for state in self._skipping_requests.values():
-            self._record_unwritten(state, state.request.num_computed_tokens)
+            limit = (
+                self._capture_start(state)
+                if state.request.is_finished() or state.request.status.name == "RUNNING"
+                else state.request.num_computed_tokens
+            )
+            self._record_unwritten(state, limit)
         if window is not None and window[0] >= self._object_size:
             state = self._get_or_create_state(request)
             self._skipping_requests[request.request_id] = state
