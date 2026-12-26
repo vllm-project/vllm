@@ -318,71 +318,48 @@ def refill_derived(obj: object, name: str, new: torch.Tensor) -> torch.Tensor: .
 def refill_derived(obj: object, name: str, new: Any) -> Any: ...
 
 
+def _iter_leaf_tensors(obj: Any):
+    if isinstance(obj, torch.Tensor) or obj is None:
+        yield obj
+    elif isinstance(obj, tuple):
+        for v in obj:
+            yield from _iter_leaf_tensors(v)
+    elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        for f in dataclasses.fields(obj):
+            yield from _iter_leaf_tensors(getattr(obj, f.name, None))
+    elif hasattr(obj, "__dict__"):
+        for v in vars(obj).values():
+            yield from _iter_leaf_tensors(v)
+
+
 def refill_derived(obj: object, name: str, new: Any) -> Any:
     """Set `obj.name` (a plain attribute, never a parameter or buffer) to a
-    tensor or handle derived from the weights. A held tensor of the same shape,
-    dtype and device (or a same-typed handle whose leaf tensors match) is
-    refilled in place, so captured CUDA graphs keep its address; it must own
-    its storage. Returns the value now held under `name`."""
+    tensor or handle derived from the weights. Matching leaf tensors are
+    refilled in place so captured CUDA graphs keep their addresses; they must
+    own their storage. Returns the value now held under `name`."""
     old = getattr(obj, name, None)
-    if (
-        isinstance(old, torch.Tensor)
-        and isinstance(new, torch.Tensor)
-        and (old.shape, old.dtype, old.device) == (new.shape, new.dtype, new.device)
-    ):
-        return old.copy_(new)
-    if (
-        old is not None
-        and new is not None
-        and not isinstance(old, torch.Tensor)
-        and type(old) is type(new)
-    ):
-        old_tensors = _tensor_leaves(old)
-        new_tensors = _tensor_leaves(new)
-        if old_tensors and old_tensors.keys() == new_tensors.keys() and all(
-            (old_t.shape, old_t.stride(), old_t.dtype, old_t.device)
-            == (
-                new_tensors[k].shape,
-                new_tensors[k].stride(),
-                new_tensors[k].dtype,
-                new_tensors[k].device,
+    if old is not None and new is not None and type(old) is type(new):
+        old_ts, new_ts = list(_iter_leaf_tensors(old)), list(_iter_leaf_tensors(new))
+        if (
+            any(t is not None for t in old_ts)
+            and len(old_ts) == len(new_ts)
+            and all(
+                (a is None and b is None)
+                or (
+                    a is not None
+                    and b is not None
+                    and (a.shape, a.stride(), a.dtype, a.device)
+                    == (b.shape, b.stride(), b.dtype, b.device)
+                )
+                for a, b in zip(old_ts, new_ts)
             )
-            for k, old_t in old_tensors.items()
         ):
-            for k, old_t in old_tensors.items():
-                new_t = new_tensors[k]
-                if old_t.data_ptr() != new_t.data_ptr():
-                    if old_t.element_size() == 1 and old_t.is_contiguous():
-                        old_t.view(torch.uint8).copy_(new_t.view(torch.uint8))
-                    else:
-                        old_t.copy_(new_t)
+            for a, b in zip(old_ts, new_ts):
+                if a is not None and b is not None and a.data_ptr() != b.data_ptr():
+                    a.copy_(b)
             return old
     setattr(obj, name, new)
     return new
-
-
-def _tensor_leaves(obj: Any, prefix: str = "") -> dict[str, torch.Tensor]:
-    if isinstance(obj, torch.Tensor):
-        return {prefix: obj}
-    if isinstance(obj, tuple):
-        out: dict[str, torch.Tensor] = {}
-        for i, v in enumerate(obj):
-            out.update(_tensor_leaves(v, f"{prefix}[{i}]"))
-        return out
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        out = {}
-        for f in dataclasses.fields(obj):
-            v = getattr(obj, f.name, None)
-            if v is not None:
-                out.update(_tensor_leaves(v, f"{prefix}.{f.name}"))
-        return out
-    if hasattr(obj, "__dict__"):
-        out = {}
-        for k, v in vars(obj).items():
-            if v is not None:
-                out.update(_tensor_leaves(v, f"{prefix}.{k}"))
-        return out
-    return {}
 
 
 def move_parameter(layer: torch.nn.Module, src_name: str, dst_name: str) -> None:
