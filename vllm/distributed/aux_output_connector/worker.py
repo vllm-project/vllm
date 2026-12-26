@@ -26,6 +26,7 @@ from vllm.distributed.aux_output_connector.connector import (
 from vllm.distributed.aux_output_connector.fields import (
     AuxFieldCapturer,
     FieldCaptureContext,
+    select_rows,
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjects,
@@ -139,7 +140,7 @@ class _ObjectRun:
             k: v[start - token_start - row_start : stop - token_start - row_start]
             for k, v in fields.items()
         }
-        assert all(len(rows) == stop - start for rows in fields.values())
+        assert fields and all(len(v) == stop - start for v in fields.values())
         token_start, num_rows = start, stop - start
         size = self.block_size
         if token_start < previous_end:
@@ -486,12 +487,10 @@ class AuxOutputWorkerConnector(ABC):
         if not self._owns_output():
             return None
         routed_experts_gpu = (
-            self._capturer.snapshot_routing_data(num_rows)
+            select_rows(self._capturer.snapshot_routing_data(num_rows), slices)
             if self._capturer is not None and slices != []
             else None
         )
-        if routed_experts_gpu is not None and slices:
-            routed_experts_gpu = torch.cat([routed_experts_gpu[s] for s in slices])
         pending_output = PendingAuxOutput(
             connector=self,
             request_ids=request_ids,
@@ -513,7 +512,7 @@ class AuxOutputWorkerConnector(ABC):
             # this copy.
             ids = input_batch.input_ids[:num_rows]
             pending_output.input_ids_gpu = (
-                torch.cat([ids[s] for s in slices]) if slices else ids.clone()
+                ids.clone() if slices is None else select_rows(ids, slices)
             )
         return pending_output
 
@@ -835,7 +834,8 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         super().__init__(vllm_config=vllm_config, model=model)
         self._writer: AuxObjectWriter | None = None
         self._runs: dict[str, _ObjectRun] = {}
-        self._capture_windows: dict[str, tuple[int, int | None]] = {}
+        # Finite windows only; the rows of other requests are all captured.
+        self._capture_windows: dict[str, tuple[int, int]] = {}
         self._window_generation = -1
         speculative = getattr(vllm_config, "speculative_config", None)
         self._position_slack = (
@@ -894,27 +894,23 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 self._window_generation = metadata.generation
             for request_id in metadata.finished_requests:
                 self._capture_windows.pop(request_id, None)
-            for request_id in metadata.object_runs or ():
-                self._capture_windows[request_id] = (metadata.object_windows or {}).get(
-                    request_id, (0, None)
-                )
+            self._capture_windows.update(metadata.object_windows or {})
         super().begin_step(metadata)
 
     def _capture_slices(self, input_batch: InputBatch) -> list[slice] | None:
-        selected = []
+        if not self._capture_windows:
+            return None
+        selected: list[slice] = []
         for i, request_id in enumerate(input_batch.req_ids):
-            window_start, window_end = self._capture_windows[request_id]
-            if window_start == window_end:
-                continue
-            start, end = input_batch.query_start_loc_np[i : i + 2]
-            upper = int(input_batch.num_computed_tokens_np[i])
-            # CPU positions include at most the unresolved draft rejections.
-            # Keep their union on every rank without reading GPU acceptance state.
-            lower = max(0, upper - self._position_slack)
-            lo = int(start + max(0, window_start - upper))
-            hi = int(
-                end if window_end is None else min(end, start + window_end - lower)
-            )
+            lo, hi = map(int, input_batch.query_start_loc_np[i : i + 2])
+            if (window := self._capture_windows.get(request_id)) is not None:
+                if window[0] == window[1]:
+                    continue
+                upper = int(input_batch.num_computed_tokens_np[i])
+                # CPU positions include at most the unresolved draft rejections.
+                # Keep their union on every rank without reading GPU acceptance state.
+                lower = max(0, upper - self._position_slack)
+                lo, hi = lo + max(0, window[0] - upper), min(hi, lo + window[1] - lower)
             if lo < hi:
                 if selected and selected[-1].stop == lo:
                     selected[-1] = slice(selected[-1].start, hi)
@@ -938,28 +934,17 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             try:
                 if self._writer is None or pending not in self._pending_outputs:
                     return {}
-                routed_experts = pending.routed_experts
-                field_arrays = pending.field_arrays
-                extra_meta = pending.extra_metadata or None
-                input_ids = pending.input_ids
+                # Empty if no request of the step collects any of its rows.
+                arrays: dict[str, np.ndarray] = {}
+                if pending.input_ids is not None:
+                    arrays["token_ids"] = pending.input_ids
+                if pending.routed_experts is not None:
+                    arrays["routed_experts"] = pending.routed_experts
+                arrays.update(pending.field_arrays)
                 slices = pending.copy_slices or ()
                 slice_index, offset = 0, 0
                 for request_id, token_start, _, _, kept in pending.kept_slices():
                     run = pending.runs[request_id]
-                    if input_ids is None:
-                        start = (
-                            min(token_start, run.end) if run.end >= 0 else token_start
-                        )
-                        end = start + kept.stop - kept.start
-                        assert (
-                            run.closed
-                            or run.window_start == run.window_end
-                            or end <= run.window_start
-                            or (run.window_end is not None and start >= run.window_end)
-                        )
-                        run.end = end
-                        objects.extend(run.take_ready(recyclable=recyclable))
-                        continue
                     selected, row_start = kept, 0
                     if slices:
                         selected = slice(0, 0)
@@ -981,14 +966,10 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                                     offset + lo - span.start, offset + hi - span.start
                                 )
                                 row_start = lo - kept.start
-                    fields: dict[str, np.ndarray] = {"token_ids": input_ids[selected]}
-                    if routed_experts is not None:
-                        fields["routed_experts"] = routed_experts[selected]
-                    fields.update((n, a[selected]) for n, a in field_arrays.items())
                     run.add(
                         token_start,
-                        fields,
-                        extra_metadata=extra_meta,
+                        {name: rows[selected] for name, rows in arrays.items()},
+                        extra_metadata=pending.extra_metadata,
                         row_start=row_start,
                         num_rows=kept.stop - kept.start,
                     )

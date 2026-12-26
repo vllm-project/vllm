@@ -53,6 +53,11 @@ class FieldSpec:
         return self.bind(model, vllm_config)
 
 
+def select_rows(rows: torch.Tensor, row_slices: list[slice] | None) -> torch.Tensor:
+    """The rows of a nonempty `row_slices` in one new tensor; `rows` for None."""
+    return rows if row_slices is None else torch.cat([rows[s] for s in row_slices])
+
+
 def snapshot_field_tensor(
     field: str,
     tensor: torch.Tensor,
@@ -72,10 +77,8 @@ def snapshot_field_tensor(
         rows = rows.view(torch.int16)
     if row_slices is None:
         snapshot = rows.clone(memory_format=torch.contiguous_format)
-    elif row_slices:
-        snapshot = torch.cat([rows[span] for span in row_slices])
     else:
-        snapshot = rows[:0].clone(memory_format=torch.contiguous_format)
+        snapshot = select_rows(rows, row_slices)
     return snapshot, {f"{field}_dtype": dtype_name}
 
 
@@ -191,11 +194,7 @@ def _bind_topk_logprobs(
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
         if ctx.hidden_states is None:
             raise ValueError("return_topk_logprobs requires LM-head hidden_states.")
-        rows = ctx.hidden_states[:num_rows]
-        selected = ctx.row_slices
-        if selected is not None:
-            parts = [rows[span] for span in selected]
-            rows = torch.cat(parts) if parts else rows[:0]
+        rows = select_rows(ctx.hidden_states[:num_rows], ctx.row_slices)
         tensors = _compute_topk_logprobs(logits_processor, lm_head, rows, k, chunk_size)
         return tensors, {}
 
@@ -242,11 +241,7 @@ class AuxFieldCapturer:
             if capture_ctx.row_slices is not None:
                 # Existing custom binders can keep returning full-batch tensors.
                 field_tensors = {
-                    name: (
-                        torch.cat([tensor[span] for span in capture_ctx.row_slices])
-                        if capture_ctx.row_slices
-                        else tensor[:0]
-                    )
+                    name: select_rows(tensor, capture_ctx.row_slices)
                     if tensor.shape[0] == num_rows
                     else tensor
                     for name, tensor in field_tensors.items()

@@ -650,14 +650,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         size = self._object_size
         for state in self._requests.values():
             # Only settled steps publish; most steps complete no span.
+            target = state.written + size
+            if state.emit_end is not None:
+                target = min(target, state.emit_end)
             if (
                 state.running
-                and (state.emit_end is None or state.written < state.emit_end)
-                and (settled := self._settled(state.request)) > state.written
-                and (
-                    settled >= state.written + size
-                    or (state.emit_end is not None and settled >= state.emit_end)
-                )
+                and state.written < target
+                and (settled := self._settled(state.request)) >= target
             ):
                 self._write_blocks(state, settled)
         metadata = self._take_metadata(

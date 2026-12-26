@@ -103,85 +103,21 @@ Example, span 16. Turn 1, `routed_experts_prompt_start` 0: a 40-token prompt and
 
 ## Per-request collection windows
 
-With auxiliary object-store delivery enabled, set
-`SamplingParams(aux_output_start=start, aux_output_end=end)` to store only absolute token
-positions `[start, end)`. Position `p` processes token `p` and predicts token
-`p + 1`; one window can include both prompt and generated positions.
+`SamplingParams` can select the positions `[start, end)` a request collects:
 
-```python
-# Keep the existing full-collection behavior.
-full = SamplingParams(max_tokens=32)
+| `aux_output_start` | `aux_output_end` | Stored | Listed |
+| --- | --- | --- | --- |
+| unset | unset | every row, shared | from `routed_experts_prompt_start` |
+| `S` | unset | every row, shared | from the span that holds `S` |
+| `S` or unset | `E` | rows `[S or 0, E)`, private | the same rows |
+| any | `0`, or equal to the start | nothing | nothing |
 
-# Collect absolute prediction positions 1000 through 1031 if reached.
-window = SamplingParams(max_tokens=1056, aux_output_start=1000, aux_output_end=1032)
-
-# Store every row, but list only the objects from position 128 on.
-suffix = SamplingParams(max_tokens=32, aux_output_start=128)
-
-# Generate without exporting auxiliary rows.
-off = SamplingParams(max_tokens=32, aux_output_end=0)
-```
-
-Omitted or `None` bounds preserve full collection and the legacy
-`routed_experts_prompt_start`. Specifying either bound overrides that offset;
-an omitted start becomes zero, and an omitted end keeps full collection.
-Set `aux_output_end=0` to disable collection, even with a nonzero start. Equal
-bounds also opt out. Other nonzero ends must be at least the start; both bounds
-must be nonnegative integers. A request that ends before its window returns an
-empty `aux_objects` listing. Windows apply to all enabled fields together,
-including hidden states, routed experts and top-k logprobs; per-field windows are
-not supported. To keep complete routed experts for a request, set no end and read
-only the hidden-state rows you need. Explicit bounds
-require enabled object-store delivery; they are rejected when auxiliary outputs
-are disabled or routed experts use inline delivery.
-Use the existing `read_aux_fields(_batch)` APIs to read the listed objects;
-no hidden-state tensors are attached to generation responses.
-
-The bounds are not offsets from the start of generated output. If the prompt
-has `P` tokens, output token `j` (zero-based) is predicted by row `P - 1 + j`.
-To collect prediction rows for output tokens `[a, b)`, request
-`aux_output_start=P - 1 + a, aux_output_end=P - 1 + b`. The last generated token is not
-fed through the model unless generation continues, so its own input row is
-not part of the returned rows.
-
-For an OPD teacher scoring context `x` followed by student response `y`, submit
-the token IDs of `x + y`, enable final hidden states, and use
-`SamplingParams(max_tokens=1, aux_output_start=len(x) - 1, aux_output_end=len(x) + len(y) - 1)`
-for nonempty `x` and `y`. These rows predict exactly the tokens of `y`; the extra
-sampled teacher token is outside the selected range. Reconstruct full-vocabulary
-logits with the matching checkpoint's output head and logits processing, or use
-the enabled raw top-k fields when only a sparse teacher distribution is needed.
-
-A start without an end is `routed_experts_prompt_start` for every field: it says
-which rows the client already holds. The request still writes every full span it
-computes, so its KV and objects stay shared with full collection, also through
-KV connectors and across replicas, and only its listing is trimmed. It is
-optional: without it each turn lists its objects from position 0. The listing
-starts with the span enclosing `aux_output_start`, whose entry carries the span's
-own start, so it can contain up to one span of extra leading rows. Use
-`read_aux_tensors(..., token_ranges=[(start, end)])` to select exact positions.
-
-The Rust `/inference/v1/generate` frontend currently rejects non-null collection
-bounds with HTTP 400; use the Python frontend for per-request windows.
-
-Finite windows (`aux_output_end` set) write private objects containing exactly
-the selected rows. Their KV cache namespace is separate from full collection,
-including across replicas and external KV tiers. They
-can reuse KV before their window, but recompute positions inside it; opt-out
-requests can reuse their whole cached prefix. In a trajectory that mixes turns
-with and without a window, send `aux_output_end=0` on the turns without one, so
-that all turns share KV.
-
-The worker selects rows before hidden-state snapshots, raw top-k projection,
-and D2H transfers, without disabling asynchronous scheduling. All TP ranks
-use the same selection before collective top-k operations. While speculative
-steps are in flight, CPU positions are optimistic: capture conservatively
-includes every possible window intersection until rejection counts settle.
-Stored rows are clipped to the accepted window. A completed finite window
-releases its run's row buffers after publication. Windowing does not skip
-the transformer forward pass, sampling logits, or MoE routing computation.
-Custom field binders retain their existing snapshot behavior; D2H and storage
-still follow the selected window.
+- **Positions are absolute**, not offsets into the output. With a prompt of `P` tokens, row `P - 1 + j` predicts output token `j`. A teacher that scores a response `y` after a context `x` submits `x + y` with `max_tokens=1`, `aux_output_start=len(x) - 1` and `aux_output_end=len(x) + len(y) - 1`.
+- **A window covers every enabled field**; per-field windows are not supported. To keep complete routed experts, set no end and read only the hidden-state rows needed.
+- **A start alone only trims the listing.** It says which rows the client already holds, and overrides `routed_experts_prompt_start`. KV and objects stay shared as in full collection. The first entry can start before `S`; `read_aux_tensors(..., token_ranges=[(start, end)])` selects exact positions.
+- **An end makes the objects private.** The KV of such a request has no shared objects, so only requests with an end, opt-out included, reuse it. They recompute the positions inside their window. In a trajectory that mixes turns with and without a window, send `aux_output_end=0` on the turns without one, so that all turns share KV.
+- **Rows outside a window are dropped on the GPU**, before the top-k projection and the host copy. The forward pass is unchanged.
+- **Object-store delivery is required**, and the Rust frontend rejects both fields.
 
 ## Release
 
