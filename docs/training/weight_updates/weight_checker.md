@@ -77,13 +77,13 @@ else
 fi
 ```
 
-For a target-only update, you can also pass the saved target baseline directly
-to `/finish_weight_update` (or bind `baseline` to
+You can also pass the saved baseline (and `"model"`, defaulting to `"target"`)
+directly to `/finish_weight_update`, or bind `baseline` and `model` to
 `HTTPVLLMWeightSyncClient.finish_weight_update` so `trainer.send_weights()`
-raises `RuntimeError` on mismatch):
+raises `RuntimeError` on mismatch:
 
 ```bash
-jq '{baseline: .checksums}' baseline.json | \
+jq --arg model "$MODEL" '{model: $model, baseline: .checksums}' baseline.json | \
   curl --fail-with-body -X POST "$URL/finish_weight_update" \
     -H 'Content-Type: application/json' -d @- | jq -e '.match == true'
 ```

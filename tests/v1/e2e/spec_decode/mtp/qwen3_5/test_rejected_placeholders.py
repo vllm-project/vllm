@@ -21,6 +21,10 @@ PLACEHOLDER_REGRESSION_NUM_SPEC_TOKENS = 3
 
 
 @single_gpu_only
+@pytest.mark.skipif(
+    current_platform.is_xpu(),
+    reason="SimpleCPUOffloadConnector isn't supported on XPU.",
+)
 def test_mtp_prefill_only_single_token_prefix_hit(vllm_runner):
     """A repeated prompt can use its cached Mamba state with zero draft slots."""
     with vllm_runner(
