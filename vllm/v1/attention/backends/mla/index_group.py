@@ -10,6 +10,7 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
+from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream, new_unpooled_stream
 from vllm.v1.attention.backend import max_decode_query_len
@@ -361,6 +362,18 @@ class SparseMLAIndexGroupBuilder:
         kv_cache_dtype: str | None = None,
         rows_per_unit: int = 1,
     ) -> tuple[SparseMLAIndexGroup, int]:
+        current_config = get_current_vllm_config_or_none()
+        if (
+            not (is_index_producing_layer or self.ubatch_rows)
+            and current_config is not None
+            and current_config.parallel_config.use_ubatching
+        ):
+            raise ValueError(
+                "Dual batch overlap interleaves microbatches between a layer "
+                "that computes sparse top-k indices and the later layers that "
+                "reuse them; this model must keep per-microbatch top-k rows "
+                "(SparseMLAIndexGroupBuilder(ubatch_rows=True))."
+            )
         if is_index_producing_layer or self.current_group is None:
             group_cls = (
                 HiSparseMLAIndexGroup

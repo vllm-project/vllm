@@ -53,6 +53,7 @@ from vllm.models.deepseek_v32.nvidia.model import (
     DeepseekV32Model,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MLAAttentionSpec
 
 from .attention import (
@@ -243,6 +244,14 @@ class Dots3NotePaddedMLAAttention(MLAAttention):
         )
 
 
+def _ubatch_rows_index_group(
+    topk_indices_buffer: torch.Tensor | None,
+) -> SparseMLAIndexGroupBuilder | None:
+    if topk_indices_buffer is None:
+        return None
+    return SparseMLAIndexGroupBuilder(topk_indices_buffer, ubatch_rows=True)
+
+
 class Dots3NoteFullAttention(DeepseekV2MLAAttention):
     """NOTE DSA on the existing DeepSeek sparse MLA attention."""
 
@@ -278,6 +287,7 @@ class Dots3NoteFullAttention(DeepseekV2MLAAttention):
             quant_config=quant_config,
             prefix=prefix,
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=_ubatch_rows_index_group(topk_indices_buffer),
             reduce_results=False,
         )
         if self.indexer is not None:
@@ -317,6 +327,7 @@ class Dots3NoteFullAttention(DeepseekV2MLAAttention):
             use_sparse=True,
             indexer=wrapper.indexer,
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=_ubatch_rows_index_group(topk_indices_buffer),
             prefill_backend_cls=prefill_backend_cls,
             physical_head_size=(config.swa_kv_lora_rank + config.swa_qk_rope_head_dim),
         )

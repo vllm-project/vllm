@@ -89,6 +89,7 @@ from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerBackend,
 )
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
+from vllm.v1.attention.backends.mla.sparse_utils import dbo_ubatch_rows_property
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
@@ -292,6 +293,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     # workspace allocated in _forward_prefill and is also read by the dummy-run
     # path to pre-reserve that workspace.
     PREFILL_CHUNK_SIZE: ClassVar[int] = 4
+
+    ubatch_rows: ClassVar[bool] = True
+    topk_indices_buffer = dbo_ubatch_rows_property("topk_indices_buffer")
 
     # ---- attention-interface contract, declared by the platform subclass ----
 
@@ -1458,6 +1462,9 @@ class DeepseekV4Indexer(nn.Module):
     )
     attn_cls: ClassVar[type[SparseAttnIndexer]] = SparseAttnIndexer
 
+    ubatch_rows: ClassVar[bool] = True
+    topk_indices_buffer = dbo_ubatch_rows_property("topk_indices_buffer")
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1579,6 +1586,7 @@ class DeepseekV4Indexer(nn.Module):
                 topk_indices_buffer,
                 candidate_block_buffer,
                 candidate_block_size,
+                ubatch_rows=True,
             )
         else:
             self.indexer_op = self.attn_cls(
@@ -1589,13 +1597,14 @@ class DeepseekV4Indexer(nn.Module):
                 self.head_dim,
                 self.max_model_len,
                 self.max_total_seq_len,
-                self.topk_indices_buffer,
+                topk_indices_buffer,
                 skip_k_cache_insert=True,
                 use_fp4_cache=self.use_fp4_kv,
                 compress_ratio=self.compress_ratio,
                 candidate_blocks=candidate_block_buffer,
                 candidate_block_size=candidate_block_size,
                 candidate_write=candidate_write,
+                ubatch_rows=True,
             )
         # The fused Q kernel writes the per-head weights in the dtype the
         # scoring kernels take, so no cast runs per step. Its FP8 path emits

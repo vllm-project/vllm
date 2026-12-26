@@ -47,6 +47,7 @@ from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 logger = init_logger(__name__)
 
@@ -401,6 +402,9 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                 ),
                 torch.empty(rows, dtype=torch.int32, device=device),
             )
+        if self.ubatch_rows:
+            offset = dbo_current_ubatch_token_offset()
+            lo, hi = lo + offset, hi + offset
         return (
             self.sparse_bt_buffer[lo * kv_heads : hi * kv_heads],
             self.sparse_ctx_buffer[lo * kv_heads : hi * kv_heads],

@@ -49,6 +49,7 @@ from vllm.v1.attention.backends.mla.index_group import (
 )
 from vllm.v1.attention.backends.mla.sparse_utils import (
     SparseMLAPrefillRoute,
+    dbo_ubatch_rows,
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
     triton_filter_and_convert_dcp_index,
@@ -68,7 +69,6 @@ from vllm.v1.hisparse.runtime import (
     hisparse_staging_block_capacity,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
-from vllm.v1.worker.ubatching import dbo_current_ubatch_context
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -952,10 +952,9 @@ class SharedTopkIndicesBuffer:
             buffer = self._indexer.topk_indices_buffer  # type: ignore[attr-defined]
         else:
             buffer = self._topk_indices_buffer
-        ubatch = dbo_current_ubatch_context() if self._ubatch_topk_rows else None
-        if buffer is None or ubatch is None:
+        if buffer is None or not self._ubatch_topk_rows:
             return buffer
-        return buffer[ubatch.token_offset :]
+        return dbo_ubatch_rows(buffer)
 
     @topk_indices_buffer.setter
     def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:

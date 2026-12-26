@@ -84,7 +84,10 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
     dense_logits_rows,
 )
-from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
+from vllm.v1.attention.backends.mla.sparse_utils import (
+    SparseMLAPrefillRoute,
+    dbo_ubatch_rows_property,
+)
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -1506,8 +1509,12 @@ class SparseAttnIndexer(CustomOp):
         candidate_write: bool = False,
         cache_layout: str | None = None,
         skip_topk_buffer_clear: bool = False,
+        ubatch_rows: bool = False,
     ):
         super().__init__()
+        # Whether each DBO microbatch reads and writes only its own rows of the
+        # token-indexed buffers. Only for callers whose forward runs eagerly.
+        self.ubatch_rows = ubatch_rows
         self.k_cache = k_cache
         self.quant_block_size = quant_block_size
         self.scale_fmt = scale_fmt
@@ -1612,6 +1619,9 @@ class SparseAttnIndexer(CustomOp):
 
                 _PACK_DCP_TOPK_CANDIDATES_KERNEL.register_warmup()
                 _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL.register_warmup()
+
+    topk_indices_buffer = dbo_ubatch_rows_property("topk_indices_buffer")
+    candidate_blocks = dbo_ubatch_rows_property("candidate_blocks")
 
     def forward_native(
         self,
