@@ -193,6 +193,11 @@ def _glm53_always_thinks(tokenizer: TokenizerLike) -> bool:
     )
 
 
+def _glm47_complete_at_eof(raw_args: str) -> bool:
+    # A closing tag would already have ended the call.
+    return False
+
+
 @functools.cache
 def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
     arg_tag_transitions = {
@@ -295,7 +300,7 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         stream_arg_deltas=True,
         tool_args_json=False,
         validate_tool_names=True,
-        require_tool_call_end=True,
+        tool_call_complete_at_eof=_glm47_complete_at_eof,
     )
 
 

@@ -146,8 +146,9 @@ class ParserEngineConfig:
     # Reject tool calls whose names are absent from the request tools.
     validate_tool_names: bool = False
 
-    # EOF inside a name or argument list cannot close a call in this grammar.
-    require_tool_call_end: bool = False
+    # Check raw arguments when generation ends inside a tool name or arguments.
+    # By default EOF implicitly closes the call.
+    tool_call_complete_at_eof: Callable[[str], bool] | None = None
 
     def __post_init__(self) -> None:
         if self.arg_value_extender is not None and (

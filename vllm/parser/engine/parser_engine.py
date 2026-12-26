@@ -971,13 +971,17 @@ class ParserEngine(Parser):
                     if not suppress:
                         seen_tool_event = True
                         self._handle_tool_end(event, tool_call_deltas)
-                case EventType.TOOL_CALL_INCOMPLETE:
+                case EventType.TOOL_CALL_EOF:
                     if not suppress:
-                        # Finish deltas already in flight, but never return the
-                        # unfinished call in the non-streaming result.
-                        if self._tool_slots[event.tool_index].name_sent:
+                        check = self.parser_engine_config.tool_call_complete_at_eof
+                        assert check is not None
+                        slot = self._tool_slots[event.tool_index]
+                        complete = check(slot.args)
+                        # Finish deltas already in flight even for a cut call.
+                        if complete or slot.name_sent:
                             self._handle_tool_end(event, tool_call_deltas)
-                        self._tool_slots.pop()
+                        if not complete:
+                            self._tool_slots.pop()
                 case EventType.REASONING_START:
                     pass  # no delta-level effect
 

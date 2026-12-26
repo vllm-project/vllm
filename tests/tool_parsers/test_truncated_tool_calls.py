@@ -7,7 +7,10 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.parser.parser_manager import ParserManager
 from vllm.tokenizers import get_tokenizer
 
-_QWEN = "<tool_call>\n<function=get_weather><parameter=city>Paris</parameter>"
+_QWEN = (
+    "<tool_call>\n<function=get_weather><parameter=city>Paris</parameter>"
+    "<parameter=unit>Use </tool_call>"
+)
 _CITY = "<arg_key>city</arg_key><arg_value>Paris</arg_value>"
 _HERMES = '<tool_call>\n{"name":"get_weather","arguments":{"city":"Paris"}'
 

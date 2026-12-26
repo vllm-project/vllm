@@ -186,6 +186,16 @@ def _qwen3_arg_value_extender(
     return _param_value_extender(raw_args, trim_newlines=True, closed=closed)
 
 
+def _qwen3_complete_at_eof(raw_args: str, *, tool_end: str) -> bool:
+    # Without </function>, only a wrapper after the last parameter closes
+    # the call. The same tag inside a value is literal text.
+    args = raw_args.rstrip()
+    if not args.endswith(tool_end):
+        return False
+    args = args.removesuffix(tool_end).rstrip()
+    return not args or args.endswith(PARAM_END)
+
+
 @functools.cache
 def qwen3_config(
     thinking: bool = True,
@@ -294,10 +304,6 @@ def qwen3_config(
                 ParserState.TOOL_BETWEEN,
                 (EventType.TOOL_CALL_END,),
             ),
-            (ParserState.TOOL_ARGS, "TOOL_END"): Transition(
-                ParserState.CONTENT,
-                (EventType.TOOL_CALL_END,),
-            ),
             # regression issue 58227
             # <function=abc>...<function=
             (ParserState.TOOL_ARGS, "FUNC_PREFIX"): Transition(
@@ -327,7 +333,9 @@ def qwen3_config(
             ),
         },
         arg_converter=_qwen3_arg_converter,
-        require_tool_call_end=True,
+        tool_call_complete_at_eof=functools.partial(
+            _qwen3_complete_at_eof, tool_end=tool_end
+        ),
         arg_value_extender=_qwen3_arg_value_extender,
         stream_arg_deltas=True,
         strip_trailing_reasoning_whitespace=False,

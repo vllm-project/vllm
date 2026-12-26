@@ -1694,19 +1694,33 @@ async def test_e2e_parser_uses_caller_prompt_token_ids(qwen3_client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    "ending",
-    ["</function>\n</tool_call><tool_call>\n<function=get", "</tool_call>"],
-    ids=["truncated-name", "missing-function-end"],
+    ("name", "parameters", "ending"),
+    [
+        (
+            "get_weather",
+            {"city": "Paris"},
+            "</function>\n</tool_call><tool_call>\n<function=get",
+        ),
+        ("get_weather", {"city": "Paris"}, "</tool_call>"),
+        (
+            "write_file",
+            {"content": "Use </tool_call> on its own line.", "path": "notes.md"},
+            "</function>\n</tool_call>",
+        ),
+    ],
+    ids=["truncated-name", "missing-function-end", "literal-tool-end"],
 )
-async def test_qwen3_tool_call_boundaries(qwen3_client, stream, ending):
-    """Keep the closed call even if the next name is cut or </function> is absent."""
-    messages = [{"role": "user", "content": "Weather in Paris?"}]
-    tools = [*_E2E_TOOLS, {"type": "function", "function": {"name": "get"}}]
+async def test_qwen3_tool_call_boundaries(
+    qwen3_client, stream, name, parameters, ending
+):
+    """Only a closing tag outside a parameter can finish the call."""
+    messages = [{"role": "user", "content": "Call the tool."}]
+    tools = [{"type": "function", "function": {"name": n}} for n in (name, "get")]
     prompt = await _e2e_render_chat(qwen3_client, QWEN3_MODEL, messages, tools=tools)
-    output = (
-        "</think><tool_call>\n<function=get_weather>\n"
-        "<parameter=city>Paris</parameter>\n" + ending
+    args = "".join(
+        f"<parameter={key}>{value}</parameter>\n" for key, value in parameters.items()
     )
+    output = f"</think><tool_call>\n<function={name}>\n{args}{ending}"
     ids = _encode(get_tokenizer(QWEN3_MODEL), output)
     generated = _make_generate_response(ids, finish_reason="length")
     resp = await qwen3_client.post(
@@ -1726,13 +1740,15 @@ async def test_qwen3_tool_call_boundaries(qwen3_client, stream, ending):
     assert resp.status_code == 200, resp.text
     data = resp.json()
     choice = (data["chunk"] if stream else data)["choices"][0]
-    calls = choice["delta" if stream else "message"]["tool_calls"]
+    message = choice["delta" if stream else "message"]
+    assert not message.get("content")
+    calls = message["tool_calls"]
     if stream:
         assert {call["index"] for call in calls} == {0}
     functions = [call["function"] for call in calls]
-    assert [f["name"] for f in functions if f.get("name")] == ["get_weather"]
+    assert [f["name"] for f in functions if f.get("name")] == [name]
     arguments = "".join(f.get("arguments") or "" for f in functions)
-    assert json.loads(arguments) == {"city": "Paris"}
+    assert json.loads(arguments) == parameters
     assert choice["finish_reason"] == "length"
 
 
