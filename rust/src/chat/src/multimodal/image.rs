@@ -122,7 +122,9 @@ impl MultimodalModelInfo {
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         // TODO: is it still necessary given that we've already in a dedicated runtime?
+        let permit = super::media_permit_for_blocking();
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let images = images.iter().collect::<Vec<_>>();
             Ok(processor.preprocess_with_context(&images, &preprocessing_context)?)
         })

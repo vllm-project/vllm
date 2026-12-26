@@ -71,7 +71,7 @@ use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Instant;
 
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
@@ -105,7 +105,7 @@ pub struct ChatRequestProcessor {
     mm_processor_cache: Option<Arc<multimodal::MmProcessorCache>>,
     /// One permit per request preparing media, which holds the fetched media
     /// and processed tensors until its features are built.
-    media_permits: Semaphore,
+    media_permits: Arc<Semaphore>,
 }
 
 static OUTPUT_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
@@ -127,7 +127,7 @@ impl ChatRequestProcessor {
             reasoning_effort_map: HashMap::new(),
             exclude_tools_when_tool_choice_none: false,
             mm_processor_cache: None,
-            media_permits: Semaphore::new(Semaphore::MAX_PERMITS),
+            media_permits: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
         }
     }
 
@@ -176,12 +176,17 @@ impl ChatRequestProcessor {
     /// Configure how many requests may prepare media at once; unbounded by
     /// default.
     pub fn with_media_concurrency(mut self, media_concurrency: NonZeroUsize) -> Self {
-        self.media_permits = Semaphore::new(media_concurrency.get().min(Semaphore::MAX_PERMITS));
+        self.media_permits = Arc::new(Semaphore::new(
+            media_concurrency.get().min(Semaphore::MAX_PERMITS),
+        ));
         self
     }
 
-    async fn acquire_media_permit(&self) -> SemaphorePermit<'_> {
-        (self.media_permits.acquire().await).expect("media permits are never closed")
+    async fn acquire_media_permit(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.media_permits)
+            .acquire_owned()
+            .await
+            .expect("media permits are never closed")
     }
 
     async fn finalize_rendered_prompt(
@@ -196,20 +201,20 @@ impl ChatRequestProcessor {
         };
         match self.model_dtype {
             Some(model_dtype) => {
-                let _permit = if media_is_empty {
-                    None
-                } else {
-                    Some(self.acquire_media_permit().await)
-                };
-                multimodal::finalize_rendered_prompt(
+                let prepare = multimodal::finalize_rendered_prompt(
                     request,
                     rendered,
                     self.backend.multimodal_model_info(),
                     model_dtype,
                     self.max_model_len,
                     mm_cache,
-                )
-                .await
+                );
+                if media_is_empty {
+                    prepare.await
+                } else {
+                    let permit = self.acquire_media_permit().await;
+                    multimodal::with_media_permit(permit, prepare).await
+                }
             }
             None if media_is_empty => Ok((rendered.prompt, None)),
             None => Err(Error::UnsupportedMultimodalRenderer),
@@ -234,31 +239,34 @@ impl ChatRequestProcessor {
         let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
-            let _permit = self.acquire_media_permit().await;
-            match raw {
-                multimodal::RawMedia::Unexpanded(parts) => {
-                    info.append_multimodal(
-                        &mut features,
-                        parts,
-                        token_ids,
-                        model_dtype,
-                        self.max_model_len,
-                        mm_cache,
-                    )
-                    .await?;
+            let permit = self.acquire_media_permit().await;
+            multimodal::with_media_permit(permit, async {
+                match raw {
+                    multimodal::RawMedia::Unexpanded(parts) => {
+                        info.append_multimodal(
+                            &mut features,
+                            parts,
+                            token_ids,
+                            model_dtype,
+                            self.max_model_len,
+                            mm_cache,
+                        )
+                        .await
+                    }
+                    multimodal::RawMedia::AtPlaceholders(items) => {
+                        info.append_raw_at_placeholders(
+                            &mut features,
+                            items,
+                            token_ids,
+                            model_dtype,
+                            self.max_model_len,
+                            mm_cache,
+                        )
+                        .await
+                    }
                 }
-                multimodal::RawMedia::AtPlaceholders(items) => {
-                    info.append_raw_at_placeholders(
-                        &mut features,
-                        items,
-                        token_ids,
-                        model_dtype,
-                        self.max_model_len,
-                        mm_cache,
-                    )
-                    .await?;
-                }
-            }
+            })
+            .await?;
         }
         Ok(Some(features))
     }
