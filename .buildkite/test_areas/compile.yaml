@@ -234,6 +234,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Fusion E2E Config Sweep"
   key: fusion-e2e-config-sweep-b200
+  gpu_memory_gib: 59
   automatic_shard: true
   timeout_in_minutes: 30
   working_dir: "/vllm-workspace/"
