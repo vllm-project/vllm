@@ -24,6 +24,9 @@ from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     moe_permute_unpermute_supported,
     moe_unpermute,
 )
+from vllm.model_executor.layers.fused_moe.silu_mul_token_quant import (
+    silu_mul_token_quant,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
@@ -50,6 +53,26 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
 from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
+
+# One Triton kernel for the gated activation and the per-token FP8 quantization
+# between the two grouped GEMMs, instead of two CUDA kernels. It rounds tanh-GELU
+# differently from `gelu_tanh_and_mul` (about 0.1% of FP8 codes move by one step).
+_FUSED_ACT_QUANT_ACTIVATIONS = (MoEActivation.SILU, MoEActivation.GELU_TANH)
+
+
+def _fused_act_quant_output(
+    workspace13: torch.Tensor, mm1_out: torch.Tensor, rows: int, n: int
+) -> torch.Tensor | None:
+    """FP8 `[rows, n]` view of the part of `workspace13` after `mm1_out`, if it fits.
+
+    The fused kernel reads `mm1_out` (the head of `workspace13`) while it writes, and
+    the second GEMM writes `workspace2`, so its output can live in neither.
+    """
+    flat = workspace13.view(torch.float8_e4m3fn).view(-1)
+    start = mm1_out.numel() * mm1_out.element_size()
+    if flat.numel() < start + rows * n:
+        return None
+    return flat[start : start + rows * n].view(rows, n)
 
 
 def run_cutlass_moe_fp8(
@@ -237,16 +260,36 @@ def run_cutlass_moe_fp8(
         per_out_ch,
     )
 
-    apply_moe_activation(
-        activation,
-        act_out,
-        mm1_out,
-        activation_config=activation_config,
-    )
+    fused_out = None
+    if (
+        per_act_token
+        and a2_scale is None
+        and activation in _FUSED_ACT_QUANT_ACTIVATIONS
+        and (activation_config is None or activation_config.clamp_limit is None)
+        and workspace13.is_contiguous()
+    ):
+        fused_out = _fused_act_quant_output(workspace13, mm1_out, mm1_out.size(0), N)
 
-    a2q, a2q_scale = ops.scaled_fp8_quant(
-        act_out, a2_scale, use_per_token_if_dynamic=per_act_token, output=quant_out
-    )
+    if fused_out is not None:
+        a2q, a2q_scale = silu_mul_token_quant(
+            mm1_out,
+            out=(
+                fused_out,
+                torch.empty((mm1_out.size(0), 1), dtype=torch.float32, device=device),
+            ),
+            gelu_tanh=activation == MoEActivation.GELU_TANH,
+        )
+    else:
+        apply_moe_activation(
+            activation,
+            act_out,
+            mm1_out,
+            activation_config=activation_config,
+        )
+
+        a2q, a2q_scale = ops.scaled_fp8_quant(
+            act_out, a2_scale, use_per_token_if_dynamic=per_act_token, output=quant_out
+        )
 
     ops.cutlass_moe_mm(
         mm2_out,
