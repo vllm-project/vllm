@@ -49,7 +49,11 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
-from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.interface import (
+    PauseState,
+    PrefixCachePolicy,
+    SchedulerInterface,
+)
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -4010,6 +4014,17 @@ class Scheduler(SchedulerInterface):
         config = self.kv_event_publisher.get_publisher_config()
         assert config is None or isinstance(config, KVEventsConfig)
         return config
+
+    def get_prefix_cache_policy(self) -> PrefixCachePolicy | None:
+        manager = self.kv_cache_manager
+        if not manager.enable_caching:
+            return None
+        return PrefixCachePolicy(
+            hash_block_size=manager.hash_block_size,
+            num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+            num_scheduled_spec_tokens=self.num_spec_tokens,
+            enable_partial_hash_hits=manager.enable_partial_hash_hits,
+        )
 
     def _connector_finished(
         self, request: Request

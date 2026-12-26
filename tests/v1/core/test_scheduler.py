@@ -93,6 +93,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
+    get_reusable_prefix_length,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.iteration_workload import (
@@ -940,6 +941,34 @@ def test_scheduler_stats_route_to_existing_output_client():
         iteration_record
     ]
     assert len(engine_core_outputs[1].outputs) == 1
+
+
+def test_prefix_cache_policy_disabled():
+    scheduler = create_scheduler(enable_prefix_caching=False)
+    assert scheduler.get_prefix_cache_policy() is None
+
+
+def test_prefix_cache_policy_ngram():
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=4,
+        num_speculative_tokens=3,
+        speculative_method="ngram_gpu",
+    )
+    policy = scheduler.get_prefix_cache_policy()
+    assert policy is not None
+    assert policy.hash_block_size == 4
+    assert policy.num_scheduled_spec_tokens == 3
+    assert policy.num_hash_lookahead_tokens == 0
+    assert not policy.enable_partial_hash_hits
+
+    first, probe = create_requests(2, num_tokens=9, same_prompt=True, block_size=4)
+    scheduler.add_request(first)
+    scheduler.schedule()
+    limit = get_reusable_prefix_length(
+        probe.num_tokens, policy.num_hash_lookahead_tokens, policy.hash_block_size
+    )
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(probe) == limit == 8
 
 
 def test_scheduler_publishes_lookahead_blocks_at_allocation():

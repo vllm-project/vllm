@@ -12,6 +12,24 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+## Interpreting KV events
+
+Plugins with access to the scheduler can call `scheduler.get_prefix_cache_policy()` to interpret local cache events. The result is a read-only snapshot. A result of `None` means caching is disabled or the scheduler cannot describe its policy.
+
+For example, to bound reuse of a prompt before applying cache group restrictions:
+
+```python
+from vllm.v1.kv_cache_interface import get_reusable_prefix_length
+
+policy = scheduler.get_prefix_cache_policy()
+if policy is not None:
+    limit = get_reusable_prefix_length(
+        num_tokens, policy.num_hash_lookahead_tokens, policy.hash_block_size
+    )
+```
+
+The scheduled draft count can differ from the hash lookahead. For example, n-gram speculation can schedule three drafts with zero lookahead. Do not subtract another block for those drafts. The actual hit also depends on block residency, group alignment and whether `enable_partial_hash_hits` allows sub-block matches.
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.

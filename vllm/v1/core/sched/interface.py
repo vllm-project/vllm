@@ -3,6 +3,7 @@
 import enum
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -33,6 +34,22 @@ class PauseState(enum.IntEnum):
     UNPAUSED = 0
     PAUSED_NEW = 1
     PAUSED_ALL = 2
+
+
+@dataclass(frozen=True)
+class PrefixCachePolicy:
+    """Local prefix lookup policy for KV event consumers.
+
+    Hashes cover blocks of `hash_block_size` tokens and depend on the next
+    `num_hash_lookahead_tokens` tokens. Use `get_reusable_prefix_length` before
+    applying group-specific limits. Scheduled drafts do not cause a further
+    block drop and their count can differ from the hash lookahead.
+    """
+
+    hash_block_size: int
+    num_hash_lookahead_tokens: int
+    num_scheduled_spec_tokens: int
+    enable_partial_hash_hits: bool
 
 
 class SchedulerInterface(ABC):
@@ -292,4 +309,11 @@ class SchedulerInterface(ABC):
         return None
 
     def get_kv_event_publisher_config(self) -> "KVEventsConfig | None":
+        return None
+
+    def get_prefix_cache_policy(self) -> PrefixCachePolicy | None:
+        """Return the effective policy, or None if disabled or unsupported.
+
+        Schedulers with different speculative block-drop rules must return None.
+        """
         return None
