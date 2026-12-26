@@ -626,7 +626,9 @@ def mxfp4_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             quark_quantize_weight_to_mxfp4,
         )
 
-        return quark_quantize_weight_to_mxfp4(x)
+        # aiter lays the scales out column-major, but Quark reads them row-major.
+        quant_tensor, scale = quark_quantize_weight_to_mxfp4(x)
+        return quant_tensor, scale.contiguous()
 
     quant_tensor, scale, _ = downcast_to_mxfp(x, axis=-1)
 

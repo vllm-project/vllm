@@ -45,6 +45,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import PlatformEnum, current_platform
+from vllm.utils.import_utils import has_quark
 
 from .reference_mxfp4 import dq_mxfp4_torch, qdq_mxfp4_torch
 
@@ -611,6 +612,14 @@ def test_online_mxfp4_dense_matches_quark(
         keys=("weight", "weight_scale"),
         packed_weight_keys=("weight",),
     )
+
+    if linear_backend == "emulation" and has_quark():
+        # Quark ignores strides, so equal scales can still be read differently.
+        x = torch.randn(4, input_size, dtype=torch.bfloat16, device=device)
+        assert torch.equal(
+            online_method.apply(online_layer, x),
+            checkpoint_scheme.apply_weights(checkpoint_layer, x, None),
+        )
 
 
 def test_quark_ocp_mx_dense_rejects_unaligned_input_partition():
