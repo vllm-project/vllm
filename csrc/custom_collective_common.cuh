@@ -89,6 +89,15 @@ struct packed_t {
 
 #define DINLINE __device__ __forceinline__
 
+#if defined(USE_ROCM)
+// A peer's flag may already be one barrier ahead of expected, and the uint32
+// counter wraps past zero. Arrived means equal or ahead in the same 2^31
+// window. A previous barrier's value is behind and must still wait.
+static DINLINE bool flag_reached(FlagType observed, FlagType expected) {
+  return static_cast<uint32_t>(observed - expected) < 0x80000000u;
+}
+#endif
+
 // scalar cast functions
 DINLINE float upcast_s(half val) { return __half2float(val); }
 
@@ -255,9 +264,10 @@ DINLINE void barrier_at_start(const RankSignals& sg, Signal* self_sg,
     __scoped_atomic_store_n(&sg.signals[threadIdx.x]->start[blockIdx.x][rank],
                             flag, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
     // wait until we got true from all ranks
-    while (__scoped_atomic_load_n(&self_sg->start[blockIdx.x][threadIdx.x],
-                                  __ATOMIC_RELAXED,
-                                  __MEMORY_SCOPE_DEVICE) < flag);
+    while (!flag_reached(
+        __scoped_atomic_load_n(&self_sg->start[blockIdx.x][threadIdx.x],
+                               __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE),
+        flag));
   }
   __syncthreads();
   // use one thread to update flag
@@ -276,10 +286,11 @@ DINLINE void barrier_at_end(const RankSignals& sg, Signal* self_sg, int rank) {
                             final_sync ? __ATOMIC_RELAXED : __ATOMIC_RELEASE,
                             __MEMORY_SCOPE_SYSTEM);
     // wait until we got true from all ranks
-    while (
+    while (!flag_reached(
         __scoped_atomic_load_n(&self_sg->end[blockIdx.x][threadIdx.x],
                                final_sync ? __ATOMIC_RELAXED : __ATOMIC_ACQUIRE,
-                               __MEMORY_SCOPE_DEVICE) < flag);
+                               __MEMORY_SCOPE_DEVICE),
+        flag));
   }
   if constexpr (!final_sync) __syncthreads();
   // use one thread to update flag
