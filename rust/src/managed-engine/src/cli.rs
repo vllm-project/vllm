@@ -301,10 +301,9 @@ fn matches_subcommand(args: &[OsString], subcommand: &str) -> bool {
 }
 
 fn split_managed_engine_args(args: &[OsString]) -> (&[OsString], &[OsString], bool) {
-    if let Some(index) = args.iter().position(|arg| arg == "--") {
-        (&args[..index], &args[index + 1..], true)
-    } else {
-        (args, &[], false)
+    match args.split_once(|arg| arg == "--") {
+        Some((before, after)) => (before, after, true),
+        None => (args, &[], false),
     }
 }
 

@@ -671,7 +671,7 @@ fn parse_done_event(input: &mut MuseInput<'_>) -> ModalResult<MuseEvent> {
 /// `<|start|>assistant to=NAME` (full segment start), each optionally without
 /// the recipient.
 fn parse_segment_recipient(header: &str) -> ModalResult<Option<String>> {
-    let header = header.strip_prefix(ASSISTANT_START).unwrap_or(header).trim();
+    let header = header.trim_prefix(ASSISTANT_START).trim();
     if header.is_empty() {
         return Ok(None);
     }

@@ -31,10 +31,8 @@ pub(super) fn validate_messages_request(request: &MessagesRequest) -> Result<(),
 }
 
 fn reject_unsupported_fields(request: &MessagesRequest) -> Result<(), ApiError> {
-    for (field, supplied) in [("output_format", request.output_format.is_some())] {
-        if supplied {
-            bail_invalid_request!(param = field, "{field} is not supported");
-        }
+    if request.output_format.is_some() {
+        bail_invalid_request!(param = "output_format", "output_format is not supported");
     }
     Ok(())
 }
