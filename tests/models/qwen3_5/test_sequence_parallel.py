@@ -119,7 +119,12 @@ def _check_fp8_ag_gemm(
         OnlineQuantizationConfig,
     )
     from vllm.models.common.ops.sequence_parallel import sp_all_gather
-    from vllm.models.common.ops.xpu.ag_gemm import Fp8BlockAgGemm, get_ag_gemm
+    from vllm.models.common.ops.xpu.ag_gemm import (
+        DeepSymmQuantAgGemm,
+        Fp8BlockAgGemm,
+        get_ag_gemm,
+    )
+    from vllm.utils.import_utils import has_deep_symm
 
     os.environ["VLLM_STRICT_QUANT_SCHEME"] = str(int(strict_quant_scheme))
     device = torch.device(current_platform.device_type, rank)
@@ -154,15 +159,21 @@ def _check_fp8_ag_gemm(
     linear.quant_method.process_weights_after_loading(linear)
 
     ag_gemm = get_ag_gemm(linear)
-    assert isinstance(ag_gemm, Fp8BlockAgGemm)
+    expected_cls = (
+        DeepSymmQuantAgGemm
+        if has_deep_symm() and strict_quant_scheme
+        else Fp8BlockAgGemm
+    )
+    assert isinstance(ag_gemm, expected_cls)
+    min_fuse_tokens = 128 if isinstance(ag_gemm, DeepSymmQuantAgGemm) else 512
     # Below the fused threshold, above it, and above the in-place `_scaled_mm`
     # threshold, with a ragged token count.
     for tokens_per_rank in (256, 640, 1024):
         x = torch.randn(tokens_per_rank, HIDDEN_SIZE, device=device).bfloat16()
         num_tokens = tokens_per_rank * tp_size - 3
-        assert ag_gemm._can_fuse(x, num_tokens) == (tokens_per_rank >= 512)
+        assert ag_gemm._can_fuse(x, num_tokens) == (tokens_per_rank >= min_fuse_tokens)
         expected, _ = linear(sp_all_gather(x)[:num_tokens])
-        if tokens_per_rank == 1024:
+        if tokens_per_rank == 1024 and isinstance(ag_gemm, Fp8BlockAgGemm):
             params = FP8BlockParams.from_layer(linear)
             assert ag_gemm._use_scaled_mm_out(params, tokens_per_rank) == (
                 strict_quant_scheme
@@ -241,7 +252,12 @@ def _check_mxfp8_ag_gemm(
         OnlineQuantizationConfig,
     )
     from vllm.models.common.ops.sequence_parallel import sp_all_gather
-    from vllm.models.common.ops.xpu.ag_gemm import Mxfp8AgGemm, get_ag_gemm
+    from vllm.models.common.ops.xpu.ag_gemm import (
+        DeepSymmQuantAgGemm,
+        Mxfp8AgGemm,
+        get_ag_gemm,
+    )
+    from vllm.utils.import_utils import has_deep_symm
 
     device = torch.device(current_platform.device_type, rank)
     torch.accelerator.set_device_index(device)
@@ -284,10 +300,14 @@ def _check_mxfp8_ag_gemm(
     linear.quant_method.process_weights_after_loading(linear)
 
     ag_gemm = get_ag_gemm(linear)
-    assert isinstance(ag_gemm, Mxfp8AgGemm)
+    expected_cls = (
+        DeepSymmQuantAgGemm if has_deep_symm() and mode != "torch" else Mxfp8AgGemm
+    )
+    assert isinstance(ag_gemm, expected_cls)
     # The XPU kernel keeps [N, K]; the Torch kernel stores [K, N].
     n, k = linear.output_size_per_partition, HIDDEN_SIZE
-    assert ag_gemm._fp8_gemm_layout == (mode != "torch")
+    if isinstance(ag_gemm, Mxfp8AgGemm):
+        assert ag_gemm._fp8_gemm_layout == (mode != "torch")
     assert tuple(linear.weight.shape) == ((n, k) if mode != "torch" else (k, n))
     # Below the fused threshold and above it, with a ragged token count.
     for tokens_per_rank in (256, 640):
