@@ -47,6 +47,7 @@ from functools import partial
 import cuda.bindings.driver as cuda
 import torch
 
+import vllm.envs as envs
 from vllm.models.common.ops.moe_tail_fusion.primitives import to_cute
 
 from ..cutedsl.common.host import _checked, resolve_kernel
@@ -70,6 +71,11 @@ NEXT_ATTENTION = {8: "1:96.100,2-3:96,4-7:64,8:32", 16: "1-8:1024"}
 # ahead prefetches still in flight when the experts exit delay the MoE tail's first
 # loads (its latent and weights land ~0.4 us later per layer, in-kernel stamps).
 EXPERTS_AHEAD = {8: "4-7:16", 16: ""}
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: TP8 verify batches 9-16 stream 32 MiB, and 17-40
+# 16 MiB, of the next layer's weights from the experts (measured faster in A/B (layer
+# chain microbenchmark)). Default off.
+if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
+    EXPERTS_AHEAD[8] = EXPERTS_AHEAD[8] + ",9-16:32,17-40:16"
 
 
 def attention_weights(attention):
