@@ -1,16 +1,56 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
+import hashlib
+import hmac
+import json
+import os
+import threading
 from collections.abc import Sequence
+from pathlib import Path
 
 import torch
 
 from vllm import _cpu_ops as ops
+from vllm.logger import init_logger
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+logger = init_logger(__name__)
 
+_NYTRO_MASK_LOCK = threading.Lock()
+_NYTRO_MASK_CACHE: dict[str, tuple[object, bool]] = {}
 _NYTRO_MASK_FN = None
 _NYTRO_MASK_IS_DYN = False
 _NYTRO_MASK_LOADED = False
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in _HEX_DIGITS for ch in value)
+    )
+
+
+def _resolve_nytro_artifact(base_dir: Path, filename: object) -> Path:
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename in (".", "..")
+        or "/" in filename
+        or "\\" in filename
+        or Path(filename).is_absolute()
+        or Path(filename).name != filename
+    ):
+        raise ValueError(f"Invalid Nytro artifact filename: {filename!r}")
+    candidate = base_dir / filename
+    if candidate.is_symlink():
+        raise ValueError(f"Nytro artifact must not be a symlink: {filename!r}")
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_relative_to(base_dir) or not resolved.is_file():
+        raise ValueError(f"Nytro artifact escapes kernel directory: {filename!r}")
+    return resolved
 
 
 def _load_nytro_mask():
@@ -21,61 +61,87 @@ def _load_nytro_mask():
     ``mask`` kernel if only that manifest is present.
     """
     global _NYTRO_MASK_FN, _NYTRO_MASK_IS_DYN, _NYTRO_MASK_LOADED
-    if _NYTRO_MASK_LOADED:
-        return _NYTRO_MASK_FN
-    _NYTRO_MASK_LOADED = True
-    import ctypes
-    import hashlib
-    import json
-    import os
-    from pathlib import Path
-
     raw_dir = os.environ.get("VLLM_CPU_NYTRO_MASK_DIR", "").strip()
     if not raw_dir:
         return None
-    d = Path(raw_dir)
-    for stem, is_dyn in (("mask_dyn", True), ("mask", False)):
-        manifest_path = d / f"{stem}.native-manifest.json"
-        if not manifest_path.is_file():
-            continue
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            for field, filename in (
-                ("pyvir", f"{stem}.pyvir"),
-                ("pyrcert", f"{stem}.pyrcert"),
-                ("shared_lib", manifest["shared_lib"]),
-            ):
-                if (
-                    hashlib.sha256((d / filename).read_bytes()).hexdigest()
-                    != manifest[f"{field}_sha256"]
-                ):
-                    raise ValueError(f"SHA-256 mismatch for {filename}")
-            lib = ctypes.CDLL(str(d / manifest["shared_lib"]))
-            fn = getattr(lib, f"{stem}_{stem}_rt")
-            if is_dyn:
-                fn.argtypes = [
-                    ctypes.c_void_p,
-                    ctypes.c_size_t,
-                    ctypes.c_void_p,
-                    ctypes.c_size_t,
-                    ctypes.c_int64,
-                    ctypes.POINTER(ctypes.c_int64),
-                ]
-            else:
-                fn.argtypes = [
-                    ctypes.c_void_p,
-                    ctypes.c_size_t,
-                    ctypes.c_void_p,
-                    ctypes.c_size_t,
-                    ctypes.POINTER(ctypes.c_int64),
-                ]
-            fn.restype = ctypes.c_int
-            _NYTRO_MASK_FN = fn
+    d = Path(raw_dir).resolve()
+    key = str(d)
+    with _NYTRO_MASK_LOCK:
+        if key in _NYTRO_MASK_CACHE:
+            fn, is_dyn = _NYTRO_MASK_CACHE[key]
             _NYTRO_MASK_IS_DYN = is_dyn
-            return _NYTRO_MASK_FN
-        except Exception:
-            continue
-    return None
+            _NYTRO_MASK_FN = fn
+            _NYTRO_MASK_LOADED = True
+            return fn
+        loaded_fn = None
+        loaded_is_dyn = False
+        for stem, is_dyn in (("mask_dyn", True), ("mask", False)):
+            manifest_name = f"{stem}.native-manifest.json"
+            if not (d / manifest_name).exists() and not (d / manifest_name).is_symlink():
+                continue
+            try:
+                manifest_path = _resolve_nytro_artifact(d, manifest_name)
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if not isinstance(manifest, dict):
+                    raise ValueError("Nytro manifest must be a JSON object")
+                if manifest.get("schema") != "nytro.native_lib.v1":
+                    raise ValueError(
+                        f"Unsupported Nytro manifest schema: {manifest.get('schema')!r}"
+                    )
+                if manifest.get("module") != stem:
+                    raise ValueError(
+                        f"Nytro manifest module mismatch: expected {stem!r}, got {manifest.get('module')!r}"
+                    )
+                shared_lib_name = manifest.get("shared_lib")
+                resolved_paths: dict[str, Path] = {}
+                for field, filename in (
+                    ("pyvir", f"{stem}.pyvir"),
+                    ("pyrcert", f"{stem}.pyrcert"),
+                    ("shared_lib", shared_lib_name),
+                ):
+                    expected_digest = manifest.get(f"{field}_sha256")
+                    if not _is_sha256_hex(expected_digest):
+                        raise ValueError(f"Invalid SHA-256 digest for {field}")
+                    artifact_path = _resolve_nytro_artifact(d, filename)
+                    actual_digest = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+                    if not hmac.compare_digest(
+                        actual_digest.lower(), expected_digest.lower()
+                    ):
+                        raise ValueError(f"SHA-256 mismatch for {filename}")
+                    resolved_paths[field] = artifact_path
+                lib = ctypes.CDLL(str(resolved_paths["shared_lib"]))
+                fn = getattr(lib, f"{stem}_{stem}_rt")
+                if is_dyn:
+                    fn.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_size_t,
+                        ctypes.c_void_p,
+                        ctypes.c_size_t,
+                        ctypes.c_int64,
+                        ctypes.POINTER(ctypes.c_int64),
+                    ]
+                else:
+                    fn.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_size_t,
+                        ctypes.c_void_p,
+                        ctypes.c_size_t,
+                        ctypes.POINTER(ctypes.c_int64),
+                    ]
+                fn.restype = ctypes.c_int
+                loaded_fn = fn
+                loaded_is_dyn = is_dyn
+                break
+            except Exception as exc:
+                logger.warning(
+                    "Failed to load Nytro mask kernel %r from %s: %s", stem, d, exc
+                )
+                continue
+        _NYTRO_MASK_CACHE[key] = (loaded_fn, loaded_is_dyn)
+        _NYTRO_MASK_IS_DYN = loaded_is_dyn
+        _NYTRO_MASK_FN = loaded_fn
+        _NYTRO_MASK_LOADED = True
+        return loaded_fn
 
 
 class CPUBlockTables:
@@ -212,19 +278,22 @@ class CPUBlockTables:
                     nytro_fn is not None
                     and output.dtype == torch.int32
                     and output.device.type == "cpu"
+                    and output.dim() == 2
+                    and output.shape[0] >= num_reqs
+                    and output.stride(1) == 1
+                    and (num_reqs == 1 or output.stride(0) == num_blocks)
                     and output[:num_reqs].is_contiguous()
                     and num_masked_blocks.dtype == torch.int32
                     and num_masked_blocks.device.type == "cpu"
                     and num_masked_blocks.is_contiguous()
                     and num_masked_blocks.numel() == num_reqs
                 ):
-                    import ctypes
-
                     expected = num_reqs * num_blocks
                     if (
                         _NYTRO_MASK_IS_DYN
                         and 1 <= num_reqs <= 1_000_000
                         and 1 <= num_blocks <= 1_000_000
+                        and expected <= (1 << 31) - 1
                     ):
                         ret = ctypes.c_int64()
                         rc = nytro_fn(
