@@ -81,6 +81,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import (
     build_doc_range_segments,
     fill_mm_prefix_query_ranges,
+    find_attention_impl_variant,
     get_dcp_local_seq_lens,
     get_flashinfer_kv_cache_layouts,
     get_flashinfer_layout_string,
@@ -127,7 +128,34 @@ _MM_PREFIX_READS_SWIZZLED_V_SF = (
 )
 
 
-def _native_mm_prefix(vllm_config: VllmConfig | None) -> bool:
+def _has_attn_logit_softcapping(
+    vllm_config: VllmConfig | None, layer_names: list[str] | None = None
+) -> bool:
+    """Trust registered groups, but also check HF defaults for model-wide probes."""
+    compilation = getattr(vllm_config, "compilation_config", None)
+    layers = getattr(compilation, "static_forward_context", {})
+    found = False
+    names = layers if layer_names is None else layer_names
+    for name in names:
+        impl = getattr(layers.get(name), "impl", None)
+        if not isinstance(impl, AttentionImpl):
+            continue
+        variant = find_attention_impl_variant(impl, FlashInferImpl)
+        if variant is not None:
+            found = True
+            if (variant.logits_soft_cap or 0.0) > 0.0:
+                return True
+
+    if found and layer_names is not None:
+        return False
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    return (getattr(hf_text_config, "attn_logit_softcapping", None) or 0.0) > 0.0
+
+
+def _native_mm_prefix(
+    vllm_config: VllmConfig | None, *, check_softcap: bool = True
+) -> bool:
     """Whether FlashInfer serves this model's mm-prefix ranges itself; on SM100
     only when FLASHINFER is selected explicitly, globally or per kind."""
     if (
@@ -139,13 +167,12 @@ def _native_mm_prefix(vllm_config: VllmConfig | None) -> bool:
 
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-    model_config = vllm_config.model_config
     attention_config = vllm_config.attention_config
     return (
         # The DCP prefill's context/new-token split breaks the ranges.
         vllm_config.parallel_config.decode_context_parallel_size == 1
         # The wrapper has no logits soft cap (e.g. Gemma 2 language models).
-        and not getattr(model_config.hf_text_config, "attn_logit_softcapping", None)
+        and (not check_softcap or not _has_attn_logit_softcapping(vllm_config))
         and (
             not vllm_config.cache_config.cache_dtype.startswith("nvfp4")
             or _nvfp4_kv_on_fa2()
@@ -688,6 +715,7 @@ def _kernel_block_sizes(
     num_qo_heads: int | None,
     num_kv_heads: int,
     head_size: int | None = None,
+    layer_names: list[str] | None = None,
 ) -> list[int | MultipleOf]:
     # Page sizes >= 128 only run on the trtllm-gen dynamic kernel (GQA/MQA
     # on Blackwell); advertise them only when usable so selection never
@@ -700,8 +728,9 @@ def _kernel_block_sizes(
         and can_use_trtllm_attention(num_qo_heads, num_kv_heads)
         # Head dim 512 has no TRTLLM-Gen kernels for 128+ token pages.
         and (head_size is None or head_size in (64, 128, 256))
-        # The fa2 mm-prefix wrapper cannot read these pages.
-        and not _native_mm_prefix(vllm_config)
+        # Both soft-capping and mm-prefix require native wrappers.
+        and not _has_attn_logit_softcapping(vllm_config, layer_names)
+        and not _native_mm_prefix(vllm_config, check_softcap=False)
     )
     if not use_large_pages:
         return [16, 32, 64]
@@ -775,6 +804,7 @@ class FlashInferBackend(AttentionBackend):
             num_qo_heads,
             kv_cache_spec.num_kv_heads,
             kv_cache_spec.head_size,
+            layer_names,
         )
 
     @staticmethod
@@ -793,6 +823,8 @@ class FlashInferBackend(AttentionBackend):
         if not current_platform.is_device_capability_family(100):
             return False
         vllm_config = get_current_vllm_config_or_none()
+        if _has_attn_logit_softcapping(vllm_config):
+            return False
         if vllm_config is None or vllm_config.model_config is None:
             return True
         pc = vllm_config.parallel_config
@@ -836,6 +868,7 @@ class FlashInferBackend(AttentionBackend):
                 return kv_cache_dtype == "nvfp4"
             return (
                 current_platform.is_device_capability_family(100)
+                and not _has_attn_logit_softcapping(get_current_vllm_config_or_none())
                 and supports_trtllm_attention(is_prefill=True)
                 and supports_trtllm_attention(is_prefill=False)
             )
@@ -889,10 +922,12 @@ class FlashInferBackend(AttentionBackend):
     @classmethod
     def supports_sink(cls) -> bool:
         """Whether FlashInfer can serve attention sinks on this platform."""
-        from vllm.utils.flashinfer import (
-            force_use_trtllm_attention,
+        return cls._platform_supports_sink() and not _has_attn_logit_softcapping(
+            get_current_vllm_config_or_none()
         )
 
+    @staticmethod
+    def _platform_supports_sink() -> bool:
         if force_use_trtllm_attention() is False:
             return False
 
@@ -1193,19 +1228,56 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             assert self.kv_cache_spec.dtype == self.model_config.dtype
             self.kv_cache_dtype = self.kv_cache_spec.dtype
 
-        # Compute per-phase Q dtype.  On SM90 (XQA decode), the prefill and
-        # decode phases require different Q dtypes when the KV cache is FP8
-        # (FP8-Q for the FI native prefill, BF16/FP16-Q for XQA decode),
-        # so both values must be tracked independently.
+        # XQA and trtllm-gen cannot apply a logit soft cap. Native wrappers
+        # share one plan across the group, including its cap, scale and window.
+        per_layer_parameters = get_per_layer_parameters(
+            vllm_config, layer_names, FlashInferImpl
+        )
+        params = per_layer_parameters.values()
+        effective_caps = {p.logits_soft_cap or 0.0 for p in params}
+        if len(effective_caps) > 1:
+            raise ValueError(
+                "FlashInfer requires the same logits_soft_cap for all layers "
+                f"in an attention group, got {effective_caps}."
+            )
+        if effective_caps == {0.0}:
+            for p in params:
+                p.logits_soft_cap = None
+        self.global_hyperparameters = infer_global_hyperparameters(per_layer_parameters)
+        self.logits_soft_cap = self.global_hyperparameters.logits_soft_cap
+        self.has_logits_soft_cap = (self.logits_soft_cap or 0.0) > 0.0
+        if self.has_logits_soft_cap:
+            if self.nvfp4_trtllm:
+                raise ValueError(
+                    "SM100 NVFP4 KV cache does not support logits_soft_cap"
+                )
+            if any(p.has_sinks for p in params):
+                raise NotImplementedError(
+                    "FlashInfer attention sinks do not support logits_soft_cap"
+                )
+            if not self.global_hyperparameters.has_same_all_params:
+                raise ValueError(
+                    "FlashInfer with logits_soft_cap requires the same sm_scale "
+                    "and window_left for all layers in an attention group."
+                )
+
+        # With an FP8 KV cache, SM90 can use FP8-Q for uncapped native
+        # prefill while XQA decode requires BF16/FP16-Q.
         self.q_data_type_prefill = self.get_q_data_type(is_prefill=True)
         self.q_data_type_decode = self.get_q_data_type(is_prefill=False)
 
         # Prefer TRTLLM/XQA for decoding whenever supported. The decode kernel
         # must be selected statically for FULL cudagraph capture.
         # XQA reads an NVFP4 cache only on SM12x; SM90 decodes it with fa2.
-        can_use_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
-            self.num_qo_heads, self.num_kv_heads, is_prefill=False
-        ) and (not self.nvfp4_fa2 or current_platform.is_device_capability_family(120))
+        can_use_xqa_or_trtllm_gen_decode = (
+            not self.has_logits_soft_cap
+            and can_use_trtllm_attention(
+                self.num_qo_heads, self.num_kv_heads, is_prefill=False
+            )
+            and (
+                not self.nvfp4_fa2 or current_platform.is_device_capability_family(120)
+            )
+        )
         # Page sizes >= 128 require the trtllm-gen GQA/MQA path (guaranteed by
         # get_supported_kernel_block_sizes).
         assert self.page_size <= 64 or (
@@ -1277,33 +1349,28 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             supports_dcp_with_varlen=False,
         )
 
-        # Global hyperparameters shared by all attention layers
-        # TODO: discard this for trtllm-gen backend
-        per_layer_parameters = get_per_layer_parameters(
-            vllm_config, layer_names, FlashInferImpl
-        )
-        self.global_hyperparameters = infer_global_hyperparameters(per_layer_parameters)
         self.sliding_window_lefts = {
-            p.window_left for p in per_layer_parameters.values() if p.window_left >= 0
+            p.window_left for p in params if p.window_left >= 0
         }
         self.sm_scale = self.global_hyperparameters.sm_scale
         self.window_left = self.global_hyperparameters.window_left
-        self.logits_soft_cap = self.global_hyperparameters.logits_soft_cap
         # The DCP prefill context pass runs on trtllm-gen when available, with
         # an unquantized KV cache and no sliding window or soft-capping.
         self.use_trtllm_dcp_prefill = (
             self.use_dcp
+            and not self.has_logits_soft_cap
             and can_use_trtllm_attention(
                 self.num_qo_heads, self.num_kv_heads, is_prefill=True
             )
             and self.kv_cache_spec.kv_quant_mode == KVQuantMode.NONE
             and self.window_left == -1
-            and not self.logits_soft_cap
         )
         if self.use_trtllm_dcp_prefill:
             logger.info_once("Using the trtllm-gen context kernel for DCP prefill.")
         self.has_sinks = self.global_hyperparameters.has_sinks
-        if self.has_sinks and (self.nvfp4_fa2 or not FlashInferBackend.supports_sink()):
+        if self.has_sinks and (
+            self.nvfp4_fa2 or not FlashInferBackend._platform_supports_sink()
+        ):
             raise NotImplementedError(
                 "FlashInfer backend currently does not support attention "
                 "sinks, please use trtllm on blackwell or flash attention on "
@@ -1315,11 +1382,19 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             getattr(layers.get(name), "doc_range_segments", False)
             for name in layer_names
         )
-        native_mm_prefix = _native_mm_prefix(self.vllm_config)
-        if native_mm_prefix and (self.logits_soft_cap or 0) > 0:
-            raise NotImplementedError(
-                "FlashInfer mm-prefix does not support logits_soft_cap"
-            )
+        native_mm_prefix = False
+        if self.model_config.is_mm_prefix_lm:
+            native = _native_mm_prefix(vllm_config, check_softcap=False)
+            for name in per_layer_parameters:
+                layer = layers[name]
+                impl = find_attention_impl_variant(layer.impl, FlashInferImpl)
+                if impl is None or not impl.handles_mm_prefix:
+                    continue
+                native_mm_prefix = native
+                if self.has_logits_soft_cap and (native or layer.use_mm_prefix):
+                    raise NotImplementedError(
+                        "FlashInfer mm-prefix does not support logits_soft_cap"
+                    )
         # mm-prefix range rows, sized by scheduled tokens.
         self.mm_prefix_query_ranges = (
             CpuGpuBuffer(
@@ -1383,8 +1458,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             torch.zeros(
                 self.max_num_batched_tokens, dtype=torch.bool, device=self.device
             )
-            if mixed_causal
-            and any(p.window_left < 0 for p in per_layer_parameters.values())
+            if mixed_causal and any(p.window_left < 0 for p in params)
             else None
         )
 
@@ -1444,8 +1518,6 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         cache_dtype = self.cache_dtype
 
         # On SM90/SM12x, XQA decode requires BF16/FP16-Q even with FP8 KV cache.
-        # FI native prefill on SM90 still uses FP8-Q in that case; SM12x prefill
-        # is fa2-only and keeps the model dtype (handled below).
         if (
             (
                 current_platform.is_device_capability(90)
@@ -1459,14 +1531,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
 
         # Otherwise, match Q dtype to the KV cache dtype.
         if cache_dtype.startswith("fp8"):
-            # FP8-Q requires an fp8 tensor-core attention path. SM90 uses
-            # native FA3 for prefill; XQA decode on SM90/SM12x is handled
-            # above with model-dtype Q, while SM100 uses trtllm-gen.
-            # Architectures with only fa2 (e.g. SM89, SM120) cannot
-            # consume FP8 queries, so keep the model dtype for Q there.
-            if current_platform.is_device_capability(
-                90
-            ) or current_platform.is_device_capability_family(100):
+            # Neither Hopper FA3's FP8-Q kernel nor SM100 trtllm-gen applies
+            # logits_soft_cap. FA2-only architectures also require 16-bit Q.
+            if not self.has_logits_soft_cap and (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(100)
+            ):
                 return FlashInferBackend.get_dtype_for_flashinfer(cache_dtype)
             return self.model_config.dtype
         if cache_dtype.startswith("nvfp4"):
@@ -1503,7 +1573,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # FlashInfer only applies to attention; this is for type checking.
         assert isinstance(kv_cache_spec, AttentionSpec)
         has_uniform_batch_support = (
-            force_use_trtllm_attention() is not False
+            not _has_attn_logit_softcapping(vllm_config)
+            and force_use_trtllm_attention() is not False
             and supports_trtllm_attention(is_prefill=False)
             and not (
                 is_xqa_arch
@@ -1948,7 +2019,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         prefill_force_trtllm = (
             True if page_size >= 128 else self.attention_config.use_trtllm_attention
         )
-        prefill_use_trtllm = (dynamic_causal or causal) and use_trtllm_attention(
+        prefill_eligible = not self.has_logits_soft_cap and (dynamic_causal or causal)
+        prefill_use_trtllm = prefill_eligible and use_trtllm_attention(
             self.num_qo_heads,
             self.num_kv_heads,
             num_prefill_tokens,
@@ -2501,8 +2573,10 @@ class FlashInferImpl(AttentionImpl):
                 )
             self.sinks = sinks
 
-        self.supports_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
-            num_heads, num_kv_heads, is_prefill=False
+        has_logits_soft_cap = (logits_soft_cap or 0.0) > 0.0
+        self.supports_xqa_or_trtllm_gen_decode = (
+            not has_logits_soft_cap
+            and can_use_trtllm_attention(num_heads, num_kv_heads, is_prefill=False)
         )
         vllm_config = get_current_vllm_config_or_none()
         self.supports_quant_query_input = (
@@ -2589,7 +2663,9 @@ class FlashInferImpl(AttentionImpl):
             # The mm-prefix branch quantizes FP8 outputs only, as the composite.
             and (
                 quant_key == kFp8StaticTensorSym
-                or not _native_mm_prefix(get_current_vllm_config_or_none())
+                or not _native_mm_prefix(
+                    get_current_vllm_config_or_none(), check_softcap=False
+                )
             )
         )
 
