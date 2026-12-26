@@ -84,7 +84,7 @@ def compare_data_columns(
     debug: bool = False,
 ):
     """Align concatenation by keys derived from info_cols instead of row order.
-    - Pick one canonical key list: subset of info_cols present in ALL files.
+    - Align on common workload keys and retain qps whenever it is reported.
     - For each file: set index to those keys, aggregate duplicates
       (mean for metric, first for names).
     - Concat along axis=1 (indexes align), then reset_index so callers can
@@ -111,7 +111,10 @@ def compare_data_columns(
         df_tmp = _normalize_concurrency_in_df(df_tmp, canonical="# of max concurrency.")
         cols_per_file.append(set(df_tmp.columns))
 
-    key_cols = [c for c in info_cols if all(c in cset for cset in cols_per_file)]
+    alignment_cols = set.intersection(*cols_per_file)
+    if any("qps" in cols for cols in cols_per_file):
+        alignment_cols.add("qps")
+    key_cols = [c for c in info_cols if c in alignment_cols]
     if not key_cols:
         key_cols = [c for c in info_cols if c in list(cols_per_file[0])]
     if not key_cols:
@@ -532,12 +535,7 @@ def _load_env_df_for_inputs(args, files: list[str]) -> pd.DataFrame | None:
 # Valid max concurrency summary helpers
 # -----------------------------
 def _config_value_columns(df: pd.DataFrame, conc_col: str) -> list[str]:
-    key_cols = [
-        c
-        for c in ["Model", "Dataset Name", "Input Len", "Output Len"]
-        if c in df.columns
-    ]
-    exclude = set(key_cols + [conc_col, "qps", "QPS"])
+    exclude = {*DEFAULT_INFO_COLS, conc_col, "QPS"}
 
     cols: list[str] = []
     for c in df.columns:
@@ -553,160 +551,9 @@ def _config_value_columns(df: pd.DataFrame, conc_col: str) -> list[str]:
     return cols
 
 
-def _max_concurrency_ok(
-    df: pd.DataFrame,
-    conc_col: str,
-    cfg_col: str,
-    threshold: float,
-    slack_pct: float = 0.0,
-):
-    if df is None or conc_col not in df.columns or cfg_col not in df.columns:
-        return pd.NA
-
-    d = df[[conc_col, cfg_col]].copy()
-    d[conc_col] = pd.to_numeric(d[conc_col], errors="coerce")
-    d[cfg_col] = pd.to_numeric(d[cfg_col], errors="coerce")
-    d = d.dropna(subset=[conc_col, cfg_col])
-
-    if d.empty:
-        return pd.NA
-
-    # Accept values up to (1 + slack_pct%) above the SLA.
-    try:
-        slack_pct = float(slack_pct or 0.0)
-    except Exception:
-        slack_pct = 0.0
-    effective_limit = float(threshold) * (1.0 + slack_pct / 100.0)
-
-    ok = d[d[cfg_col] <= effective_limit]
-    if ok.empty:
-        return pd.NA
-
-    return ok[conc_col].max()
-
-
-def _value_at_concurrency(df: pd.DataFrame, conc_col: str, cfg_col: str, conc_value):
-    if (
-        df is None
-        or conc_col not in df.columns
-        or cfg_col not in df.columns
-        or pd.isna(conc_value)
-    ):
-        return pd.NA
-
-    d = df[[conc_col, cfg_col]].copy()
-    d[conc_col] = pd.to_numeric(d[conc_col], errors="coerce")
-    d[cfg_col] = pd.to_numeric(d[cfg_col], errors="coerce")
-
-    conc_value = pd.to_numeric(conc_value, errors="coerce")
-    if pd.isna(conc_value):
-        return pd.NA
-
-    hit = d[d[conc_col] == conc_value]
-    if hit.empty:
-        return pd.NA
-    return hit[cfg_col].iloc[0]
-
-
-def build_valid_max_concurrency_summary_html(
-    tput_group_df: pd.DataFrame | None,
-    ttft_group_df: pd.DataFrame | None,
-    tpot_group_df: pd.DataFrame | None,
-    conc_col: str,
-    args,
+def render_valid_max_concurrency_summary(
+    summary_df: pd.DataFrame, conc_col: str
 ) -> str:
-    if ttft_group_df is None and tpot_group_df is None:
-        return ""
-
-    ttft_cols = (
-        _config_value_columns(ttft_group_df, conc_col)
-        if ttft_group_df is not None
-        else []
-    )
-    tpot_cols = (
-        _config_value_columns(tpot_group_df, conc_col)
-        if tpot_group_df is not None
-        else []
-    )
-    tput_cols = (
-        _config_value_columns(tput_group_df, conc_col)
-        if tput_group_df is not None
-        else []
-    )
-
-    if ttft_group_df is not None and tpot_group_df is not None:
-        cfg_cols = [c for c in ttft_cols if c in tpot_cols]
-        if tput_group_df is not None:
-            cfg_cols = [c for c in cfg_cols if c in tput_cols] or cfg_cols
-    else:
-        cfg_cols = ttft_cols or tpot_cols
-
-    if not cfg_cols:
-        cfg_cols = sorted(set(ttft_cols) | set(tpot_cols) | set(tput_cols), key=str)
-
-    # Display SLA ranges in the table header (SLA .. SLA*(1+slack))
-    ttft_hi = args.ttft_max_ms * (1.0 + args.ttft_slack_pct / 100.0)
-    tpot_hi = args.tpot_max_ms * (1.0 + args.tpot_slack_pct / 100.0)
-    ttft_range = f"{args.ttft_max_ms:g}–{ttft_hi:g} ms (+{args.ttft_slack_pct:g}%)"
-    tpot_range = f"{args.tpot_max_ms:g}–{tpot_hi:g} ms (+{args.tpot_slack_pct:g}%)"
-
-    rows = []
-    for cfg in cfg_cols:
-        ttft_max = (
-            _max_concurrency_ok(
-                ttft_group_df, conc_col, cfg, args.ttft_max_ms, args.ttft_slack_pct
-            )
-            if ttft_group_df is not None
-            else pd.NA
-        )
-        tpot_max = (
-            _max_concurrency_ok(
-                tpot_group_df, conc_col, cfg, args.tpot_max_ms, args.tpot_slack_pct
-            )
-            if tpot_group_df is not None
-            else pd.NA
-        )
-        both = (
-            pd.NA
-            if (pd.isna(ttft_max) or pd.isna(tpot_max))
-            else min(ttft_max, tpot_max)
-        )
-
-        tput_at_both = (
-            _value_at_concurrency(tput_group_df, conc_col, cfg, both)
-            if tput_group_df is not None
-            else pd.NA
-        )
-        ttft_at_both = (
-            _value_at_concurrency(ttft_group_df, conc_col, cfg, both)
-            if ttft_group_df is not None
-            else pd.NA
-        )
-        tpot_at_both = (
-            _value_at_concurrency(tpot_group_df, conc_col, cfg, both)
-            if tpot_group_df is not None
-            else pd.NA
-        )
-
-        rows.append(
-            {
-                "Configuration": cfg,
-                f"Max {conc_col} (TTFT ≤ {ttft_range})": ttft_max,
-                f"Max {conc_col} (TPOT ≤ {tpot_range})": tpot_max,
-                f"Max {conc_col} (Both)": both,
-                "Output Tput @ Both (tok/s)": tput_at_both,
-                "TTFT @ Both (ms)": ttft_at_both,
-                "TPOT @ Both (ms)": tpot_at_both,
-            }
-        )
-
-    summary_df = pd.DataFrame(rows)
-
-    for c in summary_df.columns:
-        if c == "Configuration":
-            continue
-        summary_df[c] = pd.to_numeric(summary_df[c], errors="coerce")
-
     both_col = f"Max {conc_col} (Both)"
 
     formatters = {}
@@ -774,51 +621,40 @@ def build_valid_max_concurrency_summary_df(
 
     rows = []
     for cfg in cfg_cols:
-        ttft_max = (
-            _max_concurrency_ok(
-                ttft_group_df, conc_col, cfg, args.ttft_max_ms, args.ttft_slack_pct
-            )
-            if ttft_group_df is not None
-            else pd.NA
-        )
-        tpot_max = (
-            _max_concurrency_ok(
-                tpot_group_df, conc_col, cfg, args.tpot_max_ms, args.tpot_slack_pct
-            )
-            if tpot_group_df is not None
-            else pd.NA
-        )
-        both = (
-            pd.NA
-            if (pd.isna(ttft_max) or pd.isna(tpot_max))
-            else min(ttft_max, tpot_max)
-        )
+        metrics = {}
+        for name, frame in (
+            ("ttft", ttft_group_df),
+            ("tpot", tpot_group_df),
+            ("throughput", tput_group_df),
+        ):
+            if frame is not None and cfg in frame:
+                keys = [key for key in DEFAULT_INFO_COLS if key in frame]
+                metrics[name] = pd.to_numeric(
+                    frame.set_index(keys)[cfg], errors="coerce"
+                )
 
-        tput_at_both = (
-            _value_at_concurrency(tput_group_df, conc_col, cfg, both)
-            if tput_group_df is not None
-            else pd.NA
-        )
-        ttft_at_both = (
-            _value_at_concurrency(ttft_group_df, conc_col, cfg, both)
-            if ttft_group_df is not None
-            else pd.NA
-        )
-        tpot_at_both = (
-            _value_at_concurrency(tpot_group_df, conc_col, cfg, both)
-            if tpot_group_df is not None
-            else pd.NA
-        )
+        points = pd.DataFrame(metrics).reindex(columns=["ttft", "tpot", "throughput"])
+        points = points.sort_index().reset_index()
+        points[conc_col] = pd.to_numeric(points[conc_col], errors="coerce")
+        points = points.dropna(subset=[conc_col])
+        ttft_ok = points["ttft"] <= ttft_hi
+        tpot_ok = points["tpot"] <= tpot_hi
+        passing = points[ttft_ok & tpot_ok]
+        best = passing.loc[passing[conc_col].idxmax()] if not passing.empty else {}
 
         rows.append(
             {
                 "Configuration": cfg,
-                f"Max {conc_col} (TTFT ≤ {ttft_range})": ttft_max,
-                f"Max {conc_col} (TPOT ≤ {tpot_range})": tpot_max,
-                f"Max {conc_col} (Both)": both,
-                "Output Tput @ Both (tok/s)": tput_at_both,
-                "TTFT @ Both (ms)": ttft_at_both,
-                "TPOT @ Both (ms)": tpot_at_both,
+                f"Max {conc_col} (TTFT ≤ {ttft_range})": points.loc[
+                    ttft_ok, conc_col
+                ].max(),
+                f"Max {conc_col} (TPOT ≤ {tpot_range})": points.loc[
+                    tpot_ok, conc_col
+                ].max(),
+                f"Max {conc_col} (Both)": best.get(conc_col),
+                "Output Tput @ Both (tok/s)": best.get("throughput"),
+                "TTFT @ Both (ms)": best.get("ttft"),
+                "TPOT @ Both (ms)": best.get("tpot"),
             }
         )
 
@@ -1274,17 +1110,6 @@ def write_report_group_first(
                             )
                             group_df.to_csv(csv_dir / f"{fn}.csv", index=False)
 
-                    summary_html = build_valid_max_concurrency_summary_html(
-                        tput_group_df=tput_group_df,
-                        ttft_group_df=ttft_group_df,
-                        tpot_group_df=tpot_group_df,
-                        conc_col=conc_col,
-                        args=args,
-                    )
-                    if summary_html:
-                        main_fh.write(summary_html)
-                        sub_fh.write(summary_html)
-
                     summary_df = build_valid_max_concurrency_summary_df(
                         tput_group_df=tput_group_df,
                         ttft_group_df=ttft_group_df,
@@ -1293,6 +1118,11 @@ def write_report_group_first(
                         args=args,
                     )
                     if summary_df is not None:
+                        summary_html = render_valid_max_concurrency_summary(
+                            summary_df, conc_col
+                        )
+                        main_fh.write(summary_html)
+                        sub_fh.write(summary_html)
                         excel_blocks.append(
                             ("Valid Max Concurrency Summary", summary_df)
                         )
