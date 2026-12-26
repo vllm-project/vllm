@@ -206,7 +206,7 @@ def test_load_on_another_device(monkeypatch: pytest.MonkeyPatch, vllm_tmp_cache:
     for device_index, loaded in ((0, 0), (1, 1)):
         monkeypatch.setenv("VLLM_FORCE_AOT_LOAD", str(loaded))
         disable_envs_cache()
-        x = torch.randn(10, 10, device=f"cuda:{device_index}")
+        x = torch.randn(10, 10, device=f"{current_platform.device_type}:{device_index}")
         vllm_config = make_vllm_config()
         with (
             torch.accelerator.device_index(device_index),

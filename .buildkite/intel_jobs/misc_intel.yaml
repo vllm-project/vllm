@@ -29,6 +29,9 @@ steps:
       VLLM_TEST_TP_SIZE=2 pytest -v -s tests/v1/determinism/test_batch_invariance.py
       -k "test_logprobs_bitwise_batch_invariance_bs1_vs_bsN"
     - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
+    - >-
+      pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
+      --deselect 'tests/v1/determinism/test_matmul_batch_invariant.py::test_compiled_matmul_reaches_batch_invariant_out_overloads[bmm]'
     - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py -k bs1_vs_bsN
     - bash .buildkite/scripts/hardware_ci/run-xpu-batch-invariance.sh
 
@@ -568,9 +571,10 @@ steps:
       - exit_status: 1
         limit: 1
 
-- label: ":intel: (BMG) Fusion Unit Tests"
-  key: fusion-unit-tests
-  timeout_in_minutes: 30
+- label: ":intel: (BMG) Plugin Integration"
+  key: plugin-integration-intel
+  optional: true
+  timeout_in_minutes: 35
   device: intel_gpu
   agent_tags:
     label: production
@@ -583,14 +587,55 @@ steps:
     REPO: "vllm-ci-test-repo"
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
-    - vllm/compilation/
-    - tests/compile/passes/test_qk_norm_rope_fusion.py
-    - tests/compile/test_compile_ranges.py
+    - vllm/plugins/
+    - tests/plugins/
+    - tests/plugins_tests/test_endpoint_plugins.py
+    - vllm/entrypoints/launchers/launcher.py
+    - vllm/entrypoints/launchers/utils/server_utils.py
+    - tests/utils.py
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'pytest -v -s tests/compile/passes/test_qk_norm_rope_fusion.py &&
-      pytest -v -s tests/compile/test_compile_ranges.py'
+      'uv pip install -e tests/plugins/bge_m3_sparse_plugin
+      -e tests/plugins/colbert_query_plugin
+      -e tests/plugins/vllm_add_dummy_endpoint_plugin &&
+      pytest -v -s tests/plugins_tests/test_io_processor_plugins.py &&
+      pytest -v -s tests/plugins_tests/test_bge_m3_sparse_io_processor_plugins.py &&
+      pytest -v -s tests/plugins_tests/test_colbert_query_io_processor_plugins.py &&
+      pytest -v -s tests/plugins_tests/test_endpoint_plugins.py &&
+      pytest -v -s tests/plugins_tests/test_scheduler_plugins.py &&
+      pytest -v -s tests/plugins_tests/lora_resolvers'
+
+- label: ":intel: (BMG) PyTorch Compilation"
+  key: pytorch-compilation-unit-tests-intel
+  timeout_in_minutes: 30
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 2+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/compilation/
+    - vllm/config/
+    - vllm/platforms/
+    - tests/compile/
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s
+      tests/compile/test_aot_compile.py
+      tests/compile/test_codegen.py
+      tests/compile/test_compile_ranges.py
+      tests/compile/test_graph_partition.py
+      tests/compile/test_depyf_compat.py
+      tests/compile/test_compiler_interface.py
+      tests/compile/test_wrapper.py'
 
 - label: ":intel: (BMG) PyTorch Compilation Passes"
   key: pytorch-compilation-passes-intel
@@ -614,8 +659,7 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'pytest -s -v tests/compile/passes
-      --ignore tests/compile/passes/distributed
-      --ignore tests/compile/passes/test_qk_norm_rope_fusion.py'
+      --ignore tests/compile/passes/distributed'
 
 - label: ":intel: (BMG) V1 Executor + Worker"
   key: v1-executor-worker-intel

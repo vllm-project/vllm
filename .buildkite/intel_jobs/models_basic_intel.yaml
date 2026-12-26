@@ -140,5 +140,15 @@ steps:
       tests/models/transformers/test_layer_registry_e2e.py
       tests/models/test_muse_spark_logits_local.py
       tests/models/test_muse_spark_fp32_rope.py
-      -k "not OLMoE"
-      --deselect="tests/models/qwen4_exp/test_ple.py::test_fused_ngram_ids_correctness"'
+      -k not OLMoE
+      --deselect="tests/models/qwen4_exp/test_ple.py::test_fused_ngram_ids_correctness" &&
+      pytest -v -s
+      tests/models/qwen4_exp/test_qsa_reference.py
+      tests/models/zaya
+      tests/models/test_qwen3_dflash_mxfp8_context_kv.py
+      tests/models/inkling/test_moe_weight_layout.py
+      tests/models/inkling/test_sconv_metadata.py
+      tests/models/inkling/test_contract_validation.py
+      tests/models/mistral/clipstral/test_clipstral.py
+      tests/models/nemotron_shortcut/test_video_processing.py
+      tests/models/nemotron_shortcut/sdsa/test_sdsa_config.py'
