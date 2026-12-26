@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from tokenizers.decoders import DecodeStream
 
 import vllm.renderers.online_derenderer as online_derenderer_module
+from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -50,6 +51,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.parser import Parser
 from vllm.renderers import BaseRenderer
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_derenderer import (
     OnlineDerenderer,
     _decode_params,
@@ -1422,6 +1424,32 @@ async def test_stream_role_and_echo_match_chat_completion(
     assert (first.role, second.role) == (role, None)
     assert first.content == echoed + (plain_first.content or "") or None
     assert second.content == plain_second.content
+
+
+@pytest.mark.asyncio
+async def test_pooled_replay_completes_split_utf8(tokenizer, request):
+    config = ModelConfig(model=MODEL_NAME)
+    renderer = HfRenderer(VllmConfig(model_config=config), tokenizer)
+    request.addfinalizer(renderer.shutdown)
+    dr = OnlineDerenderer(
+        config,
+        renderer,
+        request_logger=None,
+        enable_auto_tools=True,
+        tool_parser="hermes",
+    )
+    ids = tokenizer.encode("Hello 🪶", add_special_tokens=False)
+    assert tokenizer.decode(ids[:-1]).endswith("\ufffd")
+    state = DerenderStreamState(
+        output_token_ids=ids[:-1], output_chunk_lens=[1] * (len(ids) - 1)
+    )
+    chunk, _ = await dr.derender_chat_stream(
+        model=MODEL_NAME,
+        generate_chunk=_make_stream_chunk(ids[-1:], finish_reason="stop"),
+        state=state,
+        chat_request=_chat_request(),
+    )
+    assert chunk.choices[0].delta.content == "🪶"
 
 
 class TestDerenderChatStreamParsed:

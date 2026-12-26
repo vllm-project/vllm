@@ -108,7 +108,9 @@ def get_encoding_offsets(
 class ThreadSafeHFTokenizerMixin:
     """Mixin class for thread-safe HF fast tokenizers."""
 
-    pass
+    def borrow_tokenizer(self) -> contextlib.AbstractContextManager[TokenizersBackend]:
+        """Use one pool copy for read-only operations within this context."""
+        raise NotImplementedError
 
 
 def _has_standard_hf_decode(tokenizer: TokenizerLike) -> TypeGuard[TokenizersBackend]:
@@ -233,14 +235,17 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
     def _borrow_from_pool():
         try:
             tok = tokenizer_pool.get_nowait()
-            yield tok
         except queue.Empty:
             tok = copy.deepcopy(og_tokenizer)
+        try:
             yield tok
         finally:
             tokenizer_pool.put(tok)
 
     class TokenizerPool(tokenizer.__class__, ThreadSafeHFTokenizerMixin):  # type: ignore
+        def borrow_tokenizer(self):
+            return _borrow_from_pool()
+
         def apply_chat_template(self, *args, **kwargs):
             with _borrow_from_pool() as tok:
                 return tok.apply_chat_template(*args, **kwargs)
