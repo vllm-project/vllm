@@ -43,6 +43,7 @@ class DeepSeekR1ReasoningParser(BaseThinkingReasoningParser):
         )
         if (
             ret is not None
+            and self.end_token_id not in previous_token_ids
             and self.start_token_id not in previous_token_ids
             and self.start_token_id not in delta_token_ids
         ):
