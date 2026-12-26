@@ -373,8 +373,8 @@ class AnthropicServingMessages(OpenAIServingChat):
 
         Inline system messages must render in order as distinct system turns,
         and a trailing one must still be followed by the generation prompt.
-        DeepSeek V4 appends their text to the user turn, V3.2 puts it after the
-        generation prompt, and Mistral moves it into the last user turn.
+        DeepSeek V3.2 and V4 append their text to the user turn, and Mistral moves
+        it into the last user turn.
         """
         markers = ("SYSA", "USRA", "SYSB", "USRB")
         messages: list[Any] = [
