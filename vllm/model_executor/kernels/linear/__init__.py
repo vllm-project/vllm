@@ -853,6 +853,29 @@ def init_int8_linear_kernel(
     )
 
 
+def _prefer_humming_for_int4(
+    kernels: list[type[MPLinearKernel]],
+    config: MPLinearLayerConfig,
+    compute_capability: int | None,
+) -> list[type[MPLinearKernel]]:
+    """Prefer Humming for symmetric group-128 int4 on SM100 and BF16 SM12x."""
+    if not (
+        (
+            compute_capability == 100
+            or (compute_capability in (120, 121) and config.act_type == torch.bfloat16)
+        )
+        and config.weight_type == scalar_types.uint4b8
+        and config.group_size == 128
+        and not config.zero_points
+        and HummingLinearKernel in kernels
+        and MarlinLinearKernel in kernels
+    ):
+        return kernels
+    kernels = [k for k in kernels if k is not HummingLinearKernel]
+    kernels.insert(kernels.index(MarlinLinearKernel), HummingLinearKernel)
+    return kernels
+
+
 def choose_mp_linear_kernel(
     config: MPLinearLayerConfig, compute_capability: int | None = None
 ) -> type[MPLinearKernel]:
@@ -894,19 +917,9 @@ def choose_mp_linear_kernel(
         quantization="mixed_precision",
         compute_capability=compute_capability,
     )
-    if (
-        compute_capability in (120, 121)
-        and config.weight_type == scalar_types.uint4b8
-        and config.group_size == 128
-        and not config.zero_points
-        and config.act_type == torch.bfloat16
-        and HummingLinearKernel in platform_kernels
-        and MarlinLinearKernel in platform_kernels
-    ):
-        platform_kernels = [k for k in platform_kernels if k is not HummingLinearKernel]
-        platform_kernels.insert(
-            platform_kernels.index(MarlinLinearKernel), HummingLinearKernel
-        )
+    platform_kernels = _prefer_humming_for_int4(
+        platform_kernels, config, compute_capability
+    )
 
     prefer_batch_invariant = envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()
     if prefer_batch_invariant:
