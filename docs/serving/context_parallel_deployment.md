@@ -77,6 +77,10 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
 
 For DeepSeek-V4.1, PCP requires `DCP = 1` and cannot be combined with microbatching or MegaMoE. Speculative decoding is limited to fixed-length DSpark with `PP = 1`, and disaggregated KV transfer requires the built-in NIXL pull connector with CUDA buffers and `PP = 1`.
 
+#### Short prompts
+
+Splitting a short prompt across PCP ranks can cost more than it saves: each rank attends a few new tokens against the rest of the prompt, and that context has to be gathered and projected in every layer. With `--pcp-whole-prefill-max-tokens N`, prefills of at most `N` scheduled tokens are given whole to one rank each, one per rank at a time so the ranks stay balanced. A step with fewer such prefills than ranks, or with lengths too uneven to balance, splits them as usual. The option applies without DCP and is off (`0`) by default.
+
 ### Decode context parallelism (DCP)
 
 Use DCP when KV cache capacity limits concurrency or when reading long KV caches during decode bottlenecks time per output token (TPOT). Without adding GPUs, DCP works for both MLA and compatible GQA/MQA models with distinct effects by phase: during prefill it primarily increases KV cache capacity, while during decode it likewise expands KV capacity and introduces a sequence-length latency tradeoff—extra cross-GPU communication overhead can degrade TPOT on short sequences, whereas spreading KV cache reads across GPUs lowers TPOT on long sequences. Benchmark DCP at your target sequence lengths before enabling it in production.
@@ -148,6 +152,7 @@ The flags below control context-parallel sizing, KV interleaving, and DCP commun
 | Option | Short | Default | Description |
 | --- | --- | --- | --- |
 | `--prefill-context-parallel-size` | `-pcp` | `1` | Number of GPUs that split long prompts during prefill. Multiplies total GPU count by `PCP`. |
+| `--pcp-whole-prefill-max-tokens` | — | `0` (off) | Prefills of at most this many scheduled tokens go whole to one PCP rank instead of being split. Applies without DCP. |
 | `--decode-context-parallel-size` | `-dcp` | `1` | Number of existing GPUs that shard each request's KV cache during decode. Adds no GPUs. |
 | `--cp-kv-cache-interleave-size` | — | `1` (auto for NIXL pull / MoRIIO when omitted) | Number of consecutive tokens assigned to one DCP GPU before moving to the next. Must evenly divide the KV block size. Use `1` for even load on short sequences; larger values up to the block size can simplify KV transfers. |
 | `--dcp-comm-backend` | — | Model default (`ag_rs` for most models) | Backend used to merge partial DCP attention outputs: `ag_rs` (general default; **required** for combined PCP + DCP), `a2a` (DCP-only alternative worth benchmarking), or `flashinfer_a2a_fused` (fused option for DCP-only MLA on CUDA with FlashInfer >= 0.7.6 within one NVLink domain). |
