@@ -18,11 +18,14 @@ use tracing::{debug, error, info, trace, warn};
 use zeromq::prelude::{Socket, SocketRecv, SocketSend};
 use zeromq::util::PeerIdentity;
 use zeromq::{
-    PullSocket, RouterRecvHalf, RouterSendHalf, RouterSocket, SocketEvent, ZmqError, ZmqMessage,
+    Endpoint, PullSocket, RouterRecvHalf, RouterSendHalf, RouterSocket, SocketEvent, ZmqError,
+    ZmqMessage,
 };
 
 use crate::coordinator::CoordinatorBootstrap;
-use crate::error::{Error, Result, bail_unexpected_handshake_message};
+use crate::error::{
+    Error, IntoIo as _, IntoSocket as _, Result, bail_unexpected_handshake_message,
+};
 use crate::protocol::handshake::{
     DataParallelRendezvous, EngineCoreReadyResponse, HandshakeAddresses, HandshakeInitMessage,
     HandshakeParallelConfig, ReadyMessage,
@@ -172,7 +175,7 @@ pub async fn connect_handshake(
     local_output_address: Option<&str>,
     enable_inproc_coordinator: bool,
     assign_kv_event_addresses: bool,
-    ready_timeout: Duration,
+    ready_timeout: Option<Duration>,
 ) -> Result<ConnectedTransport> {
     if engine_count == 0 {
         bail_unexpected_handshake_message!("expected engine_count >= 1");
@@ -217,7 +220,7 @@ pub async fn connect_handshake(
     // 2. Bind the shared handshake socket once. All engines connect to this socket with their own
     //    identities, and startup order does not matter.
     let mut handshake_socket = RouterSocket::new();
-    handshake_socket.bind(handshake_address).await?;
+    handshake_socket.bind_named("handshake", handshake_address).await?;
 
     let mut engines = BTreeMap::new();
     // A frontend serving a subset of the DP ranks knows which engines may join:
@@ -238,12 +241,13 @@ pub async fn connect_handshake(
             waiting_for = handshake_count,
             "waiting for engine HELLO"
         );
-        let message = timeout(ready_timeout, handshake_socket.recv()).await.map_err(|_| {
+        let message = within_ready_timeout(ready_timeout, handshake_socket.recv(), |timeout| {
             Error::HandshakeTimeout {
-                stage: "HELLO",
-                timeout: ready_timeout,
+                stage: "HELLO".into(),
+                timeout,
             }
-        })??;
+        })
+        .await??;
         let (engine_id, handshake_message) = decode_handshake_message(message, None)?;
         match handshake_message.status.as_deref() {
             Some("HELLO") => {
@@ -321,12 +325,13 @@ pub async fn connect_handshake(
             waiting_for = handshake_count,
             "waiting for engine READY"
         );
-        let message = timeout(ready_timeout, handshake_socket.recv()).await.map_err(|_| {
+        let message = within_ready_timeout(ready_timeout, handshake_socket.recv(), |timeout| {
             Error::HandshakeTimeout {
-                stage: "READY",
-                timeout: ready_timeout,
+                stage: "READY".into(),
+                timeout,
             }
-        })??;
+        })
+        .await??;
         let (engine_id, handshake_message) = decode_handshake_message(message, None)?;
         match handshake_message.status.as_deref() {
             Some("READY") => {
@@ -417,7 +422,7 @@ pub async fn connect_bootstrapped(
     output_listener_fd: RawFd,
     engine_start_index: u32,
     engine_count: usize,
-    ready_timeout: Duration,
+    ready_timeout: Option<Duration>,
 ) -> Result<ConnectedTransport> {
     if engine_count == 0 {
         bail_unexpected_handshake_message!("expected engine_count >= 1");
@@ -440,17 +445,12 @@ pub async fn connect_bootstrapped(
     }
 
     let mut input_socket = RouterSocket::new();
-    let input_address = input_socket
-        .bind_listener(adopt_listener(input_listener_fd)?)
-        .await?
-        .to_string();
+    let input_address = input_socket.bind_inherited("input", input_listener_fd).await?.to_string();
     let input_events = input_socket.monitor();
 
     let mut output_socket = PullSocket::new();
-    let output_address = output_socket
-        .bind_listener(adopt_listener(output_listener_fd)?)
-        .await?
-        .to_string();
+    let output_address =
+        output_socket.bind_inherited("output", output_listener_fd).await?.to_string();
 
     let engines = wait_for_input_registrations(
         &mut input_socket,
@@ -480,21 +480,52 @@ pub async fn connect_bootstrapped(
     })
 }
 
-fn adopt_listener(fd: RawFd) -> Result<zeromq::Listener> {
+/// Socket setup operations whose errors name the socket's role and the endpoint
+/// or descriptor it acted on.
+#[easy_ext::ext(NamedSocketExt)]
+pub(crate) impl<S: Socket> S {
+    /// Bind the `role` socket at `endpoint`, returning the bound endpoint.
+    async fn bind_named(&mut self, role: &str, endpoint: &str) -> Result<Endpoint> {
+        self.bind(endpoint)
+            .await
+            .into_socket_with(|| format!("failed to bind {role} socket at {endpoint}"))
+    }
+
+    /// Bind the `role` socket on the inherited listener `fd`, taking ownership
+    /// of the descriptor, and return the bound endpoint.
+    async fn bind_inherited(&mut self, role: &str, fd: RawFd) -> Result<Endpoint> {
+        let listener = adopt_listener(role, fd)?;
+        self.bind_listener(listener).await.into_socket_with(|| {
+            format!("failed to bind {role} socket to inherited listener fd {fd}")
+        })
+    }
+
+    /// Connect the `role` socket to `endpoint`.
+    async fn connect_named(&mut self, role: &str, endpoint: &str) -> Result<()> {
+        self.connect(endpoint)
+            .await
+            .into_socket_with(|| format!("failed to connect {role} socket to {endpoint}"))
+    }
+}
+
+/// Adopt the inherited listener `fd` for the socket of `role`.
+fn adopt_listener(role: &str, fd: RawFd) -> Result<zeromq::Listener> {
     if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
         return Err(Error::InvalidClientConfig {
-            message: format!("inherited ZMQ listener fd {fd} is not open"),
+            message: format!("inherited {role} ZMQ listener fd {fd} is not open"),
         });
     }
 
     // SAFETY: Python's Popen(pass_fds) gives the frontend its own descriptor.
     // The bootstrapped startup path calls this function once per descriptor,
     // transferring ownership to the listener constructed below.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let socket: socket2::Socket = fd.into();
+    let socket: socket2::Socket = unsafe { OwnedFd::from_raw_fd(fd) }.into();
     // `Socket::domain` (SO_DOMAIN) exists only on Linux, Android, FreeBSD and
     // Fuchsia; the bound address carries the family on every platform.
-    let domain = socket.local_addr()?.domain();
+    let domain = socket
+        .local_addr()
+        .into_io_with(|| format!("failed to inspect inherited {role} listener fd {fd}"))?
+        .domain();
 
     if domain == socket2::Domain::IPV4 || domain == socket2::Domain::IPV6 {
         let listener: std::net::TcpListener = socket.into();
@@ -506,8 +537,21 @@ fn adopt_listener(fd: RawFd) -> Result<zeromq::Listener> {
     }
 
     Err(Error::InvalidClientConfig {
-        message: format!("unsupported inherited listener domain {domain:?}"),
+        message: format!("unsupported domain {domain:?} of inherited {role} listener fd {fd}"),
     })
+}
+
+/// Await one startup stage, failing with the error `on_timeout` builds if
+/// `ready_timeout` is set and elapses first.
+pub(crate) async fn within_ready_timeout<T>(
+    ready_timeout: Option<Duration>,
+    future: impl Future<Output = T>,
+    on_timeout: impl FnOnce(Duration) -> Error,
+) -> Result<T> {
+    let Some(ready_timeout) = ready_timeout else {
+        return Ok(future.await);
+    };
+    timeout(ready_timeout, future).await.map_err(|_| on_timeout(ready_timeout))
 }
 
 /// Bind new input and output sockets.
@@ -520,13 +564,14 @@ async fn bind_local_sockets(
     let input_bind_address = local_input_address
         .map(str::to_owned)
         .unwrap_or_else(|| format!("tcp://{local_host}:0"));
-    let input_address = input_socket.bind(&input_bind_address).await?.to_string();
+    let input_address = input_socket.bind_named("input", &input_bind_address).await?.to_string();
 
     let mut output_socket = PullSocket::new();
     let output_bind_address = local_output_address
         .map(str::to_owned)
         .unwrap_or_else(|| format!("tcp://{local_host}:0"));
-    let output_address = output_socket.bind(&output_bind_address).await?.to_string();
+    let output_address =
+        output_socket.bind_named("output", &output_bind_address).await?.to_string();
 
     Ok((input_address, input_socket, output_address, output_socket))
 }
@@ -650,18 +695,17 @@ async fn send_init_message(
 async fn wait_for_input_registrations(
     input_socket: &mut RouterSocket,
     expected_engines: impl IntoIterator<Item = EngineId>,
-    ready_timeout: Duration,
+    ready_timeout: Option<Duration>,
 ) -> Result<Vec<ConnectedEngine>> {
     let expected_engines = expected_engines.into_iter().collect::<Vec<_>>();
     let mut pending = expected_engines.iter().cloned().collect::<BTreeSet<_>>();
     let mut ready_responses = BTreeMap::new();
 
     while !pending.is_empty() {
-        let registration = timeout(ready_timeout, input_socket.recv()).await.map_err(|_| {
-            Error::InputRegistrationTimeout {
-                timeout: ready_timeout,
-            }
-        })??;
+        let registration = within_ready_timeout(ready_timeout, input_socket.recv(), |timeout| {
+            Error::InputRegistrationTimeout { timeout }
+        })
+        .await??;
 
         if registration.len() != 2 {
             bail_unexpected_handshake_message!(
@@ -841,7 +885,9 @@ mod tests {
     use zeromq::prelude::{Socket, SocketSend};
     use zeromq::{PushSocket, RouterSocket, SocketEvent, ZmqMessage};
 
-    use super::{ENGINE_CORE_DEAD_SENTINEL, adopt_listener, bind_local_sockets, run_output_loop};
+    use super::{
+        ENGINE_CORE_DEAD_SENTINEL, NamedSocketExt as _, bind_local_sockets, run_output_loop,
+    };
     use crate::Error;
     use crate::test_utils::{reset_zmtp_stream, zmtp_handshake};
 
@@ -895,9 +941,7 @@ mod tests {
         let mut router = RouterSocket::new();
 
         let endpoint = router
-            .bind_listener(
-                adopt_listener(listener.into_raw_fd()).expect("adopt inherited listener fd"),
-            )
+            .bind_inherited("input", listener.into_raw_fd())
             .await
             .expect("bind inherited listener");
 
@@ -919,9 +963,7 @@ mod tests {
         let mut router = RouterSocket::new();
 
         let endpoint = router
-            .bind_listener(
-                adopt_listener(listener.into_raw_fd()).expect("adopt inherited listener fd"),
-            )
+            .bind_inherited("input", listener.into_raw_fd())
             .await
             .expect("bind inherited listener");
 

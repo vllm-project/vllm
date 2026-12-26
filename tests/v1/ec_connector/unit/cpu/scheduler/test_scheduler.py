@@ -1,12 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import uuid
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config.ec_events import ECEventsConfig
 from vllm.config.ec_transfer import ECRole
-from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+from vllm.distributed.ec_transfer.ec_connector.base import (
+    ECConnectorRole,
+    ECLookupResult,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUWorkerMetadata,
 )
@@ -14,7 +21,9 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnect
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import XferReq, XferStatus
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_connector.cpu.session import ProducerSession
 from vllm.distributed.ec_transfer.ec_events import ECRemoved, ECStored
 
 _N = 16
@@ -36,6 +45,7 @@ class _Feature:
         self.identifier = identifier if identifier is not None else mm_hash
         self.mm_position = _Pos(0, length)
         self.modality = "image"
+        self.data: dict | None = None
 
 
 class _Request:
@@ -70,6 +80,7 @@ def _make_scheduler(
     *,
     ec_role: ECRole = "ec_both",
     tensor_parallel_size=1,
+    executor_backend="mp",
 ) -> ECCPUScheduler:
     region = ECSharedRegion(
         engine_id=str(uuid.uuid4()),
@@ -78,12 +89,20 @@ def _make_scheduler(
     )
     monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: region)
 
-    return ECCPUScheduler(
-        create_ec_vllm_config(
-            ec_role=ec_role,
-            tensor_parallel_size=tensor_parallel_size,
-        )
+    vllm_config = create_ec_vllm_config(
+        ec_role=ec_role,
+        tensor_parallel_size=tensor_parallel_size,
     )
+    if executor_backend != "mp":
+        # ParallelConfig validates Ray availability; the scheduler only reads
+        # the backend name when deriving the per-load report count.
+        vllm_config.parallel_config = SimpleNamespace(
+            tensor_parallel_size=tensor_parallel_size,
+            prefill_context_parallel_size=1,
+            distributed_executor_backend=executor_backend,
+            data_parallel_index=0,
+        )
+    return ECCPUScheduler(vllm_config)
 
 
 def _load_ids(meta) -> list[int]:
@@ -109,6 +128,7 @@ def test_offload_reuse_cycle(monkeypatch):
     req = _Request([_Feature("h1", length=2)])
 
     # Step A: first sight — allocate and save.
+    assert s.lookup_cache_item("h1") is ECLookupResult.MISS
     assert s.has_cache_item("h1") is False
     assert s.ensure_cache_available(req, 0) is True
     s.update_state_after_alloc(req, 0)
@@ -116,10 +136,12 @@ def test_offload_reuse_cycle(monkeypatch):
     assert "h1" in meta_a.saves
     assert meta_a.loads == {}
     # Not ready until the worker reports the save memcpy complete.
+    assert s.lookup_cache_item("h1") is ECLookupResult.HIT_PENDING
     assert s.has_cache_item("h1") is False
 
     # Worker reports the save copy finished → entry becomes ready.
     s.update_connector_output(_WorkerOutput(saves=["h1"]))
+    assert s.lookup_cache_item("h1") is ECLookupResult.HIT
     assert s.has_cache_item("h1") is True
 
     # Step C: reload now works — entry is ready at update_state_after_alloc time.
@@ -340,6 +362,30 @@ def test_load_needs_every_participant_before_unpin(monkeypatch):
     s.shutdown()
 
 
+def test_ray_load_needs_every_participant_before_unpin(monkeypatch):
+    """RayExecutorV2 aggregates one report per TP x PCP rank, so a single
+    report must not release the pin either."""
+    s = _make_scheduler(
+        monkeypatch,
+        num_blocks=2,
+        tensor_parallel_size=2,
+        executor_backend="ray",
+    )
+    _seed_cached(s, "a", n_blocks=2)
+
+    s.update_state_after_alloc(_Request([_Feature("a")]), 0)
+    (transfer_id,) = _load_ids(s.build_connector_meta(scheduler_output=None))
+
+    s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
+    assert _can_evict(s, "b", 2) is False
+    assert s.has_pending_push_work() is True
+
+    s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
+    assert s.has_pending_push_work() is False
+    assert _can_evict(s, "c", 2) is True
+    s.shutdown()
+
+
 def test_late_report_does_not_release_a_later_load_of_same_hash(monkeypatch):
     """A straggling report from one dispatch must not release the pin taken by
     a subsequent dispatch of the same mm_hash.
@@ -384,6 +430,23 @@ def test_region_full_skips_save_and_never_blocks(monkeypatch):
     assert s.has_cache_item("new") is False
 
     s._cache.unpin("pinned")
+    s.shutdown()
+
+
+def test_oversized_remote_encoding_is_rejected_before_alloc(monkeypatch):
+    """A remote encoding larger than the region is refused before alloc.
+
+    Admission treats `_RemoteUnavailable` as a fallback, so the error must be
+    raised here instead of tripping the cache's internal assertion or waiting
+    for a transfer that can never fit.
+    """
+    s = _make_scheduler(monkeypatch, num_blocks=2, ec_role="ec_consumer")
+    width = s._vllm_config.model_config.get_inputs_embeds_size()
+    size_bytes = 5 * width * s._dtype.itemsize
+
+    with pytest.raises(sched_mod._RemoteUnavailable, match="shared region"):
+        s._start_xfer("big", {}, size_bytes, (5, width))
+    assert s._cache.get("big") is None
     s.shutdown()
 
 
@@ -507,6 +570,77 @@ def test_has_pending_push_work_tracks_inflight_load(monkeypatch):
     s.shutdown()
 
 
+def test_request_shutdown_drops_p2p_keep_alive(monkeypatch):
+    """An idle P2P scheduler stops keeping the engine alive at shutdown."""
+    s = _make_scheduler(monkeypatch)
+    s._nixl_enabled = True
+    s._producer_session = MagicMock()
+    s._producer_session.has_in_flight.return_value = False
+    assert s.has_pending_push_work() is True
+
+    s.request_shutdown()
+    assert s.has_pending_push_work() is False
+    s._producer_session.stop_granting.assert_called_once_with()
+
+    s._nixl_enabled = False
+    s.shutdown()
+
+
+def test_request_shutdown_keeps_inflight_read_grant_pending(monkeypatch):
+    s = _make_scheduler(monkeypatch)
+    _seed_cached(s, "h1", n_blocks=1)
+    data = MagicMock()
+    data.get_agent_metadata.return_value = b"meta"
+    data.get_mem_descriptor.return_value = b"desc"
+    s._nixl_enabled = True
+    s._producer_session = ProducerSession(
+        transport=MagicMock(), data=data, cache=s._cache, compat_hash="hash"
+    )
+    req = XferReq(
+        mm_hash="h1", compatibility_hash="hash", session_id="sess", request_id=1
+    )
+    assert s._producer_session._grant_or_nack(req).status == XferStatus.OK
+
+    s.request_shutdown()
+    assert s.has_pending_push_work() is True
+
+    data.get_new_notifs.return_value = {"agent": [b"sess:1:h1"]}
+    s.build_connector_meta(scheduler_output=None)
+    assert s.has_pending_push_work() is False
+
+    s._nixl_enabled = False
+    s.shutdown()
+
+
+def test_request_shutdown_keeps_inflight_work_pending(monkeypatch):
+    """In-flight work still holds the engine after a shutdown request."""
+    s = _make_scheduler(monkeypatch)
+    s._nixl_enabled = True
+    s.update_state_after_alloc(_Request([_Feature("h1", length=1)]), 0)
+    s.build_connector_meta(scheduler_output=None)
+
+    s.request_shutdown()
+    assert s.has_pending_push_work() is True
+
+    s.update_connector_output(_WorkerOutput(saves=["h1"]))
+    assert s.has_pending_push_work() is False
+
+    s._nixl_enabled = False
+    s.shutdown()
+
+
+def test_connector_forwards_request_shutdown(monkeypatch):
+    c = _make_events_connector(monkeypatch, num_blocks=4)
+    c.connector_scheduler._nixl_enabled = True
+    assert c.has_pending_push_work() is True
+
+    c.request_shutdown()
+    assert c.has_pending_push_work() is False
+
+    c.connector_scheduler._nixl_enabled = False
+    c.shutdown()
+
+
 # ── reset ───────────────────────────────────────────────────────────────────
 
 
@@ -602,3 +736,28 @@ def test_shutdown_disables_roles_and_cleans_region(monkeypatch):
 
     s.shutdown()
     assert s.has_cache_item("a") is False  # consumer role disabled
+
+
+# ── collect_stats ────────────────────────────────────────────────────────────
+
+
+def test_collect_stats_false_propagates_metadata_and_skips_stats(monkeypatch):
+    s = _make_scheduler(monkeypatch, num_blocks=4)
+    req = _Request([_Feature("a", 2)])
+
+    # Default collect_stats=True records counters and propagates True.
+    s._record_fallback(req, "a")
+    assert s.build_connector_meta(MagicMock()).collect_stats is True
+    assert s.get_ec_connector_stats() is not None
+
+    # Disabling collect_stats clears queued stats, skips future counters,
+    # and propagates collect_stats=False in step metadata.
+    s._record_fallback(_Request([_Feature("b", 2)]), "b")
+    s.set_collect_stats(False)
+    assert s.get_ec_connector_stats() is None
+
+    s.prepare_local_save(_Request([_Feature("c", 2)]), 0)
+    s._record_fallback(_Request([_Feature("d", 2)]), "d")
+    meta = s.build_connector_meta(MagicMock())
+    assert meta.collect_stats is False
+    assert s.get_ec_connector_stats() is None

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import pytest
 import torch
 
+from vllm.model_executor.model_loader import checkpoint_weight_patch
 from vllm.model_executor.model_loader.checkpoint_weight_patch import (
     CheckpointWeightPatch,
     _validate_sparse_patches,
@@ -65,6 +68,7 @@ def _k(
     return _make_patch("k_proj.weight", indices=indices, values=values, shape=shape)
 
 
+@pytest.mark.parametrize("validate_chunk", [1, 1 << 22])  # unsorted, per patch
 @pytest.mark.parametrize("max_chunk_bytes", [1, 1 << 20])
 @pytest.mark.parametrize(
     ("patches", "validate_unique", "expected"),
@@ -108,8 +112,9 @@ def _k(
     ],
 )
 def test_sparse_patches_are_validated_before_loading(
-    patches, validate_unique, expected, max_chunk_bytes
+    monkeypatch, patches, validate_unique, expected, max_chunk_bytes, validate_chunk
 ):
+    monkeypatch.setattr(checkpoint_weight_patch, "_VALIDATE_CHUNK", validate_chunk)
     model = _PackedTPModel()
     kwargs = {
         "max_chunk_bytes": max_chunk_bytes,
@@ -190,3 +195,152 @@ def test_dense_and_sparse_patches_follow_packed_tp_loader():
     )
     assert no_local_weight_loaded == set()
     assert torch.equal(no_local_weight_model.weight, torch.tensor([1.0]))
+
+
+class _MambaConvModel(torch.nn.Module):
+    """One TP rank of a GatedDeltaNet-style conv1d weight (Qwen3.5, Qwen3-Next)."""
+
+    KEY_DIM, VALUE_DIM, KERNEL = 4, 8, 3
+
+    def __init__(self, tp_size: int, tp_rank: int):
+        from vllm.model_executor.layers.mamba.mamba_mixer2 import (
+            mamba_v2_sharded_weight_loader,
+        )
+
+        super().__init__()
+        conv_dim = 2 * self.KEY_DIM + self.VALUE_DIM
+        self.conv_weight = torch.nn.Parameter(
+            torch.zeros(conv_dim // tp_size, 1, self.KERNEL), requires_grad=False
+        )
+        qk = (self.KEY_DIM, 0, False)
+        v = (self.VALUE_DIM, 0, False)
+        self.conv_weight.weight_loader = mamba_v2_sharded_weight_loader(
+            [qk, qk, v], tp_size, tp_rank
+        )
+
+    @classmethod
+    def checkpoint_shape(cls) -> tuple[int, ...]:
+        return (2 * cls.KEY_DIM + cls.VALUE_DIM, 1, cls.KERNEL)
+
+    def load_weights(self, weights):
+        for name, loaded_weight in weights:
+            assert name == "conv1d.weight"
+            self.conv_weight.weight_loader(self.conv_weight, loaded_weight)
+        return {"conv_weight"}
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_sparse_patch_through_mamba_v2_sharded_loader(tp_size):
+    shape = _MambaConvModel.checkpoint_shape()
+    numel = math.prod(shape)
+    v1 = torch.arange(numel, dtype=torch.float32)
+    v2 = v1.clone()
+    changed = torch.tensor([0, 5, numel - 1])
+    v2[changed] = -v2[changed] - 1
+
+    for tp_rank in range(tp_size):
+        sparse_model = _MambaConvModel(tp_size, tp_rank)
+        dense_model = _MambaConvModel(tp_size, tp_rank)
+        dense = lambda values: CheckpointWeightPatch(  # noqa: E731
+            "conv1d.weight", shape, torch.float32, values
+        )
+        load_checkpoint_weight_patches(sparse_model, [dense(v1)])
+        load_checkpoint_weight_patches(dense_model, [dense(v2)])
+
+        load_checkpoint_weight_patches(
+            sparse_model,
+            [
+                CheckpointWeightPatch(
+                    "conv1d.weight",
+                    shape,
+                    torch.float32,
+                    v2[changed],
+                    changed.to(torch.int32),
+                )
+            ],
+        )
+        assert not torch.isnan(sparse_model.conv_weight).any()
+        assert torch.equal(sparse_model.conv_weight, dense_model.conv_weight)
+
+
+class _TransformedLoaderModel(torch.nn.Module):
+    """One TP rank of a row-sharded f32 parameter whose loader transforms the weight."""
+
+    ROWS = 8
+
+    def __init__(self, fn, tp_rank: int):
+        from vllm.model_executor.model_loader.weight_utils import (
+            transformed_weight_loader,
+        )
+
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.zeros(self.ROWS, 2), requires_grad=False)
+
+        def shard_loader(param, loaded_weight):
+            param.data.copy_(loaded_weight.narrow(0, tp_rank * self.ROWS, self.ROWS))
+
+        self.w.weight_loader = transformed_weight_loader(shard_loader, fn)
+
+    def load_weights(self, weights):
+        for name, loaded_weight in weights:
+            assert name == "w"
+            self.w.weight_loader(self.w, loaded_weight)
+        return {"w"}
+
+
+def _mamba2_a(x):
+    return -torch.exp(x.float())
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_sparse_patch_through_transformed_loader(tp_size):
+    rows = _TransformedLoaderModel.ROWS
+    shape = (rows * tp_size, 2)
+    numel = math.prod(shape)
+    v1 = torch.arange(numel, dtype=torch.float32).view(shape) / numel
+    v2 = v1.clone()
+    changed = torch.tensor([1, 6, numel - 1])
+    v2.view(-1)[changed] = -v2.view(-1)[changed] - 1
+
+    def dense(values):
+        return CheckpointWeightPatch("w", shape, torch.float32, values.flatten())
+
+    for tp_rank in range(tp_size):
+        sparse_model = _TransformedLoaderModel(_mamba2_a, tp_rank)
+        dense_model = _TransformedLoaderModel(_mamba2_a, tp_rank)
+        load_checkpoint_weight_patches(sparse_model, [dense(v1)])
+        load_checkpoint_weight_patches(dense_model, [dense(v2)])
+
+        load_checkpoint_weight_patches(
+            sparse_model,
+            [
+                CheckpointWeightPatch(
+                    "w",
+                    shape,
+                    torch.float32,
+                    v2.view(-1)[changed],
+                    changed.to(torch.int32),
+                )
+            ],
+        )
+        assert torch.equal(sparse_model.w, dense_model.w)
+
+
+def test_transformed_loader_runs_in_param_dtype():
+    """A bf16 checkpoint into an f32 param matches load-then-transform bytes."""
+    values = torch.linspace(-3, 3, 16, dtype=torch.bfloat16).view(8, 2) / 7
+    model = _TransformedLoaderModel(lambda x: x + 1.0, tp_rank=0)
+    load_checkpoint_weight_patches(
+        model, [CheckpointWeightPatch("w", (8, 2), torch.bfloat16, values.flatten())]
+    )
+    assert torch.equal(model.w, values.float() + 1.0)
+
+
+def test_transformed_loader_rejects_fn_that_drops_nan():
+    from vllm.model_executor.model_loader.weight_utils import (
+        default_weight_loader,
+        transformed_weight_loader,
+    )
+
+    with pytest.raises(ValueError, match="keep NaN"):
+        transformed_weight_loader(default_weight_loader, torch.nan_to_num)

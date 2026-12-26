@@ -13,17 +13,19 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 use vllm_chat::{
-    AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason,
+    AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason, Phase,
 };
+use vllm_text::{DecodedPositionLogprobs, DecodedTokenLogprob};
 
 use super::tools::{ResponsesToolNames, ToolIdentity};
 use super::types::{
-    AssistantRole, ResponseItemStatus, ResponseOutputContentPart, ResponseOutputItem,
-    ResponsesResponse, TextPart,
+    AssistantRole, ResponseItemStatus, ResponseLogprob, ResponseOutputContentPart,
+    ResponseOutputItem, ResponseTopLogprob, ResponsesResponse, TextPart, ToolSearchExecution,
 };
+use crate::routes::openai::utils::logprobs::{clamp_logprob, format_token};
 
 /// One Responses API SSE event payload.
 ///
@@ -73,16 +75,16 @@ pub(crate) enum ResponseStreamEvent {
         output_index: u32,
         content_index: u32,
         delta: String,
-        /// TODO: populated when output logprobs are implemented.
-        logprobs: Vec<Value>,
+        /// The rows of the tokens this delta is the first to show.
+        logprobs: Vec<ResponseLogprob>,
     },
     OutputTextDone {
         item_id: String,
         output_index: u32,
         content_index: u32,
         text: String,
-        /// TODO: populated when output logprobs are implemented.
-        logprobs: Vec<Value>,
+        /// All rows of the part.
+        logprobs: Vec<ResponseLogprob>,
     },
     ReasoningTextDelta {
         item_id: String,
@@ -176,6 +178,9 @@ pub(crate) struct OutputItemStreamer {
     current: Option<OpenItem>,
     /// Whether reasoning items appear in the stream and final output.
     include_reasoning: bool,
+    /// How the answer's `output_text` parts report their rows, when the
+    /// request selects their logprobs.
+    output_text_logprobs: Option<OutputTextLogprobs>,
     /// Reports calls of flat namespaced tool names with their namespace.
     tool_names: ResponsesToolNames,
     /// Items completed so far, in output order.
@@ -184,6 +189,15 @@ pub(crate) struct OutputItemStreamer {
     /// event: its status is unknown until another item starts or generation
     /// ends.
     last_item_done_pending: bool,
+}
+
+/// How the logprob rows of an `output_text` part are reported.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutputTextLogprobs {
+    /// The ranked candidates per row.
+    pub top_logprobs: usize,
+    /// Label each token `token_id:{id}` (`--return-tokens-as-token-ids`).
+    pub return_tokens_as_token_ids: bool,
 }
 
 /// The currently streamed assistant output item.
@@ -195,6 +209,9 @@ enum OpenItem {
     Message {
         item_id: String,
         text: String,
+        /// The selected rows of the part so far.
+        logprobs: Vec<ResponseLogprob>,
+        phase: Option<Phase>,
     },
     FunctionCall {
         item_id: String,
@@ -203,26 +220,26 @@ enum OpenItem {
         called_name: String,
         arguments: String,
     },
+    ToolSearchCall {
+        item_id: String,
+        call_id: String,
+        arguments: String,
+    },
 }
 
 impl OutputItemStreamer {
-    pub(crate) fn new(include_reasoning: bool, tool_names: ResponsesToolNames) -> Self {
+    pub(crate) fn new(
+        include_reasoning: bool,
+        output_text_logprobs: Option<OutputTextLogprobs>,
+        tool_names: ResponsesToolNames,
+    ) -> Self {
         Self {
             current: None,
             include_reasoning,
+            output_text_logprobs,
             tool_names,
             completed_items: Vec::new(),
             last_item_done_pending: false,
-        }
-    }
-
-    /// Whether a text or reasoning block delta of `kind` reaches the client as
-    /// a block delta. Tool calls flow through the dedicated events instead.
-    pub(crate) fn shows_block_delta(&self, kind: AssistantBlockKind) -> bool {
-        match kind {
-            AssistantBlockKind::Text => true,
-            AssistantBlockKind::Reasoning => self.include_reasoning,
-            AssistantBlockKind::ToolCall => false,
         }
     }
 
@@ -233,7 +250,12 @@ impl OutputItemStreamer {
                 vec![]
             }
             ChatEvent::BlockStart { .. } => vec![],
-            ChatEvent::BlockDelta { kind, delta, .. } => {
+            ChatEvent::BlockDelta {
+                kind,
+                delta,
+                logprobs,
+                ..
+            } => {
                 if delta.is_empty() {
                     return vec![];
                 }
@@ -246,9 +268,9 @@ impl OutputItemStreamer {
                         events.push(self.reasoning_delta(delta.clone()));
                         events
                     }
-                    AssistantBlockKind::Text => {
-                        let mut events = self.open_message_if_needed();
-                        events.push(self.text_delta(delta.clone()));
+                    AssistantBlockKind::Text { phase } => {
+                        let mut events = self.open_message_if_needed(*phase);
+                        events.push(self.text_delta(delta.clone(), logprobs));
                         events
                     }
                     // Tool-calls flow through the dedicated events.
@@ -258,20 +280,24 @@ impl OutputItemStreamer {
             ChatEvent::BlockEnd { block, .. } => match block.kind() {
                 AssistantBlockKind::Reasoning if !self.include_reasoning => vec![],
                 AssistantBlockKind::Reasoning => self.close_reasoning(block_text(block)),
-                AssistantBlockKind::Text => self.close_message(block_text(block)),
+                AssistantBlockKind::Text { .. } => self.close_message(block_text(block)),
                 // Tool-call blocks flow through the dedicated events.
                 AssistantBlockKind::ToolCall => vec![],
             },
             ChatEvent::ToolCallStart { id, name, .. } => {
                 let mut events = self.close_current(None);
-                events.push(self.open_function_call(id, name));
+                events.push(if self.tool_names.is_tool_search(name) {
+                    self.open_tool_search_call(id)
+                } else {
+                    self.open_function_call(id, name)
+                });
                 events
             }
             ChatEvent::ToolCallArgumentsDelta { delta, .. } => {
                 if delta.is_empty() {
                     return vec![];
                 }
-                vec![self.function_call_delta(delta.clone())]
+                self.tool_call_delta(delta.clone()).into_iter().collect()
             }
             ChatEvent::ToolCallEnd { call, .. } => self.close_current(Some(call)),
         };
@@ -359,7 +385,9 @@ impl OutputItemStreamer {
         ]
     }
 
-    fn open_message_if_needed(&mut self) -> Vec<ResponseStreamEvent> {
+    /// Open a message item of `phase`, which its text block names before its
+    /// first delta, so `output_item.added` already carries it.
+    fn open_message_if_needed(&mut self, phase: Option<Phase>) -> Vec<ResponseStreamEvent> {
         if self.current.is_some() {
             return vec![];
         }
@@ -369,11 +397,14 @@ impl OutputItemStreamer {
             role: AssistantRole,
             status: ResponseItemStatus::InProgress,
             content: vec![],
+            phase,
         };
         let output_index = self.output_index();
         self.current = Some(OpenItem::Message {
             item_id: item_id.clone(),
             text: String::new(),
+            logprobs: Vec::new(),
+            phase,
         });
         vec![
             ResponseStreamEvent::OutputItemAdded { output_index, item },
@@ -384,7 +415,7 @@ impl OutputItemStreamer {
                 part: ResponseStreamPart::Output(ResponseOutputContentPart::OutputText {
                     text: String::new(),
                     annotations: vec![],
-                    logprobs: Some(vec![]),
+                    logprobs: vec![],
                 }),
             },
         ]
@@ -412,6 +443,26 @@ impl OutputItemStreamer {
         ResponseStreamEvent::OutputItemAdded { output_index, item }
     }
 
+    /// Open a tool search call item. Its arguments are sent whole when it
+    /// closes: the API has no argument delta event for it.
+    fn open_tool_search_call(&mut self, id: &str) -> ResponseStreamEvent {
+        let item_id = format!("tsc_{}", Uuid::new_v4().simple());
+        let output_index = self.output_index();
+        self.current = Some(OpenItem::ToolSearchCall {
+            item_id: item_id.clone(),
+            call_id: id.to_string(),
+            arguments: String::new(),
+        });
+        let item = ResponseOutputItem::ToolSearchCall {
+            id: item_id,
+            arguments: tool_search_arguments(""),
+            call_id: id.to_string(),
+            execution: ToolSearchExecution::Client,
+            status: ResponseItemStatus::InProgress,
+        };
+        ResponseStreamEvent::OutputItemAdded { output_index, item }
+    }
+
     fn reasoning_delta(&mut self, delta: String) -> ResponseStreamEvent {
         let Some(OpenItem::Reasoning { item_id, text }) = self.current.as_mut() else {
             unreachable!("reasoning delta requires an open reasoning item");
@@ -425,32 +476,54 @@ impl OutputItemStreamer {
         }
     }
 
-    fn text_delta(&mut self, delta: String) -> ResponseStreamEvent {
-        let Some(OpenItem::Message { item_id, text }) = self.current.as_mut() else {
+    fn text_delta(
+        &mut self,
+        delta: String,
+        rows: &[DecodedPositionLogprobs],
+    ) -> ResponseStreamEvent {
+        let rows: Vec<_> = match self.output_text_logprobs {
+            Some(options) => rows.iter().map(|row| response_logprob(row, options)).collect(),
+            None => Vec::new(),
+        };
+        let Some(OpenItem::Message {
+            item_id,
+            text,
+            logprobs,
+            ..
+        }) = self.current.as_mut()
+        else {
             unreachable!("text delta requires an open message item");
         };
         text.push_str(&delta);
+        logprobs.extend_from_slice(&rows);
         ResponseStreamEvent::OutputTextDelta {
             item_id: item_id.clone(),
             output_index: self.output_index(),
             content_index: 0,
             delta,
-            logprobs: vec![],
+            logprobs: rows,
         }
     }
 
-    fn function_call_delta(&mut self, delta: String) -> ResponseStreamEvent {
-        let Some(OpenItem::FunctionCall {
-            item_id, arguments, ..
-        }) = self.current.as_mut()
-        else {
-            unreachable!("function call delta requires an open function call item");
-        };
-        arguments.push_str(&delta);
-        ResponseStreamEvent::FunctionCallArgumentsDelta {
-            item_id: item_id.clone(),
-            output_index: self.output_index(),
-            delta,
+    /// Append a tool call's argument delta, returning the delta event of a
+    /// function call.
+    fn tool_call_delta(&mut self, delta: String) -> Option<ResponseStreamEvent> {
+        match self.current.as_mut() {
+            Some(OpenItem::FunctionCall {
+                item_id, arguments, ..
+            }) => {
+                arguments.push_str(&delta);
+                Some(ResponseStreamEvent::FunctionCallArgumentsDelta {
+                    item_id: item_id.clone(),
+                    output_index: self.output_index(),
+                    delta,
+                })
+            }
+            Some(OpenItem::ToolSearchCall { arguments, .. }) => {
+                arguments.push_str(&delta);
+                None
+            }
+            _ => unreachable!("tool call delta requires an open tool call item"),
         }
     }
 
@@ -493,32 +566,45 @@ impl OutputItemStreamer {
                     item,
                 )
             }
-            OpenItem::Message { item_id, text } => {
-                let part = ResponseOutputContentPart::OutputText {
+            OpenItem::Message {
+                item_id,
+                text,
+                logprobs,
+                phase,
+            } => {
+                // The done events carry the rows once, on `output_text.done`,
+                // as OpenAI does; the item keeps them.
+                let done_part = ResponseOutputContentPart::OutputText {
                     text: text.clone(),
                     annotations: vec![],
-                    logprobs: None,
+                    logprobs: vec![],
+                };
+                let text_done = ResponseStreamEvent::OutputTextDone {
+                    item_id: item_id.clone(),
+                    output_index,
+                    content_index: 0,
+                    text: text.clone(),
+                    logprobs: logprobs.clone(),
                 };
                 let item = ResponseOutputItem::Message {
                     id: item_id.clone(),
                     role: AssistantRole,
                     status: ResponseItemStatus::Completed,
-                    content: vec![part.clone()],
+                    content: vec![ResponseOutputContentPart::OutputText {
+                        text,
+                        annotations: vec![],
+                        logprobs,
+                    }],
+                    phase,
                 };
                 (
                     vec![
-                        ResponseStreamEvent::OutputTextDone {
-                            item_id: item_id.clone(),
-                            output_index,
-                            content_index: 0,
-                            text,
-                            logprobs: vec![],
-                        },
+                        text_done,
                         ResponseStreamEvent::ContentPartDone {
                             item_id,
                             output_index,
                             content_index: 0,
-                            part: ResponseStreamPart::Output(part),
+                            part: ResponseStreamPart::Output(done_part),
                         },
                     ],
                     item,
@@ -550,6 +636,24 @@ impl OutputItemStreamer {
                     status: Some(ResponseItemStatus::Completed),
                 };
                 (events, item)
+            }
+            OpenItem::ToolSearchCall {
+                item_id,
+                call_id,
+                arguments,
+            } => {
+                let (call_id, arguments) = match final_call {
+                    Some(call) => (call.id.clone(), call.arguments.as_str()),
+                    None => (call_id, arguments.as_str()),
+                };
+                let item = ResponseOutputItem::ToolSearchCall {
+                    id: item_id,
+                    arguments: tool_search_arguments(arguments),
+                    call_id,
+                    execution: ToolSearchExecution::Client,
+                    status: ResponseItemStatus::Completed,
+                };
+                (vec![], item)
             }
         };
         self.completed_items.push(item);
@@ -588,10 +692,46 @@ impl OutputItemStreamer {
     }
 }
 
+/// The arguments of a tool search call item: the call's JSON, or its text
+/// when it is not JSON, and an empty object when there are none, as Python
+/// reports them.
+fn tool_search_arguments(arguments: &str) -> Value {
+    if arguments.is_empty() {
+        return Value::Object(Map::new());
+    }
+    serde_json::from_str(arguments).unwrap_or_else(|_| Value::String(arguments.to_string()))
+}
+
+/// Format one sampled row as an `output_text` logprob with up to
+/// `top_logprobs` ranked candidates, labeled as `options` asks.
+///
+/// The row holds the sampled token, then the engine's candidates in rank
+/// order, so the sampled token is listed as a candidate only if it ranks.
+fn response_logprob(row: &DecodedPositionLogprobs, options: OutputTextLogprobs) -> ResponseLogprob {
+    let (sampled, candidates) =
+        row.entries.split_first().expect("a logprob row holds its sampled token first");
+    let token =
+        |entry: &DecodedTokenLogprob| format_token(entry, options.return_tokens_as_token_ids);
+    ResponseLogprob {
+        token: token(sampled),
+        bytes: sampled.bytes.clone(),
+        logprob: clamp_logprob(sampled.logprob),
+        top_logprobs: candidates
+            .iter()
+            .take(options.top_logprobs)
+            .map(|candidate| ResponseTopLogprob {
+                token: token(candidate),
+                bytes: candidate.bytes.clone(),
+                logprob: clamp_logprob(candidate.logprob),
+            })
+            .collect(),
+    }
+}
+
 /// Extract the text of one text/reasoning block.
 fn block_text(block: &AssistantContentBlock) -> Option<&str> {
     match block {
-        AssistantContentBlock::Reasoning { text } | AssistantContentBlock::Text { text } => {
+        AssistantContentBlock::Reasoning { text } | AssistantContentBlock::Text { text, .. } => {
             Some(text)
         }
         AssistantContentBlock::ToolCall(_) => None,
@@ -603,10 +743,11 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::routes::openai::responses::types::ResponsesTool;
 
     #[test]
     fn empty_function_call_emits_arguments_done() {
-        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+        let mut streamer = OutputItemStreamer::new(true, None, ResponsesToolNames::default());
         streamer.on_event(&ChatEvent::ToolCallStart {
             index: 0,
             id: "call_1".to_string(),
@@ -640,7 +781,8 @@ mod tests {
             index,
             kind,
             delta: delta.to_string(),
-            token_count: None,
+            token_count: 0,
+            logprobs: Vec::new(),
         };
         let reasoning_then_open_text = vec![
             text_delta(0, AssistantBlockKind::Reasoning, "think"),
@@ -650,7 +792,7 @@ mod tests {
                     text: "think".to_string(),
                 },
             },
-            text_delta(1, AssistantBlockKind::Text, "hel"),
+            text_delta(1, AssistantBlockKind::Text { phase: None }, "hel"),
         ];
         // The chat layer closes open blocks before its terminal event.
         let mut reasoning_then_closed_text = reasoning_then_open_text.clone();
@@ -658,6 +800,7 @@ mod tests {
             index: 1,
             block: AssistantContentBlock::Text {
                 text: "hel".to_string(),
+                phase: None,
             },
         });
         let cases = [
@@ -681,7 +824,7 @@ mod tests {
 
         let mut lines = Vec::new();
         for (name, events, finish_reason) in cases {
-            let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+            let mut streamer = OutputItemStreamer::new(true, None, ResponsesToolNames::default());
             let mut stream_events = Vec::new();
             for event in events {
                 stream_events.extend(streamer.on_event(event));
@@ -709,7 +852,7 @@ mod tests {
 
     #[test]
     fn empty_reasoning_block_is_not_an_output_item() {
-        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+        let mut streamer = OutputItemStreamer::new(true, None, ResponsesToolNames::default());
         for event in [
             ChatEvent::BlockStart {
                 index: 0,
@@ -723,18 +866,20 @@ mod tests {
             },
             ChatEvent::BlockStart {
                 index: 1,
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
             },
             ChatEvent::BlockDelta {
                 index: 1,
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
                 delta: "hi".to_string(),
-                token_count: None,
+                token_count: 0,
+                logprobs: Vec::new(),
             },
             ChatEvent::BlockEnd {
                 index: 1,
                 block: AssistantContentBlock::Text {
                     text: "hi".to_string(),
+                    phase: None,
                 },
             },
         ] {
@@ -745,6 +890,128 @@ mod tests {
         assert!(
             matches!(&items[..], [ResponseOutputItem::Message { .. }]),
             "{items:?}"
+        );
+    }
+
+    /// Stream the tool calls `(name, argument chunks)` with tool search, a
+    /// namespace with a `tool_search` function, and `finish_reason`, returning
+    /// the events as JSON.
+    fn tool_call_events(calls: &[(&str, &[&str])], finish_reason: FinishReason) -> Vec<Value> {
+        let tools = serde_json::from_value::<Vec<ResponsesTool>>(serde_json::json!([
+            {"type": "tool_search", "execution": "client"},
+            {
+                "type": "namespace",
+                "name": "catalog",
+                "description": "Catalog",
+                "tools": [{"type": "function", "name": "tool_search"}]
+            }
+        ]))
+        .unwrap();
+        let (_, tool_names) = ResponsesToolNames::convert(&tools);
+        let mut streamer = OutputItemStreamer::new(true, None, tool_names);
+        let mut events = Vec::new();
+        for (index, (name, chunks)) in calls.iter().enumerate() {
+            let id = format!("call_{index}");
+            events.extend(streamer.on_event(&ChatEvent::ToolCallStart {
+                index,
+                id: id.clone(),
+                name: name.to_string(),
+            }));
+            for chunk in *chunks {
+                events.extend(streamer.on_event(&ChatEvent::ToolCallArgumentsDelta {
+                    index,
+                    delta: chunk.to_string(),
+                }));
+            }
+            events.extend(streamer.on_event(&ChatEvent::ToolCallEnd {
+                index,
+                call: AssistantToolCall {
+                    id,
+                    name: name.to_string(),
+                    arguments: chunks.concat(),
+                },
+            }));
+        }
+        events.extend(streamer.on_stream_end(Some(&finish_reason)));
+        events
+            .iter()
+            .map(|event| serde_json::to_value(SequencedEvent::new(event, 0)).unwrap())
+            .collect()
+    }
+
+    /// A call of the `tool_search` function is a `tool_search_call` item,
+    /// added and done with no argument events, which the API does not define
+    /// for it; a call cut by the token limit is incomplete.
+    #[test]
+    fn tool_search_calls_stream_as_added_and_done_items() {
+        let mut events = tool_call_events(
+            &[("tool_search", &["{\"qu", "ery\": \"jira\"}"])],
+            FinishReason::stop_eos(),
+        );
+        let id = events[0]["item"]["id"].as_str().unwrap().to_string();
+        assert!(id.starts_with("tsc_"), "{id}");
+        for event in &mut events {
+            event["item"]["id"] = Value::from("<id>");
+        }
+        expect_test::expect![[r#"
+            [
+              {
+                "type": "response.output_item.added",
+                "sequence_number": 0,
+                "output_index": 0,
+                "item": {
+                  "type": "tool_search_call",
+                  "id": "<id>",
+                  "arguments": {},
+                  "call_id": "call_0",
+                  "execution": "client",
+                  "status": "in_progress"
+                }
+              },
+              {
+                "type": "response.output_item.done",
+                "sequence_number": 0,
+                "output_index": 0,
+                "item": {
+                  "type": "tool_search_call",
+                  "id": "<id>",
+                  "arguments": {
+                    "query": "jira"
+                  },
+                  "call_id": "call_0",
+                  "execution": "client",
+                  "status": "completed"
+                }
+              }
+            ]"#]]
+        .assert_eq(&serde_json::to_string_pretty(&events).unwrap());
+
+        let events = tool_call_events(&[("tool_search", &["not json"])], FinishReason::Length);
+        assert_eq!(events[1]["item"]["status"], "incomplete");
+        assert_eq!(events[1]["item"]["arguments"], "not json");
+    }
+
+    /// A namespace function named `tool_search` stays a function call.
+    #[test]
+    fn namespace_function_named_tool_search_stays_a_function_call() {
+        let events = tool_call_events(
+            &[("catalog__tool_search", &["{}"]), ("tool_search", &["{}"])],
+            FinishReason::stop_eos(),
+        );
+        let done = events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.done")
+            .map(|event| {
+                let item = &event["item"];
+                format!("{} {} {}", item["type"], item["namespace"], item["name"])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            done,
+            [
+                r#""function_call" "catalog" "tool_search""#,
+                r#""tool_search_call" null null"#,
+            ]
         );
     }
 }

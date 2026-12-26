@@ -10,7 +10,10 @@ to fail.
 import json
 import math
 import os
+import random
+import socket
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
@@ -20,7 +23,7 @@ import pytest
 import torch
 
 import vllm.envs as envs
-from tests.models.utils import check_logprobs_close
+from tests.models.utils import TokensTextLogprobs, check_logprobs_close
 from tests.utils import (
     RemoteOpenAIServer,
     create_new_process_for_each_test,
@@ -29,11 +32,12 @@ from tests.utils import (
     multi_gpu_test,
 )
 from vllm import SamplingParams, TextPrompt, TokensPrompt
-from vllm.config import KVTransferConfig
+from vllm.config import ECTransferConfig, KVTransferConfig
 from vllm.config.model import RunnerOption
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer_dcp_a2a_lse_reduce
 from vllm.v1.metrics.reader import Counter, Gauge
 from vllm.v1.simple_kv_offload.metrics import MetricName
 
@@ -108,6 +112,7 @@ class ParallelSetup(NamedTuple):
 class CPTestOptions(NamedTuple):
     multi_node_only: bool
     attn_backend: str | None = None
+    dcp_comm_backend: str | None = None
 
 
 @dataclass(slots=True)
@@ -127,6 +132,7 @@ class CPTestSettings:
         multi_node_only: bool = False,
         runner: RunnerOption = "auto",
         attn_backend: str | None = None,
+        dcp_comm_backend: str | None = None,
     ):
         parallel_setups = []
         if dcp_multipliers is None:
@@ -154,6 +160,7 @@ class CPTestSettings:
             test_options=CPTestOptions(
                 multi_node_only=multi_node_only,
                 attn_backend=attn_backend,
+                dcp_comm_backend=dcp_comm_backend,
             ),
         )
 
@@ -196,6 +203,11 @@ else:
                 cp_kv_cache_interleave_size=64,
                 attn_backend="FLASHMLA",
             ),
+            CPTestSettings.detailed(
+                dcp_multipliers=[1],
+                attn_backend="FLASHMLA",
+                dcp_comm_backend="flashinfer_a2a_fused",
+            ),
         ],
         "Qwen/Qwen2.5-1.5B-Instruct": [
             CPTestSettings.detailed(
@@ -234,7 +246,7 @@ def _test_cp_gsm8k(
         chunked_prefill,
     ) = parallel_setup
 
-    multi_node_only, attn_backend = test_options
+    multi_node_only, attn_backend, dcp_comm_backend = test_options
 
     model_info = HF_EXAMPLE_MODELS.find_hf_info(model_id)
     model_info.check_transformers_version(on_fail="skip")
@@ -254,6 +266,11 @@ def _test_cp_gsm8k(
         )
     if multi_node_only and not VLLM_MULTI_NODE:
         pytest.skip("Not in multi-node setting")
+    if (
+        dcp_comm_backend == "flashinfer_a2a_fused"
+        and not has_flashinfer_dcp_a2a_lse_reduce()
+    ):
+        pytest.skip("Needs FlashInfer >= 0.7.6.")
 
     server_args = [
         # use half precision for speed and memory savings in CI environment
@@ -296,6 +313,8 @@ def _test_cp_gsm8k(
 
     if attn_backend:
         server_args.append(f"--attention-backend={attn_backend}")
+    if dcp_comm_backend:
+        server_args.append(f"--dcp-comm-backend={dcp_comm_backend}")
 
     with RemoteOpenAIServer(
         model_id,
@@ -375,6 +394,59 @@ def test_cp_generation(
     )
 
 
+def _mooncake_control_port() -> int:
+    # Keep both ports out of the range used by Mooncake's bind(0) event sockets.
+    with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+        ephemeral_start = int(f.read().split()[0])
+    ports = range(1024, ephemeral_start - 1)
+    for port in random.sample(ports, min(100, len(ports))):
+        with socket.socket() as first, socket.socket() as second:
+            try:
+                first.bind(("127.0.0.1", port))
+                second.bind(("127.0.0.1", port + 1))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("Could not find two consecutive Mooncake control ports")
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Mooncake PCP requires CUDA")
+@multi_gpu_test(num_gpus=2)
+def test_mooncake_consumer_starts_with_two_pcp_shards(vllm_runner, monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.control import ControlClient
+
+    monkeypatch.setenv("MC_FORCE_TCP", "1")
+    port = _mooncake_control_port()
+    config = ECTransferConfig(
+        ec_connector="ECMooncakeConnector",
+        ec_role="ec_consumer",
+        ec_ip="127.0.0.1",
+        ec_port=port,
+        ec_buffer_device="cpu",
+        ec_buffer_size=1 << 20,
+        ec_connector_extra_config={"mooncake_protocol": "tcp"},
+    )
+    with (
+        vllm_runner(
+            "vllm/tiny-random-DeepseekV2ForCausalLM",
+            revision="c0146ef3550ef77c6520211184cf41184b92346a",
+            prefill_context_parallel_size=2,
+            distributed_executor_backend="mp",
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            max_num_seqs=1,
+            enable_prefix_caching=False,
+            ec_transfer_config=config,
+        ),
+        closing(ControlClient(2000)) as client,
+    ):
+        addresses = [f"tcp://127.0.0.1:{port + rank}" for rank in range(2)]
+        for addr in addresses:
+            assert client.discover_shards(addr) == addresses
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Kimi multimodal PCP requires CUDA"
 )
@@ -390,13 +462,12 @@ def test_cp_generation(
     ],
 )
 @multi_gpu_test(num_gpus=2)
-def test_kimi_image_pcp_matches_unpartitioned(
-    vllm_runner, image_assets, monkeypatch, architecture
-):
-    """Compare generation when an image spans multiple prefill chunks."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, architecture):
+    """Check chunked image prefill across PCP sizes and prefix reuse for Kimi-VL."""
     model = HF_EXAMPLE_MODELS.get_hf_info(architecture).default
-    image = image_assets[0].pil_image.resize((560, 560))
+    use_apc = architecture == "KimiVLForConditionalGeneration"
+    # With Kimi-VL, 500 image tokens and shared text span the 512-token boundary.
+    image = image_assets[0].pil_image.resize((560, 700) if use_apc else (560, 560))
     mm_data: MultiModalDataDict
     model_kwargs = {}
     if architecture == "KimiK25ForConditionalGeneration":
@@ -413,18 +484,25 @@ def test_kimi_image_pcp_matches_unpartitioned(
         media_start = "<|media_start|>"
         mm_data = {"image": image}
 
-    prompt = TextPrompt(
-        prompt=(
-            "<|im_user|>user<|im_middle|>"
-            f"{media_start}image<|media_content|><|media_pad|><|media_end|>"
-            "What text is on the sign?"
-            "<|im_end|><|im_assistant|>assistant<|im_middle|>"
-        ),
-        multi_modal_data=mm_data,
+    prefix = (
+        "<|im_user|>user<|im_middle|>"
+        f"{media_start}image<|media_content|><|media_pad|><|media_end|>"
     )
-    sampling = SamplingParams(temperature=0, max_tokens=8, logprobs=5)
+    if use_apc:
+        prefix += "Look closely at the sign in the image. "
+
+    def make_prompt(question: str) -> TextPrompt:
+        return TextPrompt(
+            prompt=f"{prefix}{question}<|im_end|><|im_assistant|>assistant<|im_middle|>",
+            multi_modal_data=mm_data,
+        )
+
+    prompt = make_prompt("What text is on the sign?")
+    sampling = SamplingParams(
+        temperature=0, max_tokens=8, logprobs=5, ignore_eos=use_apc
+    )
     max_num_batched_tokens = 128
-    results = []
+    results: list[list[TokensTextLogprobs]] = []
     for pcp_size in (1, 2):
         with vllm_runner(
             model,
@@ -434,11 +512,17 @@ def test_kimi_image_pcp_matches_unpartitioned(
             distributed_executor_backend="mp",
             enforce_eager=True,
             enable_chunked_prefill=True,
-            enable_prefix_caching=False,
+            enable_prefix_caching=use_apc,
             max_num_batched_tokens=max_num_batched_tokens,
             max_num_seqs=1,
             **model_kwargs,
         ) as runner:
+            warmup = None
+            if use_apc:
+                warmup = runner.llm.generate(
+                    make_prompt("Which colors are visible?"),
+                    SamplingParams(temperature=0, max_tokens=1),
+                )[0]
             output = runner.llm.generate(prompt, sampling)[0]
             media_token_id = runner.llm.get_tokenizer().convert_tokens_to_ids(
                 "<|media_pad|>"
@@ -450,13 +534,45 @@ def test_kimi_image_pcp_matches_unpartitioned(
             )
             completion = output.outputs[0]
             assert completion.token_ids
-            results.append(
-                (list(completion.token_ids), completion.text, completion.logprobs)
+            result: TokensTextLogprobs = (
+                list(completion.token_ids),
+                completion.text,
+                completion.logprobs,
             )
+            pcp_results = [result]
+            results.append(pcp_results)
+            if warmup is None:
+                continue
+
+            assert warmup.prompt_token_ids is not None
+            cached = output.num_cached_tokens
+            assert cached is not None and 0 < cached < len(output.prompt_token_ids)
+            assert output.prompt_token_ids[:cached] == warmup.prompt_token_ids[:cached]
+            assert media_token_id not in output.prompt_token_ids[cached:]
+
+            assert runner.llm.reset_prefix_cache()
+            cold = runner.llm.generate(prompt, sampling)[0]
+            assert cold.num_cached_tokens == 0
+            assert cold.prompt_token_ids == output.prompt_token_ids
+            uncached = cold.outputs[0]
+            assert len(completion.token_ids) == sampling.max_tokens
+            assert len(uncached.token_ids) == sampling.max_tokens
+            cold_result: TokensTextLogprobs = (
+                list(uncached.token_ids),
+                uncached.text,
+                uncached.logprobs,
+            )
+            check_logprobs_close(
+                outputs_0_lst=[cold_result],
+                outputs_1_lst=[result],
+                name_0=f"PCP{pcp_size} cold",
+                name_1=f"PCP{pcp_size} warm",
+            )
+            pcp_results.append(cold_result)
 
     check_logprobs_close(
-        outputs_0_lst=[results[0]],
-        outputs_1_lst=[results[1]],
+        outputs_0_lst=results[0],
+        outputs_1_lst=results[1],
         name_0="PCP1",
         name_1="PCP2",
     )
@@ -551,7 +667,14 @@ def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.nd
     max_tokens = 4
     prompt_tokens = 1000
     model_info = HF_EXAMPLE_MODELS.find_hf_info(ROUTED_EXPERTS_MODEL)
-    params = SamplingParams(temperature=0, max_tokens=max_tokens, ignore_eos=True)
+    decode_token = 1000
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=max_tokens,
+        ignore_eos=True,
+        # Compare routing for identical decode inputs across TP and DCP.
+        allowed_token_ids=[decode_token],
+    )
     rng = np.random.default_rng(0)
     prompt = _random_prompt(rng, prompt_tokens)
     with vllm_runner(
@@ -580,6 +703,7 @@ def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.nd
             outputs = llm.generate(prompts, params, use_tqdm=False)
             routed = []
             for output in outputs:
+                assert list(output.outputs[0].token_ids) == [decode_token] * max_tokens
                 rows = output.outputs[0].routed_experts
                 assert rows is not None
                 assert rows.dtype == np.uint8
@@ -760,3 +884,97 @@ def test_flash_attention_dcp_sinks(
             )
         )
     torch.testing.assert_close(outputs[0], outputs[1], atol=0.02, rtol=0)
+
+
+def _set_flashinfer_test_scales(model: torch.nn.Module) -> None:
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8StaticTensorSym,
+        kNvfp4Dynamic,
+    )
+    from vllm.v1.attention.backends.flashinfer import FlashInferImpl
+
+    layers = [layer for layer in model.modules() if isinstance(layer, Attention)]
+    assert layers
+    for layer in layers:
+        # A unit scale cannot detect a decode kernel using the BF16 prefill scale.
+        layer._q_scale.fill_(0.25)
+        layer._q_scale_float = 0.25
+        assert isinstance(layer.impl, FlashInferImpl)
+        if layer.impl.dcp_world_size > 1:
+            for quant_key in (kFp8StaticTensorSym, kNvfp4Dynamic):
+                assert not layer.impl.fused_output_quant_supported(quant_key)
+
+
+def _check_sm100_query_prequantization(model: torch.nn.Module) -> None:
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.flashinfer import FlashInferImpl
+
+    for layer in model.modules():
+        if isinstance(layer, Attention):
+            assert isinstance(layer.impl, FlashInferImpl)
+            assert layer.query_quant is not None
+            assert layer.impl.requires_unquantized_query
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="FlashInfer requires CUDA")
+@pytest.mark.usefixtures("enable_pickle")
+@create_new_process_for_each_test()
+def test_flashinfer_dcp_fp8_kv_cache(vllm_runner, num_gpus_available):
+    """DCP with FP8 KV must generate correctly across prefill chunks."""
+    if num_gpus_available < 2:
+        pytest.skip("DCP requires two GPUs")
+
+    prompts = [
+        "def add(a, b):\n    return a + b\n\n" * 16 + "def subtract(a, b):\n    ",
+        "def fibonacci(n):\n    ",
+    ]
+    outputs = {}
+    for name, dcp_size, use_trtllm_attention in (
+        ("tp", 1, None),
+        ("dcp", 2, None),
+        ("dcp_native", 2, False),
+    ):
+        with vllm_runner(
+            "bigcode/tiny_starcoder_py",
+            dtype="bfloat16",
+            tensor_parallel_size=2,
+            decode_context_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
+            kv_cache_dtype="fp8",
+            attention_config={
+                "backend": "FLASHINFER",
+                "use_trtllm_attention": use_trtllm_attention,
+                "disable_flashinfer_q_quantization": dcp_size == 1,
+            },
+            max_model_len=512,
+            max_num_seqs=2,
+            max_num_batched_tokens=64,
+            kv_cache_memory_bytes=128 * 1024 * 1024,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            enforce_eager=True,
+            disable_custom_all_reduce=True,
+        ) as model:
+            model.apply_model(_set_flashinfer_test_scales)
+            result = model.generate_greedy_logprobs(
+                prompts, max_tokens=8, num_logprobs=5
+            )
+            for token_ids, _, logprobs in result:
+                assert token_ids
+                assert all(
+                    math.isfinite(logprob.logprob)
+                    for token_logprobs in logprobs
+                    for logprob in token_logprobs.values()
+                )
+            if name == "dcp" and current_platform.is_device_capability_family(100):
+                model.apply_model(_check_sm100_query_prequantization)
+            outputs[name] = result
+
+    for name in ("dcp", "dcp_native"):
+        check_logprobs_close(
+            outputs_0_lst=outputs["tp"],
+            outputs_1_lst=outputs[name],
+            name_0="tp",
+            name_1=name,
+        )

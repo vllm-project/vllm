@@ -186,6 +186,50 @@ def _two_image_config() -> VllmConfig:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_parallel_tool_result_images_follow_call_order(use_async):
+    calls = [
+        {"type": "function", "id": name, "function": {"name": name, "arguments": "{}"}}
+        for name in ("first", "second")
+    ]
+    results = [
+        {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": encode_image_url(image)},
+                    "uuid": call["id"],
+                }
+            ],
+        }
+        for call, image in zip(calls, _CHAT_IMAGES)
+    ]
+    messages = [
+        {"role": "user", "content": "Look up both images."},
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        *reversed(results),
+    ]
+    renderer = renderer_from_config(_two_image_config())
+    try:
+        if use_async:
+            conversation, prompt = await renderer.render_messages_async(
+                messages, ChatParams()
+            )
+        else:
+            conversation, prompt = renderer.render_messages(messages, ChatParams())
+    finally:
+        renderer.shutdown()
+
+    assert [m["tool_call_id"] for m in conversation[-2:]] == ["first", "second"]
+    assert prompt["multi_modal_uuids"]["image"] == ["first", "second"]
+    assert [image.size for image in prompt["multi_modal_data"]["image"]] == [
+        image.size for image in _CHAT_IMAGES
+    ]
+
+
 def _render_chat(messages: list[dict]) -> tuple[dict, int]:
     """Render HF-processor-style messages as a chat request with image URLs."""
     config = _two_image_config()

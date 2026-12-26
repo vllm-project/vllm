@@ -404,10 +404,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -582,7 +583,7 @@ steps:
   - "pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k 'inductor_partition and not +rms_norm and +quant_fp8 and DeepSeek-V3'"
 
 - label: ":amd: (MI300) PyTorch Compilation Passes" # TBD
-  timeout_in_minutes: 80
+  timeout_in_minutes: 45
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi300]
   dind: false
   agent_pool: mi300_1
@@ -729,11 +730,11 @@ steps:
   - vllm/v1/worker/
   - tests/compile/fullgraph/test_basic_correctness.py
   - tests/compile/test_wrapper.py
-  - tests/entrypoints/llm/test_collective_rpc.py
+  - tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   - vllm/platforms/rocm.py
   optional: true
   commands:
-  - pytest -v -s tests/entrypoints/llm/test_collective_rpc.py
+  - pytest -v -s tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   - pytest -v -s tests/compile/test_wrapper.py
 
 #-----------------------------------------------------------  mi300 · cuda  ------------------------------------------------------------#
@@ -1009,16 +1010,18 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/entrypoints
-  - tests/entrypoints/unit_tests
-  - tests/entrypoints/rl/weight_transfer
-  - tests/entrypoints/launchers
-  - tests/entrypoints/common
+  - tests/entrypoints/unit_tests/misc
+  - tests/entrypoints/unit_tests/rl/weight_transfer
+  - tests/entrypoints/unit_tests/launchers
+  - tests/entrypoints/e2e/launchers
+  - tests/entrypoints/unit_tests/common
   - vllm/platforms/rocm.py
   commands:
-  - pytest -v -s tests/entrypoints/unit_tests
-  - pytest -v -s tests/entrypoints/rl/weight_transfer
-  - pytest -v -s tests/entrypoints/launchers
-  - pytest -v -s tests/entrypoints/common
+  - export VLLM_USE_RUST_FRONTEND=0
+  - pytest -v -s tests/entrypoints/unit_tests/misc
+  - pytest -v -s tests/entrypoints/unit_tests/rl/weight_transfer
+  - pytest -v -s tests/entrypoints/unit_tests/launchers tests/entrypoints/e2e/launchers
+  - pytest -v -s tests/entrypoints/unit_tests/common
 
 - label: ":amd: (MI300 DPX) Entrypoints Integration (Responses API)" # TBD
   timeout_in_minutes: 50
@@ -1030,9 +1033,11 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/openai/responses
+  - tests/entrypoints/unit_tests/openai/responses
+  - tests/entrypoints/e2e/openai/responses
   commands:
-  - pytest -v -s tests/entrypoints/openai/responses
+  - export VLLM_USE_RUST_FRONTEND=0
+  - pytest -v -s tests/entrypoints/unit_tests/openai/responses tests/entrypoints/e2e/openai/responses
 
 - label: ":amd: (MI300 DPX) Entrypoints Integration (Multimodal)"
   timeout_in_minutes: 55
@@ -1044,10 +1049,12 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/multimodal
+  - tests/entrypoints/unit_tests/multimodal
+  - tests/entrypoints/e2e/multimodal
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/multimodal
+  - pytest -v -s tests/entrypoints/unit_tests/multimodal tests/entrypoints/e2e/multimodal
 
 - label: ":amd: (MI300) Scale-out EC Connector E2E"
   timeout_in_minutes: 60
@@ -1060,11 +1067,11 @@ steps:
   source_file_dependencies:
   - vllm/distributed/ec_transfer/
   - vllm/entrypoints/scale_out/
-  - tests/entrypoints/scale_out/ec_integration/
+  - tests/entrypoints/e2e/scale_out/ec_integration/
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - bash tests/entrypoints/scale_out/ec_integration/run_scale_out_ec_e2e_test.sh
+  - bash tests/entrypoints/e2e/scale_out/ec_integration/run_scale_out_ec_e2e_test.sh
 
 #-----------------------------------------------------------  mi300 · evals  -----------------------------------------------------------#
 
@@ -1531,6 +1538,20 @@ steps:
   commands:
   - pytest -v -s tests/kernels/mamba
 
+- label: ":amd: (MI300) FLA CDNA3 GDN Prefill Configs"
+  timeout_in_minutes: 20
+  mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi300]
+  dind: false
+  agent_pool: mi300_1
+  optional: true
+  working_dir: "/vllm-workspace/tests"
+  source_file_dependencies:
+  - vllm/third_party/flash_linear_attention/
+  - vllm/platforms/rocm.py
+  - tests/kernels/fla/test_gdn_cdna3_configs.py
+  commands:
+  - pytest -v -s kernels/fla/test_gdn_cdna3_configs.py
+
 - label: ":amd: (MI300) DeepEP FP8 MoE Kernels" # TBD
   timeout_in_minutes: 55
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi300]
@@ -1593,8 +1614,10 @@ steps:
   - vllm/model_executor
   - vllm/models/deepseek_v32
   - vllm/preload/
+  - vllm/models/nemotron_h
+  - vllm/models/ergo/amd/
   - tests/model_executor
-  - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
+  - tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
   - vllm/model_executor/warmup
@@ -1605,7 +1628,7 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTHONFAULTHANDLER=1
   - pytest -v -s tests/model_executor -m '(not slow_test) and (not distributed)' --timeout=900 --timeout-method=thread -o faulthandler_timeout=600
-  - pytest -v -s tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
+  - pytest -v -s tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
 
 #------------------------------------------------------  mi300 · models / basic  -------------------------------------------------------#
 
@@ -1886,29 +1909,27 @@ steps:
   - vllm/benchmarks/
   - vllm/entrypoints/openai/
   - vllm/entrypoints/serve/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - tests/utils.py
   - tests/benchmarks/test_serve_cli.py
-  - tests/entrypoints/openai/chat_completion/test_chat_completion.py
-  - tests/entrypoints/openai/chat_completion/test_chat_logit_bias_validation.py
-  - tests/entrypoints/launchers/test_shutdown.py
-  - tests/entrypoints/openai/test_return_token_ids.py
-  - tests/entrypoints/serve/instrumentator/test_uds.py
+  - tests/entrypoints/e2e/openai/chat_completion/test_chat_completion.py
+  - tests/entrypoints/e2e/openai/chat_completion/test_chat_logit_bias_validation.py
+  - tests/entrypoints/e2e/launchers/test_shutdown.py
+  - tests/entrypoints/e2e/openai/test_return_token_ids.py
+  - tests/entrypoints/e2e/serve/instrumentator/test_uds.py
   - tests/v1/sample/test_logprobs_e2e.py
   - vllm/platforms/rocm.py
-  - tests/entrypoints/openai/chat_completion/test_include_reasoning.py
-  - tests/entrypoints/openai/chat_completion/test_serving_chat.py
+  - tests/entrypoints/e2e/openai/chat_completion/test_include_reasoning.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/benchmarks/test_serve_cli.py -k "not insecure and not (test_bench_serve and not test_bench_serve_chat)"
-  - pytest -v -s tests/entrypoints/openai/chat_completion/test_chat_completion.py -k "not test_invalid_json_schema and not test_invalid_regex and not test_kv_transfer_prompt_token_ids_round_trip and not test_kv_transfer_prompt_token_ids_streaming"
-  - pytest -v -s tests/entrypoints/openai/chat_completion/test_include_reasoning.py
-  - pytest -v -s tests/entrypoints/openai/chat_completion/test_chat_logit_bias_validation.py -k "not multiple"
-  - pytest -v -s tests/entrypoints/openai/chat_completion/test_serving_chat.py -k "test_chat_per_request_metrics_follow_server_flag or test_streaming_reasoning_usage_counts_across_deltas or test_completion_tokens_details"
-  - pytest -v -s tests/entrypoints/launchers/test_shutdown.py -k "not engine_failure and not test_abort_timeout_exits_quickly"
-  - pytest -v -s tests/entrypoints/openai/test_return_token_ids.py -k "not test_comparison"
-  - pytest -v -s tests/entrypoints/serve/instrumentator/test_uds.py
+  - pytest -v -s tests/entrypoints/e2e/openai/chat_completion/test_chat_completion.py -k "not test_invalid_json_schema and not test_invalid_regex and not test_kv_transfer_prompt_token_ids_round_trip and not test_kv_transfer_prompt_token_ids_streaming"
+  - pytest -v -s tests/entrypoints/e2e/openai/chat_completion/test_include_reasoning.py
+  - pytest -v -s tests/entrypoints/e2e/openai/chat_completion/test_chat_logit_bias_validation.py -k "not multiple"
+  - pytest -v -s tests/entrypoints/e2e/launchers/test_shutdown.py -k "not engine_failure and not test_abort_timeout_exits_quickly"
+  - pytest -v -s tests/entrypoints/e2e/openai/test_return_token_ids.py -k "not test_comparison"
+  - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/test_uds.py
   - pytest -v -s tests/v1/sample/test_logprobs_e2e.py -k "test_prompt_logprobs_e2e_server"
 
 - label: ":amd: (MI300 DPX) Rust Frontend Serve/Admin Coverage"
@@ -1924,20 +1945,20 @@ steps:
   - vllm/entrypoints/serve/
   - vllm/v1/engine/
   - tests/utils.py
-  - tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
-  - tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py
-  - tests/entrypoints/serve/instrumentator/test_basic.py
-  - tests/entrypoints/serve/instrumentator/test_metrics.py
-  - tests/entrypoints/serve/tokenize/test_tokenization.py
+  - tests/entrypoints/e2e/serve/dev/rpc/test_collective_rpc.py
+  - tests/entrypoints/e2e/scale_out/token_in_token_out/test_serving_tokens.py
+  - tests/entrypoints/e2e/serve/instrumentator/test_basic.py
+  - tests/entrypoints/e2e/serve/instrumentator/test_metrics.py
+  - tests/entrypoints/e2e/serve/tokenize/test_tokenization.py
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
-  - pytest -v -s tests/entrypoints/serve/instrumentator/test_basic.py -k "not server_load"
-  - pytest -v -s tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py -k "not stream and not lora and not test_generate_logprobs and not stop_string_workflow"
-  - pytest -v -s tests/entrypoints/serve/instrumentator/test_metrics.py -k "text and not show and not run_batch and not test_metrics_counts and not test_metrics_exist"
-  - pytest -v -s tests/entrypoints/serve/tokenize/test_tokenization.py -k "not tokenizer_info"
+  - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/e2e/serve/dev/rpc/test_collective_rpc.py
+  - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/test_basic.py -k "not server_load"
+  - pytest -v -s tests/entrypoints/e2e/scale_out/token_in_token_out/test_serving_tokens.py -k "not stream and not lora and not test_generate_logprobs and not stop_string_workflow"
+  - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/test_metrics.py -k "text and not show and not test_metrics_counts and not test_metrics_exist"
+  - pytest -v -s tests/entrypoints/e2e/serve/tokenize/test_tokenization.py -k "not tokenizer_info"
 
 - label: ":amd: (MI300 DPX) Rust Frontend Core Correctness" # TBD
   timeout_in_minutes: 25
@@ -1950,12 +1971,12 @@ steps:
   - rust/
   - vllm/entrypoints/openai/
   - tests/utils.py
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
+  - pytest -s tests/entrypoints/e2e/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
 
 - label: ":amd: (MI300 DPX) Rust Frontend Tool Use" # TBD
   timeout_in_minutes: 30
@@ -1969,15 +1990,15 @@ steps:
   - vllm/entrypoints/openai/
   - vllm/tool_parsers/
   - tests/utils.py
-  - tests/tool_use/
+  - tests/entrypoints/e2e/tool_use/
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    tests/tool_use
-    --ignore=tests/tool_use/mistral
+    tests/entrypoints/e2e/tool_use
+    --ignore=tests/entrypoints/e2e/tool_use/mistral
     --models llama3.2 -k "not test_response_format_with_tool_choice_required and not test_parallel_tool_calls_false and not test_tool_call_and_choice"
 
 #-------------------------------------------------------  mi300 · quantization  --------------------------------------------------------#
@@ -2036,7 +2057,7 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/model_executor/layers
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/entrypoints/generate/beam_search/
   - tests/samplers
   - tests/conftest.py
@@ -2798,6 +2819,7 @@ steps:
   - tests/compile/correctness_e2e/test_attn_quant.py
   - vllm/model_executor/kernels/linear/
   - vllm/model_executor/models/llama.py
+  - vllm/models/muse_glimmer/
   commands:
   - amd-smi
   - >-
@@ -2806,6 +2828,7 @@ steps:
     tests/compile/passes/test_silu_mul_quant_fusion.py
     tests/compile/passes/test_silu_mul_quant_manual_fusion.py
   - pytest -v -s tests/compile/correctness_e2e/test_attn_quant.py
+  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/compile/passes/test_muse_glimmer_sandwich_norm_fusion.py
 
 - label: ":amd: (MI355 DPX) Fusion E2E FP8 Config Sweep"
   timeout_in_minutes: 45
@@ -2861,6 +2884,8 @@ steps:
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/distributed/test_sharded_rdt_producer.py
   - tests/distributed/test_sharded_rdt_trainer.py
+  - tests/distributed/test_sharded_nixl_engine.py
+  - tests/distributed/test_sharded_nixl_trainer.py
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -2868,6 +2893,8 @@ steps:
   - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
   - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
   - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_engine.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_trainer.py
 
 - label: ":amd: (MI355) GEMM-RS-AR"
   timeout_in_minutes: 20
@@ -2937,7 +2964,7 @@ steps:
   - vllm/v1/engine/
   - vllm/v1/worker/
   - tests/v1/distributed
-  - tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+  - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - vllm/platforms/rocm.py
   - tests/v1/e2e/general/test_sharded_sampling.py
   - tests/v1/e2e/spec_decode/test_sharded_sampling.py
@@ -2947,7 +2974,7 @@ steps:
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_async_llm_dp.py
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_eagle_dp.py
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_external_lb_dp.py
-  - DP_SIZE=2 pytest -v -s tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+  - DP_SIZE=2 pytest -v -s tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - pytest -v -s tests/v1/e2e/general/test_sharded_sampling.py
   - pytest -v -s tests/v1/e2e/spec_decode/test_sharded_sampling.py
 
@@ -3156,6 +3183,9 @@ steps:
   - tests/models/test_muse_spark_rocm_fp8_dense.py
   - vllm/models/muse_spark/common/ops/fused_rmsnorm.py
   - vllm/models/muse_spark/common/layers.py
+  - vllm/models/ergo/
+  - tests/models/ergo/test_amd_moe.py
+  - tests/models/ergo/test_mega_moe.py
   commands:
   - pytest -v -s tests/distributed/test_context_parallel.py
   - pytest -v -s tests/v1/attention/test_rocm_mla_dcp_context.py
@@ -3173,6 +3203,7 @@ steps:
   - pytest -v -s tests/distributed/test_muse_spark_decode_moe.py
   - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'distributed(num_gpus=2)'
   - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=2)'
+  - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'distributed(num_gpus=2)'
 
 - label: ":amd: (MI355) Distributed AgRs All2All"
   timeout_in_minutes: 30
@@ -3398,17 +3429,17 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/llm
+  - tests/entrypoints/unit_tests/llm
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    tests/entrypoints/llm
-    --ignore=tests/entrypoints/llm/test_generate.py
-    --ignore=tests/entrypoints/llm/test_collective_rpc.py
-    --ignore=tests/entrypoints/llm/offline_mode
-  - pytest -v -s tests/entrypoints/llm/test_generate.py # it needs a clean process
-  - pytest -v -s tests/entrypoints/llm/offline_mode # Needs to avoid interference with other tests
+    tests/entrypoints/unit_tests/llm
+    --ignore=tests/entrypoints/unit_tests/llm/test_generate.py
+    --ignore=tests/entrypoints/unit_tests/llm/test_collective_rpc.py
+    --ignore=tests/entrypoints/unit_tests/llm/offline_mode
+  - pytest -v -s tests/entrypoints/unit_tests/llm/test_generate.py # it needs a clean process
+  - pytest -v -s tests/entrypoints/unit_tests/llm/offline_mode # Needs to avoid interference with other tests
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (API Server) Shard %N"
   timeout_in_minutes: 65
@@ -3421,22 +3452,28 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/serve
-  - tests/entrypoints/scale_out
-  - tests/entrypoints/rl
+  - tests/entrypoints/unit_tests/serve
+  - tests/entrypoints/e2e/serve
+  - tests/entrypoints/unit_tests/scale_out
+  - tests/entrypoints/e2e/scale_out
+  - tests/entrypoints/unit_tests/rl
+  - tests/entrypoints/e2e/rl
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    tests/entrypoints/serve
-    --ignore=tests/entrypoints/serve/dev/rpc
+    tests/entrypoints/unit_tests/serve
+    tests/entrypoints/e2e/serve
+    --ignore=tests/entrypoints/e2e/serve/dev/rpc
     --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
-  - if [ "$$BUILDKITE_PARALLEL_JOB" = "1" ]; then PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc; fi
-  - pytest -v -s tests/entrypoints/scale_out --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
+  - if [ "$$BUILDKITE_PARALLEL_JOB" = "1" ]; then PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/e2e/serve/dev/rpc; fi
+  - pytest -v -s tests/entrypoints/unit_tests/scale_out tests/entrypoints/e2e/scale_out --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
   - >-
     pytest -v -s
-    tests/entrypoints/rl
-    --ignore=tests/entrypoints/rl/weight_transfer
+    tests/entrypoints/unit_tests/rl
+    tests/entrypoints/e2e/rl
+    --ignore=tests/entrypoints/unit_tests/rl/weight_transfer
     --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (OpenAI API completion)" # TBD
@@ -3449,20 +3486,27 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/openai
+  - tests/entrypoints/unit_tests/openai
+  - tests/entrypoints/e2e/openai
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    tests/entrypoints/openai/completion
-    --ignore=tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
+    tests/entrypoints/unit_tests/openai/completion
+    tests/entrypoints/e2e/openai/completion
+    --ignore=tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
   - >-
     pytest -v -s
-    tests/entrypoints/openai
-    --ignore=tests/entrypoints/openai/completion
-    --ignore=tests/entrypoints/openai/chat_completion
-    --ignore=tests/entrypoints/openai/responses
-    --ignore=tests/entrypoints/openai/correctness
+    tests/entrypoints/unit_tests/openai
+    tests/entrypoints/e2e/openai
+    --ignore=tests/entrypoints/unit_tests/openai/completion
+    --ignore=tests/entrypoints/e2e/openai/completion
+    --ignore=tests/entrypoints/unit_tests/openai/chat_completion
+    --ignore=tests/entrypoints/e2e/openai/chat_completion
+    --ignore=tests/entrypoints/unit_tests/openai/responses
+    --ignore=tests/entrypoints/e2e/openai/responses
+    --ignore=tests/entrypoints/e2e/openai/correctness
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (OpenAI API chat_completion)" # TBD
   timeout_in_minutes: 70
@@ -3474,10 +3518,12 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/openai
+  - tests/entrypoints/unit_tests/openai
+  - tests/entrypoints/e2e/openai
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/openai/chat_completion
+  - pytest -v -s tests/entrypoints/unit_tests/openai/chat_completion tests/entrypoints/e2e/openai/chat_completion
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (API Server Generate)" # TBD
   timeout_in_minutes: 65
@@ -3489,17 +3535,22 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/tool_use
-  - tests/entrypoints/tool_parsers
-  - tests/entrypoints/anthropic
-  - tests/entrypoints/cohere
-  - tests/entrypoints/generate
+  - tests/entrypoints/unit_tests/tool_use
+  - tests/entrypoints/e2e/tool_use
+  - tests/entrypoints/e2e/tool_parsers
+  - tests/entrypoints/unit_tests/anthropic
+  - tests/entrypoints/e2e/anthropic
+  - tests/entrypoints/unit_tests/cohere
+  - tests/entrypoints/e2e/cohere
+  - tests/entrypoints/unit_tests/generate
+  - tests/entrypoints/e2e/generate
   commands:
-  - pytest -v -s tests/tool_use
-  - pytest -v -s tests/entrypoints/tool_parsers
-  - pytest -v -s tests/entrypoints/generate
-  - pytest -v -s tests/entrypoints/anthropic
-  - pytest -v -s tests/entrypoints/cohere
+  - export VLLM_USE_RUST_FRONTEND=0
+  - pytest -v -s tests/entrypoints/unit_tests/tool_use tests/entrypoints/e2e/tool_use
+  - pytest -v -s tests/entrypoints/e2e/tool_parsers
+  - pytest -v -s tests/entrypoints/unit_tests/generate tests/entrypoints/e2e/generate
+  - pytest -v -s tests/entrypoints/unit_tests/anthropic tests/entrypoints/e2e/anthropic
+  - pytest -v -s tests/entrypoints/unit_tests/cohere tests/entrypoints/e2e/cohere
 
 - label: ":amd: (MI355 DPX) OpenAI API Correctness" # TBD
   timeout_in_minutes: 30
@@ -3518,8 +3569,9 @@ steps:
   - vllm/platforms/rocm.py
   - vllm/model_executor/model_loader/
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - bash tools/install_torchcodec_rocm.sh || exit 1
-  - pytest -s tests/entrypoints/openai/correctness/
+  - pytest -s tests/entrypoints/e2e/openai/correctness/
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (Speech to Text)" # TBD
   timeout_in_minutes: 60
@@ -3530,11 +3582,13 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/speech_to_text
+  - tests/entrypoints/unit_tests/speech_to_text
+  - tests/entrypoints/e2e/speech_to_text
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/speech_to_text
+  - pytest -v -s tests/entrypoints/unit_tests/speech_to_text tests/entrypoints/e2e/speech_to_text
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (Multimodal)"
   timeout_in_minutes: 55
@@ -3545,11 +3599,13 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/multimodal
+  - tests/entrypoints/unit_tests/multimodal
+  - tests/entrypoints/e2e/multimodal
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/multimodal
+  - pytest -v -s tests/entrypoints/unit_tests/multimodal tests/entrypoints/e2e/multimodal
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (Pooling) Shard %N" # TBD
   timeout_in_minutes: 65
@@ -3561,11 +3617,13 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/pooling
+  - tests/entrypoints/unit_tests/pooling
+  - tests/entrypoints/e2e/pooling
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/pooling --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
+  - pytest -v -s tests/entrypoints/unit_tests/pooling tests/entrypoints/e2e/pooling --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
 
 #-----------------------------------------------------------  mi355 · evals  -----------------------------------------------------------#
 
@@ -3726,8 +3784,7 @@ steps:
   - vllm/model_executor/models/utils.py
   - vllm/model_executor/models/qwen3_next.py
   - vllm/model_executor/models/qwen3_next_mtp.py
-  - vllm/model_executor/models/nemotron_h.py
-  - vllm/model_executor/models/nemotron_h_mtp.py
+  - vllm/models/nemotron_h/
   - vllm/model_executor/model_loader/
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
@@ -3737,7 +3794,7 @@ steps:
   - vllm/model_executor/kernels/linear/
   - vllm/third_party/flash_linear_attention/ops/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
@@ -3905,7 +3962,7 @@ steps:
   - vllm/models/deepseek_v4/
   - vllm/model_executor/models/qwen3_dspark.py
   - vllm/model_executor/layers/fused_moe/
-  - vllm/v1/spec_decode/metrics.py
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/dspark/
   - vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
   - vllm/v1/worker/gpu/spec_decode/speculator.py
@@ -4100,7 +4157,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/core/kv_cache_planning.py
@@ -4134,7 +4191,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/core/kv_cache_planning.py
@@ -4168,7 +4225,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/core/kv_cache_planning.py
@@ -4202,7 +4259,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/core/kv_cache_planning.py
@@ -4236,7 +4293,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/core/kv_cache_planning.py
@@ -4366,7 +4423,8 @@ steps:
   source_file_dependencies:
   - vllm/model_executor/models/
   - vllm/model_executor/model_loader/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/distributed/eplb
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/layers/quantization/
@@ -4476,9 +4534,12 @@ steps:
   - csrc/
   - vllm/
   - tests/kernels/
+  - tests/models/muse_glimmer/test_amd_nvfp4.py
+  - tests/models/muse_glimmer/test_decoder_kernels.py
   - vllm/platforms/rocm.py
   commands:
-  - pytest -v -s
+  - >-
+      pytest -v -s
       tests/kernels/attention/test_minimax_m3_nvfp4_index.py
       tests/kernels/test_apply_repetition_penalties.py
       tests/kernels/test_awq_int4_to_int8.py
@@ -4505,6 +4566,8 @@ steps:
       tests/kernels/test_muse_spark_router_bf16x3.py
       tests/kernels/test_onednn.py
       tests/kernels/test_relu2_fp8_quant.py
+      tests/models/muse_glimmer/test_amd_nvfp4.py
+      tests/models/muse_glimmer/test_decoder_kernels.py
       --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
   - pytest -v -s tests/kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
 
@@ -5002,8 +5065,11 @@ steps:
   - tests/models/test_vision.py
   - tests/models/test_deepseek_v4_vl_rocm.py
   - tests/models/test_deepseek_v4_vl.py
+  - tests/models/muse_glimmer/test_decoder.py
   - tests/models/test_muse_spark_fp32_rope.py
   - tests/models/test_utils.py
+  - tests/models/ergo/test_amd_moe.py
+  - tests/models/ergo/test_mega_moe.py
   commands:
   - >-
     pytest -v -s
@@ -5012,16 +5078,20 @@ steps:
     tests/models/test_registry.py
     tests/models/test_deepseek_v4_vl_rocm.py
     tests/models/test_deepseek_v4_vl.py
+    tests/models/muse_glimmer/test_decoder.py
     tests/models/test_muse_spark_fp32_rope.py
     tests/models/test_utils.py::test_merge_multimodal_embeddings_no_sync
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
   - pytest -v -s tests/models/test_vision.py::test_simple_mrope_vision_model_spatial_merge
+  - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
 
-- label: ":amd: (MI355 DPX) Qwen4 Exp"
+# A monokernel launch keeps one workgroup on each of the 256 CUs, so this needs a
+# whole GPU.
+- label: ":amd: (MI355) Qwen4 Exp"
   timeout_in_minutes: 40
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   dind: false
-  agent_pool: mi355_dpx
+  agent_pool: mi355_1
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
@@ -5102,6 +5172,7 @@ steps:
   - tests/models/registry.py
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
+  - vllm/models/ergo/
   optional: true
   commands:
   - pytest -v -s tests/models/test_initialization.py -k 'not test_can_initialize_small_subset' --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
@@ -5354,8 +5425,9 @@ steps:
     tests/models/multimodal/test_mimo_v2_omni.py
   - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest -v -s tests/models/multimodal/generation/test_whisper.py -m core_model
 
-- label: ":amd: (MI355 DPX) Multimodal Models (PPL)"
+- label: ":amd: (MI355 DPX) Multimodal Models (PPL) Shard %N"
   timeout_in_minutes: 90
+  parallelism: 3
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   dind: false
   agent_pool: mi355_dpx
@@ -5365,7 +5437,7 @@ steps:
   - vllm/
   - tests/models/multimodal/generation_ppl_test/
   commands:
-  - pytest -v -s tests/models/multimodal/generation_ppl_test/
+  - pytest -v -s tests/models/multimodal/generation_ppl_test/ --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
 
 #-----------------------------------------------------  mi355 · models / quantized  -----------------------------------------------------#
 
@@ -5423,7 +5495,7 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/model_executor/layers
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/entrypoints/generate/beam_search/
   - tests/samplers
   - tests/conftest.py
@@ -5476,7 +5548,8 @@ steps:
   - tests/v1/e2e/spec_decode/
   - tests/evals/gsm8k/
   - tests/utils.py
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/worker/gpu/sample/
   - vllm/v1/worker/gpu/model_runner.py
@@ -5501,10 +5574,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -5519,10 +5593,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - vllm/transformers_utils/configs/speculators/
   - tests/v1/e2e/spec_decode/
@@ -5540,10 +5615,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -5558,10 +5634,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -5577,10 +5654,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -5604,7 +5682,7 @@ steps:
   - tests/v1/kv_connector/unit
   - tests/v1/ec_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/
   - vllm/distributed/
   - vllm/engine/
@@ -5645,7 +5723,7 @@ steps:
   - tests/v1/kv_connector/unit
   - tests/v1/ec_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/
   - vllm/distributed/
   - vllm/engine/
@@ -5687,7 +5765,7 @@ steps:
   - tests/v1/kv_connector/unit
   - tests/v1/ec_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/
   - vllm/distributed/
   - vllm/engine/
@@ -5730,7 +5808,7 @@ steps:
   - tests/v1/kv_connector/unit
   - tests/v1/ec_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/
   - vllm/distributed/
   - vllm/engine/
@@ -5863,7 +5941,7 @@ steps:
   - tests/v1/kv_connector/unit
   - tests/v1/ec_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/
   - vllm/distributed/
   - vllm/engine/
@@ -5889,7 +5967,7 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s -m 'not cpu_test' tests/v1/metrics
   - pip install -U git+https://github.com/vllm-project/lm-evaluation-harness.git@streaming-api
-  - pytest -v -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
+  - pytest -v -s tests/entrypoints/e2e/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
   optional: true
 
 
@@ -6089,7 +6167,7 @@ steps:
   - tests/v1/cudagraph
   - tests/v1/kv_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/compilation.py
   - vllm/compilation
   - vllm/platforms/rocm.py
@@ -6135,8 +6213,9 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
-  - vllm/v1/sample/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/v1/worker/gpu/
   - vllm/v1/worker/gpu_worker.py
   - vllm/model_executor/model_loader/
@@ -6181,9 +6260,9 @@ steps:
   - vllm/engine/arg_utils.py
   - vllm/transformers_utils/config.py
   - vllm/transformers_utils/configs/speculators/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/v1/attention/backends/
   - vllm/v1/attention/selector.py
   - vllm/model_executor/model_loader/
@@ -6209,7 +6288,8 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/models/qwen3_dflash.py
   - vllm/model_executor/models/qwen3_dflash2.py
@@ -6217,7 +6297,7 @@ steps:
   - vllm/model_executor/models/laguna_dflash.py
   - tests/v1/e2e/spec_decode/
   - vllm/v1/attention/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/model_loader/
   - vllm/model_executor/layers/
   - vllm/model_executor/models/qwen3.py
@@ -6234,13 +6314,14 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/models/qwen3_dspark.py
   - vllm/model_executor/models/gemma4_dspark.py
   - tests/v1/e2e/spec_decode/
   - vllm/v1/attention/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/model_loader/
   - vllm/model_executor/layers/
   - vllm/model_executor/models/qwen3.py
@@ -6271,7 +6352,8 @@ steps:
   - vllm/model_executor/layers/
   - vllm/v1/attention/
   - vllm/v1/engine/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/platforms/rocm.py
   commands:
@@ -6285,7 +6367,7 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - tests/v1/spec_decode/test_acceptance_length.py
   - vllm/platforms/rocm.py
   commands:
@@ -6331,6 +6413,7 @@ steps:
   - vllm/distributed/eplb/plans/
   - vllm/models/deepseek_v4/common/
   - vllm/models/deepseek_v41/amd/
+  - vllm/model_executor/amd_kernels_routes.py
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/layers/activation.py
   - vllm/model_executor/layers/linear.py
@@ -6343,8 +6426,7 @@ steps:
   commands:
   - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s tests/models/test_deepseek_v4_vl_rocm.py
   - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
-  - pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
-  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes_gpu.py
+  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
   dind: false
   working_dir: "/vllm-workspace/"
@@ -6406,7 +6488,7 @@ steps:
   - vllm/v1/worker/gpu/
   - vllm/v1/worker/gpu_worker.py
   - vllm/model_executor/warmup/
-  - vllm/v1/sample/ops/topk_topp_sampler.py
+  - vllm/v1/worker/gpu/sample/topk_topp_sampler.py
   - vllm/utils/jit_monitor.py
   - vllm/config/observability.py
   - vllm/platforms/rocm.py
@@ -6540,3 +6622,143 @@ steps:
   commands:
   - pytest -v -s tests/kernels/attention/test_rocm_aiter_unified_attn.py
   - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness"
+
+- label: ":amd: (Strix Halo) Attention Kernels"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/attention/
+  - csrc/rocm/
+  - vllm/v1/attention
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/attention/test_rocm_octave.py
+  - tests/kernels/attention/test_rocm_rdna_hip.py
+  - tests/kernels/attention/test_triton_unified_attention.py
+  - tests/kernels/ultraquant
+  - tests/quantization/test_per_token_kv_cache.py
+  - tests/v1/attention/utils.py
+  commands:
+  - pytest -v -s tests/kernels/attention/test_rocm_octave.py
+  - pytest -v -s tests/kernels/attention/test_rocm_rdna_hip.py
+  - pytest -v -s tests/kernels/attention/test_triton_unified_attention.py
+  - pytest -v -s tests/quantization/test_per_token_kv_cache.py tests/kernels/ultraquant
+
+- label: ":amd: (R9700) Attention Kernels"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/attention/
+  - csrc/rocm/
+  - vllm/v1/attention
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/attention/test_rocm_octave.py
+  - tests/kernels/attention/test_triton_unified_attention.py
+  - tests/kernels/ultraquant
+  - tests/quantization/test_per_token_kv_cache.py
+  - tests/v1/attention/utils.py
+  commands:
+  - pytest -v -s tests/kernels/attention/test_rocm_octave.py
+  - pytest -v -s tests/kernels/attention/test_triton_unified_attention.py
+  - pytest -v -s tests/quantization/test_per_token_kv_cache.py tests/kernels/ultraquant
+
+- label: ":amd: (Strix Halo) GSM8K Eval (GPT-OSS)"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/compilation/
+  - vllm/kernels/aiter_ops.py
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gsm8k/
+  commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1151.txt
+
+- label: ":amd: (Strix Halo) GSM8K Eval (GPT-OSS) (AITER)"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/compilation/
+  - vllm/kernels/aiter_ops.py
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gsm8k/
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1151.txt
+
+- label: ":amd: (R9700) GSM8K Eval (GPT-OSS)"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/compilation/
+  - vllm/kernels/aiter_ops.py
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gsm8k/
+  commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1201.txt
+
+- label: ":amd: (R9700) GSM8K Eval (GPT-OSS) (AITER)"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/compilation/
+  - vllm/kernels/aiter_ops.py
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gsm8k/
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1201.txt

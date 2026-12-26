@@ -21,6 +21,7 @@ import vllm.v1.hisparse.runtime as hisparse_runtime_module
 from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
+    create_vllm_config,
     dense_kv_cache_views,
 )
 from tests.v1.core.utils import (
@@ -29,11 +30,18 @@ from tests.v1.core.utils import (
     new_kv_cache_group,
     new_kv_cache_spec,
 )
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
-from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, MultipleOf
+from vllm.utils import host_memory
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionCGSupport,
+    AttentionMetadataBuilder,
+    MultipleOf,
+    subclass_attention_backend,
+)
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -62,6 +70,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     compute_layout_strides,
 )
+from vllm.v1.worker.cpu import attn_utils as cpu_attn_utils
 from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
@@ -407,7 +416,9 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
         model_config=SimpleNamespace(max_model_len=1024),
         scheduler_config=SimpleNamespace(max_num_seqs=2),
         parallel_config=SimpleNamespace(
-            use_ubatching=False, decode_context_parallel_size=1
+            use_ubatching=False,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
         ),
     )
 
@@ -451,6 +462,54 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
         kv_cache_config=kv_cache_config,
     )
     assert attn_metadata == {"target": "Target"}
+
+
+@pytest.mark.parametrize("pcp_partitioned", [False, True])
+def test_build_attn_metadata_carries_pcp_layout(pcp_partitioned):
+    """Builders read the forward's PCP layout from the common metadata instead
+    of inferring it from slot-mapping lengths."""
+    seen = []
+
+    def build_metadata(common, _idx):
+        seen.append(common)
+        return "metadata"
+
+    group: Any = SimpleNamespace(
+        metadata_builders=[object()],
+        layer_names=["attn"],
+        kv_cache_spec=None,
+        get_metadata_builder=lambda _idx: SimpleNamespace(
+            supports_update_block_table=False
+        ),
+        build_metadata=build_metadata,
+    )
+    spec = new_kv_cache_spec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["attn"], spec)],
+    )
+    query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
+
+    attn_metadata = attn_utils.build_attn_metadata(
+        [[group]],
+        num_reqs=1,
+        num_tokens=4,
+        query_start_loc_gpu=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        max_query_len=4,
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        max_seq_len=4,
+        block_tables=[torch.zeros(1, 4, dtype=torch.int32)],
+        slot_mappings=torch.zeros(1, 8, dtype=torch.int64),
+        kv_cache_config=kv_cache_config,
+        pcp_partitioned=pcp_partitioned,
+    )
+
+    assert attn_metadata == {"attn": "metadata"}
+    assert [common.pcp_partitioned for common in seen] == [pcp_partitioned]
 
 
 def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():
@@ -655,6 +714,70 @@ def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyP
     assert attn_utils.get_kv_sharing_fast_prefill_eligible_layers(vllm_config) == set()
 
 
+class _Builder(AttentionMetadataBuilder):
+    def __init__(self, *args):
+        super().__init__(*args)
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        return common_attn_metadata
+
+
+class _FastPrefillBuilder(_Builder):
+    pass
+
+
+class _FastPrefillOverrideBackend(AttentionBackend):
+    @staticmethod
+    def get_name():
+        return "CUSTOM"
+
+    @staticmethod
+    def get_impl_cls():
+        raise NotImplementedError
+
+    @staticmethod
+    def get_builder_cls():
+        return _Builder
+
+    @classmethod
+    def get_fast_prefill_backend_cls(cls):
+        return subclass_attention_backend("Custom", cls, _FastPrefillBuilder)
+
+
+@pytest.mark.parametrize("runner_attn_utils", [attn_utils, cpu_attn_utils])
+def test_backend_overrides_fast_prefill_builder(monkeypatch, runner_attn_utils):
+    """Only the fast prefill layers get the builder their backend provides."""
+    targets = {"t0": None, "t1": None, "t2": "t1"}
+    layers = {
+        name: SimpleNamespace(
+            get_attn_backend=lambda: _FastPrefillOverrideBackend,
+            kv_sharing_target_layer_name=target,
+        )
+        for name, target in targets.items()
+    }
+    monkeypatch.setattr(
+        runner_attn_utils,
+        "get_layers_from_vllm_config",
+        lambda _config, _type, names=None: {n: layers[n] for n in names or layers},
+    )
+    vllm_config = VllmConfig()
+    vllm_config.cache_config.kv_sharing_fast_prefill = True
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["t0", "t1"], new_kv_cache_spec())],
+    )
+
+    (groups,), *_ = runner_attn_utils.init_attn_backend(
+        kv_cache_config, vllm_config, torch.device("cpu")
+    )
+
+    assert [(g.layer_names, type(g.metadata_builders[0])) for g in groups] == [
+        (["t0", "t1"], _Builder),
+        (["t2"], _FastPrefillBuilder),
+    ]
+
+
 def test_fast_prefill_skips_lora_batches():
     """LoRA batches fall back, and subsequent base batches still use fast prefill."""
     manager = MagicMock(device="cpu")
@@ -694,11 +817,11 @@ def test_fast_prefill_skips_lora_batches():
 
 class _FakeSharedHostRegion:
     def __init__(self) -> None:
-        self.cleanup_calls = 0
+        self.abort_calls = 0
         self.base_tensor = torch.empty(1, dtype=torch.int8)
 
-    def cleanup(self) -> None:
-        self.cleanup_calls += 1
+    def abort_startup_cleanup(self) -> None:
+        self.abort_calls += 1
 
 
 @pytest.mark.skipif(not _has_hisparse_ops(), reason="HiSparse CUDA ops not compiled")
@@ -768,10 +891,9 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
     )
     region = _FakeSharedHostRegion()
     registered = torch.empty(4096, dtype=torch.int8)
-    cudart = MagicMock()
-    cudart.cudaHostUnregister.return_value.value = 0
+    unregister = MagicMock(return_value=0)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
-    monkeypatch.setattr(torch.cuda, "cudart", lambda: cudart)
+    monkeypatch.setattr(host_memory, "unregister_host_range", unregister)
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
@@ -815,8 +937,8 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
             {},
             SimpleNamespace(),
         )
-    assert region.cleanup_calls == int(shared)
-    cudart.cudaHostUnregister.assert_called_once_with(registered.data_ptr())
+    assert region.abort_calls == int(shared)
+    unregister.assert_called_once_with(registered.data_ptr())
     assert attn_utils_module.get_hisparse_host_pool(vllm_config, None) is not pools[0]
     hisparse_runtime_module.drop_hisparse_host_pool(vllm_config)
 
@@ -1153,21 +1275,25 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
         ],
     )
     host_buffers: list[torch.Tensor] = []
+    host_pool = SimpleNamespace(registered=None)
 
     def host_allocator(size: int) -> torch.Tensor:
-        host_buffers.append(torch.zeros(size, dtype=torch.int8))
+        # The registered range starts at the backing and may extend past it.
+        host_pool.registered = torch.zeros(size + page, dtype=torch.int8)
+        host_buffers.append(host_pool.registered[:size])
         return host_buffers[-1]
 
+    host_pool.allocate = host_allocator
     caches = allocate_hisparse_kv_caches(
-        config,
-        torch.device("cpu"),
-        KVCacheLayout.LBHNC,
-        [2, 2, 2],
-        SimpleNamespace(allocate=host_allocator),
+        config, torch.device("cpu"), KVCacheLayout.LBHNC, [2, 2, 2], host_pool
     )
     assert len(config.kv_cache_tensors) == 3
 
     assert [buf.numel() for buf in host_buffers] == [3 * page]
+    # Transports register the host pool's own tensor, not the views' bytes.
+    (host_reg,) = caches.memory.registration_tensors[1]
+    assert host_reg is host_pool.registered
+    assert caches.memory.base_tensors[1] is host_buffers[0]
     assert caches["source"].shape[0] == 3
     assert (
         caches["source"].untyped_storage().data_ptr()
@@ -1230,6 +1356,7 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
     # Exercise the real bind methods on CPU without starting GPU streams.
     runtime = object.__new__(HiSparseRuntime)
     runtime.row_width = 8
+    runtime.rows_per_unit = 1
     runtime.kv_dtype = torch.bfloat16
     runtime.backend = CUDAHiSparseBackend()
     runtime.is_group_leader = True
@@ -1276,7 +1403,10 @@ class _TableBuilder:
 _VLLM_CONFIG = SimpleNamespace(
     model_config=SimpleNamespace(max_model_len=8192),
     scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
-    parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    parallel_config=SimpleNamespace(
+        decode_context_parallel_size=1,
+        prefill_context_parallel_size=1,
+    ),
 )
 
 
@@ -1346,6 +1476,41 @@ def test_split_group_maps_manager_block_table():
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
     table = group.build_metadata(metadata)
     assert table.tolist() == [[0, 1, 2, 3, 8, 9, 10, 11]]
+
+
+@pytest.mark.parametrize(("pcp_size", "expected_rows"), [(1, 4), (2, 8), (4, 8)])
+def test_kernel_block_table_sized_for_pcp_local_rows(
+    tmp_path, pcp_size: int, expected_rows: int
+):
+    """Each prefill can occupy up to two rows per PCP rank."""
+    from transformers import DeepseekV3Config
+
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+
+    DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"]).save_pretrained(tmp_path)
+    vllm_config = create_vllm_config(
+        model_name=str(tmp_path), max_model_len=2048, max_num_seqs=4
+    )
+    vllm_config.parallel_config = ParallelConfig(
+        prefill_context_parallel_size=pcp_size, distributed_executor_backend="mp"
+    )
+    spec = AttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    group = AttentionGroup(TritonAttentionBackend, ["layer.0"], spec, 0)
+    group.create_metadata_builders(
+        vllm_config,
+        torch.device("cpu"),
+        kernel_block_size=256,
+        kv_cache_group=_kv_cache_group(group),
+    )
+    assert group.kernel_block_table is not None
+    assert group.kernel_block_table.shape[1] == expected_rows
+
+    blocks = torch.arange(expected_rows * 2, dtype=torch.int32).view(-1, 2)
+    table = group.map_to_kernel_block_table(blocks)
+    expected = torch.arange(expected_rows * 8, dtype=torch.int32).view(-1, 8)
+    torch.testing.assert_close(table, expected)
 
 
 class _DraftAwareBackend:
@@ -1554,3 +1719,29 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
         drafter, None, kv_cache_config, None, None, target_groups, kernel_block_sizes
     )
     assert built == {"draft": 128}
+
+
+@pytest.mark.parametrize(
+    ("sliding_windows", "suggested_dtype"),
+    [((None, 16), None), ((None, None), "nvfp4"), ((16, 16), "fp8")],
+)
+def test_kv_cache_dtype_recipe_warns_without_interleaved_layers(
+    monkeypatch, sliding_windows, suggested_dtype
+):
+    """A recipe on a model without both layer kinds leaves one dtype unused."""
+    from vllm.config import CacheConfig
+
+    layers = {
+        f"layer.{i}": SimpleNamespace(sliding_window=w)
+        for i, w in enumerate(sliding_windows)
+    }
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    mock_logger = MagicMock()
+    monkeypatch.setattr(attn_utils, "logger", mock_logger)
+    attn_utils.warn_if_kv_cache_dtype_recipe_unused(
+        SimpleNamespace(cache_config=CacheConfig(cache_dtype="nvfp4_swa_fp8"))
+    )
+    if suggested_dtype is None:
+        mock_logger.warning_once.assert_not_called()
+    else:
+        assert mock_logger.warning_once.call_args.args[-1] == suggested_dtype

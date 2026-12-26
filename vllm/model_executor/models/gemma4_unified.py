@@ -336,16 +336,6 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4ForConditionalGeneration):
             self.language_model.make_empty_intermediate_tensors
         )
 
-        # --- Precompute full-attention layer indices for bidi clearing ---
-        self._full_attn_layer_idxs: frozenset[int] = frozenset()
-        text_config = config.text_config
-        if getattr(text_config, "use_bidirectional_attention", None) == "vision":
-            layer_types = getattr(text_config, "layer_types", None)
-            if layer_types:
-                self._full_attn_layer_idxs = frozenset(
-                    i for i, lt in enumerate(layer_types) if lt != "sliding_attention"
-                )
-
         # --- MixtureOfExperts delegation to language_model ---
         self.moe_layers = self.language_model.moe_layers
         self.num_moe_layers = self.language_model.num_moe_layers

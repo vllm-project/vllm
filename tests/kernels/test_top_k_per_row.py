@@ -672,7 +672,7 @@ def test_top_k_per_row_decode_gfx950_k512_masked_graph_replay() -> None:
     _assert_exact_topk(logits, indices, lengths)
 
 
-@pytest.mark.parametrize("top_k", [512, 1024, 2048])
+@pytest.mark.parametrize("top_k", [512, 1024, 2048, 4096])
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
 )
@@ -706,6 +706,46 @@ def test_top_k_per_row_decode_split_work_short_rows(top_k: int) -> None:
         row_ends = (lengths[:, None] - next_n + offsets + 1).clamp_min(0)
         _assert_exact_topk(logits, indices, row_ends)
         _assert_leading_topk(indices, row_ends)
+
+
+@requires_gfx950
+@torch.inference_mode()
+def test_top_k_per_row_decode_gfx950_k512_few_rows_one_block() -> None:
+    next_n, width, narrow_width, top_k = 7, 524_288, 36_864, 512
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    lengths = torch.tensor([20_000, 36_864], dtype=torch.int32, device="cuda")
+    offsets = torch.arange(next_n, dtype=torch.int32, device="cuda")
+    rows = lengths.numel() * next_n
+    logits = torch.randn(rows, width, generator=gen, dtype=torch.float32, device="cuda")
+    indices = torch.full((rows, top_k), -777, dtype=torch.int32, device="cuda")
+
+    narrow = logits[:, :narrow_width]
+    torch.accelerator.reset_peak_memory_stats()
+    allocated = torch.accelerator.memory_allocated()
+    _run_topk_backend(
+        "top_k_per_row_decode", narrow, lengths, indices, top_k, narrow_width, next_n
+    )
+    assert torch.accelerator.max_memory_allocated() == allocated
+    row_ends = (lengths[:, None] - next_n + offsets + 1).flatten()
+    _assert_exact_topk(narrow, indices, row_ends)
+
+    def run() -> None:
+        _run_topk_backend(
+            "top_k_per_row_decode", logits, lengths, indices, top_k, width, next_n
+        )
+
+    run()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+
+    for step_lengths in ([20_000, 36_865], [16_391, 70_000], [20_000, 36_864]):
+        lengths.copy_(torch.tensor(step_lengths, dtype=torch.int32))
+        indices.fill_(-777)
+        graph.replay()
+        row_ends = (lengths[:, None] - next_n + offsets + 1).flatten()
+        _assert_exact_topk(logits, indices, row_ends)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
@@ -1910,7 +1950,7 @@ def test_cooperative_topk_candidate_overflow(seq_len: int, top_k: int) -> None:
 
 
 @pytest.mark.skipif(not _has_device_capability(90), reason="This test requires SM90+")
-@pytest.mark.parametrize("num_rows", [9, 34, 64])
+@pytest.mark.parametrize("num_rows", [33, 34, 64])
 @pytest.mark.parametrize("seq_len", [65535, 65536, 65537])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @torch.inference_mode()
@@ -1975,7 +2015,7 @@ def _negative_halfway_threshold() -> tuple[float, torch.Tensor]:
 @pytest.mark.parametrize("top_k", [512, 1024, 2048])
 @pytest.mark.parametrize(
     "num_rows,seq_len",
-    [(1, 262144), (6, 131072), (16, 65536), (34, 131072), (64, 65536)],
+    [(1, 262144), (6, 131072), (33, 65536), (34, 131072), (64, 65536)],
 )
 @torch.inference_mode()
 def test_cooperative_topk_overflow_negative_halfway(
@@ -2030,7 +2070,7 @@ def test_cooperative_topk_negative_inf_ties(
 
 @pytest.mark.skipif(not _has_device_capability(90), reason="This test requires SM90+")
 @pytest.mark.parametrize("top_k", [512, 2048])
-@pytest.mark.parametrize("num_rows,seq_len", [(9, 262144), (34, 131072), (64, 262144)])
+@pytest.mark.parametrize("num_rows,seq_len", [(33, 262144), (34, 131072), (64, 262144)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @torch.inference_mode()
 def test_cooperative_topk_streaming_overflow(
@@ -2134,7 +2174,7 @@ def test_cooperative_topk_overflow_special_bins(
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
 @pytest.mark.parametrize("backend", WORKSPACE_TOPK_BACKENDS)
 @pytest.mark.parametrize("top_k", [512, 2048])
-@pytest.mark.parametrize("num_rows", [9, 64])
+@pytest.mark.parametrize("num_rows", [33, 64])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @torch.inference_mode()
 def test_cooperative_topk_overflow_mixed_lengths(
@@ -2167,7 +2207,7 @@ def test_cooperative_topk_overflow_mixed_lengths(
 @pytest.mark.skipif(
     not _has_cooperative_topk(), reason="This test requires cooperative_topk"
 )
-@pytest.mark.parametrize("num_rows", [1, 9, 64])
+@pytest.mark.parametrize("num_rows", [1, 33, 64])
 @pytest.mark.parametrize("seq_len", [65536, 262144, 1048576])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @torch.inference_mode()
@@ -2204,7 +2244,7 @@ NAN_ORDERING_CASES = [
     ),
     pytest.param(
         "cooperative_topk",
-        9,
+        33,
         torch.float32,
         marks=pytest.mark.skipif(not _has_cooperative_topk(), reason="needs SM90+"),
     ),
@@ -3436,3 +3476,37 @@ def test_decode_chunk_budget_disabled_fitting_and_invalid():
         _decode_chunk_ranges(32, 1024, -1, 2)
     with pytest.raises(ValueError, match="16 logits rows"):
         _decode_chunk_ranges(32, 1024, 1024, 2)
+
+
+@pytest.mark.parametrize("width", [16_384, 65_536])
+@requires_gfx950
+@torch.inference_mode()
+def test_sparse_indexer_candidate_topk_remap_gfx950(width: int) -> None:
+    """The fused store equals vLLM's top-k followed by the consumers' remap."""
+    from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import _remap_compact_topk
+
+    rows, block, top_k = 8, 8, 512
+    num_blocks = width // block
+    generator = torch.Generator().manual_seed(width)
+    ends = torch.tensor(
+        [0, 1, 300, 511, 512, 513, width // 2, width], dtype=torch.int32
+    ).cuda()
+    logits = torch.rand(rows, width, generator=generator).argsort(1).float().cuda()
+    starts = torch.rand(rows, 4 * num_blocks, generator=generator).argsort(1)
+    positions = torch.full(
+        (rows, num_blocks + 64), -5, dtype=torch.int32, device="cuda"
+    )[:, :num_blocks]
+    positions.copy_(starts[:, :num_blocks] * block)
+    expected = torch.full((rows, top_k), -777, dtype=torch.int32, device="cuda")
+    _run_topk_backend("top_k_per_row_decode", logits, ends, expected, top_k, width)
+    _remap_compact_topk(expected, positions, block)
+    out = torch.full_like(expected, -777)
+    torch.ops._C.top_k_per_row_decode_remap(logits, ends, out, positions, block)
+    assert torch.equal(out.sort(1).values, expected.sort(1).values)
+    remap = torch.ops._C.top_k_per_row_decode_remap
+    with pytest.raises(RuntimeError, match="on one GPU"):
+        remap(logits, ends, out, positions.cpu(), block)
+    with pytest.raises(RuntimeError, match="a length for every row"):
+        remap(logits, ends[:4], out, positions, block)
+    with pytest.raises(RuntimeError, match="block start"):
+        remap(logits, ends, out, positions[:, :1], 2**31)
