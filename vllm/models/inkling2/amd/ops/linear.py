@@ -94,18 +94,22 @@ def _k_group_sum_kernel(Partials, Y, MN, GROUPS: tl.constexpr, BLOCK: tl.constex
 
 
 def k_group_partials(
-    x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype = torch.float32
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_dtype: torch.dtype = torch.float32,
+    split: bool | None = None,
 ) -> torch.Tensor:
     """fp32 partials [G, T, N] of `x @ weight.T` whose in-order sum over G is
     the reference `linear`. G is 1 (already summed, in `out_dtype`) when
-    there are enough rows to fill the GPU without splitting K."""
+    there are enough rows to fill the GPU without splitting K, unless
+    `split` says otherwise."""
     assert x.is_contiguous() and weight.is_contiguous()
     tokens, hidden = x.shape
     n = weight.shape[0]
     block_m = 16 if tokens <= 128 else 64
     block_n = 32 if tokens <= 16 else 64 if tokens <= 256 else 128
     groups = triton.cdiv(hidden, 1024)
-    split = groups > 1 and tokens < 4096
+    split = groups > 1 and (tokens < 4096 if split is None else split)
     out = torch.empty(
         (groups if split else 1, tokens, n),
         dtype=torch.float32 if split else out_dtype,
