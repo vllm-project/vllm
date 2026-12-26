@@ -14,7 +14,6 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
 from vllm.distributed.nixl_utils import NixlWrapper
-from vllm.utils.network_utils import get_open_port
 
 _N = 16
 _BS = 64
@@ -163,14 +162,14 @@ def test_control_transport_failure_releases_nixl_and_shared_region(monkeypatch):
 @pytest.mark.parametrize("dp_index", [0, 1])
 @pytest.mark.parametrize("port_mode", ["unset", "zero", "fixed"])
 def test_gate_on_wires_data_transport_and_producer_session(
-    monkeypatch, dp_index, port_mode
+    monkeypatch, reserve_ports, dp_index, port_mode
 ):
     monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
     monkeypatch.delenv("VLLM_EC_SIDE_CHANNEL_HOST", raising=False)
     monkeypatch.delenv("VLLM_EC_SIDE_CHANNEL_PORT", raising=False)
     port = 0
     if port_mode == "fixed":
-        port = get_open_port()
+        (port,) = reserve_ports(1)
         monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_PORT", str(port - dp_index))
         monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_HOST", "localhost")
     elif port_mode == "zero":
