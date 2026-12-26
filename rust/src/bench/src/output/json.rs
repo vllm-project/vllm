@@ -11,6 +11,19 @@ use crate::error::Result;
 use crate::metrics::{BenchmarkMetrics, MultiTurnMetrics};
 use crate::multi_turn::ConversationOutput;
 
+fn insert_request_rates(
+    result: &mut serde_json::Map<String, Value>,
+    metrics: &BenchmarkMetrics,
+    config: &BenchConfig,
+) {
+    result.insert(
+        "request_throughput".into(),
+        serde_json::json!(metrics.request_throughput),
+    );
+    let goodput = (!config.goodput.is_empty()).then_some(metrics.request_goodput);
+    result.insert("request_goodput".into(), serde_json::json!(goodput));
+}
+
 fn insert_server_metrics(
     result: &mut serde_json::Map<String, Value>,
     outputs: &[RequestFuncOutput],
@@ -120,10 +133,7 @@ pub fn build_result_json(
             serde_json::json!(metrics.total_output),
         );
     }
-    result.insert(
-        "request_throughput".into(),
-        serde_json::json!(metrics.request_throughput),
-    );
+    insert_request_rates(&mut result, metrics, config);
     if is_pooling {
         result.insert(
             "total_input_sequences".into(),
@@ -133,16 +143,6 @@ pub fn build_result_json(
             "input_sequence_throughput".into(),
             serde_json::json!(metrics.input_sequence_throughput),
         );
-    }
-    if config.goodput.is_empty() {
-        result.insert("request_goodput".into(), Value::Null);
-    } else {
-        result.insert(
-            "request_goodput".into(),
-            serde_json::json!(metrics.request_goodput),
-        );
-    }
-    if is_pooling {
         result.insert(
             "total_token_throughput".into(),
             serde_json::json!(metrics.total_token_throughput),
@@ -406,10 +406,7 @@ pub fn build_multi_turn_result_json(
         "total_output_tokens".into(),
         serde_json::json!(overall.total_output),
     );
-    result.insert(
-        "request_throughput".into(),
-        serde_json::json!(overall.request_throughput),
-    );
+    insert_request_rates(&mut result, overall, config);
     result.insert(
         "input_throughput".into(),
         serde_json::json!(overall.input_throughput),
@@ -488,10 +485,7 @@ pub fn build_multi_turn_result_json(
                 "total_output_tokens".into(),
                 serde_json::json!(m.total_output),
             );
-            turn.insert(
-                "request_throughput".into(),
-                serde_json::json!(m.request_throughput),
-            );
+            insert_request_rates(&mut turn, m, config);
             turn.insert(
                 "input_throughput".into(),
                 serde_json::json!(m.input_throughput),
@@ -791,7 +785,9 @@ mod tests {
     use crate::config::GoodputConfig;
     use crate::metrics::calculator::{
         attach_client_queue_metrics, calculate_embedding_metrics, calculate_metrics,
+        calculate_multi_turn_metrics,
     };
+    use crate::multi_turn::TurnOutput;
 
     #[derive(Parser)]
     struct TestCli {
@@ -827,6 +823,49 @@ mod tests {
 
     fn keys(json: &Value) -> Vec<&str> {
         json.as_object().unwrap().keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn test_multi_turn_goodput() {
+        let conversations = [ConversationOutput {
+            conversation_id: "c0".into(),
+            turns: outputs()
+                .into_iter()
+                .enumerate()
+                .map(|(turn_index, request_output)| TurnOutput {
+                    turn_index,
+                    request_output,
+                })
+                .collect(),
+            total_duration_ms: 4000.0,
+            all_success: true,
+        }];
+        let result = |args: &[&str]| {
+            let cfg = config(&[&["--backend", "openai-chat", "--multi-turn"], args].concat());
+            let metrics = calculate_multi_turn_metrics(&conversations, 4.0, &[], &cfg.goodput, 2);
+            build_multi_turn_result_json(
+                &cfg,
+                "org/model",
+                &metrics,
+                &conversations,
+                4.0,
+                "now",
+                None,
+            )
+        };
+
+        // The two turns take 1s and 2s. Only the first meets the SLO.
+        let measured = result(&["--goodput", "e2el:1500"]);
+        assert_eq!(measured["request_goodput"], 0.25);
+        assert_eq!(measured["per_turn_metrics"][0]["request_goodput"], 0.25);
+        assert_eq!(measured["per_turn_metrics"][1]["request_goodput"], 0.0);
+
+        let unmeasured = result(&[]);
+        assert_eq!(unmeasured.get("request_goodput"), Some(&Value::Null));
+        assert_eq!(
+            unmeasured["per_turn_metrics"][0].get("request_goodput"),
+            Some(&Value::Null)
+        );
     }
 
     /// Without --save-detailed, Python keeps `latencies` and `queue_times` and

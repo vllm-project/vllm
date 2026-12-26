@@ -242,6 +242,12 @@ fn print_metrics_block(metrics: &BenchmarkMetrics, config: &BenchConfig) {
         "{:<45} {:<10.2}",
         "Request throughput (req/s):", metrics.request_throughput
     );
+    if !config.goodput.is_empty() {
+        println!(
+            "{:<45} {:<10.2}",
+            "Request goodput (req/s):", metrics.request_goodput
+        );
+    }
     println!(
         "{:<45} {:<10.2}",
         "Input token throughput (tok/s):", metrics.input_throughput
