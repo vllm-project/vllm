@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Holds `numerics.DecodeNumerics` and the `bounds` propagators to account.
+"""Holds `numerics.DecodeNumerics`, the `bounds` propagators and the `reference`
+rounding rules they stand on to account.
 
 A harness that decides whether other people's kernels are correct has to be
 checked itself, and it cannot be checked against a real specialized decode:
@@ -16,7 +17,11 @@ route, combine) and small enough to reason about, and then:
   the thing they replace and the thing they could silently disagree with;
 - reproduces the two numbers the design rests on: that a worst-case bound
   over a deep unemulated reduction admits the all-zero output, and that
-  declaring a pinned reduction's real depth is worth 109x at K=5120.
+  declaring a pinned reduction's real depth is worth 109x at K=5120;
+- samples `bounds.nearer` against the grid points a kernel could actually
+  reach, since an emulated rounding that claims to be exact and is not
+  would be caught nowhere else: everything downstream of it compares
+  against the reference it just moved.
 
 No GPU, no FlyDSL, no device code.
 """
@@ -995,6 +1000,189 @@ def test_a_stored_input_holds_what_the_kernel_was_handed():
     assert (stored.error == 0).all(), "an emulated rounding contributes nothing"
     assert torch.equal(stored.value, R.bf16_rne(x))
     assert not torch.equal(stored.value, x), "bf16 does not hold float64"
+
+
+# ------------------------------------------------------- emulated rounding
+def test_the_ulp_names_the_binade_the_value_is_actually_in():
+    """`ulp` is derived from `frexp` rather than from `floor(log2(x))`, and
+    this is the difference. Just below a high power of two, `log2` rounds up
+    to the integer and names the binade above, for a spacing twice the real
+    one. `transcendental_bound` charges an ISA accuracy in ulps, so naming the
+    wrong binade there doubles the bound it hands out."""
+    x = torch.tensor([2.0**100 * (1 - 2**-50)], dtype=R.F64)
+    assert torch.floor(torch.log2(x)).item() == 100.0, "the trap this avoids"
+    assert R.ulp(x, torch.float32).item() == 2.0**76
+
+
+def test_the_ulp_at_zero_is_the_smallest_spacing_the_format_has():
+    """`frexp(0)` reports exponent 0, which would name the spacing at 1 rather
+    than the smallest step the format has."""
+    zero = torch.zeros(3, dtype=R.F64)
+    assert (R.ulp(zero, torch.float32) == 2.0**-149).all()
+    assert (R.ulp(zero, torch.bfloat16) == 2.0**-133).all()
+
+
+def test_the_ulp_of_a_non_finite_value_is_passed_through():
+    """A spacing at infinity is not a number anyone should get back quietly.
+    `transcendental_bound` takes `assert_finite`d references, so this is the
+    behaviour at a caller that did not, and it stays loud."""
+    x = torch.tensor([float("inf"), float("-inf"), float("nan")], dtype=R.F64)
+    out = R.ulp(x, torch.float32)
+    assert out[0].item() == float("inf") and out[1].item() == float("inf")
+    assert math.isnan(out[2].item())
+
+
+def test_the_ulp_is_the_grid_the_rounding_lands_on():
+    """The two are derived the same way, so a value and the grid `rne_to` puts
+    it on can be talked about in the same sentence."""
+    x = _perturbed(seed=21, n=256)[0] * 1e3
+    for dtype in (torch.float32, torch.bfloat16):
+        rounded = R.rne_to(x, dtype)
+        quantum = R.ulp(x, dtype)
+        assert (torch.remainder(rounded.abs(), quantum) == 0).all(), (
+            f"{dtype} rounds onto a grid that is not its own ulp"
+        )
+        assert ((rounded - x).abs() <= quantum / 2).all()
+
+
+def test_an_unknown_format_is_refused_rather_than_guessed():
+    x = torch.ones(2, dtype=R.F64)
+    with pytest.raises(AssertionError, match="no rounding for"):
+        R.rne_to(x, torch.float16)
+    with pytest.raises(AssertionError, match="no ulp for"):
+        R.ulp(x, torch.float16)
+
+
+def test_an_emulated_rounding_of_a_settled_value_costs_nothing():
+    """The reason this exists rather than `rounded`: an error far under the
+    half-step cannot move the value to a different grid point, so the rounding
+    is a function of what the kernel holds and contributes no error at all."""
+    grid = R.bf16_rne(_perturbed(seed=22, n=256)[0])
+    quantum = R.ulp(grid, torch.bfloat16)
+    # A tenth of a step off the grid, and an error a thousandth of a step.
+    # Constructed rather than drawn: a draw that happened to land on a tie
+    # would make this pass or fail by its seed.
+    out = B.emulated_rounding(B.Bounded(grid + quantum / 10, quantum * 1e-3))
+    assert torch.equal(out.value, grid)
+    assert (out.error == 0).all(), "a settled rounding is an equality"
+
+
+def test_an_exact_tie_is_settled_only_when_the_input_carries_no_error():
+    """An exact input is the kernel's own bits and a rounding is a function of
+    them, so a tie is settled like anything else; an input carrying anything at
+    all over a tie may land either way."""
+    # Halfway between 1 and the next bf16 above it, which rounds down to 1
+    # under round-to-nearest-even.
+    tie = torch.tensor([1.0 + 2.0**-8], dtype=R.F64)
+    assert B.emulated_rounding(B.Bounded.exact(tie)).value.item() == 1.0
+    assert B.emulated_rounding(B.Bounded.exact(tie)).error.item() == 0.0
+    nudged = B.emulated_rounding(B.Bounded(tie, torch.full_like(tie, 1e-30)))
+    assert nudged.error.item() > 0.0
+
+
+def test_an_emulated_rounding_of_an_exactly_zero_value_is_settled():
+    """Zero is where a half-step argument is most tempting to get wrong: the
+    spacing there is the denormal one, so a reasoning that reached for the
+    spacing at 1 would call a wildly unsettled value settled. Reproducing the
+    rounding instead of measuring a gap means there is nothing to get wrong,
+    and an exact zero stays an exact zero."""
+    zero = torch.zeros(4, dtype=R.F64)
+    settled = B.emulated_rounding(B.Bounded.exact(zero))
+    assert torch.equal(settled.value, zero) and (settled.error == 0).all()
+    loose = B.emulated_rounding(B.Bounded(zero, torch.full_like(zero, 0.5)))
+    assert torch.equal(loose.value, zero)
+    assert (loose.error >= R.bf16_rne(torch.tensor(0.5, dtype=R.F64))).all()
+
+
+def test_an_emulated_rounding_is_settled_only_where_the_rounding_really_is():
+    """A value that rounds onto a power of two is the case a half-step argument
+    gets wrong: the grid just below a power of two is half the grid just above
+    it, so an error under half a step above can still reach a whole grid point
+    below. Declaring that settled would declare an equality that is one step
+    out, and every check downstream compares against the moved reference, so
+    nothing else would catch it."""
+    value = torch.ones(1, dtype=R.F64)
+    quantum = R.ulp(value, torch.bfloat16)  # 2^-7; the grid below 1 is 2^-8
+    out = B.emulated_rounding(B.Bounded(value, quantum * 0.499))
+    kernel = R.bf16_rne(value - quantum * 0.499)
+    assert kernel.item() == 1.0 - 2.0**-8, "the kernel's value crossed a step"
+    assert (out.error >= (kernel - out.value).abs()).all()
+
+
+@pytest.mark.parametrize("relative", [1e-5, 1e-2, 0.1, 4.0])
+def test_an_emulated_rounding_still_bounds_the_value_the_kernel_rounded(relative):
+    """The property the whole thing rests on, checked by sampling rather than
+    argued: wherever the kernel's value sits inside the declared error, the
+    grid point it rounds to is inside the error that comes back. A rounding
+    that called an unsettled value settled would fail here and nowhere else,
+    because every check downstream compares against the reference it moved.
+
+    `relative=4.0` is the regime where a half-step-plus-the-error argument
+    stops being a bound at all, because the error reaches across binades and
+    the step at the far end is no longer the step here."""
+    value = _perturbed(seed=23, n=512)[0] * 1e2
+    error = value.abs() * relative
+    out = B.emulated_rounding(B.Bounded(value, error))
+    generator = torch.Generator().manual_seed(24)
+    for _ in range(16):
+        offset = torch.rand(value.shape, generator=generator, dtype=R.F64) * 2 - 1
+        kernel = R.bf16_rne(value + offset * error)
+        assert ((kernel - out.value).abs() <= out.error).all(), (
+            "an emulated rounding let the kernel's own grid point out of the "
+            "bound it declared"
+        )
+
+
+def test_an_unsettled_rounding_declares_exactly_the_worst_grid_point():
+    """It is not a cliff, and it is not slack either. A rounding is monotone,
+    so the two ends of the declared interval round to the two extreme grid
+    points the kernel can reach, and the error that comes back is the distance
+    to the further of them: attained, so nothing smaller is sound, and nothing
+    larger is needed. Charging the step instead would give about `error + 2
+    quantum`, which this stays under."""
+    value, _ = _perturbed(seed=25, n=128)
+    wide = value.abs() * 0.1 + 1e-6
+    out = B.emulated_rounding(B.Bounded(value, wide))
+    reach = torch.maximum(
+        (R.bf16_rne(value - wide) - out.value).abs(),
+        (R.bf16_rne(value + wide) - out.value).abs(),
+    )
+    assert torch.equal(out.error, reach), "the declared error is attained"
+    quantum = R.ulp(value, torch.bfloat16)
+    assert (out.error <= wide + 2 * quantum).all(), "no worse than charging it"
+
+
+def test_an_emulated_rounding_takes_the_format_it_is_given():
+    """The seam rounds to fp32 between operations and to bf16 at its end, and
+    the two grids are 2^16 apart: a default that quietly applied bf16 to the
+    fp32 steps would understate every one of them."""
+    value, _ = _perturbed(seed=26, n=64)
+    exact = B.Bounded.exact(value)
+    assert torch.equal(
+        B.emulated_rounding(exact, torch.float32).value, R.f32_rne(value)
+    )
+    assert torch.equal(B.emulated_rounding(exact).value, R.bf16_rne(value))
+
+
+def test_an_emulated_rounding_takes_a_rule_a_dtype_cannot_name():
+    """`nearer` takes the rounding itself, the same way `Bounded.stored` does,
+    so a format with no torch dtype (an E4M3 scale, an MX block) is reached by
+    passing its rule rather than by extending a table."""
+    value, error = _perturbed(seed=29, n=64)
+    out = B.nearer(B.Bounded(value, error), lambda v: R.to_e4m3_rne(v, fnuz=False))
+    assert torch.equal(out.value, R.to_e4m3_rne(value, fnuz=False))
+    kernel = R.to_e4m3_rne(value + error, fnuz=False)
+    assert ((kernel - out.value).abs() <= out.error).all()
+
+
+def test_a_replay_that_is_not_the_closed_form_is_caught_before_the_hardware():
+    """`assert_same_expression` is what stands between a mistranscribed replay
+    and a confidently wrong declaration. Loose on purpose, so it has to still
+    fire on a term in the wrong place."""
+    a, b = _perturbed(seed=27, n=64)[0], _perturbed(seed=28, n=64)[0]
+    N.assert_same_expression(R.f32_rne(a * b), a * b, "a product")
+    with pytest.raises(AssertionError, match="not the same expression"):
+        N.assert_same_expression(a * b, a + b, "a product")
 
 
 def test_a_bound_must_be_shaped_like_its_value():

@@ -19,7 +19,9 @@ Three things the result is not:
 - Not second order. Products of two error terms are dropped.
 - Not a distance from the real number, but from an *emulation*. Rounding
   the caller already reproduced in its float64 reference is excluded by a
-  smaller `depth`; see `mfma_accumulation_bound`.
+  smaller `depth`; see `mfma_accumulation_bound`. `nearer` is the same
+  trade for one rounding of a value already carrying error, and is the
+  only propagator here that is exact rather than a bound.
 - Not tight over a deep unemulated reduction. The worst case grows like K
   where the real error grows like sqrt(K), 79x at K=5120, enough for the
   bound to exceed the answer it bounds. Emulated rounding and a declared
@@ -255,8 +257,52 @@ def rounded(
     x: Bounded, *, relative: float = F32_ROUNDOFF, absolute: float = 0.0
 ) -> Bounded:
     """One more rounding of a value already computed, such as a float32
-    result being stored to bf16 (`relative=2**-8`)."""
+    result being stored to bf16 (`relative=2**-8`). The rounding is *charged*:
+    see `emulated_rounding` for the same step reproduced instead."""
     return Bounded(x.value, x.error + relative * x.value.abs() + absolute)
+
+
+def nearer(x: Bounded, round_to: Callable[[torch.Tensor], torch.Tensor]) -> Bounded:
+    """`x` put through `round_to`, the rounding *emulated* into the reference
+    rather than charged: the value becomes this reference's own value rounded,
+    and what is left of the error is only the chance that the kernel's value
+    landed on a different grid point.
+
+    A rounding is monotone, so the kernel's value, somewhere within `x.error`
+    of `x.value`, rounds to a grid point somewhere between the two ends of that
+    interval rounded. Both ends are reachable, which makes the result *exact*
+    and not a bound: no smaller error is sound and no larger one is needed.
+    Most of the time the three roundings agree and the error is zero.
+
+    Nothing here reasons about step sizes, which is the point. A half-step
+    argument has to know which side of a binade boundary it is on, because the
+    grid just below a power of two is half the grid just above it, and getting
+    that wrong declares an exact equality that is a whole step out.
+
+    An input carrying *no* error is settled whatever else is true, including at
+    an exact tie: the kernel's value is then this value, and a rounding is a
+    function. Not a corner case. A sum of bf16 values accumulated in fp32 lands
+    on a bf16 tie often enough to matter (about one element in six for the
+    4-term TP reduce at the DeepSeek-V4.1 seam, falling as the term count rises
+    and as the exponents spread), so without this a seam would hand those
+    elements a whole step of error, and nothing below an RMSNorm, whose
+    denominator every element shares, could be emulated at all.
+
+    This is `Bounded.stored` generalized to a value that already carries error,
+    and takes the same `round_to` rule from `reference`. `rounded` is the
+    counterpart that charges the step instead; prefer this one wherever the
+    reference can follow the kernel onto the grid, and `rounded` only where it
+    cannot."""
+    value = round_to(x.value)
+    low = round_to(x.value - x.error)
+    high = round_to(x.value + x.error)
+    return Bounded(value, torch.maximum(value - low, high - value))
+
+
+def emulated_rounding(x: Bounded, dtype: torch.dtype = torch.bfloat16) -> Bounded:
+    """`x` rounded to `dtype` by `nearer`, for the common case of a storage
+    format named by a torch dtype rather than by a rule."""
+    return nearer(x, lambda value: R.rne_to(value, dtype))
 
 
 def exp2(x: Bounded) -> Bounded:
