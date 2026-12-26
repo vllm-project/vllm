@@ -335,6 +335,69 @@ def test_remote_kv_hit_is_taken_in_whole_blocks():
     assert swa_blocks[new_req.replay_start // BLOCK_SIZE] is not swa_manager._null_block
 
 
+@pytest.mark.parametrize(
+    ("num_tokens", "expected_local_hit", "expected_external"),
+    [
+        # local hit covers the full remote prefix (WINDOW tokens) -> keep all
+        # WINDOW tokens for the remote load so the SWA window is restored.
+        (WINDOW + 1, 0, WINDOW),
+        # a short prompt cannot reserve a full WINDOW; load its entire prefix.
+        (WINDOW // 2 + 1, 0, WINDOW // 2),
+        # a longer local hit is capped, leaving at least WINDOW tokens external.
+        (100, 64, 35),
+    ],
+)
+def test_remote_prefill_reserves_replay_window(
+    num_tokens: int,
+    expected_local_hit: int,
+    expected_external: int,
+):
+    scheduler = _replay_scheduler(
+        use_kv_connector=MockKVConfig(matched_tokens=0, is_async=True)
+    )
+    first, second = create_requests(
+        num_requests=2,
+        num_tokens=num_tokens,
+        same_prompt=True,
+        block_size=BLOCK_SIZE,
+    )
+    remote_tokens = num_tokens - 1
+    seen_local_hits: list[int] = []
+
+    def get_num_new_matched_tokens(request, num_computed_tokens):
+        if request.request_id != second.request_id:
+            return 0, False
+        seen_local_hits.append(num_computed_tokens)
+        return max(remote_tokens - num_computed_tokens, 0), True
+
+    assert scheduler.connector is not None
+    scheduler.connector.get_num_new_matched_tokens = get_num_new_matched_tokens
+    scheduler.connector.get_loaded_kv_cache_group_ids = (  # type: ignore[method-assign]
+        lambda request: (FULL, SWA)
+    )
+    _prefill(scheduler, first)
+
+    second.kv_transfer_params = {"do_remote_prefill": True}
+    scheduler.add_request(second)
+    out = scheduler.schedule()
+    assert second.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert seen_local_hits == [expected_local_hit]
+    assert expected_external == max(remote_tokens - expected_local_hit, 0)
+    assert expected_external >= min(WINDOW, remote_tokens)
+
+    scheduler.update_from_output(
+        out,
+        create_model_runner_output(
+            [first], finished_recving={second.request_id}, token_id=1000
+        ),
+    )
+    out = scheduler.schedule()
+    new_req = _new_req_data(out, second)
+    assert new_req.num_computed_tokens == remote_tokens
+    assert new_req.replay_start == 0
+    assert out.num_scheduled_tokens[second.request_id] == num_tokens - remote_tokens
+
+
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("matched", [WINDOW, 4 * BLOCK_SIZE - 1])
 def test_kv_load_carrying_window_does_not_replay(is_async, matched):
