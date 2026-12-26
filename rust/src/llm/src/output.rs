@@ -348,6 +348,10 @@ pub struct GenerateOutputStream {
     remote_prefill_cached_tokens: Option<usize>,
     raw_stream: EngineCoreOutputStream,
     request_metrics: RequestMetricsTracker,
+    /// Terminal finish reason deferred until the stream terminates or drops so
+    /// text decoding can reclassify it as `stop` if a stop string matches in
+    /// the final engine output.
+    pending_finish: Option<(f64, FinishReason)>,
     /// Removes this request's external→internal tracking edge on drop. Held for
     /// its `Drop` side effect only; never read directly.
     _request_guard: RequestGuard,
@@ -372,6 +376,7 @@ impl GenerateOutputStream {
             })),
             raw_stream,
             request_metrics,
+            pending_finish: None,
             _request_guard: request_guard,
         }
     }
@@ -452,7 +457,7 @@ impl GenerateOutputStream {
         if let Some(finish_reason) = finish_reason.as_ref()
             && !rejected
         {
-            self.request_metrics.record_finished(received_at, finish_reason.clone());
+            self.pending_finish = Some((received_at, finish_reason.clone()));
         }
         let output = GenerateOutput {
             request_id: raw.request_id,
@@ -487,7 +492,12 @@ impl Stream for GenerateOutputStream {
         let delivery = match ready!(Pin::new(&mut self.raw_stream).poll_next(cx)) {
             Some(Ok(delivery)) => delivery,
             Some(Err(error)) => return Poll::Ready(Some(Err(error.into()))),
-            None => return Poll::Ready(None),
+            None => {
+                if let Some((received_at, finish_reason)) = self.pending_finish.take() {
+                    self.request_metrics.record_finished(received_at, finish_reason);
+                }
+                return Poll::Ready(None);
+            }
         };
         Poll::Ready(Some(self.merge_delivery(delivery)))
     }
@@ -501,6 +511,14 @@ impl FusedStream for GenerateOutputStream {
 
 impl Drop for GenerateOutputStream {
     fn drop(&mut self) {
+        if let Some((received_at, finish_reason)) = self.pending_finish.take() {
+            let finish_reason = match AbortCause::current() {
+                AbortCause::StopStringMatched => FinishReason::Stop(None),
+                AbortCause::DroppedStream => finish_reason,
+            };
+            self.request_metrics.record_finished(received_at, finish_reason);
+            return;
+        }
         if self.raw_stream.is_terminated() {
             // Already terminated cleanly, no need to record abort metrics.
             return;

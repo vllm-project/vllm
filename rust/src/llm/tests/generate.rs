@@ -31,7 +31,7 @@ use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_engine_core_client::test_utils::{
     IpcNamespace, spawn_mock_engine_task, spawn_mock_engine_task_with_ready,
 };
-use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId};
+use vllm_engine_core_client::{AbortCause, EngineCoreClient, EngineCoreClientConfig, EngineId};
 use vllm_llm::{
     AdmissionLimits, EngineCoreLlm, Error, FinishReason, GenerateOutputStreamExt as _,
     GeneratePromptInfo, GenerateRequest, WeightVersionSpan, WeightVersions,
@@ -1743,6 +1743,65 @@ async fn dropping_stream_records_abort_terminal_request_metrics() {
     )));
     assert!(rendered.contains(&format!(
         "vllm:request_num_preemptions_count{{model_name=\"{model_name}\",engine=\"5\"}} 1"
+    )));
+
+    llm.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_string_match_on_terminal_length_output_records_stop_metric() {
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_id = EngineId::from_engine_index(7);
+    let model_name = request_metrics_model_name("stop-terminal-model");
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        engine_id,
+        |dealer, push| {
+            Box::pin(async move {
+                let add = recv_engine_message(dealer).await;
+                assert_eq!(add[0].as_ref(), &[0x00]);
+                let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        engine_index: 7,
+                        timestamp: 10.0,
+                        outputs: vec![request_output(
+                            &request.request_id,
+                            vec![1, 2],
+                            Some(EngineCoreFinishReason::Length),
+                        )],
+                        finished_requests: Some(BTreeSet::from([request.request_id])),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    );
+
+    let llm = connect_async_llm_with_ipc(handshake_address, 0, &model_name, &ipc).await;
+    let mut request = sample_generate_request("req-stop-terminal", 2);
+    request.arrival_time = None;
+    let mut stream = llm.generate(request).await.unwrap();
+    let final_output = stream.next().await.unwrap().unwrap();
+    assert_eq!(final_output.token_ids, vec![1, 2]);
+    assert_eq!(final_output.finish_reason, Some(FinishReason::Length));
+
+    AbortCause::StopStringMatched.drop_as(stream);
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    let rendered = METRICS.render().unwrap();
+    assert!(rendered.contains(&format!(
+        "vllm:request_success_total{{model_name=\"{model_name}\",engine=\"7\",finished_reason=\"stop\"}} 1"
+    )));
+    assert!(rendered.contains(&format!(
+        "vllm:request_success_total{{model_name=\"{model_name}\",engine=\"7\",finished_reason=\"length\"}} 0"
     )));
 
     llm.shutdown().await.unwrap();
