@@ -719,7 +719,12 @@ def _moe_reference(
                 av, as_, aa = nvfp4_quantize(a)
                 a = dequant_nvfp4(av, as_) * (aa / 1536)[:, None]
         else:
-            w = dequant_mxfp8(w, s).double()
+            if w.dtype == torch.uint8:
+                # MXFP4 packs E2M1 like NVFP4 but shares an E8M0 scale per 32.
+                scales = torch.exp2(s.float() - 127).repeat_interleave(2, -1)
+                w = dequant_nvfp4(w, scales).double()
+            else:
+                w = dequant_mxfp8(w, s).double()
             if quantize:
                 a = dequant_mxfp8(*mxfp8_quantize(a))
         return (a.double() @ w.T).bfloat16()
@@ -823,6 +828,33 @@ def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int, a16: bool
     scale = ref.abs().max().item()
     assert scale > 0.1
     torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
+
+
+@pytest.mark.skipif(not _is_rocm, reason="ROCm Quark experts")
+@pytest.mark.parametrize("tokens", [1, 33, 1024])
+def test_quark_w4a8_layer(dist_init, tokens):
+    """Packed MXFP4 weights and MXFP8 inputs for both decode and prefill."""
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("MXFP4 expert GEMMs require gfx950")
+    weights = _random_moe_weights("mxfp8")
+    for name in ("experts.w13_weight", "experts.w2_weight"):
+        e, n, k = weights[name].shape
+        weights[name] = torch.randint(
+            256, (e, n, k // 2), dtype=torch.uint8, device="cuda"
+        )
+    moe = _build_moe("mxfp4", weights)
+    for name, param in moe.named_parameters():
+        assert torch.equal(param, weights[name])
+    x = torch.randn(tokens, 512, device="cuda").bfloat16()
+    out = moe(x)
+    # Sample across the prefill rather than running a Python loop over 1024 rows.
+    rows = [0, tokens // 2, tokens - 1] if tokens > 1 else [0]
+    ref = _moe_reference(moe, weights, x[rows], MOE_CONFIG)
+    scale = ref.abs().max().item()
+    assert scale > 0.1
+    torch.testing.assert_close(out[rows], ref, atol=1e-2 * scale, rtol=2e-2)
 
 
 @pytest.mark.skipif(
@@ -1166,6 +1198,15 @@ def test_rocm_activation_override(dist_init, monkeypatch):
     null_args = QuantizationConfigArgs(moe=QuantSpec(activation=None))
     assert build_a16("nvfp4", null_args) is True
     assert build_a16("mxfp8", null_args) is True
+
+    # Quark's packed MXFP4 layout cannot be sent to the NVFP4 W4A16 kernel.
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: True)
+    assert build_a16("mxfp4") is False
+    with pytest.raises(ValueError, match="MXFP8 activations"):
+        build_a16("mxfp4", null_args)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: False)
+    with pytest.raises(ValueError, match="gfx950"):
+        build_a16("mxfp4")
 
     monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: False)
     nvfp4_args = QuantizationConfigArgs(moe=QuantSpec(activation="nvfp4_per_token"))

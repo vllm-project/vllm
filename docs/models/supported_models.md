@@ -827,6 +827,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     on mixed NVFP4/MXFP8 checkpoints (for example,
     `--quantization-config '{"targets": {"re:.*layers\\.([0-9]|1[0-9])\\.mlp\\.experts": {"activation": "nvfp4_per_token"}}}'`
     for NVFP4 layers 0–19).
+    On gfx950, Inkling 2 Mini also accepts AMD Quark checkpoints with packed MXFP4
+    routed experts and dynamic MXFP8 (E4M3) activations for both prefill and decode.
+    Both use E8M0 scales per 32 values. Attention and the router must be unquantized.
 
 !!! note
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.

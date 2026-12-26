@@ -777,6 +777,65 @@ def test_quant_config_without_companion(tmp_path, quantization_config, expected)
     assert model_config.quantization == expected
 
 
+def _quark_w4a8_config():
+    mx = dict(qscheme="per_group", ch_axis=-1, group_size=32, scale_format="e8m0")
+    return {
+        "quant_method": "quark",
+        "global_quant_config": {
+            "weight": dict(mx, dtype="fp4", is_dynamic=False),
+            "input_tensors": dict(mx, dtype="fp8_e4m3", is_dynamic=True),
+        },
+        "exclude": ["*attn*", "*mlp.gate", "*sconv*", "*embed*", "*visual*"],
+        "layer_quant_config": {},
+        "layer_type_quant_config": {},
+        "export": {
+            "weight_format": "real_quantized",
+            "kv_cache_group": [],
+            "pack_method": "reorder",
+        },
+    }
+
+
+@pytest.mark.skipif(not _is_rocm, reason="ROCm Quark experts")
+def test_quark_w4a8_config(tmp_path):
+    from vllm.config import LoadConfig, ModelConfig
+    from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+    from vllm.model_executor.model_loader.weight_utils import get_quant_config
+    from vllm.models.inkling2.amd.model import _expert_format
+
+    config = {**TINY_LOOP_CONFIG, "quantization_config": _quark_w4a8_config()}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    model = ModelConfig(
+        model=str(tmp_path), skip_tokenizer_init=True, tokenizer_mode="hf"
+    )
+    assert model.quantization == "quark"
+    quant = get_quant_config(model, LoadConfig())
+    assert isinstance(quant, QuarkConfig)
+    assert _expert_format(quant, 0) == "mxfp4"
+
+
+@pytest.mark.skipif(not _is_rocm, reason="ROCm Quark experts")
+@pytest.mark.parametrize("invalid", ["w4a4", "static", "axis", "attention", "exclude"])
+def test_quark_w4a8_rejects_unsupported(invalid):
+    from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+    from vllm.models.inkling2.amd.model import _expert_format
+
+    config = _quark_w4a8_config()
+    activation = config["global_quant_config"]["input_tensors"]
+    if invalid == "w4a4":
+        activation["dtype"] = "fp4"
+    elif invalid == "static":
+        activation["is_dynamic"] = False
+    elif invalid == "axis":
+        activation["ch_axis"] = 0
+    elif invalid == "attention":
+        config["layer_quant_config"]["*attn.wq_du"] = {}
+    else:
+        config["exclude"].append("model.llm.layers.1.mlp.experts")
+    with pytest.raises(ValueError, match="Inkling2"):
+        _expert_format(QuarkConfig.from_config(config), 1)
+
+
 def test_non_native_companion_does_not_override_outer_method(tmp_path):
     _write_quant_companion(tmp_path, quant_method="modelopt")
     model_config = _make_model_config(tmp_path, RELEASED_QUANTIZATION_CONFIGS["NVFP4"])

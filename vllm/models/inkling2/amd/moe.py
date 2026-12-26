@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Inkling2 mixture-of-experts layer (routed experts only, NVFP4 or MXFP8).
+"""Inkling2 mixture-of-experts layer (routed experts only, NVFP4, MXFP8 or MXFP4).
 
 Experts are sharded contiguously over the TP group (EP size = TP size); each
 rank returns the full all-reduced bf16 output. Checkpoint names under
@@ -39,11 +39,12 @@ from .ops.activation import swiglu_quantize
 from .ops.moe import NUM_COUNTERS, combine, route
 from .ops.nvfp4 import nvfp4_quantize
 
-QuantFormat = Literal["nvfp4", "mxfp8"]
+QuantFormat = Literal["nvfp4", "mxfp8", "mxfp4"]
 
 _QUANTIZED_ACT_KEY: dict[QuantFormat, QuantKey] = {
     "nvfp4": kNvfp4DynamicToken,
     "mxfp8": kMxfp8Dynamic,
+    "mxfp4": kMxfp8Dynamic,
 }
 
 
@@ -107,8 +108,8 @@ def _bf16_activations(quant_format: QuantFormat, prefix: str = "") -> bool:
 
     An explicit `--quantization-config` override (`moe.activation` or
     per-layer `targets`) overrides the default: `null` selects bf16
-    activations, while `nvfp4_per_token` (NVFP4 experts) and `mxfp8` (MXFP8
-    experts) select quantized activations.
+    activations, while `nvfp4_per_token` (NVFP4 experts) and `mxfp8` (MX
+    experts) select quantized activations. MXFP4 requires MXFP8 activations.
     """
     spec = _expert_quant_spec(prefix)
     if spec is not None:
@@ -172,6 +173,13 @@ class Inkling2Experts(nn.Module):
         super().__init__()
         self.nvfp4 = quant_format == "nvfp4"
         self.bf16_activations = _bf16_activations(quant_format, prefix)
+        if quant_format == "mxfp4":
+            from vllm.platforms.rocm import on_gfx950
+
+            if not on_gfx950() or self.bf16_activations:
+                raise ValueError(
+                    "Inkling2 MXFP4 experts require gfx950 and MXFP8 activations"
+                )
         self.ep_rank = get_tensor_model_parallel_rank()
         self.ep_size = get_tensor_model_parallel_world_size()
         assert config.n_routed_experts % self.ep_size == 0
@@ -181,8 +189,9 @@ class Inkling2Experts(nn.Module):
         self.up_cap = config.mlp_up_softcap
         hidden, inter = config.hidden_size, config.intermediate_size
         self.hidden_size, self.intermediate_size = hidden, inter
-        pack, group = (2, 16) if self.nvfp4 else (1, 32)
-        weight_dtype = torch.uint8 if self.nvfp4 else torch.float8_e4m3fn
+        pack = 1 if quant_format == "mxfp8" else 2
+        group = 16 if self.nvfp4 else 32
+        weight_dtype = torch.float8_e4m3fn if pack == 1 else torch.uint8
         scale_dtype = torch.float8_e4m3fn if self.nvfp4 else torch.uint8
         for name, (n, k) in (("w13", (2 * inter, hidden)), ("w2", (hidden, inter))):
             self._register(f"{name}_weight", (n, k // pack), weight_dtype)
