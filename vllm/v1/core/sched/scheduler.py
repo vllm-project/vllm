@@ -602,23 +602,30 @@ class Scheduler(SchedulerInterface):
             1, request.num_output_placeholder_steps * self.num_sampled_tokens_per_step
         )
 
+    @property
+    def _mamba_cache_grid(self) -> int:
+        """Token grid on which Mamba prefix-cache checkpoints lie."""
+        return self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
+
     def _validate_prefill_chunk_alignment(self) -> None:
         """Reject configs under which an aligned prefill could never advance."""
         alignment = self.prefill_chunk_alignment
         config = self.scheduler_config
-        # Beside a decode per other request, one aligned chunk plus the token
-        # that `_clip_prefill_chunk_end` keeps with it must fit.
-        min_budget = alignment + self.max_num_running_reqs
+        tail_tokens = max(1, self.num_prefill_lookahead - 1)
+        # Beside a decode per other request, one aligned chunk plus the tail
+        # tokens that `_clip_prefill_chunk_end` keeps with it must fit.
+        min_budget = alignment + tail_tokens + self.max_num_running_reqs - 1
         if self.max_num_scheduled_tokens < min_budget:
             raise ValueError(
                 f"Prefill chunks aligned to {alignment} tokens need "
                 f"max_num_batched_tokens >= {min_budget} with "
                 f"max_num_seqs={self.max_num_running_reqs}."
             )
-        if 0 < config.long_prefill_token_threshold <= alignment:
+        min_threshold = alignment + tail_tokens
+        if 0 < config.long_prefill_token_threshold < min_threshold:
             raise ValueError(
-                "long_prefill_token_threshold must be above the prefill chunk "
-                f"alignment ({alignment})."
+                "long_prefill_token_threshold must be at least "
+                f"{min_threshold} with prefill chunk alignment ({alignment})."
             )
         if config.disable_chunked_mm_input:
             raise ValueError(
@@ -626,16 +633,14 @@ class Scheduler(SchedulerInterface):
                 "alignment."
             )
         if self.need_mamba_block_aligned_split:
-            cache_grid = (
-                self.hash_block_size
-                if self.mamba_partial_cache_hit
-                else self.block_size
-            )
-            # Without internal checkpoints a chunk could have to stop one token
-            # before the prompt's end.
+            cache_grid = self._mamba_cache_grid
+            # Without internal checkpoints aligned to `cache_grid`, a chunk
+            # could have to stop one token before the prompt's end.
             if (
                 cache_grid % alignment != 0
                 or not self.mamba_has_prefill_checkpoint_blocks
+                or self.mamba_prefill_checkpoint_alignment is None
+                or cache_grid % self.mamba_prefill_checkpoint_alignment != 0
             ):
                 raise ValueError(
                     f"Prefix caching every {cache_grid} tokens does not fit the "
@@ -700,16 +705,16 @@ class Scheduler(SchedulerInterface):
         )
         if use_internal_checkpoint:
             last_cache_position = 0
+        max_prefill_tokens = self.max_num_scheduled_tokens
+        long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
+        if long_prefill_threshold > 0:
+            max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
         # Invariant: slot p holds the state after exactly (p + 1) * block_size
         # tokens. State is written at chunk ends, so chunk ends must be block
         # aligned. Exempt: the prompt's last chunk, whose slot decode advances
         # to the boundary. A block too wide for one chunk advances sub-block
         # and re-aligns at the next boundary.
         if end < prefill_end:
-            max_prefill_tokens = self.max_num_scheduled_tokens
-            long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
-            if long_prefill_threshold > 0:
-                max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
             aligned_end = end // block_size * block_size
             if aligned_end > start or block_size <= max_prefill_tokens:
                 end = aligned_end
@@ -734,21 +739,72 @@ class Scheduler(SchedulerInterface):
             and junction <= request.num_prompt_tokens
             else block_floored
         )
+        prefill_chunk_alignment = getattr(self, "prefill_chunk_alignment", 1)
+        min_tail = (
+            max(2, self.num_prefill_lookahead) if prefill_chunk_alignment > 1 else 0
+        )
+        # Under `prefill_chunk_alignment > 1`, a final chunk cannot stop inside
+        # the forbidden tail window (`request.num_tokens - s < min_tail`)
+        # because `_clip_prefill_chunk_end` would back it off. Skip an optional
+        # junction there, and when no earlier checkpoint-valid start after
+        # `start` can finish within `max_prefill_tokens`, let the final chunk
+        # cross `s` (`MambaManager.prepare_prefill_checkpoint` marks the
+        # skipped mid-block slot in `_mid_block_states` so it is never cached).
+        max_ckpt = max(prompt_checkpoint, last_cache_position)
+
+        def _skip_forbidden_tail_stop(s: int) -> bool:
+            if not (end >= prefill_end and min_tail > 0 and s > 0):
+                return False
+            if request.num_tokens - s >= min_tail:
+                return False
+            if use_internal_checkpoint:
+                return False
+            best_backed = min(
+                max_ckpt - ckpt_block_size,
+                (s - 1) // ckpt_block_size * ckpt_block_size,
+            )
+            return not (
+                best_backed > start
+                and request.num_tokens - best_backed <= max_prefill_tokens
+            )
+
+        def _skip_junction_stop(j: int) -> bool:
+            if not (end >= prefill_end and min_tail > 0 and j > 0):
+                return False
+            if request.num_tokens - j < min_tail:
+                return True
+            if self.mamba_partial_cache_hit and j % block_size != 0:
+                next_b = (j // block_size + 1) * block_size
+                if (
+                    next_b < request.num_tokens
+                    and request.num_tokens - next_b < min_tail
+                    and max_ckpt <= j
+                ):
+                    return True
+            return False
+
         stops = (
             # Same invariant: a chunk starting mid-block stops at the boundary
             # rather than running past it.
             next_block_boundary
-            if start % block_size != 0 and not use_internal_checkpoint
+            if start % block_size != 0
+            and not use_internal_checkpoint
+            and not _skip_forbidden_tail_stop(next_block_boundary)
             else 0,
             # Never run past the last cacheable block boundary mid-chunk.
-            last_cache_position,
+            0
+            if _skip_forbidden_tail_stop(last_cache_position)
+            else last_cache_position,
             # Stop at the prompt checkpoint unless the backend saves it internally.
             tail_boundary
             if last_cache_position < tail_boundary < request.num_prompt_tokens
+            and not _skip_forbidden_tail_stop(tail_boundary)
             else 0,
             # Marconi shared-prefix junction: cache its state so sibling
             # requests sharing the prefix can reuse it.
-            junction_stop if start < junction < end else 0,
+            junction_stop
+            if start < junction < end and not _skip_junction_stop(junction_stop)
+            else 0,
         )
         # Stop at the earliest mandatory position strictly inside the chunk.
         end = min((s for s in stops if start < s < end), default=end)
@@ -773,6 +829,9 @@ class Scheduler(SchedulerInterface):
         request: Request,
         num_computed_tokens: int,
         num_new_tokens: int,
+        *,
+        encoder_clipped: bool = False,
+        encoder_must_advance: bool = False,
     ) -> int:
         """Never end a prefill chunk within num_prefill_lookahead of the
         prefill end, nor off prefill_chunk_alignment.
@@ -788,13 +847,90 @@ class Scheduler(SchedulerInterface):
         one-token chunk runs as a decode, on other kernels than a prefill.
         """
         remaining = request.num_tokens - num_computed_tokens - num_new_tokens
-        if 0 < remaining < self.num_prefill_lookahead:
+        clipped_for_lookahead = 0 < remaining < self.num_prefill_lookahead
+        if clipped_for_lookahead:
             num_new_tokens -= self.num_prefill_lookahead - remaining
         if remaining > 0 and self.prefill_chunk_alignment > 1:
-            end = num_computed_tokens + num_new_tokens
-            end -= end % self.prefill_chunk_alignment
+            orig_end = num_computed_tokens + num_new_tokens
+            end = orig_end - orig_end % self.prefill_chunk_alignment
             if end == request.num_tokens - 1:
                 end -= self.prefill_chunk_alignment
+            if self.need_mamba_block_aligned_split:
+                cache_grid = self._mamba_cache_grid
+                max_prefill_tokens = self.max_num_scheduled_tokens
+                long_prefill_threshold = (
+                    self.scheduler_config.long_prefill_token_threshold
+                )
+                if long_prefill_threshold > 0:
+                    max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
+                tail_tokens = max(1, self.num_prefill_lookahead - 1)
+                can_checkpoint_tail = cache_grid + tail_tokens <= max_prefill_tokens
+                if (
+                    end != orig_end
+                    or clipped_for_lookahead
+                    or encoder_clipped
+                    or (can_checkpoint_tail and end % cache_grid != 0)
+                ):
+                    # Backing off off the Mamba checkpoint grid (including via
+                    # an encoder cap) leaves the next step unable to export an
+                    # internal prefill checkpoint, so
+                    # `_mamba_block_aligned_split` would stop again at the same
+                    # boundary. Keep clipped ends on `cache_grid` whenever a
+                    # full grid step plus tail fits in a chunk (or a grid
+                    # boundary lies ahead of `num_computed_tokens`), unless a
+                    # solo/encoder-scheduled step must advance sub-block to
+                    # drain its encoder budget.
+                    grid_end = orig_end - orig_end % cache_grid
+                    if grid_end == request.num_tokens - 1:
+                        grid_end -= cache_grid
+                    if grid_end > num_computed_tokens or (
+                        can_checkpoint_tail and not encoder_must_advance
+                    ):
+                        end = grid_end
+                block_size = self.cache_config.block_size
+                if (
+                    can_checkpoint_tail
+                    and self.mamba_partial_cache_hit
+                    and end > num_computed_tokens
+                    and end % block_size != 0
+                ):
+                    # When partial hits allow stopping mid-block on
+                    # `cache_grid`, do not land at or past both
+                    # `prompt_checkpoint` and `last_cache_pos` right before a
+                    # block boundary inside the forbidden tail window if the
+                    # backed-off start can still finish the prefill in one
+                    # checkpointed chunk.
+                    next_block = (end // block_size + 1) * block_size
+                    min_tail = max(2, self.num_prefill_lookahead)
+                    if (
+                        next_block < request.num_tokens
+                        and request.num_tokens - next_block < min_tail
+                    ):
+                        prompt_ckpt = get_reusable_prefix_length(
+                            request.num_prompt_tokens,
+                            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+                            alignment_tokens=cache_grid,
+                        )
+                        last_cache_pos = get_reusable_prefix_length(
+                            request.num_tokens,
+                            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+                            alignment_tokens=block_size,
+                        )
+                        if max(prompt_ckpt, last_cache_pos) <= end:
+                            backed_end = (
+                                max(0, prompt_ckpt - cache_grid)
+                                if prompt_ckpt > last_cache_pos
+                                else end - end % block_size
+                            )
+                            if (
+                                backed_end > num_computed_tokens
+                                or (
+                                    backed_end == num_computed_tokens
+                                    and num_computed_tokens % cache_grid == 0
+                                    and not encoder_must_advance
+                                )
+                            ) and request.num_tokens - backed_end <= max_prefill_tokens:
+                                end = backed_end
             num_new_tokens = end - num_computed_tokens
         return max(num_new_tokens, 0)
 
@@ -939,6 +1075,7 @@ class Scheduler(SchedulerInterface):
             evictions: list[tuple[str, int]] = []
             encoder_compute_cost = 0
             new_cache_hits: list[int] | None = None
+            pre_encoder_tokens = num_new_tokens
             if request.has_encoder_inputs:
                 new_cache_hits = []
                 (
@@ -961,8 +1098,17 @@ class Scheduler(SchedulerInterface):
                     encoder_compute_budget - new_encoder_compute_budget
                 )
 
+            encoder_clipped = num_new_tokens < pre_encoder_tokens
+            encoder_must_advance = encoder_clipped and (
+                bool(encoder_inputs_to_schedule)
+                or (not scheduled_running_reqs and not scheduled_new_reqs)
+            )
             num_new_tokens = self._clip_prefill_chunk_end(
-                request, request.num_computed_tokens, num_new_tokens
+                request,
+                request.num_computed_tokens,
+                num_new_tokens,
+                encoder_clipped=encoder_clipped,
+                encoder_must_advance=encoder_must_advance,
             )
 
             if num_new_tokens == 0:
@@ -1580,6 +1726,7 @@ class Scheduler(SchedulerInterface):
                             pad_spec_decode = False
 
                     # Schedule encoder inputs.
+                    pre_encoder_tokens = num_new_tokens
                     if request.has_encoder_inputs:
                         (
                             encoder_inputs_to_schedule,
@@ -1597,8 +1744,17 @@ class Scheduler(SchedulerInterface):
                             publication_inputs=publication_inputs,
                         )
 
+                    encoder_clipped = num_new_tokens < pre_encoder_tokens
+                    encoder_must_advance = encoder_clipped and (
+                        bool(encoder_inputs_to_schedule)
+                        or (not scheduled_running_reqs and not scheduled_new_reqs)
+                    )
                     num_new_tokens = self._clip_prefill_chunk_end(
-                        request, num_computed_tokens, num_new_tokens
+                        request,
+                        num_computed_tokens,
+                        num_new_tokens,
+                        encoder_clipped=encoder_clipped,
+                        encoder_must_advance=encoder_must_advance,
                     )
 
                     if (

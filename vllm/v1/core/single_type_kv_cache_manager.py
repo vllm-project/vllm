@@ -3037,7 +3037,9 @@ class MambaManager(SingleTypeKVCacheManager):
         if block_idx >= len(blocks):
             return None
         source_block = blocks[block_idx]
-        if source_block.is_null:
+        if source_block.is_null or block_idx in self._mid_block_states.get(
+            request.request_id, ()
+        ):
             return None
         # Already keyed here by a hit or an earlier step; re-caching would
         # mark it cached this step and defer every sibling that hits it.

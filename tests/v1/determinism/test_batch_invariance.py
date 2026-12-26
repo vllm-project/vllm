@@ -477,12 +477,18 @@ def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
 
     mismatches = []
     try:
-        for num_tokens in (4096, 4130) if enable_prefix_caching else (65, 129, 193):
+        # 577 (= 576 + 1 on Qwen3.5-0.8B) crosses block 0 from mid-block
+        # (512 -> 577), so its block-0 state is intentionally not cached and
+        # its repeat has 0 cached tokens (also max_cache_hit_length < 576).
+        for num_tokens in (
+            (577, 4096, 4130) if enable_prefix_caching else (65, 129, 193)
+        ):
             p = prompt(num_tokens)
             (alone,) = llm.generate([p], sp, use_tqdm=False)
             if enable_prefix_caching:
                 (other,) = llm.generate([p], sp, use_tqdm=False)
-                assert other.num_cached_tokens
+                if num_tokens != 577:
+                    assert other.num_cached_tokens
             else:
                 # The filler's second chunk leaves `num_tokens - 1` of the budget.
                 filler = prompt(2 * budget - (num_tokens - 1))
