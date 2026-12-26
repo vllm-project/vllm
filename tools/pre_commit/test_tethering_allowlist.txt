@@ -170,3 +170,4 @@ tests/transformers_utils/test_utils.py  # CI jobs disabled pending locked cmake 
 # collectives on 8 GPUs with NVLink multicast; no CI job has that hardware.
 tests/models/ergo/nvidia/specialized_decode/test_collectives.py  # needs 8 SM100 GPUs with NVLink multicast; no job
 tests/models/ergo/nvidia/specialized_decode/test_kernels.py  # SM100 CuTe DSL kernels next to the 8-GPU collectives; no job
+tests/v1/e2e/spec_decode/test_dmtp.py  # requires local matching DMTP checkpoints pending a vllm-project mirror

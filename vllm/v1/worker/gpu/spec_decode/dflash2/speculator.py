@@ -141,6 +141,7 @@ class CandidateSampler:
         draft_logits: DraftLogitsCache | None,
         use_fp64: bool,
         draft_watermarker: DraftWatermarker | None = None,
+        cache_logits: bool = True,
     ) -> None:
         candidate_ids = candidate_ids.contiguous()
         sample_pos = sample_pos.contiguous()
@@ -175,7 +176,7 @@ class CandidateSampler:
                 num_warps=1,
             )
 
-        if draft_logits is not None:
+        if draft_logits is not None and cache_logits:
             self._cache_draft_logits(
                 candidate_ids,
                 num_reqs * self.num_steps,

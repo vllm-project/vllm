@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+from transformers import Qwen3Config, Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm.config import CacheConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.speculative import SpeculativeConfig
@@ -20,6 +20,7 @@ from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
     Qwen4ExpForConditionalGenerationConfig,
 )
+from vllm.model_executor.models.qwen3_dflash import _resolve_layer_attention
 from vllm.models.qwen4_exp.amd.model_state import (
     Qwen4ExpModelState as AmdQwen4ExpModelState,
 )
@@ -31,6 +32,10 @@ from vllm.models.qwen4_exp.nvidia.model import (
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+from vllm.v1.worker.gpu.spec_decode.dmtp.config import DMTPSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+    get_eagle3_aux_layers_from_config,
+)
 
 from ...utils import spawn_new_process_for_each_test
 
@@ -88,6 +93,86 @@ def test_qwen4_moe_checkpoint_config_loads(qwen4_model_config: ModelConfig) -> N
     assert arch == "Qwen4MoeForConditionalGeneration"
     qwen4_exp = import_module("vllm.models.qwen4_exp")
     assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Qwen4 DMTP needs CUDA")
+def test_qwen4_dmtp_checkpoint_uses_hc_mix_and_eight_queries(
+    qwen4_model_config: ModelConfig,
+    tmp_path,
+) -> None:
+    target = ModelConfig(
+        qwen4_model_config.model,
+        skip_tokenizer_init=True,
+        language_model_only=True,
+        dtype="bfloat16",
+        max_model_len=128,
+    )
+    draft_dir = tmp_path / "dmtp"
+    draft_dir.mkdir()
+    draft_config = Qwen3Config(
+        architectures=["DFlash2DraftModel"],
+        vocab_size=64,
+        hidden_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        num_hidden_layers=2,
+        max_position_embeddings=128,
+        is_causal=False,
+        layer_types=["sliding_attention", "full_attention"],
+        use_sliding_window=True,
+        sliding_window=65,
+        max_window_layers=1,
+        dflash_config={
+            "block_size": 8,
+            "known_prefix_tokens": 2,
+            "sample_from_anchor": True,
+            "mtp_t1_residual": True,
+            "mtp_t1_residual_type": "frozen_t1_lowrank_rmsnorm",
+            "mtp_t1_input_slot": 1,
+            "mtp_proposal_token_count": 1,
+            "dflash_proposal_token_count": 6,
+            "feature_source": "post_next_hc_mix",
+            "target_layer_ids": [0, 1],
+            "use_hc": True,
+            "use_final_hc_mixer": True,
+            "hc_per_branch_norm": True,
+            "hc_count": 2,
+            "hc_lowrank": 4,
+            "hc_method": "gated_residual_simple",
+            "hc_final_method": "gated_residual_simple",
+            "use_attn_output_gate": True,
+            "mtp_t1_residual_rank": 4,
+            "mtp_t1_residual_eps": 1e-6,
+            "zero_centered_gamma": {
+                "block_norms": True,
+                "hidden_norm": True,
+                "hc_norm": True,
+            },
+            "scored_query_slots": [1, 2, 3, 4, 5, 6],
+            "swa_window_size": 64,
+        },
+    )
+    draft_config.save_pretrained(draft_dir)
+    spec = SpeculativeConfig(
+        method="dmtp",
+        model=str(draft_dir),
+        num_speculative_tokens=7,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+    )
+    assert spec.draft_model_config.architectures == ["DFlash2Qwen4DMTPDraftModel"]
+    assert resolve_aux_hidden_state_source(spec) == "hc_mix"
+    assert get_eagle3_aux_layers_from_config(spec) == (1, 2)
+    assert spec.speculator_config.num_query_tokens == 8
+    assert spec.speculator_config.num_hash_lookahead_tokens == 1
+    assert isinstance(spec.speculator_config, DMTPSpeculatorConfig)
+    assert spec.speculator_config.suffix_score_start == 1
+    assert _resolve_layer_attention(spec.draft_model_config.hf_config, 0) == (65, False)
+    assert _resolve_layer_attention(spec.draft_model_config.hf_config, 1) == (
+        None,
+        False,
+    )
 
 
 @pytest.mark.parametrize("source", ["hc_mean", "hc_mix", None, "invalid"])

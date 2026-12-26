@@ -12,6 +12,7 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods 
 - [LiLiCorr](lilicorr.md)
 - [DSpine](#dspine)
 - [Multi-Token Prediction (MTP)](mtp.md)
+- [DMTP (native MTP + DFlash2)](dmtp.md)
 - [DFly](dfly.md)
 - [Single- and Double-Forward Drafting](single_forward.md)
 - [Hierarchical LM Head (Experimental)](hierarchical_lm_head.md)
