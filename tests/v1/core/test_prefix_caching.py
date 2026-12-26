@@ -6,19 +6,21 @@ import copy
 import gc
 import weakref
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import replace
 from functools import partial
 from math import lcm
 from types import MethodType, SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 
 import vllm.v1.core.kv_cache_manager as kv_cache_manager
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
-from vllm.config import KVTransferConfig, VllmConfig
+from tests.config_utils import create_test_vllm_config
+from vllm.config import HiSparseConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_GPU,
@@ -63,12 +65,15 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
+    FullAttentionManager,
     HiSparseDeviceManager,
     HiSparseHostManager,
     HiSparseHotManager,
     MambaManager,
     SparseSlidingWindowManager,
 )
+from vllm.v1.engine import FinishReason
+from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseTransferCommand
 from vllm.v1.kv_cache_interface import (
@@ -1372,7 +1377,7 @@ def test_hisparse_async_import_preserves_hot_transition_reservation(tmp_path):
     assert manager.allocate_slots(first, 2 * block) is not None
 
 
-def _hot_transition_scheduler(tmp_path, max_num_batched_tokens):
+def _hot_transition_scheduler(tmp_path, max_num_batched_tokens, **kwargs):
     from .utils import create_scheduler
 
     (tmp_path / "config.json").write_text(
@@ -1386,12 +1391,13 @@ def _hot_transition_scheduler(tmp_path, max_num_batched_tokens):
         long_prefill_token_threshold=96,
         max_num_seqs=2,
         num_blocks=38,
+        **kwargs,
     )
     config = template.vllm_config
     config.kv_transfer_config = KVTransferConfig(
         kv_connector="HiSparseConnector", kv_role="kv_both"
     )
-    return Scheduler(
+    return type(template)(
         vllm_config=config,
         kv_cache_config=make_hisparse_kv_cache_config(38, 64, num_device_groups=3),
         block_size=HISPARSE_BLOCK_SIZE,
@@ -1400,9 +1406,11 @@ def _hot_transition_scheduler(tmp_path, max_num_batched_tokens):
     )
 
 
-def _finish_hisparse_step(scheduler, output, sampled_tokens):
+def _finish_hisparse_step(
+    scheduler, output, sampled_tokens, *, complete_transfers=True
+):
     command = output.kv_connector_metadata.command
-    completed = {t.transfer_id: 1 for t in command.page_transfers}
+    enqueued = {t.transfer_id: 1 for t in command.page_transfers}
     ids = list(output.num_scheduled_tokens)
     scheduler.update_from_output(
         output,
@@ -1411,11 +1419,98 @@ def _finish_hisparse_step(scheduler, output, sampled_tokens):
             sampled_token_ids=[sampled_tokens.get(req_id, []) for req_id in ids],
             kv_connector_output=KVConnectorOutput(
                 kv_connector_worker_meta=HiSparseConnectorWorkerMetadata(
-                    completed, completed
+                    enqueued, enqueued if complete_transfers else {}
                 )
             ),
         ),
     )
+    return enqueued
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_hisparse_reset_prefix_cache_waits_for_write_backs(tmp_path, async_scheduling):
+    scheduler = _hot_transition_scheduler(
+        tmp_path,
+        max_num_batched_tokens=160,
+        enable_prefix_caching=True,
+        async_scheduling=async_scheduling,
+    )
+    manager = scheduler.kv_cache_manager
+    coordinator = get_hisparse_coordinator(manager)
+    tokens = list(range(HISPARSE_BLOCK_SIZE + 1))
+    request = make_request("running", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    scheduler.add_request(request)
+    counts = _finish_hisparse_step(
+        scheduler, scheduler.schedule(), {"running": [7]}, complete_transfers=False
+    )
+
+    assert coordinator.pending_transfers
+    assert not scheduler.deferred_frees
+    assert not scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert not scheduler.reset_prefix_cache()
+    assert scheduler.running == [request]
+    assert not scheduler.waiting
+    assert request.num_computed_tokens == len(tokens)
+
+    host_block = manager.get_blocks(request.request_id).blocks[0][0]
+    coordinator.update_transfers({}, counts)
+    assert not coordinator.has_pending_work()
+    assert host_block.block_hash is not None
+    if async_scheduling:
+        decode = scheduler.schedule()
+        assert not coordinator.has_pending_work()
+        assert not scheduler.reset_prefix_cache(reset_running_requests=True)
+        _finish_hisparse_step(scheduler, decode, {"running": [8]})
+
+    assert not scheduler.reset_prefix_cache()
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert not scheduler.running
+    assert list(scheduler.waiting) == [request]
+    assert request.num_computed_tokens == 0
+
+    # Duplicate acknowledgments must not republish hashes after a reset.
+    coordinator.update_transfers({}, counts)
+    assert host_block.block_hash is None
+    assert not coordinator.gpu_copies
+
+
+@pytest.mark.parametrize("collect_stats", [False, True])
+def test_hisparse_keep_pause_preserves_inflight_output(collect_stats):
+    config = create_test_vllm_config()
+    config.scheduler_config.async_scheduling = True
+    config.cache_config.enable_extensible_kv_cache = False
+    executor = Mock(vllm_config=config, is_sleeping=False)
+    layer = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    )
+    executor.get_kv_cache_layer_configs.return_value = [{"layer": layer}]
+    executor.get_supported_kv_cache_layouts.return_value = [["LBNHC"]]
+    executor.determine_available_memory.return_value = [1 << 24]
+    executor.execute_model.return_value = Future()
+    executor.execute_model.return_value.set_result(ModelRunnerOutput(req_ids=[]))
+    executor.sample_tokens.return_value = Future()
+    executor.sample_tokens.return_value.set_result(
+        ModelRunnerOutput(req_ids=["req"], sampled_token_ids=[[7]])
+    )
+    client = InprocClient(config, Mock(return_value=executor), collect_stats)
+    core = client.engine_core
+    # Exercise the HiSparse drain without needing a device backend.
+    config.attention_config.hisparse_config = HiSparseConfig()
+    params = SamplingParams(temperature=0, max_tokens=1)
+    core.add_request(make_request("req", [1], 16, sha256, sampling_params=params))
+    assert not client.get_output().outputs
+    assert core.batch_queue
+
+    core.pause_scheduler(mode="keep", clear_cache=True, reset_connector=True)
+    assert not core.batch_queue
+    assert len(core.inproc_outputs) == 1
+    core.resume_scheduler()
+    [output] = client.get_output().outputs
+    assert output.request_id == "req"
+    assert output.new_token_ids == [7]
+    assert output.finish_reason == FinishReason.LENGTH
+    assert not client.last_step_model_executed
+    assert not client.get_output().outputs
 
 
 @pytest.mark.parametrize("resume_tokens", [64, 80])

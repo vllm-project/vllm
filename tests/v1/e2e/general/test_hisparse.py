@@ -477,6 +477,7 @@ def test_hisparse_terminal_prefix_reuse(
         max_num_batched_tokens=512,
         max_num_seqs=2,
         num_gpu_blocks_override=128,
+        async_scheduling=True,
         enable_prefix_caching=True,
         enable_chunked_prefill=True,
         enforce_eager=True,
@@ -524,6 +525,7 @@ def test_hisparse_terminal_prefix_reuse(
         assert terminal_pages_in_transfer == 4
         assert first.num_cached_tokens == 0
         assert coordinator.has_pending_work()
+        assert not runner.llm.reset_prefix_cache(reset_running_requests=True)
         drain_pending_work()
         assert not coordinator.has_pending_work()
         assert not held_completions
@@ -536,3 +538,25 @@ def test_hisparse_terminal_prefix_reuse(
         assert repeated.outputs[0].token_ids == first.outputs[0].token_ids
         drain_pending_work()
         assert not coordinator.has_pending_work()
+        assert runner.llm.reset_prefix_cache()
+
+        update_calls = 0
+        [uncached] = runner.llm.generate(
+            [{"prompt_token_ids": target}], sampling, use_tqdm=False
+        )
+        assert uncached.num_cached_tokens == 0
+        assert coordinator.has_pending_work()
+        engine.pause_scheduler(mode="keep")
+        assert not coordinator.has_pending_work()
+        engine.resume_scheduler()
+
+        runner.llm.enqueue([{"prompt_token_ids": target}], sampling, use_tqdm=False)
+        llm_engine = runner.llm.llm_engine
+        assert not llm_engine.step()
+        assert engine.batch_queue
+        engine.pause_scheduler(mode="keep", clear_cache=True, reset_connector=True)
+        engine.resume_scheduler()
+        [result] = llm_engine.step()
+        assert result.finished
+        assert result.outputs[0].token_ids == first.outputs[0].token_ids
+        assert not llm_engine.has_unfinished_requests()

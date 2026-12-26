@@ -277,6 +277,7 @@ class EngineCore:
         self.step_fn = (
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
+        self.inproc_outputs: deque[EngineCoreOutputs] = deque()
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
@@ -1076,12 +1077,20 @@ class EngineCore:
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
         self.scheduler.set_pause_state(pause_state)
-        if clear_cache and not reset_connector:
-            # Pending connector stores still read the KV cache that a sleep
-            # discards. Step until they finish, as EngineCoreProc does before
-            # it completes a pause.
+        if clear_cache and (
+            not reset_connector
+            or self.vllm_config.attention_config.hisparse_config is not None
+        ):
+            # Drain stores to a preserved connector cache and HiSparse copies
+            # that hold local blocks even when the connector is reset.
             while self.scheduler.has_requests() or self.batch_queue:
-                _, model_executed = self.step_fn()
+                outputs, model_executed = self.step_fn()
+                if (
+                    outputs
+                    and (eco := outputs.get(0)) is not None
+                    and (eco.outputs or eco.finished_requests)
+                ):
+                    self.inproc_outputs.append(eco)
                 self.post_step(model_executed)
                 if not model_executed:
                     time.sleep(0.001)
