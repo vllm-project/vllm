@@ -2314,7 +2314,10 @@ class MooncakeConnectorWorker:
                         meta.remote_pp_rank,
                         meta.remote_pcp_rank,
                     )
-                    if peer not in send_meta.claimed_peers:
+                    if peer not in send_meta.claimed_peers and not (
+                        send_meta.need_send
+                        and send_meta.sent + send_meta.sending >= send_meta.need_send
+                    ):
                         send_meta.claimed_peers.add(peer)
                         # A release-only peer is served without a data transfer.
                         send_meta.sent += 1
@@ -2322,6 +2325,7 @@ class MooncakeConnectorWorker:
                         send_meta.p_req_id
                         and send_meta.ready.is_set()
                         and not send_meta.awaiting_commit
+                        and send_meta.sending == 0
                         and send_meta.need_send
                         and send_meta.sent >= send_meta.need_send
                         and self._drop_transfer(transfer_id) is not None
@@ -3482,6 +3486,7 @@ class MooncakeConnectorWorker:
                 send_meta.ready.set()
                 if (
                     not send_meta.awaiting_commit
+                    and send_meta.sending == 0
                     and send_meta.need_send
                     and send_meta.sent >= send_meta.need_send
                     and self._drop_transfer(transfer_id) is not None

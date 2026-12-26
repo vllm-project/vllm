@@ -2902,6 +2902,74 @@ async def test_mixed_batch_release_only_and_data_pull_share_rpc(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_release_only_pull_cannot_release_inflight_data_transfer(monkeypatch):
+    """An in-flight data send keeps its blocks even if a release-only arrives."""
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "30")
+    vllm_config = _make_worker_vllm_config("kv_producer")
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        producer = _single_layer_worker(vllm_config)
+        origin_sender_loop = producer.sender_loop
+        producer.sender_loop = asyncio.get_running_loop()
+        started, release = threading.Event(), threading.Event()
+
+        def blocking_send(*_):
+            started.set()
+            assert release.wait(5)
+
+        try:
+            send_meta = SendBlockMeta(
+                p_req_id="p-req-1",
+                transfer_id="xfer-1",
+                local_block_ids=[[1]],
+                ready=asyncio.Event(),
+                expire_time=time.perf_counter() + 100,
+            )
+            send_meta.ready.set()
+            producer.reqs_need_send["xfer-1"] = send_meta
+            data_meta = _xfer_meta(
+                producer.registered_regions, {"d-data": ("xfer-1", [[2]])}
+            )
+            rel_meta = _xfer_meta(
+                producer.registered_regions, {"d-rel": ("xfer-1", [])}
+            )
+            rel_meta.remote_port = 54322
+            sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+            rel_sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+            with patch.object(producer, "_send_blocks", side_effect=blocking_send):
+                data_task = asyncio.create_task(
+                    producer.send_kv_to_decode(b"peer-a", sock, data_meta)
+                )
+                try:
+                    for _ in range(500):
+                        if started.is_set():
+                            break
+                        await asyncio.sleep(0.01)
+                    assert started.is_set()
+                    assert send_meta.sending == 1
+                    await asyncio.wait_for(
+                        producer.send_kv_to_decode(b"peer-b", rel_sock, rel_meta),
+                        timeout=2,
+                    )
+                    assert send_meta.sent == 0
+                    assert "xfer-1" in producer.reqs_need_send
+                    assert producer.finished_sending_reqs == set()
+                    _, payload = rel_sock.send_multipart.call_args.args[0]
+                    response = producer._xfer_resp_decoder.decode(payload)
+                    assert response.ok_reqs == ["d-rel"]
+                finally:
+                    release.set()
+                await asyncio.wait_for(data_task, timeout=5)
+            assert send_meta.sending == 0
+            assert send_meta.sent == 1
+            assert "xfer-1" not in producer.reqs_need_send
+            assert producer.finished_sending_reqs == {"p-req-1"}
+        finally:
+            release.set()
+            producer.sender_loop = origin_sender_loop
+            producer.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("settled_by", ["ready", "abort"])
 async def test_release_only_pull_acks_registered_without_waiting(
     monkeypatch, settled_by
