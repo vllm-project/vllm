@@ -390,6 +390,57 @@ def test_deepseek_v41_mhc_overlap_preserves_outputs_on_replay(
         check(captured)
 
 
+@pytest.mark.skipif(
+    not HAS_TILELANG_MHC or not current_platform.is_cuda(),
+    reason="CUDA TileLang mHC required",
+)
+def test_mhc_pre_input_split_matches_fused_on_concurrent_blocks():
+    """Weight loads must not overwrite the RMS reduction's shared memory. Warps
+    only race on a full GPU, so launch many blocks repeatedly."""
+    from vllm.model_executor.kernels.mhc.warmup import MHC_PRE_NORM_KERNEL
+
+    set_random_seed(42)
+    n, hc, hidden = 4096, 2, 4096
+    mix = torch.randn(1, n, hc * (hc + 2), device=DEVICE)
+    residual = torch.randn(n, hc, hidden, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.rand(hidden, dtype=torch.bfloat16, device=DEVICE) + 0.5
+    post, comb, pre_mix = (torch.rand(n, k, device=DEVICE) for k in (hc, hc * hc, hc))
+
+    def run(split_mode):
+        out = torch.empty(n, hidden, dtype=torch.bfloat16, device=DEVICE)
+        MHC_PRE_NORM_KERNEL(
+            mix,
+            torch.ones(1, n, device=DEVICE),
+            torch.ones(3, device=DEVICE),
+            torch.zeros(hc * (hc + 2), device=DEVICE),
+            residual,
+            post,
+            comb,
+            out,
+            weight,
+            pre_mix,
+            torch.empty_like(pre_mix),
+            out,  # Unused aux output.
+            hidden_size=hidden,
+            rms_eps=1e-20,
+            hc_pre_eps=1e-6,
+            hc_sinkhorn_eps=1e-6,
+            hc_post_mult_value=2.0,
+            sinkhorn_repeat=20,
+            norm_eps=1e-20,
+            hc_mult=hc,
+            use_pre_mix_in=True,
+            save_pre_mix=True,
+            rms_numel=hc * hidden,
+            split_mode=split_mode,
+        )
+        return out
+
+    expected = run("fused")
+    for _ in range(100):
+        torch.testing.assert_close(run("input"), expected, atol=0, rtol=0)
+
+
 def mhc_fused_post_pre_delayed_ref(
     x: torch.Tensor,
     residual: torch.Tensor,
