@@ -131,8 +131,8 @@ class StockFront(FrontStage):
             attn.kv_cache_dtype,
             q_fp8_out=q if q_is_fp8 else None,
             q_fp8_scale=attn._q_scale_float,
-            kv_k_scale=attn._k_scale if attn.use_nvfp4_kv else None,
-            kv_v_scale=attn._v_scale if attn.use_nvfp4_kv else None,
+            kv_k_scale=attn._k_scale if attn.kv_insert_scaled else None,
+            kv_v_scale=attn._v_scale if attn.kv_insert_scaled else None,
             write_qkv=not q_is_fp8,
         )
         return FrontOutput(q=q, index_q=index_q)
