@@ -401,3 +401,165 @@ def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
     assert table is not None
     monkeypatch.setitem(table, (n, k), table[(n, k)]._replace(split_k=1))
     assert not torch.equal(bi.linear_batch_invariant(x[:16], w, bias), full[:16])
+
+
+@skip_unsupported
+def test_fp32_no_tf32_truncation():
+    """Verify FP32 bmm_batch_invariant and matmul_persistent preserve IEEE FP32."""
+    device = torch.device(DEVICE_TYPE)
+    pos = torch.arange(0, 32768, device=device, dtype=torch.float32)
+
+    out_bmm = bmm_batch_invariant(
+        torch.ones((1, 1, 1), device=device, dtype=torch.float32),
+        pos.view(1, 1, -1),
+    ).view(-1)
+    assert torch.equal(out_bmm, pos)
+
+    out_mm = matmul_persistent(
+        torch.ones((1, 1), device=device, dtype=torch.float32),
+        pos.view(1, -1),
+    ).view(-1)
+    assert torch.equal(out_mm, pos)
+
+    torch.manual_seed(0)
+    x = torch.randn((64, 4096), device=device, dtype=torch.float32)
+    w = torch.randn((4096, 128), device=device, dtype=torch.float32) * (4096**-0.5)
+    ref = (x.cpu() @ w.cpu()).to(device)
+    torch.testing.assert_close(matmul_persistent(x, w), ref, rtol=1e-4, atol=1e-4)
+
+    xb = torch.randn((4, 64, 4096), device=device, dtype=torch.float32)
+    wb = torch.randn((4, 4096, 128), device=device, dtype=torch.float32) * (4096**-0.5)
+    ref_b = torch.bmm(xb.cpu(), wb.cpu()).to(device)
+    torch.testing.assert_close(bmm_batch_invariant(xb, wb), ref_b, rtol=1e-4, atol=1e-4)
+
+
+def test_fp32_small_tile_config_selection(monkeypatch):
+    """CUDA FP32 narrow-N small-M shapes pick 16x16 in _get_matmul_config."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    default = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 32,
+        "GROUP_SIZE_M": 8,
+        "num_stages": 3,
+        "num_warps": 8,
+    }
+
+    for m, n, expected_group_m in (
+        (1, 1, 1),
+        (1, 64, 1),
+        (16, 128, 1),
+        (17, 128, 8),
+        (256, 384, 8),
+    ):
+        cfg = bi_configs._get_matmul_config(m, n, 2560, torch.float32, default)
+        assert cfg == {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": expected_group_m,
+            "num_warps": 2,
+            "num_stages": 4,
+        }
+        assert list(cfg)[-2:] == ["num_warps", "num_stages"]
+
+    for m, n in ((257, 64), (512, 128), (1, 385), (64, 4096)):
+        assert (
+            bi_configs._get_matmul_config(m, n, 2560, torch.float32, default) is default
+        )
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    assert bi_configs._get_matmul_config(1, 64, 2560, torch.float32, default) is default
+
+
+@skip_unsupported
+@pytest.mark.parametrize(
+    "k,n",
+    [(2560, 64), (5120, 128), (4096, 352), (513, 17), (2048, 1)],
+)
+@pytest.mark.parametrize("transpose_b", [False, True], ids=["contiguous", "transposed"])
+@pytest.mark.parametrize("use_bias", [False, True], ids=["no_bias", "bias"])
+def test_fp32_matmul_bitwise_invariance_across_small_tile_boundary(
+    k, n, transpose_b, use_bias
+):
+    """FP32 rows stay bitwise identical across 16x16 (M<=256) and 128x128 (M>256)."""
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(1000 + k + n)
+    rows = torch.randn((300, k), device=device, dtype=torch.float32)
+    b = (
+        torch.randn((n, k), device=device, dtype=torch.float32).t()
+        if transpose_b
+        else torch.randn((k, n), device=device, dtype=torch.float32)
+    )
+    bias = torch.randn((n,), device=device, dtype=torch.float32) if use_bias else None
+    needle = rows[0].clone()
+    ref_bits = matmul_persistent(rows, b, bias=bias)[0].contiguous().view(torch.int32)
+
+    for m in (1, 16, 17, 256, 257, 300):
+        for position in sorted({0, m // 2, m - 1}):
+            x = rows[:m].clone()
+            x[position] = needle
+            out_bits = (
+                matmul_persistent(x, b, bias=bias)[position]
+                .contiguous()
+                .view(torch.int32)
+            )
+            assert torch.equal(out_bits, ref_bits)
+
+
+@skip_unsupported
+def test_fp32_matmul_compiled_and_cudagraph_preserve_small_tile_invariance():
+    """torch.compile emits the custom op (no frozen M) and graphs match eager."""
+    if not current_platform.is_cuda():
+        pytest.skip("CUDA custom op and graph validation requires CUDA")
+
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(4607)
+    rows = torch.randn((300, 2560), device=device, dtype=torch.float32)
+    w = torch.randn((64, 2560), device=device, dtype=torch.float32)
+    needle = rows[0].clone()
+    ref_bits = bi.linear_batch_invariant(rows, w)[0].contiguous().view(torch.int32)
+
+    def router(x):
+        return bi.linear_batch_invariant(x, w)
+
+    seen_targets = []
+
+    def capture_backend(gm, example_inputs):
+        seen_targets.extend(
+            node.target for node in gm.graph.nodes if node.op == "call_function"
+        )
+        return gm.forward
+
+    compiled = torch.compile(router, fullgraph=True, backend=capture_backend)
+    x_big = rows.clone()
+    torch._dynamo.mark_dynamic(x_big, 0)
+    out_big = compiled(x_big)
+    fp32_op = torch.ops.vllm.batch_invariant_fp32_matmul
+    assert any(t in (fp32_op, fp32_op.default) for t in seen_targets)
+    assert torch.equal(out_big[0].contiguous().view(torch.int32), ref_bits)
+
+    out_small = compiled(rows[:1].clone())
+    assert torch.equal(out_small[0].contiguous().view(torch.int32), ref_bits)
+
+    b = w.t()
+    for m in (1, 256, 300):
+        x = rows[:m].clone()
+        x[-1] = needle
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                out = matmul_persistent(x, b)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = matmul_persistent(x, b)
+        graph.replay()
+        assert torch.equal(out[-1].contiguous().view(torch.int32), ref_bits)
+        x.mul_(0.5)
+        graph.replay()
+        eager = matmul_persistent(x, b)
+        assert torch.equal(
+            out.contiguous().view(torch.int32), eager.contiguous().view(torch.int32)
+        )
