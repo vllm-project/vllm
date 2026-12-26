@@ -600,6 +600,12 @@ class ECCPUScheduler:
 
             if self._remote_encoder.dispatch(request, feature):
                 dispatch_pending = True
+            else:
+                dispatch_fallbacks = self._dispatch_fallbacks.setdefault(
+                    request.request_id, set()
+                )
+                dispatch_fallbacks.add(mm_hash)
+                self._record_fallback(request, mm_hash)
         return dispatch_pending
 
     def _poll_remote_encodes(self) -> None:

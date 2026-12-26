@@ -4,17 +4,21 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import requests
 import torch
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
+import vllm.distributed.ec_transfer.ec_connector.remote_encoder as remote_encoder_mod
 from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.ec_connector.unit.test_scheduler_nixl_consumer import (
     _BS,
@@ -106,9 +110,9 @@ def _mock_post(monkeypatch, handler):
 
 
 def _wait_remote(disp: RemoteEncodeDispatcher) -> None:
-    with disp._req_q.all_tasks_done:
-        assert disp._req_q.all_tasks_done.wait_for(
-            lambda: disp._req_q.unfinished_tasks == 0, timeout=5.0
+    with disp._cond:
+        assert disp._cond.wait_for(
+            lambda: not disp._pending and disp._active_workers == 0, timeout=5.0
         ), "remote encode timed out"
 
 
@@ -193,11 +197,14 @@ def test_dispatcher_dedup_round_robin_wire_schema_and_close(monkeypatch):
         )
         feat_b = _feature("h_b", length=2, data=_pixels())
         r1 = _req([feat_a, feat_b], req_id="r1", token_ids=[1, 2, 97, 98, 99])
+        r2 = _req([feat_a], req_id="r2", token_ids=[])
         assert not disp.dispatch(_req([feat_b], req_id="short", token_ids=[1]), feat_b)
         assert disp.dispatch(r1, feat_a)
-        assert disp.dispatch(
-            _req([feat_a], req_id="r2", token_ids=[1, 2, 97, 98, 99]), feat_a
-        )
+        # Retries and followers skip token slicing when already in flight.
+        r1.all_token_ids = None
+        assert disp.dispatch(r1, feat_a)
+        assert disp.dispatch(r2, feat_a)
+        r1.all_token_ids = [1, 2, 97, 98, 99]
         assert disp.dispatch(r1, feat_b)
         _wait_remote(disp)
 
@@ -489,3 +496,113 @@ def test_inflight_followers_reset_and_skip_guards(monkeypatch):
         assert sched.ensure_cache_available(r_lora, 0) and len(calls) == 4
     finally:
         sched.shutdown()
+
+
+def test_saturated_queue_deadline_and_queued_cancel(monkeypatch):
+    from vllm.v1.serial_utils import MsgpackEncoder
+
+    clock = [100.0]
+    monkeypatch.setattr(
+        remote_encoder_mod, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    entered, gate = threading.Event(), threading.Event()
+    encode_calls: list[Any] = []
+    orig_encode = MsgpackEncoder.encode
+    monkeypatch.setattr(
+        MsgpackEncoder,
+        "encode",
+        lambda self, obj: (encode_calls.append(obj), orig_encode(self, obj))[1],
+    )
+
+    def handle(url, body):
+        mm_hash = body["features"]["mm_hashes"]["image"][0]
+        if mm_hash in ("h_slow", "h_hold"):
+            entered.set()
+            gate.wait(timeout=5.0)
+        return 200, {"ec_transfer_params": _params(mm_hash, 2)}
+
+    calls = _mock_post(monkeypatch, handle)
+
+    # 1. Saturated worker: nonblocking admission and dispatch-time deadline fallback.
+    session = _FakeSession()
+    sched = _make_consumer_sched(monkeypatch, session, ["http://e0:8001"])
+    sched._remote_encoder.close()
+    sched._remote_encoder = RemoteEncodeDispatcher(
+        ["http://e0:8001"], timeout_s=1.0, max_workers=1, max_queue_size=1
+    )
+    try:
+        r_slow = _req([_feature("h_slow", 2, _pixels())], req_id="r_slow")
+        r_q = _req([_feature("h_q", 2, _pixels())], req_id="r_q")
+        r_sat = _req(
+            [_feature("h_sat", 2, _pixels()), _feature("h_sat", 2, _pixels())],
+            req_id="r_sat",
+        )
+        assert not sched.ensure_cache_available(r_slow, 0)
+        assert entered.wait(timeout=5.0)
+        assert not sched.ensure_cache_available(r_q, 0)
+        with patch.object(
+            sched._remote_encoder, "dispatch", wraps=sched._remote_encoder.dispatch
+        ) as sat_dispatch:
+            assert sched.ensure_cache_available(r_sat, 0)
+        assert sat_dispatch.call_count == 1
+        stats = sched.get_ec_connector_stats()
+        assert (
+            stats is not None and stats.reduce()[ECCPUMetricName.LOCAL_FALLBACKS] == 1
+        )
+
+        sched.build_connector_meta(scheduler_output=None)
+        clock[0] += 1.1
+        assert sched.ensure_cache_available(r_slow, 0)
+        assert not sched._remote_encoder._pending
+        assert sched.ensure_cache_available(r_q, 0)
+        stats2 = sched.get_ec_connector_stats()
+        assert (
+            stats2 is not None and stats2.reduce()[ECCPUMetricName.LOCAL_FALLBACKS] == 2
+        )
+        gate.set()
+        _wait_remote(sched._remote_encoder)
+        assert len(calls) == 1 and len(encode_calls) == 1
+    finally:
+        gate.set()
+        sched.shutdown()
+
+    # 2. Queued cancel at max_queue_size=1 frees slot and inputs for a new waiter.
+    entered.clear()
+    gate.clear()
+    disp = RemoteEncodeDispatcher(
+        ["http://e0:8001"], timeout_s=5.0, max_workers=1, max_queue_size=1
+    )
+    try:
+        r_hold = _req([_feature("h_hold", 2, _pixels())], req_id="r_hold")
+        assert disp.dispatch(r_hold, r_hold.mm_features[0])
+        assert entered.wait(timeout=5.0)
+
+        for req_id, mm_hash in (("r_drop", "h_drop"), ("r_old", "h_re")):
+            feat = _feature(mm_hash, 2, _pixels())
+            ref = weakref.ref(feat.data)
+            req = _req([feat], req_id=req_id)
+            assert disp.dispatch(req, feat)
+            disp.cancel_request(req_id)
+            del req, feat
+            gc.collect()
+            assert ref() is None
+
+        clock[0] += 2.0
+        r_new = _req([_feature("h_re", 2, _pixels())], req_id="r_new")
+        assert disp.dispatch(r_new, r_new.mm_features[0])
+        # Expire r_hold before releasing worker to verify late completion falls back.
+        clock[0] += 3.5
+        gate.set()
+        _wait_remote(disp)
+        results = {h: (w, ann) for h, w, ann in disp.poll()}
+        assert [
+            r.features.mm_hashes["image"][0] for _, r in calls if r.features is not None
+        ] == ["h_slow", "h_hold", "h_re"]
+        assert len(encode_calls) == 3
+        assert "h_drop" not in results
+        assert results["h_hold"][1] is None
+        assert [r.request_id for r in results["h_re"][0]] == ["r_new"]
+        assert results["h_re"][1] == _params("h_re", 2)["h_re"]
+    finally:
+        gate.set()
+        disp.close()
