@@ -337,6 +337,10 @@ class ModelRunnerOutput:
     # [num_reqs, hidden_size]
     pooler_output: list[torch.Tensor | None] | None = None
 
+    # req_id -> error message for pooling requests that failed postprocessing
+    # (e.g. late-interaction query cache miss after a cache reset).
+    pooler_failed_reqs: dict[str, str] | None = None
+
     kv_connector_output: KVConnectorOutput | None = None
 
     ec_connector_output: ECConnectorOutput | None = None

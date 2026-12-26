@@ -11686,3 +11686,57 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+def test_pooler_failed_reqs_fails_only_affected_request():
+    """A late-interaction query cache miss reported in ModelRunnerOutput fails
+    only that pooling request with a retryable RequestError and leaves sibling
+    requests in the same step intact."""
+    from vllm.pooling_params import PoolingParams
+
+    scheduler = create_scheduler(enable_prefill_progress=True)
+    missed_req = Request(
+        request_id="missed-doc",
+        prompt_token_ids=[1, 2, 3, 4],
+        sampling_params=None,
+        pooling_params=PoolingParams(task="token_embed"),
+    )
+    valid_req = Request(
+        request_id="valid-doc",
+        prompt_token_ids=[5, 6, 7, 8],
+        sampling_params=None,
+        pooling_params=PoolingParams(task="token_embed"),
+    )
+    scheduler.add_request(missed_req)
+    scheduler.add_request(valid_req)
+
+    scheduler_output = scheduler.schedule()
+    assert set(scheduler_output.num_scheduled_tokens) == {"missed-doc", "valid-doc"}
+
+    score = torch.tensor(4.25)
+    outputs = scheduler.update_from_output(
+        scheduler_output,
+        ModelRunnerOutput(
+            req_ids=["missed-doc", "valid-doc"],
+            pooler_output=[None, score],
+            pooler_failed_reqs={
+                "missed-doc": "late-interaction query cache miss for key 'q-0'."
+            },
+        ),
+    )
+
+    assert missed_req.status == RequestStatus.FINISHED_ERROR
+    assert valid_req.status == RequestStatus.FINISHED_STOPPED
+    assert not scheduler.requests
+    assert not scheduler.running
+
+    by_id = {o.request_id: o for o in outputs[0].outputs}
+    assert set(by_id) == {"missed-doc", "valid-doc"}
+    assert by_id["missed-doc"].finish_reason == FinishReason.ERROR
+    assert by_id["missed-doc"].error is not None
+    assert by_id["missed-doc"].error.code == "late_interaction_query_cache_miss"
+    assert by_id["missed-doc"].error.retryable is True
+    assert by_id["valid-doc"].finish_reason == FinishReason.STOP
+    assert by_id["valid-doc"].error is None
+    assert by_id["valid-doc"].pooling_output is not None
+    assert torch.equal(by_id["valid-doc"].pooling_output, score)

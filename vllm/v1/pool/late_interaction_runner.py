@@ -75,6 +75,7 @@ class LateInteractionRunner:
         pooling_params: list[PoolingParams],
         req_ids: list[str],
         finished_mask: list[bool],
+        failed_reqs: dict[str, str] | None = None,
     ) -> PoolerOutput:
         if not isinstance(raw_pooler_output, list):
             return raw_pooler_output
@@ -125,11 +126,17 @@ class LateInteractionRunner:
             if mode == LATE_INTERACTION_MODE_SCORE_DOC:
                 query_output = self._query_cache.get(query_key)
                 if query_output is None:
-                    raise ValueError(
+                    msg = (
                         "late-interaction query cache miss for key "
                         f"{query_key!r}. Ensure query requests are executed "
                         "before their paired document requests."
                     )
+                    self._doc_query_keys.pop(req_id, None)
+                    if failed_reqs is None:
+                        raise ValueError(msg)
+                    failed_reqs[req_id] = msg
+                    outputs[i] = None
+                    continue
 
                 score_indices.append(i)
                 score_req_ids.append(req_id)
