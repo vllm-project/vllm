@@ -74,7 +74,12 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_primts_attention,
     qsa_store_nvfp4_cache,
 )
-from .ops.qsa_nvfp4_triton import max_nvfp4_splitk_partial_rows, qsa_nvfp4_triton
+from .ops.qsa_nvfp4_triton import (
+    max_nvfp4_splitk_partial_rows,
+    maybe_qsa_nvfp4_g2,
+    qsa_nvfp4_triton,
+    reserve_qsa_nvfp4_g2_workspace,
+)
 from .qsa_hisparse import (
     Qwen4ExpQSAHiSparseMetadata,
     Qwen4ExpQSAHiSparseMetadataBuilder,
@@ -376,6 +381,19 @@ class Qwen4ExpQSAImpl(
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.cache_head_size, dim=-1
             )
+            if nvidia_metadata.nvfp4_primts is None and maybe_qsa_nvfp4_g2(
+                query,
+                key_cache,
+                value_cache,
+                block_indices,
+                attn_metadata.block_table,
+                token_to_req,
+                positions,
+                layer.indexer.compress_ratio,
+                out,
+                output_gate,
+            ):
+                return output
             if self.use_nvfp4_triton:
                 qsa_nvfp4_triton(
                     rows.query,
@@ -852,6 +870,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     self.num_heads,
                     self.head_dim,
                 )
+                # Likewise for the opt-in G2 kernel's union and split-K buffers.
+                if self.impl.is_nvfp4 and self.impl.index_group is None:
+                    reserve_qsa_nvfp4_g2_workspace(
+                        cfg.scheduler_config.max_num_batched_tokens,
+                        num_qo_heads=self.num_heads,
+                        num_kv_heads=self.impl.num_kv_heads,
+                        head_dim=self.head_dim,
+                    )
                 if self.flashinfer_qsa_supported:
                     logits_bytes += get_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,
