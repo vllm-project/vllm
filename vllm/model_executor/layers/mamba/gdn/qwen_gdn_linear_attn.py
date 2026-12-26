@@ -1199,8 +1199,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.replayssm_buffer_len = (
             self.cache_config.replayssm_buffer_len if self.use_replayssm else None
         )
-        # Triton plans each decode step in one layer per cache group.
-        self._plans_replayssm_decode = True
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -3436,7 +3434,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self._replayssm_cursor,
             state_indices,
             logical_window=self.replayssm_buffer_len,
-            is_planner_layer=self._plans_replayssm_decode,
         )
         _, ssm_state, d_cache, k_cache, g_cache, _ = self.kv_cache
         fused_recurrent_gated_delta_rule_replayssm(

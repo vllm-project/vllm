@@ -17,34 +17,27 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 
 def assign_replayssm_decode_planners(
     kv_cache_config: KVCacheConfig,
-    forward_context: Mapping[str, Any],
+    forward_context: Mapping[str, object],
 ) -> None:
     """Select a planner per cache group and bind layer data across groups."""
+    from vllm.model_executor.layers.mamba.mamba_mixer2 import bind_mamba2_replay_layers
+
     active: set[str] = set()
     for group in kv_cache_config.kv_cache_groups:
-        names = [
-            name
+        layers = {
+            name: layer
             for name in group.layer_names
             if isinstance(layer := forward_context.get(name), MambaBase)
             and layer.use_replayssm
-        ]
-        if not names:
+        }
+        if not layers:
             continue
-        active.update(names)
-        planner = min(names, key=extract_layer_index)
-        for name in names:
-            forward_context[name]._plans_replayssm_decode = name == planner
+        active.update(layers)
+        planner = min(layers, key=extract_layer_index)
+        for name, layer in layers.items():
+            layer._plans_replayssm_decode = name == planner
 
-    # Include layers that left the cache so they can release stale bindings.
-    bindings: dict[Callable[[Sequence[MambaBase]], None], list[str]] = {}
-    for name, layer in forward_context.items():
-        if isinstance(layer, MambaBase):
-            bind = layer.get_replayssm_aux_binder(active=name in active)
-            if bind is not None:
-                bindings.setdefault(bind, []).append(name)
-    for bind, names in bindings.items():
-        names.sort(key=extract_layer_index)
-        bind([forward_context[name] for name in names])
+    bind_mamba2_replay_layers(forward_context, active)
 
 
 def _reinterpret_u64_as_i64(value: int) -> int:

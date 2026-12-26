@@ -3,7 +3,7 @@
 
 
 import itertools
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from functools import cache
 from typing import Self
 
@@ -59,9 +59,8 @@ from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     Mamba2ReplayDecodeContext,
-    Mamba2ReplayLayerAux,
+    ReplaySSMSeeds,
     get_mamba_ssu_backend,
-    resolve_mamba_ssu_backend,
     selective_state_update,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -330,6 +329,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
     """
 
     # --8<-- [end:mamba_mixer2]
+
+    _replayssm_seeds: ReplaySSMSeeds | None = None
 
     def __init__(
         self,
@@ -655,9 +656,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
         _n_state = 6 if self.use_replayssm else 2
         _n_state += int(self.ssm_state_quantized)
         self.kv_cache = tuple(torch.tensor([]) for _ in range(_n_state))
-        # Triton plans each decode step in one layer per cache group.
-        self._plans_replayssm_decode = True
-        self._replayssm_aux: Mamba2ReplayLayerAux | None = None
 
         self.num_spec = vllm_config.num_speculative_tokens
 
@@ -921,16 +919,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
         logger.debug("Mamba2 SSD kernel warmup completed for layer %s", self.prefix)
         torch.accelerator.empty_cache()
 
-    def get_replayssm_aux_binder(
-        self, *, active: bool
-    ) -> Callable[[Sequence[Self]], None] | None:
-        if active and self.mamba_config.enable_stochastic_rounding:
-            backend = resolve_mamba_ssu_backend(self.mamba_config, use_replayssm=True)
-            if backend.replayssm_aux_binder is not None:
-                return backend.replayssm_aux_binder
-        self._replayssm_aux = None
-        return None
-
     def _make_replayssm_decode_context(
         self, metadata: Mamba2AttentionMetadata
     ) -> Mamba2ReplayDecodeContext:
@@ -947,9 +935,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
             self.kv_cache[-3],
             self.kv_cache[-2],
             history,
-            self._plans_replayssm_decode,
             self.ssm_state_scale if self.ssm_state_quantized else None,
-            self._replayssm_aux,
+            self._replayssm_seeds,
         )
 
     def conv_ssm_forward(
@@ -1460,6 +1447,35 @@ class MambaMixer2(MambaBase, PluggableLayer):
         assert isinstance(attn_metadata, Mamba2AttentionMetadata)
         # Decodes run first; every later row rewrote its canonical state.
         return torch.arange(num_reqs, device="cpu") >= attn_metadata.num_decodes
+
+
+def bind_mamba2_replay_layers(
+    forward_context: Mapping[str, object], active: set[str]
+) -> None:
+    """Bind one seed slot per participating layer in global execution order."""
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    previous = None
+    layers: dict[str, MambaMixer2] = {}
+    for name, layer in forward_context.items():
+        if not isinstance(layer, MambaMixer2):
+            continue
+        binding = layer._replayssm_seeds
+        if binding is not None and binding.refresh_buffer is not None:
+            previous = binding.refresh_buffer
+        layer._replayssm_seeds = None
+        if name in active and layer.use_replayssm_trackers:
+            layers[name] = layer
+    if not layers:
+        return
+
+    ordered = [layers[name] for name in sorted(layers, key=extract_layer_index)]
+    bindings = get_mamba_ssu_backend().create_replayssm_seeds(
+        len(ordered), ordered[0].kv_cache[1].device, previous
+    )
+    if bindings is not None:
+        for layer, binding in zip(ordered, bindings, strict=True):
+            layer._replayssm_seeds = binding
 
 
 @cache

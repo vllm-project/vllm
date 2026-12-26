@@ -49,10 +49,6 @@ class TrackerReplayState(NamedTuple):
     num_committed: torch.Tensor
 
 
-class CursorReplayState(NamedTuple):
-    ring_pos: torch.Tensor
-
-
 def get_replayssm_align_block_size(cache_config: CacheConfig, block_size: int) -> int:
     """`plan_replayssm_decode` alignment for a Mamba group with prefix caching.
 

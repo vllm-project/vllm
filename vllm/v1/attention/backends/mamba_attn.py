@@ -18,7 +18,6 @@ from vllm.model_executor.layers.mamba.ops.replayssm import (
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     Mamba2ReplayBatchMetadata,
-    Mamba2ReplayWorkspaceConfig,
     resolve_mamba_ssu_backend,
 )
 from vllm.utils.math_utils import cdiv
@@ -149,27 +148,17 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                 vllm_config.mamba_config, use_replayssm=True
             )
             self.replayssm_workspace = backend_cls.create_replayssm_workspace(
-                Mamba2ReplayWorkspaceConfig(
-                    spec=kv_cache_spec,
-                    max_num_seqs=scheduler_config.max_num_seqs,
-                    capture_size=self.decode_cudagraph_max_bs,
-                    verification_len=self.replayssm_verification_len,
-                    logical_window=self.replayssm_buffer_len,
-                    dtype=vllm_config.model_config.dtype,
-                    device=device,
-                    use_trackers=self.use_replayssm_trackers,
-                )
+                kv_cache_spec, vllm_config, device
             )
 
         if self.use_replayssm and not self.use_replayssm_trackers:
             # Filled on the GPU each step by plan_replayssm_decode; persistent
             # so full CUDA graphs keep reading the same addresses.
-            capacity = max(self.decode_cudagraph_max_bs, scheduler_config.max_num_seqs)
             self.decode_write_pos_d: torch.Tensor = torch.zeros(
-                (capacity,), dtype=torch.int32, device=device
+                (scheduler_config.max_num_seqs,), dtype=torch.int32, device=device
             )
             self.decode_is_flush_d: torch.Tensor = torch.zeros(
-                (capacity,), dtype=torch.int8, device=device
+                (scheduler_config.max_num_seqs,), dtype=torch.int8, device=device
             )
         elif self.use_replayssm_trackers:
             # Full CUDA graphs retain capture-time tensor addresses. Keep the

@@ -4,10 +4,7 @@
 
 import torch
 
-from vllm.model_executor.layers.mamba.ops.replayssm import (
-    CursorReplayState,
-    ReplayDecodePlan,
-)
+from vllm.model_executor.layers.mamba.ops.replayssm import ReplayDecodePlan
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -115,17 +112,16 @@ def plan_replayssm_decode(
 
 def maybe_plan_replay_decode(
     plan: ReplayDecodePlan,
-    cursor: CursorReplayState,
+    ring_pos: torch.Tensor | None,
     state_indices: torch.Tensor,
     *,
     logical_window: int,
-    is_planner_layer: bool,
 ) -> None:
     """Only the first executed layer in each cache group advances its cursor."""
-    if not is_planner_layer:
+    if ring_pos is None:
         return
     plan_replayssm_decode(
-        cursor.ring_pos,
+        ring_pos,
         state_indices,
         plan.write_pos,
         plan.is_flush,

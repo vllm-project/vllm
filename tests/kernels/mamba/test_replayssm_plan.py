@@ -12,10 +12,7 @@ import pytest
 import torch
 
 from vllm.config.mamba import MambaConfig
-from vllm.model_executor.layers.mamba.ops.replayssm import (
-    CursorReplayState,
-    ReplayDecodePlan,
-)
+from vllm.model_executor.layers.mamba.ops.replayssm import ReplayDecodePlan
 from vllm.model_executor.layers.mamba.ops.replayssm_plan import (
     maybe_plan_replay_decode,
     plan_replayssm_decode,
@@ -167,7 +164,6 @@ def test_shared_plan_graph_replay(two_dimensional):
     planner = _Planner(16)
     planner.ring_pos[1] = 7
     planner.ring_pos[2] = 15
-    cursor = CursorReplayState(planner.ring_pos)
     plan = ReplayDecodePlan(planner.write_pos[:3], planner.is_flush[:3], None, 0)
     table = torch.tensor(
         [[1, 3], [NULL_BLOCK_ID, 3], [3, 3]], device=DEVICE, dtype=torch.int32
@@ -176,10 +172,8 @@ def test_shared_plan_graph_replay(two_dimensional):
     indices = table[:2] if two_dimensional else table[:2, 0]
 
     def step():
-        for first in (True, False):
-            maybe_plan_replay_decode(
-                plan, cursor, indices, logical_window=16, is_planner_layer=first
-            )
+        for cursor in (planner.ring_pos, None):
+            maybe_plan_replay_decode(plan, cursor, indices, logical_window=16)
 
     step()
     assert plan.write_pos.tolist() == [7, 0, -1]
@@ -223,10 +217,9 @@ def test_backend_advances_only_the_group_planner_cursor():
             torch.zeros(3, 1, 16, 64, device=DEVICE),
             torch.zeros(3, 1, 16, 64, device=DEVICE),
             torch.zeros(3, 1, 16, device=DEVICE),
-            CursorReplayState(cursor),
-            is_planner_layer=planner,
+            cursor if planner else None,
             state_scale=None,
-            aux=None,
+            seeds=None,
         )
         out = torch.zeros_like(x)
         backend.replay_update(
