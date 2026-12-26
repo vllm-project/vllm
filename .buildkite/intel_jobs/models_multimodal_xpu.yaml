@@ -114,7 +114,7 @@ steps:
   timeout_in_minutes: 60
   num_devices: 1
   optional: true
-  working_dir: /vllm-workspace/
+  working_dir: /vllm-workspace/.buildkite/lm-eval-harness
   env:
     VLLM_TEST_DEVICE: xpu
   resource_claim_template: b70-1

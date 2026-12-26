@@ -32,7 +32,7 @@ steps:
   - tests/jit_monitor/test_hooks.py
   - tests/jit_monitor/test_hooks_gpu.py
   commands:
-  - VLLM_XPU_ENABLE_XPU_GRAPH=1pytest --continue-on-collection-errors -v -s tests/engine tests/test_sequence.py tests/test_config.py tests/test_logger.py tests/test_vllm_port.py tests/jit_monitor/test_hooks.py tests/jit_monitor/test_hooks_gpu.py || true
+  - VLLM_XPU_ENABLE_XPU_GRAPH=1 pytest --continue-on-collection-errors -v -s tests/engine tests/test_sequence.py tests/test_config.py tests/test_logger.py tests/test_vllm_port.py tests/jit_monitor/test_hooks.py tests/jit_monitor/test_hooks_gpu.py || true
 - label: ':nvidia: (L4) V1 Engine'
   key: engine-1-gpu-xpu
   device: intel_gpu_k8s

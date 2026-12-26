@@ -151,7 +151,7 @@ steps:
   - VLLM_TEST_SAME_HOST=1 torchrun --nproc-per-node=4 tests/distributed/test_same_node.py | grep 'Same node test passed' || true
   - VLLM_TEST_SAME_HOST=1 VLLM_TEST_WITH_DEFAULT_DEVICE_SET=1 torchrun --nproc-per-node=4 tests/distributed/test_same_node.py | grep 'Same node test passed' || true
   - TP_SIZE=2 torchrun --nproc-per-node=2 tests/distributed/test_torchrun_inproc_weight_transfer.py || true
-  - CUDA_VISIBLE_DEVICES=0,1 pytest --continue-on-collection-errors -v -s tests/v1/shutdown || true
+  - ZE_AFFINITY_MASK=0,1 pytest --continue-on-collection-errors -v -s tests/v1/shutdown || true
   - pytest --continue-on-collection-errors -v -s tests/v1/worker/test_worker_memory_snapshot.py || true
 - label: ':nvidia: (L4) [Nightly] Distributed Torchrun + Examples'
   key: distributed-torchrun-examples-4-gpus
