@@ -1415,7 +1415,10 @@ class TieringOffloadingManager(OffloadingManager):
         num_needed = (
             len(keys) + num_pending_residents + len(self._unallocated_promotion_keys)
         )
-        return num_needed <= self.primary_tier.get_num_available_chunks()
+        has_room = num_needed <= self.primary_tier.get_num_available_chunks()
+        if keys and not has_room:
+            self._metrics.on_promotion_refused(state.req_context)
+        return has_room
 
     def _queue_promotion(
         self,

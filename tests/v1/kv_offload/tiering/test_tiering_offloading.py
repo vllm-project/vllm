@@ -1413,6 +1413,30 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(second, [16, 32, 48], other) is None
         assert self.manager.commit_hits(second[:2], [16, 32], other) is not None
 
+    def test_refused_promotions_count_one_allocation_failure(self, manager_setup):
+        """A request that keeps asking for promotions without room counts once, and
+        one that only waits on another request's promotions does not count."""
+        resident, secondary = to_keys(range(3)), to_keys(range(3, 9))
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+        self._write_primary(resident, other)
+        for key in secondary:
+            self.secondary_tier1.chunks[key] = True
+
+        # The primary has 5 slots.
+        positions = positions_for(secondary)
+        assert self.manager.commit_hits(secondary, positions, _CTX) is None
+        assert self.manager.commit_hits(secondary, positions, _CTX) is None
+        assert self.manager.commit_hits(secondary[:3], positions[:3], _CTX) is not None
+        plan = secondary[:3] + resident
+        assert self.manager.commit_hits(plan, positions_for(plan), other) is None
+
+        failures = TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES
+        stats = self.manager.get_stats()
+        assert stats is not None
+        assert stats.reduce().get(failures, 0) == 1
+
     def test_refused_recommit_drops_the_plans_queued_promotions(self, manager_setup):
         """A refused re-commit drops the promotions the plan queued, so their
         room is free for another request."""
