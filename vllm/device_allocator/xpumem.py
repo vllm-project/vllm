@@ -4,7 +4,7 @@
 import atexit
 import gc
 from collections.abc import Callable, Collection, Generator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -344,11 +344,6 @@ class XpuMemAllocator:
                 yield
         finally:
             self.current_tag = old_tag
-
-    def cudagraph_pool(self) -> AbstractContextManager[tuple[int, int]]:
-        raise NotImplementedError(
-            "XpuMemAllocator does not support cudagraph_pool yet."
-        )
 
     def get_current_usage(self) -> int:
         total = 0
