@@ -3,7 +3,7 @@
 
 //! Flag parity with the Python `vllm bench serve` parser.
 //!
-//! `VLLM_USE_RUST_BENCH=1` makes `vllm bench serve` exec this crate's binary
+//! `VLLM_USE_RUST_BENCH=1` makes `vllm bench serve` exec `vllm-rs bench serve`
 //! with the raw argv, so every documented Python flag must either parse here
 //! or be a deliberate, allowlisted gap. The snapshot is kept current by
 //! `tests/benchmarks/test_rust_bench_cli_parity.py` in the repo root.

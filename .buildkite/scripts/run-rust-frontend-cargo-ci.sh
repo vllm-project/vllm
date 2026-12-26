@@ -114,6 +114,22 @@ run_style_clippy() {
     --locked \
     -- \
     -D warnings
+
+  # The workspace build enables every feature, which hides a dependency that a
+  # build with only one of them lacks.
+  local feature
+  for feature in frontend bench; do
+    log_section "Running clippy on vllm-cmd with only ${feature}"
+    cargo clippy \
+      --manifest-path rust/Cargo.toml \
+      --package vllm-cmd \
+      --all-targets \
+      --no-default-features \
+      --features "$feature" \
+      --locked \
+      -- \
+      -D warnings
+  done
 }
 
 run_tests() {
