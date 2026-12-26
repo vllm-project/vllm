@@ -756,9 +756,37 @@ def filter_mm_encoder_only_safetensors_files(
     return kept
 
 
+def _load_safetensors_index_keys_by_file(
+    hf_folder: str | None,
+    index_file: str | None,
+) -> dict[str, list[str]] | None:
+    """Map normalized relative shard paths to weight names from an index file."""
+    if not hf_folder or not index_file:
+        return None
+    index_path = os.path.join(hf_folder, index_file)
+    if not os.path.isfile(index_path):
+        return None
+    try:
+        with open(index_path) as f:
+            weight_map = json.load(f).get("weight_map")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(weight_map, dict):
+        return None
+    keys_by_file: dict[str, list[str]] = {}
+    for weight_name, weight_file in weight_map.items():
+        if not isinstance(weight_name, str) or not isinstance(weight_file, str):
+            return None
+        keys_by_file.setdefault(os.path.normpath(weight_file), []).append(weight_name)
+    return keys_by_file
+
+
 def filter_safetensors_files_by_weight_name(
     hf_weights_files: list[str],
     is_unused_weight: Callable[[str], bool],
+    *,
+    hf_folder: str | None = None,
+    index_file: str | None = None,
 ) -> list[str]:
     """Drop safetensors shards in which `is_unused_weight` accepts every tensor.
 
@@ -766,21 +794,37 @@ def filter_safetensors_files_by_weight_name(
     eager, prefetch) cannot skip single tensors, so dropping shards is their
     only way to avoid reading weights the model does not load.
 
+    When `hf_folder` and `index_file` point to a valid safetensors index JSON,
+    shard tensor names are read from its `weight_map` instead of opening every
+    shard with `safe_open`. Shards absent from the index (or when no valid
+    index is available) fall back to `safe_open`.
+
     Args:
         hf_weights_files: Safetensors shard paths.
         is_unused_weight: Returns True for checkpoint weight names the model does
             not load.
+        hf_folder: Optional checkpoint directory containing `index_file`.
+        index_file: Optional safetensors index filename relative to `hf_folder`.
 
     Returns:
         The shards holding at least one wanted tensor, or `hf_weights_files`
         unchanged when no shard does.
 
     """
+    keys_by_file = _load_safetensors_index_keys_by_file(hf_folder, index_file)
     kept: list[str] = []
     for st_file in hf_weights_files:
-        with safe_open(st_file, framework="pt") as f:
-            if not all(is_unused_weight(name) for name in f.keys()):  # noqa: SIM118
+        keys: list[str] | None = None
+        if keys_by_file is not None and hf_folder is not None:
+            rel = os.path.normpath(os.path.relpath(st_file, hf_folder))
+            keys = keys_by_file.get(rel)
+        if keys is not None:
+            if not all(is_unused_weight(name) for name in keys):
                 kept.append(st_file)
+        else:
+            with safe_open(st_file, framework="pt") as f:
+                if not all(is_unused_weight(name) for name in f.keys()):  # noqa: SIM118
+                    kept.append(st_file)
     if not kept:
         return hf_weights_files
     if len(kept) < len(hf_weights_files):
