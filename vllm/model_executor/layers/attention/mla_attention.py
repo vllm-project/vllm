@@ -2847,6 +2847,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         self.vllm_config = vllm_config
         self.device = device
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
+        self.speculative_decoding = vllm_config.speculative_config is not None
         # Per builder: a KV group can mix target and draft layers.
         ctx = self.compilation_config.static_forward_context
         self.non_causal_multi_token_decode = any(
@@ -2992,6 +2993,41 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
 
         return self.build(0, m)
 
+    def _prefill_seq_lens_cpu(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        reqs_start: int,
+    ) -> torch.Tensor:
+        """Sequence lengths of the rows from `reqs_start` on, which take the
+        prefill path, on the host.
+
+        The host upper bound is exact for rows that are still prefilling, so
+        it avoids a D2H sync. With speculative decoding, decode rows can land
+        here too (verify rows of a backend without multi-token decode, or
+        rows that break a uniform decode batch), and under async scheduling
+        their upper bound assumes every draft of the previous step was
+        accepted. Context computed from it would cover the KV slots of the
+        rejected drafts, which now hold this step's own tokens, so those rows
+        need the exact device lengths.
+        """
+        num_reqs = common_attn_metadata.num_reqs
+        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+        assert seq_lens_cpu is not None
+        if not self.speculative_decoding:
+            return seq_lens_cpu[reqs_start:num_reqs]
+        is_prefilling = common_attn_metadata.is_prefilling
+        if (
+            is_prefilling is not None
+            and is_prefilling.device.type == "cpu"
+            and bool(is_prefilling[reqs_start:num_reqs].all())
+        ):
+            return seq_lens_cpu[reqs_start:num_reqs]
+        return (
+            common_attn_metadata.seq_lens[reqs_start:num_reqs]
+            .to("cpu")
+            .to(seq_lens_cpu.dtype)
+        )
+
     def build(
         self,
         common_prefix_len: int,
@@ -3071,9 +3107,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         if num_prefills > 0:
             reqs_start = num_decodes  # prefill_start
 
-            # Upper bound is exact for prefill rows (no D2H sync).
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-            assert seq_lens_cpu is not None
+            seq_lens_cpu = self._prefill_seq_lens_cpu(common_attn_metadata, reqs_start)
             prefill_query_lens_cpu = (
                 query_start_loc_cpu[reqs_start + 1 : num_reqs + 1]
                 - query_start_loc_cpu[reqs_start:num_reqs]
@@ -3085,7 +3119,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 pin_memory=PIN_MEMORY,
             )
             torch.subtract(
-                seq_lens_cpu[reqs_start:num_reqs],
+                seq_lens_cpu,
                 prefill_query_lens_cpu,
                 out=context_lens_cpu,
             )

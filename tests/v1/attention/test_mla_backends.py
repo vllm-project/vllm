@@ -903,15 +903,6 @@ def _prefill_backend_dimension_params():
     return params
 
 
-SPEC_DECODE_BACKENDS = []
-for backend in BACKENDS_TO_TEST:
-    builder_cls, _ = try_get_attention_backend(backend)
-    query_len_support = getattr(
-        builder_cls, "query_len_support", QueryLenSupport.SINGLE_ONLY
-    )
-    if query_len_support != QueryLenSupport.SINGLE_ONLY:
-        SPEC_DECODE_BACKENDS.append(backend)
-
 # Backends whose decode pipeline replays device-trimmed verify batches.
 ADAPTIVE_VARLEN_BACKENDS = [
     b for b in BACKENDS_TO_TEST if b == AttentionBackendEnum.ROCM_AITER_MLA
@@ -2238,6 +2229,27 @@ def _with_even_cpu_query_split(
     )
 
 
+def _with_optimistic_seq_lens_upper_bound(
+    common_attn_metadata: CommonAttentionMetadata,
+) -> CommonAttentionMetadata:
+    """Host seq_lens as async speculative decoding leaves them.
+
+    The scheduler assumes every draft of the previous step was accepted, so
+    the host upper bound overshoots the device seq_lens by up to the number
+    of drafts; this models the case where all of them were rejected.
+    """
+    num_reqs = common_attn_metadata.num_reqs
+    query_lens = (
+        common_attn_metadata.query_start_loc_cpu[1 : num_reqs + 1]
+        - common_attn_metadata.query_start_loc_cpu[:num_reqs]
+    )
+    upper_bound = common_attn_metadata.seq_lens.cpu() + (query_lens - 1).clamp(min=0)
+    return common_attn_metadata.replace(
+        seq_lens_cpu_upper_bound=upper_bound.to(torch.int32),
+        is_prefilling=torch.zeros(num_reqs, dtype=torch.bool),
+    )
+
+
 def _fp8_cache_roundtrip(tensor: torch.Tensor, scale: float) -> torch.Tensor:
     """Reproduce cache storage rounding for the SDPA reference."""
     fp8_dtype = current_platform.fp8_dtype()
@@ -2263,6 +2275,7 @@ def _run_backend_correctness(
     adaptive_verification: bool = False,
     trtllm_ragged_backend: Literal["trtllm-gen", "cute-dsl"] = "trtllm-gen",
     use_prefill_query_quantization: bool = False,
+    optimistic_seq_lens_upper_bound: bool = False,
 ):
     """Test that all backends produce similar outputs to a reference implementation
     using torch.nn.functional.scaled_dot_product_attention.
@@ -2658,6 +2671,10 @@ def _run_backend_correctness(
             metadata_per_block_size[block_size] = _with_even_cpu_query_split(
                 common_attn_metadata
             )
+        if optimistic_seq_lens_upper_bound:
+            metadata_per_block_size[block_size] = _with_optimistic_seq_lens_upper_bound(
+                common_attn_metadata
+            )
 
     # 4. Run vLLM backends and compare
     rtol = 1e-2
@@ -2672,10 +2689,6 @@ def _run_backend_correctness(
         rtol, atol = 2**-4, 3e-1
     failures = []
     for backend_name in backends_to_test:
-        # Skip backends that don't support spec decode for spec decode tests
-        if is_spec_decode_test and backend_name not in SPEC_DECODE_BACKENDS:
-            continue
-
         # Get the appropriate block_size, metadata, and cache for this backend
         block_size = BACKEND_BLOCK_SIZES[backend_name]
         common_attn_metadata = metadata_per_block_size[block_size]
@@ -2880,6 +2893,33 @@ def test_chunked_context_backend_correctness(
         chunked_prefill_workspace_size=1024,
         trtllm_ragged_backend=trtllm_ragged_backend,
         use_prefill_query_quantization=use_prefill_query_quantization,
+    )
+
+
+@pytest.mark.parametrize(
+    "batch_spec_name", ["spec_decode_small", "spec_decode_ragged_small"]
+)
+def test_async_spec_decode_optimistic_seq_lens_correctness(
+    default_vllm_config, dist_init, workspace_init, batch_spec_name
+):
+    """Verify rows whose host seq_lens upper bound overshoots the device one,
+    as under async speculative decoding with rejected drafts. Backends that
+    send verify rows down the prefill path must not take the overshoot as
+    cached context."""
+    _run_backend_correctness(
+        default_vllm_config,
+        dist_init,
+        workspace_init,
+        batch_spec_name,
+        "deepseek-ai/DeepSeek-R1",
+        1,
+        "auto",
+        1.0,
+        1.0,
+        None,
+        128,
+        128,
+        optimistic_seq_lens_upper_bound=True,
     )
 
 
