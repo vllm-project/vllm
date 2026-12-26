@@ -306,7 +306,7 @@ ENGINE_KWARGS = dict(
     enable_prefix_caching=False,
     max_model_len=256,
     max_num_seqs=4,
-    gpu_memory_utilization=0.4,
+    gpu_memory_utilization=0.6,
     # autotuning off keeps kernel choice stable across engines; the fresh and
     # refit engines compile separately (their model paths differ), so
     # Inductor's reduction configs are fixed too
