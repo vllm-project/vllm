@@ -880,11 +880,14 @@ class HYV4ToolExtractor:
                         content_delta = before
                 else:
                     self._buffer += delta_text
-            elif self.tool_calls_start_token in delta_text:
-                text_parts = delta_text.split(self.tool_calls_start_token)
-                self._buffer += text_parts[-1]
-                if text_parts[0]:
-                    content_delta = text_parts[0]
+            elif (
+                self.tool_calls_start_token_id not in previous_token_ids
+                and self.tool_calls_start_token in delta_text
+            ):
+                before, _, rest = delta_text.partition(self.tool_calls_start_token)
+                self._buffer += rest
+                if before:
+                    content_delta = before
             else:
                 self._buffer += delta_text
 
