@@ -103,7 +103,8 @@ def _bf16_activations(quant_format: QuantFormat, prefix: str = "") -> bool:
     On RDNA4, bf16 is as fast and closer to the bf16 reference. On MI300/MI350,
     MXFP8 experts quantize: gfx950's scaled MFMA takes MXFP8 (E8M0 scales per
     32 values), and gfx942's MXFP8 GEMM still beats bf16 activations. NVFP4
-    (E4M3 scales per 16) has no such MFMA, so its experts stay on bf16.
+    (E4M3 scales per 16) experts quantize only on gfx1250 (MI455X), whose
+    scaled WMMA takes NVFP4; elsewhere they stay on bf16.
 
     An explicit `--quantization-config` override (`moe.activation` or
     per-layer `targets`) overrides the default: `null` selects bf16
@@ -138,9 +139,9 @@ def _bf16_activations(quant_format: QuantFormat, prefix: str = "") -> bool:
                 "quantization_config.targets for mixed NVFP4/MXFP8 checkpoints)."
             )
 
-    from vllm.platforms.rocm import on_mi3xx
+    from vllm.platforms.rocm import on_gfx1250, on_mi3xx
 
-    return quant_format == "nvfp4" or not on_mi3xx()
+    return not on_gfx1250() if quant_format == "nvfp4" else not on_mi3xx()
 
 
 class Inkling2Gate(nn.Module):
