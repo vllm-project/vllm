@@ -1,14 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import torch
 
+from vllm import TokensPrompt
+from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
+from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
+    ExampleConnector,
+    ExampleConnectorMetadata,
+)
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
+    get_request_block_hasher,
+    init_none_hash,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
 from .utils import (
+    EOS_TOKEN_ID,
     create_mock_connector,
     create_model_runner_output,
     create_request,
@@ -24,7 +47,7 @@ def _make_get_num_new_matched_tokens(
 ) -> Callable[[Request, int], tuple[int, bool]]:
     def get_num_new_matched_tokens(request: Request, _: int) -> tuple[int, bool]:
         value = req_num_new_matched_tokens.get(request.request_id, 0)
-        return value, async_load
+        return value, async_load and value > 0
 
     return get_num_new_matched_tokens
 
@@ -67,6 +90,89 @@ def test_failed_receive_completion_honors_failure_policy(policy):
         assert request.num_computed_tokens == 0
         next_output = scheduler.schedule()
         assert request.request_id in next_output.num_scheduled_tokens
+
+
+def _create_async_load_scheduler(
+    req_num_new_matched_tokens: dict[str, int],
+) -> Scheduler:
+    # 13 usable blocks (plus the null block), recompute on load failure.
+    vllm_config = create_vllm_config(kv_load_failure_policy="recompute")
+    scheduler = create_scheduler(vllm_config, num_blocks=14)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = (0,)
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(req_num_new_matched_tokens, async_load=True)
+    )
+    scheduler.connector.take_events.return_value = ()
+    return scheduler
+
+
+def test_failed_async_load_does_not_block_completed_loads():
+    """A request whose failed load freed its blocks must not be scheduled ahead
+    of requests that hold blocks: it can take the blocks they need, or its
+    failed allocation stops the scheduling scan."""
+    # Its first decode takes a block, so the three loads no longer all fit.
+    running = create_request(num_tokens=16)
+    failed = create_request(num_tokens=4 * 16)
+    loaded = [create_request(num_tokens=4 * 16) for _ in range(2)]
+    scheduler = _create_async_load_scheduler(
+        {
+            failed.request_id: 3 * 16,
+            loaded[0].request_id: 3 * 16,
+            loaded[1].request_id: 2 * 16,
+        }
+    )
+    for request in (running, failed, *loaded):
+        scheduler.add_request(request)
+
+    scheduler_output = scheduler.schedule()
+    for request in (failed, *loaded):
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    output = create_model_runner_output(
+        [running], finished_recving={r.request_id for r in (failed, *loaded)}
+    )
+    assert output.kv_connector_output is not None
+    output.kv_connector_output.failed_recving = {failed.request_id}
+    scheduler.update_from_output(scheduler_output, output)
+
+    # The failed request no longer holds blocks and recomputes from scratch;
+    # the loaded requests, which hold blocks, must be scheduled ahead of it.
+    scheduler_output = scheduler.schedule()
+    for request in loaded:
+        assert request.request_id in scheduler_output.num_scheduled_tokens
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_prompt_embeds_of_loaded_tokens_sent_unless_recomputing(policy):
+    """Workers are sent only the prompt_embeds rows past KV loaded by the
+    connector, unless a failed load can roll the request back below them."""
+    scheduler = create_scheduler(create_vllm_config(kv_load_failure_policy=policy))
+    block_size = scheduler.block_size
+    init_none_hash(sha256)
+    sampling_params = SamplingParams(max_tokens=4)
+    sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+    request = Request(
+        request_id="pe",
+        prompt_token_ids=None,
+        sampling_params=sampling_params,
+        pooling_params=None,
+        prompt_embeds=torch.randn(3 * block_size, 8),
+        block_hasher=get_request_block_hasher(block_size, sha256),
+    )
+    scheduler.add_request(request)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.return_value = (
+        2 * block_size,
+        False,
+    )
+
+    (new_req,) = scheduler.schedule().scheduled_new_reqs
+
+    offset = 2 * block_size if policy == "fail" else 0
+    assert new_req.prompt_embeds_offset == offset
+    assert new_req.prompt_embeds is not None and request.prompt_embeds is not None
+    torch.testing.assert_close(new_req.prompt_embeds, request.prompt_embeds[offset:])
 
 
 @pytest.mark.parametrize(
@@ -214,13 +320,98 @@ def test_sync_load_failure(
 
     scheduler.update_from_output(scheduler_output, model_runner_output)
 
-    assert len(scheduler.running) == 1
-    assert scheduler.running[0].request_id == request2.request_id
-    assert scheduler.running[0].num_computed_tokens == (
-        min(invalid_block_idxs) * scheduler.block_size
-    )
+    min_invalid_block_idx = min(invalid_block_idxs)
+    assert len(scheduler.running) == 0
+    assert request2.status == RequestStatus.PREEMPTED
+    assert request2.num_computed_tokens == 0
+    assert list(scheduler.waiting) == [request2]
+    block_pool = scheduler.kv_cache_manager.block_pool
+    for idx in range(min_invalid_block_idx):
+        assert block_pool.blocks[req2_block_ids[idx]].block_hash is not None
+    for idx in range(min_invalid_block_idx, len(req2_block_ids)):
+        assert block_pool.blocks[req2_block_ids[idx]].block_hash is None
     assert scheduler.connector.get_num_new_matched_tokens.call_count == 3
     assert scheduler.connector.request_finished.call_count == 2
+
+    req_num_new_matched_tokens.clear()
+    resumed_output = scheduler.schedule()
+    assert [req.req_id for req in resumed_output.scheduled_new_reqs] == [
+        request2.request_id
+    ]
+    assert (
+        resumed_output.scheduled_new_reqs[0].num_computed_tokens
+        == min_invalid_block_idx * scheduler.block_size
+    )
+    assert scheduler.running == [request2]
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize("request_level", [False, True])
+def test_sync_load_failure_restarts_running_request(
+    async_scheduling: bool, request_level: bool
+):
+    """A running request cannot be rewound in place after its synchronous load
+    failed: the worker keeps its own progress for it, and with async scheduling
+    its next step is already in flight. It must be handed to the worker again
+    from its valid prefix, without the in-flight token and without another load,
+    whether the connector reports the failed blocks or the failed request.
+    """
+    vllm_config = create_vllm_config(kv_load_failure_policy="recompute")
+    vllm_config.scheduler_config.async_scheduling = async_scheduling
+    scheduler = create_scheduler(vllm_config)
+    block_size = scheduler.block_size
+    num_external_tokens = 3 * block_size
+    request = create_request(num_tokens=num_external_tokens + 1, max_tokens=3)
+    scheduler.add_request(request)
+
+    # The connector offers the same hit on every lookup.
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = lambda *_: (
+        num_external_tokens,
+        False,
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    load_step = scheduler.schedule()
+    (block_ids,) = load_step.scheduled_new_reqs[0].block_ids
+    in_flight_step = scheduler.schedule()
+    assert bool(in_flight_step.num_scheduled_tokens) == async_scheduling
+
+    if request_level:
+        # The whole load is bad.
+        num_valid_tokens = 0
+        load_output = create_model_runner_output(
+            [request], failed_sync_recving={request.request_id}, token_id=7
+        )
+    else:
+        num_valid_tokens = block_size
+        load_output = create_model_runner_output(
+            [request], invalid_block_ids={block_ids[1]}, token_id=7
+        )
+    scheduler.update_from_output(load_step, load_output)
+    if async_scheduling:
+        scheduler.update_from_output(
+            in_flight_step, create_model_runner_output([request], token_id=8)
+        )
+    assert not request.output_token_ids
+
+    step = scheduler.schedule()
+    assert step.preempted_req_ids == {request.request_id}
+    (resumed,) = step.scheduled_new_reqs
+    assert resumed.num_computed_tokens == num_valid_tokens
+    assert step.num_scheduled_tokens == {
+        request.request_id: request.num_tokens - num_valid_tokens
+    }
+
+    for _ in range(3):
+        assert not request.is_finished()
+        scheduler.update_from_output(
+            step, create_model_runner_output([request], token_id=9)
+        )
+        step = scheduler.schedule()
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert list(request.output_token_ids) == [9, 9, 9]
 
 
 @pytest.mark.parametrize(
@@ -291,19 +482,33 @@ def test_sync_load_failure_with_shared_blocks(
 
     scheduler.update_from_output(scheduler_output, model_runner_output)
 
-    # req_id -> num_computed_tokens
-    # all the common prefix blocks will be computed by request1
-    expected_computed_tokens = {
-        request1.request_id: min(invalid_block_idxs) * scheduler.block_size,
-        request2.request_id: common_prefix_len,
-    }
-
-    assert len(scheduler.running) == 2
-    for request in scheduler.running:
-        assert (
-            request.num_computed_tokens == expected_computed_tokens[request.request_id]
-        )
+    min_invalid_block_idx = min(invalid_block_idxs)
+    assert len(scheduler.running) == 0
+    assert list(scheduler.waiting) == [request1, request2]
+    for request in (request1, request2):
+        assert request.status == RequestStatus.PREEMPTED
+        assert request.num_computed_tokens == 0
+    block_pool = scheduler.kv_cache_manager.block_pool
+    for idx in range(min_invalid_block_idx):
+        assert block_pool.blocks[req1_block_ids[idx]].block_hash is not None
+    for idx in range(min_invalid_block_idx, len(req1_block_ids)):
+        assert block_pool.blocks[req1_block_ids[idx]].block_hash is None
     assert scheduler.connector.get_num_new_matched_tokens.call_count == 2
+
+    req_num_new_matched_tokens.clear()
+    resumed_output = scheduler.schedule()
+    # max_num_batched_tokens=64 is consumed by request1's chunked recompute,
+    # leaving request2 queued in waiting until token budget frees up.
+    assert [req.req_id for req in resumed_output.scheduled_new_reqs] == [
+        request1.request_id,
+    ]
+    assert (
+        resumed_output.scheduled_new_reqs[0].num_computed_tokens
+        == min_invalid_block_idx * scheduler.block_size
+    )
+    assert scheduler.running == [request1]
+    assert list(scheduler.waiting) == [request2]
+    assert request2.num_computed_tokens == 0
 
 
 @pytest.mark.parametrize(
@@ -393,4 +598,519 @@ def test_block_level_load_failure_fails_closed_with_multiple_groups():
     assert len(scheduler.kv_cache_config.kv_cache_groups) == 2
 
     with pytest.raises(RuntimeError, match="failed_recving"):
-        scheduler._handle_invalid_blocks({1}, {})
+        scheduler._handle_invalid_blocks({1})
+
+
+def test_sync_load_failure_drops_in_flight_steps():
+    """With async scheduling, the step after a sync load is in flight when the
+    load fails: it runs the loader's next token and a request that hits the
+    loaded blocks as its prefix. Its tokens are dropped, and both requests
+    recompute what they computed from the failed block."""
+    vllm_config = create_vllm_config(kv_load_failure_policy="recompute")
+    vllm_config.scheduler_config.async_scheduling = True
+    scheduler = create_scheduler(vllm_config)
+    loader = create_request(num_tokens=64, common_prefix_len=48, max_tokens=2)
+    reader = create_request(num_tokens=80, common_prefix_len=48, max_tokens=2)
+    scheduler.connector = create_mock_connector()
+    req_matches = {loader.request_id: 48}
+
+    def get_matches(request: Request, _: int) -> tuple[int, bool]:
+        return req_matches.pop(request.request_id, 0), False
+
+    scheduler.connector.get_num_new_matched_tokens.side_effect = get_matches
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    scheduler.add_request(loader)
+    first = scheduler.schedule()
+    loader_blocks = first.scheduled_new_reqs[0].block_ids[0]
+    invalid_block = loader_blocks[1]
+    scheduler.add_request(reader)
+    output = scheduler.schedule()
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 48
+    scheduler.update_from_output(
+        first, create_model_runner_output([loader], invalid_block_ids={invalid_block})
+    )
+    assert len(scheduler.running) == 0
+    assert list(scheduler.waiting) == [loader, reader]
+    assert loader.status == RequestStatus.PREEMPTED
+    assert reader.status == RequestStatus.PREEMPTED
+    assert loader.num_computed_tokens == 0
+    assert reader.num_computed_tokens == 0
+    block_pool = scheduler.kv_cache_manager.block_pool
+    assert block_pool.blocks[loader_blocks[0]].block_hash is not None
+    assert block_pool.blocks[invalid_block].block_hash is None
+    assert block_pool.blocks[loader_blocks[2]].block_hash is None
+
+    for token_id in range(100, 110):
+        reqs = [scheduler.requests[r] for r in output.num_scheduled_tokens]
+        scheduler.update_from_output(
+            output, create_model_runner_output(reqs, token_id=token_id)
+        )
+        output = scheduler.schedule()
+        if token_id == 100:
+            # loader resumes from the valid prefix before invalid_block (16) and
+            # caches fresh blocks for [16..47] when scheduled, which reader hits (48).
+            assert [r.num_computed_tokens for r in output.scheduled_new_reqs] == [
+                16,
+                48,
+            ]
+    # The tokens of the step that read the failed block are dropped.
+    for request in (loader, reader):
+        assert request.is_finished() and 100 not in request.output_token_ids
+
+
+class _HMAMockConnector(Mock, SupportsHMA):
+    def request_finished_all_groups(self, request, block_ids):
+        return False, None
+
+
+def _multi_group_sync_load_scheduler(policy: str, *requests: Request) -> Scheduler:
+    """Two KV cache groups (full + sliding window); the first request loads
+    all but its last block synchronously."""
+    scheduler = create_scheduler(
+        create_vllm_config(kv_load_failure_policy=policy),
+        kv_cache_config=make_kv_cache_config(block_size=16, swa_enabled=True),
+    )
+    for request in requests:
+        scheduler.add_request(request=request)
+    scheduler.connector = _HMAMockConnector()
+    scheduler.connector.get_external_cache_hit_sources.side_effect = (
+        create_mock_connector().get_external_cache_hit_sources.side_effect
+    )
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(
+            {requests[0].request_id: requests[0].num_tokens - 16}, async_load=False
+        )
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+    return scheduler
+
+
+def _cached(scheduler: Scheduler, block_ids: tuple[list[int], ...]) -> bool:
+    managers = scheduler.kv_cache_manager.coordinator.single_type_managers
+    return any(
+        managers[group].block_pool.blocks[block_id].block_hash is not None
+        for group, ids in enumerate(block_ids)
+        for block_id in ids
+    )
+
+
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_multi_group_sync_load_failure_is_request_level(policy: str):
+    """A failed synchronous load under several KV cache groups is recovered
+    per request: the loaded blocks leave the prefix cache, and the request is
+    recomputed from scratch or failed; other requests are unaffected."""
+    failed, other = create_request(num_tokens=64), create_request(num_tokens=64)
+    scheduler = _multi_group_sync_load_scheduler(policy, failed, other)
+
+    scheduler_output = scheduler.schedule()
+    loaded = scheduler.kv_cache_manager.get_block_ids(failed.request_id)
+    assert _cached(scheduler, loaded)
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            [failed, other],
+            failed_sync_recving={failed.request_id},
+            use_eos=True,
+        ),
+    )
+
+    assert other.status == RequestStatus.FINISHED_STOPPED
+    assert not _cached(scheduler, loaded)
+    assert scheduler.running == []
+    if policy == "recompute":
+        assert failed.status == RequestStatus.PREEMPTED
+        assert failed.num_computed_tokens == 0
+        assert failed.num_output_tokens == 0
+        assert scheduler.waiting.peek_request() is failed
+    else:
+        assert failed.status == RequestStatus.FINISHED_ERROR
+
+
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_multi_group_sync_load_failure_recovers_sharing_requests(policy: str):
+    """A request that already reuses blocks of the failed load is recomputed
+    too, since those blocks hold incomplete KV. The blocks it computed over
+    them leave the prefix cache as well, or a later request hits them once the
+    shared prefix has been recomputed."""
+    failed = create_request(num_tokens=64, common_prefix_len=48)
+    sharing = create_request(num_tokens=96, common_prefix_len=48)
+    scheduler = _multi_group_sync_load_scheduler(policy, failed, sharing)
+
+    scheduler_output = scheduler.schedule()
+    failed_blocks = scheduler.kv_cache_manager.get_block_ids(failed.request_id)
+    sharing_blocks = scheduler.kv_cache_manager.get_block_ids(sharing.request_id)
+    assert sharing_blocks[0][:3] == failed_blocks[0][:3]
+    own_blocks = tuple(ids[3:] for ids in sharing_blocks)
+    assert _cached(scheduler, own_blocks)
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            [failed, sharing], failed_sync_recving={failed.request_id}
+        ),
+    )
+
+    assert not _cached(scheduler, sharing_blocks)
+    assert scheduler.running == []
+    expected = (
+        RequestStatus.PREEMPTED
+        if policy == "recompute"
+        else RequestStatus.FINISHED_ERROR
+    )
+    assert failed.status == sharing.status == expected
+
+
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_sync_load_failure_evicts_blocks_of_the_step_in_flight(policy: str):
+    """Under async scheduling the request's next prefill chunk is scheduled,
+    and its blocks cached, before the failed load is reported. Those blocks
+    were computed over the failed load and must leave the prefix cache too."""
+    vllm_config = create_vllm_config(
+        kv_load_failure_policy=policy, max_num_batched_tokens=32
+    )
+    vllm_config.scheduler_config.async_scheduling = True
+    scheduler = create_scheduler(vllm_config)
+    block_size = scheduler.block_size
+    request = create_request(num_tokens=8 * block_size)
+    scheduler.add_request(request)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(
+            {request.request_id: 2 * block_size}, async_load=False
+        )
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    load_step = scheduler.schedule()
+    loaded = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    scheduler.schedule()
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    later = ([block_id for block_id in block_ids if block_id not in loaded[0]],)
+    assert _cached(scheduler, later)
+
+    scheduler.update_from_output(
+        load_step,
+        create_model_runner_output([request], failed_sync_recving={request.request_id}),
+    )
+
+    assert not _cached(scheduler, (block_ids,))
+
+
+def test_failed_sync_recving_ignores_requests_without_a_sync_load():
+    failed, other = create_request(num_tokens=64), create_request(num_tokens=64)
+    scheduler = _multi_group_sync_load_scheduler("recompute", failed, other)
+
+    scheduler_output = scheduler.schedule()
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            [failed, other], failed_sync_recving={other.request_id}
+        ),
+    )
+
+    assert failed.status == RequestStatus.RUNNING
+    assert other.status == RequestStatus.RUNNING
+
+
+def test_failed_sync_recving_ignores_a_load_whose_output_was_processed():
+    """A load's record is retired with the output of the step that loaded it,
+    so a later report cannot take the request's newer blocks for bad ones."""
+    failed, other = create_request(num_tokens=64), create_request(num_tokens=64)
+    scheduler = _multi_group_sync_load_scheduler("recompute", failed, other)
+
+    load_step = scheduler.schedule()
+    scheduler.update_from_output(load_step, create_model_runner_output([failed, other]))
+    next_step = scheduler.schedule()
+    scheduler.update_from_output(
+        next_step,
+        create_model_runner_output(
+            [failed, other], failed_sync_recving={failed.request_id}
+        ),
+    )
+
+    assert failed.status == RequestStatus.RUNNING
+
+
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_sync_load_failure_recovers_a_sharer_waiting_for_remote_kv(policy: str):
+    """A request that took the failed load's blocks as its prefix while it waits
+    for its own async load holds bad KV too."""
+    vllm_config = create_vllm_config(kv_load_failure_policy=policy)
+    vllm_config.scheduler_config.async_scheduling = True
+    scheduler = create_scheduler(vllm_config)
+    block_size = scheduler.block_size
+    loader = create_request(num_tokens=4 * block_size, common_prefix_len=3 * block_size)
+    sharer = create_request(num_tokens=5 * block_size, common_prefix_len=3 * block_size)
+    matches = {
+        loader.request_id: (3 * block_size, False),
+        sharer.request_id: (block_size, True),
+    }
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = lambda request, _: (
+        matches.pop(request.request_id, (0, False))
+    )
+    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = (0,)
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    scheduler.add_request(loader)
+    load_step = scheduler.schedule()
+    scheduler.add_request(sharer)
+    scheduler.schedule()
+    assert sharer.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert sharer.num_computed_tokens == 4 * block_size
+
+    scheduler.update_from_output(
+        load_step,
+        create_model_runner_output([loader], failed_sync_recving={loader.request_id}),
+    )
+
+    if policy == "recompute":
+        assert sharer.request_id in scheduler.failed_recving_kv_req_ids
+        assert sharer.num_computed_tokens == 0
+    else:
+        assert sharer.status == RequestStatus.FINISHED_ERROR
+
+
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_sync_load_failure_of_a_request_preempted_before_its_output(policy: str):
+    """Under async scheduling the next schedule() can preempt a request before
+    the output reporting its failed load arrives. Its blocks must still leave
+    the prefix cache, and its in-flight output must not be delivered."""
+    failed, other = create_request(num_tokens=64), create_request(num_tokens=64)
+    scheduler = _multi_group_sync_load_scheduler(policy, failed, other)
+
+    scheduler_output = scheduler.schedule()
+    loaded = scheduler.kv_cache_manager.get_block_ids(failed.request_id)
+    scheduler.running.remove(failed)
+    scheduler._preempt_request(failed, time.monotonic())
+    assert _cached(scheduler, loaded)
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            [failed, other], failed_sync_recving={failed.request_id}
+        ),
+    )
+
+    assert not _cached(scheduler, loaded)
+    assert other.status == RequestStatus.RUNNING
+    if policy == "recompute":
+        assert failed.status == RequestStatus.PREEMPTED
+        assert failed.num_output_tokens == 0
+    else:
+        assert failed.status == RequestStatus.FINISHED_ERROR
+
+
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_sync_load_failure_reported_through_both_channels(policy: str):
+    """A connector may report a failed load as a request and as blocks in the
+    same step; the request is restarted or failed once."""
+    scheduler = create_scheduler(create_vllm_config(kv_load_failure_policy=policy))
+    block_size = scheduler.block_size
+    failed = create_request(num_tokens=4 * block_size)
+    other = create_request(num_tokens=4 * block_size)
+    scheduler.add_request(failed)
+    scheduler.add_request(other)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(
+            {failed.request_id: 2 * block_size}, async_load=False
+        )
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    scheduler_output = scheduler.schedule()
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(failed.request_id)
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(
+            [failed, other],
+            failed_sync_recving={failed.request_id},
+            invalid_block_ids={block_ids[1]},
+        ),
+    )
+
+    assert other.status == RequestStatus.RUNNING
+    if policy == "recompute":
+        assert failed.status == RequestStatus.PREEMPTED
+        assert failed.num_preemptions == 1
+        assert scheduler.schedule().preempted_req_ids == {failed.request_id}
+    else:
+        assert failed.status == RequestStatus.FINISHED_ERROR
+
+
+def test_restarted_request_ignores_the_report_of_its_older_load():
+    """With more than two steps in flight, a request can be restarted for
+    sharing another request's failed load, and resume, before the report of
+    its own earlier load arrives. Its new blocks were computed after the
+    restart, so that report must not restart it again."""
+    vllm_config = create_vllm_config(
+        kv_load_failure_policy="recompute", max_num_batched_tokens=256
+    )
+    vllm_config.scheduler_config.async_scheduling = True
+    scheduler = create_scheduler(vllm_config)
+    block_size = scheduler.block_size
+    owner = create_request(num_tokens=4 * block_size, common_prefix_len=2 * block_size)
+    sharer = create_request(num_tokens=6 * block_size, common_prefix_len=2 * block_size)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(
+            {owner.request_id: 2 * block_size, sharer.request_id: 2 * block_size},
+            async_load=False,
+        )
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    scheduler.add_request(owner)
+    owner_load_step = scheduler.schedule()
+    # The sharer hits the owner's loaded blocks and loads two more.
+    scheduler.add_request(sharer)
+    sharer_load_step = scheduler.schedule()
+    (sharer_new,) = sharer_load_step.scheduled_new_reqs
+    assert sharer_new.num_computed_tokens == 4 * block_size
+    scheduler.schedule()
+
+    scheduler.update_from_output(
+        owner_load_step,
+        create_model_runner_output([owner], failed_sync_recving={owner.request_id}),
+    )
+    assert owner.status == sharer.status == RequestStatus.PREEMPTED
+    scheduler.schedule()
+    assert owner.status == sharer.status == RequestStatus.RUNNING
+
+    scheduler.update_from_output(
+        sharer_load_step,
+        create_model_runner_output(
+            [owner, sharer], failed_sync_recving={sharer.request_id}
+        ),
+    )
+
+    assert sharer.status == RequestStatus.RUNNING
+    assert sharer.num_preemptions == 1
+    assert not sharer.output_token_ids
+
+
+@pytest.mark.parametrize(("dcp", "expected"), [(1, ([3], [9])), (2, ([2, 3], [9]))])
+def test_sync_load_bad_blocks_skip_earlier_recurrent_state_checkpoints(dcp, expected):
+    """A recurrent-state block before the load start is a prefix-cache
+    checkpoint the load did not write, so it is not reported as bad. Blocks are
+    indexed by each manager's block size, which DCP scales for attention."""
+
+    def block(block_id: int) -> KVCacheBlock:
+        return KVCacheBlock(block_id)
+
+    manager = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            single_type_managers=[
+                SimpleNamespace(block_size=16 * dcp),
+                SimpleNamespace(block_size=16),
+            ]
+        ),
+        get_blocks=lambda _: SimpleNamespace(
+            blocks=([block(1), block(2), block(3)], [block(7), block(8), block(9)])
+        ),
+    )
+
+    assert KVCacheManager.get_block_ids_from_token(manager, "req", 32) == expected
+
+
+@dataclass
+class LostKVConnectorMetadata(ExampleConnectorMetadata):
+    # Request of each load in `requests`, in order.
+    load_req_ids: list[str] = field(default_factory=list)
+
+
+class LostKVConnector(ExampleConnector):
+    """Reports a load whose stored KV is gone: its blocks, or the request
+    itself with `report_requests` in the extra config."""
+
+    def build_connector_meta(self, scheduler_output):
+        load_req_ids = [
+            new_req.req_id
+            for new_req in scheduler_output.scheduled_new_reqs
+            if new_req.req_id in self._requests_need_load
+        ]
+        metadata = super().build_connector_meta(scheduler_output)
+        assert isinstance(metadata, ExampleConnectorMetadata)
+        return LostKVConnectorMetadata(metadata.requests, load_req_ids)
+
+    def start_load_kv(self, forward_context, **kwargs):
+        metadata = self._get_connector_metadata()
+        assert isinstance(metadata, LostKVConnectorMetadata)
+        self._lost_block_ids: set[int] = set()
+        self._lost_req_ids: set[str] = set()
+        loads = [r for r in metadata.requests if not r.is_store]
+        for req_id, request in zip(metadata.load_req_ids, loads, strict=True):
+            if os.listdir(
+                self._generate_foldername_debug(request.token_ids, request.mm_hashes)
+            ):
+                continue
+            metadata.requests.remove(request)
+            if self._kv_transfer_config.get_from_extra_config("report_requests", False):
+                self._lost_req_ids.add(req_id)
+            else:
+                block_ids = (
+                    request.slot_mapping[:: self._block_size] // self._block_size
+                )
+                self._lost_block_ids.update(block_ids.tolist())
+            Path(self._storage_path, "load_failed").touch()
+        super().start_load_kv(forward_context, **kwargs)
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        return self._lost_block_ids
+
+    def get_transfer_results(self, finished_req_ids):
+        results = super().get_transfer_results(finished_req_ids)
+        results.failed_sync_recving = self._lost_req_ids
+        return results
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize("report_requests", [False, True])
+def test_recompute_after_failed_sync_load_matches_cold_run(
+    vllm_runner, tmp_path, async_scheduling, report_requests
+):
+    """A synchronous load fills blocks of a request that is already running.
+    When it fails, `recompute` must generate what the cold run generated,
+    whether the connector reports the failed blocks or the failed request."""
+    prompt = TokensPrompt(prompt_token_ids=[100 + i * 37 % 5000 for i in range(135)])
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+    with vllm_runner(
+        "facebook/opt-125m",
+        enforce_eager=True,
+        async_scheduling=async_scheduling,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="LostKVConnector",
+            kv_connector_module_path=__name__,
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "shared_storage_path": str(tmp_path),
+                "report_requests": report_requests,
+            },
+            kv_load_failure_policy="recompute",
+        ),
+        gpu_memory_utilization=0.5,
+        max_model_len=256,
+        block_size=16,
+    ) as runner:
+        llm = runner.llm
+        computed = llm.generate(prompt, params, use_tqdm=False)
+        stored = list(tmp_path.glob("*/*.safetensors"))
+        assert stored, "the prompt was not stored"
+        for path in stored:
+            path.unlink()
+        assert llm.reset_prefix_cache()
+
+        recovered = llm.generate(prompt, params, use_tqdm=False)
+
+        assert (tmp_path / "load_failed").exists(), "no load was attempted"
+        assert recovered[0].outputs[0].token_ids == computed[0].outputs[0].token_ids

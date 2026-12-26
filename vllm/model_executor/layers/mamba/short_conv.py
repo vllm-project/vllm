@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from dataclasses import replace
+
 import torch
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -17,6 +19,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 from vllm.model_executor.layers.mamba.mamba_utils import (
+    ConvComponentSpec,
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
     is_conv_state_dim_first,
@@ -31,6 +34,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
+from vllm.v1.kv_cache_interface import MambaSpec
 
 
 # --8<-- [start:short_conv]
@@ -352,7 +356,7 @@ class ShortConv(MambaBase, PluggableLayer):
         # Final linear projection
         output[:num_actual_tokens], _ = self.out_proj(hidden_states)
 
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
+    def get_cache_checkpoint_alignment(self) -> int | None:
         # The window ending at a checkpoint is a copy of its last inputs, so
         # any position works; the CPU path has no export.
         return None if current_platform.is_cpu() else 1
@@ -372,6 +376,21 @@ class ShortConv(MambaBase, PluggableLayer):
             conv_kernel=self.L_cache,
             num_spec=self.num_spec,
         )
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        spec = super().get_kv_cache_spec(vllm_config)
+        if spec.tp_replicated:
+            return spec
+        dim_first = is_conv_state_dim_first()
+        dim, state_len = spec.shapes[0] if dim_first else spec.shapes[0][::-1]
+        conv_spec = ConvComponentSpec(
+            block_size=spec.block_size,
+            parts=(("conv", dim),),
+            state_len=state_len,
+            element_bytes=spec.dtypes[0].itemsize,
+            dim_first=dim_first,
+        )
+        return replace(spec, component_specs=(("conv", conv_spec),))
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:

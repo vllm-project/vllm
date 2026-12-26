@@ -9,6 +9,7 @@ in token-level parity. Image blocks emit the bare `<|content_image|>` marker;
 """
 
 import pytest
+from PIL import Image
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.inkling import (
@@ -24,6 +25,7 @@ from vllm.renderers.inkling_encoding import (
     render_inkling_messages,
 )
 from vllm.renderers.params import ChatParams
+from vllm.renderers.types import ChatTemplateConfig
 
 
 @pytest.fixture()
@@ -265,6 +267,15 @@ class TestRenderingSemantics:
             == "<|message_tool|>my_tool<|content_text|>ok<|end_message|>"
         )
 
+    def test_image_pil_part(self, inkling_tokenizer):
+        """`image_pil` parts from `LLM.chat` render as an image marker, like
+        `image_url`."""
+        image = {"type": "image_pil", "image_pil": Image.new("RGB", (2, 2))}
+        assert (
+            render_text(inkling_tokenizer, [{"role": "user", "content": [image]}])
+            == "<|message_user|><|content_image|><|end_message|><|message_model|>"
+        )
+
     def test_tool_response_image_part(self, inkling_tokenizer):
         """Tool results may carry images (e.g. screenshots); every part must
         render and the image must emit a marker for the MM processor."""
@@ -406,19 +417,25 @@ class TestRenderingSemantics:
             "<|content_model_end_sampling|>"
         )
 
-    def test_tool_call_non_object_args_rejected(self, inkling_tokenizer):
+    @pytest.mark.parametrize("raw_args", ["[1]", '{"broken":', "42", "null"])
+    def test_tool_call_invalid_args_fallback_to_empty_object(
+        self, inkling_tokenizer, raw_args
+    ):
         messages = [
             {
                 "role": "assistant",
                 "tool_calls": [
-                    {"id": "x", "function": {"name": "f", "arguments": "[1]"}}
+                    {"id": "x", "function": {"name": "f", "arguments": raw_args}}
                 ],
             }
         ]
-        with pytest.raises(TypeError, match="decode to an object"):
-            render_inkling_messages(
-                messages, inkling_tokenizer, add_generation_prompt=False
-            )
+        assert render_text(
+            inkling_tokenizer, messages, add_generation_prompt=False
+        ) == (
+            "<|message_model|>f<|content_invoke_tool_json|>"
+            '{"name":"f","args":{}}<|end_message|>'
+            "<|content_model_end_sampling|>"
+        )
 
     def test_unsupported_role_rejected(self, inkling_tokenizer):
         with pytest.raises(ValueError, match="unsupported Inkling message role"):
@@ -881,8 +898,8 @@ class TestInkling2Rendering:
         request = ChatCompletionRequest(
             model=INKLING2_TOKENIZER, messages=messages, tools=tools, **request_fields
         )
-        params = request.build_chat_params(None, "auto").with_defaults({"tools": tools})
         renderer = InklingRenderer.__new__(InklingRenderer)
+        params = request.build_chat_params(tools=tools).resolve(ChatTemplateConfig())
         renderer._inkling_tokenizer = _HfBackedTmlTokenizer(
             FakeInkling2HfTokenizer(), split_special_tokens=True
         )
@@ -949,6 +966,15 @@ class TestInkling2Rendering:
             "<|message_model|><|content_thinking|>hm<|end_message|>"
             "<|message_model|><|content_tool_error|>no tool<|end_message|>"
             "<|content_model_end_sampling|>"
+        )
+
+    def test_image_pil_part(self):
+        """`image_pil` parts from `LLM.chat` render as an image marker, like
+        `image_url`."""
+        image = {"type": "image_pil", "image_pil": Image.new("RGB", (2, 2))}
+        assert render_inkling2_text([{"role": "user", "content": [image]}]) == (
+            _EFFORT_09 + "<|end_message|><|message_user|><|content_image|>"
+            "<|end_message|>"
         )
 
     def test_continue_final_message(self):

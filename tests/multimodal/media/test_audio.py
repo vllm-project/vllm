@@ -16,6 +16,7 @@ from vllm.multimodal.media import AudioMediaIO
 from vllm.multimodal.media import audio as audio_module
 from vllm.multimodal.media.audio import (
     load_audio,
+    load_audio_pyav,
     load_audio_soundfile,
     load_audio_torchcodec,
 )
@@ -45,6 +46,38 @@ def test_audio_media_io_load_bytes(dummy_audio_bytes):
     out = audio_io.load_bytes(dummy_audio_bytes)
     assert isinstance(out[0], np.ndarray)
     assert out[1] == 16000
+
+
+def _pcm_wav(num_channels: int, *, seconds: float = 0.1) -> bytes:
+    sample_rate = 16000
+    frames = int(sample_rate * seconds)
+    data = np.full((frames, num_channels), 0.1, dtype=np.float32)
+    buffer = BytesIO()
+    sf.write(buffer, data, sample_rate, format="WAV", subtype="FLOAT")
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("num_channels", [2, 8])
+def test_decoded_budget_counts_the_multichannel_decode(num_channels):
+    """The request budget must cover the PCM the decoder allocated, not the
+    mono waveform the caller receives."""
+    budget = MediaDecodedBudget()
+    audio, _ = AudioMediaIO(decoded_budget=budget).load_bytes(_pcm_wav(num_channels))
+
+    assert audio.ndim == 1
+    assert budget.used == audio.nbytes * num_channels
+
+
+def test_decoded_budget_aggregates_each_item_peak():
+    budget = MediaDecodedBudget()
+    audio_io = AudioMediaIO(decoded_budget=budget)
+
+    first, _ = audio_io.load_bytes(_pcm_wav(2))
+    after_first = budget.used
+    second, _ = audio_io.load_bytes(_pcm_wav(2))
+
+    assert after_first == first.nbytes * 2
+    assert budget.used == first.nbytes * 2 + second.nbytes * 2
 
 
 def test_audio_media_io_load_base64(dummy_audio_bytes):
@@ -360,6 +393,24 @@ def test_load_audio_backend_matches_default(backend, dummy_audio_bytes):
     n = min(ref_audio.shape[-1], audio.shape[-1])
     assert n > 0
     np.testing.assert_allclose(ref_audio[:n], audio[:n], atol=1e-4)
+
+
+def test_load_audio_pyav_deinterleaves_packed_stereo():
+    """Packed frames are (1, samples * channels); decode stereo correctly."""
+    frames = 1600
+    stereo = np.tile(np.array([0.25, -0.25], dtype=np.float32), (frames, 1))
+    buffer = BytesIO()
+    sf.write(buffer, stereo, 16000, format="WAV", subtype="FLOAT")
+
+    audio, sr = load_audio_pyav(BytesIO(buffer.getvalue()), sr=None)
+    assert sr == 16000
+    assert audio.shape == (frames,)
+    np.testing.assert_allclose(audio, 0.0, atol=1e-4)
+
+    channels, _ = load_audio_pyav(BytesIO(buffer.getvalue()), sr=None, mono=False)
+    assert channels.shape == (2, frames)
+    np.testing.assert_allclose(channels[0], 0.25, atol=1e-4)
+    np.testing.assert_allclose(channels[1], -0.25, atol=1e-4)
 
 
 def test_load_audio_default_preserves_vorbis_length(dummy_audio_bytes):

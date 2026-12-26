@@ -50,10 +50,10 @@ from dataclasses import dataclass
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels.kernels_common import LOG2E
-from flydsl.expr import gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
-from . import k5
+from . import compiled_once, k5
 from .dev import (
     BLOCKS,
     CM_DEV,
@@ -73,6 +73,7 @@ from .dev import (
     ld_f32,
     ld_i32,
     ld_vec_if,
+    mb_issue,
     mb_poll,
     mb_put,
     mb_put_sys,
@@ -138,6 +139,9 @@ def build(key: BuildM):
     play, _ = k5.peer_layout(S, W)  # HM addresses moep / mf of the token-owner layout
     PF_GU, PF_DN = 1, 2  # gate_up / down tasks in flight
     UNR = S != 96  # down task loop as a ring (unroll 3, fixed slots)
+    NQH = 16 * (DM // 8) // THREADS  # 16 B h-row pieces a thread
+    NRA = 16 * (INTER // 4) // THREADS // 8  # a-row poll rounds (4 rows each)
+    RPR = 16 // NRA  # a rows a poll round
     W13_BYTES = EL * 2 * INTER * (DM // 2)
     W13S_BYTES = EL * 2 * INTER * (DM // 32)
     tag_par = lambda tag: tag & 1
@@ -287,26 +291,31 @@ def build(key: BuildM):
             )
         return ops
 
+    def issue_rows_h(h, rt, hsel, tid, qs):
+        """The loads of h-row pieces qs (load_rows_h)."""
+        vs = []
+        for q in qs:
+            x = tid + THREADS * q
+            n = x // (DM // 8)
+            kk = (x % (DM // 8)) * 8
+            pk = fx.ptr_load(rt["pk"] + (hsel * 16 + n))
+            vs.append(ld_vec_if(pk >= 0, h, ((pk >> 3) * DM + kk) // 2, 4, S * DM * 2))
+        return vs
+
+    def store_rows_h(vs, hl, tid, qs):
+        for v, q in zip(vs, qs):
+            x = tid + THREADS * q
+            n = x // (DM // 8)
+            kk = (x % (DM // 8)) * 8
+            fx.ptr_store(v, hl + (n * HROW + kk) // 2)
+
     @traced
     def load_rows_h(h, rt, hsel, hl, tid):
         """LDS row n := h row of the token of pick pk[hsel][n] (zeros for an empty slot)."""
         tid = fresh(tid)
-        NQ = 16 * (DM // 8) // THREADS
         for half in range_constexpr(2):  # 8 x 16 B in flight a thread (VGPR budget)
-            vs = []
-            for q in range_constexpr(NQ // 2):
-                x = tid + THREADS * (half * (NQ // 2) + q)
-                n = x // (DM // 8)
-                kk = (x % (DM // 8)) * 8
-                pk = fx.ptr_load(rt["pk"] + (hsel * 16 + n))
-                vs.append(
-                    ld_vec_if(pk >= 0, h, ((pk >> 3) * DM + kk) // 2, 4, S * DM * 2)
-                )
-            for q in range_constexpr(NQ // 2):
-                x = tid + THREADS * (half * (NQ // 2) + q)
-                n = x // (DM // 8)
-                kk = (x % (DM // 8)) * 8
-                fx.ptr_store(vs[q], hl + (n * HROW + kk) // 2)
+            qs = range(half * (NQH // 2), (half + 1) * (NQH // 2))
+            store_rows_h(issue_rows_h(h, rt, hsel, tid, qs), hl, tid, qs)
         gpu.barrier()
 
     @traced
@@ -349,32 +358,53 @@ def build(key: BuildM):
                 )
 
     # ------------------------------------------------------------ down
+    def a_round(scratch, rt, hsel, al, tid, qb):
+        """Poll round qb of load_rows_a (LDS rows 4 qb .. 4 qb + 3, 8 specs = 16
+        pairs a thread: VGPR budget): specs, oks, LDS destinations."""
+        specs, oks, dsts = [], [], []
+        for q in range_constexpr(8):
+            x = tid + THREADS * (qb * 8 + q)
+            n = x // (INTER // 4)
+            sidx = x % (INTER // 4)
+            pk = fx.ptr_load(rt["pk"] + (hsel * 16 + n))
+            specs.append(
+                (
+                    scratch + fx.Int64(lay["a"][0]),
+                    fx.max(pk, 0) * (INTER // 2) + 2 * sidx,
+                    2,
+                )
+            )
+            oks.append(pk >= 0)
+            dsts.append(al + (n * AROW + 4 * sidx) // 2)
+        return specs, oks, dsts
+
+    def poll_a_round(tag, health, r, pre=None):
+        specs, oks, dsts = r
+        got = mb_poll(tag, health, specs, REGION["a"], batch=8, oks=oks, pre=pre)
+        for q in range_constexpr(8):
+            fx.ptr_store(
+                fx.Vector.from_elements([got[q][0], got[q][1]], fx.Int32), dsts[q]
+            )
+
+    def ve_rows(rt, v, V):
+        """The number of picks of virtual expert v (0 if v >= V)."""
+        return uniform(
+            (v < V).select(fx.ptr_load(rt["ve_n"] + fx.min(v, VMAX - 1)), fx.Int32(0))
+        )
+
     @traced
-    def load_rows_a(scratch, tag, health, rt, hsel, al, tid):
-        """LDS row n := A row of pick pk[hsel][n] (polled; zeros for an empty slot)."""
+    def load_rows_a(scratch, tag, health, rt, hsel, al, tid, nreal, r0=None, pre0=None):
+        """LDS row n := A row of pick pk[hsel][n] (polled; zeros for an empty slot).
+        The real picks fill rows 0 .. nreal - 1: a round with no real row is
+        skipped (its LDS rows only feed output columns that are never stored).
+        r0, pre0: round 0's a_round and mb_issue, if issued earlier."""
         tid = fresh(tid)
-        NQ = 16 * (INTER // 4) // THREADS
-        for qb in range_constexpr(NQ // 8):  # 8 specs (16 pairs) a round: VGPR budget
-            specs, oks, dsts = [], [], []
-            for q in range_constexpr(8):
-                x = tid + THREADS * (qb * 8 + q)
-                n = x // (INTER // 4)
-                sidx = x % (INTER // 4)
-                pk = fx.ptr_load(rt["pk"] + (hsel * 16 + n))
-                specs.append(
-                    (
-                        scratch + fx.Int64(lay["a"][0]),
-                        fx.max(pk, 0) * (INTER // 2) + 2 * sidx,
-                        2,
-                    )
-                )
-                oks.append(pk >= 0)
-                dsts.append(al + (n * AROW + 4 * sidx) // 2)
-            got = mb_poll(tag, health, specs, REGION["a"], batch=8, oks=oks)
-            for q in range_constexpr(8):
-                fx.ptr_store(
-                    fx.Vector.from_elements([got[q][0], got[q][1]], fx.Int32), dsts[q]
-                )
+        if const_expr(r0 is None):
+            r0 = a_round(scratch, rt, hsel, al, tid, 0)
+        poll_a_round(tag, health, r0, pre0)
+        for qb in range_constexpr(1, NRA):
+            if nreal > RPR * qb:
+                poll_a_round(tag, health, a_round(scratch, rt, hsel, al, tid, qb))
         gpu.barrier()
 
     @traced
@@ -581,10 +611,17 @@ def build(key: BuildM):
         v0 = t0 >> 8
         v1 = (fx.max(t1, 1) - 1) >> 8
         gu_ld = lambda t: gu_loads(w13, w13s, rt, t, lane, wave, t < t1)
-        q = [gu_ld(t0 + d) for d in range(PF_GU)]
         own_picks(rt, ms.lists.ptr, v0, v1, tid)
-        # gate_up over virtual expert v0, then (if the range crosses) v1
-        load_rows_h(h, rt, 0, mg.h.ptr, tid)
+        # gate_up over virtual expert v0, then (if the range crosses) v1. The
+        # h rows' loads go out before the first weight burst, so their
+        # in-order wait does not include the weights.
+        qs = range(NQH)
+        hv = issue_rows_h(h, rt, 0, fresh(tid), qs)
+        rocdl.sched_barrier(0)
+        q = [gu_ld(t0 + d) for d in range(PF_GU)]
+        rocdl.sched_barrier(0)
+        store_rows_h(hv, mg.h.ptr, fresh(tid), qs)
+        gpu.barrier()
         tsplit = fx.min(t1, (v0 + 1) << 8)
         gu_c = lambda ops, t, i, v: gu_compute(
             ops, t, i, v, scratch, tag, rt, tid, lane, wave, mg.h.ptr, mg.red.ptr
@@ -599,15 +636,19 @@ def build(key: BuildM):
             w2, w2s, w_post, rt["ve_u"], t, lane, wave, t < t1, VMAX
         )
         dq = [dn_ld(t0 + d) for d in range(PF_DN)]
-        gpu.barrier()
-        load_rows_a(scratch, tag, health, rt, 0, md.a.ptr, tid)
+        r0 = a_round(scratch, rt, 0, md.a.ptr, fresh(tid), 0)
+        pre0 = mb_issue(r0[0], r0[1])
+        gpu.barrier()  # gate_up's LDS h reads are done before the a rows overwrite them
+        load_rows_a(
+            scratch, tag, health, rt, 0, md.a.ptr, tid, ve_rows(rt, v0, V), r0, pre0
+        )
         dn_c = lambda ops, t, i, v: dn_compute(
             ops, t, i, v, scratch, tag, rt, tid, lane, wave, md.a.ptr, md.red.ptr
         )
         dq, task, it = task_ring(dn_ld, dn_c, dq, t0, fx.Int32(0), tsplit, UNR, 0)
         if task < t1:
             gpu.barrier()
-            load_rows_a(scratch, tag, health, rt, 1, md.a.ptr, tid)
+            load_rows_a(scratch, tag, health, rt, 1, md.a.ptr, tid, ve_rows(rt, v1, V))
         task_ring(dn_ld, dn_c, dq, task, it, t1, UNR, 1)
         gpu.barrier()
         # per-CTA sums of squares of the picks of v0 / v1 -> slot (b - first CTA of the virtual expert)
@@ -694,5 +735,5 @@ def build(key: BuildM):
             eptab,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    _BUILDS[key] = launch
-    return launch
+    _BUILDS[key] = compiled_once(launch)
+    return _BUILDS[key]

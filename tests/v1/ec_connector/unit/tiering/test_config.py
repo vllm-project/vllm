@@ -44,11 +44,19 @@ def _vllm_config(tmp_path):
             ec_transfer_config=ECTransferConfig(
                 ec_connector="ECTieringConnector",
                 ec_role=role,
-                ec_connector_extra_config=extra_config or {},
+                ec_connector_extra_config={
+                    "ec_cpu_bytes": 1 << 20,
+                    **(extra_config or {}),
+                },
             ),
         )
 
     return create
+
+
+def test_invalid_ec_cpu_bytes_rejected_during_vllm_config_init(_vllm_config):
+    with pytest.raises(ValueError, match="smaller than one encoder block"):
+        _vllm_config({"ec_cpu_bytes": 1})
 
 
 @pytest.mark.parametrize("role", ["ec_consumer", "ec_producer"])
@@ -75,7 +83,7 @@ def test_filesystem_tier_uses_thread_defaults(_vllm_config) -> None:
     config = ECTieringConfig.from_vllm_config(
         _vllm_config(
             {
-                "ec_cpu_bytes": 1024,
+                "ec_cpu_bytes": 1 << 20,
                 "secondary_tiers": [
                     {
                         "type": "fs",

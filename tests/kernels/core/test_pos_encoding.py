@@ -7,8 +7,14 @@ from itertools import product
 import pytest
 import torch
 
+from vllm import _custom_ops as ops
 from vllm import ir
-from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.kernels.triton.fused_vit_rope import fused_vit_complex_rope
+from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
+from vllm.model_executor.models.pixtral import (
+    _apply_rotary_emb_vit_complex,
+    precompute_freqs_cis_2d,
+)
 from vllm.utils.torch_utils import set_random_seed
 
 IS_NEOX_STYLE = [True, False]
@@ -197,3 +203,92 @@ def test_rope_module_cache(default_vllm_config):
         )
         # check if cache take effect
         assert id(rope) == rope_setting_id_map[str(setting)]
+
+
+def _assert_gptj_fp64_rotation(got, query, table, positions):
+    cos, sin = table.double()[positions].chunk(2, dim=-1)
+    cos, sin = cos[:, None], sin[:, None]
+    x = query.double().view(query.shape[0], -1, 64)
+    even, odd = x[..., 0::2], x[..., 1::2]
+    ref = torch.stack([even * cos - odd * sin, odd * cos + even * sin], -1)
+    ref = ref.flatten(-2)
+    ulp = torch.ldexp(
+        torch.ones_like(ref), torch.frexp(ref.abs().float())[1].double() - 8
+    )
+    slack = 2**-22 * (even.abs() + odd.abs()).repeat_interleave(2, dim=-1)
+    got = got.reshape(query.shape[0], -1, 64)
+    err = ((got.double() - ref).abs() / (ulp + slack)).max().item()
+    assert err <= 1.0, f"rotation error is {err:.2f} bf16 ulp"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float32])
+def test_rotary_embedding_fp32_cache_with_bf16_query(cache_dtype, default_vllm_config):
+    """Preserve an FP32 table without changing the output dtype."""
+    torch.manual_seed(0)
+    rope = RotaryEmbedding(64, 64, 128, 10000.0, False, torch.float32)
+    table = torch.randn(128, 64, dtype=cache_dtype, device="cuda")
+    rope.cos_sin_cache = table
+    saved_table = table.clone()
+    positions = torch.arange(17, device="cuda")
+    query = torch.randn(17, 128, dtype=torch.bfloat16, device="cuda")
+    key = torch.randn(17, 64, dtype=torch.bfloat16, device="cuda")
+
+    with ir.ops.rotary_embedding.set_priority(["vllm_c", "native"]):
+        out_query, out_key = rope.forward_cuda(positions, query.clone(), key.clone())
+    assert out_key is not None
+    ref_query, ref_key = query.clone(), key.clone()
+    ops.rotary_embedding(positions, ref_query, ref_key, 64, saved_table, False)
+    torch.testing.assert_close(out_query, ref_query, atol=0, rtol=0)
+    torch.testing.assert_close(out_key, ref_key, atol=0, rtol=0)
+    assert out_query.dtype == query.dtype
+    assert out_key.dtype == key.dtype
+    assert rope.cos_sin_cache is table
+    assert rope.cos_sin_cache.dtype == cache_dtype
+    assert torch.equal(table, saved_table)
+
+    if cache_dtype == torch.float32:
+        _assert_gptj_fp64_rotation(out_query, query, saved_table, positions)
+        _assert_gptj_fp64_rotation(out_key, key, saved_table, positions)
+
+
+@pytest.mark.parametrize(
+    ("batch", "h", "w", "h_q", "h_k", "head_dim", "strided_qkv"),
+    [
+        (1, 32, 32, 16, 16, 64, True),
+        (2, 8, 6, 12, 12, 80, False),
+        (1, 4, 4, 16, 4, 64, False),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float])
+@torch.inference_mode()
+def test_fused_vit_complex_rope(
+    batch: int,
+    h: int,
+    w: int,
+    h_q: int,
+    h_k: int,
+    head_dim: int,
+    strided_qkv: bool,
+    dtype: torch.dtype,
+) -> None:
+    set_random_seed(0)
+    torch.set_default_device(CUDA_DEVICES[0])
+    seq_len = h * w
+    freqs = torch.view_as_real(
+        precompute_freqs_cis_2d(head_dim, h, w, 1e4).reshape(seq_len, head_dim // 2)
+    ).to(device=CUDA_DEVICES[0], dtype=torch.float32)
+    if strided_qkv:
+        qkv = torch.randn(batch, seq_len, 3 * h_q * head_dim, dtype=dtype)
+        q, k, _ = qkv.chunk(3, dim=-1)
+        q = q.view(batch, seq_len, h_q, head_dim)
+        k = k.view(batch, seq_len, h_k, head_dim)
+    else:
+        q = torch.randn(batch, seq_len, h_q, head_dim, dtype=dtype)
+        k = torch.randn(batch, seq_len, h_k, head_dim, dtype=dtype)
+
+    ref_q, ref_k = _apply_rotary_emb_vit_complex(q, k, freqs)
+    out_q, out_k = fused_vit_complex_rope(q, k, freqs)
+    tol = ir.ops.rotary_embedding.get_tolerance(dtype)
+    torch.testing.assert_close(out_q, ref_q, **tol)
+    torch.testing.assert_close(out_k, ref_k, **tol)

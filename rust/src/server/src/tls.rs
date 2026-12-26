@@ -21,6 +21,12 @@ use openssl::ssl::{
 
 use crate::config::TlsConfig;
 
+mod reload;
+#[cfg(test)]
+pub(crate) mod tests;
+
+pub(crate) use reload::{ReloadableTls, ServerTls};
+
 /// Time a client has to complete the TLS handshake before the connection is dropped.
 pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 

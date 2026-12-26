@@ -103,6 +103,7 @@ from .deepseek_ocr import (
     DeepseekOCRMultiModalProcessor,
     DeepseekOCRProcessingInfo,
 )
+from .interfaces import SupportsMRoPE
 from .utils import (
     get_fused_shared_expert_layers,
     make_empty_intermediate_tensors_factory,
@@ -215,9 +216,6 @@ class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
     ) -> Sequence[PromptUpdate]:
         hf_processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
 
-        mm_kwargs = self.info.ctx.get_merged_mm_kwargs(hf_processor_mm_kwargs)
-        crop_mode = mm_kwargs.get("crop_mode", CROP_MODE)
-
         image_token_id = hf_processor.image_token_id
         assert isinstance(image_token_id, int)
 
@@ -229,23 +227,9 @@ class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
             if isinstance(images, ImageEmbeddingItems):
                 num_image_tokens = images.get_feature_size(item_idx)
             else:
-                assert isinstance(images, ImageProcessorItems)
-                size = images.get_image_size(item_idx)
-
-                # Only v1 disables cropping for multi-image input. Match the
-                # selected HF processor when expanding image placeholders.
-                effective_cropping = bool(crop_mode) and (
-                    len(images) == 1
-                    or getattr(
-                        self.info.get_hf_config().text_config, "unlimited_ocr2", False
-                    )
-                )
-
-                num_image_tokens = self.info.get_num_image_tokens(
-                    image_width=size.width,
-                    image_height=size.height,
-                    cropping=effective_cropping,
-                )
+                token_count = out_mm_kwargs["image"][item_idx]["num_image_tokens"].data
+                assert isinstance(token_count, torch.Tensor)
+                num_image_tokens = int(token_count.item())
             return [image_token_id] * num_image_tokens
 
         return [
@@ -375,8 +359,13 @@ class UnlimitedOCR2Model(DeepseekV2Model):
             enable_eplb=vllm_config.parallel_config.enable_eplb,
         )
         self.norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.use_sequence_parallel_moe = (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], self.hidden_size
+            ["hidden_states", "residual"],
+            self.hidden_size,
+            sequence_parallel=self.use_sequence_parallel_moe,
         )
         self.aux_hidden_state_layers = tuple[int, ...]()
         self.use_mha = True
@@ -410,9 +399,8 @@ class UnlimitedOCR2TextForCausalLM(DeepseekV2ForCausalLM):
     info=UnlimitedOCRProcessingInfo,
     dummy_inputs=DeepseekOCRDummyInputsBuilder,
 )
-class UnlimitedOCRForCausalLM(DeepseekOCRForCausalLM):
+class UnlimitedOCRForCausalLM(DeepseekOCRForCausalLM, SupportsMRoPE):
     requires_raw_input_tokens = True
-    supports_mrope = True
 
     def get_mrope_input_positions(self, input_tokens, mm_features):
         from vllm.model_executor.layers.dash_attention import prompt_page_positions

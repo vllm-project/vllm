@@ -31,8 +31,8 @@ Run:  pytest tests/kernels/test_minimax_m3_amd_ops.py -v
 
 import pytest
 import torch
-from transformers import PreTrainedConfig
 
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.platforms import current_platform
 
 if not current_platform.is_rocm():
@@ -49,8 +49,6 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (  # noqa:
 from vllm.models.minimax_m3.amd.model import (  # noqa: E402
     MiniMAXGemmaRMSNorm,
     MiniMaxM3MLP,
-    MiniMaxM3SparseAttention,
-    _build_rotary_emb,
     _can_fuse_input_norm_mxfp8,
     _kv_insert_operand,
 )
@@ -63,7 +61,6 @@ from vllm.models.minimax_m3.amd.ops import (  # noqa: E402
     swiglu_oai_split,
 )
 from vllm.models.minimax_m3.amd.ops.gemma_rmsnorm import _num_warps  # noqa: E402
-from vllm.platforms.rocm import on_gfx942  # noqa: E402
 
 DEVICE = "cuda"
 EPS = 1e-6
@@ -286,8 +283,10 @@ def test_allreduce_gemma_rms_norm_mxfp8(monkeypatch, tp_size, return_normed):
 
 
 @requires_gfx950
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
 @torch.inference_mode()
-def test_shared_expert_gate_up_on_post_norm_quant(dist_init):
+def test_shared_expert_gate_up_on_post_norm_quant(default_vllm_config):
     """gate_up_proj on the post-attention norm's MXFP8 output equals the
     unfused norm -> linear (shared expert gate_up shape, TP4)."""
     from vllm.model_executor.layers.fusion.quant_activation import (
@@ -383,6 +382,134 @@ def test_swiglu_oai_split(m, inter, limit, dtype):
 
 
 @torch.inference_mode()
+def test_swiglu_oai_row_offset_past_int32_boundary():
+    """Check both SwiGLU-OAI kernels with strided rows past 2**31 and 2**32."""
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        MXFP8_BLOCK_SIZE,
+        MXFP8_SCALE_DTYPE,
+        MXFP8_VALUE_DTYPE,
+    )
+    from vllm.models.minimax_m3.amd.ops.swiglu_oai import (
+        _swiglu_oai_kernel,
+        _swiglu_oai_quant_kernel,
+    )
+    from vllm.triton_utils import triton
+
+    inter = 64
+    stride_bf16 = (2**31 // 3) + 64
+    stride_fp8 = (1 << 30) + 64
+    need_bytes = max(4 * stride_fp8 + 256, 2 * (3 * stride_bf16 + 2 * inter))
+    free, _ = torch.accelerator.get_memory_info()
+    if free < need_bytes + (2 << 30):
+        pytest.skip(f"needs {(need_bytes >> 30) + 2} GiB free VRAM for 2**31 boundary")
+
+    torch.manual_seed(0)
+    backing = torch.empty(need_bytes, device=DEVICE, dtype=torch.uint8)
+
+    # 1) Input rows across 2**31 (rows 0..2 below, row 3 above) for both kernels.
+    rows4 = torch.randn(4, 2 * inter, device=DEVICE, dtype=torch.bfloat16)
+    gate_up = backing.view(torch.bfloat16).as_strided((4, 2 * inter), (stride_bf16, 1))
+    assert gate_up.stride(0) * 2 < 2**31 < gate_up.stride(0) * 3
+    gate_up.copy_(rows4)
+
+    expected_act = _ref_swiglu(rows4, 1.702, 1.0, 7.0)
+    got_split = swiglu_oai_split(gate_up, alpha=1.702, beta=1.0, limit=7.0)
+    assert got_split.shape == (4, inter)
+    assert _relerr(got_split, expected_act) < 5e-3
+
+    fp8_max = float(torch.finfo(MXFP8_VALUE_DTYPE).max)
+    tiny = float(torch.finfo(torch.float32).tiny)
+    for block_m in (16, 64):
+        expected_q, expected_s = swiglu_oai_quantize_mxfp8(
+            rows4, alpha=1.702, beta=1.0, limit=7.0, block_m=block_m
+        )
+        aq = torch.empty((4, inter), dtype=MXFP8_VALUE_DTYPE, device=DEVICE)
+        asc = torch.empty(
+            (4, inter // MXFP8_BLOCK_SIZE), dtype=MXFP8_SCALE_DTYPE, device=DEVICE
+        )
+        _swiglu_oai_quant_kernel[(triton.cdiv(4, block_m), inter // MXFP8_BLOCK_SIZE)](
+            gate_up,
+            aq,
+            asc,
+            4,
+            inter,
+            gate_up.stride(0),
+            gate_up.stride(1),
+            aq.stride(0),
+            aq.stride(1),
+            asc.stride(0),
+            asc.stride(1),
+            1.702,
+            1.0,
+            7.0,
+            HAS_LIMIT=True,
+            BLOCK_M=block_m,
+            FP8_MAX=fp8_max,
+            TINY=tiny,
+            num_warps=4,
+        )
+        assert torch.equal(asc, expected_s)
+        assert torch.equal(aq, expected_q)
+
+    # 2) Output rows across 2**31 (_swiglu_oai_kernel) and across both 2**31 and
+    #    2**32 wrap-around aliasing (_swiglu_oai_quant_kernel).
+    out_strided = backing.view(torch.bfloat16).as_strided((4, inter), (stride_bf16, 1))
+    out_strided.zero_()
+    _swiglu_oai_kernel[(4, 1)](
+        rows4,
+        out_strided,
+        inter,
+        rows4.stride(0),
+        rows4.stride(1),
+        out_strided.stride(0),
+        out_strided.stride(1),
+        1.702,
+        1.0,
+        7.0,
+        HAS_LIMIT=True,
+        BLOCK_I=256,
+        num_warps=4,
+    )
+    assert torch.equal(out_strided, got_split)
+
+    rows5 = torch.randn(5, 2 * inter, device=DEVICE, dtype=torch.bfloat16)
+    aq_strided = backing.view(MXFP8_VALUE_DTYPE).as_strided((5, inter), (stride_fp8, 1))
+    assert aq_strided.stride(0) * 1 < 2**31 < aq_strided.stride(0) * 2
+    assert aq_strided.stride(0) * 4 > 2**32
+    for block_m in (16, 64):
+        expected_q5, expected_s5 = swiglu_oai_quantize_mxfp8(
+            rows5, alpha=1.702, beta=1.0, limit=7.0, block_m=block_m
+        )
+        aq_strided.zero_()
+        asc5 = torch.empty(
+            (5, inter // MXFP8_BLOCK_SIZE), dtype=MXFP8_SCALE_DTYPE, device=DEVICE
+        )
+        _swiglu_oai_quant_kernel[(triton.cdiv(5, block_m), inter // MXFP8_BLOCK_SIZE)](
+            rows5,
+            aq_strided,
+            asc5,
+            5,
+            inter,
+            rows5.stride(0),
+            rows5.stride(1),
+            aq_strided.stride(0),
+            aq_strided.stride(1),
+            asc5.stride(0),
+            asc5.stride(1),
+            1.702,
+            1.0,
+            7.0,
+            HAS_LIMIT=True,
+            BLOCK_M=block_m,
+            FP8_MAX=fp8_max,
+            TINY=tiny,
+            num_warps=4,
+        )
+        assert torch.equal(asc5, expected_s5)
+        assert torch.equal(aq_strided, expected_q5)
+
+
+@torch.inference_mode()
 def test_swiglu_oai_quantize_mxfp8_uses_e4m3_range_for_scale():
     # Keep a small value in two MX blocks next to their maxima. The scale must
     # use E4M3's finite range (448), otherwise that value underflows to zero.
@@ -432,8 +559,10 @@ def test_swiglu_oai_quantize_mxfp8_vs_unfused(m, inter, block_m):
 @requires_gfx950
 @pytest.mark.parametrize("m", [1, 8, 16, 17, 32, 128])
 @pytest.mark.parametrize("n,k", [(6144, 768), (6144, 3072)])  # shared expert, dense
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
 @torch.inference_mode()
-def test_mlp_down_proj_on_swiglu_quant(dist_init, m, n, k):
+def test_mlp_down_proj_on_swiglu_quant(default_vllm_config, m, n, k):
     """down_proj on the fused swiglu + quant output stays within MXFP8 quant
     noise of the unfused swiglu -> linear, and the fused-quant GEMM keeps its
     own path where it already quantizes in-kernel (M <= 16, K <= 1024)."""
@@ -838,8 +967,10 @@ def _quark_mxfp8_linear(n: int, k: int, block32: bool = False):
     ],
 )
 @pytest.mark.parametrize("m", [1, 37])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
 @torch.inference_mode()
-def test_fused_input_norm_mxfp8_qkv_proj(dist_init, n, k, block32, m):
+def test_fused_input_norm_mxfp8_qkv_proj(default_vllm_config, n, k, block32, m):
     """The linear on the fused norm's MXFP8 output equals the linear on the
     unfused norm output, wherever the producer turns the fusion on."""
     layer, scheme = _quark_mxfp8_linear(n, k, block32)
@@ -871,19 +1002,27 @@ def test_fused_input_norm_mxfp8_qkv_proj(dist_init, n, k, block32, m):
         assert _relerr(got, ref) < 5e-2
 
 
-@pytest.fixture
-def aiter_flydsl_mxfp8_linear(monkeypatch):
-    """MXFP8 linears select `AiterFlyDSLMxfp8LinearKernel`: AITER linear on and
-    every shape treated as tuned (an untuned one runs AITER's heuristic)."""
+@pytest.fixture(params=["flydsl", "triton"])
+def aiter_mxfp8_linear(request, monkeypatch):
+    """MXFP8 linears select the AITER FlyDSL or Triton kernel (the param): AITER
+    linear on and every shape tuned for that one only. Yields the kernel class."""
     pytest.importorskip("aiter.ops.flydsl.batched_gemm_a8w8")
     from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.kernels.linear.mxfp8.aiter import (
+        AiterFlyDSLMxfp8LinearKernel,
+        AiterTritonMxfp8LinearKernel,
+    )
 
+    flydsl = request.param == "flydsl"
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     rocm_aiter_ops.refresh_env_variables()
     monkeypatch.setattr(
-        rocm_aiter_ops, "is_mxfp8_bpreshuffle_gemm_tuned", lambda n, k: True
+        rocm_aiter_ops, "is_mxfp8_bpreshuffle_gemm_tuned", lambda n, k: flydsl
     )
-    yield
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_triton_gemm_afp8wfp8_tuned", lambda n, k: not flydsl
+    )
+    yield AiterFlyDSLMxfp8LinearKernel if flydsl else AiterTritonMxfp8LinearKernel
     monkeypatch.undo()
     rocm_aiter_ops.refresh_env_variables()
 
@@ -894,16 +1033,15 @@ def aiter_flydsl_mxfp8_linear(monkeypatch):
     [(2560, 6144), (1536, 6144), (6144, 768), (6144, 3072)],  # qkv, shared, dense
 )
 @pytest.mark.parametrize("m", [1, 16, 37])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
 @torch.inference_mode()
-def test_fused_mxfp8_inputs_on_aiter_flydsl_kernel(
-    dist_init, aiter_flydsl_mxfp8_linear, n, k, m
+def test_fused_mxfp8_inputs_on_aiter_kernels(
+    default_vllm_config, aiter_mxfp8_linear, n, k, m
 ):
-    """With the AITER kernel selected, the producers still fuse the MXFP8
+    """With an AITER kernel selected, the producers still fuse the MXFP8
     quant and the linear on their output equals the unfused norm -> linear;
     swiglu fuses at every M, since AITER does not quantize in the GEMM."""
-    from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
-        AiterFlyDSLMxfp8LinearKernel,
-    )
     from vllm.model_executor.layers.fusion.quant_activation import (
         QuantizedActivation,
     )
@@ -917,7 +1055,7 @@ def test_fused_mxfp8_inputs_on_aiter_flydsl_kernel(
         layer, scheme = _quark_mxfp8_linear(n, k)
     finally:
         torch.set_default_dtype(prev_dtype)
-    assert isinstance(scheme.ocp_mx_linear, AiterFlyDSLMxfp8LinearKernel)
+    assert isinstance(scheme.ocp_mx_linear, aiter_mxfp8_linear)
     assert _can_fuse_input_norm_mxfp8(layer)
     scheme.process_weights_after_loading(layer)
     mlp = object.__new__(MiniMaxM3MLP)
@@ -939,13 +1077,17 @@ def test_fused_mxfp8_inputs_on_aiter_flydsl_kernel(
 
 @requires_gfx950
 @pytest.mark.parametrize("n,k", [(2560, 6144), (6144, 2048), (1536, 6144), (6144, 768)])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
 @torch.inference_mode()
-def test_mono_weights_same_on_aiter_flydsl_kernel(dist_init, monkeypatch, n, k):
+def test_mono_weights_same_on_aiter_flydsl_kernel(
+    default_vllm_config, monkeypatch, n, k
+):
     """The mono kernels' weight copies are the same whether the linear runs on
     the Triton kernel (row-major weight) or the AITER FlyDSL one (preshuffled)."""
     pytest.importorskip("aiter.ops.flydsl.batched_gemm_a8w8")
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
+    from vllm.model_executor.kernels.linear.mxfp8.aiter import (
         AiterFlyDSLMxfp8LinearKernel,
     )
     from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
@@ -993,7 +1135,11 @@ def test_mono_weights_same_on_aiter_flydsl_kernel(dist_init, monkeypatch, n, k):
 
 
 @requires_gfx950
-def test_fused_input_norm_mxfp8_off_under_batch_invariance(dist_init, monkeypatch):
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_fused_input_norm_mxfp8_off_under_batch_invariance(
+    default_vllm_config, monkeypatch
+):
     import vllm.envs as envs
 
     layer, _ = _quark_mxfp8_linear(2560, 6144)
@@ -1179,149 +1325,3 @@ def test_kv_insert_operand_copies_unsupported_layouts():
 
     flat = k.reshape(32, -1)
     assert _kv_insert_operand(flat).is_contiguous()
-
-
-@pytest.mark.skipif(not on_gfx942(), reason="Requires gfx942.")
-@torch.inference_mode()
-def test_gfx942_native_qknorm_rope_writes_main_and_index_caches():
-    """The gfx942 fallback writes both caches and ignores padded slots."""
-    from types import SimpleNamespace
-
-    torch.manual_seed(0)
-    num_tokens = 3
-    num_heads = 2
-    num_kv_heads = num_idx_heads = 1
-    head_dim = idx_head_dim = 16
-    block_size = 4
-
-    attention = object.__new__(MiniMaxM3SparseAttention)
-    torch.nn.Module.__init__(attention)
-    attention.num_heads = num_heads
-    attention.num_kv_heads = num_kv_heads
-    attention.num_idx_heads = num_idx_heads
-    attention.head_dim = head_dim
-    attention.idx_head_dim = idx_head_dim
-    attention.q_size = num_heads * head_dim
-    attention.kv_size = num_kv_heads * head_dim
-    attention.index_q_size = num_idx_heads * idx_head_dim
-    attention.layer_name = "model.layers.0.self_attn"
-    attention.skip_index_topk = False
-    attention.kv_cache_dtype = "fp8"
-
-    attention.q_norm = MiniMAXGemmaRMSNorm(head_dim).to(
-        device=DEVICE, dtype=torch.bfloat16
-    )
-    attention.k_norm = MiniMAXGemmaRMSNorm(head_dim).to(
-        device=DEVICE, dtype=torch.bfloat16
-    )
-    attention.index_q_norm = MiniMAXGemmaRMSNorm(idx_head_dim).to(
-        device=DEVICE, dtype=torch.bfloat16
-    )
-    attention.index_k_norm = MiniMAXGemmaRMSNorm(idx_head_dim).to(
-        device=DEVICE, dtype=torch.bfloat16
-    )
-    config = PreTrainedConfig(
-        rope_theta=10000.0,
-        partial_rotary_factor=0.5,
-        max_position_embeddings=32,
-    )
-    from vllm.config import VllmConfig, set_current_vllm_config
-
-    with set_current_vllm_config(VllmConfig()):
-        attention.rotary_emb = _build_rotary_emb(config, head_dim).to(DEVICE)
-    attention.index_rotary_emb = attention.rotary_emb
-
-    fp8_dtype = current_platform.fp8_dtype()
-    attention.kv_cache = torch.zeros(
-        2,
-        num_kv_heads,
-        block_size,
-        2 * head_dim,
-        device=DEVICE,
-        dtype=fp8_dtype,
-    )
-    attention._k_scale = torch.ones((), device=DEVICE, dtype=torch.float32)
-    attention._v_scale = torch.ones((), device=DEVICE, dtype=torch.float32)
-    index_cache = torch.zeros(
-        2, block_size, idx_head_dim, device=DEVICE, dtype=torch.bfloat16
-    )
-    index_prefix = "model.layers.0.self_attn.indexer"
-    attention.indexer = SimpleNamespace(
-        index_cache=SimpleNamespace(
-            dtype=torch.bfloat16,
-            kv_cache=index_cache,
-            prefix=index_prefix,
-        )
-    )
-
-    width = (
-        attention.q_size
-        + 2 * attention.kv_size
-        + attention.index_q_size
-        + attention.idx_head_dim
-    )
-    qkv = torch.randn(num_tokens, width, device=DEVICE, dtype=torch.bfloat16).mul_(0.25)
-    positions = torch.tensor([0, 1, 2], device=DEVICE, dtype=torch.long)
-    main_slots = torch.tensor([0, -1, 5], device=DEVICE, dtype=torch.long)
-    index_slots = torch.tensor([2, -1, 6], device=DEVICE, dtype=torch.long)
-
-    q_raw, k_raw, v_raw, index_q_raw, index_k_raw = qkv.clone().split(
-        [
-            attention.q_size,
-            attention.kv_size,
-            attention.kv_size,
-            attention.index_q_size,
-            attention.idx_head_dim,
-        ],
-        dim=-1,
-    )
-    expected_q = attention.q_norm(q_raw.view(num_tokens, num_heads, head_dim))
-    expected_k = attention.k_norm(k_raw.view(num_tokens, num_kv_heads, head_dim))
-    expected_q, expected_k = attention.rotary_emb.forward_native(
-        positions, expected_q, expected_k
-    )
-    expected_index_q = attention.index_q_norm(
-        index_q_raw.view(num_tokens, num_idx_heads, idx_head_dim)
-    )
-    expected_index_k = attention.index_k_norm(
-        index_k_raw.view(num_tokens, idx_head_dim)
-    )
-    expected_index_q, expected_index_k = attention.index_rotary_emb.forward_native(
-        positions, expected_index_q, expected_index_k
-    )
-    assert expected_k is not None
-    assert expected_index_k is not None
-
-    q, index_q = attention._native_gfx942_qknorm_rope_cache(
-        qkv,
-        positions,
-        {
-            attention.layer_name: main_slots,
-            index_prefix: index_slots,
-        },
-    )
-
-    torch.testing.assert_close(q, expected_q.reshape(num_tokens, -1))
-    assert index_q is not None
-    torch.testing.assert_close(index_q, expected_index_q.reshape(num_tokens, -1))
-
-    expected_v = v_raw.view(num_tokens, num_kv_heads, head_dim)
-    for token, slot in ((0, 0), (2, 5)):
-        block, offset = divmod(slot, block_size)
-        assert torch.equal(
-            attention.kv_cache[block, 0, offset, :head_dim],
-            expected_k[token, 0].to(fp8_dtype),
-        )
-        assert torch.equal(
-            attention.kv_cache[block, 0, offset, head_dim:],
-            expected_v[token, 0].to(fp8_dtype),
-        )
-    assert torch.count_nonzero(attention.kv_cache[0, 0, 1]) == 0
-
-    for token, slot in ((0, 2), (2, 6)):
-        block, offset = divmod(slot, block_size)
-        assert torch.equal(
-            index_cache[block, offset],
-            expected_index_k[token].to(index_cache.dtype),
-        )
-    assert torch.count_nonzero(index_cache[0, 1]) == 0

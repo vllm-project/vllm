@@ -7,17 +7,17 @@ steps:
   key: rl-entrypoints-tests
   automatic_shard: true
   timeout_in_minutes: 40
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
-  - tests/entrypoints/rl
+  - tests/entrypoints/unit_tests/rl
   commands:
-  - pytest -v -s entrypoints/rl/weight_transfer
+  - pytest -v -s tests/entrypoints/unit_tests/rl/weight_transfer
   - >-
     VLLM_WORKER_MULTIPROC_METHOD=spawn pytest -v -s
-    entrypoints/rl
-    --ignore=entrypoints/rl/weight_transfer
+    tests/entrypoints/unit_tests/rl
+    --ignore=tests/entrypoints/unit_tests/rl/weight_transfer
   mirror:
     amd:
       automatic_shard: true

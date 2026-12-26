@@ -16,6 +16,7 @@ import vllm.envs as envs
 from vllm.config.utils import (
     CompileFactors,
     Range,
+    RuntimeDefault,
     config,
     get_compile_factors,
 )
@@ -31,6 +32,12 @@ else:
     VllmConfig = object
 
 logger = init_logger(__name__)
+
+
+def _inductor_supports_batch_invariant() -> bool:
+    from torch._inductor import config as inductor_config
+
+    return hasattr(inductor_config, "batch_invariant")
 
 
 class CompilationMode(enum.IntEnum):
@@ -100,14 +107,12 @@ def prefill_cudagraph_capture_grid(
 def varlen_decode_cudagraph_capture_grid(
     max_tokens: int, dense_head: bool = False
 ) -> list[int]:
-    """The token-count grid of adaptive verification's decode graphs: 1, 2, 4
-    (every count up to 32 with `dense_head`), then 4 sizes per doubling from 8
-    to 1024, every 128 up to 4096 and every 256 beyond. Adaptive verification
-    picks its verify budget from the captured sizes, so it needs a finer grid
-    than prefill."""
-    grid = set(range(1, 33)) if dense_head else {1, 2, 4}
-    low = 8
-    grid.add(low)
+    """The token-count grid of adaptive verification's decode graphs: every count
+    up to 4 (32 with `dense_head`), then 4 sizes per doubling up to 1024, every
+    128 up to 4096 and every 256 beyond. Adaptive verification picks its verify
+    budget from the captured sizes, so it needs a finer grid than prefill."""
+    grid = set(range(1, 33 if dense_head else 5))
+    low = 4
     while low < 1024:
         grid.update(range(low + low // 4, 2 * low + 1, low // 4))
         low *= 2
@@ -267,29 +272,29 @@ class PassConfig:
     """
 
     # New flags
-    fuse_norm_quant: bool = None  # type: ignore[assignment]
+    fuse_norm_quant: bool = RuntimeDefault()
     """Fuse the custom RMSNorm + quant ops."""
-    fuse_act_quant: bool = None  # type: ignore[assignment]
+    fuse_act_quant: bool = RuntimeDefault()
     """Fuse the custom SiluMul + quant ops."""
-    fuse_attn_quant: bool = None  # type: ignore[assignment]
+    fuse_attn_quant: bool = RuntimeDefault()
     """Fuse the custom Attention and MLAAttention + quant ops."""
     eliminate_noops: bool = Field(default=True)
     """Eliminate no-op ops."""
-    fuse_allreduce_rms: bool = None  # type: ignore[assignment]
+    fuse_allreduce_rms: bool = RuntimeDefault()
     """Enable flashinfer allreduce fusion."""
-    enable_qk_norm_rope_fusion: bool = None  # type: ignore[assignment]
+    enable_qk_norm_rope_fusion: bool = RuntimeDefault()
     """Enable fused Q/K RMSNorm + RoPE pass."""
-    fuse_rope_kvcache_cat_mla: bool = None  # type: ignore[assignment]
+    fuse_rope_kvcache_cat_mla: bool = RuntimeDefault()
     """Enable fused MLA KV cache update with RoPE."""
 
     # ROCm/AITER specific fusions
-    fuse_act_padding: bool = None  # type: ignore[assignment]
+    fuse_act_padding: bool = RuntimeDefault()
     """Fuse the custom RMSNorm + padding ops."""
-    fuse_mla_dual_rms_norm: bool = None  # type: ignore[assignment]
+    fuse_mla_dual_rms_norm: bool = RuntimeDefault()
     """Fuse paired q/kv RMS norms in MLA attention."""
-    fuse_rope_kvcache: bool = None  # type: ignore[assignment]
+    fuse_rope_kvcache: bool = RuntimeDefault()
     """Fuse the QK rope + KV cache ops."""
-    fuse_qk_norm_rope_kvcache: bool = Field(default=None)  # type: ignore[assignment]
+    fuse_qk_norm_rope_kvcache: bool = RuntimeDefault()
     """Fuse QK RMSNorm + RoPE/MRoPE + KV cache update into an AITER HIP
     kernel. Supersedes both enable_qk_norm_rope_fusion and fuse_rope_kvcache
     for layers that support it. Auto-enabled at O2+ on ROCm for models
@@ -343,26 +348,6 @@ class PassConfig:
         Any future fields that don't affect compilation should be excluded.
         """
         return get_compile_factors(self, set())
-
-    @field_validator(
-        "fuse_norm_quant",
-        "fuse_act_quant",
-        "fuse_attn_quant",
-        "fuse_allreduce_rms",
-        "fuse_act_padding",
-        "fuse_mla_dual_rms_norm",
-        "fuse_rope_kvcache",
-        "fuse_qk_norm_rope_kvcache",
-        "enable_qk_norm_rope_fusion",
-        "fuse_rope_kvcache_cat_mla",
-        mode="wrap",
-    )
-    @classmethod
-    def _skip_none_validation(cls, value: Any, handler: Callable) -> Any:
-        """Skip validation if the value is `None` when initialisation is delayed."""
-        if value is None:
-            return value
-        return handler(value)
 
     def __post_init__(self) -> None:
         # Handle deprecation and defaults
@@ -522,7 +507,6 @@ class CompilationConfig:
         - [`backend`][vllm.config.CompilationConfig.backend]
         - [`custom_ops`][vllm.config.CompilationConfig.custom_ops]
         - [`splitting_ops`][vllm.config.CompilationConfig.splitting_ops]
-        - [`compile_mm_encoder`][vllm.config.CompilationConfig.compile_mm_encoder]
     - CudaGraph capture:
         - [`cudagraph_mode`][vllm.config.CompilationConfig.cudagraph_mode]
         - [`cudagraph_capture_sizes`]
@@ -539,8 +523,6 @@ class CompilationConfig:
         [vllm.config.CompilationConfig.max_decode_cudagraph_capture_requests]
         - [`cudagraph_num_of_warmups`]
         [vllm.config.CompilationConfig.cudagraph_num_of_warmups]
-        - [`cudagraph_copy_inputs`]
-        [vllm.config.CompilationConfig.cudagraph_copy_inputs]
     - Inductor compilation:
         - [`compile_sizes`][vllm.config.CompilationConfig.compile_sizes]
         - [`compile_ranges_endpoints`]
@@ -562,7 +544,7 @@ class CompilationConfig:
     """
 
     # Top-level Compilation control
-    mode: CompilationMode = None  # type: ignore[assignment]
+    mode: CompilationMode = RuntimeDefault()
     """The compilation approach used for torch.compile-based compilation of the
     model.
 
@@ -624,7 +606,7 @@ class CompilationConfig:
     backend="inductor".
     Inductor generates (fused) Triton kernels for disabled custom ops."""
 
-    ir_enable_torch_wrap: bool = None  # type: ignore[assignment]
+    ir_enable_torch_wrap: bool = RuntimeDefault()
     """If True, enable vllm_ir torch custom op wrapping during the forward pass.
     When False, torch custom op wrapping is disabled, allowing Dynamo to trace the
     selected implementation directly or avoiding torch custom op overhead in eager mode.
@@ -651,11 +633,8 @@ class CompilationConfig:
     If None, defaults to attention ops for piecewise cudagraphs.
     If empty list [], no ops are excluded (suitable for full cudagraphs)."""
     compile_mm_encoder: bool = False
-    """Whether or not to compile the multimodal encoder.
-    Currently, this only works for `Qwen2_5_vl` and `mLLaMa4` models on selected
-    platforms. It may also work for models loaded with the Transformers modeling backend
-    if the encoder is compilable. Disabled by default until more models are
-    supported/tested to work."""
+    """Deprecated: has no effect and will be removed in v0.37.0.
+    Use `cudagraph_mm_encoder` instead."""
 
     # Vision encoder CUDA graph
     cudagraph_mm_encoder: bool = False
@@ -749,7 +728,7 @@ class CompilationConfig:
     constructor, e.g. `CompilationConfig(inductor_passes={"a": func})`."""
 
     # CudaGraph compilation
-    cudagraph_mode: CUDAGraphMode = None  # type: ignore[assignment]
+    cudagraph_mode: CUDAGraphMode = RuntimeDefault()
     """
     The mode of the cudagraph:
 
@@ -858,13 +837,8 @@ class CompilationConfig:
     token-keyed graphs. None (default): 8192 on SM100 GPUs, otherwise no budget.
     Wider decode graphs take memory from the KV cache."""
     cudagraph_copy_inputs: bool = False
-    """Whether to copy input tensors for
-    cudagraph. If the caller can guarantee that the same input buffers
-    are always used, it can set this to False. Otherwise, it should
-    set this to True, and the compiler will copy the input to an
-    internally managed buffer. Default is False.
-    Note that this flag is only effective when cudagraph_mode is PIECEWISE.
-    """
+    """Deprecated: has no effect and will be removed in v0.37.0. The model runner
+    already passes persistent input buffers to CUDA graphs."""
     cudagraph_specialize_lora: bool = True
     """Whether to create separate cuda graphs for cases with and without active
     LoRA adapters. When set to False, the LoRA-enabled cuda graph will be used
@@ -874,7 +848,7 @@ class CompilationConfig:
     When `enable_lora` is False, this option has no effect.
     """
 
-    use_inductor_graph_partition: bool = None  # type: ignore[assignment]
+    use_inductor_graph_partition: bool = RuntimeDefault()
     """Use inductor graph partition to split the graph at cudagraph_unsafe ops.
     This partition happens at inductor codegen time after all passes and fusions
     are finished. It generates a single `call` function which wraps
@@ -925,7 +899,7 @@ class CompilationConfig:
     )
     """Configuration for dynamic shapes options"""
 
-    local_cache_dir: str = field(default=None, init=False)  # type: ignore
+    local_cache_dir: str = field(default=None, init=False)
     """local cache dir for each rank"""
 
     fast_moe_cold_start: bool | None = None
@@ -979,14 +953,11 @@ class CompilationConfig:
         "vllm::unified_attention_with_output",
         "vllm::unified_mla_attention_with_output",
         "vllm::mamba_mixer2",
-        "vllm::mamba_mixer",
         "vllm::short_conv",
         "vllm::zaya_cca",
-        # Qwen4Exp's AMD backend still uses these splitting ops.
-        "vllm::qwen4_exp_ple_short_conv",
-        "vllm::qwen4_exp_qsa_with_output",
-        # The fused prepare calls this op instead of the one above.
-        "vllm::qwen4_exp_qsa_prepare_with_output",
+        "vllm::zaya_single_forward_attention",
+        "vllm::zaya_single_forward_attend",
+        "vllm::zaya_ar_decode_attention",
         "vllm::linear_attention",
         "vllm::qwen_gdn_attention_core",
         "vllm::qwen_gdn_attention_core_fused_norm_packed",
@@ -995,6 +966,7 @@ class CompilationConfig:
         "vllm::olmo_hybrid_gdn_full_forward",
         "vllm::nemotron_shortcut_gdp",
         "vllm::nemotron_shortcut_sdsa_indexer",
+        "vllm::mistral5_gdp_attention",
         "vllm::sparse_attn_indexer",
         "vllm::rocm_aiter_sparse_attn_indexer",
         "vllm::deepseek_v4_attention",
@@ -1023,8 +995,21 @@ class CompilationConfig:
             "enabled_custom_ops",
             "disabled_custom_ops",
             "static_forward_context",
+            "cudagraph_copy_inputs",
+            "compile_mm_encoder",
         }
 
+        if self.mode == CompilationMode.NONE:
+            # Custom Inductor passes can read their source from disk in uuid().
+            ignored_factors.update(
+                {
+                    "compile_cache_save_format",
+                    "compile_ranges_endpoints",
+                    "dynamic_shapes_config",
+                    "inductor_passes",
+                    "inductor_compile_config",
+                }
+            )
         return get_compile_factors(self, ignored_factors)
 
     def __repr__(self) -> str:
@@ -1102,15 +1087,7 @@ class CompilationConfig:
             )
         return value
 
-    @field_validator(
-        "level",
-        "mode",
-        "cudagraph_mode",
-        "max_cudagraph_capture_size",
-        "use_inductor_graph_partition",
-        "ir_enable_torch_wrap",
-        mode="wrap",
-    )
+    @field_validator("max_cudagraph_capture_size", mode="wrap")
     @classmethod
     def _skip_none_validation(cls, value: Any, handler: Callable) -> Any:
         """Skip validation if the value is `None` when initialisation is delayed."""
@@ -1119,6 +1096,17 @@ class CompilationConfig:
         return handler(value)
 
     def __post_init__(self) -> None:
+        if self.cudagraph_copy_inputs:
+            logger.warning_once(
+                "`cudagraph_copy_inputs` is deprecated, has no effect and will be "
+                "removed in v0.37.0."
+            )
+        if self.compile_mm_encoder:
+            logger.warning_once(
+                "`compile_mm_encoder` is deprecated, has no effect and will be "
+                "removed in v0.37.0. Use `cudagraph_mm_encoder` instead."
+            )
+
         # TODO(zou3519/luka): There are 2 issues with auto-functionalization V2:
         # 1. A bug in PyTorch, fixed in 2.7:
         #    https://github.com/pytorch/pytorch/issues/147924
@@ -1160,6 +1148,11 @@ class CompilationConfig:
             # MRoPE is not an IR op yet; its fusion still matches the custom op.
             self.custom_ops.append("+rotary_embedding")
 
+        if envs.VLLM_BATCH_INVARIANT and _inductor_supports_batch_invariant():
+            # Pin generated reduction kernel configs instead of autotuning
+            # them on the device, which can pick a different config per run.
+            self.inductor_compile_config.setdefault("batch_invariant", True)
+
         if (
             "combo_kernels" not in self.inductor_compile_config
             and "benchmark_combo_kernel" not in self.inductor_compile_config
@@ -1175,7 +1168,10 @@ class CompilationConfig:
             deterministic = self.inductor_compile_config.get(
                 "deterministic", getattr(inductor_config, "deterministic", False)
             )
-            self.inductor_compile_config["benchmark_combo_kernel"] = not deterministic
+            batch_invariant = self.inductor_compile_config.get("batch_invariant", False)
+            self.inductor_compile_config["benchmark_combo_kernel"] = not (
+                deterministic or batch_invariant
+            )
 
         for op in self.custom_ops:
             if op not in {"all", "none"} and (len(op) < 2 or op[0] not in {"+", "-"}):
@@ -1276,12 +1272,6 @@ class CompilationConfig:
             The backend for the compilation config.
 
         """
-        if self.mode is None:
-            raise ValueError(
-                "No compilation mode is set. This method should only be "
-                "called via vllm config where the level is set if none is "
-                "provided."
-            )
         if self.mode == CompilationMode.NONE:
             raise ValueError("No compilation mode is set.")
 
@@ -1328,7 +1318,7 @@ class CompilationConfig:
                 else:
                     assert isinstance(x, int)
                     computed_compile_sizes.append(x)
-        self.compile_sizes = computed_compile_sizes  # type: ignore
+        self.compile_sizes = computed_compile_sizes
 
         # make sure the sizes are in ascending order
         self.cudagraph_capture_sizes.sort()
@@ -1595,7 +1585,7 @@ class CompilationConfig:
         from vllm.v1.attention.backend import AttentionCGSupport
 
         cudagraph_mode = self.cudagraph_mode
-        if cudagraph_mode is None or cudagraph_mode == CUDAGraphMode.NONE:
+        if cudagraph_mode == CUDAGraphMode.NONE:
             self.cudagraph_mode = CUDAGraphMode.NONE
             return CUDAGraphMode.NONE
 
@@ -1734,3 +1724,11 @@ class CompilationConfig:
             return []
         endpoints = sorted(set(self.compile_ranges_endpoints))
         return [Range(s + 1, e) for s, e in zip([0] + endpoints[:-1], endpoints)]
+
+    def find_compile_range(
+        self, num_tokens: int, compile_ranges: Iterable[Range]
+    ) -> Range | None:
+        """Exact compile size if listed, else the containing compile range."""
+        if self.compile_sizes and num_tokens in self.compile_sizes:
+            return Range(start=num_tokens, end=num_tokens)
+        return next((r for r in compile_ranges if num_tokens in r), None)

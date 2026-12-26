@@ -5,7 +5,6 @@ from collections.abc import Callable
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_int8_linear_kernel,
 )
@@ -26,8 +25,6 @@ from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
-
-logger = init_logger(__name__)
 
 
 class QuarkW8A8Int8(QuarkScheme):

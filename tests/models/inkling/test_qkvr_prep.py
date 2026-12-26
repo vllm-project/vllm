@@ -287,6 +287,7 @@ def test_short_conv_indexes_planner_enlarged_conv_blocks(monkeypatch):
     owner = sconv_swa_attn.InklingConvState.__new__(sconv_swa_attn.InklingConvState)
     nn.Module.__init__(owner)
     owner.prefix = "model.layers.0.conv_state"
+    owner.sparse_history = False
     owner.num_kv_heads = kv_heads
     owner.head_size = 1024
     owner.sliding_window = owner.block_size = kernel_size

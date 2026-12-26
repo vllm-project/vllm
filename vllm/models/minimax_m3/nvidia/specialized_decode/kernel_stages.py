@@ -148,8 +148,6 @@ KERNEL_STAGES = (
 )
 # Stages built per row count behind the o_proj router CTAs.
 PAIR_STAGES = ("o_proj", "allreduce_norm", "moe")
-# The wide variants (rows above the pair's / the front's).
-WIDE_STAGES = ("o_proj_wide", "front_wide")
 
 
 def slot_of(kernel: str) -> tuple[str, str]:

@@ -66,9 +66,19 @@ use llm_multimodal::{
 };
 
 use self::processor::{HyV4VLImageProcessor, HyV4VLVideoProcessor, HyV4VisionParams};
+use crate::multimodal::registry::ModelMetadataExt;
 
 mod processor;
 mod sampling;
+
+/// Python's `round`: a value within 1e-9 of a half goes to the even neighbour.
+fn round_half_to_even(x: f64) -> f64 {
+    let rounded = x.round();
+    if (x - x.floor() - 0.5).abs() < 1e-9 && rounded as i64 % 2 != 0 {
+        return rounded - 1.0;
+    }
+    rounded
+}
 
 pub(super) struct Hy4VLSpec;
 
@@ -674,7 +684,7 @@ mod tests {
         MultimodalModelContext, MultimodalModelInfo, ResolvedMultimodalSpec, TokenizerResolver,
         item,
     };
-    use super::super::{lookup_spec, test_helpers::*};
+    use super::super::test_helpers::*;
     use super::*;
 
     fn test_metadata<'a>(tokenizer: &'a dyn Tokenizer, config: &'a Value) -> ModelMetadata<'a> {
@@ -961,6 +971,7 @@ mod tests {
                 source_fps: 24.0,
                 frame_indices: vec![6, 18, 30, 42],
             }),
+            ..Default::default()
         }];
 
         let replacements = Hy4VLSpec
@@ -1015,6 +1026,7 @@ mod tests {
                 source_fps: 24.0,
                 frame_indices: vec![6, 18, 30],
             }),
+            ..Default::default()
         }];
 
         let replacements = Hy4VLSpec
@@ -1071,6 +1083,7 @@ mod tests {
                     source_fps: 24.0,
                     frame_indices: vec![0, 12],
                 }),
+                ..Default::default()
             },
             MediaItemInfo::default(),
         ];
@@ -1155,6 +1168,7 @@ mod tests {
         ] {
             let media = [MediaItemInfo {
                 video_sampling: Some(sampling),
+                ..Default::default()
             }];
             let replacements = Hy4VLSpec
                 .prompt_replacements_with_media(
@@ -1441,7 +1455,6 @@ mod tests {
             &spec,
             preprocessed,
             vec!["first".to_string(), "second".to_string()],
-            vec![None, None],
             ModelDtype::Float32,
         )
         .unwrap();
@@ -1487,7 +1500,9 @@ mod tests {
             config: hy4_config(),
             tokenizer: TokenizerResolver(Arc::new(WireTestTokenizer::new())),
         };
-        let model_spec = context.resolve_model_spec().expect("hy_v4_vl spec should resolve");
+        let registry = crate::multimodal::models::test_helpers::builtin();
+        let model_spec =
+            context.resolve_model_spec(&registry).expect("hy_v4_vl spec should resolve");
         let info = MultimodalModelInfo::from_loaded(
             context,
             model_spec,
@@ -1495,6 +1510,8 @@ mod tests {
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             HashMap::new(),
+            &Default::default(),
+            &registry,
         )
         .unwrap()
         .expect("hy_v4_vl multimodal support should resolve");
@@ -1509,17 +1526,23 @@ mod tests {
                 2.0,
             ))
         };
-        let prepared = info
-            .prepare_videos(
-                vec![clip(2, "two"), clip(5, "five")],
-                vec![None, None],
-                ModelDtype::Float32,
-            )
-            .await
-            .unwrap();
+        let support = info.video.as_ref().unwrap();
+        let mut items = Vec::new();
+        for (frames, hash) in [(2usize, "two"), (5, "five")] {
+            let (_, item) = info
+                .preprocess_video_item(
+                    support,
+                    clip(frames, hash),
+                    format!("content:{hash}"),
+                    ModelDtype::Float32,
+                )
+                .await
+                .unwrap();
+            items.push(item);
+        }
 
-        assert_eq!(prepared.items.len(), 2);
-        for (item, (frames, stamps)) in prepared.items.iter().zip([
+        assert_eq!(items.len(), 2);
+        for (item, (frames, stamps)) in items.iter().zip([
             (2usize, &[0.0_f32, 0.5][..]),
             (5, &[0.0, 0.5, 1.0, 1.5, 2.0][..]),
         ]) {

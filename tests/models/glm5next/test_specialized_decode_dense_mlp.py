@@ -15,8 +15,15 @@ from .test_specialized_decode_shared_expert import _packed, _quant, _weight
 HIDDEN, INTER, LIMIT = 4096, 3072, 10.0
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100), reason="Requires SM100"
+    not current_platform.is_cuda()
+    or not any(current_platform.is_device_capability_family(sm) for sm in (90, 100)),
+    reason="Requires SM90 or SM100",
 )
+
+
+@pytest.fixture(autouse=True, params=[4, 8], ids=["tp4", "tp8"])
+def _shard(request, monkeypatch):
+    monkeypatch.setattr(request.module, "INTER", 12288 // request.param)
 
 
 def _dequant(w, e):
@@ -67,12 +74,17 @@ def _run(tokens, ue8m0):
     dense = DenseMlp(
         w13, _packed(e13, 2 * INTER), w2, _packed(e2, HIDDEN), LIMIT, ue8m0
     )
+    assert dense.supports(tokens)
     x = torch.randn(tokens, HIDDEN, generator=g, device="cuda").bfloat16()
     x[:, :128] = 0  # an all-zero group takes the 1e-10 amax floor
     return dense(x), (x, w13, e13, w2, e2, ue8m0)
 
 
 @pytest.mark.parametrize("tokens", [1, 8])
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="Requires SM100 DeepGEMM with UE8M0",
+)
 def test_dense_mlp_no_worse_than_stock(tokens):
     """UE8M0 scales, the only ones DeepGEMM takes on SM100."""
     from vllm.utils.deep_gemm import is_deep_gemm_supported

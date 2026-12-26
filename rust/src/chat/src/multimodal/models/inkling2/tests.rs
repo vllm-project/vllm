@@ -80,6 +80,7 @@ async fn prepares_engine_inputs_like_python_processor() {
             &mut tokens,
             ModelDtype::BFloat16,
             None,
+            None,
         )
         .await
         .unwrap();

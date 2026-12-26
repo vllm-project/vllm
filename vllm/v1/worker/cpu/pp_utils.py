@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.parallel_state import get_pp_broadcast_group, get_pp_group
 from vllm.v1.worker.cpu.input_batch import InputBatch
 
 
@@ -56,9 +56,7 @@ class PPHandler:
             deque() if self.is_last_rank else deque([None] * pp_group.world_size)
         )
         self.req_idx_gen_np = np.zeros(max_num_reqs, dtype=np.int32)
-        self.broadcast_group = pp_group.make_sibling_device_group(
-            group_desc="pp_broadcast"
-        )
+        self.broadcast_group = get_pp_broadcast_group().device_group
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1

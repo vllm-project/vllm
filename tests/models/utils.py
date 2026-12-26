@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -254,6 +255,7 @@ def check_logprobs_close(
             logprobs_0 = [None] * len(output_ids_0)
         if logprobs_1 is None:
             logprobs_1 = [None] * len(output_ids_1)
+        assert logprobs_0 is not None and logprobs_1 is not None
 
         # Skip specified number of initial sequence #0 tokens
         # & logprobs, leaving output text as-is for simplicity
@@ -324,6 +326,146 @@ def check_logprobs_close(
                     warnings.simplefilter("always")
 
                     warnings.warn(fail_msg, stacklevel=2)
+
+
+def _logprob_shift(
+    topk_0: Mapping[Any, float | Logprob],
+    topk_1: Mapping[Any, float | Logprob],
+    num_logprobs: int,
+) -> float:
+    """Probability-weighted mean `|logprob_0 - logprob_1|` over the top-k union.
+
+    Each token in `top_0 | top_1` is weighted by its symmetric average
+    probability `0.5 * (p_0 + p_1)`, with `p = 0` when absent from a side's
+    top-k. A token in only one side's top-k is scored as its distance above
+    the other side's lowest top-k logprob, a lower bound of its true shift.
+    Both `topk_0` and `topk_1` must be non-empty mappings of finite or `-inf`
+    logprobs (`num_logprobs >= 1`); `NaN` and `+inf` raise `ValueError`.
+
+    Note:
+        On high-confidence positions (e.g. `p_top1 ~ 0.999999` on deterministic
+        subword continuations), ranks 2-5 sit at `logprob ~ -14..-20`
+        (`p ~ 1e-7..1e-9`), where 2-4 ULP BF16 logit rounding shifts those
+        negligible tail logprobs by `~0.9-1.25` even when `p_top1` changes by
+        `< 1e-6`. Weighting each token by its symmetric probability mass
+        preserves sensitivity to real probability-mass shifts and rank swaps
+        while preventing `1e-7..1e-9` tail rounding noise from dominating.
+
+    """
+    if num_logprobs <= 0:
+        raise ValueError(f"num_logprobs must be positive, got {num_logprobs}")
+    tops: list[dict[Any, float]] = []
+    for topk in (topk_0, topk_1):
+        if not topk:
+            raise ValueError("topk logprobs mapping must be non-empty")
+        raw = [(tok, float(_logprob_value(lp))) for tok, lp in topk.items()]
+        for tok, val in raw:
+            if math.isnan(val) or val == math.inf:
+                raise ValueError(
+                    f"Invalid logprob {val!r} for token {tok!r}; "
+                    "expected finite float or -inf"
+                )
+        raw.sort(key=lambda tok_lp: tok_lp[1], reverse=True)
+        tops.append(dict(raw[:num_logprobs]))
+    top_0, top_1 = tops
+    floor_0, floor_1 = min(top_0.values()), min(top_1.values())
+    pairs: list[tuple[float, float]] = []
+    for tok in top_0.keys() | top_1.keys():
+        in_0, in_1 = tok in top_0, tok in top_1
+        if in_0 and in_1:
+            lp_0, lp_1 = top_0[tok], top_1[tok]
+            shift = 0.0 if lp_0 == lp_1 else abs(lp_0 - lp_1)
+        elif in_0:
+            shift = max(0.0, top_0[tok] - floor_1)
+        else:
+            shift = max(0.0, top_1[tok] - floor_0)
+        weight = 0.5 * (
+            (math.exp(top_0[tok]) if in_0 else 0.0)
+            + (math.exp(top_1[tok]) if in_1 else 0.0)
+        )
+        pairs.append((weight, shift))
+    pairs.sort()
+    total_weight = sum(w for w, _ in pairs)
+    if total_weight > 0.0:
+        return sum(w * s for w, s in pairs if w > 0.0) / total_weight
+    return sum(s for _, s in pairs) / len(pairs)
+
+
+def check_logprobs_shift(
+    *,
+    outputs_0_lst: Sequence[TokensTextLogprobs | TokensTextLogprobsPromptLogprobs],
+    outputs_1_lst: Sequence[TokensTextLogprobs | TokensTextLogprobsPromptLogprobs],
+    name_0: str,
+    name_1: str,
+    num_logprobs: int,
+    max_mean_shift: float,
+    max_shift: float,
+) -> None:
+    """Bound how far apart the logprobs of two models are on the same context.
+
+    Unlike `check_logprobs_close`, every position where both sequences share
+    their context is compared: all prompt positions (if prompt logprobs are
+    provided) and the sampled positions up to and including the first token
+    mismatch. See `_logprob_shift` for the shift at one position.
+
+    Args:
+      outputs_0_lst: First sequence to compare
+      outputs_1_lst: Second sequence to compare
+      name_0: sequence #0 name
+      name_1: sequence #1 name
+      num_logprobs: Number of top logprobs requested per position
+      max_mean_shift: Bound on the shift averaged over all positions
+      max_shift: Bound on the shift at any single position
+
+    """
+    assert len(outputs_0_lst) == len(outputs_1_lst)
+
+    shifts: list[float] = []
+    largest_shift, largest_at = -1.0, ""
+    for prompt_idx, (outputs_0, outputs_1) in enumerate(
+        zip(outputs_0_lst, outputs_1_lst)
+    ):
+        output_ids_0, _, logprobs_0, *prompt_logprobs_0 = outputs_0
+        output_ids_1, _, logprobs_1, *prompt_logprobs_1 = outputs_1
+        assert logprobs_0 is not None and logprobs_1 is not None
+        assert len(prompt_logprobs_0) == len(prompt_logprobs_1)
+
+        positions = []
+        for prompt_lps_0, prompt_lps_1 in zip(prompt_logprobs_0, prompt_logprobs_1):
+            assert prompt_lps_0 is not None and prompt_lps_1 is not None
+            assert len(prompt_lps_0) == len(prompt_lps_1)
+            positions += [
+                (f"prompt index {idx}", lps_0, lps_1)
+                for idx, (lps_0, lps_1) in enumerate(zip(prompt_lps_0, prompt_lps_1))
+                if lps_0 is not None and lps_1 is not None
+            ]
+        for idx, (output_id_0, output_id_1) in enumerate(
+            zip(output_ids_0, output_ids_1)
+        ):
+            positions.append((f"sampled index {idx}", logprobs_0[idx], logprobs_1[idx]))
+            if output_id_0 != output_id_1:
+                # The sequences diverge here, so later contexts differ.
+                break
+
+        for where, lps_0, lps_1 in positions:
+            shift = _logprob_shift(lps_0, lps_1, num_logprobs)
+            shifts.append(shift)
+            if shift > largest_shift:
+                largest_shift = shift
+                largest_at = (
+                    f"Test{prompt_idx} {where}:\n{name_0}:\t{lps_0}\n{name_1}:\t{lps_1}"
+                )
+
+    mean_shift = sum(shifts) / len(shifts)
+    summary = (
+        f"{name_1} vs {name_0} over {len(shifts)} positions: "
+        f"mean logprob shift {mean_shift:.4f} (bound {max_mean_shift}), "
+        f"largest {largest_shift:.4f} (bound {max_shift})"
+    )
+    print(summary)
+
+    assert mean_shift <= max_mean_shift, summary
+    assert largest_shift <= max_shift, f"{summary}\n{largest_at}"
 
 
 def build_model_context(
@@ -470,9 +612,15 @@ class RerankModelInfo(ModelInfo):
 class GenerateModelInfo(ModelInfo):
     hf_dtype: str = "auto"
     hf_ppl: float | None = None
+    # Processor arguments for the Transformers run that computes hf_ppl.
+    hf_processor_kwargs: dict[str, Any] | None = None
     pixel_factor: int = 0
     extra_kwargs: dict | None = None
     image_token_id: int | None = None
+    # Prompt tokens left out of the PPL besides the image token.
+    ignore_token_ids: list[int] | None = None
+    # Build the prompt with the tokenizer, using this image placeholder.
+    image_placeholder: str | None = None
 
 
 def get_vllm_extra_kwargs(model_info: ModelInfo, vllm_extra_kwargs):
@@ -556,6 +704,7 @@ def dummy_hf_overrides(
                 "Gemma3nForConditionalGeneration",
                 "Gemma4ForCausalLM",
                 "Gemma4ForConditionalGeneration",
+                "Gemma4ForSlotDecision",
                 "Gemma4MTPModel",
                 "Gemma4UnifiedForConditionalGeneration",
                 "DiffusionGemmaForBlockDiffusion",
@@ -639,6 +788,11 @@ def dummy_hf_overrides(
         "LongcatFlashNgramForCausalLM",
     ):
         update_dict["num_hidden_layers"] = num_hidden_layers
+        # Repeat the pattern of checkpoints with fewer layers than requested
+        layer_types = getattr(text_config, "layer_types", None) or []
+        if 0 < len(layer_types) < num_hidden_layers:
+            repeated = layer_types * num_hidden_layers
+            update_dict["layer_types"] = repeated[:num_hidden_layers]
 
     if text_config.model_type == "hy_v4_flash":
         # Flash validates per-layer metadata on every update.

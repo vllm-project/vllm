@@ -42,6 +42,12 @@ class Lfm3VlProcessor(Qwen3VLProcessor):
     # Qwen3-VL's adds `mm_token_type_ids`, which LFM3-VL does not return
     model_input_names = ProcessorMixin.model_input_names
 
+    # LFM3-VL keeps the chat template's outer `<|vision_start|>`/`<|vision_end|>`,
+    # which Qwen3-VL's replaces since huggingface/transformers#51229.
+    # TODO: remove with this processor once Transformers 5.23 is the minimum
+    # supported version, as Transformers' `Lfm3VlProcessor` does the same.
+    get_text_with_replacements = ProcessorMixin.get_text_with_replacements
+
     def _process_videos(self, videos, **kwargs):
         # The checkpoints set `return_metadata: false`, but the frame timestamps
         # of the placeholder need the metadata.

@@ -90,6 +90,19 @@ def test_spec_decode_accepts_min_p_and_logit_bias(kwargs: dict):
     params.verify(MockModelConfig(), object(), None, None)
 
 
+@pytest.mark.parametrize("stop", ["END", ["END", "STOP"]])
+def test_stop_strings_require_tokenizer(stop):
+    with pytest.raises(VLLMValidationError, match="stop strings require") as exc:
+        SamplingParams(stop=stop).verify(MockModelConfig(), None, None, None)
+    assert exc.value.parameter == "stop"
+
+
+def test_trace_replay_accepts_stop_strings_without_tokenizer():
+    """Trace replay disables stop strings, so they need no tokenizer."""
+    params = SamplingParams(stop="END", trace_decode_token_ids=[1, 2, 3])
+    params.verify(MockModelConfig(), None, None, None)
+
+
 def test_verify_leaves_logits_processors_to_admission():
     """verify() is runner-agnostic; LP validation lives in the admission
     layer, so an unimportable FQCN must not fail verify()."""
@@ -299,5 +312,6 @@ def test_extra_args_preserves_custom_objects_and_shared_containers():
     shared = [custom, (None, "value", 1.5)]
     extra_args = {"first": shared, "second": shared}
     params = SamplingParams(extra_args=extra_args)
+    assert params.extra_args is not None
     assert params.extra_args["first"][0] is custom
     assert params.extra_args["first"] is params.extra_args["second"]

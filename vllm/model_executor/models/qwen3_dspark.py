@@ -21,7 +21,6 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -42,8 +41,6 @@ from .utils import (
     maybe_prefix,
     process_eagle_weight,
 )
-
-logger = init_logger(__name__)
 
 
 class DSparkMarkovHead(nn.Module):
@@ -193,6 +190,9 @@ class DSparkConfidenceHead(nn.Module):
 class Qwen3DSparkModel(DFlashQwen3Model):
     """DFlash Qwen3 backbone + DSpark Markov / confidence heads."""
 
+    # Subclasses swap the head without reimplementing __init__ in OOT platforms.
+    markov_head_cls: type[DSparkMarkovHead] = DSparkMarkovHead
+
     def __init__(
         self,
         *,
@@ -207,7 +207,7 @@ class Qwen3DSparkModel(DFlashQwen3Model):
         draft_vocab_size = (
             getattr(config, "draft_vocab_size", None) or config.vocab_size
         )
-        self.markov_head = DSparkMarkovHead(
+        self.markov_head = self.markov_head_cls(
             config.vocab_size,
             draft_vocab_size,
             config.markov_rank,

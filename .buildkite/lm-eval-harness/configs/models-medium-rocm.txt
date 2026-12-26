@@ -1,0 +1,2 @@
+NVIDIA-Nemotron-3-Nano-30B-A3B-FP8-rocm.yaml
+gemma-4-31B-it-FP8-dynamic.yaml

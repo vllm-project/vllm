@@ -83,7 +83,6 @@ def _sel4(p, a0, a1, a2, a3):
 GRID_SMALL, GRID = 512, 768
 GRID_SMALL_REQS = 32
 NW = 4  # waves per workgroup: quarter w of every run
-QD = CP_CH // NW  # blocks per quarter
 WIN = 64  # pages per block-table window (one VGPR)
 MAX_REQS = 64 * NW  # one request per thread in the prefix sum
 QL = 4  # rows per request of the smallest form (DSpark 3)

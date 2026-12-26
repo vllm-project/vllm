@@ -36,6 +36,11 @@ import regex as re
 DEPS_HEADER = re.compile(r"^(.+): #deps (\d+), deps mtime \d+ \((VALID|STALE)\)$")
 TARGET = re.compile(r"(?:^|/)CMakeFiles/([^/]+)\.dir/")
 
+# ROCm 10.0's clang names device bundles hipv4- and emits objects. ROCm 10.1's
+# clang uses the new offload driver, which names them hip- and emits bitcode.
+DEVICE_BUNDLES = ("hipv4-amdgcn-", "hip-amdgcn-")
+DEVICE_EMIT_ACTIONS = ("-emit-obj", "-emit-llvm-bc")
+
 
 def run(command: list[str], *, cwd: Path | None = None, diagnostics=False) -> str:
     result = subprocess.run(
@@ -153,9 +158,9 @@ def device_symbols(obj: Path, tools: dict[str, str]) -> tuple[list[str], list[st
                 "--list",
             ]
         ).splitlines()
-        device_targets = [t for t in targets if t.startswith("hipv4-amdgcn-")]
+        device_targets = [t for t in targets if t.startswith(DEVICE_BUNDLES)]
         unexpected = [
-            t for t in targets if not t.startswith(("host-", "hipv4-amdgcn-"))
+            t for t in targets if not t.startswith(("host-", *DEVICE_BUNDLES))
         ]
         if not device_targets or unexpected:
             raise ValueError(f"unsupported offload bundles: {targets}")
@@ -215,10 +220,19 @@ def load_provenance(path: Path | None, source_root: Path) -> dict[Path, Path]:
 
 
 def source_path(
-    path: Path, source_root: Path, build_dirs: list[Path], provenance: dict[Path, Path]
+    path: Path,
+    source_root: Path,
+    build_dirs: list[Path],
+    provenance: dict[Path, Path],
+    generated: dict[Path, set[Path]] | None = None,
 ) -> str:
     if path in provenance:
         return relative(provenance[path], source_root)
+    if generated and path in generated:
+        inputs = expand_dependencies(path, generated)
+        if len(inputs) != 1:
+            raise ValueError(f"generated source needs exactly one input: {path}")
+        return source_path(inputs.pop(), source_root, build_dirs, provenance)
     if any(path.is_relative_to(build) for build in build_dirs):
         raise ValueError(f"generated source/header has no provenance: {path}")
     if not path.is_relative_to(source_root):
@@ -396,7 +410,7 @@ def device_dependencies(
     expected = set()
     for target in targets:
         match = re.fullmatch(
-            r"hipv4-amdgcn-amd-amdhsa--(gfx[0-9a-z]+)((?::(?:sramecc|xnack)[+-])*)",
+            r"hip(?:v4)?-amdgcn-amd-amdhsa--(gfx[0-9a-z]+)((?::(?:sramecc|xnack)[+-])*)",
             target,
         )
         if not match:
@@ -429,9 +443,8 @@ def device_dependencies(
         if "-fcuda-is-device" not in frontend:
             continue
 
-        if (
-            option(frontend, "-triple") != "amdgcn-amd-amdhsa"
-            or "-emit-obj" not in frontend
+        if option(frontend, "-triple") != "amdgcn-amd-amdhsa" or not any(
+            a in frontend for a in DEVICE_EMIT_ACTIONS
         ):
             raise ValueError("unsupported device compiler frontend")
         features = []
@@ -443,6 +456,11 @@ def device_dependencies(
                     "xnack",
                 ):
                     features.append(feature[1:] + feature[0])
+        # ROCm 10.1 passes the same features as -msramecc / -mno-xnack.
+        for arg in frontend:
+            match = re.fullmatch(r"-m(no-)?(sramecc|xnack)", arg)
+            if match:
+                features.append(match[2] + ("-" if match[1] else "+"))
         arch = (
             option(frontend, "-target-cpu"),
             tuple(sorted(features)),
@@ -475,7 +493,7 @@ def device_dependencies(
                 ):
                     if next(arguments, None) is None:
                         raise ValueError(f"missing compiler output argument: {arg}")
-                elif arg in ("-emit-obj", "-MP") or arg.startswith(
+                elif arg in (*DEVICE_EMIT_ACTIONS, "-MP") or arg.startswith(
                     ("-ftime-trace", "-stats-file=")
                 ):
                     continue
@@ -607,7 +625,9 @@ def build_map(
                         for p in original_deps
                     }
                 )
-                mapped_source = source_path(source, source_root, build_dirs, provenance)
+                mapped_source = source_path(
+                    source, source_root, build_dirs, provenance, generated
+                )
                 target = TARGET.search(obj.as_posix())
                 result["objects"].append(
                     {

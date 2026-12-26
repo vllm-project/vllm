@@ -15,7 +15,8 @@ pub use backend::{
     DefaultMaxTokens, DynTextBackend, GenerationConfigMode, SamplingHints, SamplingLimits,
     TextBackend,
 };
-pub use error::{Error, LogprobsError, Result, SamplingParamsError, TokenIdsError};
+pub use beam_search::{BeamSearchParams, PreparedBeamSearch, validate_beam_search_request};
+pub use error::{Error, ErrorKind, LogprobsError, Result, SamplingParamsError, TokenIdsError};
 use futures::Stream;
 pub use lower::{
     EffectiveSampling, PreparedTextRequest, lower_sampling_params, lower_text_request,
@@ -26,7 +27,7 @@ pub use output::{
     DecodedText, DecodedTextEvent, DecodedTokenLogprob, Finished, SampledDelta, TextDecodeOptions,
     TextOutputStreamExt, TokenAnchor, TokenAttribution,
 };
-pub use request::{Prompt, SamplingParams, TextRequest, normalize_top_k};
+pub use request::{Prompt, SamplingParams, TextRequest, normalize_top_k, validate_cache_salt};
 use trait_set::trait_set;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 pub use vllm_llm::FinishReason;
@@ -35,6 +36,7 @@ use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_tokenizer::DynTokenizer;
 
 pub mod backend;
+mod beam_search;
 mod error;
 mod lower;
 pub mod output;
@@ -115,14 +117,23 @@ impl TextRequestProcessor {
         prompt_truncation: Option<PromptTruncation>,
     ) -> Result<Vec<u32>> {
         let tokenizer = self.backend.tokenizer();
-        let mut prompt_token_ids = match prompt {
-            Prompt::Text(text) => tokenizer.encode(&text, add_special_tokens)?,
+        let (mut prompt_token_ids, special_tokens_mask) = match prompt {
+            // Truncation keeps the special tokens the tokenizer adds.
+            Prompt::Text(text) if add_special_tokens && prompt_truncation.is_some() => {
+                let encoding = tokenizer.encode_with_special_tokens_mask(&text)?;
+                (encoding.token_ids, Some(encoding.special_tokens_mask))
+            }
+            Prompt::Text(text) => (tokenizer.encode(&text, add_special_tokens)?, None),
             // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
             // and infra workloads bypass chat rendering and tokenizer overhead entirely.
-            Prompt::TokenIds(token_ids) => token_ids,
+            Prompt::TokenIds(token_ids) => (token_ids, None),
         };
         if let Some(prompt_truncation) = prompt_truncation {
-            prompt_truncation.apply(&mut prompt_token_ids, self.max_model_len)?;
+            prompt_truncation.apply(
+                &mut prompt_token_ids,
+                special_tokens_mask.as_deref(),
+                self.max_model_len,
+            )?;
         }
         Ok(prompt_token_ids)
     }
@@ -207,21 +218,28 @@ pub struct TextLlm {
     /// The `model_name` label of the render metric: the frontend's primary
     /// served name, as for every other frontend metric.
     served_model_name: String,
+    beam_searches: beam_search::BeamSearches,
 }
 
 impl TextLlm {
     /// Create a new text-generation facade from an [`Llm`], such as a
     /// [`vllm_llm::EngineCoreLlm`], plus a text backend.
     pub fn new(llm: impl Llm, backend: DynTextBackend) -> Self {
+        Self::from_boxed(Box::new(llm), backend)
+    }
+
+    /// Create a new text-generation facade from an already boxed [`Llm`].
+    pub fn from_boxed(llm: Box<dyn Llm>, backend: DynTextBackend) -> Self {
         // The engine-reported value reflects the post-profiling, auto-fitted
         // KV cache limit used at runtime.
         let max_model_len = llm.info().max_model_len;
         let served_model_name = backend.model_id().to_owned();
 
         Self {
-            llm: Box::new(llm),
+            llm,
             processor: TextRequestProcessor::new(backend, max_model_len),
             served_model_name,
+            beam_searches: Default::default(),
         }
     }
 
@@ -276,7 +294,7 @@ impl TextLlm {
     }
 
     /// Tokenizer vocabulary size (the number of tokens the tokenizer knows),
-    /// used to bound `allowed_token_ids` like the Python frontend `len(tokenizer)`.
+    /// like the Python frontend `len(tokenizer)`.
     pub fn tokenizer_vocab_size(&self) -> usize {
         self.processor.backend.tokenizer_vocab_size()
     }
@@ -363,9 +381,10 @@ impl TextLlm {
     }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
-    pub async fn abort(&self, external_ids: &[String]) -> Result<()> {
-        self.llm.abort(external_ids).await?;
-        Ok(())
+    /// Returns the number of engine requests aborted.
+    pub async fn abort(&self, external_ids: &[String]) -> Result<usize> {
+        self.beam_searches.abort(external_ids);
+        Ok(self.llm.abort(external_ids).await?)
     }
 
     /// Shut down the underlying LLM client and its background tasks.
@@ -473,10 +492,7 @@ mod tests {
         ]
         .map(|result| {
             let error = result.unwrap_err();
-            (
-                error.is_request_validation_error(),
-                error.to_report_string(),
-            )
+            (error.kind().is_invalid_request(), error.to_report_string())
         });
         expect_test::expect![[r#"
             [
@@ -516,6 +532,49 @@ mod tests {
         assert_eq!(
             processor.prepare(request).unwrap().generate_request.prompt_token_ids,
             vec![3, 4, 5]
+        );
+    }
+
+    /// Truncating a text prompt from either side keeps the BOS the tokenizer
+    /// adds; a token-ID prompt is sliced as is.
+    #[test]
+    fn truncation_keeps_the_bos_the_tokenizer_adds_to_text() {
+        struct BosTextBackend;
+
+        impl TextBackend for BosTextBackend {
+            fn tokenizer(&self) -> DynTokenizer {
+                Arc::new(TestTokenizer::new().with_bos_token("<s>", 300))
+            }
+
+            fn model_id(&self) -> &str {
+                "test-model"
+            }
+        }
+
+        let processor = TextRequestProcessor::new(Arc::new(BosTextBackend), 10);
+        let tokenize = |prompt: Prompt, side| {
+            let request = TextRequest {
+                prompt,
+                add_special_tokens: true,
+                prompt_truncation: Some(PromptTruncation {
+                    limit: PromptTruncationLimit::Fixed(3),
+                    side,
+                }),
+                ..TextRequest::for_test()
+            };
+            processor.tokenize(request).unwrap()
+        };
+        let text = || Prompt::Text("abcd".to_owned());
+        let (a, b, c, d) = (97, 98, 99, 100);
+
+        assert_eq!(tokenize(text(), TruncationSide::Left), vec![300, c, d]);
+        assert_eq!(tokenize(text(), TruncationSide::Right), vec![300, a, b]);
+        assert_eq!(
+            tokenize(
+                Prompt::TokenIds(vec![300, a, b, c, d]),
+                TruncationSide::Left
+            ),
+            vec![b, c, d]
         );
     }
 
