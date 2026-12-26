@@ -7,7 +7,7 @@ tests/kernels/mamba/test_replayssm_plan.py); the builder only supplies the
 persistent buffers that planning fills, plus align-mode sequence lengths.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 import torch
@@ -22,6 +22,11 @@ from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+    FlashInferReplayWorkspace,
+    TritonReplayWorkspace,
+)
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
 BLOCK_SIZE = 16
@@ -107,25 +112,81 @@ def test_triton_replayssm_planning_buffers(enable_prefix_caching):
         query_lens=[1, 1, 34],
         is_prefilling=[False, False, True],
     )
-    first = _build(builder, case)
-    second = _build(builder, case)
+    pointers = []
+    for current in (case, ReplaySSMBuildCase([107], [1], [False]), case):
+        meta = _build(builder, current)
+        size = current.is_prefilling.count(False)
+        assert meta.num_decodes == size
+        batch = meta.replayssm_decode
+        assert (
+            batch is not None
+            and batch.state_batch_indices is meta.state_indices_tensor_d
+        )
+        assert isinstance(batch.workspace, TritonReplayWorkspace)
+        scratch = batch.workspace.bc_pre
+        assert scratch.shape == (size, 1, 16)
+        assert scratch.device == DEVICE and scratch.dtype == torch.float32
+        plan = batch.plan
+        assert plan is not None
+        assert plan.write_pos.shape == plan.is_flush.shape == (size,)
+        assert plan.write_pos.dtype == torch.int32 and plan.is_flush.dtype == torch.int8
+        pointers.append(
+            (plan.write_pos.data_ptr(), plan.is_flush.data_ptr(), scratch.data_ptr())
+        )
+        if enable_prefix_caching:
+            assert plan.align_block_size == BLOCK_SIZE
+            assert plan.seq_lens is not None
+            assert plan.seq_lens.tolist() == current.seq_lens
+        else:
+            assert plan.align_block_size == 0
+            assert plan.seq_lens is None
+    assert len(set(pointers)) == 1
+    assert (
+        _build(builder, ReplaySSMBuildCase([34], [34], [True])).replayssm_decode is None
+    )
 
-    assert first.num_decodes == 2
-    for meta in (first, second):
-        assert meta.write_pos_d is not None and meta.is_flush_d is not None
-        assert meta.write_pos_d.shape == (2,) and meta.is_flush_d.shape == (2,)
-        assert meta.bc_pre_scratch is not None
-    # Persistent buffers: the planning kernel writes them in place.
-    assert second.write_pos_d.data_ptr() == first.write_pos_d.data_ptr()
-    assert second.is_flush_d.data_ptr() == first.is_flush_d.data_ptr()
 
-    if enable_prefix_caching:
-        assert first.replayssm_align_block_size == BLOCK_SIZE
-        assert first.replayssm_seq_lens_d is not None
-        assert first.replayssm_seq_lens_d.tolist() == case.seq_lens
-    else:
-        assert first.replayssm_align_block_size == 0
-        assert first.replayssm_seq_lens_d is None
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_replayssm_rebinds_group_slots_and_plan(mode):
+    first, second = (_create_replayssm_builder(16) for _ in range(2))
+    first.compilation_config.cudagraph_mode = mode
+    second.compilation_config.cudagraph_mode = mode
+    case = ReplaySSMBuildCase([8, 9], [1, 1], [False, False])
+    original = _build(first, case)
+    source = original.replayssm_decode
+    assert source is not None and source.plan is not None
+    saved = source.state_batch_indices.clone()
+    slots = torch.tensor([[7], [5]], dtype=torch.int32)
+    rebound = second.update_block_table(original, slots, torch.empty(0))
+    target = rebound.replayssm_decode
+    assert target is not None and target.plan is not None
+    assert target.state_batch_indices is rebound.state_indices_tensor_d
+    assert torch.equal(target.state_batch_indices, slots)
+    assert torch.equal(source.state_batch_indices, saved)
+    assert target.plan.write_pos.data_ptr() != source.plan.write_pos.data_ptr()
+    assert isinstance(target.workspace, TritonReplayWorkspace)
+    assert isinstance(second.replayssm_workspace, TritonReplayWorkspace)
+    assert (
+        target.workspace.bc_pre.data_ptr()
+        == second.replayssm_workspace.bc_pre.data_ptr()
+    )
+
+
+def test_replayssm_graph_views_include_padding_after_rebind():
+    builder = _create_replayssm_builder(16)
+    builder.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    meta = _build(builder, ReplaySSMBuildCase([12], [1], [False]))
+    padded = builder.update_block_table(
+        replace(meta, num_reqs=2),
+        torch.tensor([[5]], dtype=torch.int32),
+        torch.empty(0),
+    )
+    batch = padded.replayssm_decode
+    assert batch is not None and batch.plan is not None
+    assert batch.state_batch_indices.tolist() == [[5], [NULL_BLOCK_ID]]
+    assert batch.plan.write_pos.shape == batch.plan.is_flush.shape == (2,)
+    assert isinstance(batch.workspace, TritonReplayWorkspace)
+    assert batch.workspace.bc_pre.shape == (2, 1, 16)
 
 
 def test_spec_decode_single_token_chunk_synthesizes_acceptance_metadata():
@@ -139,6 +200,11 @@ def test_spec_decode_single_token_chunk_synthesizes_acceptance_metadata():
     assert meta.query_start_loc_d.tolist() == [0, 1]
     assert meta.num_accepted_tokens is not None
     assert meta.num_accepted_tokens.tolist() == [1]
+    assert not builder.supports_update_block_table
+    batch = meta.replayssm_decode
+    assert batch is not None and batch.verification_len == 4
+    assert batch.cu_seqlens is meta.query_start_loc_d
+    assert batch.workspace is batch.plan is None
 
 
 @pytest.mark.parametrize(
@@ -159,29 +225,30 @@ def test_replayssm_tracker_state_indices_are_stable_for_full_cudagraph(
     )
     builder.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
 
-    first = _build(
-        builder,
-        ReplaySSMBuildCase(
-            seq_lens=[106, 106],
-            query_lens=[1, 1],
-            is_prefilling=[False, False],
-        ),
-    )
-    first_indices = first.replayssm_state_indices_d
-    assert first_indices is not None
-    assert first_indices.is_contiguous()
-    first_ptr = first_indices.data_ptr()
-
-    second = _build(
-        builder,
-        ReplaySSMBuildCase(
-            seq_lens=[122, 122],
-            query_lens=[1, 1],
-            is_prefilling=[False, False],
-        ),
-    )
-    second_indices = second.replayssm_state_indices_d
-    assert second_indices is not None
-    assert second_indices.data_ptr() == first_ptr
-    assert torch.equal(second_indices, second.state_indices_tensor_d[:, 0])
-    assert second.write_pos_d is None and second.bc_pre_scratch is None
+    pointers = []
+    for slots in ([1, 2], [3], [4, 5]):
+        size = len(slots)
+        common = create_common_attn_metadata(
+            BatchSpec(seq_lens=[10] * size, query_lens=[1] * size), BLOCK_SIZE, DEVICE
+        ).replace(
+            is_prefilling=torch.zeros(size, dtype=torch.bool),
+            block_table_tensor=torch.tensor(slots, dtype=torch.int32)[:, None],
+        )
+        meta = builder.build(0, common)
+        batch = meta.replayssm_decode
+        assert batch is not None and batch.plan is None
+        indices = batch.state_batch_indices
+        assert indices.is_contiguous() and indices.tolist() == slots
+        assert torch.equal(indices, meta.state_indices_tensor_d[:, 0])
+        pointers.append(indices.data_ptr())
+        if mamba_backend == MambaBackendEnum.FLASHINFER:
+            assert isinstance(batch.workspace, FlashInferReplayWorkspace)
+            assert isinstance(builder.replayssm_workspace, FlashInferReplayWorkspace)
+            for view, base in zip(batch.workspace, builder.replayssm_workspace):
+                assert view.shape == (size, *base.shape[1:])
+                assert view.stride() == base.stride()
+                assert view.dtype == base.dtype and view.device == base.device
+                assert view.data_ptr() == base.data_ptr()
+        else:
+            assert batch.workspace is None
+    assert len(set(pointers)) == 1

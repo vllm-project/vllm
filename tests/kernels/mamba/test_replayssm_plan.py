@@ -11,7 +11,18 @@ runner used to compute on the CPU from each request's admission length.
 import pytest
 import torch
 
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import plan_replayssm_decode
+from vllm.config.mamba import MambaConfig
+from vllm.model_executor.layers.mamba.ops.replayssm import (
+    CursorReplayState,
+    ReplayDecodePlan,
+    ReplaySSMBatchMetadata,
+    ReplaySSMDecodeContext,
+)
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+    TritonReplayWorkspace,
+    TritonSSUBackend,
+    plan_replayssm_decode,
+)
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -146,3 +157,53 @@ def test_single_token_prompt_tail_appends_after_chunk_reset():
     planner.reset([2])  # earlier prompt chunk
     assert planner.step([2], [100]) == ([0], [0])
     assert planner.step([2], [101]) == ([1], [0])
+
+
+def test_backend_advances_only_the_group_planner_cursor():
+    backend = TritonSSUBackend(MambaConfig())
+    backend.initialize_replayssm(True)
+    slots = torch.tensor([[2], [NULL_BLOCK_ID]], device=DEVICE, dtype=torch.int32)
+    plan = ReplayDecodePlan(
+        torch.empty(2, device=DEVICE, dtype=torch.int32),
+        torch.empty(2, device=DEVICE, dtype=torch.int8),
+        None,
+        0,
+    )
+    workspace = TritonReplayWorkspace(torch.empty(2, 1, 16, device=DEVICE))
+    batch = ReplaySSMBatchMetadata(slots, None, 1, 16, plan, workspace)
+    x = torch.ones(2, 1, 64, device=DEVICE)
+    dt = x[..., :1].expand_as(x)
+    A = torch.zeros(1, 1, 1, device=DEVICE).expand(1, 64, 64)
+    for planner in (True, False):
+        cursor = torch.tensor(
+            [3, 4, 7 if planner else 0], dtype=torch.int32, device=DEVICE
+        )
+        ctx = ReplaySSMDecodeContext(
+            batch,
+            torch.zeros(3, 1, 16, 64, device=DEVICE),
+            torch.zeros(3, 1, 16, 64, device=DEVICE),
+            torch.zeros(3, 1, 16, device=DEVICE),
+            CursorReplayState(cursor),
+            is_planner_layer=planner,
+            state_scale=None,
+            aux=None,
+        )
+        out = torch.zeros_like(x)
+        backend.replay_update(
+            torch.zeros(3, 1, 64, 64, device=DEVICE),
+            x,
+            dt,
+            A,
+            x,
+            x,
+            None,
+            None,
+            dt_softplus=False,
+            out=out,
+            ctx=ctx,
+        )
+        assert cursor.tolist() == [3, 4, 8 if planner else 0]
+        assert plan.write_pos.tolist() == [7, 0]
+        assert plan.is_flush.tolist() == [0, 0]
+        assert torch.equal(ctx.x_cache[2, :, 7], x[0])
+        assert torch.all(out[0] == 64)

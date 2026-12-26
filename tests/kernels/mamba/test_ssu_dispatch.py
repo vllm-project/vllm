@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -17,13 +18,18 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
 )
+from vllm.model_executor.layers.mamba.ops.replayssm import (
+    ReplaySSMBatchMetadata,
+    ReplaySSMDecodeContext,
+    TrackerReplayState,
+)
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+    FlashInferReplayWorkspace,
     FlashInferSSUBackend,
     TritonSSUBackend,
     get_mamba_ssu_backend,
     initialize_mamba_ssu_backend,
     selective_state_update,
-    selective_state_update_replayssm_flashinfer,
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -44,6 +50,7 @@ from vllm.v1.worker.replayssm_utils import (
     ReplaySSMModelContext,
     _compact_replayssm_requests_kernel,
     _postprocess_replayssm_kernel,
+    assign_replayssm_decode_planners,
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
@@ -65,14 +72,22 @@ requires_gpu = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True)
-def restore_backend_state():
+def restore_backend_state(monkeypatch):
     import vllm.model_executor.layers.mamba.ops.ssu_dispatch as mod
 
-    old_backend = mod._mamba_ssu_backend
-    old_replayssm_kernel = mod._flashinfer_replayssm_kernel
-    yield
-    mod._mamba_ssu_backend = old_backend
-    mod._flashinfer_replayssm_kernel = old_replayssm_kernel
+    monkeypatch.setattr(mod, "_mamba_ssu_backend", None)
+
+
+@pytest.fixture
+def checkpointing_kernel(monkeypatch):
+    kernel = Mock()
+    monkeypatch.setitem(sys.modules, "flashinfer.mamba", Mock())
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.mamba.checkpointing_ssu",
+        Mock(checkpointing_ssu=kernel),
+    )
+    return kernel
 
 
 def _kv_cache_config_with_ssu(
@@ -566,10 +581,6 @@ def test_flashinfer_forwards_ssu_algorithm(
 
 
 def test_uninitialized_backend_raises():
-    import vllm.model_executor.layers.mamba.ops.ssu_dispatch as mod
-
-    # restore_backend_state (autouse) puts the global back afterwards.
-    mod._mamba_ssu_backend = None
     with pytest.raises(RuntimeError, match="not been initialized"):
         get_mamba_ssu_backend()
 
@@ -583,19 +594,11 @@ def test_uninitialized_backend_raises():
     ],
 )
 def test_init_is_noop_for_non_ssu_mamba_type(mamba_type):
-    import vllm.model_executor.layers.mamba.ops.ssu_dispatch as mod
-
-    old = mod._mamba_ssu_backend
-    mod._mamba_ssu_backend = None
-    try:
-        initialize_mamba_ssu_backend(
-            MambaConfig(), _kv_cache_config_with_ssu(mamba_type)
-        )
-        assert mod._mamba_ssu_backend is None
-        with pytest.raises(RuntimeError, match="not been initialized"):
-            get_mamba_ssu_backend()
-    finally:
-        mod._mamba_ssu_backend = old
+    initialize_mamba_ssu_backend(
+        MambaConfig(), _kv_cache_config_with_ssu(mamba_type), use_replayssm=True
+    )
+    with pytest.raises(RuntimeError, match="not been initialized"):
+        get_mamba_ssu_backend()
 
 
 @pytest.mark.skipif(HAS_FLASHINFER, reason="flashinfer is installed")
@@ -757,22 +760,52 @@ def test_replayssm_postprocess_commits_staged_transition(post_step):
     assert checkpoint_tokens >= 40  # Exercise more than one physical ring wrap.
 
 
+def test_replayssm_backend_reinitialization(checkpointing_kernel, monkeypatch):
+    kv = _kv_cache_config_with_ssu()
+    config = MambaConfig(backend=MambaBackendEnum.FLASHINFER)
+    initialize_mamba_ssu_backend(config, kv)
+    backend = get_mamba_ssu_backend()
+    assert isinstance(backend, FlashInferSSUBackend)
+    assert backend._replay_kernel is None
+    initialize_mamba_ssu_backend(config, kv, use_replayssm=True)
+    assert get_mamba_ssu_backend() is backend
+    assert backend._replay_kernel is checkpointing_kernel
+    initialize_mamba_ssu_backend(config, kv)
+    assert backend._replay_kernel is None
+
+    monkeypatch.setitem(sys.modules, "flashinfer.mamba.checkpointing_ssu", None)
+    with pytest.raises(ImportError, match="FlashInfer ReplaySSM"):
+        initialize_mamba_ssu_backend(config, kv, use_replayssm=True)
+    with pytest.raises(ValueError, match="ReplaySSM does not support"):
+        initialize_mamba_ssu_backend(
+            MambaConfig(backend=MambaBackendEnum.CPU), kv, use_replayssm=True
+        )
+    if current_platform.is_cpu():
+        with pytest.raises(ValueError, match="ReplaySSM does not support"):
+            initialize_mamba_ssu_backend(MambaConfig(), kv, use_replayssm=True)
+    else:
+        initialize_mamba_ssu_backend(MambaConfig(), kv, use_replayssm=True)
+        assert isinstance(get_mamba_ssu_backend(), TritonSSUBackend)
+
+
 @pytest.mark.parametrize(
     ("query_start_loc", "expected_x_shape", "expected_B_shape", "expected_max_seqlen"),
     [
+        pytest.param(None, (2, 1, 2, 4), (2, 1, 1, 8), None, id="stp"),
+        pytest.param([0, 1, 2], (1, 2, 2, 4), (1, 2, 1, 8), 4, id="single"),
         pytest.param([0, 4, 8], (2, 4, 2, 4), (2, 4, 1, 8), None, id="dense"),
         pytest.param([0, 4, 6], (1, 6, 2, 4), (1, 6, 1, 8), 4, id="packed"),
     ],
 )
-def test_replayssm_mixer_selects_mtp_layout(
+def test_replayssm_mixer_selects_flashinfer_layout(
     monkeypatch,
+    checkpointing_kernel,
     query_start_loc,
     expected_x_shape,
     expected_B_shape,
     expected_max_seqlen,
 ):
     import vllm.model_executor.layers.mamba.mamba_mixer2 as mod
-    import vllm.model_executor.layers.mamba.ops.ssu_dispatch as dispatch
 
     mixer = mod.MambaMixer2.__new__(mod.MambaMixer2)
     torch.nn.Module.__init__(mixer)
@@ -785,7 +818,7 @@ def test_replayssm_mixer_selects_mtp_layout(
     mixer.head_dim = 4
     mixer.n_groups = mixer.tp_size = 1
     mixer.ssm_state_size = 8
-    mixer.num_spec = 3
+    mixer.num_spec = 0 if query_start_loc is None else 3
     mixer.use_replayssm = True
     mixer.use_flashinfer_replayssm = mixer.use_replayssm_trackers = True
     mixer.replayssm_buffer_len = 16
@@ -800,19 +833,26 @@ def test_replayssm_mixer_selects_mtp_layout(
     mixer.A = torch.empty(2)
     mixer.dt_bias = torch.empty(2)
     mixer.D = torch.empty(2)
-    mixer._replayssm_rand_seed = None
-    mixer._replayssm_rand_seeds = None
+    mixer._replayssm_aux = None
+    mixer._plans_replayssm_decode = True
+    ring_len = 17 + mixer.num_spec
     mixer.kv_cache = (
         torch.empty(3, 1),
         torch.empty(3, 2, 4, 8),
-        torch.empty(3, 2, 20, 4),
-        torch.empty(3, 1, 20, 8),
-        torch.empty(3, 2, 20),
+        torch.empty(3, 2, ring_len, 4),
+        torch.empty(3, 1, ring_len, 8),
+        torch.empty(3, 2, ring_len),
         torch.zeros(3, 2, dtype=torch.int32),
     )
-
-    num_decode_tokens = query_start_loc[-1]
-    query_start_loc_d = torch.tensor(query_start_loc, dtype=torch.int32)
+    initialize_mamba_ssu_backend(
+        mixer.mamba_config, _kv_cache_config_with_ssu(), use_replayssm=True
+    )
+    num_decode_tokens = query_start_loc[-1] if query_start_loc else 2
+    query_start_loc_d = (
+        torch.tensor(query_start_loc, dtype=torch.int32) if query_start_loc else None
+    )
+    scratch = FlashInferReplayWorkspace(*(torch.empty(2) for _ in range(3)))
+    slots = torch.tensor([1, 2], dtype=torch.int32)
     metadata = Mamba2AttentionMetadata(
         num_prefills=0,
         num_prefill_tokens=0,
@@ -822,12 +862,15 @@ def test_replayssm_mixer_selects_mtp_layout(
         has_initial_states_p=None,
         query_start_loc_p=None,
         state_indices_tensor_p=None,
-        state_indices_tensor_d=torch.tensor([[1], [2]], dtype=torch.int32),
+        state_indices_tensor_d=slots[:, None],
         query_start_loc_d=query_start_loc_d,
-        num_accepted_tokens=torch.tensor([4, 2], dtype=torch.int32),
+        num_accepted_tokens=torch.diff(query_start_loc_d)
+        if query_start_loc_d is not None
+        else None,
         seq_lens=torch.tensor([104, 102], dtype=torch.int32),
-        replayssm_scratch=(torch.empty(0), torch.empty(0), torch.empty(0)),
-        replayssm_state_indices_d=torch.tensor([1, 2], dtype=torch.int32),
+        replayssm_decode=ReplaySSMBatchMetadata(
+            slots, query_start_loc_d, 1 + mixer.num_spec, 16, None, scratch
+        ),
     )
 
     def split_hidden_states_B_C(values):
@@ -839,7 +882,6 @@ def test_replayssm_mixer_selects_mtp_layout(
         )
 
     mixer.split_hidden_states_B_C_fn = split_hidden_states_B_C
-    kernel = Mock()
     monkeypatch.setattr(
         mod,
         "get_forward_context",
@@ -848,23 +890,102 @@ def test_replayssm_mixer_selects_mtp_layout(
     monkeypatch.setattr(
         mod, "causal_conv1d_update", lambda values, *args, **kwargs: values
     )
-    monkeypatch.setattr(dispatch, "_flashinfer_replayssm_kernel", kernel)
+    output = torch.zeros(num_decode_tokens, 8)
+    mixer.conv_ssm_forward(torch.empty(num_decode_tokens, 3), output)
 
-    mixer.conv_ssm_forward(
-        torch.empty(num_decode_tokens, 3), torch.empty(num_decode_tokens, 8)
-    )
-
-    args = kernel.call_args.args
+    args = checkpointing_kernel.call_args.args
+    kwargs = checkpointing_kernel.call_args.kwargs
+    assert kwargs["state_batch_indices"] is slots
+    assert kwargs["pad_slot_id"] == NULL_BLOCK_ID
+    assert kwargs["enable_pdl"] is False
+    assert kwargs["dt_softplus"] is True
+    assert kwargs["rand_seed"] is kwargs["state_scale"] is None
+    assert kwargs["cb_scaled"] is scratch.cb_scaled
+    assert kwargs["cumAdt_vec"] is scratch.cumAdt_vec
+    assert kwargs["cb_old"] is scratch.cb_old
+    args[11].fill_(7)
+    assert torch.all(output == 7)
     assert args[6].shape == expected_x_shape
     assert args[7].shape == expected_x_shape
     assert args[9].shape == expected_B_shape
     assert args[10].shape == expected_B_shape
     assert args[11].shape == expected_x_shape
     if expected_max_seqlen is None:
-        assert kernel.call_args.kwargs["cu_seqlens"] is None
+        assert kwargs["cu_seqlens"] is None
     else:
-        assert kernel.call_args.kwargs["cu_seqlens"] is query_start_loc_d
-    assert kernel.call_args.kwargs["max_seqlen"] == expected_max_seqlen
+        assert kwargs["cu_seqlens"] is query_start_loc_d
+    assert kwargs["max_seqlen"] == expected_max_seqlen
+
+
+def test_flashinfer_replay_seeds_across_cache_groups(checkpointing_kernel):
+    kv = _kv_cache_config_with_ssu()
+    spec = kv.kv_cache_groups[0].kv_cache_specs["l0"]
+    assert isinstance(spec, MambaSpec)
+    names = [f"layers.{i}.mixer" for i in range(4)]
+    kv.kv_cache_groups = [
+        KVCacheGroup.from_layers(
+            {names[i]: MambaManager.layer_config(spec) for i in group}
+        )
+        for group in ((3, 1), (2, 0))
+    ]
+    slots = torch.tensor([1], dtype=torch.int32)
+    scratch = FlashInferReplayWorkspace(*(torch.empty(1) for _ in range(3)))
+    batch = ReplaySSMBatchMetadata(slots, None, 1, 16, None, scratch)
+    x = torch.empty(1, 1, 1)
+    layers = {}
+    for name in names:
+        cache = (
+            x,
+            x,
+            torch.empty(2, 1, 17, 1),
+            x,
+            x,
+            torch.zeros(2, 2, dtype=torch.int32),
+        )
+        layer = _replayssm_mixer(cache, x)
+        layer.use_replayssm = layer.use_replayssm_trackers = True
+        layer._replayssm_aux = None
+        layers[name] = layer
+
+    pointers = []
+    for rounds in (0, 5):
+        config = MambaConfig(
+            backend=MambaBackendEnum.FLASHINFER,
+            enable_stochastic_rounding=True,
+            stochastic_rounding_philox_rounds=rounds,
+        )
+        initialize_mamba_ssu_backend(config, kv, use_replayssm=True)
+        for layer in layers.values():
+            layer.mamba_config = config
+        assign_replayssm_decode_planners(kv, layers)
+        generator = torch.Generator().set_state(torch.get_rng_state())
+        expected = torch.empty(4, dtype=torch.int64).random_(
+            0, 2**32, generator=generator
+        )
+        seeds = []
+        for layer in layers.values():
+            ctx = ReplaySSMDecodeContext(
+                batch,
+                *layer.kv_cache[-4:-1],
+                TrackerReplayState(
+                    layer._replayssm_ring_start, layer._replayssm_prev_num_accepted
+                ),
+                layer._plans_replayssm_decode,
+                None,
+                layer._replayssm_aux,
+            )
+            get_mamba_ssu_backend().replay_update(
+                x, x, x, x, x, x, None, None, dt_softplus=True, out=x, ctx=ctx
+            )
+            kwargs = checkpointing_kernel.call_args.kwargs
+            assert kwargs["philox_rounds"] == (rounds or 10)
+            seeds.append(kwargs["rand_seed"])
+        assert torch.equal(torch.cat(seeds), expected)
+        assert torch.equal(torch.get_rng_state(), generator.get_state())
+        for i, seed in enumerate(seeds):
+            assert seed.data_ptr() == seeds[0].data_ptr() + i * seed.element_size()
+        pointers.append(seeds[0].data_ptr())
+    assert pointers[0] == pointers[1]
 
 
 def test_replayssm_ring_shape_extends_groups_for_head_shards():
@@ -1043,15 +1164,22 @@ def test_shared_prefill_selected_slots_and_reuse(dtype):
 def test_shared_graph_mixed_flush_checkpoint_bytes(dtype, philox_rounds):
     """Dispatch two graph flushes with changing scales and unchanged other slots."""
     _require_cuda()
+    from flashinfer.mamba.checkpointing_ssu import allocate_checkpointing_ssu_scratch
+
     from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
         quantize_ssm_state,
     )
 
     initialize_mamba_ssu_backend(
-        MambaConfig(backend=MambaBackendEnum.FLASHINFER),
+        MambaConfig(
+            backend=MambaBackendEnum.FLASHINFER,
+            enable_stochastic_rounding=bool(philox_rounds),
+            stochastic_rounding_philox_rounds=philox_rounds,
+        ),
         _kv_cache_config_with_ssu(),
         use_replayssm=True,
     )
+    backend = get_mamba_ssu_backend()
     source, factors = _source(dtype)
     # Each flush adds qmax to the row maximum. Payloads 12 -> 6 -> 4 are exact.
     source[..., :-1] *= 12
@@ -1076,16 +1204,29 @@ def test_shared_graph_mixed_flush_checkpoint_bytes(dtype, philox_rounds):
     b_cache = b[:, 0, :, None].expand(-1, -1, 17, -1).contiguous()
     dt_cache = torch.ones(3, 16, 17, device="cuda")
     out = torch.empty_like(x)
-    args = dict(
-        state=payload,
-        state_scale=scale,
+    scratch = FlashInferReplayWorkspace(
+        *allocate_checkpointing_ssu_scratch(3, 16, 1, 16, x.dtype, x.device)
+    )
+    slots = torch.tensor([2, 1, NULL_BLOCK_ID], device="cuda")
+    ctx = ReplaySSMDecodeContext(
+        batch=ReplaySSMBatchMetadata(slots, None, 1, 16, None, scratch),
         x_cache=x_cache,
         B_cache=b_cache,
         dt_cache=dt_cache,
-        ring_start=torch.zeros(3, device="cuda", dtype=torch.int32),
-        prev_num_accepted_tokens=torch.tensor(
-            [0, 0, 16], device="cuda", dtype=torch.int32
+        history=TrackerReplayState(
+            torch.zeros(3, device="cuda", dtype=torch.int32),
+            torch.tensor([0, 0, 16], device="cuda", dtype=torch.int32),
         ),
+        is_planner_layer=False,
+        state_scale=scale,
+        aux=None,
+    )
+    args = dict(
+        state=payload,
+        ctx=ctx,
+        D=None,
+        dt_bias=None,
+        dt_softplus=False,
         x=x,
         dt=torch.ones(3, 1, 16, 1, device="cuda", dtype=torch.bfloat16).expand(
             -1, -1, -1, 64
@@ -1094,14 +1235,11 @@ def test_shared_graph_mixed_flush_checkpoint_bytes(dtype, philox_rounds):
         B=b,
         C=b,
         out=out,
-        state_batch_indices=torch.tensor([2, 1, NULL_BLOCK_ID], device="cuda"),
-        enable_stochastic_rounding=bool(philox_rounds),
-        stochastic_rounding_philox_rounds=philox_rounds,
     )
-    selective_state_update_replayssm_flashinfer(**args)
+    backend.replay_update(**args)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        selective_state_update_replayssm_flashinfer(**args)
+        backend.replay_update(**args)
     payload.copy_(initial_payload)
     scale.copy_(initial_scale)
     for iteration in range(1, 3):

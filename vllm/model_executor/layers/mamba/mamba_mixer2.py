@@ -42,12 +42,14 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_update,
 )
 from vllm.model_executor.layers.mamba.ops.layernorm_gated import rms_norm_gated
-from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_output_only import (  # noqa: E501
-    selective_state_update_replayssm_output_only,
+from vllm.model_executor.layers.mamba.ops.replayssm import (
+    CursorReplayState,
+    ReplaySSMDecodeContext,
+    ReplaySSMLayerAux,
+    TrackerReplayState,
 )
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (  # noqa: E501
     replayssm_materialize,
-    selective_state_update_replayssm_spec,
 )
 from vllm.model_executor.layers.mamba.ops.ssd_combined import (
     mamba_chunk_scan_combined_varlen,
@@ -62,9 +64,8 @@ from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
     quantize_ssm_state,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
-    plan_replayssm_decode,
+    get_mamba_ssu_backend,
     selective_state_update,
-    selective_state_update_replayssm_flashinfer,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import (
@@ -92,12 +93,6 @@ logger = init_logger(__name__)
 
 # Max length of the SSD autotune warmup, in chunks.
 _SSD_WARMUP_MAX_CHUNKS = 32
-
-
-def _view_mtp_decode_tensor(
-    tensor: torch.Tensor, decode_batch: int, spec_query_len: int
-) -> torch.Tensor:
-    return tensor.view(decode_batch, spec_query_len, *tensor.shape[1:])
 
 
 # Added by the IBM Team, 2024
@@ -665,11 +660,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.kv_cache = tuple(torch.tensor([]) for _ in range(_n_state))
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
-        # Stochastic-rounding seed slot, bound by
-        # assign_replayssm_decode_planners(); the first layer also
-        # holds the whole buffer and refreshes it once per step.
-        self._replayssm_rand_seed: torch.Tensor | None = None
-        self._replayssm_rand_seeds: torch.Tensor | None = None
+        self._replayssm_aux: ReplaySSMLayerAux | None = None
 
         self.num_spec = vllm_config.num_speculative_tokens
 
@@ -933,6 +924,28 @@ class MambaMixer2(MambaBase, PluggableLayer):
         logger.debug("Mamba2 SSD kernel warmup completed for layer %s", self.prefix)
         torch.accelerator.empty_cache()
 
+    def _make_replayssm_decode_context(
+        self, metadata: Mamba2AttentionMetadata
+    ) -> ReplaySSMDecodeContext:
+        batch = metadata.replayssm_decode
+        assert batch is not None
+        ring_start = self._replayssm_ring_start
+        history = (
+            TrackerReplayState(ring_start, self._replayssm_prev_num_accepted)
+            if self.use_replayssm_trackers
+            else CursorReplayState(ring_start)
+        )
+        return ReplaySSMDecodeContext(
+            batch,
+            self.kv_cache[-4],
+            self.kv_cache[-3],
+            self.kv_cache[-2],
+            history,
+            self._plans_replayssm_decode,
+            self.ssm_state_scale if self.ssm_state_quantized else None,
+            self._replayssm_aux,
+        )
+
     def conv_ssm_forward(
         self,
         projected_states: torch.Tensor,
@@ -957,7 +970,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
         assert self.cache_config is not None
         use_spec_decode = self.num_spec > 0
         ssm_state_quantized = self.ssm_state_quantized
-        ring_start = prev_num_accepted = None
 
         attn_metadata: AttentionMetadata | None = None
         if attn_metadata_raw is not None:
@@ -974,14 +986,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 else self.kv_cache[0].transpose(-1, -2)
             )
             ssm_state = self.kv_cache[1]
-            if self.use_replayssm:
-                # The x/B/dt rings precede the ring trackers, the last state.
-                x_cache, B_cache, dt_cache = self.kv_cache[-4:-1]
-                ring_start = self._replayssm_ring_start
-                if self.use_replayssm_trackers:
-                    prev_num_accepted = self._replayssm_prev_num_accepted
-            else:
-                x_cache = dt_cache = B_cache = None
             has_initial_states_p = attn_metadata.has_initial_states_p
             prep_initial_states = attn_metadata.prep_initial_states
             chunk_size = attn_metadata.chunk_size
@@ -991,7 +995,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
             last_chunk_indices_p = attn_metadata.last_chunk_indices_p
             state_indices_tensor_p = attn_metadata.state_indices_tensor_p
             state_indices_tensor_d = attn_metadata.state_indices_tensor_d
-            replayssm_state_indices_d = attn_metadata.replayssm_state_indices_d
             num_accepted_tokens = attn_metadata.num_accepted_tokens
             query_start_loc_d = attn_metadata.query_start_loc_d
             num_decodes = attn_metadata.num_decodes
@@ -1171,12 +1174,14 @@ class MambaMixer2(MambaBase, PluggableLayer):
                         source_indices=checkpoint_chunk_idx,
                     )
             if (
-                ring_start is not None
+                self.use_replayssm
                 and not self.use_replayssm_trackers
                 and self._plans_replayssm_decode
             ):
                 # Triton decode appends to the ring that prefill leaves empty.
-                ring_start.index_fill_(0, state_indices_tensor_p.long(), 0)
+                self._replayssm_ring_start.index_fill_(
+                    0, state_indices_tensor_p.long(), 0
+                )
 
         # Process decode requests
         if has_decode:
@@ -1230,145 +1235,19 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 num_decode_tokens, -1, self.head_dim
             )
             if self.use_replayssm:
-                assert self.replayssm_buffer_len is not None
-                if self.use_replayssm_trackers:
-                    # Both kernels replay a window of ring_len - (1 + num_spec).
-                    assert x_cache is not None
-                    assert (
-                        x_cache.size(2) == self.replayssm_buffer_len + 1 + self.num_spec
-                    )
-                if self.mamba_config.backend == MambaBackendEnum.FLASHINFER:
-                    assert ring_start is not None
-                    assert prev_num_accepted is not None
-                    assert attn_metadata.replayssm_scratch is not None
-                    fi_cu_seqlens = query_start_loc_d
-                    fi_max_seqlen = None
-                    if use_spec_decode:
-                        spec_query_len = 1 + self.num_spec
-                        fi_max_seqlen = spec_query_len
-                        assert replayssm_state_indices_d is not None
-                        decode_batch = replayssm_state_indices_d.size(0)
-                        if num_decode_tokens == decode_batch * spec_query_len:
-                            hidden_states_d = _view_mtp_decode_tensor(
-                                hidden_states_d, decode_batch, spec_query_len
-                            )
-                            dt_d = _view_mtp_decode_tensor(
-                                dt_d, decode_batch, spec_query_len
-                            )
-                            B_d = _view_mtp_decode_tensor(
-                                B_d, decode_batch, spec_query_len
-                            )
-                            C_d = _view_mtp_decode_tensor(
-                                C_d, decode_batch, spec_query_len
-                            )
-                            preallocated_ssm_out_d = _view_mtp_decode_tensor(
-                                preallocated_ssm_out_d,
-                                decode_batch,
-                                spec_query_len,
-                            )
-                            fi_cu_seqlens = None
-                            fi_max_seqlen = None
-                    if self._replayssm_rand_seeds is not None:
-                        self._replayssm_rand_seeds.random_(0, 2**32)
-                    selective_state_update_replayssm_flashinfer(
-                        ssm_state,
-                        hidden_states_d,
-                        dt_d,
-                        A_d,
-                        B_d,
-                        C_d,
-                        preallocated_ssm_out_d,
-                        x_cache,
-                        B_cache,
-                        dt_cache,
-                        ring_start,
-                        prev_num_accepted,
-                        D=D_d,
-                        dt_bias=dt_bias,
-                        dt_softplus=True,
-                        state_batch_indices=replayssm_state_indices_d,
-                        scratch=attn_metadata.replayssm_scratch,
-                        enable_stochastic_rounding=(
-                            self.mamba_config.enable_stochastic_rounding
-                        ),
-                        stochastic_rounding_philox_rounds=(
-                            self.mamba_config.stochastic_rounding_philox_rounds
-                        ),
-                        rand_seed=self._replayssm_rand_seed,
-                        cu_seqlens=fi_cu_seqlens,
-                        max_seqlen=fi_max_seqlen,
-                        enable_pdl=False,
-                        state_scale=self.ssm_state_scale
-                        if ssm_state_quantized
-                        else None,
-                    )
-                elif self.use_replayssm_trackers:
-                    assert ring_start is not None
-                    assert prev_num_accepted is not None
-                    assert replayssm_state_indices_d is not None
-                    assert query_start_loc_d is not None
-                    selective_state_update_replayssm_spec(
-                        ssm_state,
-                        x_cache,
-                        B_cache,
-                        dt_cache,
-                        ring_start,
-                        prev_num_accepted,
-                        hidden_states_d,
-                        dt_d,
-                        A_d,
-                        B_d,
-                        C_d,
-                        preallocated_ssm_out_d,
-                        cu_seqlens=query_start_loc_d,
-                        max_seqlen=1 + self.num_spec,
-                        state_batch_indices=replayssm_state_indices_d,
-                        D=D_d,
-                        dt_bias=dt_bias,
-                        dt_softplus=True,
-                    )
-                else:
-                    assert ring_start is not None
-                    assert attn_metadata.write_pos_d is not None
-                    assert attn_metadata.is_flush_d is not None
-                    if self._plans_replayssm_decode:
-                        # Plan this step once per cache group: every layer of
-                        # the group reads the same write_pos/is_flush rows.
-                        plan_replayssm_decode(
-                            ring_start,
-                            state_indices_tensor_d,
-                            attn_metadata.write_pos_d,
-                            attn_metadata.is_flush_d,
-                            buffer_len=self.replayssm_buffer_len,
-                            seq_lens=attn_metadata.replayssm_seq_lens_d,
-                            align_block_size=attn_metadata.replayssm_align_block_size,
-                        )
-                    selective_state_update_replayssm_output_only(
-                        ssm_state,
-                        hidden_states_d,
-                        dt_d,
-                        A_d,
-                        B_d,
-                        C_d,
-                        D_d,
-                        dt_bias,
-                        dt_softplus=True,
-                        x_cache=x_cache,
-                        dt_cache=dt_cache,
-                        B_cache=B_cache,
-                        bc_pre=attn_metadata.bc_pre_scratch,
-                        write_pos=attn_metadata.write_pos_d,
-                        is_flush=attn_metadata.is_flush_d,
-                        max_cache_len=self.replayssm_buffer_len,
-                        state_batch_indices=state_indices_tensor_d,
-                        out=preallocated_ssm_out_d,
-                        enable_stochastic_rounding=(
-                            self.mamba_config.enable_stochastic_rounding
-                        ),
-                        cache_philox_rounds=(
-                            self.mamba_config.stochastic_rounding_philox_rounds
-                        ),
-                    )
+                get_mamba_ssu_backend().replay_update(
+                    ssm_state,
+                    hidden_states_d,
+                    dt_d,
+                    A_d,
+                    B_d,
+                    C_d,
+                    D_d,
+                    dt_bias,
+                    dt_softplus=True,
+                    out=preallocated_ssm_out_d,
+                    ctx=self._make_replayssm_decode_context(attn_metadata),
+                )
             else:
                 selective_state_update(
                     ssm_state,

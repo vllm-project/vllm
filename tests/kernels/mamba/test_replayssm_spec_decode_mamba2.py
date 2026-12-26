@@ -13,10 +13,16 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm.config.mamba import MambaConfig
+from vllm.model_executor.layers.mamba.ops.replayssm import (
+    ReplaySSMBatchMetadata,
+    ReplaySSMDecodeContext,
+    TrackerReplayState,
+)
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (  # noqa: E501
     replayssm_materialize,
-    selective_state_update_replayssm_spec,
 )
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import TritonSSUBackend
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -84,6 +90,8 @@ def test_replayssm_spec_decode_matches_recurrence(
     true_state = {s: state[s].float() for s in slots[:batch].tolist()}
     pad_x = torch.randn(NHEADS, HEADDIM, device=device).to(act_dtype)
 
+    backend = TritonSSUBackend(MambaConfig())
+    backend.initialize_replayssm(True)
     for _ in range(num_steps):
         seqlens = torch.randint(1, T + 1, (batch,)).tolist()
         cu_seqlens = torch.tensor(
@@ -99,22 +107,24 @@ def test_replayssm_spec_decode_matches_recurrence(
         C = torch.randn(total, NGROUPS, DSTATE, device=device).to(act_dtype)
         out = torch.zeros_like(x)
         prev_start, prev_committed = ring_start.clone(), num_committed.clone()
-        selective_state_update_replayssm_spec(
+        backend.replay_update(
             state,
-            x_cache,
-            B_cache,
-            dt_cache,
-            ring_start,
-            num_committed,
             x,
             dt[..., None].expand(-1, -1, HEADDIM),
             A[:, None, None].expand(-1, HEADDIM, DSTATE),
             B,
             C,
-            out,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=T,
-            state_batch_indices=slots,
+            out=out,
+            ctx=ReplaySSMDecodeContext(
+                ReplaySSMBatchMetadata(slots, cu_seqlens, T, max_window, None, None),
+                x_cache,
+                B_cache,
+                dt_cache,
+                TrackerReplayState(ring_start, num_committed),
+                is_planner_layer=False,
+                state_scale=None,
+                aux=None,
+            ),
             D=D[:, None].expand(-1, HEADDIM),
             dt_bias=dt_bias[:, None].expand(-1, HEADDIM),
             dt_softplus=True,
