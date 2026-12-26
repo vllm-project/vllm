@@ -4721,8 +4721,7 @@ def test_handoff_partial_tail_skips_a_zeroed_source():
 
 
 def test_store_completion_retries_a_stalled_drain():
-    """A completion can free tier room, so it wakes a drain that just
-    declined rather than letting the engine quiesce."""
+    """A transfer completion can free room for a previously declined drain."""
     scheduler = _make_dense_drain_scheduler()
     _finish_drain_request(scheduler, num_chunks=2)
     # A running request whose store job completes after the drain declines.
@@ -4744,7 +4743,6 @@ def test_store_completion_retries_a_stalled_drain():
     meta = scheduler.build_connector_meta(output)
     assert isinstance(meta, OffloadingConnectorMetadata)
     [job_id] = meta.store_jobs
-    # The declined drain alone would not keep the engine stepping.
     assert not scheduler._retry_drains
 
     scheduler.update_connector_output(
@@ -4754,7 +4752,7 @@ def test_store_completion_retries_a_stalled_drain():
             )
         )
     )
-    assert scheduler.has_pending_push_work()
+    assert scheduler._retry_drains
 
     _as_mock(scheduler.manager.prepare_store).side_effect = (
         lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
@@ -4906,6 +4904,23 @@ def test_drain_declined_with_no_pending_work_is_abandoned(async_scheduling):
     )
     config.scheduler_config.async_scheduling = async_scheduling
     scheduler = create_scheduler(config, num_blocks=16)
+    _check_drain_invalidation(scheduler, max_steps=2)
+
+
+@pytest.mark.cpu_test
+def test_drain_finishes_when_last_cascade_completes():
+    """A write-only cascade cannot free the request's three CPU chunks.
+    The declined fourth chunk needs a final pass without a worker completion.
+    """
+    scheduler, _ = _make_tiering_engine_scheduler(
+        [{"type": "example", "access_mode": "write"}],
+        num_blocks=16,
+        cpu_bytes_to_use=3 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+    )
+    _check_drain_invalidation(scheduler, max_steps=3)
+
+
+def _check_drain_invalidation(scheduler, max_steps: int):
     try:
         connector = scheduler.connector
         assert isinstance(connector, OffloadingConnector)
@@ -4917,10 +4932,14 @@ def test_drain_declined_with_no_pending_work_is_abandoned(async_scheduling):
         request.kv_hints = KvHintsEnvelope("0.1", "m", [action])
         scheduler.add_request(request)
 
-        for _ in range(2):
+        for step in range(max_steps):
+            if not scheduler.has_requests():
+                break
             output = scheduler.schedule()
             meta = output.kv_connector_metadata
             assert isinstance(meta, OffloadingConnectorMetadata)
+            if step == 0:  # Prefill
+                assert meta.store_jobs
             scheduler.update_from_output(
                 output,
                 create_model_runner_output(
@@ -4932,6 +4951,7 @@ def test_drain_declined_with_no_pending_work_is_abandoned(async_scheduling):
             )
 
         assert request.is_finished()
+        assert not scheduler.has_requests()
         ctx = ReqContext(req_id="lookup")
         assert all(
             manager.lookup([make_offload_key(h, 0)], ctx)[0] is LookupResult.MISS
@@ -5566,10 +5586,13 @@ def test_scheduler_keeps_event_context_until_pending_work_drains(request_runner)
 
     runner.new_request(token_ids=[10, 11, 12, 13, 14, 15, 16, 17])
     req_id = str(runner.req_id)
-    # The CPU store completes and removes the request while a secondary-tier
-    # store is still pending.
-    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1))
+    # Complete only the CPU store so the runner returns with the secondary
+    # store still pending.
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=False)
+    runner.offloading_spec.complete_transfers()
+    runner.run(decoded_tokens=[], complete_transfers=False, expected_stored=(0, 1))
     assert req_id not in runner.connector_scheduler._req_status
+    assert runner.connector_scheduler.has_pending_push_work()
 
     key0 = runner.manager.complete_store.call_args.args[0][0]
     # A cache reset drops the per-key snapshots, so only the request context

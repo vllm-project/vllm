@@ -427,8 +427,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._reset_fence_since = 0.0
         self._reset_store_fatal = False
         self._job_statuses: dict[int, TransferJobStatus] = {}
-        # Whether a transfer completed while a drain was pending, so one more
-        # idle step may advance it.
+        # Track completions during a pending drain so the store sink can
+        # report transfers_completed on the next pass.
         self._retry_drains = False
         # The finished requests a handler still offers each step, refreshed
         # after every store pass. Zeroing reads the previous step's set, since
@@ -465,9 +465,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             for handler_cls in handler_classes
         }
 
-    # Read by has_pending_push_work() and the store sinks. Declared on the
-    # class so an instance built without __init__ still reads False rather
-    # than raising.
+    # Store sinks also read this on instances built without __init__.
     _retry_drains = False
 
     # Holds the manager lock for the current schedule(), or None between steps.
@@ -2558,8 +2556,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             for handler in self._store_handlers.values()
             for req_id in handler.draining_req_ids()
         }
-        # An in-flight drain job keeps the engine stepping by itself. A
-        # completion wakes a drain below, since it can free tier room.
+        # Only count completions since the last drain pass.
         self._retry_drains = False
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
@@ -2617,10 +2614,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         A cache reset fence also keeps it stepping: the flush must reach the
         workers and their reports come back before on_reset_flushed().
 
-        A drain keeps it stepping when a transfer completed while it was
-        pending, since a completion can free room for it.
+        A drain needs a final pass even if the manager goes idle without
+        a worker completion. may_free_room excludes drains because a stalled
+        drain cannot free its own space and would otherwise wait forever.
         """
-        return self._retry_drains or self._has_pending_work()
+        return bool(self._draining_req_ids) or self._has_pending_work()
 
     def _has_pending_work(self) -> bool:
         return (

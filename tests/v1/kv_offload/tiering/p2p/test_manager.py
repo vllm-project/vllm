@@ -1554,6 +1554,7 @@ class TestHasPendingWork:
         try:
             connector_scheduler = object.__new__(OffloadingConnectorScheduler)
             connector_scheduler.manager = manager
+            connector_scheduler._draining_req_ids = set()
             connector_scheduler._job_statuses = {}
             connector_scheduler._reset_fence = {}
             connector_scheduler._manager_results = _ManagerResults(
@@ -1622,6 +1623,7 @@ class TestHasPendingWork:
             assert manager._tier_poll_thread is None
             connector_scheduler = object.__new__(OffloadingConnectorScheduler)
             connector_scheduler.manager = manager
+            connector_scheduler._draining_req_ids = set()
             connector_scheduler._job_statuses = {}
             connector_scheduler._reset_fence = {}
             connector_scheduler._manager_results = _ManagerResults(
