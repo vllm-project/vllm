@@ -155,6 +155,9 @@ async def test_long_audio_request(mary_had_lamb, whisper_client):
     out_usage = out["usage"]
     counts = out_text.count("Mary had a little lamb")
     assert counts == 10, counts
+    # Chunks are joined with a single space; Whisper chunk texts already
+    # start with one, so a doubled space here means the join added another.
+    assert "  " not in out_text
     assert out_usage["seconds"] == 161, out_usage["seconds"]
 
 
