@@ -96,6 +96,23 @@ def reduce_scatter_test_worker(
     t = tensor_model_parallel_reduce_scatter(t, 0)
     torch.testing.assert_close(t, expected)
 
+    # Equal axis lengths hide a wrong permutation from shape checks.
+    side = 2 * tp_size
+    cube = torch.arange(side**3, dtype=torch.float32, device=device).view(
+        side, side, side
+    )
+    local = cube * (index + 1)
+    reduced = cube * sum(range(1, tp_size + 1))
+    actual = tensor_model_parallel_reduce_scatter(local)
+    torch.testing.assert_close(actual, reduced.chunk(tp_size, dim=-1)[index])
+
+    if current_platform.is_cuda_alike() or current_platform.is_xpu():
+        from vllm.distributed import get_tp_group
+
+        sizes = [1] + [2] * (tp_size - 2) + [3]
+        actual = get_tp_group().reduce_scatterv(local, dim=2, sizes=sizes)
+        torch.testing.assert_close(actual, reduced.split(sizes, dim=2)[index])
+
 
 @ray.remote(num_gpus=1, max_calls=1)
 def reduce_scatter_batch_invariant_worker(
@@ -1015,7 +1032,12 @@ def send_recv_test_worker(
 @pytest.mark.parametrize("tp_size", [2])
 @pytest.mark.parametrize(
     "test_target",
-    [all_reduce_test_worker, all_gather_test_worker, broadcast_tensor_dict_test_worker],
+    [
+        all_reduce_test_worker,
+        reduce_scatter_test_worker,
+        all_gather_test_worker,
+        broadcast_tensor_dict_test_worker,
+    ],
 )
 def test_multi_process_tensor_parallel(
     monkeypatch: pytest.MonkeyPatch,
