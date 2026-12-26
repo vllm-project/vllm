@@ -31,6 +31,14 @@ To choose the kernel backend of quantized linear layers, for all of them with
 `--linear-backend` or per quantization type with `linear_backend_per_quant`,
 see [Kernel Backends](kernels.md#selecting-a-backend).
 
+### MI300X / MI325X MXFP4 with AITER
+
+On gfx942, MXFP4 layers run on the `emulation` backend by default.
+`--linear-backend aiter` runs dense MXFP4 weights with MXFP4 activations on
+`AiterGfx942Mxfp4LinearKernel` instead. It needs an AITER that has
+`gemm_a16w4_mxfp4`, and the weights stay 4-bit in memory. Weight shapes that
+kernel does not take still run on emulation.
+
 ### RDNA4 MXFP4 with FlyDSL
 
 The `flydsl` linear backend supports dense MXFP4 weights on ROCm
