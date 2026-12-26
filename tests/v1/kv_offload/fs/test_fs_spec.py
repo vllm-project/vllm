@@ -21,6 +21,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
 def _make_spec(root_dir, **extra_config) -> FSOffloadingSpec:
@@ -52,6 +53,28 @@ def test_access_mode_sets_direction(tmp_path, access_mode, can_read, can_write):
     assert spec.access_mode is OffloadAccessMode(access_mode or "readwrite")
     assert spec.access_mode.can_read is can_read
     assert spec.access_mode.can_write is can_write
+
+
+@pytest.mark.parametrize(
+    "parallel, whole_row",
+    [
+        ({}, True),
+        ({"world_size": 2, "replicated_layout": True}, True),
+        ({"world_size": 2}, False),
+    ],
+)
+def test_only_files_with_all_kv_are_padded_to_the_tier_row(
+    tmp_path, parallel, whole_row
+):
+    """The FS tier loads any file that is as long as its row."""
+    config = make_offloading_config(
+        worker_kv_bytes_per_block=40_000,
+        blocks_per_chunk=2,
+        extra_config={"root_dir": str(tmp_path)},
+        **parallel,
+    )
+    row = TieringOffloadingSpec(config).kv_bytes_per_chunk
+    assert FSOffloadingSpec(config).min_file_size == (row if whole_row else 0)
 
 
 def test_rejects_canonical_layout(tmp_path):

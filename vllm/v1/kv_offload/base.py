@@ -856,7 +856,6 @@ class DevicePointers:
 class DevicePointerGroupInfo(NamedTuple):
     group_idx: int
     group_size: int
-    n_data_refs: int
     skip: int
     n_chunks: int
     dev_ptr_offset: int

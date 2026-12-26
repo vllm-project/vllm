@@ -80,6 +80,9 @@ class FileMapper:
                     "format records it in the storage namespace."
                 )
             self.fields["kv_cache_layout"] = kv_cache_layout
+            # Raise when the position of a page in a file changes. Version 1 is the
+            # CPU row layout. Direct FS files without a version can have another.
+            self.fields["file_layout_version"] = 1
         self.base_path: str = self._compute_base_path(root_dir, self.fields)
 
     @classmethod

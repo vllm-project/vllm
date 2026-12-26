@@ -10,6 +10,7 @@ from abc import abstractmethod
 from collections.abc import Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import Any, ClassVar
 
 import torch
@@ -68,10 +69,27 @@ class FSOffloadingWorker(OffloadingWorker):
         """How this backend accesses the device KV cache."""
         return KVCacheAccess.IN_PROCESS
 
-    def __init__(self, file_mapper: FileMapper, blocks_per_file: int):
+    def __init__(
+        self,
+        file_mapper: FileMapper,
+        blocks_per_file: int,
+        min_file_size: int,
+        kv_caches: CanonicalKVCaches,
+    ):
         self._file_mapper = file_mapper
         self._blocks_per_file = blocks_per_file
+        self._min_file_size = min_file_size
+        self._kv_caches = kv_caches
         self._transfers: dict[int, _Transfer] = {}
+        # A file is laid out like this worker's slot in a CPU row
+        # (SharedOffloadRegion.create_next_worker_view): each tensor's padded
+        # pages, one tensor after another.
+        self._tensor_offsets = list(
+            accumulate(
+                (blocks_per_file * t.page_size_bytes for t in kv_caches.tensors),
+                initial=0,
+            )
+        )
 
     def _completions(self, job_ids: set[int]) -> Generator[IOCompletion]:
         for job_id in job_ids:
@@ -95,7 +113,8 @@ class FSOffloadingWorker(OffloadingWorker):
         """Submit a batch of per-file I/O operations.
 
         Args:
-            file_ops: list of (file_path, ops) pairs.
+            file_ops: list of (file_path, ops) pairs. A stored file must be
+                at least self._min_file_size bytes long.
             is_store: True for device->file, False for file->device.
             ready_event: device data is not valid until this event
                 completes. Honor it with ready_event.synchronize() on an
@@ -225,22 +244,21 @@ class FSOffloadingWorker(OffloadingWorker):
                 n_blks = min(capacity, g.group_size - dev_blk)
 
                 ops: list[FileOp] = []
-                ref_offset = 0
-                for d in range(g.n_data_refs):
+                for d, ref in enumerate(self._kv_caches.group_data_refs[g.group_idx]):
                     base = g.dev_ptr_offset + d * g.group_size + dev_blk
-                    blk_size = int(device_ptrs.sizes[base])
+                    tensor_offset = self._tensor_offsets[ref.tensor_idx]
+                    page_size = self._kv_caches.tensors[ref.tensor_idx].page_size_bytes
                     for b in range(n_blks):
                         idx = base + b
-                        file_offset = ref_offset + (file_blk_start + b) * blk_size
                         ops.append(
                             FileOp(
                                 device_ptr=int(device_ptrs.ptrs[idx]),
                                 size_bytes=int(device_ptrs.sizes[idx]),
-                                file_offset=file_offset,
+                                file_offset=tensor_offset
+                                + (file_blk_start + b) * page_size,
                             )
                         )
                         total_bytes += int(device_ptrs.sizes[idx])
-                    ref_offset += self._blocks_per_file * blk_size
 
                 file_path = self._file_mapper.get_file_name(key)
                 file_ops.append((file_path, ops))
@@ -265,11 +283,18 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
+        min_file_size: int,
+        kv_caches: CanonicalKVCaches,
         device: torch.device | None = None,
         max_io_threads: int = DEFAULT_MAX_THREADS,
         pool_initializer=None,
     ):
-        super().__init__(file_mapper=file_mapper, blocks_per_file=blocks_per_file)
+        super().__init__(
+            file_mapper=file_mapper,
+            blocks_per_file=blocks_per_file,
+            min_file_size=min_file_size,
+            kv_caches=kv_caches,
+        )
 
         def _init() -> None:
             if device is not None:
@@ -281,7 +306,8 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
 
     @abstractmethod
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
-        """Write device data to a file."""
+        """Write device data to a file of at least self._min_file_size bytes. Raise
+        on a short write: a load cannot notice it in a padded file."""
 
     @abstractmethod
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
@@ -364,6 +390,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
+        min_file_size: int,
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,
@@ -372,6 +399,8 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
+            min_file_size=min_file_size,
+            kv_caches=kv_caches,
             device=device,
             max_io_threads=max_io_threads,
         )
@@ -469,6 +498,8 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
         try:
             self._write(tmp_path, ops)
+            if os.path.getsize(tmp_path) < self._min_file_size:
+                os.truncate(tmp_path, self._min_file_size)
             try:
                 os.replace(tmp_path, file_path)
             except FileExistsError:
