@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import copy
+import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -112,9 +113,11 @@ async def test_iteration_workload_reaches_custom_stat_loggers(
 
     engine = AsyncLLM.from_engine_args(engine_args, stat_loggers=[RecordingStatLogger])
     try:
+        before = time.time()
         sampling_params = SamplingParams(max_tokens=8, ignore_eos=True)
         async for _ in engine.generate("Hello, my name is", sampling_params, "0"):
             pass
+        after = time.time()
 
         # The engine stops once it has started, resumes with the request in its
         # queue, and stops again when the request has finished.
@@ -130,6 +133,12 @@ async def test_iteration_workload_reaches_custom_stat_loggers(
         prefill, decode = records[:2]
         timed = engine.vllm_config.gpu_iteration_timing
         assert all((record.elapsed_ms is not None) == timed for record in records)
+        start_timestamps = [
+            record.start_ts for record in records if record.start_ts is not None
+        ]
+        assert len(start_timestamps) == len(records)
+        assert all(before <= ts <= after for ts in start_timestamps)
+        assert start_timestamps == sorted(start_timestamps)
         assert prefill.scheduled_workload == ScheduledWorkload()
         # The first decode attends to the prompt that the prefill computed.
         assert decode.scheduled_workload == ScheduledWorkload(

@@ -618,7 +618,9 @@ class EngineCore:
             raise err
 
     def _untimed_iteration_details(
-        self, scheduler_output: SchedulerOutput | None
+        self,
+        scheduler_output: SchedulerOutput | None,
+        start_ts: float | None = None,
     ) -> SchedulerIterationDetails | None:
         """Details of a finished iteration that the output worker does not time."""
         enable_details = (
@@ -646,6 +648,7 @@ class EngineCore:
                 num_generation_requests=0,
                 num_generation_tokens=0,
                 is_dummy=True,
+                start_ts=start_ts,
             )
         else:
             details = scheduler_output.iteration_details
@@ -659,6 +662,7 @@ class EngineCore:
                 num_encoder_inputs=details.num_encoder_inputs,
                 num_encoder_output_tokens=details.num_encoder_output_tokens,
                 scheduled_workload=details.scheduled_workload,
+                start_ts=details.start_ts,
             )
         self._iteration_index = iteration_index + 1
         return iteration_details
@@ -3002,8 +3006,11 @@ class DPEngineCoreProc(EngineCoreProc):
                 # Execute a dummy pass when no ready requests ran, unless the
                 # engine is sleeping.
                 elif not self.model_executor.is_sleeping:
+                    start_ts = time.time()
                     self.execute_dummy_batch()
-                    iteration_details = self._untimed_iteration_details(None)
+                    iteration_details = self._untimed_iteration_details(
+                        None, start_ts=start_ts
+                    )
                     if iteration_details is not None and not self.has_coordinator:
                         stats = self._make_iteration_details_stats(iteration_details)
                         self.output_queue.put_nowait(

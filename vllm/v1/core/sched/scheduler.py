@@ -1945,6 +1945,7 @@ class Scheduler(SchedulerInterface):
                 iteration_details.scheduled_workload = make_scheduled_workload(
                     scheduled_new_reqs, scheduled_running_reqs, num_scheduled_tokens
                 )
+                iteration_details.start_ts = time.time()
 
         # Mamba boundary states must be handed off with exact block ids;
         # they cannot be reconstructed from a connector's append-only block

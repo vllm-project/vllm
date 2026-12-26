@@ -211,6 +211,9 @@ class SchedulerIterationDetails:
     is_dummy: bool = False
     # Only with --enable-logging-iteration-details; None for dummy iterations.
     scheduled_workload: ScheduledWorkload | None = None
+    # Wall-clock Unix seconds when the iteration was scheduled (or started for
+    # dummy iterations).
+    start_ts: float | None = None
 
 
 KV_FETCH_WAITING_TO_START = "waiting_to_start"

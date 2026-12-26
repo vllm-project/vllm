@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import random
+import time
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -352,13 +353,16 @@ def test_iteration_workload_of_chunked_prefills():
     # Each step computes 3 tokens of the first request and 1 of the second, so
     # the prefill lengths are 1.5 and 0.5 tokens, then 4.5 and 1.5.
     for kv_tokens, variance in [(0, 0.25), (4, 2.25)]:
+        before = time.time()
         output = scheduler.schedule()
+        after = time.time()
         details = output.iteration_details
         assert details is not None
         assert (details.num_prefill_requests, details.num_prefill_tokens) == (2, 4)
         assert details.scheduled_workload == ScheduledWorkload(
             sum_prefill_kv_tokens=kv_tokens, var_prefill_length=variance
         )
+        assert details.start_ts is not None and before <= details.start_ts <= after
         scheduler.update_from_output(
             output,
             ModelRunnerOutput(
