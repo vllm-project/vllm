@@ -66,6 +66,7 @@ from vllm.model_executor.models.transformers.fusers.attention import (
     VLLM_ATTN_IMPL,
     VLLM_MM_ENCODER_ATTN_IMPL,
 )
+from vllm.model_executor.models.transformers.moe import MoEMixin
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -1058,6 +1059,27 @@ def test_attention_scale_rejects_unresolvable_expression():
 
     with pytest.raises(ValueError, match="Cannot resolve attention scaling expression"):
         fuser.scale(Attention())
+
+
+@pytest.mark.parametrize(("latent", "width"), [(32, 32), (None, 64)])
+def test_moe_experts_width(latent, width, monkeypatch, dist_init, default_vllm_config):
+    """A latent MoE's experts are narrower than the model."""
+    model = build_model(
+        "nemotron_h",
+        layers_block_type=["full_attention", "moe"],
+        moe_latent_size=latent,
+        architectures=["NemotronHForCausalLM"],
+    )
+    stub = MoEMixin.__new__(MoEMixin)
+    nn.Module.__init__(stub)
+    stub.model, stub.config, stub.text_config = model, model.config, model.config
+    stub.parallel_config, stub.quant_config = ParallelConfig(), None
+    stub.hf_to_vllm_mapper = WeightsMapper()
+    stub._decoder_layers = None
+    monkeypatch.setattr(Base, "replace_modules", lambda self: None)
+    stub.replace_modules()
+
+    assert stub.moe_layers[0].routed_experts.moe_config.hidden_dim_unpadded == width
 
 
 class _ImageOnlyMRoPEModel:
