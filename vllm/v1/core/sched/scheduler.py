@@ -18,6 +18,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
     ECConnectorMetadata,
     ECConnectorRole,
+    ECLookupResult,
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
@@ -2593,25 +2594,26 @@ class Scheduler(SchedulerInterface):
 
             # Earlier allocations may evict a runner hit. If the connector
             # still needs to fetch it, retry admission on the next step.
-            needs_readmission = (
+            defer = (
                 i in cached_inputs
                 and self.ec_connector is not None
                 and self.ec_connector.requires_encoder_cache_readmission(request, i)
             )
-            load_from_connector = (
-                not needs_readmission
-                and self.ec_connector is not None
-                and self.ec_connector.has_cache_item(item_identifier)
-            )
+            load_from_connector = False
+            if self.ec_connector is not None and not defer:
+                result = self.ec_connector.lookup_cache_item(item_identifier)
+                load_from_connector = result is ECLookupResult.HIT
+                defer = result is ECLookupResult.HIT_PENDING
+
             # External loads need cache space but consume no encoder compute.
-            if needs_readmission or not self.encoder_cache_manager.can_allocate(
+            if defer or not self.encoder_cache_manager.can_allocate(
                 request,
                 i,
                 num_encoder_embeds if load_from_connector else encoder_compute_budget,
                 num_embeds_to_schedule,
                 pending_evictions=pending_evictions,
             ):
-                # The encoder cache is full or the encoder budget is exhausted.
+                # The input is pending or there is insufficient cache or compute.
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.

@@ -22,6 +22,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
+    bypasses_encoder,
     get_encoder_output_width,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
@@ -43,11 +44,9 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
     SchedulerTransferTable,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
 from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     ensure_mooncake_available,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    TensorSpec,
 )
 from vllm.distributed.ec_transfer.ec_connector.utils import (
     PlaceholderMetadataResolver,
@@ -429,6 +428,7 @@ class ECMooncakeScheduler:
                 if (
                     feature.mm_position.offset + feature.mm_position.length
                     > num_computed_tokens
+                    and not bypasses_encoder(self._vllm_config, feature.modality)
                 ):
                     self._prepare_push_spec(request, index, media_index)
         if not self._is_consumer:
@@ -542,7 +542,9 @@ class ECMooncakeScheduler:
 
     def update_state_after_alloc(self, request: Any, index: int) -> None:
         self._local_cache.add(request.mm_features[index].identifier)
-        if self._is_producer and request.mm_features[index].modality != "prompt_embeds":
+        if self._is_producer and not bypasses_encoder(
+            self._vllm_config, request.mm_features[index].modality
+        ):
             self._prepare_push_spec(request, index)
             if (
                 self._cross_encoder_cache

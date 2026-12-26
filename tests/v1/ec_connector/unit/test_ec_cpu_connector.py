@@ -166,6 +166,50 @@ def test_ec_cpu_offloading() -> None:
         del llm
 
 
+@pytest.mark.parametrize(
+    "connector, video_limit", [("ECCPUConnector", 1), ("ECTieringConnector", 0)]
+)
+def test_embeds_of_unloaded_encoder_skip_ec_save(
+    vllm_runner, connector: str, video_limit: int
+) -> None:
+    """A modality limited to 0 items still takes embeddings, which have no
+    encoder output to save."""
+    with vllm_runner(
+        "Qwen/Qwen3-VL-2B-Instruct",
+        load_format="dummy",
+        hf_overrides={
+            "text_config": {"num_hidden_layers": 2},
+            "vision_config": {"depth": 1, "deepstack_visual_indexes": []},
+        },
+        max_model_len=1024,
+        enforce_eager=True,
+        disable_log_stats=False,
+        limit_mm_per_prompt={"image": 0, "video": video_limit},
+        ec_transfer_config=ECTransferConfig(
+            ec_connector=connector,
+            ec_role="ec_both",
+            ec_connector_extra_config={"ec_cpu_bytes": EC_CPU_BYTES},
+        ),
+    ) as runner:
+        llm = runner.llm
+        vision_config = llm.model_config.hf_config.vision_config
+        image = {
+            "image_embeds": torch.zeros(4, vision_config.out_hidden_size),
+            "image_grid_thw": torch.tensor([[1, 4, 4]]),
+        }
+        [result] = llm.generate(
+            {
+                "prompt": "<|vision_start|><|image_pad|><|vision_end|>",
+                "multi_modal_data": {"image": image},
+            },
+            SamplingParams(temperature=0, max_tokens=4, ignore_eos=True),
+            use_tqdm=False,
+        )
+        assert len(result.outputs[0].token_ids) == 4
+        saved = [m for m in llm.get_metrics() if m.name == "vllm:ec_cpu_save_bytes"]
+        assert sum(m.value for m in saved) == 0
+
+
 @pytest.mark.parametrize("connector", ["ECCPUConnector", "ECTieringConnector"])
 def test_mixed_prompt_embeds_skip_ec_save(vllm_runner, connector: str) -> None:
     """Only the image is saved, both on first use and on a GPU cache hit."""
