@@ -7345,3 +7345,17 @@ def test_shared_mla_keys_isolate_incompatible_layouts(
         if base.token_dbs[g].store_layout.key_for(0, h)
         != other.token_dbs[g].store_layout.key_for(0, h)
     } == changed_groups
+
+
+def test_non_mla_dcp_keys_isolate_interleave_sizes(mla_store_worker_factory):
+    h = BlockHash(b"h" * 32)
+    workers = [
+        mla_store_worker_factory(4, 1, 2, 0, mla=False, interleave=interleave)
+        for interleave in (1, 8, 128)
+    ]
+    keys = [w.token_dbs[0].store_layout.key_for(0, h) for w in workers]
+    assert len(set(keys)) == 3
+    assert "@dcp_interleave:" not in keys[0]
+    assert "@dcp_interleave:8@" in keys[1]
+    assert "@dcp_interleave:128@" in keys[2]
+    assert all("@dcp_interleave:128@" in p for p in workers[2]._lookup_key_prefixes[0])
