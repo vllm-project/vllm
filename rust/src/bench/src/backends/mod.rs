@@ -30,6 +30,7 @@ pub struct CompletionChunk {
 #[derive(Deserialize)]
 pub struct CompletionChoice {
     pub text: Option<String>,
+    pub finish_reason: Option<String>,
 }
 
 /// Chat API streaming chunk (minimal fields).
@@ -68,11 +69,14 @@ impl StreamError {
 pub fn finish_stream(
     output: &mut RequestFuncOutput,
     stream_error: Option<String>,
+    server_aborted: bool,
     first_token_received: bool,
     saw_done: bool,
 ) {
     if let Some(error) = stream_error {
         output.error = error;
+    } else if server_aborted {
+        output.error = "Server aborted the request.".to_string();
     } else if !first_token_received {
         output.error = NO_VALID_CHUNK_ERROR.to_string();
     } else if !saw_done {
@@ -87,6 +91,7 @@ pub fn finish_stream(
 #[derive(Deserialize)]
 pub struct ChatChoice {
     pub delta: Option<ChatDelta>,
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]

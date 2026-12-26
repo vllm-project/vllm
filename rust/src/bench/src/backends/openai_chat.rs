@@ -89,6 +89,7 @@ where
     let mut generated_text = String::new();
     let mut first_token_received = false;
     let mut saw_done = false;
+    let mut server_aborted = false;
     let mut error = None;
 
     while let Some(chunk_result) = stream.next().await {
@@ -129,6 +130,15 @@ where
 
             update_server_metrics(output, data.metrics.as_ref());
 
+            if data.choices.iter().any(|c| {
+                matches!(
+                    c.finish_reason.as_deref(),
+                    Some("abort" | "server_interrupted")
+                )
+            }) {
+                server_aborted = true;
+            }
+
             // The opening role chunk and empty deltas carry no
             // token, so they set neither TTFT nor an ITL sample.
             if let Some(delta) = data
@@ -160,7 +170,13 @@ where
     }
 
     output.generated_text = generated_text;
-    finish_stream(output, error, first_token_received, saw_done);
+    finish_stream(
+        output,
+        error,
+        server_aborted,
+        first_token_received,
+        saw_done,
+    );
     output.latency = most_recent_timestamp.duration_since(st).as_secs_f64();
 }
 
