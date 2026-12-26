@@ -97,6 +97,7 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
             comm is not None
             and input_embeds is None
             and not self.has_separate_mask_embedding
+            and self.input_embedding_scale == 1.0
             and 1 <= rows <= min(EMBED_ROWS, ROWS_CAP)
             and first_norm.weight.dtype == torch.bfloat16
         ):

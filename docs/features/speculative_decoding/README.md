@@ -87,6 +87,11 @@ Draft sampling defaults to `greedy`; set `draft_sample_method` to
 Set `enable_adaptive_verification` to `true` in the speculative config to
 enable [adaptive verification](adaptive_verification.md).
 
+These drafts use the target's embedding table unscaled. A draft that was
+trained on scaled rows, as Gemma targets use them (`sqrt(hidden_size)`), sets
+the factor as `input_embedding_scale` in its `config.json`, either in
+`dflash_config` or at the top level. The default is `1.0`.
+
 ## Custom Speculators (Experimental)
 
 You can plug in your own speculator by registering it as a speculative method
