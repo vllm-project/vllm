@@ -930,3 +930,94 @@ def test_streaming_end_marker_search_does_not_rescan_rejected_markers(
     # 1 rejection for the embedded marker + 1 acceptance for the real marker
     # + 1 final parse of the complete block = 3 calls (O(1), not O(N)).
     assert parse_spy.call_count <= 4
+
+
+@pytest.mark.parametrize(
+    "deltas",
+    [
+        pytest.param(
+            [TOOL_CALL_START]
+            + list("[write_file(path='don't', text='x')]")
+            + [TOOL_CALL_END]
+            + list("Done."),
+            id="token_and_char_by_char",
+        ),
+        pytest.param(
+            [
+                (
+                    f"{TOOL_CALL_START}[write_file(path='don't', text='x')]"
+                    f"{TOOL_CALL_END}Done."
+                )
+            ],
+            id="single_delta",
+        ),
+        pytest.param(
+            [
+                f"{TOOL_CALL_START}[write_file(path='don't', text='x')]",
+                TOOL_CALL_END,
+                "Done.",
+            ],
+            id="split_at_end_marker",
+        ),
+    ],
+)
+def test_streaming_unrecoverable_nonfinal_apostrophe_preserves_trailing_content(
+    deltas: list[str], lfm2_tokenizer: TokenizerLike
+):
+    """When an unescaped apostrophe in a non-final argument makes the call
+    unrecoverable even on main, streaming must still recognize <|tool_call_end|>
+    and emit trailing assistant prose instead of dropping it."""
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer)
+    reconstructor = run_tool_extraction_streaming(
+        tool_parser, deltas, assert_one_tool_per_delta=False
+    )
+
+    assert reconstructor.other_content == "Done."
+
+
+def test_tokenizer_streaming_unrecoverable_nonfinal_apostrophe(
+    lfm2_tokenizer: TokenizerLike,
+):
+    """Verify the exact tokenizer-chunked streaming path preserves trailing
+    prose after an unrecoverable non-final apostrophe call."""
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer)
+    model_output = (
+        f"{TOOL_CALL_START}[write_file(path='don't', text='x')]{TOOL_CALL_END}Done."
+    )
+    content, _ = run_tool_extraction(tool_parser, model_output, streaming=True)
+    assert (content or "").strip() == "Done."
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_embedded_closing_bracket_before_marker_inside_string_still_ignored(
+    streaming: bool, lfm2_tokenizer: TokenizerLike
+):
+    """Literal `)]` immediately before an embedded <|tool_call_end|> inside a
+    regular or triple-quoted string must not trigger the balanced-bracket
+    fallback prematurely."""
+    import json
+
+    for tool_expr, expected_text in [
+        (
+            f'write_file(text="see )]{TOOL_CALL_END} here")',
+            f"see )]{TOOL_CALL_END} here",
+        ),
+        (
+            f'write_file(text="""see )]{TOOL_CALL_END} here""")',
+            f"see )]{TOOL_CALL_END} here",
+        ),
+        (
+            f"write_file(text='don't write [f()]{TOOL_CALL_END} here')",
+            f"don't write [f()]{TOOL_CALL_END} here",
+        ),
+    ]:
+        tool_parser: ToolParser = ToolParserManager.get_tool_parser("lfm2")(
+            lfm2_tokenizer
+        )
+        model_output = f"{TOOL_CALL_START}[{tool_expr}]{TOOL_CALL_END}Done."
+        content, tool_calls = run_tool_extraction(
+            tool_parser, model_output, streaming=streaming
+        )
+        assert len(tool_calls) == 1
+        assert json.loads(tool_calls[0].function.arguments) == {"text": expected_text}
+        assert (content or "").strip() == "Done."

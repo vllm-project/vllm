@@ -168,6 +168,19 @@ class Lfm2ToolParser(ToolParser):
             i += 1
         return quote
 
+    @staticmethod
+    def _has_balanced_brackets(text: str) -> bool:
+        """Whether `([{` and `)]}` balance to depth 0 ignoring quotes."""
+        depth = 0
+        for ch in text:
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+                if depth < 0:
+                    return False
+        return depth == 0
+
     @classmethod
     def _parse_tool_call_module(
         cls, tool_text: str, *, allow_empty: bool = False
@@ -211,9 +224,10 @@ class Lfm2ToolParser(ToolParser):
             "'''",
             '"""',
         )
+        allow_nested_quote = not has_open_triple and TOOL_CALL_START not in stripped
         escaped = escape_ctrl_chars_in_strings(normalize_leading_zero_ints(stripped))
         candidates: list[tuple[str, bool]] = [(escaped, False)]
-        if not has_open_triple:
+        if allow_nested_quote:
             requoted, requote_changed = escape_nested_quotes_in_strings(escaped)
             if requote_changed:
                 # Requoting can move raw control chars (newlines beyond
@@ -223,7 +237,7 @@ class Lfm2ToolParser(ToolParser):
             renamed, kw_renamed = rename_reserved_kwargs(text_cand)
             if kw_renamed:
                 candidates.append((renamed, True))
-                if not has_open_triple:
+                if allow_nested_quote:
                     requoted_after, requote_after_changed = (
                         escape_nested_quotes_in_strings(renamed)
                     )
@@ -252,9 +266,22 @@ class Lfm2ToolParser(ToolParser):
         pos = text.find(TOOL_CALL_END, scan_pos)
         while pos != -1:
             candidate = text[start:pos]
-            if cls._parse_tool_call_module(candidate, allow_empty=True) is not None or (
-                cls._scan_quote_state(text, start, pos) is None
-                and not contains_broken_string_literal(candidate)
+            if cls._parse_tool_call_module(candidate, allow_empty=True) is not None:
+                return pos
+            quote_state = cls._scan_quote_state(text, start, pos)
+            if quote_state is None and not contains_broken_string_literal(candidate):
+                return pos
+            # An unrecoverable broken-quote call (e.g. an unescaped apostrophe
+            # in a non-final argument) cannot parse, but once its outer
+            # brackets balance and close with `]` before <|tool_call_end|>
+            # (with no open triple-quoted string), accept this marker so
+            # streaming still emits trailing prose instead of hanging.
+            stripped = candidate.strip()
+            if (
+                quote_state not in ("'''", '"""')
+                and contains_broken_string_literal(candidate)
+                and stripped.endswith("]")
+                and cls._has_balanced_brackets(stripped)
             ):
                 return pos
             pos = text.find(TOOL_CALL_END, pos + len(TOOL_CALL_END))
