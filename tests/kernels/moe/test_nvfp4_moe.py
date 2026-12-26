@@ -4,7 +4,11 @@ import pytest
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from tests.kernels.moe.utils import make_dummy_moe_config, make_test_weights
+from tests.kernels.moe.utils import (
+    make_dummy_moe_config,
+    make_test_quant_config,
+    make_test_weights,
+)
 from tests.kernels.quantization.nvfp4_utils import (
     FLOAT4_E2M1_MAX,
     FLOAT8_E4M3_MAX,
@@ -158,6 +162,45 @@ def test_cutlass_fp4_moe_no_graph(
         torch_output = torch_moe(a_in_dtype, w1_d, w2_d, score, topk)
 
         torch.testing.assert_close(torch_output, cutlass_output, atol=1e-1, rtol=1e-1)
+
+
+@pytest.mark.parametrize("m", [2, 64])
+@torch.inference_mode()
+def test_cutlass_nvfp4_input_router_weight_once(m: int, workspace_init):
+    """Input routing must match manually weighting each token once before FP4."""
+    set_random_seed(7)
+    e, n, k = 2, 256, 256
+    dtype = torch.bfloat16
+    with set_current_vllm_config(VllmConfig()):
+        w1, w2, quant_config = make_test_quant_config(e, n, k, dtype, "nvfp4")
+        moe_config = make_dummy_moe_config(
+            num_experts=e, experts_per_token=1, hidden_dim=k, intermediate_size=n
+        )
+        kernel = mk.FusedMoEKernel(
+            make_moe_prepare_and_finalize_no_dp_ep(use_monolithic=False),
+            CutlassExpertsFp4(moe_config=moe_config, quant_config=quant_config),
+        )
+        x = torch.randn((m, k), device="cuda", dtype=dtype)
+        ids = torch.arange(m, device=x.device, dtype=torch.int32).remainder(e)[:, None]
+        weights = 0.5 + 0.25 * ids.float()
+
+        def run(inputs: torch.Tensor, route: torch.Tensor, on_input: bool):
+            return kernel.apply(
+                hidden_states=inputs,
+                w1=w1,
+                w2=w2,
+                topk_ids=ids,
+                topk_weights=route,
+                activation=MoEActivation.SILU,
+                global_num_experts=e,
+                expert_map=None,
+                apply_router_weight_on_input=on_input,
+            )
+
+        expected = run(x * weights.to(dtype), torch.ones_like(weights), False)
+        actual = run(x, weights, True)
+        assert isinstance(expected, torch.Tensor) and expected.abs().max() > 0
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 # step3.5-flash uses swiglustep activation (clipped SwiGLU with limit=7.0)
