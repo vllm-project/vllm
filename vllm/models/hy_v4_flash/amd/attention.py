@@ -73,10 +73,12 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.topk_snapshot = None
         self.gated_mla = config.gated_mla
         self.learnable_sink = config.learnable_sink
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
-        if not on_gfx950():
-            raise NotImplementedError("Flash sparse MLA on ROCm requires gfx950")
+        if not (on_gfx942() or on_gfx950()):
+            raise NotImplementedError(
+                "Flash sparse MLA on ROCm requires gfx942 or gfx950"
+            )
         # Per-tensor fp8 KV is not validated for Flash on ROCm.
         cache_dtype = vllm_config.cache_config.cache_dtype
         if cache_dtype not in ("auto", "bfloat16", "fp8_ds_mla"):
