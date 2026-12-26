@@ -204,7 +204,15 @@ def hf_renderer_config(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "renderer_mode",
-    ["hf", "deepseek_v32", "deepseek_v4", "deepseek_v41", "kimi_k3", "inkling"],
+    [
+        "hf",
+        "harmony",
+        "deepseek_v32",
+        "deepseek_v4",
+        "deepseek_v41",
+        "kimi_k3",
+        "inkling",
+    ],
 )
 @pytest.mark.parametrize(
     ("truncation_side", "limit", "expected"),
