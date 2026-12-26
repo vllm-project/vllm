@@ -1182,6 +1182,15 @@ class KVCacheConfig:
         )
 
     @property
+    def has_gdn_layers(self) -> bool:
+        return any(
+            isinstance(spec, MambaSpec)
+            and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+            for group in self.kv_cache_groups
+            for spec in group.kv_cache_specs.values()
+        )
+
+    @property
     def has_mixed_precision_kv_cache(self) -> bool:
         """Whether device attention caches use more than one precision."""
         kv_cache_precisions: set[tuple[torch.dtype, KVQuantMode]] = set()

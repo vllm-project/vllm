@@ -42,6 +42,7 @@ class MambaBase(AttentionLayerBase):
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
     replayssm_buffer_len: int | None = None
+    request_replay_buffers: tuple[torch.Tensor, ...] | None = None
     requires_grid_checkpoint_alignment: bool = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
@@ -54,25 +55,30 @@ class MambaBase(AttentionLayerBase):
         )
         self.kv_cache = spec.split_states(kv_cache)
 
-    # ReplaySSM keeps each slot's ring trackers (ring_start, num_committed) in
-    # the last page state, after the conv and SSM states and the three rings. These
-    # are page-strided views, and every layer's page holds its own copy.
+    @property
+    def replayssm_buffers(self) -> tuple[torch.Tensor, ...]:
+        """Three rings and (ring_start, num_committed), in the same slot space."""
+        if self.mamba_type == MambaAttentionBackendEnum.GDN_ATTN:
+            assert self.request_replay_buffers is not None
+            return self.request_replay_buffers
+        return self.kv_cache[-4:]
+
     @property
     def _replayssm_ring_start(self) -> torch.Tensor:
-        return self.kv_cache[-1][:, 0]
+        return self.replayssm_buffers[-1][:, 0]
 
     @property
     def _replayssm_prev_num_accepted(self) -> torch.Tensor:
-        return self.kv_cache[-1][:, 1]
+        return self.replayssm_buffers[-1][:, 1]
 
     # Layers that support ReplaySSM trackers implement the two hooks below;
     # the runner's tracker code stays independent of the layer type.
     def make_replayssm_materializer(
         self, layers: Sequence[Self], plan: ReplaySSMPlan
-    ) -> Callable[[int], None]:
+    ) -> Callable[[int, torch.Tensor | None], None]:
         """Check `layers` (this layer first, all with its state geometry) and
         return the launch that publishes their canonical prefix states as
-        `plan` says. The launch takes the number of requests."""
+        `plan` says. The launch takes the request count and slot mapping."""
         raise NotImplementedError(
             f"{type(self).__name__} does not support ReplaySSM trackers"
         )

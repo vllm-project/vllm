@@ -9,6 +9,11 @@ import torch
 
 import vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp as mtp_ops  # noqa: E501
 import vllm.third_party.flash_linear_attention.ops.fused_recurrent_replayssm as replayssm_ops  # noqa: E501
+from vllm.model_executor.layers.mamba.checkpoint import (
+    MambaPrefillCheckpointExporter,
+    MambaPrefillCheckpointMetadata,
+    store_cache_checkpoints_kernel,
+)
 from vllm.model_executor.layers.mamba.ops import gdn_replayssm
 from vllm.model_executor.warmup.qwen_triton_warmup import (
     _FLA_POST_CONV_WARMUP_LENGTHS,
@@ -63,9 +68,38 @@ def test_qwen_gdn_prefill_warmup_kernels_compile_on_gpu() -> None:
     )
     _warm_causal_conv1d_fwd_kernel(device, config)
     _warm_fused_post_conv_kernel(device, config)
-    _warm_state_gather_scatter_kernels(device, config)
+    _warm_state_gather_scatter_kernels(device, config, config.conv_dtype)
     assert _FLA_POST_CONV_WARMUP_LENGTHS == (1, 2, 16)
     torch.accelerator.synchronize(device)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA is required")
+@pytest.mark.parametrize("flashinfer", [False, True])
+def test_gdn_checkpoint_export_reuses_warmup_kernel(flashinfer: bool) -> None:
+    exporter = MambaPrefillCheckpointExporter(state_len=3)
+    config = replace(
+        _cuda_gdn_config(), checkpoint_exporter=exporter, flashinfer_prefill=flashinfer
+    )
+    device = config.conv_state.device
+    config.conv_state.zero_()
+    _warm_state_gather_scatter_kernels(device, config, torch.bfloat16)
+    caches = store_cache_checkpoints_kernel.device_caches
+    compiled = sum(len(cache[0]) for cache in caches.values())
+    state = torch.zeros(2, config.hv, config.v, config.k, device=device)
+    offsets = torch.tensor([3], dtype=torch.int32, device=device)
+    exporter.export(
+        MambaPrefillCheckpointMetadata(offsets, torch.ones_like(offsets)),
+        raw_qkv=torch.ones(3, config.conv_dim, dtype=torch.bfloat16, device=device),
+        conv_state=config.conv_state,
+        cu_seqlens=torch.tensor([0, 3], dtype=torch.int32, device=device),
+        recurrent_checkpoint=torch.ones_like(state[:1]),
+        recurrent_state=state,
+        recurrent_rows=torch.zeros(1, dtype=torch.int64, device=device)
+        if flashinfer
+        else None,
+    )
+    assert state[1].eq(1).all() and config.conv_state[1].eq(1).all()
+    assert sum(len(cache[0]) for cache in caches.values()) == compiled
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only Triton kernel")
@@ -108,8 +142,14 @@ def test_qwen_gdn_fused_mtp_warmup_covers_reachable_tile_sizes(
 
 
 def _num_compiled_replayssm_kernels() -> int:
-    kernel = replayssm_ops.fused_recurrent_gated_delta_rule_replayssm_kernel
-    return sum(len(cache[0]) for cache in kernel.device_caches.values())
+    return sum(
+        len(cache[0])
+        for kernel in (
+            replayssm_ops.fused_recurrent_gated_delta_rule_replayssm_kernel,
+            gdn_replayssm.reset_gdn_replay_cursors,
+        )
+        for cache in kernel.device_caches.values()
+    )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA is required")
@@ -144,6 +184,15 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
     _warm_replayssm_decode_kernel(device, config, torch.bfloat16, max_num_reqs)
     num_compiled = _num_compiled_replayssm_kernels()
 
+    # Mixed batches slice off the leading decode rows before resetting cursors.
+    cursors = torch.ones(3, 6, dtype=torch.int32, device=device)[:, 2]
+    pages = torch.ones(3, 4, dtype=torch.int32, device=device)[:, 0]
+    slots = torch.arange(3, device=device)
+    gdn_replayssm.reset_gdn_replay_cursors[(2,)](
+        cursors, pages[1:], slots[1:], pages.stride(0), cursors.stride(0)
+    )
+    assert cursors.tolist() == [1, 0, 0]
+
     for num_reqs in (1, 2, 6, 7, 64, 96, 97, max_num_reqs):
         qkvz = torch.zeros(
             num_reqs, config.conv_dim + hv * v, dtype=torch.bfloat16, device=device
@@ -171,6 +220,7 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
                     num_reqs, 1, hv, v, dtype=torch.bfloat16, device=device
                 ),
                 ssm_state_indices=indices,
+                ring_indices=torch.arange(num_reqs, device=device),
                 write_pos=torch.zeros(num_reqs, dtype=torch.int32, device=device),
                 is_flush=torch.zeros(num_reqs, dtype=torch.int8, device=device),
                 use_qk_l2norm_in_kernel=True,
@@ -270,6 +320,7 @@ def test_qwen_gdn_replayssm_verify_warmup_covers_every_variant(
                 ),
                 torch.empty(num_tokens, hv, v, dtype=torch.bfloat16, device=device),
                 max_query_len=tokens_per_req,
+                ring_indices=torch.arange(num_reqs, device=device),
                 logical_window=window,
                 scale=k**-0.5,
             )

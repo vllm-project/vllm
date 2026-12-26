@@ -329,6 +329,226 @@ def test_add_request_seeds_state_idx_in_mamba_blocks() -> None:
     assert state._mamba_state_idx_gpu[1] == 121
 
 
+def _gdn_request_layers(num_spec, device, prefix_caching=False):
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+    from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
+    from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
+
+    config = create_vllm_config("Qwen/Qwen3.5-0.8B", max_num_seqs=2)
+    config.cache_config.enable_prefix_caching = prefix_caching
+    config.cache_config.mamba_block_size = 64
+    config.mamba_config.backend = MambaBackendEnum.TRITON
+    hf = config.model_config.hf_text_config
+    hf.rope_parameters = {}
+    if num_spec:
+        config.speculative_config = SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=num_spec,
+            target_model_config=config.model_config,
+            target_parallel_config=config.parallel_config,
+        )
+    config.cache_config.use_replayssm = True
+    with set_current_vllm_config(config):
+        layer, other, peer = [
+            QwenGatedDeltaNetAttention(hf, config, f"layers.{i}.linear_attn")
+            for i in range(3)
+        ]
+        state = MambaHybridModelState(config, layer, None, device)
+    spec = layer.get_kv_cache_spec(config)
+    assert spec.shapes == Qwen3_5ForCausalLM.get_mamba_state_shape_from_config(config)
+    assert spec.dtypes == Qwen3_5ForCausalLM.get_mamba_state_dtype_from_config(config)
+    assert len(spec.shapes) == len(spec.dtypes) == 2
+    assert tuple(spec.components) == ("conv", "temporal")
+    layer_config = layer.get_kv_cache_config(config)
+    assert layer_config.manager_config.params.num_speculative_blocks == 0
+    layers = config.compilation_config.static_forward_context
+    cache = KVCacheConfig(
+        num_blocks=5,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({m.prefix: layer_config for m in group})
+            for group in ([peer, layer], [other])
+        ],
+    )
+    assign_replayssm_decode_planners(cache, layers, state._request_replay_trackers)
+    return config, cache, state, (layer, other, peer)
+
+
+@pytest.mark.parametrize("num_spec", [0, 3, 7])
+def test_gdn_request_replay_layout_and_slot_reuse(dist_init, num_spec):
+    from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
+    from vllm.v1.core.sched.output import NewRequestData
+
+    config, cache, state, (layer, other, peer) = _gdn_request_layers(num_spec, DEVICE)
+    spec = layer.get_kv_cache_spec(config)
+    layers = config.compilation_config.static_forward_context
+    buffers = layer.request_replay_buffers
+    assert buffers is not None
+    trackers = buffers[-1]
+    other_trackers = other.replayssm_buffers[-1]
+    assert peer.replayssm_buffers[-1] is trackers
+    assert other_trackers.data_ptr() != trackers.data_ptr()
+    for own, peer_ring in zip(buffers[:3], peer.replayssm_buffers[:3], strict=True):
+        assert own.data_ptr() != peer_ring.data_ptr()
+    hv, v, k = spec.shapes[1]
+    length = 16 + num_spec + 1 if num_spec else 16
+    assert tuple(t.shape for t in buffers) == (
+        (2, hv, length, v),
+        (2, layer.num_k_heads, length, k),
+        (2, hv, length),
+        (2, 2),
+    )
+    assert tuple(t.dtype for t in buffers) == (
+        spec.dtypes[1],
+        spec.dtypes[1],
+        torch.float32,
+        torch.int32,
+    )
+    for pages in (3, 5):
+        for mixer in (layer, other, peer):
+            mixer.bind_kv_cache(
+                torch.empty(pages, 1, 1, spec.page_size_bytes, dtype=torch.int8)
+            )
+        assert len(layer.kv_cache) == 2 and layer.replayssm_buffers is buffers
+
+    if num_spec:
+        table = torch.tensor([[4], [3]], dtype=torch.int32)
+        funcs = {layer.mamba_type: Qwen3_5ForCausalLM.get_mamba_state_copy_func()}
+        copy = MambaSpecDecodeGPUContext.create(2, cache, funcs, layers, DEVICE)
+        copy.initialize_from_forward_context(
+            cache, layers, funcs, [table, table.flip(0)]
+        )
+        assert copy.num_states == 6
+        ctx = copy.replayssm
+        assert ctx is not None
+        assert ctx.request_slots and ctx.ring_buffer_len == length
+        assert ctx.tracker_ptrs.tolist() == [
+            trackers.data_ptr(),
+            other_trackers.data_ptr(),
+        ]
+        assert ctx.tracker_slot_strides.tolist() == [trackers.stride(0)] * 2
+
+    idx = 1
+    trackers.fill_(7)
+    other_trackers.fill_(8)
+    for name in ("old", "new", "old"):
+        data = NewRequestData(name, [1], [], None, None, ([1],), 0, None, [1])
+        state.add_request(idx, data)
+        assert trackers.tolist() == [[7, 7], [0, 0]]
+        assert other_trackers.tolist() == [[8, 8], [0, 0]]
+        assert state.num_accepted_tokens_gpu[idx].item() == 1
+        trackers[idx].fill_(9)
+        other_trackers[idx].fill_(9)
+        state.num_accepted_tokens_gpu[idx].fill_(4)
+        state.remove_request(name)
+
+    data.num_computed_tokens = 1
+    with pytest.raises(ValueError, match="local prefix"):
+        state.add_request(idx, data)
+    assert trackers[idx].tolist() == [9, 9]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize(
+    "before,accepted,previous,expected,rows",
+    [
+        (126, 1, [17, 6], [17, 7], -1),
+        (126, 2, [17, 6], [17, 8], 8),
+        (126, 3, [17, 6], [17, 9], 8),
+        (126, 4, [17, 6], [17, 10], 8),
+        # Verify flushed the previous window, leaving one new row up to S128.
+        (127, 3, [8, 15], [3, 3], 1),
+    ],
+)
+def test_gdn_request_slots_mtp_prefix_snapshot(
+    dist_init, before, accepted, previous, expected, rows
+):
+    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+    from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
+
+    config, cache, _, (layer, other, peer) = _gdn_request_layers(3, GPU_DEVICE, True)
+    spec = layer.get_kv_cache_spec(config)
+
+    def ints(values):
+        return torch.tensor(values, dtype=torch.int32, device=GPU_DEVICE)
+
+    def conv_rows(mixer):
+        conv = mixer.kv_cache[0]
+        return conv.transpose(1, 2) if is_conv_state_dim_first() else conv
+
+    # Batch row 0 uses request 1 and a separate page for S128. Row 1
+    # publishes in place. Two layers share a tracker in the first group.
+    groups = [([peer, layer], 1, 3, 2), ([other], 4, 2, 3)]
+    tables = []
+    for mixers, dst, live, in_place in groups:
+        tables.append(ints([[0, dst, live], [0, in_place, 0]]))
+        for mixer in mixers:
+            mixer.bind_kv_cache(
+                torch.zeros(
+                    5, 1, 1, spec.page_size_bytes, dtype=torch.int8, device=GPU_DEVICE
+                )
+            )
+            mixer.kv_cache[1][dst].fill_(before - previous[1])
+            d, k, g, trackers = mixer.replayssm_buffers
+            trackers.copy_(ints([[3, 2], previous]))
+            d[0].fill_(2)
+            # Six committed rows and four candidates wrap from slot 17 to 6.
+            d[1].fill_(float("nan"))
+            d[1, :, 17:].fill_(1)
+            d[1, :, :7].fill_(1)
+            k.fill_(1)
+            g.zero_()
+
+    layers = config.compilation_config.static_forward_context
+    funcs = {layer.mamba_type: Qwen3_5ForCausalLM.get_mamba_state_copy_func()}
+    ctx = MambaSpecDecodeGPUContext.create(2, cache, funcs, layers, GPU_DEVICE)
+    # The context keeps raw pointers to the persistent per-request tables.
+    slot_tables = [table.flip(0) for table in tables]
+    ctx.initialize_from_forward_context(cache, layers, funcs, slot_tables, tables)
+    replay = ctx.replayssm
+    assert replay is not None
+    mapping, src, cols = ints([1, 0]), ints([1, 1]), ints([1, 2])
+    ctx.run_fused_precopy(2, cols, src, ints([0, 0]), mapping)
+    replay.reset_new_slots(idx_mapping=mapping, src_cols=src, dst_cols=cols, num_reqs=2)
+
+    # Model the verify output. Each convolution window identifies its position.
+    for mixers, _, live, in_place in groups:
+        for mixer in mixers:
+            if rows == 1:
+                mixer.kv_cache[1][live].fill_(before)
+            conv = conv_rows(mixer)
+            for i in range(4):
+                conv[live, i].fill_(before + i + 1)
+            conv[in_place, 1].fill_(128)
+
+    computed = ints([128, before + accepted])
+    ctx.run_fused_postprocess_align(2, ints([2, accepted]), cols, computed, mapping)
+    replay.postprocess(
+        idx_mapping=mapping,
+        query_metadata=ints([0, 4, 6]),
+        query_metadata_is_cumulative=True,
+        num_computed_tokens=computed,
+        num_computed_is_post_step=True,
+        num_accepted_tokens=ctx.num_accepted_tokens_snapshot,
+        is_prefilling=torch.zeros(2, dtype=torch.bool, device=GPU_DEVICE),
+        live_cols=cols,
+        num_reqs=2,
+    )
+    assert replay.plan_flush_count.tolist() == [rows, 4]
+    for mixers, dst, live, in_place in groups:
+        for mixer in mixers:
+            assert mixer.replayssm_buffers[-1].tolist() == [[0, 0], expected]
+            conv, ssm = conv_rows(mixer), mixer.kv_cache[1]
+            assert (conv[dst, 0] == (128 if rows > 0 else 0)).all()
+            assert (ssm[dst] == (128 if rows > 0 else 120)).all()
+            assert (ssm[live] + expected[1] == before + accepted).all()
+            assert (conv[in_place, 0] == 128).all()
+            assert (ssm[in_place] == 8).all()
+
+
 def test_padded_prompt_tail_builds_as_spec_decode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
