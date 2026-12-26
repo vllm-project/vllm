@@ -567,8 +567,12 @@ __global__ void Marlin(
       // After all SMs are processed, the lock value would back to 0 again.
       __syncthreads();
       if (threadIdx.x == 0) {
-        asm volatile("fence.acq_rel.gpu;\n");
-        locks[locks_off] = 1 - slice_count;
+        // Release store: makes the zeroing of C visible to peers that acquire.
+        int val = 1 - slice_count;
+        asm volatile("st.global.release.gpu.b32 [%0], %1;\n"
+                     :
+                     : "l"(&locks[locks_off]), "r"(val)
+                     : "memory");
       }
     }
 
