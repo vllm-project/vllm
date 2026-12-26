@@ -122,6 +122,7 @@ steps:
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
     - vllm/v1/attention/backends/mla/xpu_mla_sparse.py
+    - vllm/models/deepseek_v4/xpu/xpu_sparse_decode_fp8.py
     - tests/kernels/attention/test_xpu_mla_sparse.py
   commands:
     - >-

@@ -141,6 +141,77 @@ def dequant_gather_slots(
     )
 
 
+@triton.jit
+def _build_decode_workspace_indices_kernel(
+    swa_lens_ptr,
+    topk_lens_ptr,
+    output_ptr,
+    stride_swa: tl.constexpr,
+    stride_topk: tl.constexpr,
+    n_topk_rows,
+    MAX_TOPK: tl.constexpr,
+    MAX_SWA: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0)
+    position = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+
+    swa_len = tl.load(swa_lens_ptr + token * stride_swa).to(tl.int32)
+    swa_len = tl.minimum(tl.maximum(swa_len, 0), MAX_SWA)
+    topk_len = 0
+    if topk_lens_ptr is not None:
+        topk_len = tl.load(topk_lens_ptr + token * stride_topk).to(tl.int32)
+        topk_len = tl.minimum(tl.maximum(topk_len, 0), MAX_TOPK)
+
+    topk_index = token * MAX_TOPK + position
+    swa_index = n_topk_rows + token * MAX_SWA + position - topk_len
+    index = tl.where(
+        position < topk_len,
+        topk_index,
+        tl.where(position < topk_len + swa_len, swa_index, -1),
+    )
+    tl.store(output_ptr + token * WIDTH + position, index, mask=position < WIDTH)
+
+
+def _build_decode_workspace_indices(
+    num_tokens: int,
+    max_topk: int,
+    max_swa: int,
+    swa_lens: torch.Tensor,
+    topk_lens: torch.Tensor | None,
+) -> torch.Tensor:
+    """Build indices into the top-k then SWA workspace, padded with -1.
+
+    Keep the width shape-derived so graph replay accepts different lens
+    values without a device-to-host synchronization.
+    """
+    block_n = 16
+    width = max(block_n, triton.cdiv(max_topk + max_swa, block_n) * block_n)
+    output = torch.empty((num_tokens, width), dtype=torch.int32, device=swa_lens.device)
+    if num_tokens == 0:
+        return output
+
+    swa_lens = swa_lens.reshape(-1)
+    topk_lens = (
+        topk_lens.reshape(-1) if max_topk > 0 and topk_lens is not None else None
+    )
+    block = 128
+    _build_decode_workspace_indices_kernel[(num_tokens, triton.cdiv(width, block))](
+        swa_lens,
+        topk_lens,
+        output,
+        swa_lens.stride(0),
+        topk_lens.stride(0) if topk_lens is not None else 0,
+        num_tokens * max_topk,
+        MAX_TOPK=max_topk,
+        MAX_SWA=max_swa,
+        WIDTH=width,
+        BLOCK=block,
+    )
+    return output
+
+
 def xpu_sparse_decode_fp8(
     q: torch.Tensor,  # [num_tokens, num_heads, head_dim]
     kv_cache: torch.Tensor | None,  # [num_blocks, block_size, head_bytes] uint8
@@ -175,7 +246,6 @@ def xpu_sparse_decode_fp8(
         topk_idx_2d = None
         max_topk = 0
 
-    use_topk = topk_idx_2d is not None
     swa_idx_2d = swa_indices.squeeze(1) if swa_indices.dim() == 3 else swa_indices
     max_swa = swa_idx_2d.shape[1]
     K_total = max_topk + max_swa
@@ -201,29 +271,12 @@ def xpu_sparse_decode_fp8(
         swa_kv_cache.shape[1],
     )
 
-    # Use a shape-derived width so replay accepts changing lens without host sync.
-    _BLOCK_N = 16
-    width = max(_BLOCK_N, ((K_total + _BLOCK_N - 1) // _BLOCK_N) * _BLOCK_N)
-
-    pos = torch.arange(width, device=device, dtype=torch.int32).unsqueeze(0)
-    tok = torch.arange(num_tokens, device=device, dtype=torch.int32).unsqueeze(1)
-
-    slen = swa_lens.reshape(-1, 1).to(torch.int32).clamp(min=0, max=max_swa)
-    if use_topk and topk_lens is not None:
-        tlen = topk_lens.reshape(-1, 1).to(torch.int32).clamp(min=0, max=max_topk)
-    else:
-        tlen = torch.zeros_like(slen)
-
-    in_topk = pos < tlen
-    in_swa = (pos >= tlen) & (pos < tlen + slen)
-
-    topk_ws = tok * max_topk + pos
-    swa_ws = n_topk_rows + tok * max_swa + (pos - tlen)
-
-    combined_indices = torch.where(
-        in_topk,
-        topk_ws,
-        torch.where(in_swa, swa_ws, torch.full_like(topk_ws, -1)),
+    combined_indices = _build_decode_workspace_indices(
+        num_tokens,
+        max_topk,
+        max_swa,
+        swa_lens,
+        topk_lens,
     )
 
     out_attn, _, _ = triton_bf16_mla_sparse_interface(
