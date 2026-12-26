@@ -6,7 +6,7 @@ use std::time::Instant;
 use futures::{Stream, StreamExt};
 
 use super::streaming::{StreamedResponseHandler, sse_data};
-use super::{RequestFuncInput, RequestFuncOutput, build_headers};
+use super::{RequestFuncInput, RequestFuncOutput, build_headers, update_server_metrics};
 use crate::error::Result;
 
 /// Responses API streaming event (minimal fields).
@@ -22,6 +22,7 @@ struct ResponsesEvent {
 #[derive(serde::Deserialize)]
 struct ResponsesEventResponse {
     usage: Option<ResponsesUsage>,
+    metrics: Option<serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -193,11 +194,13 @@ impl ResponsesStream {
                 // `latency - ttft` equals `sum(itl)`.
                 self.most_recent_timestamp = timestamp;
             }
-            // vLLM reports truncation at the output limit as `response.completed`
-            // with `status: "incomplete"`; the spec also has `response.incomplete`.
             Some("response.completed" | "response.incomplete") => {
                 self.saw_terminal_event = true;
-                if let Some(usage) = event.response.and_then(|r| r.usage) {
+                let Some(response) = event.response else {
+                    return;
+                };
+                update_server_metrics(&mut self.output, response.metrics.as_ref());
+                if let Some(usage) = response.usage {
                     if let Some(n) = usage.output_tokens {
                         self.output.output_tokens = n as usize;
                     }

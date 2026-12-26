@@ -1278,14 +1278,16 @@
    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n",
    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n",
    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n",
-   "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}\n\n"
+   "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3},\"metrics\":{\"queue_time_ms\":12.5,\"time_to_first_token_ms\":125.0}}}\n\n"
   ],
   "expect": {
    "success": true,
    "itl": 2,
    "text": "aaa",
    "output_tokens": 3,
-   "prompt_len": 7
+   "prompt_len": 7,
+   "server_queue_time": 0.0125,
+   "server_ttft": 0.125
   }
  },
  {
@@ -1381,14 +1383,16 @@
    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n",
    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n",
    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n",
-   "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":7,\"output_tokens\":2}}}\n\n"
+   "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":7,\"output_tokens\":2},\"metrics\":{\"queue_time_ms\":0.0,\"time_to_first_token_ms\":null}}}\n\n"
   ],
   "expect": {
    "success": true,
    "itl": 1,
    "text": "aa",
    "output_tokens": 2,
-   "prompt_len": 7
+   "prompt_len": 7,
+   "server_queue_time": 0.0,
+   "server_ttft": null
   }
  },
  {
