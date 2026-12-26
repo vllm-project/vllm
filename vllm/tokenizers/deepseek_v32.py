@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-from typing import Any
+from typing import Any, cast
 
 from transformers import TokenizersBackend
 
@@ -43,14 +43,13 @@ def get_deepseek_v32_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
             continue_final_message = kwargs.get("continue_final_message", False)
             drop_thinking = bool(messages and messages[-1]["role"] == "user")
 
-            encode_config = dict(
+            prompt_str = encode_messages(
+                cast(list[dict[str, Any]], messages),
                 thinking_mode=thinking_mode,
                 drop_thinking=drop_thinking,
-                add_generation_prompt=add_generation_prompt,
-                continue_final_message=continue_final_message,
+                add_generation_prompt=bool(add_generation_prompt),
+                continue_final_message=bool(continue_final_message),
             )
-
-            prompt_str = encode_messages(messages, **encode_config)
 
             if kwargs.get("tokenize", True):
                 tokenizer_kwargs = {

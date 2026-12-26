@@ -1364,9 +1364,9 @@ class AnthropicServingMessages(OpenAIServingChat):
         _, engine_inputs = result
 
         input_tokens = sum(
-            len(engine_input["prompt_token_ids"])  # type: ignore[typeddict-item, misc]
+            len(engine_input.get("prompt_token_ids") or [])
             for engine_input in engine_inputs
-            if "prompt_token_ids" in engine_input
+            if engine_input["type"] != "enc_dec"
         )
 
         response = AnthropicCountTokensResponse(

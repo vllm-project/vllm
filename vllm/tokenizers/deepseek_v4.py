@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-from typing import Any
+from typing import Any, cast
 
 from transformers import TokenizersBackend
 
@@ -61,13 +61,12 @@ def get_deepseek_v4_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
             else:
                 reasoning_effort = "high"
 
-            encode_config = dict(
+            prompt_str = encode_messages(
+                cast(list[dict[str, Any]], messages),
                 thinking_mode=thinking_mode,
-                drop_thinking=kwargs.get("drop_thinking", True),
+                drop_thinking=bool(kwargs.get("drop_thinking", True)),
                 reasoning_effort=reasoning_effort,
             )
-
-            prompt_str = encode_messages(messages, **encode_config)
 
             if kwargs.get("tokenize", True):
                 tokenizer_kwargs = {

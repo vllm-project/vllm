@@ -727,9 +727,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         V,
                         TranscriptionResponseVerbose(
                             text=text,
-                            language=request.language,
+                            language=request.language or "",
                             duration=duration_s,
-                            segments=total_segments,
+                            segments=cast(list[TranscriptionSegment], total_segments),
                         ),
                     )
             else:
@@ -741,9 +741,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         V,
                         TranslationResponseVerbose(
                             text=text,
-                            language=request.language,
+                            language=request.language or "",
                             duration=duration_s,
-                            segments=total_segments,
+                            segments=cast(list[TranslationSegment], total_segments),
                         ),
                     )
             return final_response
@@ -769,12 +769,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         chunk_object_type: Literal["translation.chunk", "transcription.chunk"],
         response_stream_choice_class: type[TranscriptionResponseStreamChoice]
         | type[TranslationResponseStreamChoice],
-        stream_response_class: type[TranscriptionStreamResponse]
-        | type[TranslationStreamResponse],
         separator: str,
     ) -> AsyncGenerator[str, None]:
         created_time = int(time.time())
-        model_name = request.model
+        model_name = request.model or self.models.model_name()
 
         completion_tokens = 0
         num_prompt_tokens = 0
@@ -838,13 +836,27 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                             stop_reason=output.stop_reason,
                         )
 
-                    chunk = stream_response_class(
-                        id=request_id,
-                        object=chunk_object_type,
-                        created=created_time,
-                        choices=[choice_data],
-                        model=model_name,
-                    )
+                    chunk: TranscriptionStreamResponse | TranslationStreamResponse
+                    if chunk_object_type == "transcription.chunk":
+                        chunk = TranscriptionStreamResponse(
+                            id=request_id,
+                            object=chunk_object_type,
+                            created=created_time,
+                            choices=[
+                                cast(TranscriptionResponseStreamChoice, choice_data)
+                            ],
+                            model=model_name,
+                        )
+                    else:
+                        chunk = TranslationStreamResponse(
+                            id=request_id,
+                            object=chunk_object_type,
+                            created=created_time,
+                            choices=[
+                                cast(TranslationResponseStreamChoice, choice_data)
+                            ],
+                            model=model_name,
+                        )
 
                     # handle usage stats if requested & if continuous
                     if include_continuous_usage:
@@ -866,14 +878,27 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     total_tokens=num_prompt_tokens + completion_tokens,
                 )
 
-                final_usage_chunk = stream_response_class(
-                    id=request_id,
-                    object=chunk_object_type,
-                    created=created_time,
-                    choices=[],
-                    model=model_name,
-                    usage=final_usage,
+                final_usage_chunk: (
+                    TranscriptionStreamResponse | TranslationStreamResponse
                 )
+                if chunk_object_type == "transcription.chunk":
+                    final_usage_chunk = TranscriptionStreamResponse(
+                        id=request_id,
+                        object=chunk_object_type,
+                        created=created_time,
+                        choices=[],
+                        model=model_name,
+                        usage=final_usage,
+                    )
+                else:
+                    final_usage_chunk = TranslationStreamResponse(
+                        id=request_id,
+                        object=chunk_object_type,
+                        created=created_time,
+                        choices=[],
+                        model=model_name,
+                        usage=final_usage,
+                    )
                 final_usage_data = final_usage_chunk.model_dump_json(
                     exclude_unset=True, exclude_none=True
                 )

@@ -319,9 +319,9 @@ class PoolingIOProcessor:
             decoder_prompt = enc_dec_prompt["decoder_prompt"]
             if decoder_prompt is not None:
                 copied["decoder_prompt"] = dict(decoder_prompt)
-            return copied  # type: ignore[return-value]
+            return cast(DictPrompt, copied)
 
-        return dict(prompt)  # type: ignore[return-value]
+        return cast(DictPrompt, dict(prompt))
 
     def _params_to_seq(
         self,

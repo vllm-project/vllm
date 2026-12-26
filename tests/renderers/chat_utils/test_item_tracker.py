@@ -7,11 +7,16 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from PIL import Image
 
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.media.base import MediaWithBytes
 from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
-from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
+from vllm.renderers.chat_utils.item_tracker import (
+    _get_embeds_data,
+    _resolve_vision_chunk_items,
+)
 
 from ...models.utils import build_model_context
 
@@ -192,3 +197,38 @@ async def test_resolve_items_clears_tracked_items_on_failure():
         await tracker.resolve_items()
 
     assert not tracker._items_by_modality
+
+
+def test_resolve_vision_chunk_image_wraps_bare_pil_image():
+    """A bare PIL image (e.g. from parse_image_pil) must become a
+    VisionChunkImage dict, not pass through unwrapped."""
+    image = Image.new("RGB", (4, 4))
+
+    chunks, uuids = _resolve_vision_chunk_items(
+        [(image, "img-1")], MagicMock(spec=[]), ["image"]
+    )
+
+    assert chunks == [{"type": "image", "image": image, "uuid": "img-1"}]
+    assert uuids == ["img-1"]
+
+
+def test_resolve_vision_chunk_image_unwraps_media_with_bytes():
+    image = Image.new("RGB", (4, 4))
+    wrapped = MediaWithBytes(media=image, original_bytes=b"png-bytes")
+
+    chunks, _ = _resolve_vision_chunk_items(
+        [(wrapped, None)], MagicMock(spec=[]), ["image"]
+    )
+
+    assert chunks == [{"type": "image", "image": image, "uuid": None}]
+
+
+def test_resolve_vision_chunk_image_none_passes_through():
+    """None stays None (ModalityData permits it); HfRenderer's dict
+    assert on vision_chunk items is a pre-existing limitation."""
+    chunks, uuids = _resolve_vision_chunk_items(
+        [(None, "img-1")], MagicMock(spec=[]), ["image"]
+    )
+
+    assert chunks == [None]
+    assert uuids == ["img-1"]

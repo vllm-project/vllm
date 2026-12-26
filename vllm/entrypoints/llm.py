@@ -4,7 +4,7 @@
 import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import cloudpickle
 import torch.nn as nn
@@ -55,6 +55,8 @@ from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsProcessor
 
 if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
     from vllm.v1.metrics.reader import Metric
 
 logger = init_logger(__name__)
@@ -278,7 +280,12 @@ class LLM(
             if value is None:
                 return cls()
             if isinstance(value, dict):
-                return cls(**{k: v for k, v in value.items() if is_init_field(cls, k)})  # type: ignore[arg-type]
+                # Callers only pass config dataclasses (CompilationConfig,
+                # StructuredOutputsConfig, ProfilerConfig, AttentionConfig).
+                config_cls = cast("type[DataclassInstance]", cls)
+                return cls(
+                    **{k: v for k, v in value.items() if is_init_field(config_cls, k)}
+                )
             return value
 
         if isinstance(compilation_config, int):

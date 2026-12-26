@@ -2408,7 +2408,7 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         extra_body, args.backend, args.chat_template_kwargs
     )
 
-    percentile_metrics: str = args.percentile_metrics or default_percentile_metrics
+    percentile_metrics = str(args.percentile_metrics or default_percentile_metrics)
 
     # Avoid GC processing "static" data - reduce pause times.
     freeze_gc_heap()

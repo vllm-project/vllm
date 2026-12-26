@@ -19,6 +19,8 @@ from typing import (
     cast,
 )
 
+from PIL import Image
+
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
@@ -33,7 +35,7 @@ from vllm.multimodal.inputs import (
     VisionChunkImage,
     VisionChunkVideo,
 )
-from vllm.multimodal.media.base import MediaDecodedBudget
+from vllm.multimodal.media.base import MediaDecodedBudget, MediaWithBytes
 from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.transformers_utils.processor import get_video_processor_cls_name
 from vllm.utils import random_uuid
@@ -414,27 +416,44 @@ def _resolve_vision_chunk_items(
         f"modality_order ({len(vision_chunks_modality_order)}) must have same length"
     )
 
-    processed_chunks: list[VisionChunk] = []
+    processed_chunks: list[VisionChunk | None] = []
     video_idx = 0
     for inner_modality, (data, uuid) in zip(
         vision_chunks_modality_order, vision_chunk_items
     ):
         if inner_modality == "image":
-            # Cast data to proper type for image
-            # Use .media (PIL.Image) directly to avoid redundant
-            # bytes→PIL conversion in media_processor
-            if hasattr(data, "media"):
-                image_data = data.media  # type: ignore[union-attr]
+            if isinstance(data, MediaWithBytes):
+                # Use .media (PIL.Image) directly to avoid redundant
+                # bytes->PIL conversion in media_processor.
+                data = data.media
+            if isinstance(data, Image.Image):
                 processed_chunks.append(
-                    VisionChunkImage(type="image", image=image_data, uuid=uuid)
+                    VisionChunkImage(type="image", image=data, uuid=uuid)
                 )
+            elif data is None:
+                # Keep None as-is: ModalityData permits None entries.
+                # NOTE: HfRenderer still asserts every vision_chunk item
+                # is a dict, so a None entry fails there (pre-existing);
+                # do not claim a uuid-only cache pass-through here.
+                processed_chunks.append(None)
+            elif isinstance(data, dict):
+                # Already a VisionChunk.
+                processed_chunks.append(cast(VisionChunk, data))
             else:
-                processed_chunks.append(data)  # type: ignore[arg-type]
+                raise VLLMValidationError(
+                    f"Unsupported image data for vision_chunk: {type(data).__name__}",
+                    parameter="image",
+                )
         elif inner_modality == "video":
-            # For video, we may need to split into chunks
-            # if processor supports it
-            # For now, just wrap as a video chunk placeholder
-            if hasattr(mm_processor, "split_video_chunks") and data is not None:
+            # NOTE: no processor in tree implements split_video_chunks,
+            # so video data currently falls through to the casts below
+            # unwrapped (a (frames, metadata) tuple or None) instead of
+            # VisionChunkVideo dicts, and downstream vision_chunk
+            # handling that expects dicts will fail. Wrapping it here
+            # needs the model's chunking and per-chunk prompt format,
+            # which only the processor knows; do not guess them here.
+            split_video_chunks = getattr(mm_processor, "split_video_chunks", None)
+            if callable(split_video_chunks) and data is not None:
                 try:
                     video_uuid = uuid or random_uuid()
                     # video await result is (video_data, video_meta) tuple
@@ -442,7 +461,7 @@ def _resolve_vision_chunk_items(
                         video_data = data[0]
                     else:
                         video_data = data
-                    video_chunks = mm_processor.split_video_chunks(video_data)
+                    video_chunks = split_video_chunks(video_data)
                     for i, vc in enumerate(video_chunks):
                         processed_chunks.append(
                             VisionChunkVideo(
@@ -456,9 +475,9 @@ def _resolve_vision_chunk_items(
                     video_idx += 1
                 except Exception as e:
                     logger.warning("Failed to split video chunks: %s", e)
-                    processed_chunks.append(data)  # type: ignore[arg-type]
+                    processed_chunks.append(cast(VisionChunk, data))
             else:
-                processed_chunks.append(data)  # type: ignore[arg-type]
+                processed_chunks.append(cast(VisionChunk, data))
     return processed_chunks, vision_chunks_uuids
 
 

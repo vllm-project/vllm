@@ -750,7 +750,7 @@ class RandomDataset(BenchmarkDataset):
                 batch = requests[i : i + batchsize]
                 batch_requests.append(
                     SampleRequest(
-                        prompt=[req.prompt for req in batch],  # type: ignore[arg-type]
+                        prompt=cast(list[str], [req.prompt for req in batch]),
                         prompt_len=sum(req.prompt_len for req in batch),
                         request_id=request_id_prefix + str(i // batchsize),
                     )
@@ -1292,7 +1292,7 @@ class RandomMultiModalDataset(RandomDataset):
             assert hasattr(tokenizer, "added_tokens_decoder")
             prohibited_tokens = list(
                 tok_id
-                for tok_id, token in tokenizer.added_tokens_decoder.items()
+                for tok_id, token in cast(Any, tokenizer).added_tokens_decoder.items()
                 if token.special
             )
         allowed_tokens = get_allowed_token_ids(vocab_size, prohibited_tokens)
@@ -2643,7 +2643,7 @@ class CustomDataset(BenchmarkDataset):
                         **(chat_template_kwargs or {}),
                     )
 
-                prompt_len = len(tokenizer(prompt).input_ids)
+                prompt_len = len(tokenizer(cast(str, prompt)).input_ids)
             sampled_requests.append(
                 SampleRequest(
                     prompt=prompt,
@@ -3389,7 +3389,12 @@ class VisionArenaDataset(HuggingFaceDataset):
         enable_multimodal_chat: bool = False,
         **kwargs,
     ) -> list[SampleRequest]:
-        parser_fn = self.SUPPORTED_DATASET_PATHS.get(self.hf_name)
+        supported_paths = self.SUPPORTED_DATASET_PATHS
+        parser_fn = (
+            supported_paths.get(self.hf_name)
+            if isinstance(supported_paths, dict)
+            else None
+        )
         if parser_fn is None:
             raise ValueError(f"Unsupported dataset path: {self.hf_name}")
 
@@ -3461,7 +3466,12 @@ class MMVUDataset(HuggingFaceDataset):
         enable_multimodal_chat: bool = False,
         **kwargs,
     ) -> list[SampleRequest]:
-        parser_fn = self.SUPPORTED_DATASET_PATHS.get(self.hf_name)
+        supported_paths = self.SUPPORTED_DATASET_PATHS
+        parser_fn = (
+            supported_paths.get(self.hf_name)
+            if isinstance(supported_paths, dict)
+            else None
+        )
         if parser_fn is None:
             raise ValueError(f"Unsupported dataset path: {self.hf_name}")
 
@@ -3615,7 +3625,7 @@ class MTBenchDataset(HuggingFaceDataset):
                     tokenize=False,
                 )
 
-            prompt_len = len(tokenizer(prompt).input_ids)
+            prompt_len = len(tokenizer(cast(str, prompt)).input_ids)
             sampled_requests.append(
                 SampleRequest(
                     prompt=prompt,
@@ -3675,7 +3685,7 @@ class HumanEvalDataset(HuggingFaceDataset):
                     tokenize=False,
                 )
 
-            prompt_len = len(tokenizer(prompt).input_ids)
+            prompt_len = len(tokenizer(cast(str, prompt)).input_ids)
             sampled_requests.append(
                 SampleRequest(
                     prompt=prompt,
@@ -3735,7 +3745,7 @@ class GSM8KDataset(HuggingFaceDataset):
                     tokenize=False,
                 )
 
-            prompt_len = len(tokenizer(prompt).input_ids)
+            prompt_len = len(tokenizer(cast(str, prompt)).input_ids)
             sampled_requests.append(
                 SampleRequest(
                     prompt=prompt,
@@ -4244,12 +4254,12 @@ class MLPerfDataset(HuggingFaceDataset):
             reference_answer = item["output"]
 
             # Build chat-style prompt using tokenizer template, if available.
-            messages = [
+            messages: list[Any] = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": question},
             ]
             prompt_formatted = tokenizer.apply_chat_template(
-                messages,  # type: ignore[arg-type]
+                messages,
                 add_generation_prompt=True,
                 tokenize=False,
             )

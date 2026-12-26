@@ -4,7 +4,7 @@ import argparse
 import math
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import ClassVar, Literal, assert_never, get_args
+from typing import ClassVar, Literal, assert_never, cast, get_args
 
 import numpy as np
 
@@ -34,11 +34,11 @@ def _estimate_workload_value(
     run_data: dict[str, object],
     workload_var: WorkloadVariable,
 ):
-    request_throughput = float(run_data["request_throughput"])
+    request_throughput = float(cast(float, run_data["request_throughput"]))
     if workload_var == "request_rate":
         return request_throughput
     if workload_var == "max_concurrency":
-        mean_latency_ms = float(run_data["mean_e2el_ms"])
+        mean_latency_ms = float(cast(float, run_data["mean_e2el_ms"]))
         return request_throughput * mean_latency_ms / 1000
 
     assert_never(workload_var)
@@ -67,7 +67,7 @@ def run_comb_workload(
     workload_var: WorkloadVariable,
     workload_value: int,
 ) -> list[dict[str, object]] | None:
-    bench_comb_workload = bench_comb | {workload_var: workload_value}
+    bench_comb_workload = bench_comb | {str(workload_var): workload_value}
 
     return run_comb(
         server,
@@ -113,7 +113,7 @@ def explore_comb_workloads(
 
     dataset_size = DEFAULT_NUM_PROMPTS
     if "num_prompts" in bench_comb:
-        dataset_size = int(bench_comb["num_prompts"])
+        dataset_size = int(cast(int, bench_comb["num_prompts"]))
     else:
         for i, arg in enumerate(bench_cmd):
             if arg == "--num-prompts" and i + 1 < len(bench_cmd):

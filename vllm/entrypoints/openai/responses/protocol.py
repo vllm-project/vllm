@@ -4,7 +4,7 @@
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
 import time
-from typing import Annotated, Any, ClassVar, Literal, TypeAlias
+from typing import Annotated, Any, ClassVar, Literal, TypeAlias, TypeGuard
 
 from openai.types.responses import (
     ResponseCodeInterpreterCallCodeDeltaEvent,
@@ -209,7 +209,7 @@ def _merge_additional_tools(tools: list[Any], added: list[Any]) -> list[Any]:
     present is updated and gains only its new tools.
     """
 
-    def is_namespace(tool: Any) -> bool:
+    def is_namespace(tool: Any) -> TypeGuard[dict[str, Any]]:
         return (
             isinstance(tool, dict)
             and tool.get("type") == "namespace"
@@ -503,7 +503,15 @@ class PromptCacheOptionsParam(PromptCacheOptions):
 class ResponsesRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/responses/create
-    background: bool | None = False
+    # An explicit null means "use the default", as in the OpenAI API;
+    # json_schema_input_type keeps null in the published OpenAPI schema.
+    background: Annotated[
+        bool,
+        BeforeValidator(
+            lambda v: False if v is None else v,
+            json_schema_input_type=bool | None,
+        ),
+    ] = False
     include: (
         list[
             Literal[
@@ -548,7 +556,16 @@ class ResponsesRequest(OpenAIBaseModel):
     top_p: float | None = None
     top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
-    truncation: Literal["auto", "disabled"] | None = "disabled"
+    # An explicit null means "use the default" ("disabled"), so that
+    # execution and the echoed response agree on the effective value;
+    # json_schema_input_type keeps null in the published OpenAPI schema.
+    truncation: Annotated[
+        Literal["auto", "disabled"],
+        BeforeValidator(
+            lambda v: "disabled" if v is None else v,
+            json_schema_input_type=Literal["auto", "disabled"] | None,
+        ),
+    ] = "disabled"
     user: str | None = None
     skip_special_tokens: bool | None = None
     spaces_between_special_tokens: bool = True
@@ -1437,6 +1454,8 @@ class ResponsesResponse(OpenAIBaseModel):
         incomplete_details: IncompleteDetails | None = None
         if status == "incomplete":
             incomplete_details = IncompleteDetails(reason="max_output_tokens")
+        # to_sampling_params always resolves max_tokens to an int.
+        assert sampling_params.max_tokens is not None
         # TODO: implement the other reason for incomplete_details,
         # which is content_filter
         # incomplete_details = IncompleteDetails(reason='content_filter')

@@ -148,10 +148,10 @@ class MCPToolServer(ToolServer):
 
     def get_tool_description(
         self,
-        server_label: str,
+        tool_name: str,
         allowed_tools: list[str] | None = None,
     ) -> ToolNamespaceConfig | None:
-        cfg = self.harmony_tool_descriptions.get(server_label)
+        cfg = self.harmony_tool_descriptions.get(tool_name)
         if cfg is None:
             return None
 

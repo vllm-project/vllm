@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from vllm.parser.engine.parser_engine_config import ParserState
 from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
@@ -31,8 +31,10 @@ if TYPE_CHECKING:
     from vllm.tokenizers import TokenizerLike
     from vllm.tool_parsers.utils import Tool
 
+_ParserEngineT = TypeVar("_ParserEngineT", bound="ParserEngine")
 
-class ParserEngineReasoningAdapter(ReasoningParser):
+
+class ParserEngineReasoningAdapter(ReasoningParser, Generic[_ParserEngineT]):
     """Adapts a `ParserEngine` to the `ReasoningParser`
     interface so parser engines can be used as reasoning parsers in the
     existing serving code.
@@ -41,12 +43,14 @@ class ParserEngineReasoningAdapter(ReasoningParser):
     `ParserEngine` class.
     """
 
-    _parser_engine_cls: type[ParserEngine]
+    _parser_engine_cls: type[_ParserEngineT]
     engine_based_streaming: bool = True
 
     def __init__(self, tokenizer: TokenizerLike, *args, **kwargs) -> None:
         super().__init__(tokenizer, *args, **kwargs)
-        self._parser_engine = self._parser_engine_cls(tokenizer, **kwargs)  # type: ignore[call-arg]
+        self._parser_engine: _ParserEngineT = self._parser_engine_cls(  # type: ignore[call-arg]
+            tokenizer, **kwargs
+        )
         self._parser_engine_kwargs = kwargs
         self._counting_parser_engine: ParserEngine | None = None
         # TODO: Remove once Responses finalization reuses accumulated streaming
@@ -170,7 +174,7 @@ class ParserEngineReasoningAdapter(ReasoningParser):
         return self._counting_parser_engine.count_reasoning_tokens(token_ids)
 
 
-class ParserEngineToolAdapter(ToolParser):
+class ParserEngineToolAdapter(ToolParser, Generic[_ParserEngineT]):
     """Adapts a `ParserEngine` to the `ToolParser` interface.
 
     `extract_tool_calls` starts the parser engine in `CONTENT`
@@ -190,7 +194,7 @@ class ParserEngineToolAdapter(ToolParser):
     `ParserEngine` class.
     """
 
-    _parser_engine_cls: type[ParserEngine]
+    _parser_engine_cls: type[_ParserEngineT]
     engine_based_streaming: bool = True
 
     def __init__(
@@ -200,7 +204,9 @@ class ParserEngineToolAdapter(ToolParser):
         **kwargs,
     ) -> None:
         super().__init__(tokenizer, tools)
-        self._parser_engine = self._parser_engine_cls(tokenizer, tools, **kwargs)  # type: ignore[call-arg]
+        self._parser_engine: _ParserEngineT = self._parser_engine_cls(  # type: ignore[call-arg]
+            tokenizer, tools, **kwargs
+        )
 
     @property
     def skip_reasoning_parsing(self) -> bool:

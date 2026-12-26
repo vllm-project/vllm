@@ -394,7 +394,7 @@ class ApertusToolParser(ToolParser):
         if tool_calls or content_str:
             return DeltaMessage(
                 content=content_str if content_str else None,
-                tool_calls=tool_calls if tool_calls else None,
+                tool_calls=tool_calls,
             )
 
         return None

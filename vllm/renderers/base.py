@@ -832,7 +832,7 @@ class BaseRenderer(ABC, Generic[_T]):
         text = prompt["prompt"]
         want_offsets = self._wants_offsets(prompt, params)
         explicit = want_offsets and params.return_token_offsets
-        kwargs = params.get_encode_kwargs()
+        kwargs: dict[str, Any] = params.get_encode_kwargs()
         if explicit:
             kwargs["return_offsets_mapping"] = True
         encoding = tokenizer(text, **kwargs)
@@ -913,7 +913,14 @@ class BaseRenderer(ABC, Generic[_T]):
             if token_ids is not None
             else None
         )
-        prompt = params.apply_post_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
+        if "prompt_embeds" in prompt:
+            prompt = params.apply_post_tokenization(
+                self.tokenizer, cast(EmbedsPrompt, prompt)
+            )
+        else:
+            prompt = params.apply_post_tokenization(
+                self.tokenizer, cast(TokensPrompt, prompt)
+            )
 
         # Rebuild cached text only for truncation, not padding alone.
         if params.needs_detokenization and (
@@ -922,7 +929,7 @@ class BaseRenderer(ABC, Generic[_T]):
             if "prompt_token_ids" not in prompt:
                 raise RuntimeError("Cannot run detokenization on embeddings")
 
-            prompt = self._detokenize_prompt(prompt)  # type: ignore[arg-type]
+            prompt = self._detokenize_prompt(cast(TokensPrompt, prompt))
 
         return prompt
 
@@ -969,7 +976,14 @@ class BaseRenderer(ABC, Generic[_T]):
             if token_ids is not None
             else None
         )
-        prompt = params.apply_post_tokenization(self.tokenizer, prompt)  # type: ignore[arg-type]
+        if "prompt_embeds" in prompt:
+            prompt = params.apply_post_tokenization(
+                self.tokenizer, cast(EmbedsPrompt, prompt)
+            )
+        else:
+            prompt = params.apply_post_tokenization(
+                self.tokenizer, cast(TokensPrompt, prompt)
+            )
 
         # Rebuild cached text only for truncation, not padding alone.
         if params.needs_detokenization and (
@@ -978,7 +992,7 @@ class BaseRenderer(ABC, Generic[_T]):
             if "prompt_token_ids" not in prompt:
                 raise RuntimeError("Cannot run detokenization on embeddings")
 
-            prompt = await self._detokenize_prompt_async(prompt)  # type: ignore[arg-type]
+            prompt = await self._detokenize_prompt_async(cast(TokensPrompt, prompt))
 
         return prompt
 
@@ -1028,7 +1042,9 @@ class BaseRenderer(ABC, Generic[_T]):
         params: TokenizeParams,
     ) -> TokPrompt:
         if "encoder_prompt" in prompt:
-            return self._tokenize_enc_dec_prompt(prompt, params)  # type: ignore[arg-type]
+            return self._tokenize_enc_dec_prompt(
+                cast(EncoderDecoderDictPrompt, prompt), params
+            )
 
         return self._tokenize_singleton_prompt(prompt, params)
 
@@ -1045,7 +1061,9 @@ class BaseRenderer(ABC, Generic[_T]):
         params: TokenizeParams,
     ) -> TokPrompt:
         if "encoder_prompt" in prompt:
-            return await self._tokenize_enc_dec_prompt_async(prompt, params)  # type: ignore[arg-type]
+            return await self._tokenize_enc_dec_prompt_async(
+                cast(EncoderDecoderDictPrompt, prompt), params
+            )
 
         return await self._tokenize_singleton_prompt_async(prompt, params)
 
@@ -1361,7 +1379,7 @@ class BaseRenderer(ABC, Generic[_T]):
         tok_params: TokenizeParams | None = None,
     ) -> SingletonInput:
         if "prompt_embeds" in prompt:
-            return self._process_embeds(prompt)  # type: ignore[arg-type]
+            return self._process_embeds(cast(EmbedsPrompt, prompt))
 
         engine_input = self._process_tokens(  # type: ignore[arg-type]
             prompt,  # type: ignore[arg-type]
@@ -1378,7 +1396,7 @@ class BaseRenderer(ABC, Generic[_T]):
         tok_params: TokenizeParams | None = None,
     ) -> SingletonInput:
         if "prompt_embeds" in prompt:
-            return self._process_embeds(prompt)  # type: ignore[arg-type]
+            return self._process_embeds(cast(EmbedsPrompt, prompt))
 
         engine_input = await self._process_tokens_async(  # type: ignore[arg-type]
             prompt,  # type: ignore[arg-type]
@@ -1433,9 +1451,9 @@ class BaseRenderer(ABC, Generic[_T]):
             decoder_prompt = enc_dec_prompt["decoder_prompt"]
             if decoder_prompt is not None:
                 copied["decoder_prompt"] = dict(decoder_prompt)
-            return copied  # type: ignore[return-value]
+            return cast(DictPrompt, copied)
 
-        return dict(prompt)  # type: ignore[return-value]
+        return cast(DictPrompt, dict(prompt))
 
     def _iter_media_io_targets(
         self,
@@ -1534,7 +1552,10 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> EngineInput:
         engine_input: EngineInput
         if "encoder_prompt" in prompt:
-            engine_input = self._process_enc_dec(prompt, skip_mm_cache=skip_mm_cache)  # type: ignore[arg-type]
+            engine_input = self._process_enc_dec(
+                cast(EncoderDecoderTokPrompt, prompt),
+                skip_mm_cache=skip_mm_cache,
+            )
         else:
             engine_input = self._process_singleton(
                 prompt, skip_mm_cache=skip_mm_cache, tok_params=tok_params
@@ -1555,7 +1576,7 @@ class BaseRenderer(ABC, Generic[_T]):
         engine_input: EngineInput
         if "encoder_prompt" in prompt:
             engine_input = await self._process_enc_dec_async(
-                prompt,  # type: ignore[arg-type]
+                cast(EncoderDecoderTokPrompt, prompt),
                 skip_mm_cache=skip_mm_cache,
             )
         else:

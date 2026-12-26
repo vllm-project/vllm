@@ -11,7 +11,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 from urllib.request import url2pathname
 
 import aiohttp
@@ -282,8 +282,11 @@ class MediaConnector:
                 )
 
     def _image_io(self, image_mode: str | None = "RGB") -> ImageMediaIO:
+        image_kwargs: dict[str, Any] = {"image_mode": image_mode} | (
+            self.media_io_kwargs.get("image", {})
+        )
         return ImageMediaIO(
-            **({"image_mode": image_mode} | self.media_io_kwargs.get("image", {})),
+            **cast(Any, image_kwargs),
             decoded_budget=self.decoded_budget,
         )
 
@@ -331,7 +334,8 @@ class MediaConnector:
 
     def _maybe_evict(self, exclude: Path | None = None) -> None:
         """Evict expired entries first, then LRU until under size limit."""
-        cache_dir = Path(self._media_cache_dir)  # type: ignore[arg-type]
+        assert self._media_cache_dir is not None
+        cache_dir = Path(self._media_cache_dir)
         entries = []
         expired = []
         total_size = 0
@@ -366,7 +370,8 @@ class MediaConnector:
     def _media_cache_path(self, url: str) -> Path:
         url_hash = hashlib.sha256(url.encode()).hexdigest()[:20]
         ext = Path(url.split("?", 1)[0]).suffix or ""
-        return Path(self._media_cache_dir) / f"{url_hash}{ext}"  # type: ignore[arg-type]
+        assert self._media_cache_dir is not None
+        return Path(self._media_cache_dir) / f"{url_hash}{ext}"
 
     def _load_data_url(
         self,
@@ -648,7 +653,7 @@ class MediaConnector:
             video_backend := get_video_loader_backend_for_processor(video_processor)
         ):
             video_io_kwargs["video_backend"] = video_backend
-        video_io = VideoMediaIO(image_io, **video_io_kwargs)
+        video_io = VideoMediaIO(image_io, **cast(Any, video_io_kwargs))
 
         return self.load_from_url(
             video_url,
@@ -679,7 +684,7 @@ class MediaConnector:
             video_backend := get_video_loader_backend_for_processor(video_processor)
         ):
             video_io_kwargs["video_backend"] = video_backend
-        video_io = VideoMediaIO(image_io, **video_io_kwargs)
+        video_io = VideoMediaIO(image_io, **cast(Any, video_io_kwargs))
 
         return await self.load_from_url_async(
             video_url,
