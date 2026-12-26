@@ -1,8 +1,10 @@
 # Weight Checker
 
 The Weight Checker verifies that an RL weight update landed on every rank. It
-hashes each model parameter with SHA-256, so a caller can save the original
-digests, reset the weights, transfer them back, and confirm they match.
+hashes model parameters, `persistent=True` buffers, and module-tracked
+`refill_derived()` tensors with SHA-256, so a caller can save the original
+digests, reset the reload-rewritten weights, transfer them back, and confirm
+they match.
 
 To also check generated outputs before and after an update, see
 [Verifying a New Model Without a Trainer](README.md#verifying-a-new-model-without-a-trainer).
@@ -31,14 +33,15 @@ is checked before any weight changes, so a 409 leaves all weights untouched.
 ## Shared weights and reset scope
 
 Drafters that borrow target weights (e.g. embeddings or LM head) expose those
-parameters in checksums, and `reset` zeroes visible parameters in place across
-aliases. Keep inference paused until all affected weights are restored:
+parameters in checksums, and `reset` zeroes resettable weights in place across
+aliases (see [Limitations](#limitations) for protected and skipped tensors).
+Keep inference paused until all affected weights are restored:
 
 | Reset selection | Weights cleared | Recovery |
 | --- | --- | --- |
-| `target` | All visible target weights (including shared) | Transfer target weights; draft aliases reflect restored values. |
-| `draft` | All visible draft weights (including shared) | Transfer draft weights (include shared weights, or restore them via target update). |
-| `both` | All visible target and draft weights | Finish target transfer first, then transfer draft-private weights. |
+| `target` | Resettable target weights (including shared parameters) | Transfer target weights; draft aliases reflect restored values. |
+| `draft` | Resettable draft weights (including shared parameters) | Transfer draft weights (include shared weights, or restore them via target update). |
+| `both` | Resettable target and draft weights | Finish target transfer first, then transfer draft-private weights. |
 
 `draft_lm_head_quantization` copies are refreshed in place after target or draft
 updates. Drafters with model-specific derived state (`refresh_derived_weights`)
@@ -94,8 +97,14 @@ jq --arg model "$MODEL" '{model: $model, baseline: .checksums}' baseline.json | 
   and EPLB moves experts while serving.
 - A request covers only engines managed by the API server it reaches; under
   `--data-parallel-external-lb`, call each API server.
-- Checksum covers model parameters and can miss ordinary buffers or LoRA
-  adapters.
+- `checksum` covers parameters, `persistent=True` buffers, and module-tracked
+  `refill_derived()` tensors, while `reset` zeroes only parameters and
+  non-constant derived tensors that do not share storage with any persistent
+  buffer, constant derived tensor (`refill_derived(..., is_constant=True)`), or
+  `_skip_weight_check` tensor within the checked or reset model. Non-persistent
+  buffers (unless populated via `refill_derived()`) and LoRA adapters are not
+  covered. Set `tensor._skip_weight_check = True` to opt a tensor (and its
+  storage aliases in that model) out of both `checksum` and `reset`.
 - Draft resets require `pipeline_parallel_size == 1` and a weight transfer
   backend supporting draft updates.
 - CPU backends that repack linear weights hide them from the checker.
