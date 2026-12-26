@@ -321,6 +321,8 @@ mod tests {
             num_kv_expired_reqs: vec![1],
             num_notifications_after_expiry: vec![2],
             num_declined_expired_reads: vec![1, 1],
+            pinned_requests: vec![5, 2],
+            pinned_blocks: vec![40, 16],
         }
     }
 
@@ -372,6 +374,8 @@ mod tests {
             vllm:nixl_num_failed_transfers_total{model_name="model",engine="0"} 2
             vllm:nixl_num_kv_expired_reqs_total{model_name="model",engine="0"} 1
             vllm:nixl_num_notifications_after_expiry_total{model_name="model",engine="0"} 2
+            vllm:nixl_pinned_blocks{model_name="model",engine="0"} 16
+            vllm:nixl_pinned_requests{model_name="model",engine="0"} 2
             vllm:nixl_post_time_seconds_count{model_name="model",engine="0"} 2
             vllm:nixl_post_time_seconds_sum{model_name="model",engine="0"} 0.003
             vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 2
@@ -441,6 +445,8 @@ mod tests {
             vllm:nixl_num_failed_transfers_total{model_name="model",engine="0"} 0
             vllm:nixl_num_kv_expired_reqs_total{model_name="model",engine="0"} 0
             vllm:nixl_num_notifications_after_expiry_total{model_name="model",engine="0"} 0
+            vllm:nixl_pinned_blocks{model_name="model",engine="0"} 0
+            vllm:nixl_pinned_requests{model_name="model",engine="0"} 0
             vllm:nixl_post_time_seconds_count{model_name="model",engine="0"} 0
             vllm:nixl_post_time_seconds_sum{model_name="model",engine="0"} 0.0
             vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 0
