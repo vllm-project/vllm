@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.v1.kv_connector.unit.utils import create_request
 from vllm import LLM
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_events import BlockStored
@@ -13,8 +14,29 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadat
 from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_connector import (
     LMCacheConnectorV1,
     LMCacheKVEvents,
+    _get_first_token_params,
 )
 from vllm.v1.outputs import KVConnectorOutput
+
+
+@pytest.mark.parametrize(
+    "params, token_ids, expected",
+    [
+        pytest.param({"ret_first_tok": True}, [], None, id="aborted-before-output"),
+        pytest.param({"ret_first_tok": True}, [42], {"first_tok": 42}, id="prefill"),
+        pytest.param(
+            {"ret_first_tok": True}, [0, 7], {"first_tok": 0}, id="zero-token"
+        ),
+        pytest.param({"do_remote_decode": True}, [42], None, id="not-requested"),
+        pytest.param(None, [42], None, id="no-transfer"),
+    ],
+)
+def test_first_token_params(params, token_ids, expected):
+    request = create_request()
+    request.kv_transfer_params = params
+    request.append_output_token_ids(token_ids)
+
+    assert _get_first_token_params(request) == expected
 
 
 @pytest.fixture
