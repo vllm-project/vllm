@@ -1310,6 +1310,23 @@ class TestPushWriterNotifs:
         assert request_id not in w._send_failures
         assert w._evict_finished_inbox.get_nowait() == request_id
 
+    def test_push_block_mismatch_waits_for_lease_expiry(self):
+        w = self._pollable_worker()
+        request_id = self._make_sending_req(w)
+        handle = w._xfer_blocks(
+            remote_rank=0,
+            local_block_ids=[[1]],
+            remote_block_ids=[[2, 3]],
+            dst_engine_id=w.engine_id,
+            request_id=request_id,
+            remote_request_id="decode-request",
+            stage=remote_stage(w, w.engine_id),
+        )
+        assert handle is None
+        assert request_id in w._send_failures
+        w.nixl_wrapper.check_xfer_state.return_value = "DONE"
+        assert w.get_transfer_results().finished_sending == set()
+
     @pytest.mark.parametrize("release_fails", [False, True])
     def test_push_submission_failure_is_remembered_after_sibling_success(
         self, release_fails, monkeypatch: pytest.MonkeyPatch
