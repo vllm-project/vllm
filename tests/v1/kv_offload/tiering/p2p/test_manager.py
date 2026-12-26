@@ -13,6 +13,7 @@ import mmap
 import threading
 import time
 import uuid
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from types import SimpleNamespace
 
@@ -146,11 +147,23 @@ def _job_metadata(
     chunk_ids: list[int] | None = None,
     kv_params: dict | None = None,
     req_id: str = "test",
+    is_promotion: bool = False,
 ) -> TransferJob:
     if keys is None:
         keys = [OffloadKey(b"key1")]
     if chunk_ids is None:
         chunk_ids = list(range(len(keys)))
+    if is_promotion:
+        return TieringTransferJob(
+            job_id=job_id,
+            keys=keys,
+            kind=JobKind.PROMOTION,
+            alloc_fn=lambda requested_keys, _positions, _ctx: (
+                list(requested_keys),
+                np.array(chunk_ids),
+            ),
+            req_context=_req_context(kv_params, req_id=req_id),
+        )
     return TieringTransferJob(
         job_id=job_id,
         keys=keys,
@@ -158,6 +171,22 @@ def _job_metadata(
         kind=JobKind.STORE,
         req_context=_req_context(kv_params, req_id=req_id),
     )
+
+
+def _fill_chunks(
+    view: memoryview,
+    row_bytes: int,
+    chunk_ids: Sequence[int],
+    pattern: bytes = b"\x5a",
+) -> None:
+    flat = view.cast("B")
+    repeats = (row_bytes + len(pattern) - 1) // len(pattern)
+    row = (pattern * repeats)[:row_bytes]
+    for chunk_id in chunk_ids:
+        start = int(chunk_id) * row_bytes
+        dest = flat[start : start + row_bytes]
+        if dest:
+            dest[:] = row[: len(dest)]
 
 
 def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager:
@@ -168,10 +197,14 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._bp_detector = None
     mgr._local_id = "127.0.0.1:7777"
     mgr._hash_seed = "0"
+    mgr._block_size_bytes = 16
+    mgr._primary_kv_view = memoryview(bytearray(128 * 16)).cast("B", shape=(128, 16))
     mgr._finished_jobs = []
     mgr._failed_req_ids = set()
     mgr._fetching = {}
     mgr._load_job_to_req_id = {}
+    mgr._load_sentinels = {}
+    mgr._destination_validation_failures = {}
     mgr._sessions = {}
     mgr._reaped_sessions = []
     mgr._reconnect_backoff = {}
@@ -230,6 +263,36 @@ def _init_offloading_spec(
         blocks_per_chunk=1,
         store_triggers=store_triggers,
     )
+
+
+def _make_real_load_manager(
+    monkeypatch: pytest.MonkeyPatch,
+    view: memoryview | None = None,
+    num_chunks: int = 2,
+    row_bytes: int = 16,
+    lock: threading.Lock | None = None,
+) -> tuple[P2PSecondaryTierManager, memoryview, _FakeSession]:
+    """Build a real manager with the fake session harness and CPU memory."""
+    monkeypatch.setattr(manager_module, "NixlTransport", lambda *a, **k: object())
+    monkeypatch.setattr(manager_module, "ZmqTransport", lambda *a, **k: object())
+    monkeypatch.setattr(
+        manager_module.FileMapper,
+        "from_offloading_spec",
+        lambda **k: SimpleNamespace(get_run_config=lambda: {}),
+    )
+    if view is None:
+        view = memoryview(bytearray(num_chunks * row_bytes)).cast(
+            "B", shape=(num_chunks, row_bytes)
+        )
+    mgr = P2PSecondaryTierManager(
+        offloading_spec=_init_offloading_spec(),
+        parent_ctx=_parent_ctx(view, lock),
+    )
+    mgr._control = SimpleNamespace(poll=lambda: [])
+    peer_id = "10.0.0.1:8000"
+    session = _FakeSession(peer_id=peer_id)
+    mgr._sessions[peer_id] = session
+    return mgr, view, session
 
 
 # ---------------------------------------------------------------------------
@@ -698,6 +761,251 @@ class TestSubmitLoad:
         assert mgr._finished_jobs == []
         assert "req-42" not in mgr._failed_req_ids
 
+    @pytest.mark.parametrize("request_finished", [False, True])
+    def test_untouched_destinations_fail_sentinel_validation(
+        self, monkeypatch, request_finished
+    ):
+        mgr, view, session = _make_real_load_manager(monkeypatch)
+        _fill_chunks(view, 16, [0], b"S")
+        _fill_chunks(view, 16, [1], b"T")
+        job = _job_metadata(
+            job_id=101,
+            keys=[OffloadKey(b"k1"), OffloadKey(b"k2")],
+            chunk_ids=[0, 1],
+            kv_params=_remote_prefiller_kv_params(kv_request_id="sentinel-req"),
+            req_id="sentinel-req",
+            is_promotion=True,
+        )
+        errors: list[str] = []
+        monkeypatch.setattr(
+            manager_module.logger,
+            "error",
+            lambda fmt, *args: errors.append(fmt % args),
+        )
+        mgr.on_new_request(job.req_context)
+
+        mgr.submit_load(job)
+        session._loads = [
+            LoadResult(
+                101,
+                "sentinel-req",
+                True,
+                request_finished=request_finished,
+            )
+        ]
+
+        assert list(mgr.get_finished_jobs()) == [JobResult(101, False)]
+        assert ("sentinel-req" in mgr._failed_req_ids) is not request_finished
+        assert errors
+        assert "peer=10.0.0.1:8000" in errors[0]
+        assert "kv_request_id=sentinel-req" in errors[0]
+        assert mgr._destination_validation_failures["10.0.0.1:8000"] == 1
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
+
+    def test_partially_overwritten_destinations_fail_sentinel_validation(
+        self, monkeypatch
+    ):
+        mgr, view, session = _make_real_load_manager(monkeypatch)
+        _fill_chunks(view, 16, [0], b"S")
+        _fill_chunks(view, 16, [1], b"T")
+        job = _job_metadata(
+            job_id=102,
+            keys=[OffloadKey(b"k1"), OffloadKey(b"k2")],
+            chunk_ids=[0, 1],
+            kv_params=_remote_prefiller_kv_params(),
+            is_promotion=True,
+        )
+
+        mgr.submit_load(job)
+        # Stop halfway through chunk 0 and fully write chunk 1.
+        view.cast("B")[:8] = b"P" * 8
+        _fill_chunks(view, 16, [1], b"R")
+        session._loads = [LoadResult(102, "req-1", True)]
+
+        assert list(mgr.get_finished_jobs()) == [
+            JobResult(
+                102,
+                False,
+                successful_keys=(OffloadKey(b"k2"),),
+            )
+        ]
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
+
+    def test_fully_overwritten_destinations_pass_sentinel_validation(self, monkeypatch):
+        mgr, view, session = _make_real_load_manager(monkeypatch)
+        job = _job_metadata(
+            job_id=103,
+            keys=[OffloadKey(b"k1"), OffloadKey(b"k2")],
+            chunk_ids=[0, 1],
+            kv_params=_remote_prefiller_kv_params(),
+        )
+
+        mgr.submit_load(job)
+        _fill_chunks(view, 16, [0], b"R")
+        _fill_chunks(view, 16, [1], b"Q")
+        session._loads = [LoadResult(103, "req-1", True)]
+
+        assert list(mgr.get_finished_jobs()) == [JobResult(103, True)]
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
+
+    def test_sentinel_guards_reject_invalid_and_overlapping_blocks(self, monkeypatch):
+        mgr, _, session = _make_real_load_manager(monkeypatch)
+        params = _remote_prefiller_kv_params()
+
+        duplicate = _job_metadata(
+            job_id=201,
+            keys=[OffloadKey(b"k1"), OffloadKey(b"k2")],
+            chunk_ids=[0, 0],
+            kv_params=params,
+            is_promotion=True,
+        )
+        with pytest.raises(ValueError, match="duplicate destination block ids"):
+            mgr.submit_load(duplicate)
+
+        out_of_range = _job_metadata(
+            job_id=202,
+            keys=[OffloadKey(b"k1")],
+            chunk_ids=[999],
+            kv_params=params,
+            is_promotion=True,
+        )
+        with pytest.raises(ValueError, match="out-of-range destination blocks"):
+            mgr.submit_load(out_of_range)
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
+        assert session.requests == []
+
+        first = _job_metadata(
+            job_id=203,
+            keys=[OffloadKey(b"k1")],
+            chunk_ids=[0],
+            kv_params=params,
+            is_promotion=True,
+        )
+        mgr.submit_load(first)
+        sentinel = mgr._load_sentinels[203]
+
+        overlapping = _job_metadata(
+            job_id=204,
+            keys=[OffloadKey(b"k2")],
+            chunk_ids=[0],
+            kv_params=params,
+            is_promotion=True,
+        )
+        with pytest.raises(RuntimeError, match="already guarded by load job 203"):
+            mgr.submit_load(overlapping)
+
+        assert mgr._load_sentinels == {203: sentinel}
+        assert mgr._load_job_to_req_id == {203: "test"}
+        assert session.requests == [(203, "req-1")]
+
+    def test_sentinel_state_clears_when_request_blocks_raises(self, monkeypatch):
+        mgr, _, session = _make_real_load_manager(monkeypatch)
+        job = _job_metadata(
+            job_id=211,
+            chunk_ids=[0],
+            kv_params=_remote_prefiller_kv_params(),
+            is_promotion=True,
+        )
+
+        def request_blocks_raises(*args):
+            raise RuntimeError("send failed")
+
+        monkeypatch.setattr(session, "request_blocks", request_blocks_raises)
+        with pytest.raises(RuntimeError, match="send failed"):
+            mgr.submit_load(job)
+
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
+
+    def test_sentinel_state_clears_when_session_is_reaped(self, monkeypatch):
+        mgr, _, session = _make_real_load_manager(monkeypatch)
+        job = _job_metadata(
+            job_id=221,
+            chunk_ids=[0],
+            kv_params=_remote_prefiller_kv_params(),
+            is_promotion=True,
+        )
+        mgr.submit_load(job)
+        session.alive = False
+        session._close_jobs = [221]
+        mgr._data = SimpleNamespace(remove_remote_peer=lambda _pid: None)
+
+        assert list(mgr.get_finished_jobs()) == [JobResult(221, False)]
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
+
+    def test_sentinel_failure_does_not_poison_later_loads_on_session(self, monkeypatch):
+        mgr, view, session = _make_real_load_manager(monkeypatch)
+        first = _job_metadata(
+            job_id=231,
+            keys=[OffloadKey(b"k1")],
+            chunk_ids=[0],
+            kv_params=_remote_prefiller_kv_params(kv_request_id="first"),
+            req_id="first",
+            is_promotion=True,
+        )
+        mgr.submit_load(first)
+        session._loads = [LoadResult(231, "first", True)]
+
+        assert list(mgr.get_finished_jobs()) == [JobResult(231, False)]
+        assert mgr._load_sentinels == {}
+
+        second = _job_metadata(
+            job_id=232,
+            keys=[OffloadKey(b"k2")],
+            chunk_ids=[0],
+            kv_params=_remote_prefiller_kv_params(kv_request_id="second"),
+            req_id="second",
+            is_promotion=True,
+        )
+        mgr.submit_load(second)
+        view.cast("B")[:16] = b"R" * 16
+        session._loads = [LoadResult(232, "second", True)]
+
+        assert list(mgr.get_finished_jobs()) == [JobResult(232, True)]
+        assert mgr._load_sentinels == {}
+        assert mgr._load_job_to_req_id == {}
+
+    def test_failed_load_does_not_publish_stale_destination_as_a_hit(
+        self, monkeypatch, manager_lock
+    ):
+        primary = CPUPrimaryTierOffloadingManager(
+            num_chunks=1, mmap_region=_mock_mmap_region(1, row_bytes=64)
+        )
+        mgr, view, session = _make_real_load_manager(
+            monkeypatch, view=primary.get_kv_memoryview(), lock=manager_lock
+        )
+        tiering = TieringOffloadingManager(
+            lock=manager_lock,
+            primary_tier=primary,
+            secondary_tiers=[mgr],
+            tier_poll_interval_s=0.0,
+        )
+        ctx = _req_context(_remote_prefiller_kv_params())
+        tiering.on_new_request(ctx)
+        key = OffloadKey(b"stale-key")
+        job = TieringTransferJob(
+            job_id=104,
+            keys=[key],
+            kind=JobKind.PROMOTION,
+            req_context=ctx,
+            alloc_fn=lambda keys, positions, req_ctx: tiering._promotion_allocation(
+                0, keys, positions, req_ctx
+            ),
+        )
+        tiering._register_job(job, tier_idx=0)
+        _fill_chunks(view, 64, [0], b"S")
+
+        mgr.submit_load(job)
+        session._loads = [LoadResult(104, "req-1", True)]
+        tiering._process_finished_jobs()
+
+        assert primary.lookup([key], ctx)[0] is LookupResult.MISS
+
     @pytest.mark.parametrize("symmetric", [False, True])
     @pytest.mark.parametrize("empty", [False, True])
     def test_pd_lookup_misses_after_first_fetch(self, monkeypatch, symmetric, empty):
@@ -777,9 +1085,18 @@ class TestPromotionLatency:
         def primary_alloc_fn(keys, _positions, ctx):
             return tiering_manager._promotion_allocation(0, keys, {}, ctx)
 
+        def write_destination(_job_id: int, block_ids: list[int]) -> None:
+            _fill_chunks(
+                p2p_tier._primary_kv_view,
+                p2p_tier._block_size_bytes,
+                block_ids,
+                b"R",
+            )
+
         session = _FakeSession(
             peer_id="10.0.0.1:8000",
             loads=[LoadResult(job_id=42, kv_request_id="req-1", success=True)],
+            on_load=write_destination,
         )
         p2p_tier._sessions[session.peer_id] = session
         p2p_tier._control = SimpleNamespace(poll=lambda: [])
@@ -1207,6 +1524,7 @@ class _FakeSession:
         close_failed_serves: list[ReqContext] | None = None,
         last_activity_at: float | None = None,
         close_retained: dict[int, frozenset[int]] | None = None,
+        on_load: Callable[[int, list[int]], None] | None = None,
     ) -> None:
         self.peer_id = peer_id
         self.alive = alive
@@ -1229,6 +1547,8 @@ class _FakeSession:
         self.notify_finishes: list[str] = []
         self.demand_reports: list[object] = []
         self._resolved_lookups: list[str] = []
+        self._on_load = on_load
+        self._load_blocks: dict[int, list[int]] = {}
         self.last_activity_at: float = (
             last_activity_at if last_activity_at is not None else time.monotonic()
         )
@@ -1249,6 +1569,10 @@ class _FakeSession:
         pass
 
     def poll(self):
+        if self._on_load is not None:
+            for lr in self._loads:
+                if lr.success:
+                    self._on_load(lr.job_id, self._load_blocks.pop(lr.job_id, []))
         result = SessionPollResult(
             loads=self._loads,
             stores=self._stores,
@@ -1269,6 +1593,7 @@ class _FakeSession:
 
     def request_blocks(self, job_id, kv_request_id, keys, block_ids):
         self.requests.append((job_id, kv_request_id))
+        self._load_blocks[job_id] = [int(block_id) for block_id in block_ids]
 
     def add_stored_blocks(self, kv_request_id, keys, block_ids, job_id):
         self.stores_added.append((kv_request_id, list(keys), block_ids, job_id))
@@ -1889,6 +2214,7 @@ class _FakeData:
         self.config_fingerprint = ""
         self.connect_compat_fields = {}
         self._remote_peers: dict[str, dict] = {}
+        self._remote_memory: dict[str, tuple[memoryview, int]] = {}
         self._inflight_done: list[int] = []
         self._next_id = 0
 
@@ -1916,9 +2242,18 @@ class _FakeData:
     def remove_remote_peer(self, peer_id: str) -> None:
         self._remote_peers.pop(peer_id, None)
 
+    def register_remote_memory(
+        self, peer_id: str, view: memoryview, block_size_bytes: int
+    ) -> None:
+        self._remote_memory[peer_id] = (view, block_size_bytes)
+
     def write_blocks(self, peer_id, local_idxs, remote_idxs):
         if peer_id not in self._remote_peers:
             return None
+        remote = self._remote_memory.get(peer_id)
+        if remote is not None:
+            view, block_size_bytes = remote
+            _fill_chunks(view, block_size_bytes, remote_idxs, uuid.uuid4().bytes)
         tid = self._next_id
         self._next_id += 1
         self._inflight_done.append(tid)
@@ -1959,8 +2294,16 @@ def _build_paired_managers(
 
     mgr_a._control = ctrl_a
     mgr_b._control = ctrl_b
-    mgr_a._data = _FakeData(mgr_a._local_id)
-    mgr_b._data = _FakeData(mgr_b._local_id)
+    data_a = _FakeData(mgr_a._local_id)
+    data_b = _FakeData(mgr_b._local_id)
+    data_a.register_remote_memory(
+        mgr_b._local_id, mgr_b._primary_kv_view, mgr_b._block_size_bytes
+    )
+    data_b.register_remote_memory(
+        mgr_a._local_id, mgr_a._primary_kv_view, mgr_a._block_size_bytes
+    )
+    mgr_a._data = data_a
+    mgr_b._data = data_b
 
     return mgr_a, mgr_b
 
@@ -4076,12 +4419,21 @@ def drain_peers(monkeypatch, drain_transports, manager_lock, request):
     peers = [
         P2PSecondaryTierManager(
             peer_spec,
-            _parent_ctx(memoryview(bytearray(65536)), manager_lock),
+            _parent_ctx(
+                memoryview(bytearray(16 * 4096)).cast("B", shape=(16, 4096)),
+                manager_lock,
+            ),
             host=host,
             port=port,
         )
         for peer_spec, host, port in [(spec, "A", 1), (second_spec, "B", 2)]
     ]
+    drain_transports[0].register_remote_memory(
+        peers[1]._local_id, peers[1]._primary_kv_view, peers[1]._block_size_bytes
+    )
+    drain_transports[1].register_remote_memory(
+        peers[0]._local_id, peers[0]._primary_kv_view, peers[0]._block_size_bytes
+    )
     try:
         yield peers
     finally:
@@ -4755,7 +5107,13 @@ class TestFailedRequestIsolation:
         )
         with caplog.at_level(logging.ERROR):
             mgr.submit_load(
-                _job_metadata(job_id=2, keys=[key], kv_params=params, req_id="req-B")
+                _job_metadata(
+                    job_id=2,
+                    keys=[key],
+                    chunk_ids=[1],
+                    kv_params=params,
+                    req_id="req-B",
+                )
             )
 
         assert "no active probes" in caplog.text
@@ -4808,7 +5166,13 @@ class TestFailedRequestIsolation:
         )
         with caplog.at_level(logging.ERROR):
             mgr.submit_load(
-                _job_metadata(job_id=2, keys=[key], kv_params=params, req_id="req-B")
+                _job_metadata(
+                    job_id=2,
+                    keys=[key],
+                    chunk_ids=[1],
+                    kv_params=params,
+                    req_id="req-B",
+                )
             )
         assert "no active probes" in caplog.text
         assert list(mgr.get_finished_jobs()) == [JobResult(job_id=2, success=False)]
@@ -4866,6 +5230,7 @@ class TestFailedRequestIsolation:
         mgr, session, conn, ctx_a, ctx_b, _ = self._shared_kv_id_double_fetch(caplog)
         mgr.on_request_finished(ctx_b)
         results = list(mgr.get_finished_jobs())
+        _fill_chunks(mgr._primary_kv_view, mgr._block_size_bytes, [0], b"R")
         conn.enqueue(
             {
                 TYPE_KEY: TransferDoneMsg.TYPE,
