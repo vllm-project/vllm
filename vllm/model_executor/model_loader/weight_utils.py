@@ -195,6 +195,15 @@ def get_quant_config(
     # ambiguous shorthands as `"mxfp4"`, `"mxfp8"`.
     online_args = model_config.quantization_config
 
+    def make_online_config(args: QuantizationConfigArgs) -> OnlineQuantizationConfig:
+        # Honor a platform's online config even when an ambiguous shorthand
+        # (e.g. mxfp8) first resolved to a serialized checkpoint config.
+        cls = quant_cls
+        if not issubclass(cls, OnlineQuantizationConfig):
+            cls = get_quantization_config("online")
+            assert issubclass(cls, OnlineQuantizationConfig)
+        return cls(args=args)
+
     def maybe_compose_online_quantization(
         checkpoint_config: QuantizationConfig,
     ) -> QuantizationConfig:
@@ -202,9 +211,7 @@ def get_quant_config(
             return checkpoint_config
         assert isinstance(online_args, QuantizationConfigArgs)
 
-        checkpoint_config.online_quantization_config = OnlineQuantizationConfig(
-            online_args
-        )
+        checkpoint_config.online_quantization_config = make_online_config(online_args)
         return checkpoint_config
 
     def make_checkpoint_config(config: dict[str, Any]) -> QuantizationConfig:
@@ -356,17 +363,13 @@ def get_quant_config(
             )
             fp8_args = resolve_quantization_config("fp8_per_tensor", online_args)
             assert fp8_args is not None
-            if issubclass(quant_cls, OnlineQuantizationConfig):
-                return quant_cls(args=fp8_args)
-            return OnlineQuantizationConfig(args=fp8_args)
+            return make_online_config(fp8_args)
         if model_config.quantization in _ONLINE_SHORTHANDS:
             assert not isinstance(online_args, dict)
             args = merge_quantization_config(
                 _ONLINE_SHORTHANDS[model_config.quantization], online_args
             )
-            if issubclass(quant_cls, OnlineQuantizationConfig):
-                return quant_cls(args=args)
-            return OnlineQuantizationConfig(args=args)
+            return make_online_config(args)
         return maybe_compose_online_quantization(quant_cls())
 
     config_files = glob.glob(os.path.join(hf_folder, "*.json"))
@@ -380,9 +383,7 @@ def get_quant_config(
             args = merge_quantization_config(
                 _ONLINE_SHORTHANDS[model_config.quantization], online_args
             )
-            if issubclass(quant_cls, OnlineQuantizationConfig):
-                return quant_cls(args=args)
-            return OnlineQuantizationConfig(args=args)
+            return make_online_config(args)
         raise ValueError(f"Cannot find the config file for {model_config.quantization}")
     if len(quant_config_files) > 1:
         raise ValueError(

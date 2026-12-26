@@ -148,3 +148,47 @@ def test_fp8_per_channel_checkpoint_method_uses_channel_key(
             assert layer.weight_scale.dtype == torch.float32
             assert torch.isfinite(layer.weight_scale).all()
             assert (layer.weight_scale > 0).all()
+
+
+def test_platform_direct_checkpoint_method(monkeypatch):
+    """An ambiguous shorthand on a dense checkpoint uses the online override."""
+    from tests.config_utils import create_test_model_config
+    from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+    from vllm import envs
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.layers.linear import (
+        ReplicatedLinear,
+        UnquantizedLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization import (
+        _CUSTOMIZED_METHOD_TO_QUANT_CONFIG,
+    )
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Static,
+    )
+    from vllm.model_executor.model_loader.weight_utils import get_quant_config
+
+    selected = UnquantizedLinearMethod()
+
+    class PlatformOnlineConfig(OnlineQuantizationConfig):
+        def get_checkpoint_method(self, layer, spec, default):
+            assert isinstance(layer, ReplicatedLinear)
+            assert spec.weight == kMxfp8Static
+            assert spec.activation == default
+            return selected
+
+    monkeypatch.setattr(envs, "VLLM_RELOAD_MODE", "direct")
+    monkeypatch.setitem(
+        _CUSTOMIZED_METHOD_TO_QUANT_CONFIG, "online", PlatformOnlineConfig
+    )
+    model = create_test_model_config(quantization="mxfp8")
+    config = get_quant_config(model, LoadConfig())
+    assert isinstance(config, PlatformOnlineConfig)
+    with override_parallel_groups(SingleRankGroup()):
+        linear = ReplicatedLinear(
+            32, 32, bias=False, quant_config=config, prefix="proj"
+        )
+    assert linear.quant_method is selected
