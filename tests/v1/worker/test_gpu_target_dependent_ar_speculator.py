@@ -26,6 +26,8 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
+from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as ar_module
+from vllm.v1.worker.gpu.spec_decode.mtp import speculator as mtp_module
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
     prepare_input_buffers,
@@ -561,6 +563,50 @@ def test_run_model_uses_complete_pcp_padding(monkeypatch, partitioned):
     torch.testing.assert_close(seen["is_padding"], gathered_is_padding)
     if partitioned:
         assert seen["is_padding"] is gathered_is_padding
+
+
+@pytest.mark.parametrize(
+    ("is_rocm", "shard_decodes", "target_mode", "draft_decode_mode"),
+    [
+        (True, True, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_DECODE_ONLY),
+        (True, True, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY),
+        (True, True, CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE),
+        (True, True, CUDAGraphMode.NONE, CUDAGraphMode.NONE),
+        (True, False, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+        (False, True, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+    ],
+)
+def test_mtp_draft_decode_uses_graphs_under_pcp(
+    monkeypatch, is_rocm, shard_decodes, target_mode, draft_decode_mode
+):
+    """The runner passes NONE under PCP: the draft prefill stays eager."""
+    monkeypatch.setattr(
+        mtp_module, "current_platform", SimpleNamespace(is_rocm=lambda: is_rocm)
+    )
+
+    def make_manager(vllm_config, device, mode, *args, **kwargs):
+        return SimpleNamespace(cudagraph_mode=mode)
+
+    monkeypatch.setattr(spec_module, "SpeculatorCudaGraphManager", make_manager)
+    monkeypatch.setattr(ar_module, "SpeculatorCudaGraphManager", make_manager)
+    speculator = object.__new__(mtp_module.MTPSpeculator)
+    speculator.device = torch.device("cpu")
+    speculator.max_num_reqs = 4
+    speculator.num_speculative_steps = 3
+    speculator.enable_adaptive_verification = False
+    speculator.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pcp_shard_decode_requests=shard_decodes),
+        compilation_config=SimpleNamespace(cudagraph_mode=target_mode),
+        get_decode_cudagraph_query_lens=lambda n: {n: 4},
+        get_draft_decode_cudagraph_request_sizes=lambda: [1, 2, 4],
+    )
+
+    speculator.init_cudagraph_manager(CUDAGraphMode.NONE)
+
+    prefill_manager = speculator.prefill_cudagraph_manager
+    assert prefill_manager.cudagraph_mode == CUDAGraphMode.NONE
+    decode_manager = speculator.decode_cudagraph_manager
+    assert decode_manager.cudagraph_mode == draft_decode_mode
 
 
 @pytest.mark.parametrize(

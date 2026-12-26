@@ -3,6 +3,11 @@
 
 import torch.nn as nn
 
+from vllm.config.compilation import CUDAGraphMode
+from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
+    AutoRegressiveSpeculator,
+)
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
@@ -11,6 +16,19 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 
 class MTPSpeculator(TargetDependentARSpeculator):
     share_mtp_topk_indices: bool = False
+
+    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        super().init_cudagraph_manager(cudagraph_mode)
+        if (
+            current_platform.is_rocm()
+            and self.vllm_config.parallel_config.pcp_shard_decode_requests
+        ):
+            # `cudagraph_mode` is NONE under PCP. Only the draft prefill needs
+            # that: the later steps run every row on every rank, so their graphs
+            # hold no PCP gather.
+            AutoRegressiveSpeculator.init_cudagraph_manager(
+                self, self.vllm_config.compilation_config.cudagraph_mode
+            )
 
     def load_draft_model(
         self,
