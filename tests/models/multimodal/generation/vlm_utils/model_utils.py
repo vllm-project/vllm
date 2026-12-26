@@ -151,9 +151,8 @@ def phi3v_vllm_to_hf_output(vllm_output: RunnerOutput, model: str) -> RunnerOutp
     """Sanitize vllm output [phi3v] to be comparable with hf output."""
     _, output_str, out_logprobs = vllm_output
 
-    output_str_without_image = re.sub(r"(<\|image_\d+\|>)+", "", output_str)
-    assert output_str_without_image[0] == " "
-    output_str_without_image = output_str_without_image[1:]
+    assert output_str[0] == " "
+    output_str_without_image = output_str[1:]
 
     hf_output_str = output_str_without_image + "<|end|><|endoftext|>"
 

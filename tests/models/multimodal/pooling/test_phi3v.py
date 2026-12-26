@@ -4,8 +4,8 @@
 import pytest
 import torch
 import torch.nn.functional as F
-import transformers.utils
 from PIL import Image
+from transformers import AutoModelForImageTextToText
 
 from vllm.assets.base import get_vllm_public_assets
 from vllm.assets.image import VLM_IMAGES_DIR
@@ -15,12 +15,6 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from ....conftest import IMAGE_ASSETS, HfRunner, PromptImageInput, VllmRunner
 from ....utils import large_gpu_test
 from ...utils import check_embeddings_close
-
-# BC for method that was deleted in Transformers v5.
-# Only needed for generating the HF reference.
-transformers.utils.is_flash_attn_greater_or_equal_2_10 = lambda: (
-    transformers.utils.is_flash_attn_greater_or_equal("2.1.0")
-)
 
 HF_TEXT_PROMPTS = [
     # T -> X
@@ -32,16 +26,16 @@ HF_TEXT_PROMPTS = [
 HF_IMAGE_PROMPTS = IMAGE_ASSETS.prompts(
     {
         # T + I -> X
-        "stop_sign": "<|image_1|> Select the portion of the image that isolates the object of the given label: The label of the object is stop sign",  # noqa: E501
+        "stop_sign": "<|image|> Select the portion of the image that isolates the object of the given label: The label of the object is stop sign",  # noqa: E501
         # I -> X
-        "cherry_blossom": "<|image_1|> Represent the given image for classification",  # noqa: E501
+        "cherry_blossom": "<|image|> Represent the given image for classification",  # noqa: E501
     }
 )
 
 MODELS = ["TIGER-Lab/VLM2Vec-Full"]
 
 SPECIAL_TOKEN_IMAGE_PROMPT = (
-    "\n<s><|user|>\n <|image_1|>\n\t <s>"
+    "\n<s><|user|>\n <|image|>\n\t <s>"
     "Represent the given image for classification<|end|>"
     "\n<|assistant|>\n"
 )
@@ -68,14 +62,12 @@ def _run_test(
     # if we run HF first, the cuda initialization will be done and it
     # will hurt multiprocessing backend with fork method (the default method).
     with vllm_runner(
-        model, runner="pooling", dtype=dtype, enforce_eager=True, trust_remote_code=True
+        model, runner="pooling", dtype=dtype, enforce_eager=True
     ) as vllm_model:
         vllm_outputs = vllm_model.embed(input_texts, images=input_images)
 
-    # use eager mode for hf runner, since phi3_v didn't work with flash_attn
-    hf_model_kwargs = {"_attn_implementation": "eager"}
     with hf_runner(
-        model, dtype=dtype, model_kwargs=hf_model_kwargs, trust_remote_code=True
+        model, dtype=dtype, auto_cls=AutoModelForImageTextToText
     ) as hf_model:
         all_inputs = hf_model.get_inputs(input_texts, images=input_images)
 
@@ -164,7 +156,6 @@ def test_models_image_special_tokens_processing(
     model_config = ModelConfig(
         model,
         runner="pooling",
-        trust_remote_code=True,
         dtype=dtype,
         max_model_len=1024,
     )
@@ -179,16 +170,13 @@ def test_models_image_special_tokens_processing(
 
     hf_processor = processor.info.get_hf_processor()
     hf_inputs = hf_processor(
-        SPECIAL_TOKEN_IMAGE_PROMPT,
+        text=SPECIAL_TOKEN_IMAGE_PROMPT,
         images=image,
         return_tensors="pt",
     )
 
-    image_token_id = hf_processor.get_special_image_token_id()
-    hf_prompt_token_ids = [
-        image_token_id if token_id < 0 else token_id
-        for token_id in hf_inputs["input_ids"][0].tolist()
-    ]
+    image_token_id = hf_processor.image_token_id
+    hf_prompt_token_ids = hf_inputs["input_ids"][0].tolist()
 
     prompt_token_ids = processed_inputs["prompt_token_ids"]
 

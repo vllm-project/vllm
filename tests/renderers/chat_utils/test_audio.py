@@ -139,6 +139,19 @@ def test_parse_chat_messages_empty_audio_embeds_with_uuid(
     assert_mm_uuids(mm_uuids, 1, modality="audio", expected_uuids=[uuid])
 
 
+def test_parse_chat_messages_numbers_each_audio(audio_embeds_model_config):
+    audio = {"type": "input_audio", "input_audio": None, "uuid": "abcd"}
+    conversation, _, _ = parse_chat_messages(
+        [{"role": "user", "content": [audio, audio]}],
+        audio_embeds_model_config,
+        content_format="string",
+    )
+    placeholder = "<|audio_bos|><|AUDIO|><|audio_eos|>"
+    assert conversation[0]["content"] == (
+        f"Audio 1: {placeholder}\nAudio 2: {placeholder}"
+    )
+
+
 def test_parse_chat_messages_audio_embeds_with_string(
     audio_embeds_model_config,
 ):

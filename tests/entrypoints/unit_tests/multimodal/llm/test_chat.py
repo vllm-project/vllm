@@ -19,7 +19,6 @@ def vision_llm(vllm_runner):
         max_model_len=4096,
         max_num_seqs=5,
         enforce_eager=True,
-        trust_remote_code=True,
         limit_mm_per_prompt={"image": 2},
         seed=0,
     ) as runner:

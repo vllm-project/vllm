@@ -59,9 +59,9 @@ def get_model_prompts(
 
     Example for phi3v, given the base_prompt: "<image>What is the season?"
         1. Replace img placeholder(s)
-          -> "<|image_1|>\nWhat is the season?"
+          -> "<|image|>\nWhat is the season?"
         2. Apply prompt formatter:
-          -> <|user|>\n<|image_1|>\nWhat is the season?<|end|>\n<|assistant|>\n
+          -> <|user|>\n<|image|>\nWhat is the season?<|end|>\n<|assistant|>\n
     """
     assert isinstance(base_prompts, (list, tuple))
     model_prompts = []
