@@ -691,25 +691,20 @@ def test_cache_ttl_expiry():
         assert not cache_path.exists()
 
 
-def test_cache_lru_eviction():
-    """Oldest entries are evicted when cache exceeds size budget."""
-    with TemporaryDirectory() as cache_dir:
-        # Set a very small max size: 100 bytes
-        connector = _make_cached_connector(cache_dir, max_mb=0)
-        connector._media_cache_max_bytes = 100
+@pytest.mark.parametrize("size", [1, MiB_bytes // 2], ids=["tiny", "regular"])
+def test_cache_lru_eviction(tmp_path, size):
+    """The two newest entries fit exactly, counting at least 4 KiB per file."""
+    connector = _make_cached_connector(tmp_path, max_mb=1)
+    urls = [f"https://example.com/{i}.png" for i in range(3)]
+    payloads = [b"a" * size, b"b" * (MiB_bytes - max(size, 4096)), b"c" * size]
+    now = time.time()
+    for i, (url, data) in enumerate(zip(urls, payloads)):
+        connector._put_cached_bytes(url, data)
+        os.utime(connector._media_cache_path(url), (now + i, now + i))
 
-        # Write three 50-byte entries (total 150 > 100 budget)
-        urls = [f"https://example.com/{i}.png" for i in range(3)]
-        for i, url in enumerate(urls):
-            connector._put_cached_bytes(url, b"x" * 50)
-            # Stagger mtime so eviction order is deterministic
-            path = connector._media_cache_path(url)
-            os.utime(path, (time.time() + i, time.time() + i))
-
-        # The oldest entry (urls[0]) should have been evicted
-        assert connector._get_cached_bytes(urls[0]) is None
-        # The newest entries should still be present
-        assert connector._get_cached_bytes(urls[2]) == b"x" * 50
+    assert connector._get_cached_bytes(urls[0]) is None
+    assert connector._get_cached_bytes(urls[1]) == payloads[1]
+    assert connector._get_cached_bytes(urls[2]) == payloads[2]
 
 
 def test_cache_ttl_eviction_during_write():
@@ -826,3 +821,59 @@ async def test_fetch_image_cache_evicted_after_stat(cached_image_eviction, use_a
     assert _image_equals(image, expected)
     assert cache_path.read_bytes() == cached_bytes
     assert _image_equals(reader.fetch_image(url), expected)
+
+
+class _StaticBytesConnection(HTTPConnection):
+    def __init__(self, payload: bytes) -> None:
+        super().__init__()
+        self.payload = payload
+
+    def get_bytes(self, url, **kwargs):
+        return self.payload
+
+    async def async_get_bytes(self, url, **kwargs):
+        return self.payload
+
+
+def test_empty_payload_not_cached(tmp_path):
+    connector = _make_cached_connector(tmp_path)
+    connector._put_cached_bytes("https://example.com/empty.png", b"")
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_undecodable_http_media_not_cached(tmp_path, monkeypatch, use_async):
+    monkeypatch.setenv("VLLM_MEDIA_CACHE", str(tmp_path))
+    connector = MediaConnector(connection=_StaticBytesConnection(b"not an image"))
+    url = "https://example.com/image.png"
+
+    with pytest.raises(ValueError, match="Failed to load image"):
+        if use_async:
+            await connector.fetch_image_async(url)
+        else:
+            connector.fetch_image(url)
+
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_valid_http_media_is_cached_after_decode(
+    tmp_path, monkeypatch, use_async
+):
+    monkeypatch.setenv("VLLM_MEDIA_CACHE", str(tmp_path))
+    buf = BytesIO()
+    Image.new("RGB", (1, 1)).save(buf, format="PNG")
+    payload = buf.getvalue()
+    connector = MediaConnector(connection=_StaticBytesConnection(payload))
+    url = "https://example.com/tiny.png"
+
+    image = (
+        await connector.fetch_image_async(url)
+        if use_async
+        else connector.fetch_image(url)
+    )
+    assert image.size == (1, 1)
+    (cached,) = tmp_path.iterdir()
+    assert cached.read_bytes() == payload
