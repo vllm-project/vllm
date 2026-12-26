@@ -17,6 +17,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 import json
 import os
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
@@ -46,6 +47,7 @@ from vllm.v1.kv_offload.tiering.base import (
 from vllm.v1.kv_offload.tiering.fs.io import (
     batch_load_block,
     batch_store_block,
+    load_block,
     probe_o_direct,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
@@ -104,6 +106,7 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: Locality | str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        batch_read_threads: int | None = None,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -113,6 +116,8 @@ class FileSystemTierManager(SecondaryTierManager):
         root_dir: Root directory for block files.
         n_read_threads: Number of read-priority I/O threads.
         n_write_threads: Number of write-priority I/O threads.
+        batch_read_threads: Total number of block files to read in parallel
+            across all promotions. Defaults to 1.
         enable_kv_events: Emit BlockStored KV events for blocks
             successfully stored to this tier.
         locality: Whether this tier's storage is LOCAL or REMOTE relative
@@ -138,6 +143,14 @@ class FileSystemTierManager(SecondaryTierManager):
         self._job_errors: dict[JobId, Exception] = {}
 
         self._block_size: int = self.block_size_bytes
+        # A promotion job normally contains many independent block files. The
+        # shared executor lets all promotions overlap those reads while
+        # keeping total filesystem concurrency bounded.
+        self._batch_read_threads = (
+            1 if batch_read_threads is None else int(batch_read_threads)
+        )
+        if self._batch_read_threads < 1:
+            raise ValueError("batch_read_threads must be at least one")
 
         # Opt in; FileMapper enables it only for a parallelism-invariant block.
         self.file_mapper = FileMapper.from_offloading_spec(
@@ -181,6 +194,10 @@ class FileSystemTierManager(SecondaryTierManager):
         )
 
         self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
+        self._io_executor = ThreadPoolExecutor(
+            max_workers=self._batch_read_threads,
+            thread_name_prefix="vllm_kv_fs_io",
+        )
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
 
@@ -245,13 +262,38 @@ class FileSystemTierManager(SecondaryTierManager):
             assert len(paths) == len(offsets)
 
             try:
-                batch_load_block(
-                    paths,
-                    self._primary_kv_view,
-                    offsets,
-                    self._block_size,
-                    self._use_o_direct,
-                )
+                if self._batch_read_threads == 1:
+                    batch_load_block(
+                        paths,
+                        self._primary_kv_view,
+                        offsets,
+                        self._block_size,
+                        self._use_o_direct,
+                    )
+                else:
+                    futures = [
+                        self._io_executor.submit(
+                            load_block,
+                            path,
+                            self._primary_kv_view,
+                            offset,
+                            self._block_size,
+                            self._use_o_direct,
+                        )
+                        for path, offset in zip(paths, offsets)
+                    ]
+                    try:
+                        for future in futures:
+                            future.result()
+                    except OSError as exc:
+                        for future in futures:
+                            future.cancel()
+                        exc.__dict__["num_succeeded"] = 0
+                        raise
+                    except Exception:
+                        for future in futures:
+                            future.cancel()
+                        raise
                 record.transferred_blocks = len(paths)
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded
@@ -380,3 +422,4 @@ class FileSystemTierManager(SecondaryTierManager):
         self._lookup_manager.shutdown()
         with self._drain_scope():
             self._pool.shutdown(wait=True)
+        self._io_executor.shutdown(wait=True)

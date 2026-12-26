@@ -242,3 +242,19 @@ def batch_load_block(
                 # The C path sets the same attribute via PyObject_SetAttrString.
                 exc.num_succeeded = i  # type: ignore[attr-defined]
                 raise
+
+
+def load_block(
+    path: str,
+    view: memoryview,
+    offset: int,
+    block_size: int,
+    use_o_direct: bool = True,
+) -> None:
+    """Load one KV block for the manager-level shared I/O executor."""
+    view_b = view.cast("B")
+    _validate_offsets(view_b, [offset], block_size)
+    if _HAS_FSIO_C:
+        view_slice = view_b[offset : offset + block_size]
+        return batch_load_block_C([path], [view_slice], use_o_direct)
+    return _load_block(path, view_b, offset, block_size, use_o_direct)
