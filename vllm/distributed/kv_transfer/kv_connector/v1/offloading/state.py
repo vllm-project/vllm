@@ -22,6 +22,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     DFlashSlidingWindowManager,
+    MambaManager,
     RSWAManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
@@ -78,6 +79,15 @@ class GroupOffloadConfig(NamedTuple):
         return self.sliding_window_size_in_chunks is not None or issubclass(
             self.manager_cls, RSWAManager
         )
+
+    @property
+    def has_anchored_load(self) -> bool:
+        """Whether loads are anchored at the request end (DFlash).
+
+        Such a group's boundary chunks are not addressed by the same
+        token-position walk as full-attention and recurrent groups.
+        """
+        return issubclass(self.manager_cls, DFlashSlidingWindowManager)
 
     def cache_hit_first_chunk(self, num_tokens: int) -> int | None:
         """First chunk a DFlash hit for `num_tokens` reads; None for other groups."""
@@ -160,6 +170,32 @@ class SchedulerOffloadConfig(NamedTuple):
     def supports_handoff(self) -> bool:
         """Whether the KV cache manager can hand off state blocks."""
         return any(cfg.requires_cow_source for cfg in self.kv_group_configs)
+
+    @property
+    def supports_hybrid_backfill(self) -> bool:
+        """Whether one boundary chunk restores every group's state.
+
+        The boundary walk loads a single chunk per group at a common token
+        boundary, so every group must share one chunk size and resume from
+        that one chunk. Full-attention groups and one-chunk windows (Mamba
+        included) qualify; wider sliding windows and end-anchored DFlash
+        loads do not.
+        """
+        chunk_sizes = {cfg.tokens_per_chunk for cfg in self.kv_group_configs}
+        has_recurrent_state = any(
+            isinstance(cfg.manager_config.params, MambaManager.Params)
+            and cfg.manager_config.params.enable_prefix_caching
+            for cfg in self.kv_group_configs
+        )
+        return (
+            has_recurrent_state
+            and len(chunk_sizes) == 1
+            and all(
+                (cfg.sliding_window_size_in_chunks or 1) == 1
+                and not cfg.has_anchored_load
+                for cfg in self.kv_group_configs
+            )
+        )
 
     @property
     def partial_tail_block_size(self) -> int:

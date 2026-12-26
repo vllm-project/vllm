@@ -241,7 +241,7 @@ class KVConnectorBase_V1(ABC):
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int] | None:
         """Resolve a divergent local hybrid hit by backfilling external state.
 
         Only consulted for connectors with
@@ -264,7 +264,9 @@ class KVConnectorBase_V1(ABC):
             beyond it asynchronously, making
             `num_local_tokens + num_external_tokens` a resume boundary with
             valid state in every group. `(0, 0)` if no boundary can be
-            backed.
+            backed, or `None` if a boundary is committed but not readable
+            yet and the caller should retry on a later step.
+
         """
         return (0, 0)
 

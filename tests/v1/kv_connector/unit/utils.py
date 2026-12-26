@@ -712,6 +712,7 @@ class MockKVConfig:
     num_defers_before_matching: int = 0
     supports_divergent_local_hybrid_hits: bool = False
     hybrid_backfill_tokens: tuple[int, int] = (0, 0)
+    hybrid_backfill_pending: bool = False
 
 
 class MockKVConnectorMetadata(KVConnectorMetadata):
@@ -743,6 +744,7 @@ class MockKVConnector(KVConnectorBase_V1):
             hybrid_backfill_tokens=tuple(
                 extra_config.get("hybrid_backfill_tokens", (0, 0))
             ),
+            hybrid_backfill_pending=extra_config.get("hybrid_backfill_pending", False),
         )
         self._defers_left: defaultdict[str, int] = defaultdict(
             lambda: self.config.num_defers_before_matching
@@ -766,7 +768,9 @@ class MockKVConnector(KVConnectorBase_V1):
         self,
         request: Request,
         num_computed_tokens: int,
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int] | None:
+        if self.config.hybrid_backfill_pending:
+            return None
         return self.config.hybrid_backfill_tokens
 
     def update_state_after_alloc(

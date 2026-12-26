@@ -933,17 +933,34 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int] | None:
         # Only consulted when no connector had matched tokens, so no
         # connector has been assigned to this request yet.
-        for i, c in enumerate(self._connectors):
-            num_local, num_external = c.get_hybrid_backfill_tokens(
-                request, num_computed_tokens
-            )
-            if num_external > 0:
+        for i, connector in enumerate(self._connectors):
+            result = connector.get_hybrid_backfill_tokens(request, num_computed_tokens)
+            if result is None:
+                # The child committed a boundary that is still being
+                # promoted. Remember it for the non-range load path and let
+                # the scheduler retry.
+                if not self._range_load:
+                    self._requests_to_connector[request.request_id] = i
+                return None
+            num_local, num_external = result
+            if num_external <= 0:
+                continue
+            if self._range_load:
+                load_modes = tuple(j == i for j in range(len(self._connectors)))
+                self._load_plans[request.request_id] = self._single_load_plan(
+                    request,
+                    i,
+                    num_local,
+                    num_local + num_external,
+                    load_modes,
+                )
+            else:
                 # The connector serving the backfill is assigned the request.
                 self._requests_to_connector[request.request_id] = i
-                return (num_local, num_external)
+            return (num_local, num_external)
         return (0, 0)
 
     def update_state_after_alloc(

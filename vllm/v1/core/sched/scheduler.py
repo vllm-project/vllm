@@ -1377,12 +1377,15 @@ class Scheduler(SchedulerInterface):
                             load_kv_async &= num_external_computed_tokens > 0
 
                         if hit_diverged and num_external_computed_tokens == 0:
-                        if hit_diverged and num_external_computed_tokens == 0:
-                            backfill_local, backfill_ext = (
-                                self.connector.get_hybrid_backfill_tokens(
-                                    request, block_aligned_local
-                                )
+                            backfill = self.connector.get_hybrid_backfill_tokens(
+                                request, block_aligned_local
                             )
+                            if backfill is None:
+                                # The boundary is committed but not readable
+                                # yet; retry on a later step.
+                                skip_request(request_queue)
+                                continue
+                            backfill_local, backfill_ext = backfill
                             if backfill_ext > 0:
                                 # A full per-group boundary at or below the
                                 # divergent hit restores the lagging Mamba

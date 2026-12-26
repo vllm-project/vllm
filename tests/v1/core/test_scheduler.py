@@ -9838,6 +9838,7 @@ def _create_hybrid_mamba_connector_scheduler(
     num_blocks: int = 100,
     supports_divergent_hits: bool = True,
     hybrid_backfill: tuple[int, int] = (0, 0),
+    hybrid_backfill_pending: bool = False,
 ) -> Scheduler:
     """FA + Mamba ("align" cache mode) scheduler with a MockKVConnector."""
     model_config = ModelConfig(
@@ -9865,6 +9866,7 @@ def _create_hybrid_mamba_connector_scheduler(
                 "is_async": False,
                 "supports_divergent_local_hybrid_hits": supports_divergent_hits,
                 "hybrid_backfill_tokens": hybrid_backfill,
+                "hybrid_backfill_pending": hybrid_backfill_pending,
             },
         ),
     )
@@ -10101,20 +10103,7 @@ def test_hybrid_fa_deeper_hit_backfilled_by_connector(
     assert isinstance(manager.coordinator, HybridKVCacheCoordinator)
 
     # Seed a 4-block prefix in both groups.
-    [fill] = create_requests(
-        num_requests=1,
-        num_tokens=4 * block_size,
-        max_tokens=1,
-        same_prompt=True,
-        block_size=block_size,
-        req_ids=["fill"],
-    )
-    computed_blocks, num_computed, _ = manager.get_computed_blocks(fill)
-    blocks = manager.allocate_slots(
-        fill, fill.num_tokens, num_computed, computed_blocks
-    )
-    mamba_ids = [b.block_id for b in blocks.blocks[1]]
-    manager.free(fill)
+    _, mamba_ids = _seed_hybrid_prefix(manager, 4, block_size)
 
     # Keep all FA blocks; evict every mamba state but block 0. FA reaches 4
     # blocks, the mamba hit only reaches 1 -> diverged (FA > Mamba).
@@ -10139,22 +10128,45 @@ def test_hybrid_fa_deeper_hit_backfilled_by_connector(
         # The backfilled boundary is loaded asynchronously.
         assert replay.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         assert replay.num_computed_tokens == expected_num_computed
-        recv_done = dataclasses.replace(
-            ModelRunnerOutput(
-                req_ids=[],
-                req_id_to_index={},
-                sampled_token_ids=[],
-                logprobs=None,
-                prompt_logprobs_dict={},
-                pooler_output=[],
-            ),
-            kv_connector_output=KVConnectorOutput(finished_recving=[replay.request_id]),
+        from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output([], finished_recving=[replay.request_id]),
         )
-        scheduler.update_from_output(output, recv_done)
         output = scheduler.schedule()
         assert replay.status == RequestStatus.RUNNING
-    num_scheduled = output.num_scheduled_tokens[replay.request_id]
-    assert replay.num_tokens - num_scheduled == expected_num_computed
+    [new_req] = output.scheduled_new_reqs
+    assert new_req.num_computed_tokens == expected_num_computed
+
+
+def test_hybrid_fa_deeper_hit_backfill_pending_defers():
+    """A committed boundary that is not readable yet defers the request."""
+    block_size = 16
+    scheduler = _create_hybrid_mamba_connector_scheduler(
+        matched_tokens=0,
+        supports_divergent_hits=True,
+        hybrid_backfill=(32, 16),
+        hybrid_backfill_pending=True,
+    )
+    manager = scheduler.kv_cache_manager
+    _, mamba_ids = _seed_hybrid_prefix(manager, 4, block_size)
+    manager.block_pool.evict_blocks({mamba_ids[1], mamba_ids[2], mamba_ids[3]})
+
+    [replay] = create_requests(
+        num_requests=1,
+        num_tokens=6 * block_size,
+        max_tokens=1,
+        same_prompt=True,
+        block_size=block_size,
+        req_ids=["replay"],
+    )
+    scheduler.add_request(replay)
+    output = scheduler.schedule()
+
+    assert replay.status == RequestStatus.WAITING
+    assert not output.scheduled_new_reqs
+    assert replay.request_id not in output.num_scheduled_tokens
 
 
 def _make_encoder_instance_request(scheduler, text_prefix=8, image_tokens=16):

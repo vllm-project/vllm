@@ -916,6 +916,29 @@ offload, like eager offload, can serve a CPU hit up to the prompt's last
 `prefix_match_unit` boundary, even when that boundary is not a multiple of the
 scheduler block size.
 
+## Divergent local hybrid hits
+
+Hybrid models (full attention + Mamba/GDN) can have per-group local prefix
+hits diverge under eviction: the full-attention prefix survives deeper than
+the recurrent state. When every Mamba group is offloaded with prefix caching,
+the offloading connector reports the divergent-hybrid-hit capability and can
+restore the missing recurrent state from the tier.
+
+If the tier holds the chunks past the deep full-attention hit, the normal
+lookup keeps that hit and loads the suffix. If it does not, the connector
+probes downwards for the deepest boundary whose complete per-group chunk set
+is in the tier, keeps the local prefix below it, and loads just that boundary
+chunk. The probe commits the boundary through the same `commit_hits` path as
+a normal load, so tier promotions and pending chunks are handled; a boundary
+that is still being promoted defers the request to a later step instead of
+loading it early.
+
+The capability is limited to configurations where one boundary chunk restores
+every group: a single chunk size across offloaded groups, no sliding window
+wider than one chunk, and no end-anchored (DFlash) loads. Other
+configurations keep the conservative reconcile to the boundary every group
+agrees on.
+
 ## Core dumps
 
 On Linux, `SimpleCPUOffloadConnector` and `OffloadingConnector` leave their CPU
