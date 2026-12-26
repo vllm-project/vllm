@@ -3714,19 +3714,26 @@ def _run_spec_verify_steps(
         scheduler.update_draft_token_ids(DraftTokenIds([rid], [spec]))
         output = scheduler.schedule()
         model_output = _mk_output([out], num_drafted, num_verified)
+        if scheduler.spec_decode_metrics_level == "replay":
+            model_output.replay_draft_token_ids = [spec]
         scheduler.update_from_output(output, model_output)
     return req
 
 
 @pytest.mark.parametrize(
-    "drafted_per_step, verified_per_step", [(None, None), ([3, 3, 2], [3, 2, 1])]
+    "level, drafted_per_step, verified_per_step",
+    [
+        ("detailed", None, None),
+        ("detailed", [3, 3, 2], [3, 2, 1]),
+        ("replay", [3, 3, 2], [3, 2, 1]),
+    ],
 )
 def test_per_request_spec_decode_detailed_records_per_step(
-    drafted_per_step, verified_per_step
+    level, drafted_per_step, verified_per_step
 ):
     scheduler = create_scheduler(
         num_speculative_tokens=3,
-        per_request_spec_decode_metrics="detailed",
+        per_request_spec_decode_metrics=level,
     )
     # Three verify steps for one request; num_accepted = len(output) - 1, so the
     # outputs below accept 3, 1, then 0 drafts across the steps. The model
@@ -3749,6 +3756,43 @@ def test_per_request_spec_decode_detailed_records_per_step(
     assert payload["per_step_drafted"] == (drafted_per_step or [3, 3, 3])
     assert payload["per_step_verified"] == (verified_per_step or [3, 3, 3])
     assert payload["num_spec_steps"] == 3
+    if level == "replay":
+        assert payload["per_step_anchor"] == [1, 5, 7]
+        # Include rejected and unverified IDs, but not stale slots.
+        assert payload["per_step_draft_token_ids"] == [[1, 2, 3], [5, 6, 7], [9, 10]]
+
+
+def test_anchor_replay_uses_worker_order_instead_of_async_placeholders():
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        speculative_method="ngram_gpu",
+        num_speculative_tokens=2,
+        per_request_spec_decode_metrics="replay",
+    )
+    a, b = create_requests(num_requests=2, num_tokens=1)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[a.request_id, b.request_id], sampled_token_ids=[[3], [4]]
+        ),
+    )
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[b.request_id, a.request_id],
+            sampled_token_ids=[[9], [1, 8]],
+            num_drafted_tokens_per_req=[1, 2],
+            num_verified_tokens_per_req=[1, 2],
+            replay_draft_token_ids=[[5, -1], [1, 2]],
+        ),
+    )
+    assert a.spec_decode_metrics is not None and b.spec_decode_metrics is not None
+    assert a.spec_decode_metrics.per_step_draft_token_ids == [[1, 2]]
+    assert b.spec_decode_metrics.per_step_draft_token_ids == [[5]]
+    assert a.spec_decode_metrics.per_step_accepted == [1]
+    assert b.spec_decode_metrics.per_step_accepted == [0]
 
 
 def test_spec_decode_stats_keep_batch_after_empty_draft():

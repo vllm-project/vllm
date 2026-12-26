@@ -235,6 +235,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
+        self._replay_drafts = (
+            vllm_config.observability_config.per_request_spec_decode_metrics == "replay"
+        )
         self._draft_workspace_lane = int(
             self.speculative_config is not None
             and self.speculative_config.uses_separate_workspace_lane
@@ -2514,9 +2517,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch, FieldCaptureContext(hidden_states=hidden_states)
             )
 
-        num_drafted_tokens_per_req, num_verified_tokens_per_req = (
-            self._get_num_drafted_and_verified(input_batch)
-        )
+        num_drafted, num_verified, replay_ids = self._get_draft_stats(input_batch)
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -2526,8 +2527,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             copy_stream=self.output_copy_stream,
             check_ep_fault=self.check_ep_fault,
             pending_aux_output=pending_aux_output,
-            num_drafted_tokens_per_req=num_drafted_tokens_per_req,
-            num_verified_tokens_per_req=num_verified_tokens_per_req,
+            num_drafted_tokens_per_req=num_drafted,
+            num_verified_tokens_per_req=num_verified,
+            replay_draft_token_ids=replay_ids,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 
@@ -2631,19 +2633,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         return self.kv_connector.add_kv_checksums(async_output)
 
-    def _get_num_drafted_and_verified(
+    def _get_draft_stats(
         self, input_batch: InputBatch
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Drafted and verified draft tokens per request.
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Drafted and verified counts, plus optional proposal IDs in batch order.
 
         Must run before the drafter overwrites the draft tokens being verified.
         """
         if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
-            return None, None
+            return None, None, None
         counts = self.model_state.take_draft_counts(input_batch)
-        if counts is not None:
-            return counts
+        if counts is not None and not self._replay_drafts:
+            return *counts, None
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+        if counts is not None:
+            return *counts, draft_tokens
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
         if self.draft_early_exit is not None:
@@ -2653,7 +2657,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
-        return num_drafted, num_verified
+        return num_drafted, num_verified, draft_tokens if self._replay_drafts else None
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.draft_tokens_handler.get_draft_tokens()

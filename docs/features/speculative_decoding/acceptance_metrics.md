@@ -12,8 +12,8 @@ spec-decode metrics exposed at `/metrics`.
 
 ## Enabling
 
-Start the server with `--per-request-spec-decode-metrics` set to `summary` or
-`detailed` (default `none`):
+Start the server with `--per-request-spec-decode-metrics` set to `summary`,
+`detailed`, or `replay` (default `none`):
 
 ```bash
 vllm serve <target-model> \
@@ -26,6 +26,7 @@ vllm serve <target-model> \
 | `none` (default) | No collection; responses are unchanged. |
 | `summary` | Acceptance metrics per request. |
 | `detailed` | `summary` plus ordered per-step arrays. |
+| `replay` | `detailed` plus absolute anchors and full draft token IDs. |
 
 Collection is gated at the source: with `none`, nothing is accumulated.
 
@@ -80,8 +81,22 @@ With `detailed`, ordered arrays are added, one entry per verification step:
 | `per_step_verified` | Verified draft count at each step. |
 
 `metrics.speculative_decoding` is present whenever `--per-request-spec-decode-metrics`
-is `summary`/`detailed`, speculative decoding is enabled, and `n == 1` (with an
+is enabled, speculative decoding is active, and `n == 1` (with an
 all-zero histogram if the request drafted nothing). It is `null` otherwise.
+
+## Anchor replay
+
+Use `replay` only on trusted autoregressive MRV2 endpoints. It exposes rejected
+tokens and transfers up to one extra draft block per verification step. Offline,
+set `LLM(..., per_request_spec_decode_metrics="replay")` and read
+`result.outputs[0].spec_decode_metrics.to_dict()`.
+
+For step `i`, `per_step_anchor[i]` indexes the last committed token in the
+prompt plus generated IDs (zero-based). Score the full branch with
+`trajectory[:anchor + 1] + per_step_draft_token_ids[i]` using original IDs.
+The proposal excludes padding, corrections and bonus tokens. For example,
+if two tokens of `[11, 12, 13, 14]` were accepted and three verified, `13`
+was rejected and `14` was unverified. Counts precede stop or length truncation.
 
 ## Streaming
 

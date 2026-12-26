@@ -107,7 +107,7 @@ from vllm.config.multimodal import (
     MMProcessorDevice,
     MMTensorIPC,
 )
-from vllm.config.observability import DetailedTraceModules
+from vllm.config.observability import DetailedTraceModules, SpecDecodeMetricsLevel
 from vllm.config.offload import OffloadBackend
 from vllm.config.parallel import (
     All2AllBackend,
@@ -753,7 +753,7 @@ class EngineArgs:
     collect_detailed_traces: list[DetailedTraceModules] | None = (
         ObservabilityConfig.collect_detailed_traces
     )
-    per_request_spec_decode_metrics: Literal["none", "summary", "detailed"] = (
+    per_request_spec_decode_metrics: SpecDecodeMetricsLevel = (
         ObservabilityConfig.per_request_spec_decode_metrics
     )
     kv_cache_metrics: bool = ObservabilityConfig.kv_cache_metrics

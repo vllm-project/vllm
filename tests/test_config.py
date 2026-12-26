@@ -812,7 +812,7 @@ def test_per_request_spec_decode_metrics_requires_spec_decode():
     # The flag only makes sense with speculative decoding configured; enabling
     # it without --speculative-config should fail fast rather than silently
     # produce no metrics.
-    for level in ("summary", "detailed"):
+    for level in ("summary", "detailed", "replay"):
         with pytest.raises(ValueError, match="speculative"):
             VllmConfig(
                 observability_config=ObservabilityConfig(

@@ -369,7 +369,8 @@ class RequestSpecDecodeMetrics:
     Accumulates, over one sequence's verify steps, a histogram of accepted
     draft-token counts (`j`, draft-only) and the total number of proposed
     draft tokens. When `detailed` is requested it also records the ordered
-    per-step accepted/proposed sequences (`summary` omits them). Tracked per
+    per-step counts. Replay additionally records the last committed position
+    and all original draft IDs before verification or stop truncation. Tracked per
     engine `Request` (one per sampled sequence, so `n > 1` yields one per
     child), surfaced via `EngineCoreOutput` and the response
     `metrics.speculative_decoding` for single-sequence requests (see
@@ -383,13 +384,15 @@ class RequestSpecDecodeMetrics:
         num_draft_tokens: Total proposed draft tokens, including
             grammar-invalid ones.
         per_step_accepted: Ordered accepted-draft count per verify step
-            (`detailed` only; empty otherwise).
+            (`detailed` and `replay` only).
         per_step_drafted: Ordered proposed-draft count per verify step
-            (`detailed` only; empty otherwise).
+            (`detailed` and `replay` only).
         num_verified_tokens: Total draft tokens the target model ran a forward
             pass on.
         per_step_verified: Ordered verified-draft count per verify step
-            (`detailed` only; empty otherwise).
+            (`detailed` and `replay` only).
+        per_step_anchor: Last committed token position before each step (replay).
+        per_step_draft_token_ids: Unpadded proposals including rejected IDs (replay).
     """
 
     num_spec_tokens: int
@@ -399,6 +402,8 @@ class RequestSpecDecodeMetrics:
     per_step_drafted: list[int] = field(default_factory=list)
     num_verified_tokens: int = 0
     per_step_verified: list[int] = field(default_factory=list)
+    per_step_anchor: list[int] = field(default_factory=list)
+    per_step_draft_token_ids: list[list[int]] = field(default_factory=list)
 
     @classmethod
     def new(cls, num_spec_tokens: int) -> "RequestSpecDecodeMetrics":
@@ -413,7 +418,24 @@ class RequestSpecDecodeMetrics:
         num_accepted: int,
         num_verified_tokens: int,
         detailed: bool = False,
+        *,
+        anchor: int | None = None,
+        draft_token_ids: list[int] | None = None,
     ) -> None:
+        if anchor is not None:
+            # Early exit can leave stale IDs past the actual proposal width.
+            proposal = (draft_token_ids or [])[:num_draft_tokens]
+            if (
+                draft_token_ids is None
+                or len(proposal) != num_draft_tokens
+                or not 0 <= num_accepted <= num_verified_tokens <= num_draft_tokens
+                or num_draft_tokens > self.num_spec_tokens
+                or any(t < 0 for t in proposal)
+            ):
+                raise ValueError("Missing or invalid draft proposal for anchor replay")
+            self.per_step_anchor.append(anchor)
+            self.per_step_draft_token_ids.append(proposal)
+            detailed = True
         self.histogram[num_accepted] += 1
         self.num_draft_tokens += num_draft_tokens
         self.num_verified_tokens += num_verified_tokens
@@ -429,7 +451,7 @@ class RequestSpecDecodeMetrics:
         `j` (length `num_spec_tokens + 1`). `mean_acceptance_length`
         includes the bonus token (`j + 1`); `draft_acceptance_rate` is
         draft-only, full precision. Per-step arrays are included only when
-        populated (`detailed` level).
+        populated (`detailed` or `replay` level).
         """
         num_spec_steps = sum(self.histogram)
         num_accepted = sum(j * count for j, count in enumerate(self.histogram))
@@ -449,6 +471,9 @@ class RequestSpecDecodeMetrics:
             result["per_step_accepted"] = self.per_step_accepted
             result["per_step_drafted"] = self.per_step_drafted
             result["per_step_verified"] = self.per_step_verified
+        if self.per_step_anchor:
+            result["per_step_anchor"] = self.per_step_anchor
+            result["per_step_draft_token_ids"] = self.per_step_draft_token_ids
         return result
 
 

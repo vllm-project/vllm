@@ -180,6 +180,10 @@ class Scheduler(SchedulerInterface):
             else 1
         )
 
+        self.replay_drafts = self.spec_decode_metrics_level == "replay"
+        if self.replay_drafts and self.num_sampled_tokens_per_step == 0:
+            raise ValueError("Anchor replay requires autoregressive decoding.")
+
         # Create KVConnector for the Scheduler. Note that each Worker
         # will have a corresponding KVConnector with Role=WORKER.
         # KV Connector pushes/pull of remote KVs for P/D and offloading.
@@ -2843,7 +2847,10 @@ class Scheduler(SchedulerInterface):
                     num_verified_tokens=num_verified,
                 )
                 if request.spec_decode_metrics is not None:
+                    rows = model_runner_output.replay_draft_token_ids
                     request.spec_decode_metrics.observe(
+                        anchor=request.num_tokens - 1 if self.replay_drafts else None,
+                        draft_token_ids=rows[req_index] if rows is not None else None,
                         num_draft_tokens=num_draft_tokens,
                         num_accepted=num_accepted,
                         detailed=self.spec_decode_metrics_level == "detailed",
