@@ -199,6 +199,9 @@ class PoolingBaseServing(ABC, BaseServing):
             else await self._get_trace_headers(ctx.raw_request.headers)
         )
 
+        # Extract data_parallel_rank from header (router can inject it)
+        data_parallel_rank = self._get_data_parallel_rank(ctx.raw_request)
+
         assert ctx.pooling_params is not None
         pooling_params = ctx.pooling_params
         pooling_params.verify(self.model_config)
@@ -224,6 +227,7 @@ class PoolingBaseServing(ABC, BaseServing):
                 lora_request=engine_input["lora_requests"],
                 priority=engine_input["priorities"],
                 trace_headers=trace_headers,
+                data_parallel_rank=data_parallel_rank,
             )
 
             generators.append(generator)
