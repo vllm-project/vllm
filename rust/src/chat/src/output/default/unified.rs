@@ -798,6 +798,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unified_stream_emits_two_kimi_k2_calls_when_model_repeats_indices() {
+        use crate::event::{AssistantMessageExt as _, ChatEvent};
+        use crate::output::structured::structured_chat_event_stream;
+        use vllm_parser::tool::{KimiK2ToolParser, ToolParserContext};
+
+        // The model suffix `:0` is not the chat tool index. CombinedParser plus
+        // UnifiedOutputProcessor must emit two distinct calls, not a continuation.
+        let parser = KimiK2ToolParser::create(ToolParserContext {
+            tools: &[],
+            tokenizer: Arc::new(TestTokenizer::new()),
+        })
+        .unwrap();
+        let parser = vllm_parser::unified::CombinedParser::new(None, Some(Box::new(parser)));
+        let input = concat!(
+            "<|tool_calls_section_begin|>",
+            "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
+            r#"{"location":"Shanghai"}"#,
+            "<|tool_call_end|>",
+            "<|tool_call_begin|>functions.add:0<|tool_call_argument_begin|>",
+            r#"{"x":1,"y":2}"#,
+            "<|tool_call_end|>",
+            "<|tool_calls_section_end|>",
+        );
+        let parsed = unified_event_stream(
+            stream::iter(vec![finished_delta(input)].into_iter().map(Ok)),
+            Box::new(parser),
+            false,
+            false,
+        );
+        let events = structured_chat_event_stream(parsed, None)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<crate::Result<Vec<_>>>()
+            .unwrap();
+
+        let starts: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::ToolCallStart { id, name, .. } => Some((id.as_str(), name.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                ("functions.get_weather:0", "get_weather"),
+                ("functions.add:0", "add"),
+            ]
+        );
+
+        let Some(ChatEvent::Done { message, .. }) = events.last() else {
+            panic!("missing final message: {events:?}");
+        };
+        let calls: Vec<_> = message.tool_calls().collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "functions.get_weather:0");
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments, r#"{"location":"Shanghai"}"#);
+        assert_eq!(calls[1].id, "functions.add:0");
+        assert_eq!(calls[1].name, "add");
+        assert_eq!(calls[1].arguments, r#"{"x":1,"y":2}"#);
+    }
+
+    #[tokio::test]
     async fn unified_stream_emits_reasoning_only_deltas() {
         let events = collect(
             ScriptedParser::new([ScriptedStep::Output(reasoning("thinking"))]),
