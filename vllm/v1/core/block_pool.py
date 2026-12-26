@@ -159,6 +159,11 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        # Sub-block prefix-cache entries aligned to multimodal item endings,
+        # kept separate from `block.block_hash` so full-block metadata, KV
+        # events, and external connectors are unaffected.
+        self._mm_partial_blocks: BlockHashToBlockMap = BlockHashToBlockMap(self.blocks)
+        self._mm_partial_keys_by_block: dict[int, set[BlockHashWithGroupId]] = {}
         # Physical blocks whose cached KV/state contents are populated by the
         # current step (via CoW or forward()) and therefore not yet materialized
         # on device before this step's forward pass starts.
@@ -214,6 +219,43 @@ class BlockPool:
         """Whether `block` was newly cached in the current step and does not
         yet hold materialized contents before forward()."""
         return block.block_id in self._unmaterialized_block_ids
+
+    def get_mm_partial_block(
+        self, block_hash: BlockHash, kv_cache_group_ids: Sequence[int]
+    ) -> list[KVCacheBlock] | None:
+        if not self._mm_partial_keys_by_block:
+            return None
+        cached_blocks: list[KVCacheBlock] = []
+        for group_id in kv_cache_group_ids:
+            key = make_block_hash_with_group_id(block_hash, group_id)
+            block = self._mm_partial_blocks.get_one_block(key)
+            if block is None or self.is_block_unmaterialized(block):
+                return None
+            cached_blocks.append(block)
+        return cached_blocks
+
+    def cache_mm_partial_block(
+        self,
+        block: KVCacheBlock,
+        block_hash: BlockHash,
+        kv_cache_group_id: int,
+    ) -> None:
+        if block.is_null:
+            return
+        key = make_block_hash_with_group_id(block_hash, kv_cache_group_id)
+        if self._mm_partial_blocks.get_one_block(key) is not None:
+            return
+        self._mm_partial_blocks.insert(key, block)
+        self._mm_partial_keys_by_block.setdefault(block.block_id, set()).add(key)
+        self._unmaterialized_block_ids.add(block.block_id)
+
+    def _remove_mm_partial_hashes(self, block: KVCacheBlock) -> bool:
+        keys = self._mm_partial_keys_by_block.pop(block.block_id, None)
+        if not keys:
+            return False
+        for key in keys:
+            self._mm_partial_blocks.pop(key, block.block_id)
+        return True
 
     def cache_full_blocks(
         self,
@@ -700,6 +742,13 @@ class BlockPool:
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
         if moved_hashes:
             self._unmaterialized_block_ids.add(dst_block.block_id)
+        mm_keys = self._mm_partial_keys_by_block.pop(src_block.block_id, None)
+        if mm_keys:
+            for key in mm_keys:
+                self._mm_partial_blocks.pop(key, src_block.block_id)
+                self._mm_partial_blocks.insert(key, dst_block)
+            self._mm_partial_keys_by_block[dst_block.block_id] = mm_keys
+            self._unmaterialized_block_ids.add(dst_block.block_id)
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
@@ -730,9 +779,12 @@ class BlockPool:
                     block.ref_cnt = 1
                     self.metrics_collector.on_block_allocated(block)
             else:
+                mm_partial_keys = self._mm_partial_keys_by_block
                 for block in ret:
                     # Most blocks were never cached, so skip the call when possible.
-                    if block.block_hash is not None:
+                    if block.block_hash is not None or (
+                        mm_partial_keys and block.block_id in mm_partial_keys
+                    ):
                         self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
@@ -805,10 +857,11 @@ class BlockPool:
         if self.metrics_collector:
             self.metrics_collector.on_block_evicted(block)
 
+        evicted_mm = self._remove_mm_partial_hashes(block)
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:
             # The block doesn't have hash, eviction is not needed
-            return False
+            return evicted_mm
 
         self._emit_block_removed_events(evicted_hashes)
         return True
@@ -850,6 +903,7 @@ class BlockPool:
         blocks_to_evict_last = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
+        mm_partial_keys = self._mm_partial_keys_by_block
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
                 continue
@@ -860,7 +914,10 @@ class BlockPool:
                 continue
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
-                if block.block_hash is None or not self.enable_caching:
+                is_cached = block.block_hash is not None or (
+                    bool(mm_partial_keys) and block.block_id in mm_partial_keys
+                )
+                if not is_cached or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)
                 else:
@@ -917,6 +974,8 @@ class BlockPool:
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
+        self._mm_partial_blocks.clear()
+        self._mm_partial_keys_by_block.clear()
         self._unmaterialized_block_ids.clear()
         if self._reuse_watchers:
             self._notify_reuse(
@@ -951,8 +1010,13 @@ class BlockPool:
         """Count, up to `limit`, the leading uncached free blocks that
         `get_new_blocks` hands out before any cached prefix block."""
         count = 0
+        mm_partial_keys = self._mm_partial_keys_by_block
         for block in self.free_block_queue.iter_blocks_after(None):
-            if count >= limit or block.block_hash is not None:
+            if (
+                count >= limit
+                or block.block_hash is not None
+                or (mm_partial_keys and block.block_id in mm_partial_keys)
+            ):
                 break
             count += 1
         return count
