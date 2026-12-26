@@ -22,7 +22,7 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
     Transition,
 )
-from vllm.v1.token_buffer import rfind_token_sequences
+from vllm.v1.token_buffer import rfind_token_sequences, rfind_tokens
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -208,9 +208,17 @@ class Plamo3Parser(ParserEngine):
         if not self.thinking_enabled:
             return input_ids
         end_ids = self._reasoning_end_token_id_sequence
-        for i in range(len(input_ids) - len(end_ids), -1, -1):
-            if input_ids[i : i + len(end_ids)] == end_ids:
-                return input_ids[i + len(end_ids) :]
+        if not end_ids:
+            return input_ids
+        eot_id = self.vocab.get(EOT)
+        stop = len(input_ids)
+        if stop > 0 and input_ids[stop - 1] == eot_id:
+            stop -= 1
+        turn_start = rfind_tokens(input_ids, (eot_id,), 0, stop) + 1
+        n = len(end_ids)
+        for i in range(turn_start, len(input_ids) - n + 1):
+            if input_ids[i : i + n] == end_ids:
+                return input_ids[i + n :]
         return input_ids
 
     def _strip_unfinished_marker(self, value: str | None) -> str | None:

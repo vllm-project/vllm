@@ -253,13 +253,13 @@ class MinimaxM2Parser(ParserEngine):
     def __init__(self, tokenizer, tools=None, **kwargs) -> None:
         kwargs.setdefault("parser_engine_config", minimax_m2_config())
         super().__init__(tokenizer, tools, **kwargs)
-        self._think_end_token_id = self.vocab.get(THINK_END)
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
-        end_id = self._think_end_token_id
-        if end_id is None:
-            return []
-        for i in range(len(input_ids) - 1, -1, -1):
-            if input_ids[i] == end_id:
-                return input_ids[i + 1 :]
+        end_id = self._reasoning_end_token_id
+        end_ids = self._reasoning_end_token_ids or (
+            frozenset({end_id}) if end_id is not None else frozenset()
+        )
+        for i, token_id in enumerate(input_ids):
+            if token_id in end_ids:
+                return input_ids[i + 1 :] if token_id == end_id else input_ids[i:]
         return []

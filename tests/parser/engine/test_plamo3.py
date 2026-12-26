@@ -554,3 +554,17 @@ def test_delayed_text_keeps_split_markers_intact(parser_cls, mock_tokenizer, del
     )
     assert (result.reasoning, result.content) == ("reasoning", "content")
     assert result.tool_calls == [{"name": "weather", "arguments": "{}"}]
+
+
+def test_extract_content_ids_stops_at_first_end_in_current_turn(mock_tokenizer):
+    parser = Plamo3Parser(mock_tokenizer)
+    end_ids = mock_tokenizer.encode(END_THINK, add_special_tokens=False)
+    eot_ids = mock_tokenizer.encode(EOT, add_special_tokens=False)
+    ids = [*end_ids, 1001, *eot_ids, 1002, *end_ids, 1003, *end_ids, 1004]
+    assert parser.extract_content_ids(ids) == [1003, *end_ids, 1004]
+    assert parser.extract_content_ids([*ids, *eot_ids]) == [
+        1003,
+        *end_ids,
+        1004,
+        *eot_ids,
+    ]

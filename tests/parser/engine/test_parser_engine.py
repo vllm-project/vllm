@@ -39,6 +39,8 @@ from vllm.parser.engine.parser_engine_config import (
     Transition,
 )
 from vllm.parser.glm47_moe import glm47_moe_config
+from vllm.parser.kimi_k2 import KimiK2Parser
+from vllm.parser.minimax_m2 import MinimaxM2Parser
 from vllm.parser.parser_manager import ParserManager
 from vllm.parser.qwen3 import Qwen3Parser
 
@@ -205,6 +207,189 @@ class TestReasoningEndTokenIds:
     def test_find_reasoning_end_with_empty_set_returns_none(self):
         engine = _make_engine(_hermes_config())
         assert engine.find_reasoning_end([201]) is None
+
+    def test_extract_content_ids_stops_at_first_end_in_current_turn(self):
+        cfg = dataclasses.replace(
+            _with_reasoning_exits(
+                (
+                    "TOOL_START",
+                    ParserState.TOOL_ARGS,
+                    (EventType.REASONING_END, EventType.TOOL_CALL_START),
+                ),
+            ),
+            turn_boundary_tokens=frozenset({"<|im_start|>", "<|im_end|>"}),
+        )
+        vocab = {**_VOCAB, "<|im_start|>": 204, "<|im_end|>": 205}
+        engine = _make_engine(cfg, vocab=vocab)
+
+        assert engine.extract_content_ids(
+            [200, 1, 201, 2, 205, 204, 200, 3, 201, 202, 4, 201, 203]
+        ) == [202, 4, 201, 203]
+        # A trailing end-of-turn stop token closes the current turn rather than
+        # starting a new empty turn after it.
+        assert engine.extract_content_ids(
+            [200, 1, 201, 2, 205, 204, 200, 3, 201, 202, 4, 201, 203, 205]
+        ) == [202, 4, 201, 203, 205]
+        assert engine.extract_content_ids([200, 1, 201, 2, 205, 204]) == [
+            200,
+            1,
+            201,
+            2,
+            205,
+            204,
+        ]
+        assert engine.extract_content_ids([200, 3, 202, 4, 201, 203]) == [
+            202,
+            4,
+            201,
+            203,
+        ]
+
+        kimi_vocab = {
+            "<think>": 10,
+            "</think>": 11,
+            "<|tool_calls_section_begin|>": 12,
+            "<|tool_call_end|>": 13,
+        }
+        kimi = KimiK2Parser(make_mock_tokenizer(kimi_vocab))
+        assert kimi.extract_content_ids([10, 1, 11, 12, 2, 11, 13]) == [
+            12,
+            2,
+            11,
+            13,
+        ]
+        assert kimi.extract_content_ids([10, 1, 12, 2, 11, 13]) == [12, 2, 11, 13]
+
+        mm_vocab = {
+            "<think>": 20,
+            "</think>": 21,
+            "<minimax:tool_call>": 22,
+            "</minimax:tool_call>": 23,
+        }
+        mm = MinimaxM2Parser(make_mock_tokenizer(mm_vocab))
+        assert mm.extract_content_ids([20, 1, 21, 22, 2, 21, 23]) == [22, 2, 21, 23]
+        assert mm.extract_content_ids([20, 1, 22, 2, 21, 23]) == [22, 2, 21, 23]
+
+
+@pytest.mark.parametrize(
+    ("tool_parser", "reasoning_parser", "special_tokens", "tool_body"),
+    [
+        pytest.param(
+            "qwen3_coder",
+            "qwen3",
+            ["<think>", "</think>", "<tool_call>", "</tool_call>"],
+            (
+                "<tool_call>\n<function=write_file>\n"
+                "<parameter=content>\nx = s.split('</think>')\n</parameter>\n"
+                "</function>\n</tool_call>"
+            ),
+            id="qwen3_coder",
+        ),
+        pytest.param(
+            "glm47",
+            "glm45",
+            ["<think>", "</think>", "<tool_call>", "</tool_call>"],
+            (
+                "<tool_call>write_file"
+                "<arg_key>content</arg_key>"
+                "<arg_value>x = s.split('</think>')</arg_value>"
+                "</tool_call>"
+            ),
+            id="glm47",
+        ),
+        pytest.param(
+            "kimi_k2",
+            "kimi_k2",
+            [
+                "<think>",
+                "</think>",
+                "<|tool_calls_section_begin|>",
+                "<|tool_calls_section_end|>",
+                "<|tool_call_begin|>",
+                "<|tool_call_end|>",
+                "<|tool_call_argument_begin|>",
+            ],
+            (
+                "<|tool_calls_section_begin|>"
+                "<|tool_call_begin|>functions.write_file:0"
+                '<|tool_call_argument_begin|>{"content": "</think>"}'
+                "<|tool_call_end|><|tool_calls_section_end|>"
+            ),
+            id="kimi_k2",
+        ),
+        pytest.param(
+            "minimax_m2",
+            "minimax_m2",
+            ["<think>", "</think>", "<minimax:tool_call>", "</minimax:tool_call>"],
+            (
+                '<minimax:tool_call>\n<invoke name="write_file">\n'
+                '<parameter name="content">x = s.split("</think>")</parameter>\n'
+                "</invoke>\n</minimax:tool_call>"
+            ),
+            id="minimax_m2",
+        ),
+    ],
+)
+@pytest.mark.parametrize("implicit_end", [False, True], ids=["explicit", "implicit"])
+def test_delegating_handoff_delta_with_literal_think_end_in_tool_args(
+    tool_parser: str,
+    reasoning_parser: str,
+    special_tokens: list[str],
+    tool_body: str,
+    implicit_end: bool,
+):
+    """A literal `</think>` token inside tool-call arguments must not slice off
+    `TOOL_START` when reasoning ends in the same streaming delta.
+    """
+    vocab = {tok: 1000 + i for i, tok in enumerate(special_tokens)}
+    inv = {v: k for k, v in vocab.items()}
+    pat = re.compile("|".join(map(re.escape, special_tokens)) + r"|[\s\S]")
+    tok = make_mock_tokenizer(vocab, special_tokens=special_tokens)
+    tok.encode.side_effect = lambda text, **kw: [
+        vocab[p] if p in vocab else ord(p) for p in pat.findall(text)
+    ]
+    tok.decode.side_effect = lambda ids, **kw: "".join(
+        inv[i] if i in inv else chr(i) for i in ids
+    )
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"content": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name=tool_parser,
+        reasoning_parser_name=reasoning_parser,
+        enable_auto_tools=True,
+        tokenizer=tok,
+    )
+    assert parser_cls is not None
+    req = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=tools,
+        tool_choice="auto",
+    )
+    parser = parser_cls(tok, req.tools)
+    req = parser.adjust_request(req)
+
+    d1_text = "<think>Thinking."
+    d2_text = tool_body if implicit_end else f"</think>\n{tool_body}"
+    parser.parse_delta(d1_text, tok.encode(d1_text), req, [], finished=False)
+    d2 = parser.parse_delta(d2_text, tok.encode(d2_text), req, [], finished=True)
+
+    assert d2 is not None
+    assert d2.content is None
+    assert d2.tool_calls and d2.tool_calls[0].function is not None
+    assert d2.tool_calls[0].function.name == "write_file"
+    assert "content" in json.loads(d2.tool_calls[0].function.arguments or "")
 
 
 @pytest.mark.parametrize(

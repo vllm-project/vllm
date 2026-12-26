@@ -92,12 +92,6 @@ class MiniMaxM3ReasoningParser(BaseThinkingReasoningParser):
         return rfind_token_sequences(token_ids, (marker_ids,))[0] >= 0
 
     @staticmethod
-    def _rfind_token_sequence(
-        token_ids: Sequence[int], marker_ids: Sequence[int]
-    ) -> int:
-        return rfind_token_sequences(token_ids, (marker_ids,))[0]
-
-    @staticmethod
     def _ends_with_token_sequence_prefix(
         token_ids: Sequence[int], marker_ids: Sequence[int]
     ) -> bool:
@@ -229,16 +223,20 @@ class MiniMaxM3ReasoningParser(BaseThinkingReasoningParser):
             self._last_streaming_content_token_ids = None
             return list(content_ids)
 
-        end_index = self._rfind_token_sequence(input_ids, self._end_token_ids)
-        if end_index >= 0:
-            return input_ids[end_index + len(self._end_token_ids) :]
+        last_ids = self._last_message_ids(input_ids)
+        end_ids = list(self._end_token_ids)
+        n = len(end_ids)
+        if n:
+            for i in range(len(last_ids) - n + 1):
+                if list(last_ids[i : i + n]) == end_ids:
+                    return list(last_ids[i + n :])
 
-        has_start = self._contains_token_sequence(input_ids, self._start_token_ids)
+        has_start = self._contains_token_sequence(last_ids, self._start_token_ids)
         if self._initial_in_reasoning and not has_start:
             return []
 
         if not has_start:
-            return input_ids
+            return list(last_ids)
         return []
 
     def extract_reasoning_streaming(

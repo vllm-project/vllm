@@ -494,3 +494,11 @@ def test_streaming_end_check_ignores_prompt_markers():
     assert parser.is_reasoning_end_streaming(
         prompt_ids + open_ids + closed_ids, closed_ids
     )
+
+
+def test_extract_content_ids_stops_at_first_end_in_current_turn():
+    parser, tokenizer = make_parser()
+    tail = "x = s.split('</mm:think>')"
+    ids = tokenizer.encode(PROMPT + "<mm:think>plan</mm:think>" + tail)
+    assert tokenizer.decode(parser.extract_content_ids(ids)) == tail
+    assert parser.extract_content_ids(tokenizer.encode(PROMPT + "<mm:think>plan")) == []
