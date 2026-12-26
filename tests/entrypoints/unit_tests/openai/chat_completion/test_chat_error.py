@@ -553,6 +553,162 @@ def test_json_schema_response_format_missing_schema():
         )
 
 
+def test_text_response_format_with_json_schema_rejected():
+    """response_format type 'text' with a json_schema is silently ignored
+    downstream, so reject it with a 400 naming response_format.json_schema,
+    like the OpenAI API does."""
+    with pytest.raises(VLLMValidationError, match="type is 'text'") as exc_info:
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "hello"}],
+            response_format={
+                "type": "text",
+                "json_schema": {
+                    "name": "colors",
+                    "schema": {"type": "object"},
+                },
+            },
+        )
+    assert exc_info.value.parameter == "response_format.json_schema"
+
+
+def test_text_response_format_without_json_schema_accepted():
+    """Plain response_format values that the OpenAI API accepts stay valid."""
+    for response_format in (
+        {"type": "text"},
+        {"type": "text", "json_schema": None},
+        {"type": "json_object"},
+        {
+            "type": "json_schema",
+            "json_schema": {"name": "colors", "schema": {"type": "object"}},
+        },
+    ):
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "hello"}],
+            response_format=response_format,
+        )
+
+
+def _tool_call(call_id: str) -> dict:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": "{}"},
+    }
+
+
+def _tool_result(call_id: str) -> dict:
+    return {"role": "tool", "tool_call_id": call_id, "content": "{}"}
+
+
+def test_tool_result_without_matching_call_rejected():
+    """A tool message whose tool_call_id matches no earlier tool call is
+    rejected with the offending message index, like the OpenAI API."""
+    with pytest.raises(
+        VLLMValidationError, match="not found in 'tool_calls'"
+    ) as exc_info:
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "user", "content": "hello"},
+                _tool_result("call_2"),
+            ],
+        )
+    assert exc_info.value.parameter == "messages.[1].tool_call_id"
+
+
+def test_duplicate_tool_result_rejected():
+    """A second tool message for an already-answered tool call id is
+    rejected, like the OpenAI API."""
+    with pytest.raises(
+        VLLMValidationError, match="not found in 'tool_calls'"
+    ) as exc_info:
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "tool_calls": [_tool_call("call_1")]},
+                _tool_result("call_1"),
+                _tool_result("call_1"),
+            ],
+        )
+    assert exc_info.value.parameter == "messages.[3].tool_call_id"
+
+
+def test_tool_message_without_call_id_rejected():
+    """A tool message with no tool_call_id has nothing to match."""
+    with pytest.raises(
+        VLLMValidationError, match="not found in 'tool_calls'"
+    ) as exc_info:
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "tool_calls": [_tool_call("call_1")]},
+                {"role": "tool", "content": "{}"},
+            ],
+        )
+    assert exc_info.value.parameter == "messages.[2].tool_call_id"
+
+
+def test_tool_call_without_result_rejected():
+    """An assistant tool call with no following tool message is rejected,
+    like the OpenAI API."""
+    with pytest.raises(
+        VLLMValidationError, match="did not have response messages: call_1"
+    ) as exc_info:
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "tool_calls": [_tool_call("call_1")]},
+            ],
+        )
+    assert exc_info.value.parameter == "messages"
+
+
+def test_valid_tool_call_result_histories_accepted():
+    """Histories the OpenAI API accepts keep passing: parallel calls with
+    one result each, ids reused across turns, and duplicate or empty ids
+    matched by a single result (RFC open question 1: rule 1 is not enforced)."""
+    ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "tool_calls": [_tool_call("c1"), _tool_call("c2")]},
+            _tool_result("c1"),
+            _tool_result("c2"),
+        ],
+    )
+    ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "tool_calls": [_tool_call("c1")]},
+            _tool_result("c1"),
+            {"role": "assistant", "tool_calls": [_tool_call("c1")]},
+            _tool_result("c1"),
+        ],
+    )
+    ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "tool_calls": [_tool_call("c1"), _tool_call("c1")]},
+            _tool_result("c1"),
+        ],
+    )
+    ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "tool_calls": [_tool_call("")]},
+            _tool_result(""),
+        ],
+    )
+
+
 @pytest.fixture
 def mm_policy_renderer():
     renderer = HfRenderer(
