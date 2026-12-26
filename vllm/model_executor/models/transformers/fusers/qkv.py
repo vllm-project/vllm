@@ -13,15 +13,18 @@ from vllm.model_executor.layers.linear import QKVParallelLinear
 from vllm.model_executor.models.transformers.fusers.base import (
     StackedFuser,
     fused_head_size,
+    shard_merged,
 )
 from vllm.model_executor.models.transformers.fx_utils import (
     block_chain,
     compile_forward,
+    fixes_head_count,
     is_linear,
     recover_forward,
     returned_linear,
 )
 from vllm.model_executor.models.transformers.utils import (
+    Style,
     log_replacement,
     replace_linear_class,
 )
@@ -93,6 +96,9 @@ class QKVFuser(StackedFuser):
             and module.get_submodule(o_name).in_features
             != module.get_submodule(q.target).out_features
         ):
+            o_name = None
+        # q/k/v viewed with a fixed head count can't be sharded
+        if any(fixes_head_count(user) for node in qkv_nodes for user in node.users):
             o_name = None
         names["o_name"] = o_name
         return cls(source_cls=type(module).__name__, **names)
@@ -167,12 +173,18 @@ class QKVFuser(StackedFuser):
         return compatible
 
     def update_attrs(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        tp_plan: dict[str, Style] | None = None,
     ) -> None:
         quant_config = vllm_config.quant_config
         head_size = fused_head_size(module, vllm_config)
         q = module.get_submodule(self.q_name)
         k = module.get_submodule(self.k_name)
+        names = (self.q_name, self.k_name, self.v_name)
         merged = QKVParallelLinear(
             hidden_size=q.in_features,
             head_size=head_size,
@@ -182,6 +194,7 @@ class QKVFuser(StackedFuser):
             quant_config=quant_config,
             prefix=maybe_prefix(prefix, self.merged_name),
             return_bias=False,
+            disable_tp=not shard_merged(prefix, names, self.o_name, tp_plan),
         )
         logger.debug(
             "%s: %s, %s: %s, %s: %s -> %s: %s",
@@ -196,7 +209,7 @@ class QKVFuser(StackedFuser):
         )
         setattr(module, self.merged_name, merged)
         # Drop the consumed submodules so their (meta) params are not expected.
-        for name in (self.q_name, self.k_name, self.v_name):
+        for name in names:
             delattr(module, name)
         # If there is an output projection, we know it must be rowwise.
         if self.o_name is not None:

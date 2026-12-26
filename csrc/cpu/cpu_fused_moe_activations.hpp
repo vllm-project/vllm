@@ -24,7 +24,12 @@ enum class FusedMOEAct {
   SwigluOAIAndMul,
   GeluAndMul,
   GeluTanhAndMul,
+  Relu2NoMul,
 };
+
+inline bool is_gated_act(const FusedMOEAct act) {
+  return act != FusedMOEAct::Relu2NoMul;
+}
 
 inline FusedMOEAct get_act_type(const std::string& act) {
   if (act == "silu") {
@@ -35,6 +40,8 @@ inline FusedMOEAct get_act_type(const std::string& act) {
     return FusedMOEAct::GeluAndMul;
   } else if (act == "gelu_tanh") {
     return FusedMOEAct::GeluTanhAndMul;
+  } else if (act == "relu2_no_mul") {
+    return FusedMOEAct::Relu2NoMul;
   } else {
     TORCH_CHECK(false, "Invalid act type: " + act);
   }
@@ -185,6 +192,25 @@ void gelu_tanh_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
 }
 
 template <typename scalar_t>
+void relu2_no_mul(float* __restrict__ input, scalar_t* __restrict__ output,
+                  const int32_t m_size, const int32_t n_size,
+                  const int32_t input_stride, const int32_t output_stride) {
+  using scalar_vec_t = typename cpu_utils::VecTypeTrait<scalar_t>::vec_t;
+  vec_op::FP32Vec16 zero_vec(0.0);
+
+  for (int32_t m = 0; m < m_size; ++m) {
+    for (int32_t n = 0; n < n_size; n += 16) {
+      vec_op::FP32Vec16 input_vec(input + n);
+      auto relu_vec = input_vec.max(zero_vec);
+      scalar_vec_t output_vec = scalar_vec_t(relu_vec * relu_vec);
+      output_vec.save(output + n);
+    }
+    input += input_stride;
+    output += output_stride;
+  }
+}
+
+template <typename scalar_t>
 FORCE_INLINE void apply_gated_act(const FusedMOEAct act,
                                   float* __restrict__ input,
                                   scalar_t* __restrict__ output,
@@ -203,6 +229,9 @@ FORCE_INLINE void apply_gated_act(const FusedMOEAct act,
       return;
     case FusedMOEAct::GeluTanhAndMul:
       gelu_tanh_and_mul(input, output, m, n, input_stride, output_stride);
+      return;
+    case FusedMOEAct::Relu2NoMul:
+      relu2_no_mul(input, output, m, n, input_stride, output_stride);
       return;
     default:
       TORCH_CHECK(false, "Unsupported act type.");

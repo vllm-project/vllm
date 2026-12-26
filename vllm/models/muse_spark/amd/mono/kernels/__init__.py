@@ -12,3 +12,11 @@ head (`attn_frag.make`: vLLM's bf16 KV cache, block table and seq_lens).
 Importing these modules needs FlyDSL and AITER's FlyDSL
 helpers.
 """
+
+
+def compiled_once(launcher):
+    """`launcher(*args, stream=s)` through its `flyc.compile` result: a
+    `@flyc.jit` function re-traces its kernel on every call."""
+    from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
+
+    return lambda *args, stream: _run_compiled(launcher, *args, stream)

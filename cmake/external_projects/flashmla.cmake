@@ -19,7 +19,7 @@ else()
   FetchContent_Declare(
         flashmla
         GIT_REPOSITORY https://github.com/vllm-project/FlashMLA
-        GIT_TAG b18ed7442d7da2fdc38eac11436e28acc04cb1e6
+        GIT_TAG e1f1cae85ed98009e6722b1ef4180d9df7a85807
         GIT_PROGRESS TRUE
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
@@ -48,27 +48,11 @@ install(FILES "${FLASHMLA_VENDOR_DIR}/flash_mla_interface.py"
         DESTINATION vllm/third_party/flashmla/
         COMPONENT _flashmla_C)
 
-# The FlashMLA kernels only work on hopper and require CUDA 12.3 or later.
-# Only build FlashMLA kernels if we are building for something compatible with 
-# sm90a
-
-set(SUPPORT_ARCHS)
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3)
-    list(APPEND SUPPORT_ARCHS "9.0a")
-endif()
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-    # CUDA 12.9 has introduced "Family-Specific Architecture Features"
-    # this supports all compute_10x family
-    list(APPEND SUPPORT_ARCHS "10.0f")
-    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.4)
-        list(APPEND SUPPORT_ARCHS "10.7f")
-    endif()
-elseif(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-    list(APPEND SUPPORT_ARCHS "10.0a")
-endif()
-
-
-cuda_archs_loose_intersection(FLASH_MLA_ARCHS "${SUPPORT_ARCHS}" "${CUDA_ARCHS}")
+# CUDA 12.9 introduced the SM100 family target.
+cuda_archs_for_compiler(FLASH_MLA_ARCHS "${CUDA_ARCHS}"
+    12.9: 9.0a 10.0f
+    13.4: 10.7f
+)
 if(FLASH_MLA_ARCHS)
     message(STATUS "FlashMLA CUDA architectures: ${FLASH_MLA_ARCHS}")
     set(VLLM_FLASHMLA_GPU_FLAGS ${VLLM_GPU_FLAGS})
@@ -90,8 +74,14 @@ if(FLASH_MLA_ARCHS)
 
         # sm100 sparse prefill
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head64/instantiations/phase1_h64_k512.cu
-        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head128/instantiations/phase1_k512.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/instantiations/phase1_k512.cu
+
+        # sm100 sparse MQA prefill
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/combine.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_bf16/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head128_bf16/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/gather.cu
 
         # sm100 sparse decode
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64.cu
@@ -129,6 +119,7 @@ if(FLASH_MLA_ARCHS)
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/legacy/sm90/decode/dense/instantiations/bf16.cu
 
         # sm90 sparse decode
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/etap.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v4_persistent_h64.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v4_persistent_h128.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/legacy/sm90/decode/sparse/instantiations/v32_persistent_h64.cu
@@ -195,7 +186,7 @@ if(FLASH_MLA_ARCHS)
         DESTINATION vllm
         LANGUAGE ${VLLM_GPU_LANG}
         SOURCES ${FlashMLA_SOURCES}
-        COMPILE_FLAGS ${VLLM_GPU_FLAGS}
+        COMPILE_FLAGS ${VLLM_FLASHMLA_GPU_FLAGS}
         ARCHITECTURES ${VLLM_GPU_ARCHES}
         INCLUDE_DIRECTORIES ${FlashMLA_INCLUDES}
         USE_SABI 3

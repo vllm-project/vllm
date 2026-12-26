@@ -532,16 +532,22 @@ class ECFileSystemTierManager:
 
     def _complete_read(self, completion: ECFileIOCompletion) -> None:
         indexed_entry = self._pending_reads.pop(completion.job_id)
-        self._read_pins[completion.cache_key] -= 1
-        if self._read_pins[completion.cache_key] == 0:
-            del self._read_pins[completion.cache_key]
-        if not completion.success:
-            current_entry = self._entries.get(completion.cache_key)
-            if current_entry is indexed_entry:
-                self._invalid_keys.add(completion.cache_key)
-                self._entries.move_to_end(completion.cache_key, last=False)
+        key = completion.cache_key
+        self._read_pins[key] -= 1
+        if self._read_pins[key] == 0:
+            del self._read_pins[key]
+        if not completion.success and self._entries.get(key) is indexed_entry:
+            if completion.file_not_found:
+                # A peer may have republished this path since the failed open.
+                # Drop only the stale index entry, without scheduling an unlink.
+                del self._entries[key]
+                self._used_bytes -= indexed_entry.file_size_bytes
+                self._invalid_keys.discard(key)
+            else:
+                self._invalid_keys.add(key)
+                self._entries.move_to_end(key, last=False)
             self._lookup.mark_miss(
-                [self._lookup.key(completion.cache_key, indexed_entry.file_size_bytes)]
+                [self._lookup.key(key, indexed_entry.file_size_bytes)]
             )
         self._completed_reads.append(
             ECReadResult(

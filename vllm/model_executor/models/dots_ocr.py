@@ -22,6 +22,10 @@ from vllm.model_executor.layers.attention import (
     MMEncoderAttention,
 )
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    IdentityInputNorm,
+    build_mm_input_norm,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -190,7 +194,7 @@ class PatchMerger(nn.Module):
         if self.pre_norm == "layernorm":
             self.ln_q = LayerNorm(context_dim, eps=1e-6)
         elif self.pre_norm == "rmsnorm":
-            self.ln_q = RMSNorm(context_dim, eps=1e-6)
+            self.ln_q = RMSNorm(context_dim, eps=1e-6, enforce_enable=True)
 
         self.mlp = nn.Sequential(
             ColumnParallelLinear(
@@ -357,7 +361,7 @@ class DotsSwiGLUFFN(nn.Module):
             prefix=f"{prefix}.fc2",
             disable_tp=use_data_parallel,
         )
-        self.act_fn = SiluAndMul()
+        self.act_fn = SiluAndMul(enforce_enable=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x, _ = self.fc13(x)
@@ -380,7 +384,9 @@ class DotsPatchEmbed(nn.Module):
             kernel_size=(config.patch_size, config.patch_size),
             stride=(config.patch_size, config.patch_size),
         )
-        self.norm = RMSNorm(config.embed_dim, eps=config.rms_norm_eps)
+        self.norm = RMSNorm(
+            config.embed_dim, eps=config.rms_norm_eps, enforce_enable=True
+        )
 
     def forward(self, x: torch.Tensor, grid_thw=None) -> torch.Tensor:
         x = x.view(
@@ -398,8 +404,6 @@ class DotsPatchEmbed(nn.Module):
 class DotsViTPreprocessor(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.patch_h = config.patch_size
-        self.patch_w = config.patch_size
         self.embed_dim = config.embed_dim
         self.config = config
         self.patchifier = DotsPatchEmbed(config)
@@ -427,13 +431,17 @@ class DotsVisionBlock(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
-        self.norm1 = RMSNorm(config.embed_dim, eps=config.rms_norm_eps)
+        self.norm1 = RMSNorm(
+            config.embed_dim, eps=config.rms_norm_eps, enforce_enable=True
+        )
         self.mlp = DotsSwiGLUFFN(
             config,
             quant_config=quant_config,
             prefix=f"{prefix}.mlp",
         )
-        self.norm2 = RMSNorm(config.embed_dim, eps=config.rms_norm_eps)
+        self.norm2 = RMSNorm(
+            config.embed_dim, eps=config.rms_norm_eps, enforce_enable=True
+        )
 
     def forward(
         self,
@@ -443,13 +451,14 @@ class DotsVisionBlock(nn.Module):
         rotary_pos_emb: torch.Tensor,
         max_seqlen: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        hidden_states = hidden_states + self.attn(
+        attn_out = self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
             rotary_pos_emb=rotary_pos_emb,
             max_seqlen=max_seqlen,
         )
-        hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
+        normed, hidden_states = self.norm2(attn_out, residual=hidden_states)
+        hidden_states = hidden_states + self.mlp(normed)
         return hidden_states
 
 
@@ -461,12 +470,14 @@ class DotsVisionTransformer(nn.Module):
         *,
         num_hidden_layers_override: int | None = None,
         require_post_norm: bool | None = None,
+        input_norm: nn.Module | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
 
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         self.patch_embed = DotsViTPreprocessor(config)
 
         head_dim = config.embed_dim // config.num_attention_heads
@@ -496,7 +507,9 @@ class DotsVisionTransformer(nn.Module):
             require_post_norm = len(self.blocks) == config.num_hidden_layers
         self.post_trunk_norm: RMSNorm | None
         if require_post_norm and self.config.post_norm:
-            self.post_trunk_norm = RMSNorm(config.embed_dim, eps=config.rms_norm_eps)
+            self.post_trunk_norm = RMSNorm(
+                config.embed_dim, eps=config.rms_norm_eps, enforce_enable=True
+            )
         else:
             self.post_trunk_norm = None
 
@@ -631,7 +644,7 @@ class DotsVisionTransformer(nn.Module):
         rotary_pos_emb = encoder_metadata["rotary_pos_emb"]
         cu_seqlens = encoder_metadata["cu_seqlens"]
         max_seqlen = encoder_metadata["max_seqlen"]
-        hidden_states = hidden_states.to(self.dtype)
+        hidden_states = self.input_norm(hidden_states, self.dtype)
         hidden_states = self.patch_embed(hidden_states)
 
         for blk in self.blocks:
@@ -691,6 +704,7 @@ class DotsOCRForCausalLM(
     }
     supports_encoder_tp_data = True
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -716,6 +730,7 @@ class DotsOCRForCausalLM(
             self.vision_tower = DotsVisionTransformer(
                 vision_config,
                 quant_config=self.quant_config,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
 
@@ -767,7 +782,7 @@ class DotsOCRForCausalLM(
         if image_input["type"] == "image_embeds":
             image_embeds = image_input["image_embeds"].type(self.vision_tower.dtype)
         else:
-            pixel_values = image_input["pixel_values"].type(self.vision_tower.dtype)
+            pixel_values = image_input["pixel_values"]
 
             if self.use_data_parallel:
                 return run_dp_sharded_mrope_vision_model(
@@ -833,7 +848,7 @@ class DotsOCRForCausalLM(
         axis_keys: tuple[Hashable, ...] | None = None,
     ) -> EncoderCudaGraphCaptureInputs:
         # Overridden because dots.ocr is image-only and its patch embedding is
-        # wrapped in `patchifier` without a fused input norm.
+        # wrapped in `patchifier`.
         m = self.vision_tower.spatial_merge_size
         # Ceil so one item using the full budget fits the captured buffers.
         per_item_output = (token_budget + max_batch_size - 1) // max_batch_size
@@ -847,7 +862,7 @@ class DotsOCRForCausalLM(
             * patchifier.patch_size
             * patchifier.patch_size,
             device=device,
-            dtype=dtype,
+            dtype=self.vision_tower.input_norm.input_dtype or dtype,
         )
         # max_seqlen is baked into the graph at capture, so it must cover one
         # item consuming the full budget.

@@ -9,7 +9,6 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -30,8 +29,6 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 from ..common.mtp import fused_mtp_input
 from .linear import KimiDecoderLayer, get_spec_layer_idx_from_weight_name
-
-logger = init_logger(__name__)
 
 
 class SharedHead(nn.Module):

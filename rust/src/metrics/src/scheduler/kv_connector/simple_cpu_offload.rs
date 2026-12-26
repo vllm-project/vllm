@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn simple_cpu_offload_stats_are_recorded_into_simple_kv_offload_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         // Series of one family render in hash order, so sort them.
         let simple_kv_offload_series = || {
             metrics

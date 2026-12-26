@@ -2,7 +2,7 @@
 set -xe
 
 # Parse command line arguments
-KV_BUFFER_DEVICE="cuda"  # Default to cuda
+KV_BUFFER_DEVICE="${KV_BUFFER_DEVICE:-}"
 ATTENTION_BACKEND=""  # Default to empty (use vllm default)
 CROSS_LAYERS_BLOCKS="False"
 
@@ -22,11 +22,22 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "Unknown option $1"
-      echo "Usage: $0 [--kv_buffer_device <cuda|cpu>] [--attention-backend <backend>]"
+      echo "Usage: $0 [--kv_buffer_device <cuda|xpu|cpu>] [--attention-backend <backend>]"
       exit 1
       ;;
   esac
 done
+
+SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || command -v xpu-smi || echo "")
+if [[ "$SMI_BIN" == *xpu-smi ]]; then
+  GPU_DEVICE_VAR="ZE_AFFINITY_MASK"
+  # Per-instance ZE_AFFINITY_MASK is incompatible with ze_ipc (see nixl_connector_usage.md).
+  export UCX_TLS="${UCX_TLS:-^ze_ipc}"
+  KV_BUFFER_DEVICE="${KV_BUFFER_DEVICE:-xpu}"
+else
+  GPU_DEVICE_VAR="CUDA_VISIBLE_DEVICES"
+  KV_BUFFER_DEVICE="${KV_BUFFER_DEVICE:-cuda}"
+fi
 
 echo "Running accuracy tests with kv_buffer_device=$KV_BUFFER_DEVICE"
 if [[ -n "$ATTENTION_BACKEND" ]]; then
@@ -79,8 +90,6 @@ NUM_DECODE_INSTANCES=${NUM_DECODE_INSTANCES:-1}   # Default to 1
 PREFILLER_TP_SIZE=${PREFILLER_TP_SIZE:-1}
 PREFILLER_PP_SIZE=${PREFILLER_PP_SIZE:-1}
 DECODER_TP_SIZE=${DECODER_TP_SIZE:-1}
-# Decode PP needs KV_CONNECTOR=NixlPushConnector and the same prefill PP size.
-DECODER_PP_SIZE=${DECODER_PP_SIZE:-1}
 GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.2}
 PREFILL_BLOCK_SIZE=${PREFILL_BLOCK_SIZE:-128}
 DECODE_BLOCK_SIZE=${DECODE_BLOCK_SIZE:-128}
@@ -106,8 +115,6 @@ INTERNAL_PORT_STRIDE=${INTERNAL_PORT_STRIDE:-100}
 # `git rev-parse --show-toplevel` is not reliable at runtime.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
-
-SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || echo "")
 
 # Trap the SIGINT signal (triggered by Ctrl+C)
 trap 'kill $(jobs -pr) 2>/dev/null || true' SIGINT SIGTERM EXIT
@@ -195,6 +202,7 @@ get_num_gpus() {
     nvidia-smi) $SMI_BIN --query-gpu=name --format=csv,noheader | wc -l ;;
     rocm-smi)   $SMI_BIN -l | grep -c GPU ;;
     amd-smi)    $SMI_BIN list | grep -c "^GPU" ;;
+    xpu-smi)    $SMI_BIN discovery | grep -c "Device Name:" ;;
     # works for non-cuda platforms,
     # assuming at least 1 device and
     # let system to decide which card to use
@@ -238,7 +246,7 @@ run_tests_for_model() {
     echo "Starting prefill instance $i on GPU $GPU_ID, port $PORT"
 
     # Build the command with or without model-specific args
-    BASE_CMD="CUDA_VISIBLE_DEVICES=$GPU_ID \
+    BASE_CMD="${GPU_DEVICE_VAR}=$GPU_ID \
     ${PREFILLER_KV_LAYOUT:+VLLM_KV_CACHE_LAYOUT=$PREFILLER_KV_LAYOUT} \
     VLLM_PORT=$INTERNAL_PORT \
     UCX_NET_DEVICES=all \
@@ -277,8 +285,7 @@ run_tests_for_model() {
   # When decoders wrap onto the prefillers' GPUs, start them only after the
   # prefillers are up: an instance that profiles memory while another loads
   # weights on the same GPU counts those weights against its own budget.
-  DECODER_WORLD_SIZE=$((DECODER_TP_SIZE * DECODER_PP_SIZE))
-  GPUS_NEEDED=$((NUM_PREFILL_INSTANCES * PREFILLER_WORLD_SIZE + NUM_DECODE_INSTANCES * DECODER_WORLD_SIZE))
+  GPUS_NEEDED=$((NUM_PREFILL_INSTANCES * PREFILLER_WORLD_SIZE + NUM_DECODE_INSTANCES * DECODER_TP_SIZE))
   if (( GPUS_NEEDED > $(get_num_gpus) )); then
     for PORT in "${PREFILL_PORTS[@]}"; do
       echo "Waiting for prefill instance on port $PORT before starting decoders on shared GPUs..."
@@ -292,15 +299,15 @@ run_tests_for_model() {
     DECODE_START=$(((i + NEXT_GPU + 1) % $(get_num_gpus)))
     GPU_ID=$DECODE_START
     NEXT_GPU=$DECODE_START
-    # Reserve TP*PP GPUs for the decoder.
-    for (( j=1; j < DECODER_WORLD_SIZE; j++ )); do
+    # If DECODER_TP_SIZE is more than 1
+    for (( j=1; j < DECODER_TP_SIZE; j++ )); do
       NEXT_GPU=$(((DECODE_START + j) % $(get_num_gpus)))
       GPU_ID="${GPU_ID},${NEXT_GPU}"
     done
     # Calculate port number (base port + instance number)
     PORT=$((8200 + i))
     # Calculate side channel port
-    SIDE_CHANNEL_PORT=$((5659 + i * DECODER_WORLD_SIZE))
+    SIDE_CHANNEL_PORT=$((5659 + i * $DECODER_TP_SIZE))
     INTERNAL_PORT=$((DECODER_INTERNAL_PORT_BASE + i * INTERNAL_PORT_STRIDE))
     # For non-DP mode, set VLLM_PORT to pin the internal port;
     # For DP mode, set VLLM_DP_MASTER_PORT instead to avoid race condition.
@@ -322,7 +329,7 @@ run_tests_for_model() {
     echo "Starting decode instance $i on GPU $GPU_ID, port $PORT"
 
     # Build the command with or without model-specific args
-    BASE_CMD="CUDA_VISIBLE_DEVICES=$GPU_ID \
+    BASE_CMD="${GPU_DEVICE_VAR}=$GPU_ID \
     ${DECODER_KV_LAYOUT:+VLLM_KV_CACHE_LAYOUT=$DECODER_KV_LAYOUT} \
     $DECODER_INTERNAL_PORT_ENV \
     $DECODER_CUDAGRAPH_ENV \
@@ -349,8 +356,7 @@ run_tests_for_model() {
 
   # DP-EP attention mode
   if [[ -z "$DP_EP" ]]; then
-    BASE_CMD="${BASE_CMD} --tensor-parallel-size $DECODER_TP_SIZE \
-    --pipeline-parallel-size $DECODER_PP_SIZE"
+    BASE_CMD="${BASE_CMD} --tensor-parallel-size $DECODER_TP_SIZE"
   else
     echo "DP-EP Attention enabled, deploying with dp=DECODER_TP_SIZE and tp=1"
     BASE_CMD="${BASE_CMD} --data-parallel-size $DECODER_TP_SIZE \
