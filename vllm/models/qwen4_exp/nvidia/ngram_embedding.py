@@ -455,11 +455,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "UVA is unavailable; staging the CPU-offloaded PLE rows from host RAM."
             )
             embedding_cls = Qwen4ExpPLEHostMemoryEmbedding
-        # Disk/shared state is loader-owned, and processed-weight loading cannot
+        # Disk-offload state is loader-owned, and processed-weight loading cannot
         # materialize the ordinary attributes used by host staging.
         if embedding_cls in (
             Qwen4ExpPLEDiskOffloadEmbedding,
-            Qwen4ExpPLESharedHostEmbedding,
             Qwen4ExpPLEHostMemoryEmbedding,
         ):
             embedding_quant_method.supports_pre_processed_weights = False

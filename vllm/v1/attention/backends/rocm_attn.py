@@ -11,7 +11,6 @@ from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8StaticTensorSym,
@@ -42,8 +41,6 @@ from vllm.v1.kv_cache_interface import (
     is_quantized_kv_cache,
 )
 
-logger = init_logger(__name__)
-
 
 @dataclass
 class RocmAttentionMetadata:
@@ -61,7 +58,6 @@ class RocmAttentionMetadata:
     max_seq_len: int
     seq_lens: torch.Tensor
     block_table: torch.Tensor
-    slot_mapping: torch.Tensor
 
     # Optional aot scheduling
     scheduler_metadata: torch.Tensor | None = None
@@ -91,21 +87,6 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
         self.num_heads_kv = model_config.get_num_kv_heads(vllm_config.parallel_config)
         self.headdim = model_config.get_head_size()
 
-    def build_for_cudagraph_capture(
-        self, common_attn_metadata: CommonAttentionMetadata
-    ) -> RocmAttentionMetadata:
-        attn_metadata = self.build(0, common_attn_metadata)
-        # When doing full graph capture, setting seq_lens to
-        # max_model_len will cause graph capture to be extremely
-        # slow, so here we set it to 1.
-        attn_metadata.seq_lens.fill_(1)
-
-        # Zero device query start locations to avoid invalid memory access in
-        # the prefix prefill kernel during graph capture (#25985).
-        common_attn_metadata.query_start_loc.zero_()
-
-        return attn_metadata
-
     def build(
         self,
         common_prefix_len: int,
@@ -119,7 +100,6 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
         query_start_loc = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens
         block_table_tensor = common_attn_metadata.block_table_tensor
-        slot_mapping = common_attn_metadata.slot_mapping
 
         attn_metadata = RocmAttentionMetadata(
             num_actual_tokens=num_actual_tokens,
@@ -128,7 +108,6 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
             max_seq_len=max_seq_len,
             seq_lens=seq_lens,
             block_table=block_table_tensor,
-            slot_mapping=slot_mapping,
             causal=common_attn_metadata.causal,
         )
         return attn_metadata
@@ -561,6 +540,7 @@ class RocmAttentionImpl(AttentionImpl):
         layer_slot_mapping: torch.Tensor,
         q_out_fp8: torch.Tensor | None = None,
         q_scale: torch.Tensor | None = None,
+        v_norm: bool = False,
     ):
         # kv_cache is logical [num_blocks, 2, block_size, num_kv_heads * head_size]
         # (see forward); the AITER shuffle writer takes one (B, N, H, hs) per side.
@@ -591,6 +571,7 @@ class RocmAttentionImpl(AttentionImpl):
             return_kv=True,
             q_out_fp8=q_out_fp8,
             q_scale=q_scale,
+            v_norm=v_norm,
         )
 
     def fused_rope_kvcache_supported(self):

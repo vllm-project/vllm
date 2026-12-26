@@ -16,6 +16,7 @@ holds for every replay of a CUDA graph.
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 # The query tile of tml_fa4 that shears the relative logits.
@@ -37,6 +38,7 @@ def _sigmoid(x):
 @triton.jit
 def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
     # Load each E4M3 pair once, retaining 16-bit packing for BF16 MMA order.
+    # A uint8 cache (no native E4M3 cvt, SM8x) decodes at 2^-8 scale.
     half = tl.arange(0, D // 2)
     pair = tl.load(
         ptr.to(tl.pointer_type(tl.uint16))
@@ -45,14 +47,35 @@ def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
         mask=mask[:, None],
         other=0,
     )
-    lo, hi = tl.inline_asm_elementwise(
-        "{ .reg .b32 pair; cvt.rn.f16x2.e4m3x2 pair, $2; mov.b32 {$0, $1}, pair; }",
-        "=h,=h,h",
-        [pair],
-        dtype=(tl.float16, tl.float16),
-        is_pure=True,
-        pack=1,
-    )
+    if ptr.dtype.element_ty == tl.uint8:
+        # Shift each byte into FP16 (exponent bias 15 vs 7, hence 2^-8).
+        # NaN (0x7F) is not kept; the software encoder never writes it.
+        lo, hi = tl.inline_asm_elementwise(
+            """{
+            .reg .b32 t, s, m;
+            cvt.u32.u16 t, $2;
+            prmt.b32 t, t, 0, 0x1404;
+            and.b32 s, t, 0x80008000;
+            and.b32 m, t, 0x7F007F00;
+            shr.u32 m, m, 1;
+            or.b32 t, s, m;
+            mov.b32 {$0, $1}, t;
+            }""",
+            "=h,=h,h",
+            [pair],
+            dtype=(tl.float16, tl.float16),
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        lo, hi = tl.inline_asm_elementwise(
+            "{ .reg .b32 pair; cvt.rn.f16x2.e4m3x2 pair, $2; mov.b32 {$0, $1}, pair; }",
+            "=h,=h,h",
+            [pair],
+            dtype=(tl.float16, tl.float16),
+            is_pure=True,
+            pack=1,
+        )
     return tl.interleave(lo, hi).to(dtype)
 
 
@@ -193,7 +216,10 @@ def _rel_attention_kernel(
         m_i = m_new
 
     empty = l_i == 0.0
-    o = acc / tl.where(empty, 1.0, l_i)[:, None]
+    denom = l_i
+    if V.dtype.element_ty == tl.uint8:
+        denom = l_i * (1.0 / 256.0)  # undo the 2^-8 software E4M3 decode of V
+    o = acc / tl.where(empty, 1.0, denom)[:, None]
     lse2 = tl.where(empty, float("-inf"), m_i + tl.log2(tl.where(empty, 1.0, l_i)))
     if MODE == 0:
         tl.store(
@@ -288,6 +314,16 @@ def rel_attention(
     if lse is None:
         lse = out
     block_m = _block_m(max_query_len, group)
+    num_stages = 2
+    if key_cache.dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
+        # SM8x: software E4M3 decode at 2^-8 (K rescaled here, V in the
+        # kernel). Its extra registers spill at BLOCK_M 128, and at 64 with
+        # two stages.
+        key_cache = key_cache.view(torch.uint8)
+        value_cache = value_cache.view(torch.uint8)
+        softmax_scale *= 256.0
+        block_m = min(block_m, 64)
+        num_stages = 1 if block_m == 64 else 2
     tokens_per_tile = block_m // group
     num_reqs = cache_seqlens.shape[0]
     grid = (
@@ -339,5 +375,5 @@ def rel_attention(
         BLOCK_M=block_m,
         BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
         num_warps=8 if block_m >= 128 else 4,
-        num_stages=2,
+        num_stages=num_stages,
     )

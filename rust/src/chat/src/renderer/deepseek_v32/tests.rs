@@ -11,10 +11,13 @@ use super::DeepSeekV32ChatRenderer;
 use crate::EffortValue;
 use crate::error::{Error, ErrorKind};
 use crate::event::{AssistantContentBlock, AssistantToolCall};
-use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
+use crate::renderer::test_utils::{
+    FixtureRequestOptions, assert_tool_search_keeps_prompt_prefix, fixture_chat_request,
+    tool_declaration_request, tool_search_request,
+};
 use crate::request::{
     ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode,
-    ResolvedToolContext,
+    OperatorRole, ResolvedToolContext,
 };
 use crate::{ChatRenderer, ChatRole};
 
@@ -175,12 +178,29 @@ fn request_level_tools_are_lowered_as_synthetic_leading_system_message() {
 
 #[test]
 fn developer_turn_is_treated_as_last_user_like_turn() {
-    let request = thinking_request(vec![ChatMessage::developer("Follow policy.", None)]);
+    let request = thinking_request(vec![ChatMessage::developer("Follow policy.")]);
 
     let rendered = render_request(&request);
 
     assert!(rendered.contains("# The user's message is: Follow policy."));
     assert!(rendered.ends_with("<｜Assistant｜><think>"));
+}
+
+#[test]
+fn developer_turn_may_carry_only_tools() {
+    let tool = ChatTool {
+        name: "lookup".to_string(),
+        description: None,
+        parameters: json!({"type": "object"}),
+        strict: None,
+        defer_loading: None,
+    };
+    let request = thinking_request(vec![ChatMessage::tool_declaration(vec![tool])]);
+
+    let rendered = render_request(&request);
+
+    assert!(rendered.contains("<｜User｜>\n\n## Tools"));
+    assert!(rendered.contains("\"name\": \"lookup\""));
 }
 
 #[test]
@@ -192,6 +212,7 @@ fn historical_assistant_reasoning_is_dropped_before_final_user_turn() {
             },
             AssistantContentBlock::Text {
                 text: "Visible answer.".to_string(),
+                phase: None,
             },
         ]),
         ChatMessage::user("What about the next one?"),
@@ -213,9 +234,10 @@ fn historical_assistant_reasoning_is_dropped_before_final_developer_turn() {
             },
             AssistantContentBlock::Text {
                 text: "Visible answer.".to_string(),
+                phase: None,
             },
         ]),
-        ChatMessage::developer("Follow the rubric.", None),
+        ChatMessage::developer("Follow the rubric."),
     ]);
 
     let rendered = render_request(&request);
@@ -393,6 +415,56 @@ fn continue_final_assistant_omits_final_eos() {
         .assert_eq(&rendered);
 }
 
+/// In thinking mode a continued final turn renders like a complete one without
+/// the EOS; a reasoning-only turn also leaves `</think>` off so the model keeps
+/// reasoning, and a content-only turn is rejected like a complete one.
+#[test]
+fn continue_final_assistant_in_thinking_mode() {
+    let render = |content: Vec<AssistantContentBlock>| {
+        let mut request = thinking_request(vec![
+            ChatMessage::user("Explain."),
+            ChatMessage::assistant_blocks(content),
+        ]);
+        request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+        render_result(&request)
+    };
+    let reasoning = || AssistantContentBlock::Reasoning {
+        text: "Let me consider ".to_string(),
+    };
+    let text = || AssistantContentBlock::Text {
+        text: "The answer is ".to_string(),
+        phase: None,
+    };
+
+    expect!["<｜begin▁of▁sentence｜><｜User｜>Explain.<｜Assistant｜><think>Let me consider "]
+        .assert_eq(&render(vec![reasoning()]).unwrap());
+    expect!["<｜begin▁of▁sentence｜><｜User｜>Explain.<｜Assistant｜><think>Let me consider </think>The answer is "]
+        .assert_eq(&render(vec![reasoning(), text()]).unwrap());
+    assert_eq!(
+        render(vec![text()]).unwrap_err().kind(),
+        ErrorKind::invalid_param("messages")
+    );
+    expect![[r#"
+        <｜begin▁of▁sentence｜><｜User｜>Explain.<｜Assistant｜><think>Let me consider </think>
+
+        <｜DSML｜function_calls>
+        <｜DSML｜invoke name="weather">
+        <｜DSML｜parameter name="city" string="true">Hangzhou</｜DSML｜parameter>
+        </｜DSML｜invoke>
+        </｜DSML｜function_calls>"#]]
+    .assert_eq(
+        &render(vec![
+            reasoning(),
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: "call-weather".to_string(),
+                name: "weather".to_string(),
+                arguments: "{\"city\":\"Hangzhou\"}".to_string(),
+            }),
+        ])
+        .unwrap(),
+    );
+}
+
 /// Text parts of every role are joined like Python's `string` content format:
 /// "\n" between parts, empty parts dropped. Expected prompt from Python's
 /// `parse_chat_messages(content_format="string")` plus `encode_messages`.
@@ -412,9 +484,11 @@ fn text_parts_are_joined_with_newlines_like_python() {
             ChatMessage::assistant_blocks(vec![
                 AssistantContentBlock::Text {
                     text: "Answer one.".to_string(),
+                    phase: None,
                 },
                 AssistantContentBlock::Text {
                     text: "Answer two.".to_string(),
+                    phase: None,
                 },
                 AssistantContentBlock::ToolCall(AssistantToolCall {
                     id: "call-1".to_string(),
@@ -473,4 +547,66 @@ fn render_rejects_multimodal_input() {
         error,
         Error::UnsupportedMultimodalContent("image_url")
     ));
+}
+
+/// V3.2 has no form of a tool reference: a tool search result is written as
+/// the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let prompt = render_request(&tool_search_request(&["get_weather", "get_time"]));
+    let results = prompt.rsplit_once("<function_results>").unwrap().1;
+    let results = results.split_once("</function_results>").unwrap().0;
+    expect![[r#"
+
+        <result>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}</result>
+    "#]].assert_eq(results);
+}
+
+/// A system turn and a developer turn each carry the tools of a declaration,
+/// and a declaration without text is a developer turn.
+#[test]
+fn tool_declaration_text_follows_its_role() {
+    let after_user = |role| {
+        let prompt = render_request(&tool_declaration_request(role));
+        let (_, declaration) = prompt.split_once("question").unwrap();
+        let (before, tools) = declaration.split_once("## Tools").unwrap();
+        let (_, after) = tools.split_once("</functions>").unwrap();
+        format!("{before}{{tools}}{after}")
+    };
+    expect![[r#"
+        <｜Assistant｜></think>policy
+
+        {tools}
+    "#]]
+    .assert_eq(&after_user(Some(OperatorRole::System)));
+    expect![[r#"
+        <｜Assistant｜></think><｜User｜>
+
+        {tools}
+
+
+        # The user's message is: policy<｜Assistant｜></think>"#]]
+    .assert_eq(&after_user(Some(OperatorRole::Developer)));
+    expect![[r#"
+        <｜Assistant｜></think><｜User｜>
+
+        {tools}
+
+
+        # The user's message is: <｜Assistant｜></think>"#]]
+    .assert_eq(&after_user(None));
+}
+
+/// A tool that a search loaded is not listed up front, so the prompt before
+/// the search stays its prefix, and the result is the tool's schema line.
+#[test]
+fn tools_loaded_by_tool_search_render_as_schema_lines() {
+    let prompt = assert_tool_search_keeps_prompt_prefix(render_request);
+    let results = prompt.rsplit_once("<function_results>").unwrap().1;
+    let results = results.split_once("</function_results>").unwrap().0;
+    expect![[r#"
+
+        <result>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}</result>
+    "#]].assert_eq(results);
 }

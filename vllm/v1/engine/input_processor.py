@@ -8,6 +8,7 @@ from typing import Any, Literal
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.utils import hash_factors
+from vllm.distributed.aux_output_connector.params import check_object_request_n
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
     EngineInput,
@@ -300,6 +301,12 @@ class InputProcessor:
             raise VLLMValidationError(
                 f"Got lora_request {lora_request} but LoRA is not enabled!"
             )
+        if lora_request.load_inplace:
+            raise VLLMValidationError(
+                "load_inplace is not supported on generation requests. Reload "
+                "the adapter with add_lora(load_inplace=True) first, then send "
+                "requests without it."
+            )
 
         if self.tokenizer is not None:
             logger.warning_once(
@@ -317,9 +324,10 @@ class InputProcessor:
     ) -> str:
         """When enable_tower_connector_lora is True, multi-modal embeddings
         vary depending on the LoRA request. Therefore, the mm_hash must be
-        generated based on the adapter name and path to prevent incorrect
-        cache hits when the same name is loaded from a different path.
-        Paths must identify immutable adapter versions for persistent cache reuse.
+        generated based on the adapter name, path and version (if set) to
+        prevent incorrect cache hits when the same name is loaded with different
+        weights. Together they must identify immutable adapter weights for
+        persistent cache reuse.
         """
         if (
             lora_request is None
@@ -327,10 +335,13 @@ class InputProcessor:
             or not self.lora_config.enable_tower_connector_lora
         ):
             return mm_hash
-        adapter_hash = hash_factors(
-            {"lora_name": lora_request.lora_name, "lora_path": lora_request.lora_path}
-        )
-        return f"{adapter_hash}:{mm_hash}"
+        factors = {
+            "lora_name": lora_request.lora_name,
+            "lora_path": lora_request.lora_path,
+        }
+        if lora_request.lora_version is not None:
+            factors["lora_version"] = lora_request.lora_version
+        return f"{hash_factors(factors)}:{mm_hash}"
 
     def inject_into_mm_cache(
         self,
@@ -498,6 +509,8 @@ class InputProcessor:
                     parameter="routed_experts_prompt_start",
                     value=sampling_params.routed_experts_prompt_start,
                 )
+            if self.vllm_config.aux_output_config.object_key_prefix is not None:
+                check_object_request_n(self.vllm_config, sampling_params)
             start = sampling_params.prompt_logprob_start or 0
             if start and start >= prompt_len - 1:
                 raise VLLMValidationError(
@@ -549,6 +562,7 @@ class InputProcessor:
             decoder_mm_positions = decoder_input["mm_placeholders"]
             decoder_mm_hashes = decoder_input["mm_hashes"]
             skip_mm_cache = bool(decoder_input.get("skip_mm_cache", False))
+            metadata_only = decoder_input.get("mm_metadata_only", {})
 
             if not all(
                 isinstance(leaf, str) for leaf in json_iter_leaves(decoder_mm_hashes)
@@ -568,6 +582,7 @@ class InputProcessor:
             for modality, idx in sorted_mm_idxs:
                 base_mm_hash = decoder_mm_hashes[modality][idx]
                 mm_item = decoder_mm_inputs[modality][idx]
+                is_metadata_only = idx in metadata_only.get(modality, ())
                 item_skip_mm_cache = skip_mm_cache or (
                     mm_item is not None
                     and any(elem.skip_mm_cache for elem in mm_item.values())
@@ -582,7 +597,8 @@ class InputProcessor:
                         ),
                         mm_position=decoder_mm_positions[modality][idx],
                         mm_hash=base_mm_hash,
-                        skip_mm_cache=item_skip_mm_cache,
+                        skip_mm_cache=item_skip_mm_cache or is_metadata_only,
+                        is_metadata_only=is_metadata_only,
                     )
                 )
 

@@ -47,6 +47,8 @@ def is_humming_hadamard_fp4_scheme(
         )
         and _get_linear_backend(quantization="nvfp4_w4a4") in ("auto", "humming")
         and HummingHadamardNvFp4LinearKernel.is_supported()[0]
+        # `linear.activation: null` runs the layer weight-only.
+        and quant_scheme.kernel.config.activation_quant_key is not None
     )
 
 

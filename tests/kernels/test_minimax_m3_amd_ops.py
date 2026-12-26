@@ -382,6 +382,134 @@ def test_swiglu_oai_split(m, inter, limit, dtype):
 
 
 @torch.inference_mode()
+def test_swiglu_oai_row_offset_past_int32_boundary():
+    """Check both SwiGLU-OAI kernels with strided rows past 2**31 and 2**32."""
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        MXFP8_BLOCK_SIZE,
+        MXFP8_SCALE_DTYPE,
+        MXFP8_VALUE_DTYPE,
+    )
+    from vllm.models.minimax_m3.amd.ops.swiglu_oai import (
+        _swiglu_oai_kernel,
+        _swiglu_oai_quant_kernel,
+    )
+    from vllm.triton_utils import triton
+
+    inter = 64
+    stride_bf16 = (2**31 // 3) + 64
+    stride_fp8 = (1 << 30) + 64
+    need_bytes = max(4 * stride_fp8 + 256, 2 * (3 * stride_bf16 + 2 * inter))
+    free, _ = torch.accelerator.get_memory_info()
+    if free < need_bytes + (2 << 30):
+        pytest.skip(f"needs {(need_bytes >> 30) + 2} GiB free VRAM for 2**31 boundary")
+
+    torch.manual_seed(0)
+    backing = torch.empty(need_bytes, device=DEVICE, dtype=torch.uint8)
+
+    # 1) Input rows across 2**31 (rows 0..2 below, row 3 above) for both kernels.
+    rows4 = torch.randn(4, 2 * inter, device=DEVICE, dtype=torch.bfloat16)
+    gate_up = backing.view(torch.bfloat16).as_strided((4, 2 * inter), (stride_bf16, 1))
+    assert gate_up.stride(0) * 2 < 2**31 < gate_up.stride(0) * 3
+    gate_up.copy_(rows4)
+
+    expected_act = _ref_swiglu(rows4, 1.702, 1.0, 7.0)
+    got_split = swiglu_oai_split(gate_up, alpha=1.702, beta=1.0, limit=7.0)
+    assert got_split.shape == (4, inter)
+    assert _relerr(got_split, expected_act) < 5e-3
+
+    fp8_max = float(torch.finfo(MXFP8_VALUE_DTYPE).max)
+    tiny = float(torch.finfo(torch.float32).tiny)
+    for block_m in (16, 64):
+        expected_q, expected_s = swiglu_oai_quantize_mxfp8(
+            rows4, alpha=1.702, beta=1.0, limit=7.0, block_m=block_m
+        )
+        aq = torch.empty((4, inter), dtype=MXFP8_VALUE_DTYPE, device=DEVICE)
+        asc = torch.empty(
+            (4, inter // MXFP8_BLOCK_SIZE), dtype=MXFP8_SCALE_DTYPE, device=DEVICE
+        )
+        _swiglu_oai_quant_kernel[(triton.cdiv(4, block_m), inter // MXFP8_BLOCK_SIZE)](
+            gate_up,
+            aq,
+            asc,
+            4,
+            inter,
+            gate_up.stride(0),
+            gate_up.stride(1),
+            aq.stride(0),
+            aq.stride(1),
+            asc.stride(0),
+            asc.stride(1),
+            1.702,
+            1.0,
+            7.0,
+            HAS_LIMIT=True,
+            BLOCK_M=block_m,
+            FP8_MAX=fp8_max,
+            TINY=tiny,
+            num_warps=4,
+        )
+        assert torch.equal(asc, expected_s)
+        assert torch.equal(aq, expected_q)
+
+    # 2) Output rows across 2**31 (_swiglu_oai_kernel) and across both 2**31 and
+    #    2**32 wrap-around aliasing (_swiglu_oai_quant_kernel).
+    out_strided = backing.view(torch.bfloat16).as_strided((4, inter), (stride_bf16, 1))
+    out_strided.zero_()
+    _swiglu_oai_kernel[(4, 1)](
+        rows4,
+        out_strided,
+        inter,
+        rows4.stride(0),
+        rows4.stride(1),
+        out_strided.stride(0),
+        out_strided.stride(1),
+        1.702,
+        1.0,
+        7.0,
+        HAS_LIMIT=True,
+        BLOCK_I=256,
+        num_warps=4,
+    )
+    assert torch.equal(out_strided, got_split)
+
+    rows5 = torch.randn(5, 2 * inter, device=DEVICE, dtype=torch.bfloat16)
+    aq_strided = backing.view(MXFP8_VALUE_DTYPE).as_strided((5, inter), (stride_fp8, 1))
+    assert aq_strided.stride(0) * 1 < 2**31 < aq_strided.stride(0) * 2
+    assert aq_strided.stride(0) * 4 > 2**32
+    for block_m in (16, 64):
+        expected_q5, expected_s5 = swiglu_oai_quantize_mxfp8(
+            rows5, alpha=1.702, beta=1.0, limit=7.0, block_m=block_m
+        )
+        aq_strided.zero_()
+        asc5 = torch.empty(
+            (5, inter // MXFP8_BLOCK_SIZE), dtype=MXFP8_SCALE_DTYPE, device=DEVICE
+        )
+        _swiglu_oai_quant_kernel[(triton.cdiv(5, block_m), inter // MXFP8_BLOCK_SIZE)](
+            rows5,
+            aq_strided,
+            asc5,
+            5,
+            inter,
+            rows5.stride(0),
+            rows5.stride(1),
+            aq_strided.stride(0),
+            aq_strided.stride(1),
+            asc5.stride(0),
+            asc5.stride(1),
+            1.702,
+            1.0,
+            7.0,
+            HAS_LIMIT=True,
+            BLOCK_M=block_m,
+            FP8_MAX=fp8_max,
+            TINY=tiny,
+            num_warps=4,
+        )
+        assert torch.equal(asc5, expected_s5)
+        assert torch.equal(aq_strided, expected_q5)
+
+
+@torch.inference_mode()
 def test_swiglu_oai_quantize_mxfp8_uses_e4m3_range_for_scale():
     # Keep a small value in two MX blocks next to their maxima. The scale must
     # use E4M3's finite range (448), otherwise that value underflows to zero.
@@ -874,19 +1002,27 @@ def test_fused_input_norm_mxfp8_qkv_proj(default_vllm_config, n, k, block32, m):
         assert _relerr(got, ref) < 5e-2
 
 
-@pytest.fixture
-def aiter_flydsl_mxfp8_linear(monkeypatch):
-    """MXFP8 linears select `AiterFlyDSLMxfp8LinearKernel`: AITER linear on and
-    every shape treated as tuned (an untuned one runs AITER's heuristic)."""
+@pytest.fixture(params=["flydsl", "triton"])
+def aiter_mxfp8_linear(request, monkeypatch):
+    """MXFP8 linears select the AITER FlyDSL or Triton kernel (the param): AITER
+    linear on and every shape tuned for that one only. Yields the kernel class."""
     pytest.importorskip("aiter.ops.flydsl.batched_gemm_a8w8")
     from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.kernels.linear.mxfp8.aiter import (
+        AiterFlyDSLMxfp8LinearKernel,
+        AiterTritonMxfp8LinearKernel,
+    )
 
+    flydsl = request.param == "flydsl"
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     rocm_aiter_ops.refresh_env_variables()
     monkeypatch.setattr(
-        rocm_aiter_ops, "is_mxfp8_bpreshuffle_gemm_tuned", lambda n, k: True
+        rocm_aiter_ops, "is_mxfp8_bpreshuffle_gemm_tuned", lambda n, k: flydsl
     )
-    yield
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_triton_gemm_afp8wfp8_tuned", lambda n, k: not flydsl
+    )
+    yield AiterFlyDSLMxfp8LinearKernel if flydsl else AiterTritonMxfp8LinearKernel
     monkeypatch.undo()
     rocm_aiter_ops.refresh_env_variables()
 
@@ -900,15 +1036,12 @@ def aiter_flydsl_mxfp8_linear(monkeypatch):
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 @torch.inference_mode()
-def test_fused_mxfp8_inputs_on_aiter_flydsl_kernel(
-    default_vllm_config, aiter_flydsl_mxfp8_linear, n, k, m
+def test_fused_mxfp8_inputs_on_aiter_kernels(
+    default_vllm_config, aiter_mxfp8_linear, n, k, m
 ):
-    """With the AITER kernel selected, the producers still fuse the MXFP8
+    """With an AITER kernel selected, the producers still fuse the MXFP8
     quant and the linear on their output equals the unfused norm -> linear;
     swiglu fuses at every M, since AITER does not quantize in the GEMM."""
-    from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
-        AiterFlyDSLMxfp8LinearKernel,
-    )
     from vllm.model_executor.layers.fusion.quant_activation import (
         QuantizedActivation,
     )
@@ -922,7 +1055,7 @@ def test_fused_mxfp8_inputs_on_aiter_flydsl_kernel(
         layer, scheme = _quark_mxfp8_linear(n, k)
     finally:
         torch.set_default_dtype(prev_dtype)
-    assert isinstance(scheme.ocp_mx_linear, AiterFlyDSLMxfp8LinearKernel)
+    assert isinstance(scheme.ocp_mx_linear, aiter_mxfp8_linear)
     assert _can_fuse_input_norm_mxfp8(layer)
     scheme.process_weights_after_loading(layer)
     mlp = object.__new__(MiniMaxM3MLP)
@@ -954,7 +1087,7 @@ def test_mono_weights_same_on_aiter_flydsl_kernel(
     the Triton kernel (row-major weight) or the AITER FlyDSL one (preshuffled)."""
     pytest.importorskip("aiter.ops.flydsl.batched_gemm_a8w8")
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
+    from vllm.model_executor.kernels.linear.mxfp8.aiter import (
         AiterFlyDSLMxfp8LinearKernel,
     )
     from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (

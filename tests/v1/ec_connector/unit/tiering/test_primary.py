@@ -29,7 +29,7 @@ class _FakeRegion:
         self.blocks = _FakeBlocks()
         self.cleanup_called = False
 
-    def cleanup(self) -> None:
+    def cleanup(self, keep_mapping: bool = False) -> None:
         self.cleanup_called = True
 
 
@@ -83,7 +83,9 @@ def test_tiering_borrows_cpu_scheduler_objects_and_leaves_cleanup_to_owner(monke
 
     region = _FakeRegion()
     cleanups = []
-    monkeypatch.setattr(region, "cleanup", lambda: cleanups.append(True))
+    monkeypatch.setattr(
+        region, "cleanup", lambda keep_mapping=False: cleanups.append(True)
+    )
     monkeypatch.setattr(cpu, "create_ec_shared_region", lambda config: region)
     scheduler = ECTieringScheduler(create_ec_vllm_config())
     try:

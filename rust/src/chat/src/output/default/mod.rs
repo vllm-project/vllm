@@ -31,6 +31,10 @@ use crate::{Error, Result as ChatResult};
 pub struct DefaultChatOutputProcessor {
     parser: Box<dyn UnifiedParser>,
     max_tool_calls: Option<usize>,
+    /// Whether text and reasoning deltas carry the rows of their tokens.
+    attach_logprobs: bool,
+    /// Whether visible text keeps its phase, in blocks of its own.
+    label_commentary: bool,
     /// Request facts the initialized parser needs to build its output grammar.
     /// Absent for the plain-text-only processor, which never builds one.
     grammar_inputs: Option<GrammarInputs>,
@@ -48,6 +52,8 @@ struct GrammarInputs {
     /// into the output grammar. The original stays on the request until an
     /// output grammar replaces it.
     answer: Option<Format>,
+    /// The format of commentary the route labels apart from the answer.
+    commentary: Option<Format>,
 }
 
 impl DefaultChatOutputProcessor {
@@ -74,12 +80,16 @@ impl DefaultChatOutputProcessor {
         Ok(Self {
             parser,
             max_tool_calls: request.max_tool_calls(),
+            attach_logprobs: request.attach_logprobs_to_blocks,
+            label_commentary: request.label_commentary,
             grammar_inputs: Some(GrammarInputs {
-                tools: request.tools().to_vec(),
+                tools: request.callable_tools().to_vec(),
                 tool_choice: request.tool_choice().into(),
                 tool_strict_level,
                 parallel_tool_calls: request.parallel_tool_calls(),
                 answer: request.sampling_params.structured_outputs.as_ref().and_then(answer_format),
+                // A route that labels commentary leaves its text free.
+                commentary: request.label_commentary.then(Format::any_text),
             }),
         })
     }
@@ -93,6 +103,8 @@ impl DefaultChatOutputProcessor {
         Self {
             parser: Box::new(CombinedParser::plain_text_only()),
             max_tool_calls: None,
+            attach_logprobs: false,
+            label_commentary: false,
             grammar_inputs: None,
         }
     }
@@ -118,6 +130,7 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
                 tool_strict_level: inputs.tool_strict_level,
                 parallel_tool_calls: inputs.parallel_tool_calls,
                 answer: inputs.answer.as_ref(),
+                commentary: inputs.commentary.as_ref(),
             })
             .map_err(|error| Error::OutputGrammar {
                 error: Box::new(error),
@@ -131,7 +144,12 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
     /// 1. [`unified_event_stream`] — reasoning and tool-call parsing
     /// 2. [`structured_chat_event_stream`] — final block assembly
     fn process(self: Box<Self>, decoded: DynDecodedTextEventStream) -> Result<DynChatEventStream> {
-        let parsed = unified_event_stream(decoded, self.parser);
+        let parsed = unified_event_stream(
+            decoded,
+            self.parser,
+            self.attach_logprobs,
+            self.label_commentary,
+        );
         let structured = structured_chat_event_stream(parsed, self.max_tool_calls);
 
         Ok(structured.boxed())
@@ -158,7 +176,8 @@ mod tests {
     use crate::parser::unified::{HfTemplateError, ResponseTemplate};
     use crate::parser::{ParserSelection, ToolStrictLevel};
     use crate::request::{
-        AllowedToolsMode, ChatRequest, ChatTool, ChatToolChoice, ResolvedToolContext,
+        AllowedToolsMode, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
+        ResolvedToolContext,
     };
 
     /// Resolve the selections for `model_id` and build one request's processor.
@@ -197,21 +216,36 @@ mod tests {
             response_template,
             tool_call_parser,
             reasoning_parser,
+            &crate::registry::builtin(),
         )?;
         DefaultChatOutputProcessor::new(request, &parsers, tool_strict_level)
     }
 
     fn tokenizer() -> Arc<TestTokenizer> {
+        let ergo = [
+            "<ctrl0>",
+            "<ctrl1>",
+            "<ctrl2>",
+            "<ctrl3>",
+            "<ctrl4>",
+            "<ctrl100>",
+            "<eos>",
+        ];
         Arc::new(
-            TestTokenizer::new()
-                .with_regular_token("<|channel>", 256)
-                .with_regular_token("<channel|>", 257),
+            ergo.into_iter().zip(258..).fold(
+                TestTokenizer::new()
+                    .with_regular_token("<|channel>", 256)
+                    .with_regular_token("<channel|>", 257),
+                |tokenizer, (token, id)| tokenizer.with_special_token(token, id),
+            ),
         )
     }
 
-    /// The output grammar for one `search` tool with `strict` under `parser`.
+    /// The output grammar for one `search` tool with `strict` under the tool
+    /// parser `parser` and `reasoning_parser`.
     fn search_grammar(
         parser: &str,
+        reasoning_parser: &ParserSelection,
         level: Option<ToolStrictLevel>,
         strict: Option<bool>,
         choice: ChatToolChoice,
@@ -236,7 +270,7 @@ mod tests {
             "other-model",
             tokenizer(),
             &ParserSelection::Explicit(parser.to_string()),
-            &ParserSelection::None,
+            reasoning_parser,
             level,
         )
         .unwrap();
@@ -246,8 +280,15 @@ mod tests {
 
     #[test]
     fn output_grammar_preserves_tool_strict_level() {
-        let build =
-            |level, strict, choice| search_grammar("qwen3_coder", Some(level), strict, choice);
+        let build = |level, strict, choice| {
+            search_grammar(
+                "qwen3_coder",
+                &ParserSelection::None,
+                Some(level),
+                strict,
+                choice,
+            )
+        };
 
         assert!(build(ToolStrictLevel::Auto, None, ChatToolChoice::Auto).is_none());
         let envelope = build(ToolStrictLevel::Function, None, ChatToolChoice::Auto).unwrap();
@@ -256,6 +297,52 @@ mod tests {
         assert_eq!(parameters, strict);
         assert_ne!(envelope, parameters);
         assert!(build(ToolStrictLevel::Parameter, None, ChatToolChoice::None).is_none());
+    }
+
+    /// A tool that a tool response loaded constrains the output like a
+    /// declared one, though it is never listed in the prompt.
+    #[test]
+    fn output_grammar_covers_loaded_tools() {
+        let search = ChatTool {
+            name: "search".to_string(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+            strict: Some(true),
+            defer_loading: None,
+        };
+        let grammar = |messages: Vec<ChatMessage>, tools| {
+            let tool_context =
+                ResolvedToolContext::new(&messages, tools, Some(ChatToolChoice::Required), true)
+                    .unwrap();
+            let mut request = ChatRequest {
+                messages,
+                tool_context,
+                ..ChatRequest::for_test()
+            };
+            let mut processor = new_processor(
+                &mut request,
+                "other-model",
+                tokenizer(),
+                &ParserSelection::Explicit("qwen3_coder".to_string()),
+                &ParserSelection::None,
+                None,
+            )
+            .unwrap();
+            processor.initialize(&[]).unwrap();
+            processor.build_output_grammar().unwrap()
+        };
+        let loading = ChatMessage::ToolResponse {
+            content: vec![ChatContentPart::tool_reference("search")].into(),
+            tool_call_id: "call_0".to_string(),
+            tools: Some(vec![search.clone()]),
+        };
+
+        let declared = grammar(vec![ChatMessage::user("hi")], vec![search]);
+        assert!(declared.is_some());
+        assert_eq!(
+            grammar(vec![ChatMessage::user("hi"), loading], Vec::new()),
+            declared
+        );
     }
 
     #[tokio::test]
@@ -302,6 +389,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             })]);
@@ -363,15 +451,24 @@ mod tests {
 
     #[test]
     fn unset_tool_strict_level_falls_back_to_the_parser_default() {
-        let build = |parser, level| search_grammar(parser, level, None, ChatToolChoice::Auto);
+        let build = |parser, reasoning_parser, level| {
+            search_grammar(parser, reasoning_parser, level, None, ChatToolChoice::Auto)
+        };
 
-        // GLM-4.7 constrains auto tool calls unless the level is set explicitly.
-        let function = build("glm47", Some(ToolStrictLevel::Function));
-        assert_eq!(build("glm47", None), function);
-        assert!(function.is_some());
-        assert!(build("glm47", Some(ToolStrictLevel::Auto)).is_none());
+        // GLM-4.7 and Ergo constrain auto tool calls unless the level is set
+        // explicitly; Ergo's unified parser serves both selections.
+        let ergo = ParserSelection::Explicit("ergo".to_string());
+        for (parser, reasoning_parser) in [("glm47", &ParserSelection::None), ("ergo", &ergo)] {
+            let function = build(parser, reasoning_parser, Some(ToolStrictLevel::Function));
+            assert_eq!(build(parser, reasoning_parser, None), function, "{parser}");
+            assert!(function.is_some(), "{parser}");
+            assert!(
+                build(parser, reasoning_parser, Some(ToolStrictLevel::Auto)).is_none(),
+                "{parser}"
+            );
+        }
         // Other parsers default to `auto`.
-        assert!(build("qwen3_coder", None).is_none());
+        assert!(build("qwen3_coder", &ParserSelection::None, None).is_none());
     }
 
     #[test]
@@ -598,7 +695,7 @@ mod tests {
     #[test]
     fn explicit_beam_uses_the_model_response_template() {
         let beam = ParserSelection::Explicit("beam".to_string());
-        crate::parser::validate_parser_overrides(&beam, &beam).unwrap();
+        crate::registry::builtin().validate_parser_overrides(&beam, &beam).unwrap();
         assert!(keeps_special_tokens("other-model", &loaded_template(), &beam, &beam).unwrap());
 
         let error =
@@ -617,6 +714,58 @@ mod tests {
         // An unusable template is not consulted unless `hf` is selected.
         assert!(!keeps_special_tokens("other-model", &invalid_template(), &auto, &auto).unwrap());
         keeps_special_tokens("google/gemma-4-27b-it", &invalid_template(), &auto, &auto).unwrap();
+    }
+
+    #[test]
+    fn qwen4_reasoning_keeps_special_tokens() {
+        // Qwen4 marks `<think>` / `</think>` special; skipping them would hide
+        // the end of reasoning from the parser.
+        let mut request = ChatRequest::for_test();
+        new_processor_with_template(
+            &mut request,
+            "Qwen/Qwen4-35B-A3B",
+            Arc::new(
+                TestTokenizer::new()
+                    .with_special_token("<think>", 256)
+                    .with_special_token("</think>", 257),
+            ),
+            &Err(HfTemplateError::Missing),
+            &ParserSelection::Explicit("qwen4".to_string()),
+            &ParserSelection::Explicit("qwen4".to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.decode_options.skip_special_tokens, Some(false));
+    }
+
+    #[test]
+    fn auto_selects_qwen4_parsers() {
+        let auto = ParserSelection::Auto;
+        assert_eq!(
+            crate::registry::builtin().resolve_tool_parser(&auto, "Qwen/Qwen4-35B-A3B"),
+            Some("qwen4")
+        );
+        assert_eq!(
+            crate::registry::builtin().resolve_reasoning_parser(&auto, "Qwen/Qwen4-35B-A3B"),
+            Some("qwen4")
+        );
+
+        let mut request = ChatRequest::for_test();
+        new_processor_with_template(
+            &mut request,
+            "Qwen/Qwen4-35B-A3B",
+            Arc::new(
+                TestTokenizer::new()
+                    .with_special_token("<think>", 256)
+                    .with_special_token("</think>", 257),
+            ),
+            &Err(HfTemplateError::Missing),
+            &auto,
+            &auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.decode_options.skip_special_tokens, Some(false));
     }
 
     #[test]

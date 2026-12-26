@@ -6,7 +6,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from huggingface_hub.dataclasses import strict
-from transformers.configuration_utils import ALLOWED_LAYER_TYPES, PreTrainedConfig
+from transformers.configuration_utils import PreTrainedConfig
 
 from vllm.transformers_utils.configs.hy_v4 import (
     HYV4Config,
@@ -17,11 +17,7 @@ from vllm.transformers_utils.configs.hy_v4 import (
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig
 
-SPARSE_ATTENTION = (
-    "indexed_attention"
-    if "indexed_attention" in ALLOWED_LAYER_TYPES
-    else "deepseek_sparse_attention"
-)
+SPARSE_ATTENTION = "indexed_attention"
 SLIDING_ATTENTION = "sliding_attention"
 _SPARSE_ALIASES = {
     "sparse",
@@ -262,8 +258,8 @@ class HYV4FlashConfig(HYV4Config):
         ):
             if getattr(parallel, name) != 1:
                 raise ValueError(f"HYV4 Flash requires {name}=1")
-        if parallel.enable_eplb or parallel.enable_dbo:
-            raise ValueError("HYV4 Flash does not support EPLB or dual batch overlap")
+        if parallel.enable_dbo:
+            raise ValueError("HYV4 Flash does not support dual batch overlap")
         tp, dp = parallel.tensor_parallel_size, parallel.data_parallel_size
         for name in ("num_attention_heads", "swa_num_attention_heads"):
             if getattr(self, name) % tp:
@@ -285,7 +281,11 @@ class HYV4FlashConfig(HYV4Config):
                 "Engram requires at least one complete hash head per TP rank"
             )
         ep = dp * tp if parallel.enable_expert_parallel else 1
-        if parallel.enable_expert_parallel and self.n_routed_experts < ep:
+        if (
+            parallel.enable_expert_parallel
+            and not parallel.enable_eplb
+            and self.n_routed_experts < ep
+        ):
             raise ValueError(
                 f"Flash has {self.n_routed_experts} experts for {ep} EP ranks"
             )
@@ -293,17 +293,15 @@ class HYV4FlashConfig(HYV4Config):
             return
         if not parallel.enable_expert_parallel:
             raise ValueError("Flash DP requires expert parallelism")
-        if (
-            parallel.enable_elastic_ep
-            or parallel.enable_fault_tolerance
-            or parallel.use_ubatching
-        ):
-            raise ValueError("Flash DP requires fixed ranks without microbatching")
+        if parallel.enable_fault_tolerance or parallel.use_ubatching:
+            raise ValueError(
+                "Flash DP does not support fault tolerance or microbatching"
+            )
         if parallel.nnodes != 1:
             raise ValueError("Flash DP currently requires a single-node topology")
         if parallel.expert_placement_strategy != "linear":
             raise ValueError("Flash DP requires linear expert placement")
-        if self.n_routed_experts % ep:
+        if not parallel.enable_eplb and self.n_routed_experts % ep:
             raise ValueError("Flash DP requires experts evenly divisible by DP * TP")
         if parallel.all2all_backend not in ("allgather_reducescatter", "passthrough"):
             raise ValueError("Flash DP requires allgather_reducescatter or passthrough")

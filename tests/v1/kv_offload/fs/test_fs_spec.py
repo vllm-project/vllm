@@ -2,11 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for FSOffloadingSpec's access_mode configuration."""
 
+import dataclasses
+
 import pytest
 
 from tests.v1.kv_offload.conftest import make_offloading_config
-from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
+from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
+from vllm.v1.kv_offload.base import (
+    CompletedTransfer,
+    Locality,
+    Medium,
+    OffloadingEvent,
+    ReqContext,
+    StepEndContext,
+    StoreTrigger,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 
 
@@ -41,10 +54,34 @@ def test_access_mode_sets_direction(tmp_path, access_mode, can_read, can_write):
     assert spec.access_mode.can_write is can_write
 
 
+def test_rejects_canonical_layout(tmp_path):
+    """FS workers write local per-rank pages, so a canonical namespace shared
+    by all TP ranks would let ranks load each other's KV; fail at startup."""
+    config = dataclasses.replace(
+        make_offloading_config(
+            spec_name="FSOffloadingSpec",
+            cpu_bytes_to_use=None,
+            rank=1,
+            world_size=2,
+            canonical_layout=True,
+            is_parallelism_agnostic=True,
+            extra_config={"root_dir": str(tmp_path)},
+        ),
+        kv_cache_layout="LBHNC",
+    )
+    with pytest.raises(ValueError, match="canonical_layout is not supported"):
+        OffloadingSpecFactory.create_spec(config)
+
+
 @pytest.mark.parametrize("access_mode", ["both", "ro", ""])
 def test_invalid_access_mode_raises_at_construction(tmp_path, access_mode):
     with pytest.raises(ValueError, match="Invalid access_mode"):
         _make_spec(tmp_path, access_mode=access_mode)
+
+
+def test_invalid_locality_raises_at_construction(tmp_path):
+    with pytest.raises(ValueError, match="is not a valid Locality"):
+        _make_spec(tmp_path, locality="NEARBY")
 
 
 def test_read_mode_does_not_gate_the_manager(tmp_path):
@@ -52,12 +89,83 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
     job for a manager that cannot write. The manager keeps no direction state
     of its own, so it still accepts a store if called directly."""
     spec = _make_spec(tmp_path, access_mode="read")
-    manager = spec.get_manager()
+    manager = spec.get_manager(None)
     key = make_offload_key(b"block-hash", 0)
 
     output = manager.prepare_store(
-        [key], ReqContext(req_id="r1"), trigger=StoreTrigger.ON_COMPUTE
+        [key], [16], ReqContext(req_id="r1"), trigger=StoreTrigger.ON_COMPUTE
     )
 
     assert output is not None
     assert output.keys_to_store == [key]
+
+
+@pytest.mark.parametrize(
+    "global_events, tier_flag, reported",
+    [
+        (True, {"enable_kv_events": True}, True),
+        (True, {}, False),
+        (False, {"enable_kv_events": True}, False),
+    ],
+)
+def test_store_events_need_the_global_and_tier_flags(
+    tmp_path, global_events, tier_flag, reported
+):
+    spec = FSOffloadingSpec(
+        dataclasses.replace(
+            make_offloading_config(
+                spec_name="FSOffloadingSpec",
+                cpu_bytes_to_use=None,
+                extra_config={
+                    "root_dir": str(tmp_path),
+                    "locality": "REMOTE",
+                    **tier_flag,
+                },
+            ),
+            enable_kv_cache_events=global_events,
+        )
+    )
+    manager = spec.get_manager(None)
+    stored, failed = make_offload_key(b"a", 0), make_offload_key(b"b", 0)
+    ctx = ReqContext(req_id="r1")
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store([stored, failed], [16, 32], ctx, trigger=trigger)
+
+    result = manager.on_step_end(
+        StepEndContext(
+            transfers=[
+                CompletedTransfer([stored], [16], ctx, trigger=trigger),
+                CompletedTransfer([failed], [32], ctx, trigger=trigger, success=False),
+            ]
+        )
+    )
+
+    event = OffloadingEvent(
+        keys=[stored],
+        medium=Medium.STORAGE,
+        removed=False,
+        locality=Locality.REMOTE,
+        req_id="r1",
+        positions=[16],
+    )
+    assert result.events == ([event] if reported else [])
+
+
+@pytest.mark.parametrize(
+    "fs_backend, access",
+    [("gds", KVCacheAccess.IN_PROCESS), ("hipfile", KVCacheAccess.REGISTERS)],
+)
+def test_backend_declares_its_kv_cache_access(tmp_path, fs_backend, access):
+    """The hipFile backend cannot transfer the extensible KV cache, so it
+    declares, through the connector, the access that turns it off on ROCm."""
+    config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "spec_name": "FSOffloadingSpec",
+            "fs_backend": fs_backend,
+            "root_dir": str(tmp_path),
+        },
+    )
+
+    assert config.kv_cache_access() is access

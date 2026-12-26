@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from copy import deepcopy
 from itertools import chain
 from typing import Any
@@ -11,13 +11,7 @@ from torch import nn
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import (
-    MergedColumnParallelLinear,
-    ReplicatedLinear,
-    RowParallelLinear,
-)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
@@ -33,9 +27,9 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
+from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.models.hy_v4.dfly_config import HYV4DFlySpeculatorConfig
 from vllm.platforms import current_platform
-from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backend import AttentionBackend
@@ -43,7 +37,15 @@ from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
 )
 
+from ..common.dfly_target_reuse import target_kv_layer_names
 from ..common.mrope import set_token_rope
+from ..nvidia.dfly import (
+    HYV4DFlyConfidenceHead,
+    HYV4DFlyFusion,
+    HYV4DFlyHiddenCorrection,
+    HYV4DFlyLogitCorrection,
+    _flatten_config_groups,
+)
 from ..nvidia.moe import HYV4FeedForward
 from .aiter_mla_sparse import HYV4AiterMLASparseBackend
 from .attention import HYV4MLAAttention
@@ -54,6 +56,7 @@ class HYV4DFlyQuantizationConfig(CompressedTensorsConfig):
     """Match draft linears against their checkpoint paths, without rewriting regexes."""
 
     model_prefix: str
+    root_prefix: str
 
     @classmethod
     def for_model(
@@ -61,95 +64,52 @@ class HYV4DFlyQuantizationConfig(CompressedTensorsConfig):
     ) -> "HYV4DFlyQuantizationConfig":
         if source.config is None:
             raise ValueError("DFly requires serialized compressed-tensors metadata")
-        config = cls.from_config(deepcopy(source.config))
+        raw_config = deepcopy(source.config)
+        if isinstance(raw_config.get("config_groups"), Mapping):
+            raw_config["config_groups"] = _flatten_config_groups(
+                raw_config["config_groups"]
+            )
+        config = cls.from_config(raw_config)
         assert isinstance(config, cls)
         config.model_prefix = f"{model_prefix}."
+        config.root_prefix = (
+            model_prefix.removesuffix("model") if model_prefix.endswith("model") else ""
+        )
         config.packed_modules_mapping = source.packed_modules_mapping.copy()
         return config
 
     def get_scheme_dict(self, layer: nn.Module, layer_name: str | None = None):
-        if layer_name is not None and layer_name.startswith(self.model_prefix):
-            local_name = layer_name.removeprefix(self.model_prefix)
-            local_name = local_name.removeprefix("layers.")
-            layer_name = f"model.dfly_layers.{local_name}"
+        if layer_name is not None:
+            if layer_name.startswith(self.model_prefix):
+                local_name = layer_name.removeprefix(self.model_prefix)
+                local_name = local_name.removeprefix("layers.")
+                layer_name = f"model.dfly_layers.{local_name}"
+            elif layer_name in (f"{self.root_prefix}lm_head", "lm_head"):
+                layer_name = "model.dfly_layers.lm_head"
         scheme = super().get_scheme_dict(layer, layer_name)
         if scheme is not None:
             weights = scheme["weights"]
             activations = scheme["input_activations"]
-            if not (
+            is_fp8_block = (
                 isinstance(weights, QuantizationArgs)
                 and isinstance(activations, QuantizationArgs)
                 and self._is_fp8_w8a8(weights, activations)
                 and weights.num_bits == activations.num_bits == 8
                 and weights.block_structure == [128, 128]
                 and activations.dynamic
-            ):
-                raise ValueError("HYV4 DFly draft layers require BF16 or blockwise FP8")
+            )
+            is_w4a8_int4 = (
+                isinstance(weights, QuantizationArgs)
+                and isinstance(activations, QuantizationArgs)
+                and self._is_fp8_w4a8(weights, activations)
+                and weights.group_size == 128
+            )
+            if not (is_fp8_block or is_w4a8_int4):
+                raise ValueError(
+                    "HYV4 DFly draft layers require BF16 or blockwise FP8 "
+                    "(or W4A8 INT4)"
+                )
         return scheme
-
-
-class HYV4DFlyFusion(nn.Module):
-    def __init__(
-        self,
-        config: HYV4Config,
-        prefix: str,
-        quant_config: QuantizationConfig | None = None,
-    ):
-        super().__init__()
-        d = config.hidden_size
-        self.enorm = RMSNorm(d, eps=config.rms_norm_eps)
-        self.hnorm = RMSNorm(d, eps=config.rms_norm_eps)
-        self.eh_proj = ReplicatedLinear(
-            2 * d, d, bias=False, prefix=f"{prefix}.eh_proj", quant_config=quant_config
-        )
-        self.gate = nn.Parameter(torch.empty(d), requires_grad=False)
-
-    def forward(
-        self, anchors: torch.Tensor, target_hidden: torch.Tensor
-    ) -> torch.Tensor:
-        fused, _ = self.eh_proj(
-            torch.cat((self.enorm(anchors), self.hnorm(target_hidden)), -1)
-        )
-        return anchors + self.gate * fused
-
-
-class HYV4DFlyHiddenCorrection(nn.Module):
-    def __init__(
-        self,
-        config: HYV4Config,
-        prefix: str,
-        quant_config: QuantizationConfig | None = None,
-    ):
-        super().__init__()
-        d = config.hidden_size
-        intermediate = config.hidden_correction_intermediate_size
-        self.hidden_norm = RMSNorm(d, eps=config.rms_norm_eps)
-        self.embed_norm = RMSNorm(d, eps=config.rms_norm_eps)
-        self.gate_up_proj = MergedColumnParallelLinear(
-            2 * d,
-            [intermediate, intermediate],
-            bias=False,
-            prefix=f"{prefix}.gate_up_proj",
-            quant_config=quant_config,
-        )
-        self.act = SiluAndMul()
-        self.down_proj = RowParallelLinear(
-            intermediate,
-            d,
-            bias=False,
-            prefix=f"{prefix}.down_proj",
-            quant_config=quant_config,
-        )
-
-    def forward(
-        self, hidden: torch.Tensor, previous_embed: torch.Tensor
-    ) -> torch.Tensor:
-        combined = torch.cat(
-            (self.hidden_norm(hidden), self.embed_norm(previous_embed)), -1
-        )
-        gate_up, _ = self.gate_up_proj(combined)
-        delta, _ = self.down_proj(self.act(gate_up))
-        return hidden + delta
 
 
 class HYV4DFlyFeedForward(HYV4FeedForward):
@@ -234,6 +194,11 @@ class HYV4DFlyModel(nn.Module):
             quant_config = HYV4DFlyQuantizationConfig.for_model(quant_config, prefix)
         elif isinstance(quant_config, Fp8Config):
             quant_config = deepcopy(quant_config)
+            lm_head_prefix = (
+                f"{prefix.removesuffix('.model')}.lm_head"
+                if prefix.endswith(".model")
+                else "lm_head"
+            )
             quant_config.apply_vllm_mapper(
                 WeightsMapper(
                     orig_to_new_prefix={
@@ -241,12 +206,21 @@ class HYV4DFlyModel(nn.Module):
                         "model.dfly_layers.hidden_correction.": (
                             f"{prefix}.hidden_correction."
                         ),
+                        "model.dfly_layers.logit_correction.": (
+                            f"{prefix}.logit_correction."
+                        ),
+                        "model.dfly_layers.lm_head": lm_head_prefix,
                         "model.dfly_layers.": f"{prefix}.layers.",
                     }
                 )
             )
         self.quant_config = quant_config
-        self.query_width = spec.num_speculative_tokens + 1
+        self.sample_from_anchor = bool(getattr(config, "sample_from_anchor", False))
+        self.query_width = (
+            spec.num_speculative_tokens
+            if self.sample_from_anchor
+            else spec.num_speculative_tokens + 1
+        )
         config.index_topk = round_up(
             config.target_index_topk
             + (config.context_local_window or 0)
@@ -267,6 +241,7 @@ class HYV4DFlyModel(nn.Module):
             ),
             persistent=False,
         )
+        kv_targets = target_kv_layer_names(vllm_config, config.target_kv_layers)
         self.layers = nn.ModuleList(
             [
                 HYV4DFlyDecoderLayer(
@@ -276,6 +251,7 @@ class HYV4DFlyModel(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.layers.{i}",
                     topk_indices_buffer=self.topk_indices[i],
+                    kv_sharing_target_layer_name=kv_targets[i],
                 )
                 for i in range(config.num_hidden_layers)
             ]
@@ -291,8 +267,31 @@ class HYV4DFlyModel(nn.Module):
         self.mtp_fusion = HYV4DFlyFusion(
             config, f"{prefix}.mtp_fusion", quant_config=quant_config
         )
-        self.hidden_correction = HYV4DFlyHiddenCorrection(
-            config, f"{prefix}.hidden_correction", quant_config=quant_config
+        self.hidden_correction: HYV4DFlyHiddenCorrection | None = (
+            HYV4DFlyHiddenCorrection(
+                config, f"{prefix}.hidden_correction", quant_config=quant_config
+            )
+            if getattr(config, "enable_hidden_correction", True)
+            else None
+        )
+        self.logit_correction: HYV4DFlyLogitCorrection | None = (
+            HYV4DFlyLogitCorrection(
+                config, f"{prefix}.logit_correction", quant_config=quant_config
+            )
+            if getattr(config, "enable_logit_correction", False)
+            else None
+        )
+        enable_conf = bool(getattr(config, "enable_confidence_head", False))
+        self.confidence_head_with_lc = enable_conf and bool(
+            getattr(config, "confidence_head_with_lc", False)
+        )
+        conf_in = config.hidden_size + (
+            self.logit_correction.rank
+            if self.confidence_head_with_lc and self.logit_correction is not None
+            else 0
+        )
+        self.confidence_head: HYV4DFlyConfidenceHead | None = (
+            HYV4DFlyConfidenceHead(conf_in) if enable_conf else None
         )
         if dummy or self.declared_ffn_width is not None:
             self.materialize_ffn(config.intermediate_size)
@@ -365,7 +364,6 @@ class HYV4DFlyForCausalLM(nn.Module):
             ".kv_a_proj_with_mqa.": (".fused_qkv_a_proj.", 1),
         }
     )
-    _ignored_prefixes = ("confidence_head.",)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -374,15 +372,32 @@ class HYV4DFlyForCausalLM(nn.Module):
         self.model = HYV4DFlyModel(vllm_config, maybe_prefix(prefix, "model"))
         self.config = self.model.config
         self.has_own_embed_tokens = False
+        self.has_own_lm_head = bool(getattr(self.config, "has_own_lm_head", False))
         self.lm_head: ParallelLMHead | None = None
+        if self.has_own_lm_head:
+            self.lm_head = ParallelLMHead(
+                self.config.vocab_size,
+                self.config.hidden_size,
+                quant_config=self.model.quant_config,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+            if isinstance(
+                scale := getattr(self.lm_head, "weight_scale", None),
+                BlockQuantScaleParameter,
+            ):
+                scale.weight_loader = lambda param, loaded: (
+                    param.load_column_parallel_weight(loaded)
+                )
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.logits_processor.use_all_gather = True
 
-    @classmethod
-    def is_unused_checkpoint_weight(cls, name: str) -> bool:
-        return not name.startswith(cls.checkpoint_prefix) or name.removeprefix(
-            cls.checkpoint_prefix
-        ).startswith(cls._ignored_prefixes)
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if not name.startswith(self.checkpoint_prefix):
+            return True
+        local = name.removeprefix(self.checkpoint_prefix)
+        if self.model.confidence_head is None and local.startswith("confidence_head."):
+            return True
+        return not self.has_own_lm_head and local.startswith("lm_head.")
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         assert self.model.embed_tokens is not None, "DFly embedding is not bound"
@@ -399,7 +414,39 @@ class HYV4DFlyForCausalLM(nn.Module):
     def apply_hidden_correction(
         self, hidden: torch.Tensor, previous_ids: torch.Tensor
     ) -> torch.Tensor:
+        if self.model.hidden_correction is None:
+            return hidden
         return self.model.hidden_correction(hidden, self.embed_input_ids(previous_ids))
+
+    def apply_logit_correction(
+        self,
+        logits: torch.Tensor,
+        hidden: torch.Tensor,
+        previous_ids: torch.Tensor,
+        step: int,
+        *,
+        inplace: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.model.logit_correction is None:
+            return logits, None
+        return self.model.logit_correction(
+            logits,
+            hidden,
+            self.embed_input_ids(previous_ids),
+            slot=step,
+            inplace=inplace,
+        )
+
+    def compute_confidence(
+        self, head_hidden: torch.Tensor, lc_low: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        assert self.model.confidence_head is not None
+        if self.model.confidence_head_with_lc:
+            if lc_low is None:
+                raise ValueError("confidence_head_with_lc=True requires lc_low")
+        else:
+            lc_low = None
+        return torch.sigmoid(self.model.confidence_head(head_hidden, lc_low))
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.lm_head is None:
@@ -413,7 +460,10 @@ class HYV4DFlyForCausalLM(nn.Module):
 
     def _required_weights(self) -> dict[str, torch.dtype]:
         required: dict[str, torch.dtype] = {}
-        for name, param in self.model.named_parameters():
+        named_params = list(self.model.named_parameters())
+        if self.has_own_lm_head and self.lm_head is not None:
+            named_params.extend(self.lm_head.named_parameters(prefix="lm_head"))
+        for name, param in named_params:
             # No checkpoint KV scheme is supported; these backend placeholders
             # retain their initialized unit scales and zero points.
             if ".mla_attn." in name and name.rsplit(".", 1)[-1] in (
@@ -427,7 +477,7 @@ class HYV4DFlyForCausalLM(nn.Module):
                 continue
             dtype = (
                 param.dtype
-                if param.dtype == torch.float8_e4m3fn
+                if param.dtype in (torch.float8_e4m3fn, torch.int32, torch.int64)
                 or name.endswith((".weight_scale", ".weight_scale_inv"))
                 else torch.bfloat16
             )
@@ -452,11 +502,9 @@ class HYV4DFlyForCausalLM(nn.Module):
 
         def checked_weights() -> Iterator[tuple[str, torch.Tensor]]:
             for name, weight in weights:
-                if not name.startswith(self.checkpoint_prefix):
+                if self.is_unused_checkpoint_weight(name):
                     continue
                 name = name.removeprefix(self.checkpoint_prefix)
-                if name.startswith(self._ignored_prefixes):
-                    continue
                 if name.split(".", 1)[0].isdigit():
                     name = f"layers.{name}"
                 elif name.startswith("final_norm."):
@@ -497,7 +545,7 @@ class HYV4DFlyForCausalLM(nn.Module):
                             f"shape={tuple(weight.shape)}"
                         )
                     if (
-                        name.endswith(".weight_scale_inv")
+                        name.endswith((".weight_scale_inv", ".weight_scale"))
                         and required[name] == torch.float32
                         and weight.dtype == torch.bfloat16
                     ):
@@ -507,7 +555,10 @@ class HYV4DFlyForCausalLM(nn.Module):
                             f"DFly weight {name} requires {required[name]}, "
                             f"got {weight.dtype}"
                         )
-                    yield f"model.{name}", weight
+                    yield (
+                        name if name.startswith("lm_head.") else f"model.{name}",
+                        weight,
+                    )
                 if self.model.ffn_width is not None:
                     pending.clear()
             if self.model.ffn_width is None:

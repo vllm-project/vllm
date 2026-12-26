@@ -10,6 +10,18 @@ from enum import Enum
 from typing import Any
 
 
+def check_bool_option(key: str, value: Any) -> bool:
+    """Return the value of a boolean option, rejecting any other type."""
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean, got {value!r}")
+    return value
+
+
+def get_bool_option(extra_config: Mapping[str, Any], key: str, default: bool) -> bool:
+    """Read a boolean option, rejecting any other type."""
+    return check_bool_option(key, extra_config.get(key, default))
+
+
 class OffloadAccessMode(Enum):
     """Direction(s) in which an offloading connector may transfer data.
 
@@ -112,12 +124,16 @@ class OffloadingParallelConfig:
     # under any topology; for the canonical layout, the canonical page itself
     # is topology-free.
     is_parallelism_agnostic: bool
+    # True when each rank runs its own engine (torchrun-style launch) rather
+    # than one engine driving the workers over RPC.
+    per_rank_engine: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class OffloadingConfig:
     groups: tuple[OffloadingGroupConfig, ...]
-    # KV bytes stored by one worker per block.
+    # CPU bytes reserved for each worker per block, the same on every pipeline
+    # stage: the largest stage's KV bytes per block.
     worker_kv_bytes_per_block: int
     # Whether the scheduler emits KV cache events. When true,
     # the offloading backend should emit events as well.
@@ -140,3 +156,7 @@ class OffloadingConfig:
     canonical_layout: bool = False
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
+    # Identical GQA head copies per shard in a certified canonical TP layout.
+    canonical_kv_replicas: int = 1
+    # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
+    default_num_blocks: int | None = None

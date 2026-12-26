@@ -14,7 +14,6 @@ from compressed_tensors.quantization import (
 )
 from compressed_tensors.transform import TransformConfig
 
-from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -228,6 +227,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         transform_config: dict[str, Any] | None = None,
         total_num_heads: int | None = None,
         total_num_kv_heads: int | None = None,
+        moe_sparsity_config: dict[str, Any] | None = None,
     ):
         super().__init__()
         self.ignore = ignore
@@ -238,6 +238,9 @@ class CompressedTensorsConfig(QuantizationConfig):
         self.config = config
         self.total_num_heads = total_num_heads
         self.total_num_kv_heads = total_num_kv_heads
+        # Preserve MoNE pruning metadata when a text sub-model's HF config
+        # lacks the outer checkpoint's quantization_config.
+        self.moe_sparsity_config = moe_sparsity_config
 
         if transform_config:
             self.transform_config = TransformConfig.model_validate(transform_config)
@@ -406,6 +409,7 @@ class CompressedTensorsConfig(QuantizationConfig):
             kv_cache_scheme=config.get("kv_cache_scheme"),
             total_num_heads=config.get("total_num_heads"),
             total_num_kv_heads=config.get("total_num_kv_heads"),
+            moe_sparsity_config=config.get("moe_sparsity_config"),
         )
 
     @classmethod
@@ -785,14 +789,6 @@ class CompressedTensorsConfig(QuantizationConfig):
         )
 
     @classmethod
-    def _is_fp8_w4a8_sm90(
-        cls, weight_quant: QuantizationArgs, input_quant: QuantizationArgs
-    ) -> bool:
-        return cls._check_scheme_supported(
-            90, error=False, match_exact=True
-        ) and cls._is_fp8_w4a8(weight_quant, input_quant)
-
-    @classmethod
     def _is_fp8_w8a8_sm90(
         cls, weight_quant: QuantizationArgs, input_quant: QuantizationArgs
     ) -> bool:
@@ -949,6 +945,14 @@ class CompressedTensorsConfig(QuantizationConfig):
             )
 
         if self._is_mxfp4(weight_quant):
+            # Weight-only checkpoints keep 16-bit activations on ROCm GPUs
+            # without native MX, where MXFP4 activations are only emulated.
+            if (
+                input_quant is None
+                and current_platform.is_rocm()
+                and not current_platform.supports_mx()
+            ):
+                return CompressedTensorsW4A4Mxfp4(activation_quant_key=None)
             return CompressedTensorsW4A4Mxfp4()
 
         if self._is_mxfp6(weight_quant):
@@ -964,7 +968,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         if self._is_mxfp8(weight_quant):
             return CompressedTensorsW8A8Mxfp8()
 
-        if self._is_fp8_w4a8_sm90(weight_quant, input_quant):
+        if self._is_fp8_w4a8(weight_quant, input_quant):
             return CompressedTensorsW4A8Fp8(
                 num_bits=weight_quant.num_bits,
                 strategy=weight_quant.strategy,
@@ -1026,26 +1030,9 @@ class CompressedTensorsConfig(QuantizationConfig):
         act_quant_format = is_activation_quantization_format(format)
         if act_quant_format:
             if self._is_fp8_w8a8(weight_quant, input_quant):
-                if current_platform.is_xpu():
-                    # On XPU, --linear-backend xpu or torch opts into W8A8 FP8
-                    # linear kernel; otherwise default to W8A16.
-                    config = get_current_vllm_config_or_none()
-                    is_fp8_w8a8_supported = config is not None and (
-                        config.kernel_config.linear_backend in ("xpu", "torch")
-                    )
-                    weight_quant_is_block_strategy = (
-                        weight_quant
-                        and weight_quant.strategy == QuantizationStrategy.BLOCK
-                    )
-                    if weight_quant_is_block_strategy and not is_fp8_w8a8_supported:
-                        # On XPU, block quantized weights always use the
-                        # W8A8 kernel, due to lack of w8a16 support.
-                        is_fp8_w8a8_supported = True
-
-                else:
-                    is_fp8_w8a8_supported = self._check_scheme_supported(
-                        CompressedTensorsW8A8Fp8.get_min_capability(), error=False
-                    )
+                is_fp8_w8a8_supported = self._check_scheme_supported(
+                    CompressedTensorsW8A8Fp8.get_min_capability(), error=False
+                )
                 if is_fp8_w8a8_supported:
                     return CompressedTensorsW8A8Fp8(
                         weight_quant=weight_quant,
@@ -1131,7 +1118,7 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         else:
             # Find the quant_scheme
-            scheme = self._get_scheme_from_parts(  # type: ignore
+            scheme = self._get_scheme_from_parts(
                 weight_quant=weight_quant,
                 input_quant=input_quant,
                 output_quant=output_quant,

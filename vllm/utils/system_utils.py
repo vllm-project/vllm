@@ -21,7 +21,11 @@ from vllm.platforms import current_platform
 from vllm.platforms.interface import in_wsl
 from vllm.ray.lazy_utils import is_in_ray_actor
 
-from .platform_utils import cuda_is_initialized, xpu_is_initialized
+from .platform_utils import (
+    cuda_is_in_bad_fork,
+    cuda_is_initialized,
+    xpu_is_initialized,
+)
 
 logger = init_logger(__name__)
 
@@ -147,6 +151,10 @@ def _maybe_force_spawn():
 
     if cuda_is_initialized():
         reasons.append("CUDA is initialized")
+    elif cuda_is_in_bad_fork():
+        # Forked from a process that had initialized CUDA: a forked worker
+        # would fail with "Cannot re-initialize CUDA in forked subprocess".
+        reasons.append("Forked from a process with CUDA initialized")
     elif xpu_is_initialized():
         reasons.append("XPU is initialized")
 

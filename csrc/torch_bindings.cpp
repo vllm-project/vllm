@@ -336,12 +336,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   // conditionally compiled so impl registration is in source file
   ops.def("fp32_router_gemm(Tensor! output, Tensor mat_a, Tensor mat_b) -> ()");
 
-  // HY V4 iHC boundary: optional post step, pre and RMSNorm (SM90+).
+  // iHC boundary: optional post step, pre and RMSNorm (SM90+).
   // conditionally compiled so impl registration is in source file
   ops.def(
-      "hy_v4_ihc_boundary(Tensor residual, Tensor? x, Tensor? post, "
+      "ihc_boundary(Tensor residual, Tensor? x, Tensor? post, "
       "Tensor weight, Tensor hc_scale, Tensor hc_base, Tensor? norm_weight, "
-      "float magnitude, float hc_eps, float rms_eps, float variance_eps, "
+      "float magnitude, float hc_eps, float post_eps, float rms_eps, "
+      "float variance_eps, "
       "bool round_before_norm, bool fp8_out=False) -> "
       "(Tensor, Tensor, Tensor, Tensor, Tensor)");
 #endif
@@ -429,8 +430,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   ops.def(
       "fused_qk_norm_rope(Tensor! qkv, int num_heads_q, "
       "int num_heads_k, int num_heads_v, int head_dim, float eps, "
-      "Tensor q_weight, Tensor k_weight, Tensor cos_sin_cache, "
-      "bool is_neox, Tensor position_ids, "
+      "Tensor q_weight, Tensor k_weight, Tensor? cos_sin_cache, "
+      "bool is_neox, Tensor? position_ids, "
       "int forced_token_heads_per_warp=-1) -> ()");
 
   // q_head_padded is the padded Q head count of the returned tensor, or 0 to
@@ -542,8 +543,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "int head_dim, float eps, Tensor? cos_sin_cache, int rotary_dim, "
       "Tensor? slot_mapping, Tensor!? kv_cache, int block_size, "
       "str kv_cache_dtype, Tensor? k_scale=None, Tensor? v_scale=None, "
-      "Tensor!? q_fp8_out=None, Tensor? q_scale=None) "
-      "-> ()");
+      "Tensor!? q_fp8_out=None, Tensor? q_scale=None, "
+      "Tensor? q_weight=None, Tensor? k_weight=None) -> ()");
 
   // Horizontally-fused MiniMax-M3 QK-norm + partial NeoX RoPE + KV-insert.
   ops.def(
@@ -587,7 +588,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor state_indices, Tensor cu_seqlens, Tensor num_accepted_tokens, "
       "Tensor! state, Tensor output_gate, Tensor norm_weight, Tensor! out, "
       "float scale, float norm_eps=1e-5, "
-      "str output_gate_activation='silu') -> ()");
+      "str output_gate_activation='silu', bool enable_pdl=False) -> ()");
 #endif
 
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK
@@ -624,6 +625,18 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   ops.def(
       "beam_allreduce(Tensor input, Tensor! output, int buffer_ptrs, "
       "Tensor! flags, int multicast_ptr, int world, int rank) -> ()");
+#endif
+
+#ifdef VLLM_ENABLE_ERGO_KERNELS
+  // Ergo's MNNVL all-reduce fused with its sublayer boundary.
+  ops.def(
+      "ergo_allreduce_norm(Tensor branch, Tensor? shared, "
+      "Tensor? shared_scale, Tensor post_weight, Tensor branch_coef, "
+      "Tensor residual_coef, Tensor residual, Tensor next_weight, float eps, "
+      "Tensor! residual_out, Tensor! next_input, Tensor!? next_q, "
+      "Tensor!? next_scale, Tensor!? next_scale_swizzled, int buffer_ptrs, "
+      "Tensor! flags, int multicast_ptr, int local_ptr, int world, int rank, "
+      "bool one_shot) -> ()");
 #endif
 
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
@@ -698,6 +711,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "top_k_per_row_decode(Tensor logits, int next_n, "
       "Tensor seq_lens, Tensor! indices, "
       "int numRows, int stride0, int stride1, int topK) -> ()");
+
+#ifdef USE_ROCM
+  ops.def(
+      "top_k_per_row_decode_remap(Tensor logits, Tensor seq_lens, "
+      "Tensor! indices, Tensor positions, int block) -> ()");
+#endif
 
   ops.def(
       "persistent_topk(Tensor logits, Tensor lengths, Tensor! output, "
@@ -808,15 +827,6 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "dynamic_per_token_scaled_fp8_quant(Tensor! result, Tensor input, "
       "Tensor! scale, Tensor? scale_ub) -> "
       "()");
-
-  // Quantized GEMM for GPTQ.
-  // Note: even though the C++ inferred schema is correct for this op, it seems
-  // to prevent the meta function registry.
-  ops.def(
-      "gptq_gemm(Tensor a, Tensor b_q_weight, Tensor b_gptq_qzeros, "
-      "Tensor b_gptq_scales, bool use_exllama, bool "
-      "use_v2_format, int bit) "
-      "-> Tensor");
 
   // Post processing for GPTQ.
   ops.def("gptq_shuffle(Tensor! q_weight, int bit) -> ()");
@@ -975,6 +985,9 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
   ops.impl("beam_allreduce_norm", TORCH_BOX(&beam_allreduce_norm));
   ops.impl("beam_allreduce", TORCH_BOX(&beam_allreduce));
 #endif
+#ifdef VLLM_ENABLE_ERGO_KERNELS
+  ops.impl("ergo_allreduce_norm", TORCH_BOX(&ergo_allreduce_norm));
+#endif
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
   ops.impl("inkling2_allreduce_conv_mix",
            TORCH_BOX(&inkling2_allreduce_conv_mix));
@@ -993,6 +1006,10 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
            TORCH_BOX(&apply_repetition_penalties_));
   ops.impl("top_k_per_row_prefill", TORCH_BOX(&top_k_per_row_prefill));
   ops.impl("top_k_per_row_decode", TORCH_BOX(&top_k_per_row_decode));
+#ifdef USE_ROCM
+  ops.impl("top_k_per_row_decode_remap",
+           TORCH_BOX(&top_k_per_row_decode_remap));
+#endif
   ops.impl("persistent_topk", TORCH_BOX(&persistent_topk));
 #ifdef VLLM_ENABLE_COOPERATIVE_TOPK
   ops.impl("cooperative_topk", TORCH_BOX(&cooperative_topk));
@@ -1031,7 +1048,6 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
            TORCH_BOX(&dynamic_per_token_scaled_fp8_quant));
 
   // GPTQ kernels
-  ops.impl("gptq_gemm", TORCH_BOX(&gptq_gemm));
   ops.impl("gptq_shuffle", TORCH_BOX(&gptq_shuffle));
 #ifndef USE_ROCM
   ops.impl("gdn_prefill_conv", TORCH_BOX(&gdn_prefill_conv));
@@ -1124,7 +1140,6 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                             Tensor? kv_scales=None,"
       "                             str kv_cache_dtype='auto') -> ()");
 
-#ifndef USE_ROCM
   ops.def(
       "hisparse_resolve_residency(Tensor host_cache,"
       "                 Tensor! hot_cache,"
@@ -1134,20 +1149,20 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                 Tensor! device_global_indices,"
       "                 Tensor! lru_slots,"
       "                 Tensor? request_state_indices,"
-      "                 int region_stride,"
+      "                 int hot_buffer_stride,"
       "                 int max_union_rows,"
       "                 Tensor(a!)? stats=None,"
       "                 Tensor(b!)? attention_indices=None,"
       "                 int attention_block_stride=0,"
       "                 Tensor? request_ids=None,"
-      "                 Tensor? source_block_table=None,"
-      "                 int source_block_size=0,"
+      "                 Tensor? host_block_table=None,"
+      "                 int host_block_size=0,"
       "                 Tensor(c!)? valid_counts=None,"
       "                 Tensor(d!)? swap_host_physical_rows=None,"
       "                 Tensor(e!)? swap_device_physical_rows=None,"
       "                 Tensor(f!)? swap_counts=None,"
-      "                 Tensor? resident_block_table=None,"
-      "                 int resident_block_size=0,"
+      "                 Tensor? device_block_table=None,"
+      "                 int device_block_size=0,"
       "                 Tensor? num_valid_rows=None) -> ()");
 
   ops.def(
@@ -1156,7 +1171,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                                   Tensor req_id_per_token,"
       "                                   Tensor written_slots,"
       "                                   int num_state_rows,"
-      "                                   int region_stride) -> ()");
+      "                                   int hot_buffer_stride) -> ()");
 
   ops.def(
       "hisparse_gather_plan(Tensor host_cache,"
@@ -1171,8 +1186,6 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                        Tensor miss_global_indices,"
       "                        Tensor miss_hot_indices,"
       "                        Tensor miss_counts) -> ()");
-
-#endif  // !USE_ROCM
 
   // Rotate Q and K, then write to kv cache for MLA
   ops.def(
@@ -1216,7 +1229,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
   ops.def(
       "cp_gather_and_upconvert_nvfp4_kv_cache(Tensor src_cache, Tensor! dst, "
       "Tensor block_table, Tensor workspace_starts, int batch_size, Tensor? "
-      "seq_starts=None) -> ()");
+      "seq_starts=None, str kv_cache_dtype=\"nvfp4_ds_mla\", Tensor? "
+      "scale=None) -> ()");
 
   ops.def(
       "indexer_k_quant_and_cache(Tensor k, Tensor! kv_cache, Tensor "
@@ -1281,14 +1295,12 @@ STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, ops) {
   ops.impl("concat_and_cache_mla_grouped",
            TORCH_BOX(&concat_and_cache_mla_grouped));
 
-#ifndef USE_ROCM
   ops.impl("hisparse_resolve_residency",
            TORCH_BOX(&hisparse_resolve_residency));
   ops.impl("hisparse_invalidate_written_slots",
            TORCH_BOX(&hisparse_invalidate_written_slots));
   ops.impl("hisparse_gather_plan", TORCH_BOX(&hisparse_gather_plan));
   ops.impl("hisparse_gather_compact", TORCH_BOX(&hisparse_gather_compact));
-#endif  // !USE_ROCM
   ops.impl("concat_and_cache_mla_rope_fused",
            TORCH_BOX(&concat_and_cache_mla_rope_fused));
   ops.impl("convert_fp8", TORCH_BOX(&convert_fp8));
@@ -1305,4 +1317,4 @@ STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, ops) {
            TORCH_BOX(&cp_gather_indexer_k_quant_cache));
 }
 
-REGISTER_EXTENSION(_C_stable_libtorch)
+REGISTER_EXTENSION(_C)

@@ -9,10 +9,13 @@ regimes. Requires 4 GPUs (DP=2, PP=2, TP=1) on CUDA or ROCm.
 
 import asyncio
 import contextlib
+import json
 from contextlib import ExitStack
 
+import jsonschema
 import pytest
 
+from tests.utils import RemoteOpenAIServer
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.platforms import current_platform
@@ -102,6 +105,72 @@ async def test_pp_dp_v2_mid_concurrency(async_scheduling: bool):
 
         results = await asyncio.gather(*[_one(i) for i in range(64)])
         assert all(n == 64 for n in results), results
+
+
+@pytest.mark.asyncio
+async def test_pp_dp_structured_output_mixed_requests():
+    """DP dummy forwards must not discard deferred PP sampling state."""
+    schema = {
+        "type": "array",
+        "minItems": 16,
+        "maxItems": 16,
+        "items": {"type": "string", "enum": ["red", "blue"]},
+    }
+    args = [
+        "--tensor-parallel-size",
+        "1",
+        "--pipeline-parallel-size",
+        "2",
+        "--data-parallel-size",
+        "2",
+        "--data-parallel-backend",
+        "mp",
+        "--async-scheduling",
+        "--async-scheduling-depth",
+        "4",
+        "--max-model-len",
+        "4096",
+        "--max-num-batched-tokens",
+        "512",
+        "--max-num-seqs",
+        "256",
+        "--disable-prefix-caching",
+        "--compilation-config",
+        '{"cudagraph_mode": "PIECEWISE"}',
+        "--structured-outputs-config",
+        '{"backend": "xgrammar", "disable_any_whitespace": true}',
+    ]
+    with RemoteOpenAIServer(PP_DP_MODEL, args) as server:
+        async with server.get_async_client(timeout=120) as client:
+
+            async def complete(index: int):
+                structured = index % 3 == 0
+                extra_body = (
+                    {"structured_outputs": {"json": schema}}
+                    if structured
+                    else {"ignore_eos": True}
+                )
+                completion = await client.completions.create(
+                    model=PP_DP_MODEL,
+                    prompt=f"Request {index}: " + PROMPT * (80 if index % 2 else 1),
+                    temperature=0,
+                    max_tokens=128 if structured else 32,
+                    extra_body=extra_body,
+                )
+                assert len(completion.choices) == 1
+                choice = completion.choices[0]
+                assert choice.text
+                if structured:
+                    assert choice.finish_reason == "stop", choice.text
+                    jsonschema.validate(json.loads(choice.text), schema)
+                else:
+                    assert choice.finish_reason == "length"
+                    assert completion.usage.completion_tokens == 32
+
+            await asyncio.wait_for(
+                asyncio.gather(*(complete(i) for i in range(96))), timeout=180
+            )
+            await complete(97)
 
 
 @pytest.mark.asyncio

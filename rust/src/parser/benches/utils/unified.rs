@@ -12,7 +12,7 @@ use vllm_tokenizer::{DecodedText, Tokenizer};
 ///
 /// The whole text is encoded with special tokens and run through the
 /// incremental decoder once before splitting, so a marker cut by a chunk
-/// boundary keeps its special-token anchor. Prepare chunks outside the measured
+/// boundary keeps its marker-token anchor. Prepare chunks outside the measured
 /// routine.
 pub fn attributed_chunks(
     tokenizer: &dyn Tokenizer,
@@ -62,7 +62,9 @@ pub fn feed_unified_parser(
     let mut tool_indices = BTreeSet::new();
     for event in output.events {
         match event {
-            UnifiedParserEvent::Text(text) => summary.normal_text.push_str(&text),
+            UnifiedParserEvent::Text { text: piece, .. } => {
+                summary.normal_text.push_str(&piece.text)
+            }
             UnifiedParserEvent::Reasoning(reasoning) => {
                 summary.reasoning_text.push_str(&reasoning.text);
             }

@@ -20,7 +20,8 @@ jobs:
       github.event_name == 'issue_comment' &&
       github.event.issue.pull_request &&
       (startsWith(github.event.comment.body, '/ci') ||
-      startsWith(github.event.comment.body, '/amd-ci'))
+      startsWith(github.event.comment.body, '/amd-ci') ||
+      startsWith(github.event.comment.body, '/intel-ci'))
     runs-on: [self-hosted, linux, x64, vllm-runners]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,6 +38,7 @@ jobs:
         env:
           BUILDKITE_API_TOKEN: ${{ secrets.BUILDKITE_API_TOKEN }}
           BUILDKITE_AMD_PIPELINE: amd-ci
+          BUILDKITE_INTEL_PIPELINE: intel-ci
           BUILDKITE_ORGANIZATION: vllm
           BUILDKITE_PIPELINE: ci
           CI_TRUSTED_USERS: ${{ vars.CI_TRUSTED_USERS }}

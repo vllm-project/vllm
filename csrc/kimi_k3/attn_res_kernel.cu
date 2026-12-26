@@ -592,6 +592,9 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
             reduce_pair[n] = float2_add(reduce_pair[n], other);
           }
         }
+        // Every warp must finish reading the previous ws_stats values before
+        // any warp overwrites them.
+        named_barrier_sync(CONSUMER_THREADS, 0);
         if (lane == 0) {
   #pragma unroll
           for (int n = 0; n < N_CHUNK; n++) {
@@ -820,6 +823,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
         for (int offset = 16; offset > 0; offset >>= 1) {
           output_sq += __shfl_xor_sync(0xffffffff, output_sq, offset);
         }
+        named_barrier_sync(CONSUMER_THREADS, 0);
         if (lane == 0) {
           plan.ws_stats[comp_wid][0] = make_float2(output_sq, 0.f);
         }

@@ -9,11 +9,13 @@ import torch.nn.functional as F
 
 from vllm.platforms import current_platform
 
-HIDDEN, INTER, LIMIT = 4096, 512, 10.0
+HIDDEN, LIMIT = 4096, 10.0
 FP8 = torch.float8_e4m3fn
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100), reason="Requires SM100"
+    not current_platform.is_cuda()
+    or not any(current_platform.is_device_capability_family(sm) for sm in (90, 100)),
+    reason="Requires SM90 or SM100",
 )
 
 
@@ -39,20 +41,22 @@ def _weight(g, n, k):
 
 
 def _packed(exponents, n):
-    """DeepGEMM's int32 [n, k / 512] column-major packing of per-row UE8M0."""
-    rows = exponents.repeat_interleave(128, 0)  # [n, k / 128]
+    """DeepGEMM's int32 [n, ceil(k / 512)] column-major packing of per-row UE8M0."""
+    rows = F.pad(exponents, (0, -exponents.shape[1] % 4)).repeat_interleave(128, 0)
     shifts = torch.arange(rows.shape[1], device=rows.device) % 4 * 8
     words = (rows << shifts).view(n, -1, 4).sum(-1, dtype=torch.int64).to(torch.int32)
-    return words.T.contiguous().T
+    return words.T.clone(memory_format=torch.contiguous_format).T
 
 
 @pytest.mark.parametrize("ue8m0", [False, True])
 @pytest.mark.parametrize("tokens", [1, 2])
-def test_shared_expert_matches_reference(tokens, ue8m0):
+@pytest.mark.parametrize("tp", [4, 8])
+def test_shared_expert_matches_reference(tokens, ue8m0, tp):
     from vllm.models.glm5next.nvidia.specialized_decode.shared_expert import (
         SharedExpert,
     )
 
+    INTER = 2048 // tp
     g = torch.Generator(device="cuda").manual_seed(tokens)
     w13, e13 = _weight(g, 2 * INTER, HIDDEN)  # [gate; up]
     w2, e2 = _weight(g, HIDDEN, INTER)
