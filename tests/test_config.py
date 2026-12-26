@@ -6742,6 +6742,220 @@ def test_hc_sp_model_support(enabled, supported, cuda_alike, tp_size, pp_size, e
             ModelConfig.verify_with_parallel_config(model, parallel)
 
 
+def _replica_deployment(**parallel) -> VllmConfig:
+    """A real config of an MoE model without replica support."""
+    return VllmConfig(
+        model_config=ModelConfig("Qwen/Qwen3-30B-A3B"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            enable_expert_parallel=True,
+            # Avoid backend auto-detection in this config-only test.
+            distributed_executor_backend="mp",
+            **parallel,
+        ),
+    )
+
+
+def test_expert_replicas_are_refused_for_models_without_support():
+    from vllm.config import ExpertReplicaConfig
+
+    with pytest.raises(ValueError, match="not supported for this model"):
+        _replica_deployment(
+            expert_replica_config=ExpertReplicaConfig(placement="ring1")
+        )
+
+
+@pytest.mark.parametrize(
+    ("sleep_mode", "transfer", "error"),
+    [(True, False, "sleep mode"), (False, True, "weight transfer")],
+)
+def test_expert_replicas_reject_weight_replacement(sleep_mode, transfer, error):
+    """Replicas are copied at load: sleep mode and weight transfer are refused."""
+    from vllm.config import ExpertReplicaConfig, WeightTransferConfig
+
+    config = _replica_deployment()
+    config.model_config.enable_sleep_mode = sleep_mode
+    if transfer:
+        config.weight_transfer_config = WeightTransferConfig(backend="nccl")
+    # Replicas are enabled after construction: the model-support check of
+    # construction refuses them for this model.
+    config.parallel_config.expert_replica_config = ExpertReplicaConfig(
+        placement="ring1"
+    )
+    with pytest.raises(ValueError, match=error):
+        config._verify_expert_replicas()
+
+
+def _replica_plan_inputs(num_replicas: int, profile: str | None, **overrides):
+    """What `ExpertReplicaPlan.from_vllm_config` reads: a real parallel config
+    and a text config of 6 layers of 32 experts."""
+    from transformers import PreTrainedConfig
+
+    from vllm.config import ExpertReplicaConfig
+
+    placement = overrides.pop("placement", "hot")
+    parallel = {
+        "tensor_parallel_size": 4,
+        "enable_expert_parallel": True,
+        # Avoid backend auto-detection in this config-only test.
+        "distributed_executor_backend": "mp",
+        **overrides,
+    }
+    return SimpleNamespace(
+        parallel_config=ParallelConfig(
+            expert_replica_config=ExpertReplicaConfig(
+                placement=placement, num_replicas=num_replicas, load_profile=profile
+            ),
+            **parallel,
+        ),
+        model_config=SimpleNamespace(
+            hf_text_config=PreTrainedConfig(num_hidden_layers=6, num_local_experts=32)
+        ),
+    )
+
+
+def _write_routed_experts_responses(path, routed) -> None:
+    import io
+
+    import numpy as np
+    import pybase64 as base64
+
+    with open(path, "w") as f:
+        for ids in routed:
+            buf = io.BytesIO()
+            np.save(buf, ids)
+            encoded = base64.b64encode(buf.getvalue()).decode()
+            f.write(json.dumps({"choices": [{"routed_experts": encoded}]}) + "\n")
+
+
+def test_expert_replicas_from_a_routed_experts_profile(tmp_path):
+    """A profile summed from returned routed experts loads through the config
+    and plans copies of the hottest experts only, each on a non-owner rank, at
+    most `num_replicas` per rank."""
+    import numpy as np
+
+    from tools.expert_load_profile import expert_load_profile, routed_experts_of
+    from vllm.models.muse_spark.amd import expert_replicas as er
+
+    rng = np.random.default_rng(0)
+    hot = rng.pareto(1.0, 32) + 0.01
+    routed = [
+        np.stack(
+            [
+                np.stack([rng.choice(32, 4, replace=False, p=hot / hot.sum())])
+                for _ in range(6)
+            ],
+            axis=1,
+        ).repeat(n, axis=0)
+        for n in (3, 5)
+    ]
+    responses = tmp_path / "responses.jsonl"
+    _write_routed_experts_responses(responses, [r.astype(np.uint8) for r in routed])
+    profile = expert_load_profile(routed_experts_of([str(responses)]), 32)
+    want = np.zeros((6, 32))
+    for ids in routed:
+        for layer in range(6):
+            np.add.at(want[layer], ids[:, layer].ravel(), 1)
+    np.testing.assert_array_equal(profile, want)
+    path = tmp_path / "profile.npy"
+    np.save(path, profile)
+
+    plan = er.ExpertReplicaPlan.from_vllm_config(_replica_plan_inputs(2, str(path)))
+    assert plan is not None and plan.replicas == 2
+    assert plan.profile is not None
+    np.testing.assert_array_equal(plan.profile, profile)
+    for load in plan.profile:
+        placed = er.plan_layer(load, 4, 2)
+        assert placed
+        assert all(load[e] > 0 for e, _, _ in placed)
+        assert all(e // 8 != c for e, c, _ in placed)
+        assert max(np.bincount([c for _, c, _ in placed])) <= 2
+    assert er.ExpertReplicaPlan.from_vllm_config(_replica_plan_inputs(0, None)) is None
+
+
+@pytest.mark.parametrize(
+    "num_replicas,profile,overrides,match",
+    [
+        (9, (6, 32), {}, "exceeds the 8 experts"),
+        (2, (6, 32), {"tensor_parallel_size": 16}, "2 to 8"),
+        (2, (6, 32), {"enable_dbo": True}, "micro-batching"),
+        (2, (6, 32), {"data_parallel_size": 2}, "data_parallel_size 1"),
+        (2, (5, 32), {}, "has shape"),
+        (2, -1, {}, "non-negative"),
+        (2, 0, {}, "selects no expert"),
+        (2, "missing", {}, "cannot read"),
+        # 4 experts a rank: fewer than one warp of ring1 candidates.
+        (0, None, {"placement": "ring1", "tensor_parallel_size": 8}, "power-of-two"),
+    ],
+)
+def test_expert_replica_plan_rejects(
+    tmp_path, num_replicas: int, profile, overrides: dict, match: str
+):
+    import numpy as np
+
+    from vllm.models.muse_spark.amd import expert_replicas as er
+
+    path = None
+    if profile is not None:
+        path = tmp_path / "profile.npy"
+        if profile != "missing":
+            shape = profile if isinstance(profile, tuple) else (6, 32)
+            np.save(
+                path, np.full(shape, 1.0 if isinstance(profile, tuple) else profile)
+            )
+    with pytest.raises(ValueError, match=match):
+        er.ExpertReplicaPlan.from_vllm_config(
+            _replica_plan_inputs(
+                num_replicas, None if path is None else str(path), **overrides
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "replica_config,parallel,match",
+    [
+        ({"num_replicas": 2}, {}, "needs a load_profile"),
+        ({"load_profile": "p.npy"}, {}, "num_replicas is 0"),
+        ({"placement": "ring1", "num_replicas": 2}, {}, "must be unset"),
+        ({"placement": "ring1", "load_profile": "p.npy"}, {}, "must be unset"),
+        (
+            {"placement": "ring1"},
+            {"enable_expert_parallel": False},
+            "needs enable_expert_parallel",
+        ),
+        (
+            {"num_replicas": 2, "load_profile": "p.npy"},
+            {"enable_expert_parallel": False},
+            "needs enable_expert_parallel",
+        ),
+        (
+            {"placement": "ring1"},
+            {"expert_placement_strategy": "round_robin"},
+            "linear expert placement",
+        ),
+        (
+            {"num_replicas": 2, "load_profile": "p.npy"},
+            {"enable_eplb": True, "data_parallel_size": 2},
+            "cannot be combined with EPLB",
+        ),
+    ],
+)
+def test_expert_replica_config_rejects(
+    replica_config: dict, parallel: dict, match: str
+):
+    from vllm.config import ExpertReplicaConfig
+
+    if parallel.get("enable_eplb") and not current_platform.supports_eplb():
+        pytest.skip("EPLB is not supported on this platform")
+    # Keep the world size small: a larger one would trip the available-GPU
+    # check first on small runners.
+    parallel = {"enable_expert_parallel": True, **parallel}
+    with pytest.raises(ValueError, match=match):
+        ParallelConfig(
+            expert_replica_config=ExpertReplicaConfig(**replica_config), **parallel
+        )
+
+
 @pytest.mark.parametrize(
     ("layer_types", "expected_attention"),
     [

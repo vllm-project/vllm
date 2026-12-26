@@ -154,3 +154,62 @@ void rdna35_gdn_chunked(torch::stable::Tensor& q, torch::stable::Tensor& k,
                         torch::stable::Tensor& cu_seqlens,
                         torch::stable::Tensor& out,
                         torch::stable::Tensor& final_state, double scale);
+
+// Muse Spark fused all-reduces (csrc/muse_spark/fused_allreduce_rocm.cu).
+// `inboxes` holds one peer-mapped device pointer per rank; every rank issues
+// the same calls.
+void muse_fused_allreduce_finalize(
+    const torch::stable::Tensor& routes, const torch::stable::Tensor& weight,
+    const torch::stable::Tensor& topk_weights,
+    const torch::stable::Tensor& topk_ids,
+    const torch::stable::Tensor& expert_map,
+    const std::optional<torch::stable::Tensor>& out,
+    const std::optional<torch::stable::Tensor>& q,
+    const std::optional<torch::stable::Tensor>& q_scale, double eps,
+    double gain, const std::vector<int64_t>& inboxes,
+    torch::stable::Tensor& state, int64_t rank, int64_t max_rows, int64_t mode,
+    bool read_all, const std::optional<torch::stable::Tensor>& prefetch_weight,
+    const std::vector<int64_t>& prefetch);
+void muse_fused_allreduce_boundary(
+    const torch::stable::Tensor& partial,
+    const torch::stable::Tensor& stream_in, const torch::stable::Tensor& alpha,
+    const torch::stable::Tensor& beta, const torch::stable::Tensor& post_weight,
+    const torch::stable::Tensor& pre_weight, torch::stable::Tensor& new_stream,
+    const std::optional<torch::stable::Tensor>& out, torch::stable::Tensor& q,
+    torch::stable::Tensor& q_scale, double post_eps, double pre_eps,
+    double post_gain, double pre_gain, bool post_input_scale,
+    bool pre_input_scale, const std::vector<int64_t>& inboxes,
+    torch::stable::Tensor& state, int64_t rank, int64_t max_rows, int64_t mode,
+    const std::optional<torch::stable::Tensor>& prefetch_weight,
+    const std::vector<int64_t>& prefetch);
+void muse_fused_allreduce_fill(int64_t ptr, int64_t nbytes, int64_t pattern,
+                               int64_t device);
+
+// The XCD id of each workgroup of an `out.numel()`-workgroup launch.
+void muse_xcc_ids(torch::stable::Tensor& out);
+
+// Muse Spark FP8 qkv(+o-gate) GEMM with the QK-norm / RoPE / FP8 KV insert
+// epilogue (csrc/muse_spark/qkvg_gemm_rocm.cu). `config` is (MB, SX, SW, WM,
+// WN).
+void muse_qkvg_gemm(
+    torch::stable::Tensor& out, const torch::stable::Tensor& x,
+    const torch::stable::Tensor& x_scale, const torch::stable::Tensor& w,
+    const torch::stable::Tensor& w_scale, torch::stable::Tensor& workspace,
+    const torch::stable::Tensor& positions,
+    const std::optional<torch::stable::Tensor>& cos_sin_cache,
+    const torch::stable::Tensor& slot_mapping, torch::stable::Tensor& kv_cache,
+    const torch::stable::Tensor& k_scale, const torch::stable::Tensor& v_scale,
+    int64_t num_heads, int64_t num_kv_heads, double eps,
+    const std::vector<int64_t>& config);
+
+// Muse Spark skinny FP8 GEMM (csrc/muse_spark/skinny_fp8_gemm_rocm.cu): out =
+// (x * x_scale) @ (w * w_scale)^T for decode batches on gfx950. `config` is
+// (NT, KT, MB, SX, SW, WM, WN); `workspace` holds the split-K tickets and
+// partials.
+void muse_skinny_gemm(torch::stable::Tensor& out,
+                      const torch::stable::Tensor& x,
+                      const torch::stable::Tensor& x_scale,
+                      const torch::stable::Tensor& w,
+                      const torch::stable::Tensor& w_scale,
+                      torch::stable::Tensor& workspace,
+                      const std::vector<int64_t>& config);

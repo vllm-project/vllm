@@ -8,7 +8,7 @@ checked at attach, the batch shape and the attention metadata counts.
 """
 
 import dataclasses
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
@@ -218,6 +218,8 @@ class LayerWeights:
     w_pre_s: torch.Tensor | None = None
     w_pp_s: torch.Tensor | None = None
     w_qkvg_s: torch.Tensor | None = None
+    # EP ring1: copies of rank r + 1's w13, w13s, w2, w2s (read by K3 only)
+    ring1: tuple[torch.Tensor, ...] | None = None
 
     @property
     def fp8(self) -> bool:
@@ -229,14 +231,82 @@ class LayerWeights:
 
         # HA (and K3): attention boundary, router and pre-expert projection;
         # HM: the local experts; HB: post-expert projection, FFN boundary and
-        # the next QKV. Without EPLB replicas, the replica arguments are the
-        # own experts.
+        # the next QKV. Without ring1 copies, the replica arguments are the own
+        # experts.
         self.ha = ptrs("w_o alpha_a beta_a w_pffn w_r bias w_pre w_pren")
         self.hm = ptrs("w13 w13s w2 w2s w_post")
         self.hb = ptrs("w_pp w_pff alpha beta w_in w_qkvg")
         self.replicas = ptrs("w13 w13s w2 w2s w13")
+        if self.ring1 is not None:
+            rep = tuple(t.data_ptr() for t in self.ring1)
+            self.replicas = (*rep, rep[0])
         # The row scales (read by fp8 builds only).
         self.scales = ptrs("w_pre_s w_pp_s w_qkvg_s") if self.fp8 else (0, 0, 0)
+
+
+def ring1_exchange(
+    weights: dict[int, LayerWeights],
+    group: Any,
+    prev: dict[int, LayerWeights] | None = None,
+) -> dict[int, LayerWeights]:
+    """Give every layer's weights a copy of rank r + 1's experts (w13, w13s, w2,
+    w2s in the kernel layout). A refresh receives into `prev`'s copies. Collective
+    over the TP `GroupCoordinator` (send to r - 1, receive from r + 1)."""
+    import torch.distributed as dist
+
+    w, me = group.world_size, group.rank_in_group
+    src, dst = group.ranks[(me + 1) % w], group.ranks[(me - 1) % w]
+    out = {}
+    for i, lw in weights.items():
+        own = [lw.w13, lw.w13s, lw.w2, lw.w2s]
+        old = prev[i].ring1 if prev is not None and i in prev else None
+        if old is not None and [t.shape for t in old] == [t.shape for t in own]:
+            rep = list(old)
+        else:
+            rep = [torch.empty_like(t) for t in own]
+        ops = [
+            dist.P2POp(dist.isend, t.contiguous(), dst, group.device_group) for t in own
+        ]
+        ops += [dist.P2POp(dist.irecv, t, src, group.device_group) for t in rep]
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+        out[i] = dataclasses.replace(lw, ring1=tuple(rep))
+    torch.accelerator.synchronize()
+    return out
+
+
+def ring1_shared(
+    layers: Sequence[nn.Module], weights: dict[int, LayerWeights]
+) -> dict[int, LayerWeights] | None:
+    """Every layer's weights with ring1 views of the regular path's copies (the
+    "ring1" expert replica placement: each expert tensor's `[local + local]`
+    storage holds rank r + 1's whole tensor after the own experts, in its slot
+    order, so the same bytes `ring1_exchange` would receive). None unless every
+    layer has them and the own halves of those storages are the tensors the
+    kernels read."""
+    out = {}
+    for i, lw in weights.items():
+        rep = getattr(layers[i].feed_forward, "expert_replicas", None)
+        if rep is None or not rep.ring1:
+            return None
+        views = []
+        # storages: w13, w2, w13 scales, w2 scales. The kernels' tensors are byte
+        # views of the parameters, whose dtype (e.g. FP4 / E8M0) may differ, so
+        # the comparison is by bytes.
+        for t, st in zip((lw.w13, lw.w2, lw.w13s, lw.w2s), rep.storages):
+            n = t.numel() * t.element_size()
+            if (
+                not t.is_contiguous()
+                or not st.is_contiguous()
+                or st.data_ptr() != t.data_ptr()
+                or st.numel() * st.element_size() != 2 * n
+            ):
+                return None
+            half = st.view(torch.uint8).reshape(-1)[n:]
+            views.append(half.view(t.dtype).view(t.shape))
+        w13, w2, w13s, w2s = views
+        out[i] = dataclasses.replace(lw, ring1=(w13, w13s, w2, w2s))
+    return out
 
 
 def effective_norm_weight(norm: nn.Module) -> torch.Tensor:
@@ -318,6 +388,35 @@ def config_refusals(config: Any) -> list[str]:
     return reasons
 
 
+# KV connectors known to move whole blocks between steps (scheduler metadata
+# and the worker's step-level loads and saves) without per-layer hooks: the
+# kernels run the attention of layers 1-60 themselves, so `wait_for_layer_load`
+# and `save_kv_layer` are never called for them.
+STEP_LEVEL_KV_CONNECTORS = frozenset(
+    ("OffloadingConnector", "SimpleCPUOffloadConnector", "UMBPStoreConnector")
+)
+
+
+def kv_connector_refusal(kv_transfer: Any) -> str | None:
+    """Why the kernels cannot run beside the configured KV connector (also the
+    one `--kv-offloading-size` configures), alone or in a MultiConnector; None
+    when they can."""
+    if kv_transfer is None or kv_transfer.kv_connector is None:
+        return None
+    children = kv_transfer.kv_connector_extra_config.get("connectors", [])
+    paths = [kv_transfer.kv_connector_module_path]
+    if kv_transfer.kv_connector == "MultiConnector":
+        paths += [c.get("kv_connector_module_path") for c in children]
+    names = kv_transfer.connector_names()
+    unknown = [n for n in names if n not in STEP_LEVEL_KV_CONNECTORS]
+    if names and not unknown and all(p is None for p in paths):
+        return None
+    return (
+        f"KV connector {'+'.join(unknown or names or [kv_transfer.kv_connector])} "
+        "(not known to run without per-layer KV hooks)"
+    )
+
+
 def deployment_refusals(
     vllm_config: Any, tp_rank: int, tp_size: int, moe_parallel: Any
 ) -> list[str]:
@@ -358,11 +457,11 @@ def deployment_refusals(
         reasons.append("sleep mode on")
     if vllm_config.weight_transfer_config is not None:
         reasons.append("weight transfer on")
-    if vllm_config.kv_transfer_config is not None:
-        reasons.append("KV connector on")
+    if (reason := kv_connector_refusal(vllm_config.kv_transfer_config)) is not None:
+        reasons.append(reason)
     cache = vllm_config.cache_config
-    if getattr(cache, "kv_offloading_size", None):
-        reasons.append("KV offloading on")
+    if cache.block_size != KV_BLOCK_SIZE:
+        reasons.append(f"block_size={cache.block_size} (kernel: {KV_BLOCK_SIZE})")
     if cache.cache_dtype not in BF16_KV_DTYPES + FP8_KV_DTYPES:
         reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16, fp8_e4m3)")
     if vllm_config.model_config.dtype != torch.bfloat16:
@@ -589,10 +688,11 @@ class _FusedAttention:
     """The fused attention of one build: its output, scratch and descriptor
     tables (`kernels/attn_frag.py`; row i = layer i).
 
-    A table holds pointers and counts only (q, KV cache, block table,
-    seq_lens, output, request count, scale). Tables are keyed by their
-    contents, so one is written once and never changes after a CUDA graph
-    captured a launch that reads it.
+    The rows hold pointers and counts only (q, KV cache, block table,
+    seq_lens, output, request count, scale, next SWA layer). Tables are keyed
+    by their rows, so the rows are written once and never change after a CUDA
+    graph captured a launch that reads them. The geometry records behind the
+    rows start as zeros; K3's SWA launches write and read them every step.
     """
 
     def __init__(
@@ -627,10 +727,19 @@ class _FusedAttention:
     ) -> torch.Tensor:
         """The descriptor table of this step; `q_of(i)` = layer i's q."""
         rows = {}
-        for i in self.layers:
+        # next_layer = the next SWA layer with the same block table and
+        # seq_lens. Last layer first, so it always runs later. The geometry
+        # records depend on both (kernels/attn_frag.py).
+        later: dict[tuple[int, int], int] = {}
+        for i in sorted(self.layers, reverse=True):
             md, attn, kv_cache, _ = get_attention_context(
                 layers[i].self_attn.attn.layer_name
             )
+            next_layer = -1
+            if self.layers[i] == "swa":
+                group = (md.block_table.data_ptr(), md.seq_lens.data_ptr())
+                next_layer = later.get(group, -1)
+                later[group] = i
             rows[i] = self.af.vllm_desc(
                 q_of(i),
                 kv_cache,
@@ -642,6 +751,7 @@ class _FusedAttention:
                 self.scales[i],
                 attn._k_scale,
                 attn._v_scale,
+                next_layer,
             )
         key = tuple((i, *w) for i, w in rows.items())
         table = self.tables.get(key)
@@ -662,8 +772,10 @@ class _FusedAttention:
         for i, w in rows.items():
             host[i * n : (i + 1) * n] = torch.tensor(w, dtype=torch.int64)
         self._keep.append(host)
-        table = torch.zeros(self.words, dtype=torch.int64, device=self.device)
-        table.copy_(host, non_blocking=True)
+        table = torch.zeros(
+            self.af.table_words(), dtype=torch.int64, device=self.device
+        )
+        table[: self.words].copy_(host, non_blocking=True)
         self.tables[key] = table
         return table
 
@@ -755,14 +867,22 @@ class _K3Bucket(_Bucket):
         fused_kinds: Sequence[tuple[bool, str]] = (),
         fp8: bool = False,
         kv_fp8: bool = False,
+        ring1: int = 0,
     ) -> None:
         w = dims.world_size
         super().__init__(k3, k3.peer_layout(rows, w)[1], dims, device, group, health)
+        self.ring1 = ring1
 
         def build(next_rope: bool, attn: str = ""):
             return k3.build(
                 k3.build_vllm(
-                    S=rows, W=w, next_rope=next_rope, attn=attn, fp8=fp8, kv_fp8=kv_fp8
+                    S=rows,
+                    W=w,
+                    next_rope=next_rope,
+                    attn=attn,
+                    fp8=fp8,
+                    kv_fp8=kv_fp8,
+                    ring1=ring1,
                 )
             )
 
@@ -948,18 +1068,24 @@ class _K5Bucket(_Bucket):
         return self.sfull[:nrows], q_out[:nrows], g_out[:nrows]
 
 
-def built_buckets(max_num_seqs: int, fp8: bool = False) -> list[int]:
-    """The builds a server with `max_num_seqs` requests can use. With FP8 dense
-    weights, steps above the first HA + HB build run the stock FP8 layers."""
-    top = K5_ROWS[0] if fp8 else K5_ROWS[-1]
-    max_rows = min(max_num_seqs, top // ROWS_PER_REQUEST) * ROWS_PER_REQUEST
-    return sorted(
-        {
-            b
-            for rows in range(ROWS_PER_REQUEST, max_rows + 1, ROWS_PER_REQUEST)
-            if (b := bucket_of(rows)) is not None
-        }
-    )
+def mono_rows(
+    max_num_seqs: int, requests: Collection[int] | None, fp8: bool = False
+) -> list[int]:
+    """The verify steps (rows) that run the kernels: those of `requests`
+    requests (None: every count a build serves) up to `max_num_seqs`. With FP8
+    dense weights, steps above the first HA + HB build run the stock FP8
+    layers."""
+    top = min(max_num_seqs, (K5_ROWS[0] if fp8 else K5_ROWS[-1]) // ROWS_PER_REQUEST)
+    return [
+        n * ROWS_PER_REQUEST
+        for n in range(1, top + 1)
+        if requests is None or n in requests
+    ]
+
+
+def built_buckets(rows: Collection[int]) -> list[int]:
+    """The builds that serve `rows`."""
+    return sorted({b for r in rows if (b := bucket_of(r)) is not None})
 
 
 class MuseSparkMono:
@@ -973,15 +1099,24 @@ class MuseSparkMono:
         group: Any,
         device: torch.device,
         dims: MonoDims,
-        buckets: Sequence[int],
+        rows: Collection[int],
         fused_attention: dict[int, str],
         kv_fp8: bool = False,
+        ring1_group: Any = None,
+        ring1_exchange: bool = True,
     ) -> None:
         self.rank = rank
         self.dims = dims
         self.fp8 = dense_fp8(model)
+        self.rows = frozenset(rows)
         self.kv_fp8 = kv_fp8
+        # the TP GroupCoordinator when K3 runs EP ring1 (rank r + 1's experts);
+        # ring1_exchange: receive own copies where the regular path's can't be
+        # viewed (else run without ring1)
+        self.ring1_group = ring1_group
+        self.ring1_exchange = ring1_exchange
         self.refresh_weights(model)
+        buckets = built_buckets(rows)
         self.health = HealthWords(
             "Muse Spark monokernel",
             rank,
@@ -1016,6 +1151,8 @@ class MuseSparkMono:
                     k3_kinds,
                     self.fp8,
                     kv_fp8,
+                    # refresh_weights settled ring1 (it may have turned it off)
+                    int(self.ring1_group is not None),
                 )
             else:
                 self.buckets[b] = _K5Bucket(
@@ -1038,7 +1175,8 @@ class MuseSparkMono:
         self._sync_next_poll = True
 
     def refresh_weights(self, model: nn.Module) -> None:
-        """Re-take the views, e.g. after a weight reload replaced parameters."""
+        """Re-take the views, e.g. after a weight reload replaced parameters (and
+        with EP ring1, re-receive rank r + 1's experts)."""
         weights = {
             i: collect_layer_weights(model.layers, i, self.rank, self.dims)
             for i in range(FIRST_LAYER, LAST_LAYER + 1)
@@ -1047,6 +1185,66 @@ class MuseSparkMono:
             raise RuntimeError(
                 "Muse Spark monokernel: a reload changed the qkv / pooler / "
                 "unpooler weight dtype (the builds read one dtype on every layer)"
+            )
+        shared = None
+        if self.ring1_group is not None:
+            # The regular path's EP ring1 copies hold the same bytes: view them
+            # rather than hold a second set. ring1_exchange is collective, so
+            # share only where every rank can.
+            from vllm.distributed import get_ep_group
+
+            shared = ring1_shared(model.layers, weights)
+            if get_ep_group().rank_in_group != self.rank:
+                shared = None  # the copies follow EP rank order
+            agree = torch.tensor([int(shared is not None)], dtype=torch.int32)
+            torch.distributed.all_reduce(
+                agree,
+                op=torch.distributed.ReduceOp.MIN,
+                group=self.ring1_group.cpu_group,
+            )
+            if not agree.item():
+                shared = None
+            if shared is not None:
+                weights = shared
+                logger.info(
+                    "Muse Spark monokernel EP ring1: rank %d holds rank %d's "
+                    "experts (+0.00 GiB, shared with the regular path's EP ring1 "
+                    "copies)",
+                    self.rank,
+                    (self.rank + 1) % self.dims.world_size,
+                )
+        if self.ring1_group is not None and shared is None and not self.ring1_exchange:
+            if getattr(self, "weights", None) is not None:
+                raise RuntimeError(
+                    "Muse Spark monokernel EP ring1: the regular path's ring1 copies "
+                    "can no longer be viewed"
+                )
+            logger.warning(
+                "Muse Spark monokernel: EP ring1 off (the ring1 expert placement's "
+                "copies cannot be viewed on every rank; set additional_config "
+                "monokernel_ep_ring1 to receive own copies)"
+            )
+            self.ring1_group = None
+        if self.ring1_group is not None and shared is None:
+            rep = getattr(
+                model.layers[FIRST_LAYER].feed_forward, "expert_replicas", None
+            )
+            if rep is not None and rep.ring1:
+                logger.warning(
+                    "Muse Spark monokernel EP ring1: the ring1 expert placement's "
+                    "copies cannot be viewed; receiving a second copy of rank r + 1's "
+                    "experts"
+                )
+            before = torch.accelerator.memory_allocated()
+            weights = ring1_exchange(
+                weights, self.ring1_group, getattr(self, "weights", None)
+            )
+            logger.info(
+                "Muse Spark monokernel EP ring1: rank %d holds rank %d's experts "
+                "(+%.2f GiB)",
+                self.rank,
+                (self.rank + 1) % self.dims.world_size,
+                (torch.accelerator.memory_allocated() - before) / 2**30,
             )
         self.weights = weights
 
@@ -1063,7 +1261,7 @@ class MuseSparkMono:
         reason = batch_refusal(rows, get_forward_context(), names)
         if reason is not None:
             return reason
-        if bucket_of(rows) not in self.buckets:
+        if rows not in self.rows:
             return f"rows:{rows}"
         if positions.dtype != torch.int64 or positions.shape != (rows,):
             return "positions"
@@ -1093,7 +1291,11 @@ class MuseSparkMono:
         if reason is not None:
             if reason not in self._fallbacks:
                 self._fallbacks.add(reason)
-                logger.debug("Muse Spark monokernel: stock step (%s)", reason)
+                # A KV cache the kernels cannot read sends every step stock.
+                if reason.startswith("kv:") and reason != "kv:unbound":
+                    logger.warning("Muse Spark monokernel: stock step (%s)", reason)
+                else:
+                    logger.debug("Muse Spark monokernel: stock step (%s)", reason)
             return None
         n, rows = x.shape[0], bucket_of(x.shape[0])
         assert rows is not None
@@ -1117,16 +1319,16 @@ class MuseSparkMono:
         first = layers[FIRST_LAYER]
         attn = first.self_attn
         if fp8_dense.takes_fp8_input(attn.qkv_proj):
-            # The stock FP8 layer's input: the norm quantizes it.
+            # The regular FP8 layer's prelude: the boundary norm straight to FP8,
+            # then the qkv-gate GEMM with its QK-norm / RoPE / KV insert.
             xq, xs, stream = first._pre_attention_fp8(y)
-            dtype = attn.o_proj.weight.dtype
-            qkv, _ = attn.qkv_proj(fp8_dense.fp8_input(xq, xs, dtype))
+            q, _, _, g = attn.qkv_fp8(positions, xq, xs)
         else:
             attn_input, stream = norm_residual_then_norm(
                 y, attn.pre_qkv_proj_norm, out_dtype=first.default_dtype
             )
             qkv, _ = attn.qkv_proj(attn_input)
-        q, _, _, g = attn._qk_norm_rope_kv_insert(qkv, positions)
+            q, _, _, g = attn._qk_norm_rope_kv_insert(qkv, positions)
         o = attn.attn(q, None, None)
         self._validate(o, g, stream)
         stream, q, g = bucket.run(
@@ -1134,8 +1336,12 @@ class MuseSparkMono:
         )
 
         last = layers[LAST_LAYER + 1]
+        # The regular layer's tail: the attention all-reduce fused with the
+        # boundary norms where it serves the step.
+        fused = last._fused_attention_boundary(stream, None)
         o = last.self_attn.attn(q, None, None)
-        y = last.after_attention(stream, last.self_attn.back(o, g))
+        attn_out = last.self_attn.back(o, g, None, reduce=fused is None)
+        y = last.after_attention(stream, attn_out, None, fused)
         if LAST_LAYER + 2 in aux_layers:
             aux_hidden_states.append(norm_then_gated_residual(y))
         return y

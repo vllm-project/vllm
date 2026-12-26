@@ -14,6 +14,7 @@ stock layer loop: hidden states, aux hidden states and KV caches.
 import dataclasses
 import inspect
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,6 +24,8 @@ from vllm.config import (
     AttentionConfig,
     CacheConfig,
     CUDAGraphMode,
+    KernelConfig,
+    KVTransferConfig,
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
@@ -31,12 +34,16 @@ from vllm.config import (
     WeightTransferConfig,
     set_current_vllm_config,
 )
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.models.muse_spark.amd import fp8_dense
 from vllm.models.muse_spark.amd.model import norm_residual_then_norm
+from vllm.models.muse_spark.amd.mono import requests_option, ring1_option
 from vllm.models.muse_spark.amd.mono.decoder import (
     FIRST_LAYER,
+    K3_ROWS,
+    K5_ROWS,
     LAST_LAYER,
     HealthWords,
     MonoDims,
@@ -50,6 +57,8 @@ from vllm.models.muse_spark.amd.mono.decoder import (
     fused_attention_layers,
     kv_cache_refusal,
     layer_refusals,
+    mono_rows,
+    ring1_shared,
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.muse_spark import MuseSparkTextConfig
@@ -59,6 +68,9 @@ pytestmark = pytest.mark.skip_global_cleanup
 
 NUM_LAYERS = 62
 ROWS_PER_REQUEST = 8
+# The request count the largest build serves, and every build size.
+MAX_MONO_REQUESTS = K5_ROWS[-1] // ROWS_PER_REQUEST
+ALL_BUILDS = sorted({*K3_ROWS, *K5_ROWS})
 
 # The text config of Muse-Spark-Open-816B-A42B (the shape the kernels build).
 CHECKPOINT_TEXT: dict[str, Any] = {
@@ -226,10 +238,13 @@ def _vllm_config(
     tp: int = 1,
     cache_dtype: str = "auto",
     fp8_dense: bool = False,
+    cache: dict[str, Any] | None = None,
+    monokernel: bool = False,
     **parallel,
 ) -> VllmConfig:
     from vllm.config.quantization import QuantizationConfigArgs
 
+    cache_args = {"block_size": 16, "cache_dtype": cache_dtype, **(cache or {})}
     model_config = ModelConfig(
         model=str(target),
         tokenizer_mode="skip",
@@ -261,8 +276,9 @@ def _vllm_config(
         model_config=model_config,
         parallel_config=parallel_config,
         speculative_config=speculative_config,
-        cache_config=CacheConfig(block_size=16, cache_dtype=cache_dtype),
+        cache_config=CacheConfig(**cache_args),
         attention_config=AttentionConfig(backend="ROCM_AITER_FA"),
+        kernel_config=KernelConfig(monokernel=monokernel),
     )
 
 
@@ -283,9 +299,101 @@ def test_buckets_pad_rows_up_to_the_next_build() -> None:
         8, 16, 32, 32, 64, 64, 96, 96, 128, 128,
     ]  # fmt: skip
     assert [bucket_of(r) for r in (0, 4, 12, 136)] == [None] * 4
-    assert built_buckets(1) == [8]
-    assert built_buckets(3) == [8, 16, 32]
-    assert built_buckets(16) == built_buckets(128) == [8, 16, 32, 64, 96, 128]
+    assert built_buckets(mono_rows(1, None)) == [8]
+    assert built_buckets(mono_rows(3, None)) == [8, 16, 32]
+    assert mono_rows(128, None) == mono_rows(MAX_MONO_REQUESTS, None)
+
+
+@pytest.mark.parametrize(
+    ("requests", "max_num_seqs", "rows"),
+    [
+        ([1, 2], 16, [8, 16]),
+        ([2, 5, 16], 4, [16]),
+        ([4], 2, []),
+    ],
+)
+def test_requests_option_selects_the_steps(
+    checkpoints, requests, max_num_seqs, rows
+) -> None:
+    """The listed request counts that fit `max_num_seqs` run the kernels."""
+    config = _vllm_config(checkpoints / "tiny")
+    config.additional_config = {"monokernel_requests": requests}
+    assert mono_rows(max_num_seqs, requests_option(config)) == rows
+
+
+@pytest.mark.parametrize("value", [1, "true", None])
+def test_ring1_option_takes_a_bool(checkpoints, value) -> None:
+    config = _vllm_config(checkpoints / "tiny")
+    config.additional_config = {"monokernel_ep_ring1": value}
+    with pytest.raises(ValueError, match="monokernel_ep_ring1"):
+        ring1_option(config)
+
+
+@dataclasses.dataclass
+class _ExpertWeights:
+    w13: torch.Tensor
+    w2: torch.Tensor
+    w13s: torch.Tensor
+    w2s: torch.Tensor
+    ring1: tuple[torch.Tensor, ...] | None = None
+
+
+def _ring1_layers(shapes):
+    """Real ring1 `LayerExpertReplicas` (from the placement's `layer_replicas`)
+    over `[local + local]` MXFP4 / E8M0 storages holding a known copy, with the
+    kernels' own tensors as the storages' first halves."""
+    from vllm.models.muse_spark.amd import expert_replicas as er
+
+    dtypes = (torch.float4_e2m1fn_x2,) * 2 + (torch.float8_e8m0fnu,) * 2
+    num_experts, world = 16, 4
+    local = num_experts // world
+    plan = er.plan_ring1(num_experts, world)
+    weights, layers, copies = {}, {}, {}
+    for i in (FIRST_LAYER, LAST_LAYER):
+        storages, own, copy = [], [], []
+        for n, (shape, dtype) in enumerate(zip(shapes, dtypes, strict=True)):
+            raw = torch.arange(2 * shape[0] * shape[1], dtype=torch.uint8).view(
+                2 * shape[0], shape[1]
+            ) + (i + n)
+            st = raw.view(dtype)
+            storages.append(st)
+            own.append(st[: shape[0]])
+            copy.append(raw[shape[0] :].clone())
+        weights[i] = _ExpertWeights(*own)
+        rep = er.layer_replicas(
+            plan, 0, world, num_experts, local, tuple(storages), ring1=True
+        )
+        layers[i] = SimpleNamespace(feed_forward=SimpleNamespace(expert_replicas=rep))
+        copies[i] = copy
+    return layers, weights, copies
+
+
+def test_ring1_shared_views_the_ring1_placement_copies() -> None:
+    """The kernels' ring1 copies are the second halves of the placement's
+    storages, viewed (no copy) in the own tensors' shapes and order."""
+    shapes = [(4, 6), (4, 3), (4, 2), (4, 1)]  # w13, w2, w13 scales, w2 scales
+    layers, weights, copies = _ring1_layers(shapes)
+    out = ring1_shared(layers, weights)
+    assert out is not None and out.keys() == weights.keys()
+    for i, lw in out.items():
+        assert lw.ring1 is not None
+        w13, w13s, w2, w2s = lw.ring1
+        st = layers[i].feed_forward.expert_replicas.storages
+        for got, want, storage in zip((w13, w2, w13s, w2s), copies[i], st, strict=True):
+            assert torch.equal(got.view(torch.uint8), want)
+            assert (
+                got.untyped_storage().data_ptr() == storage.untyped_storage().data_ptr()
+            )
+
+
+@pytest.mark.parametrize(
+    "value", [[], [0], [MAX_MONO_REQUESTS + 1], [True], [1.0], "1,2", 2]
+)
+def test_requests_option_rejects_bad_values(checkpoints, value) -> None:
+    config = _vllm_config(checkpoints / "tiny")
+    config.additional_config = {"monokernel_requests": value}
+    with pytest.raises(ValueError, match="monokernel_requests"):
+        requests_option(config)
 
 
 def test_kv_cache_guard_accepts_only_dense_lbhnc_of_the_configured_dtype() -> None:
@@ -366,6 +474,130 @@ def test_deployment_guard_accepts_only_tep8_with_dspark(checkpoints) -> None:
         "weight transfer on",
         "kv_cache_dtype=fp8_e5m2 (kernel: bf16, fp8_e4m3)",
     ]
+
+
+# The connectors that need no per-layer KV hooks (wait_for_layer_load /
+# save_kv_layer), which the kernels never call.
+STEP_LEVEL_CONNECTORS = (
+    "OffloadingConnector",
+    "SimpleCPUOffloadConnector",
+    "UMBPStoreConnector",
+)
+
+
+def _connector(name: str, **extra) -> KVTransferConfig:
+    return KVTransferConfig(
+        kv_connector=name, kv_role="kv_both", kv_connector_extra_config=extra
+    )
+
+
+def _multi(*children: dict[str, Any]) -> KVTransferConfig:
+    return _connector("MultiConnector", connectors=list(children))
+
+
+def _child(name: str, **fields) -> dict[str, Any]:
+    return {"kv_connector": name, "kv_role": "kv_both", **fields}
+
+
+def _refused(name: str) -> list[str]:
+    return [f"KV connector {name} (not known to run without per-layer KV hooks)"]
+
+
+@pytest.mark.parametrize(
+    "name", sorted(KVConnectorFactory._registry.keys() - {"MultiConnector"})
+)
+def test_deployment_guard_takes_only_connectors_without_layer_hooks(
+    checkpoints, name
+) -> None:
+    """Every registered connector, alone or in a MultiConnector beside a
+    step-level one: the step-level ones run beside the kernels, and every
+    other one, including one registered later, refuses until it is known to
+    need no per-layer hooks."""
+    tep8 = _vllm_config(checkpoints / "tiny", checkpoints / "dspark", tp=8)
+    for config in (
+        _connector(name),
+        _multi(_child("OffloadingConnector"), _child(name)),
+    ):
+        tep8.kv_transfer_config = config
+        want = [] if name in STEP_LEVEL_CONNECTORS else _refused(name)
+        assert deployment_refusals(tep8, 3, 8, _moe_parallel()) == want
+
+
+@pytest.mark.parametrize(
+    ("config", "refused"),
+    [
+        (_multi(*(_child(n) for n in STEP_LEVEL_CONNECTORS)), None),
+        (_multi(), "MultiConnector"),
+        (
+            _multi(_child("OffloadingConnector", kv_connector_module_path="my.kv")),
+            "OffloadingConnector",
+        ),
+        (
+            KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_module_path="my.kv",
+            ),
+            "OffloadingConnector",
+        ),
+    ],
+    ids=["step-level", "empty", "child-module-path", "module-path"],
+)
+def test_deployment_guard_on_composed_connectors(checkpoints, config, refused) -> None:
+    """A MultiConnector runs beside the kernels only when it holds connectors
+    and every one is a known step-level one; one loaded from another module
+    refuses."""
+    tep8 = _vllm_config(checkpoints / "tiny", checkpoints / "dspark", tp=8)
+    tep8.kv_transfer_config = config
+    want = [] if refused is None else _refused(refused)
+    assert deployment_refusals(tep8, 3, 8, _moe_parallel()) == want
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_deployment_guard_takes_kv_offloading(checkpoints, monkeypatch, simple) -> None:
+    """`--kv-offloading-size` configures a step-level connector."""
+    monkeypatch.setenv("VLLM_USE_SIMPLE_KV_OFFLOAD", "1" if simple else "0")
+    tep8 = _vllm_config(
+        checkpoints / "tiny",
+        checkpoints / "dspark",
+        tp=8,
+        cache={"kv_offloading_size": 4},
+    )
+    assert tep8.kv_transfer_config.kv_connector in STEP_LEVEL_CONNECTORS
+    assert deployment_refusals(tep8, 3, 8, _moe_parallel()) == []
+
+
+@pytest.mark.parametrize("block_size", [32, 64])
+def test_deployment_guard_needs_16_token_kv_blocks(checkpoints, block_size) -> None:
+    tep8 = _vllm_config(
+        checkpoints / "tiny",
+        checkpoints / "dspark",
+        tp=8,
+        cache={"block_size": block_size},
+    )
+    assert deployment_refusals(tep8, 3, 8, _moe_parallel()) == [
+        f"block_size={block_size} (kernel: 16)"
+    ]
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm monokernel default")
+@pytest.mark.parametrize(
+    ("monokernel", "block_size", "want"),
+    [(True, None, 16), (True, 32, 32), (False, None, CacheConfig.DEFAULT_BLOCK_SIZE)],
+)
+def test_monokernel_defaults_to_16_token_kv_blocks(
+    checkpoints, monokernel, block_size, want
+) -> None:
+    """--monokernel without --block-size takes the kernels' 16-token blocks;
+    a block size the user chose is kept (and the deployment guard refuses it)."""
+    config = _vllm_config(
+        checkpoints / "tiny",
+        checkpoints / "dspark",
+        tp=8,
+        cache={"block_size": block_size},
+        monokernel=monokernel,
+    )
+    assert config.cache_config.block_size == want
 
 
 # ------------------------------------------------- the tiny model on one GPU
@@ -667,6 +899,18 @@ class StockLaunches:
         ]
         assert words[10:] == [attn._k_scale.data_ptr(), attn._v_scale.data_ptr()]
         assert words[8] == nreq
+        # the layer whose geometry record this launch writes: the next SWA layer that
+        # reads the same block table and seq_lens, or none
+        stride, later = words[7] & 0xFFFFFFFF, words[7] >> 32
+        assert stride == md.block_table.stride(0)
+        window = attn.impl.sliding_window
+        expected = -1
+        for j in reversed(range(i + 1, LAST_LAYER + 1)):
+            md_j, attn_j, *_ = _attention_context(self.model.layers[j])
+            ptrs = [md_j.block_table.data_ptr(), md_j.seq_lens.data_ptr()]
+            if attn_j.impl.sliding_window == window and ptrs == words[3:5]:
+                expected = j
+        assert later == (expected if window == (2047, 0) else -1)
         q = _device_view(words[0], (rows, d.q_rows), torch.bfloat16)
         out = _device_view(words[5], (rows, d.q_rows), torch.bfloat16)
         out.copy_(layer.self_attn.attn(q, None, None))
@@ -718,6 +962,7 @@ class _Key:
     attn: str = ""
     bnd: int = 0
     kv_fp8: bool = False
+    ring1: int = 0
 
 
 class _Kernel:
@@ -736,9 +981,11 @@ class _Kernel:
     def scratch_layout(self, S, W=1, bnd=0):
         return {}, 4096
 
-    def build_vllm(self, S, W, next_rope=True, attn="", fp8=False, kv_fp8=False):
+    def build_vllm(
+        self, S, W, next_rope=True, attn="", fp8=False, kv_fp8=False, ring1=0
+    ):
         bnd = self.owner.bnd if self.name == "k5" else 0
-        return _Key(S, W, next_rope, attn, bnd, kv_fp8)
+        return _Key(S, W, next_rope, attn, bnd, kv_fp8, ring1)
 
     def build(self, key: _Key):
         o, w = self.owner, key.W
@@ -774,8 +1021,22 @@ class _AttnFrag:
         return 4096
 
     @staticmethod
+    def table_words() -> int:
+        return 64 * _DESC_WORDS
+
+    @staticmethod
     def vllm_desc(
-        q, kv_cache, block_table, seq_lens, out, part, nreq, scale, k_scale, v_scale
+        q,
+        kv_cache,
+        block_table,
+        seq_lens,
+        out,
+        part,
+        nreq,
+        scale,
+        k_scale,
+        v_scale,
+        next_layer,
     ):
         return [
             q.data_ptr(),
@@ -785,7 +1046,7 @@ class _AttnFrag:
             seq_lens.data_ptr(),
             out.data_ptr(),
             part.data_ptr(),
-            block_table.stride(0),
+            block_table.stride(0) + (next_layer << 32),
             nreq,
             0,
             k_scale.data_ptr(),
@@ -889,9 +1150,17 @@ class Step:
 
 
 def _run_mono(
-    tiny: TinyModel, step: Step, bnd: int, buckets: list[int], mode=CUDAGraphMode.NONE
+    tiny: TinyModel,
+    step: Step,
+    bnd: int,
+    rows: list[int],
+    mode=CUDAGraphMode.NONE,
+    ring1_group=None,
+    inspect_mono=None,
+    ring1_exchange=True,
 ):
-    """The step with the monokernel attached, on the stock launches."""
+    """The step with the monokernel attached, on the stock launches;
+    `inspect_mono(mono, launches)` runs before it is detached."""
     from vllm.distributed import get_tp_group
 
     launches = StockLaunches(tiny.model, tiny.dims, bnd)
@@ -902,13 +1171,18 @@ def _run_mono(
         group=get_tp_group().cpu_group,
         device=torch.device("cuda", 0),
         dims=tiny.dims,
-        buckets=buckets,
+        rows=rows,
         fused_attention=fused_attention_layers(
             tiny.layers, 4096, _AttnFrag.VLLM_MAX_KEYS
         ),
+        ring1_group=ring1_group,
+        ring1_exchange=ring1_exchange,
     )
     try:
-        return launches, step.run(tiny, mode)
+        out = step.run(tiny, mode)
+        if inspect_mono is not None:
+            inspect_mono(tiny.model.mono, launches)
+        return launches, out
     finally:
         tiny.model.mono.close()
         tiny.model.mono = None
@@ -949,7 +1223,7 @@ def test_mono_step_matches_the_stock_loop(
     tiny_model.lm.set_aux_hidden_state_layers(aux_layers)
     step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
     stock = step.run(tiny_model)
-    launches, mono = _run_mono(tiny_model, step, bnd, [8, 16, 32, 64])
+    launches, mono = _run_mono(tiny_model, step, bnd, mono_rows(8, None))
 
     kernels = {name for name, _ in launches.calls}
     assert kernels == ({"k3"} if num_reqs <= 2 else {"ha", "hm", "hb"})
@@ -968,8 +1242,8 @@ def test_fp8_dense_mono_step_matches_the_stock_loop(tiny_model, num_reqs) -> Non
     tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
     step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
     stock = step.run(tiny_model)
-    buckets = built_buckets(16, fp8=True)
-    launches, mono = _run_mono(tiny_model, step, 3, buckets)
+    rows = mono_rows(16, None, fp8=True)
+    launches, mono = _run_mono(tiny_model, step, 3, rows)
 
     kernels = {name for name, _ in launches.calls}
     assert kernels == (
@@ -994,8 +1268,22 @@ def test_other_steps_run_stock(tiny_model, query_lens, mode) -> None:
     tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
     step = Step(tiny_model, query_lens, seed=len(query_lens))
     stock = step.run(tiny_model, mode)
-    launches, mono = _run_mono(tiny_model, step, 0, [8, 16, 32, 64, 96, 128], mode)
+    launches, mono = _run_mono(tiny_model, step, 0, mono_rows(16, None), mode)
     assert launches.calls == []
+    _assert_same_step(stock, mono)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("requests", [[1, 2], [1, 4]])
+@pytest.mark.parametrize("num_reqs", [1, 2, 3, 4])
+def test_monokernel_requests_pick_the_steps(tiny_model, requests, num_reqs) -> None:
+    """Steps of the listed request counts run the launches, the others stock
+    (3 requests under [1, 4]: stock, though the 32-row build serves 4)."""
+    tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
+    step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
+    stock = step.run(tiny_model)
+    launches, mono = _run_mono(tiny_model, step, 0, mono_rows(16, requests))
+    assert bool(launches.calls) == (num_reqs in requests)
     _assert_same_step(stock, mono)
 
 
@@ -1063,10 +1351,11 @@ def test_compiled_once_traces_the_launcher_once() -> None:
 
 
 @requires_gfx950
-@pytest.mark.parametrize("case", ["random", "ties", "nan"])
-def test_register_top8_matches_radix_top8(case) -> None:
-    """HA's register top-8 (`route_token_reg`) gives the ids, rank order and
-    weights of the radix top-8 it replaced (`route_token`, still K3's)."""
+@pytest.mark.parametrize("case", ["random", "ties", "nan", "saturated"])
+def test_register_top8_matches_the_reference_top8(case) -> None:
+    """The kernels' register top-8 (`route_token_reg`) picks the experts of
+    the eight highest sigmoid + bias scores in rank order (ties to the lower
+    expert id, NaN scores last) and renormalizes their sigmoid weights."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -1129,7 +1418,46 @@ def test_register_top8_matches_radix_top8(case) -> None:
         # NaN scores rank last; some tokens have fewer than 8 others
         logits[torch.rand(N, E, device="cuda", generator=g) < 0.3] = float("nan")
         logits[: N // 4, 3:] = float("nan")
+    elif case == "saturated":
+        # sigmoid saturates to exactly 0 / 1: many-way ties at the max
+        logits = 40.0 * logits
+        logits[:, ::37] = float("inf")
+        logits[:, 5::41] = float("-inf")
+        bias = torch.zeros_like(bias)
     ids, weights = build(k3.route_token_reg)(logits, bias)
-    want_ids, want_weights = build(k3.route_token)(logits, bias)
-    assert torch.equal(ids, want_ids)
+    sig = torch.sigmoid(logits)
+    key = (sig + bias).nan_to_num(nan=-3.0e38)
+    # a stable descending sort keeps equal scores in expert id order
+    want_ids = key.sort(dim=1, descending=True, stable=True).indices[:, :TOPK]
+    picked = sig.nan_to_num(nan=0.0).gather(1, want_ids)
+    want_weights = picked / (picked.sum(dim=1, keepdim=True) + k3.ROUTE_EPS)
+    assert torch.equal(ids, want_ids.to(torch.int32))
     torch.testing.assert_close(weights, want_weights)
+
+
+@requires_gfx950
+def test_ep_ring1_k3_step_matches_stock(tiny_model) -> None:
+    """Smoke: the ring1 build (copies of rank r + 1's experts over the TP group,
+    here rank 0's own) launches K3 in every layer and equals the stock step."""
+    from vllm.distributed import get_tp_group
+
+    tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
+    step = Step(tiny_model, [ROWS_PER_REQUEST], seed=11)
+    stock = step.run(tiny_model)
+    k3_layers = []
+
+    def check(mono, launches) -> None:
+        for name, a in launches.calls:
+            assert name == "k3"
+            k3_layers.append(a["layer"])
+
+    _, mono = _run_mono(
+        tiny_model,
+        step,
+        0,
+        mono_rows(2, None),
+        ring1_group=get_tp_group(),
+        inspect_mono=check,
+    )
+    assert k3_layers == list(range(FIRST_LAYER, LAST_LAYER + 1))
+    _assert_same_step(stock, mono)

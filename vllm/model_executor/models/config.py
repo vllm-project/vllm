@@ -289,6 +289,25 @@ class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
             attention_config.backend = AttentionBackendEnum.ROCM_AITER_FA
 
 
+class MuseSparkForConditionalGenerationConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        cache_config = vllm_config.cache_config
+        if (
+            not current_platform.is_rocm()
+            or not vllm_config.kernel_config.monokernel
+            or cache_config.user_specified_block_size
+        ):
+            return
+        # The ROCm monokernel's KV pages hold 16 tokens (`KV_BLOCK_SIZE` in
+        # vllm/models/muse_spark/amd/mono/decoder.py). Marked as chosen so the
+        # attention backend's preferred block size does not replace it (backend
+        # selection then also takes 16).
+        cache_config.block_size = 16
+        cache_config.user_specified_block_size = True
+        logger.info_once("Using KV cache block size 16 for the Muse Spark monokernel")
+
+
 class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2376,6 +2395,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Mistral5ForConditionalGeneration": Mistral5ForCausalLMConfig,
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
+    "MuseSparkForCausalLM": MuseSparkForConditionalGenerationConfig,
+    "MuseSparkForConditionalGeneration": MuseSparkForConditionalGenerationConfig,
     "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,
     "NemotronForDecision": NemotronDecisionConfig,
     "NemotronHForCausalLM": NemotronHForCausalLMConfig,
