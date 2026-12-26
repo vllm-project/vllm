@@ -154,6 +154,28 @@ completion = client.chat.completions.create(
 )
 ```
 
+### Compressed request bodies
+
+The Python server accepts uncompressed requests by default. To reduce upload
+size, compress the JSON body with Zstandard or Brotli and set
+`Content-Encoding` to `zstd` or `br`, respectively. No server flag is required.
+
+For example, to send a Zstandard-compressed embeddings request, put the model
+name and input in `request.json` and run the following command.
+
+```bash
+zstd -c request.json | curl http://localhost:8000/v1/embeddings \
+    -H 'Content-Type: application/json' \
+    -H 'Content-Encoding: zstd' \
+    --data-binary @-
+```
+
+For compressed requests, `VLLM_HTTP_MAX_REQUEST_BODY_SIZE` limits both the
+uploaded and decoded sizes in bytes. The default is 32 MiB. Setting it to
+`0` keeps the 32 MiB limit for compressed requests. The server returns HTTP
+413 if either size exceeds the limit, 400 for invalid compressed data, and
+415 for unsupported encodings.
+
 ## API Reference
 
 ### Completions API
