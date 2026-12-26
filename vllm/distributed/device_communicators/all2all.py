@@ -159,8 +159,7 @@ class AgRsAll2AllManager(All2AllManagerBase):
             hidden_states.shape[0] // dist_group.world_size,
             dist_group,
         )
-        hidden_states = dist_group.reduce_scatterv(hidden_states, dim=0, sizes=sizes)
-        return hidden_states
+        return dist_group.device_communicator.moe_combine(hidden_states, sizes)
 
     def allocate_combine_input(
         self,
@@ -191,12 +190,7 @@ class AgRsAll2AllManager(All2AllManagerBase):
             hidden_states.shape[0] // dist_group.world_size,
             dist_group,
         )
-        return dist_group.reduce_scatterv_into_output(
-            hidden_states,
-            output,
-            dim=0,
-            sizes=sizes,
-        )
+        return dist_group.device_communicator.moe_combine(hidden_states, sizes, output)
 
     def destroy(self):
         pass
