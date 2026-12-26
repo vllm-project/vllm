@@ -18,7 +18,10 @@ from fastapi import Request
 from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.anthropic.protocol import (
+    ANTHROPIC_REFERENCE_BLOCK,
+    REFERENCE_BLOCK_TYPES,
     AnthropicContentBlock,
+    AnthropicContentDocumentSource,
     AnthropicContextManagement,
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
@@ -30,7 +33,11 @@ from vllm.entrypoints.anthropic.protocol import (
     AnthropicMessagesRequest,
     AnthropicMessagesResponse,
     AnthropicOutputConfig,
+    AnthropicReferenceImage,
+    AnthropicReferenceText,
+    AnthropicSearchResult,
     AnthropicStreamEvent,
+    AnthropicTextDocumentSource,
     AnthropicThinkingConfig,
     AnthropicTool,
     AnthropicToolChangeDefinition,
@@ -168,6 +175,39 @@ def _to_anthropic_stop_reason(
     if finish_reason == "tool_calls" or tool_used:
         return "tool_use", None
     return "end_turn", None
+
+
+_DOCUMENT_OMITTED = "[Document omitted: only inline text documents can be read.]"
+_DOCUMENT_IMAGES_OMITTED = "[Document images omitted.]"
+
+
+def _reference_text(block: dict[str, Any]) -> str:
+    """A document the server cannot read becomes a note, so that a request
+    carrying one in its history is still served."""
+    reference = ANTHROPIC_REFERENCE_BLOCK.validate_python(block)
+    lines = [f"Title: {reference.title}"] if reference.title else []
+    parts: str | list[AnthropicReferenceText | AnthropicReferenceImage]
+    if isinstance(reference, AnthropicSearchResult):
+        if reference.source:
+            lines.append(f"Source: {reference.source}")
+        parts = reference.content
+    else:
+        if reference.context:
+            lines.append(f"Context: {reference.context}")
+        source = reference.source
+        if isinstance(source, AnthropicTextDocumentSource):
+            parts = source.data
+        elif isinstance(source, AnthropicContentDocumentSource):
+            parts = source.content
+        else:
+            parts = _DOCUMENT_OMITTED
+    if isinstance(parts, str):
+        lines.append(parts)
+    else:
+        lines += [part.text for part in parts if part.type == "text"]
+        if any(part.type == "image" for part in parts):
+            lines.append(_DOCUMENT_IMAGES_OMITTED)
+    return "\n".join(line for line in lines if line)
 
 
 def _is_json(text: str) -> bool:
@@ -606,6 +646,9 @@ class AnthropicServingMessages(OpenAIServingChat):
         """Convert individual content block."""
         if block.type == "text" and block.text:
             content_parts.append({"type": "text", "text": block.text})
+        elif block.type in REFERENCE_BLOCK_TYPES:
+            if text := _reference_text(block.model_dump(exclude_none=True)):
+                content_parts.append({"type": "text", "text": text})
         elif block.type == "image" and block.source:
             image_url = cls._convert_image_source_to_url(block.source)
             content_parts.append({"type": "image_url", "image_url": {"url": image_url}})
@@ -675,6 +718,9 @@ class AnthropicServingMessages(OpenAIServingChat):
                 item_type = item.get("type")
                 if item_type == "text":
                     text_parts.append(item.get("text", ""))
+                elif item_type in REFERENCE_BLOCK_TYPES:
+                    if text := _reference_text(item):
+                        text_parts.append(text)
                 elif item_type == "image":
                     source = item.get("source", {})
                     url = cls._convert_image_source_to_url(source)

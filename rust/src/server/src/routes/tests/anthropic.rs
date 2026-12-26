@@ -97,12 +97,12 @@ async fn invalid_requests_use_the_messages_error_envelope() {
         (
             "/v1/messages/count_tokens",
             json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "messages": [
-                {"role": "user", "content": [{"type": "document", "source": {}}]}
+                {"role": "user", "content": [{"type": "hologram", "source": {}}]}
             ]})
             .to_string(),
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "document",
+            "hologram",
         ),
     ] {
         let response = app
@@ -468,6 +468,57 @@ async fn count_and_generation_render_the_same_reasoning_and_tool_history() {
             ]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1"}]},
             {"role": "user", "content": "Next"}]});
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert_eq!(count["input_tokens"], expected_count);
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn documents_and_search_results_render_as_text() {
+    let expected = token_ids(concat!(
+        "history:unset|unset|",
+        "user::Title: Release notes\nContext: Internal draft\nThe scheduler now batches prefill.;",
+        "assistant::answer;get_weather(call_1);",
+        "tool::[Document omitted: only inline text documents can be read.]\n",
+        "Title: vLLM docs\nSource: https://docs.vllm.ai\nServe with vllm serve.\n",
+        "part one\npart two\n[Document images omitted.]\nplain\ndone;call_1;",
+    ));
+    let expected_count = expected.len();
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
+    )
+    .await;
+    let png = json!({"type": "base64", "media_type": "image/png", "data": "AAAA"});
+    let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 64,
+    "chat_template_kwargs": {"prompt_prefix": "history:"},
+    "tools": [weather_tool()], "tool_choice": {"type": "none"},
+    "messages": [
+        {"role": "user", "content": [{"type": "document", "title": "Release notes",
+            "context": "Internal draft", "citations": {"enabled": true},
+            "source": {"type": "text", "media_type": "text/plain",
+                "data": "The scheduler now batches prefill."}}]},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "answer"},
+            {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": [
+            {"type": "document", "source": {"type": "base64",
+                "media_type": "application/pdf", "data": "JVBERi0="}},
+            {"type": "search_result", "title": "vLLM docs", "source": "https://docs.vllm.ai",
+                "content": [{"type": "text", "text": "Serve with vllm serve."}]},
+            {"type": "document", "source": {"type": "content", "content": [
+                {"type": "text", "text": "part one"},
+                {"type": "image", "source": png},
+                {"type": "text", "text": "part two"}]}},
+            {"type": "document", "source": {"type": "content", "content": "plain"}},
+            {"type": "text", "text": "done"}
+        ]}]}]});
     let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{count}");
     assert_eq!(count["input_tokens"], expected_count);

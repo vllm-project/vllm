@@ -6,7 +6,7 @@ import time
 from http import HTTPStatus
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
 
 import vllm.envs as envs
 from vllm.entrypoints.generate.base.protocol import (
@@ -64,6 +64,63 @@ class AnthropicUsage(BaseModel):
     cache_read_input_tokens: int | None = None
 
 
+class AnthropicReferenceText(BaseModel):
+    type: Literal["text"]
+    text: str
+
+
+class AnthropicReferenceImage(BaseModel):
+    type: Literal["image"]
+
+
+AnthropicReferencePart = Annotated[
+    AnthropicReferenceText | AnthropicReferenceImage, Field(discriminator="type")
+]
+
+
+class AnthropicTextDocumentSource(BaseModel):
+    type: Literal["text"]
+    data: str
+
+
+class AnthropicContentDocumentSource(BaseModel):
+    type: Literal["content"]
+    content: str | list[AnthropicReferencePart]
+
+
+class AnthropicUnreadableDocumentSource(BaseModel):
+    type: Literal["base64", "url", "file"]
+
+
+class AnthropicDocument(BaseModel):
+    type: Literal["document"]
+    source: Annotated[
+        AnthropicTextDocumentSource
+        | AnthropicContentDocumentSource
+        | AnthropicUnreadableDocumentSource,
+        Field(discriminator="type"),
+    ]
+    title: str | None = None
+    context: str | None = None
+
+
+class AnthropicSearchResult(BaseModel):
+    type: Literal["search_result"]
+    source: str
+    title: str
+    content: list[AnthropicReferenceText]
+
+
+ANTHROPIC_REFERENCE_BLOCK: TypeAdapter[AnthropicDocument | AnthropicSearchResult] = (
+    TypeAdapter(
+        Annotated[
+            AnthropicDocument | AnthropicSearchResult, Field(discriminator="type")
+        ]
+    )
+)
+REFERENCE_BLOCK_TYPES = ("document", "search_result")
+
+
 class AnthropicContentBlock(BaseModel):
     """Content block in message."""
 
@@ -77,10 +134,15 @@ class AnthropicContentBlock(BaseModel):
         "redacted_thinking",
         "tool_addition",
         "tool_removal",
+        "document",
+        "search_result",
     ]
     text: str | None = None
-    # For image content
-    source: dict[str, Any] | None = None
+    # For image, document and search_result content
+    source: dict[str, Any] | str | None = None
+    # For document and search_result content
+    title: str | None = None
+    context: str | None = None
     # For tool use/result
     id: str | None = None
     tool_use_id: str | None = None
@@ -97,6 +159,20 @@ class AnthropicContentBlock(BaseModel):
     data: str | None = None
     # For tool_addition/tool_removal content
     tool: "AnthropicToolChange | None" = None
+
+    @model_validator(mode="after")
+    def validate_reference_blocks(self) -> "AnthropicContentBlock":
+        if self.type in REFERENCE_BLOCK_TYPES:
+            ANTHROPIC_REFERENCE_BLOCK.validate_python(
+                self.model_dump(exclude_none=True)
+            )
+        elif isinstance(self.source, str):
+            raise ValueError(f"{self.type} source must be an object")
+        elif self.type == "tool_result" and isinstance(self.content, list):
+            for item in self.content:
+                if isinstance(item, dict) and item.get("type") in REFERENCE_BLOCK_TYPES:
+                    ANTHROPIC_REFERENCE_BLOCK.validate_python(item)
+        return self
 
     @model_validator(mode="after")
     def validate_tool_change(self) -> "AnthropicContentBlock":
@@ -119,6 +195,18 @@ def _reject_tool_changes(content: str | list[AnthropicContentBlock] | None) -> N
             )
 
 
+def _reject_reference_blocks(
+    content: str | list[AnthropicContentBlock] | None,
+) -> None:
+    if content is None or isinstance(content, str):
+        return
+    for block in content:
+        if block.type in REFERENCE_BLOCK_TYPES:
+            raise ValueError(
+                f'{block.type} blocks are only allowed in messages with role "user"'
+            )
+
+
 class AnthropicMessage(BaseModel):
     """Message structure."""
 
@@ -129,6 +217,8 @@ class AnthropicMessage(BaseModel):
     def validate_tool_change_role(self) -> "AnthropicMessage":
         if self.role != "system":
             _reject_tool_changes(self.content)
+        if self.role != "user":
+            _reject_reference_blocks(self.content)
         return self
 
 
@@ -405,6 +495,7 @@ class AnthropicMessagesRequest(_AnthropicChatTemplateRequest):
     @classmethod
     def validate_system(cls, v):
         _reject_tool_changes(v)
+        _reject_reference_blocks(v)
         return v
 
     @model_validator(mode="before")
@@ -521,6 +612,7 @@ class AnthropicCountTokensRequest(_AnthropicChatTemplateRequest):
     @classmethod
     def validate_system(cls, v):
         _reject_tool_changes(v)
+        _reject_reference_blocks(v)
         return v
 
 

@@ -79,6 +79,8 @@ If the model responds correctly, your setup is working. You can now use Claude C
 
 **WebSearch fails with `tool type 'web_search_...' is not supported`**: Claude Code's WebSearch tool relies on Anthropic's server-side web search tool, which runs on Anthropic's servers. vLLM does not run server tools and rejects requests that include them with a 400. Use an MCP server that provides web search instead.
 
+**The model does not see the contents of a PDF**: Claude Code sends a PDF it reads as a `document` content block. vLLM passes text documents and search results to the model as text. It cannot extract text from a PDF, or fetch a document given by URL or file ID, and replaces those with the note `[Document omitted: only inline text documents can be read.]`. Images inside a document are left out the same way. Convert the PDF to text first, for example with `pdftotext`.
+
 **`max_tokens: 0` is rejected**: Anthropic's API accepts `max_tokens: 0` to populate the prompt cache without generating output. A client or gateway sending `max_tokens: 0` to `/v1/messages` gets a 400 ("max_tokens=0 (prompt-cache pre-warming) is not supported"), because vLLM samples at least one token per request. Warm the cache with `max_tokens: 1` instead.
 
 **Model not found**: Ensure the `--served-model-name` matches the model names in your environment variables. You cannot use model names with `/` in them, such as `openai/gpt-oss-120b` directly from Huggingface, so beware of that limitation with Claude Code.
