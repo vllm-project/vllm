@@ -1744,6 +1744,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         qkvz_input: QuantizedActivation | None = None,
+        *,
+        output_projection: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Forward pass with three parts:
         1. Input projection
@@ -1752,6 +1754,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         `qkvz_input`, if given, is `hidden_states` pre-quantized for
         in_proj_qkvz; in_proj_ba still reads `hidden_states`.
+        `output_projection` replaces the BF16 projection after fused gated norm.
         """
         num_tokens = hidden_states.size(0)
         # ============================================================
@@ -1795,6 +1798,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 core_attn_out,
                 layer_name=_encode_layer_name(self.prefix),
             )
+            if output_projection is not None:
+                return output_projection(core_attn_out.flatten(-2))
             output, _ = self.out_proj(core_attn_out.flatten(-2))
             return output
 
@@ -1850,19 +1855,24 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 z=z,
                 weight=self.norm.weight,
                 out=out2d,
-                out_proj=self.out_proj,
+                # The SP projection consumes BF16 and quantizes its own shards.
+                out_proj=self.out_proj if output_projection is None else None,
                 eps=self.norm.eps,
                 num_v_heads=self.num_v_heads // self.tp_size,
                 head_v_dim=self.head_v_dim,
                 norm_before_gate=self.norm.norm_before_gate,
                 activation=self.norm.activation,
             )
+            if output_projection is not None:
+                assert isinstance(out_proj_input, torch.Tensor)
+                return output_projection(out_proj_input)
             output, _ = self.out_proj(out_proj_input)
             return output
 
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
+        assert output_projection is None
         return self._output_projection(core_attn_out, z)
 
     def forward_xpu(
