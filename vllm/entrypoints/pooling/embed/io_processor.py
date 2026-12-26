@@ -457,12 +457,8 @@ class EmbedIOProcessor(PoolingIOProcessor):
         """Return `(truncate_prompt_tokens, truncation_side)`."""
         if request.truncate == "NONE":
             return None, None
-        if request.truncate == "START":
-            tokens = request.max_tokens if request.max_tokens is not None else -1
-            return tokens, "left"
-        if request.max_tokens is not None:
-            return request.max_tokens, None
-        return -1, None
+        tokens = request.max_tokens if request.max_tokens is not None else -1
+        return tokens, "left" if request.truncate == "START" else "right"
 
     def create_pooling_params(self, request):
         if isinstance(request, CohereEmbedRequest):

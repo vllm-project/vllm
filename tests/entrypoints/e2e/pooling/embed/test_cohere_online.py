@@ -13,6 +13,7 @@ import numpy as np
 import pybase64 as base64
 import pytest
 import requests
+from transformers import AutoTokenizer
 
 from tests.utils import RemoteOpenAIServer
 
@@ -241,19 +242,36 @@ def _cohere_embed_raw(
     return requests.post(server.url_for("/v2/embed"), json=body)
 
 
-def test_truncate_end_succeeds(server: RemoteOpenAIServer, model_name: str):
-    """truncate=END should silently truncate long input."""
-    long_text = " ".join(["word"] * 2000)
+@pytest.mark.parametrize("truncate", [None, "END"], ids=["default", "explicit"])
+def test_truncate_end_keeps_prefix(
+    server: RemoteOpenAIServer, model_name: str, truncate: str | None
+):
+    """Cohere END should embed the right-truncated sequence with special tokens."""
+    text = " science" * 64 + " music" * 64
+    max_tokens = 16
+    tokenizer = AutoTokenizer.from_pretrained(model_name, truncation_side="right")
+    expected_ids = tokenizer.encode(text, truncation=True, max_length=max_tokens)
     body = {
         "model": model_name,
-        "texts": [long_text],
+        "texts": [text],
         "embedding_types": ["float"],
-        "truncate": "END",
+        "max_tokens": max_tokens,
     }
+    if truncate is not None:
+        body["truncate"] = truncate
     resp = _cohere_embed_raw(server, body)
-    assert resp.status_code == 200
+    resp.raise_for_status()
     data = resp.json()
-    assert len(data["embeddings"]["float"]) == 1
+    assert data["meta"]["billed_units"]["input_tokens"] == max_tokens
+
+    reference = requests.post(
+        server.url_for("/v1/embeddings"),
+        json={"model": model_name, "input": [expected_ids]},
+    )
+    reference.raise_for_status()
+    got = data["embeddings"]["float"][0]
+    expected = reference.json()["data"][0]["embedding"]
+    assert _cosine_sim(got, expected) > 0.9999
 
 
 def test_truncate_start_succeeds(server: RemoteOpenAIServer, model_name: str):
