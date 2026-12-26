@@ -441,6 +441,41 @@ def test_rocm_wvsplitk_kernel(
     torch.testing.assert_close(out, ref_out, atol=atol, rtol=1e-2)
 
 
+# (m, k, n) of the gfx942 bf16 wvSplitK_hf_xl_ rows in skinny_gemms_wvsplitk.cu
+MKN_WVSPLITK_XL = [(2048, 1024, 1), (640, 2880, 1)] + [
+    (2880, 512, n) for n in range(1, 6)
+]
+
+
+@pytest.mark.parametrize("m,k,n", MKN_WVSPLITK_XL)
+@pytest.mark.parametrize("bias_mode", BIAS_MODES)
+@pytest.mark.parametrize("values", ["randn", "signed_zero", "subnormal", "nan_inf"])
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="only test for rocm")
+@pytest.mark.skipif(not on_mi3xx() or on_gfx950(), reason="gfx942 rows only")
+def test_rocm_wvsplitk_xl_same_bits(m, k, n, bias_mode, values):
+    """A contiguous weight takes the gfx942 xl row, a row-padded copy the
+    default tiles; both must give the same raw bits."""
+    cu_count = num_compute_units()
+    for seed in range(16):
+        torch.manual_seed(seed)
+        A = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+        B = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") / math.sqrt(k)
+        if values == "signed_zero":
+            A[A.abs() < 0.5] = 0.0
+            A[:, ::3] = -0.0
+        elif values == "subnormal":
+            A[:, ::2] *= 1e-38
+            B[::2] *= 1e-38
+        elif values == "nan_inf":
+            B[0, -1] = float("inf")
+            B[1, k // 2] = float("nan")
+            A[0, 7] = float("-inf")
+        BIAS = make_bias(bias_mode, n, m, torch.bfloat16)
+        out = ops.wvSplitK(B, A, cu_count, BIAS)
+        ref = ops.wvSplitK(pad_fp8(B), A, cu_count, BIAS)
+        assert torch.equal(out.view(torch.int16), ref.view(torch.int16)), seed
+
+
 @pytest.mark.parametrize("n,k,m", NKM_FACTORS_WVSPLITK_CU_COUNT)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="only test for rocm")
