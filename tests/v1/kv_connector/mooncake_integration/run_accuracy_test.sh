@@ -72,16 +72,27 @@ GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 
 SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || echo "")
 
-# Trap the SIGINT signal (triggered by Ctrl+C)
-trap 'kill $(jobs -pr)' SIGINT SIGTERM EXIT
+# Stop only this configuration's servers before starting the next one.
+cleanup_instances() {
+  local pid
+  for pid in $(jobs -pr); do
+    kill "$pid" || true
+  done
+  wait
+}
+trap cleanup_instances EXIT
+trap 'exit 1' SIGINT SIGTERM
 
-# Waits for vLLM to start.
+# Wait for the proxy's bootstrap discovery as well as engine startup.
 wait_for_server() {
-  local port=$1
-  timeout 1200 bash -c "
-    until curl -s localhost:${port}/v1/completions > /dev/null; do
-      sleep 1
-    done" && return 0 || return 1
+  local port=$1 pid=$2 deadline=$((SECONDS + 1200))
+  until curl -fs --max-time 5 "localhost:${port}/health" > /dev/null; do
+    if ! kill -0 "$pid" || (( SECONDS >= deadline )); then
+      echo "Server on port $port failed to start" >&2
+      return 1
+    fi
+    sleep 1
+  done
 }
 
 # b200-k8s pods use host networking, so a fixed port can already be taken by
@@ -96,13 +107,6 @@ for s in socks:
     s.bind(("", 0))
 print(" ".join(str(s.getsockname()[1]) for s in socks))
 EOF
-}
-
-# Function to clean up previous instances
-cleanup_instances() {
-  echo "Cleaning up any running vLLM instances..."
-  pkill -f "vllm serve" || true
-  sleep 2
 }
 
 get_num_gpus() {
@@ -120,6 +124,7 @@ get_num_gpus() {
 # Function to run tests for a specific model
 run_tests_for_model() {
   local model_name=$1
+  local -A server_pids
   echo "================================"
   echo "Testing model: $model_name"
   echo "================================"
@@ -168,6 +173,7 @@ run_tests_for_model() {
     fi
 
     eval "$BASE_CMD &"
+    server_pids[$PORT]=$!
 
     PROXY_ARGS+=(--prefill "http://localhost:${PORT}" "$BOOTSTRAP_PORT")
     PREFILL_PORTS+=("$PORT")
@@ -207,20 +213,15 @@ run_tests_for_model() {
     fi
 
     eval "$BASE_CMD &"
+    server_pids[$PORT]=$!
 
     PROXY_ARGS+=(--decode "http://localhost:${PORT}")
     DECODE_PORTS+=("$PORT")
   done
 
   # Wait for all instances to start
-  for PORT in "${PREFILL_PORTS[@]}"; do
-    echo "Waiting for prefill instance on port $PORT to start..."
-    wait_for_server "$PORT"
-  done
-
-  for PORT in "${DECODE_PORTS[@]}"; do
-    echo "Waiting for decode instance on port $PORT to start..."
-    wait_for_server "$PORT"
+  for PORT in "${PREFILL_PORTS[@]}" "${DECODE_PORTS[@]}"; do
+    wait_for_server "$PORT" "${server_pids[$PORT]}"
   done
 
   # Start the proxy server
@@ -228,8 +229,7 @@ run_tests_for_model() {
   python3 "${GIT_ROOT}/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py" \
     --port "$PROXY_PORT" "${PROXY_ARGS[@]}" &
 
-  # Wait for the proxy to start
-  sleep 5
+  wait_for_server "$PROXY_PORT" "$!"
 
   SLEEP_WAKE_URLS=""
   if [[ "$SLEEP_WAKE" == "1" ]]; then
@@ -243,10 +243,6 @@ run_tests_for_model() {
   TEST_MODEL=$model_name PROXY_PORT=$PROXY_PORT SLEEP_WAKE_URLS=$SLEEP_WAKE_URLS \
     python3 -m pytest -s -x \
     "${GIT_ROOT}/tests/v1/kv_connector/mooncake_integration/test_accuracy.py"
-
-  # Clean up before running next model
-  cleanup_instances
-  sleep 3
 }
 
 run_tests_for_model "$MODEL"
