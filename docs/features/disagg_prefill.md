@@ -81,6 +81,26 @@ the selected sources use compatible load modes. Otherwise, the child with the
 longest hit handles the load. Async loading waits for every selected source to
 finish before execution resumes.
 
+### Splitting tokens that several children hold
+
+A child loads all it has past the ranges before it, even if a later child holds
+the same tokens and loads them faster. Set `load_speeds` to split such tokens. It
+takes one positive number per child, in the order of `connectors`, that says how
+fast the children load relative to each other:
+
+```json
+{
+  "load_policy": "range_aware",
+  "load_speeds": [1, 4],
+  "connectors": ["..."]
+}
+```
+
+The ranges are then sized so that the loads end at about the same time, and the
+child with the shorter hit loads the start of the prefix. Only async loads run
+side by side: if one of the hits is loaded synchronously, the children load in
+the configured order.
+
 ### Hybrid cache support
 
 Full-attention KV is split by token range. Each sliding-window attention (SWA)

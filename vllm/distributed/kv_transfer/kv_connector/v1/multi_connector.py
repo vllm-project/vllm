@@ -4,7 +4,7 @@ import copy
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
-from math import lcm
+from math import isfinite, lcm
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch
@@ -188,7 +188,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     - Save to all connectors.
 
     With `load_policy=range_aware`, ordered connectors may load contiguous,
-    non-overlapping ranges of the same prefix.
+    non-overlapping ranges of the same prefix. With `load_speeds`, connectors
+    that hold the same tokens split them so that they finish together.
     """
 
     @classmethod
@@ -246,6 +247,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         self._range_load = load_policy == "range_aware"
+        self._load_speeds = self._get_load_speeds(extra_config)
         self._scheduler_block_size = None
         if self._range_load:
             self._scheduler_block_size, _ = resolve_kv_cache_block_sizes(
@@ -270,6 +272,22 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # finished per request. Propagated from scheduler to worker side via
         # the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+
+    def _get_load_speeds(self, extra_config: dict[str, Any]) -> list[float] | None:
+        """How fast the connectors load relative to each other, if configured."""
+        speeds = extra_config.get("load_speeds")
+        if speeds is None:
+            return None
+        if not self._range_load:
+            raise ValueError('load_speeds requires load_policy="range_aware"')
+        if len(speeds) != len(self._connectors) or not all(
+            isfinite(speed) and speed > 0 for speed in speeds
+        ):
+            raise ValueError(
+                "load_speeds must be one positive number per connector, got "
+                f"{speeds!r} for {len(self._connectors)} connectors"
+            )
+        return speeds
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -791,6 +809,48 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return lcm(self._scheduler_block_size, connector_alignment)
 
+    def _get_range_ends(
+        self, matches: list[tuple[int, bool]], start: int
+    ) -> list[tuple[int, int]]:
+        """Return (connector index, end token) of the ranges to load, in order.
+
+        Without `load_speeds`, each connector loads all it has past the ranges
+        before it.
+        """
+        hits = [
+            (i, start + toks)
+            for i, (toks, _) in enumerate(matches)
+            if toks > 0 and self._connectors[i].supports_load_range
+        ]
+        # Only async loads run side by side.
+        if self._load_speeds is None or not all(matches[i][1] for i, _ in hits):
+            return hits
+
+        # The request waits for the last load to finish. Only the connectors with
+        # longer hits can load the tokens past a hit, so each of these tails is a
+        # lower bound for that wait. The ranges below meet the largest bound.
+        hits.sort(key=lambda hit: hit[1])
+        speeds = [self._load_speeds[i] for i, _ in hits]
+        duration = 0.0
+        for n in range(len(hits)):
+            tail_start = hits[n - 1][1] if n else start
+            duration = max(duration, (hits[-1][1] - tail_start) / sum(speeds[n:]))
+        alignments = [
+            self._effective_load_range_alignment(self._connectors[i]) for i, _ in hits
+        ]
+        ranges = []
+        for n, (i, hit_end) in enumerate(hits[:-1]):
+            alignment = lcm(alignments[n], alignments[n + 1])
+            # Of the two aligned boundaries around it, take the one that delays the
+            # request less: up if this connector is fast compared to the rest.
+            round_up = alignment * speeds[n] / sum(speeds[n:])
+            end = min(hit_end, int(start + duration * speeds[n] + round_up))
+            end = end // alignment * alignment
+            if end > start:
+                ranges.append((i, end))
+                start = end
+        return ranges + hits[-1:]
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -823,10 +883,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         covered = num_computed_tokens
         ranges: dict[int, KVLoadRange] = {}
-        for i, ((toks, _), connector) in enumerate(zip(matches, self._connectors)):
-            endpoint = num_computed_tokens + toks
-            if endpoint <= covered or not connector.supports_load_range:
+        for i, endpoint in self._get_range_ends(matches, num_computed_tokens):
+            if endpoint <= covered:
                 continue
+            connector = self._connectors[i]
             alignment = self._effective_load_range_alignment(connector)
             if ranges:
                 previous_connector = next(reversed(ranges))
@@ -893,8 +953,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         matches: list[tuple[int, bool]],
         num_computed_tokens: int,
     ) -> tuple[int, bool]:
-        """Fall back to the connector with the longest complete prefix."""
-        chosen = max(range(len(matches)), key=lambda i: matches[i][0])
+        """Fall back to the connector with the longest complete prefix, the
+        fastest one on a tie."""
+        speeds = self._load_speeds or [1] * len(matches)
+        chosen = max(range(len(matches)), key=lambda i: (matches[i][0], speeds[i]))
         toks, load_async = matches[chosen]
         if toks > 0:
             self._load_plans[request.request_id] = self._single_load_plan(
