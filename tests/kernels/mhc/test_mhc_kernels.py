@@ -2923,7 +2923,7 @@ def test_sm120_mhc_shifted_post_pre_correctness(num_tokens: int, hidden_size: in
         norm_eps=7e-6,
         capture_aux=capture_aux,
     )
-    actual = mhc.mhc_shifted_post_pre(
+    actual = ops.dsv41_mhc_shifted_post_pre_sm120(
         x,
         residual,
         post,
@@ -2945,6 +2945,30 @@ def test_sm120_mhc_shifted_post_pre_correctness(num_tokens: int, hidden_size: in
         assert got.shape == ref.shape and got.dtype == ref.dtype
         atol, rtol = (1.6e-2, 1e-2) if idx in (0, 3, 5) else (1e-5, 1e-3)
         torch.testing.assert_close(got, ref, atol=atol, rtol=rtol)
+
+    if ops.dsv41_mhc_shifted_post_pre_sm120_supported(
+        num_tokens, hc_mult, hidden_size, residual.device.index
+    ):
+        dispatched = mhc.mhc_shifted_post_pre(
+            x,
+            residual,
+            post,
+            comb,
+            fn,
+            scale,
+            base,
+            2e-5,
+            3e-4,
+            2e-6,
+            1.25,
+            20,
+            pre_mix=pre,
+            norm_weight=norm_w,
+            norm_eps=7e-6,
+            capture_aux=capture_aux,
+        )
+        for got, ref in zip(dispatched, actual, strict=True):
+            torch.testing.assert_close(got, ref, atol=0, rtol=0)
 
     if hidden_size == 128 and num_tokens == 4:
         x_contig = x.contiguous()

@@ -50,25 +50,39 @@ def test_supports_mhc_all_reduce(monkeypatch, value, tp, multicast, expected):
 
 
 @pytest.mark.parametrize(
-    ("value", "num_tokens", "hc_mult", "hidden_size", "op_present", "expect_sm120"),
+    (
+        "value",
+        "sm_count",
+        "num_tokens",
+        "hc_mult",
+        "hidden_size",
+        "op_present",
+        "expect_sm120",
+    ),
     [
-        (120, 1, 4, 5120, True, True),
-        (120, 6, 4, 5120, True, True),
-        (120, 128, 4, 5120, True, True),
-        # Larger prefill batches fall back to TileLang's Tensor-Core prenorm GEMM.
-        (120, 129, 4, 5120, True, False),
+        # Large-SM SM120 (>=128 SMs, e.g. 188-SM RTX PRO 6000) takes native up to 128.
+        (120, 188, 1, 4, 5120, True, True),
+        (120, 188, 6, 4, 5120, True, True),
+        (120, 188, 128, 4, 5120, True, True),
+        (120, 188, 129, 4, 5120, True, False),
+        (120, 128, 64, 4, 5120, True, True),
+        # Small-SM SM12x (<128 SMs, e.g. 48-SM GB10 sm_121) caps native at 32 tokens.
+        (121, 48, 32, 4, 5120, True, True),
+        (121, 48, 33, 4, 5120, True, False),
+        (120, 127, 33, 4, 5120, True, False),
         # Non-64-aligned hidden sizes and non-4 stream counts fall back cleanly.
-        (120, 4, 4, 5136, True, False),
-        (120, 4, 2, 5120, True, False),
+        (120, 188, 4, 4, 5136, True, False),
+        (120, 188, 4, 2, 5120, True, False),
         # Without the compiled SM120 _C symbol or on non-SM120 GPUs, keep TileLang.
-        (120, 4, 4, 5120, False, False),
-        (90, 4, 4, 5120, True, False),
-        (100, 4, 4, 5120, True, False),
+        (120, 188, 4, 4, 5120, False, False),
+        (90, 132, 4, 4, 5120, True, False),
+        (100, 148, 4, 4, 5120, True, False),
     ],
 )
 def test_mhc_shifted_post_pre_sm120_dispatch(
     monkeypatch,
     value,
+    sm_count,
     num_tokens,
     hc_mult,
     hidden_size,
@@ -87,6 +101,7 @@ def test_mhc_shifted_post_pre_sm120_dispatch(
         ),
     )
     monkeypatch.setattr(mhc, "can_use_mega_mhc", lambda *args: False)
+    monkeypatch.setattr(mhc.ops, "_cuda_sm_count", lambda _idx: sm_count)
     fake_c = (
         SimpleNamespace(dsv41_mhc_shifted_post_pre_sm120=lambda *args: "sm120_op")
         if op_present

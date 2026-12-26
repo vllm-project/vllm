@@ -365,7 +365,10 @@ def mhc_shifted_post_pre(
     if current_platform.is_device_capability_family(
         120
     ) and ops.dsv41_mhc_shifted_post_pre_sm120_supported(
-        residual.shape[0], residual.shape[1], residual.shape[2]
+        residual.shape[0],
+        residual.shape[1],
+        residual.shape[2],
+        residual.device.index,
     ):
         return ops.dsv41_mhc_shifted_post_pre_sm120(
             x,
