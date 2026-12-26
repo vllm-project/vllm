@@ -612,10 +612,16 @@ def test_fp8_dense_prompt_logprobs_stay_close_to_the_bf16_path(
 
 @rocm_gfx950
 @multi_gpu_test(num_gpus=2)
-def test_ulysses_prefill_follows_fp8_weight_reloads(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("copy_engine", [False, True])
+def test_ulysses_prefill_follows_fp8_weight_reloads(
+    tmp_path, monkeypatch, copy_engine: bool
+) -> None:
     """With an online `fp8_per_channel` `qkv_proj`, a weight reload refills the
-    fused Ulysses copy in place, it equals one built fresh, the `qkv_proj` weight
-    stays the view of its rows in it, and the Ulysses step follows the weights."""
+    Ulysses copies in place, they equal ones built fresh, and the Ulysses step
+    follows the weights. On RCCL the QKV and O-gate copy is fused and the `qkv_proj`
+    weight stays the view of its rows in it; the copy engines read separate ones."""
+    if not copy_engine:
+        monkeypatch.setenv("VLLM_ROCM_MUSE_ULYSSES_FORCE_RCCL", "1")
     llm, _ = _tiny_llm(
         tmp_path,
         monkeypatch,
@@ -623,5 +629,6 @@ def test_ulysses_prefill_follows_fp8_weight_reloads(tmp_path, monkeypatch) -> No
         init=_random_weights_fp8,
         quantization_config=FP8_DENSE,
     )
-    assert llm.apply_model(_held_copies) == [[_copies(ON, fp8=True)] * LAYERS] * 2
-    _check_reloads(llm, ON, fp8=True)
+    fused = not copy_engine
+    assert llm.apply_model(_held_copies) == [[_copies(ON, fused)] * LAYERS] * 2
+    _check_reloads(llm, ON, fused)
