@@ -66,6 +66,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     SupportsEagle,
@@ -82,6 +83,7 @@ from vllm.model_executor.models.transformers.fusers.attention import (
     VLLM_ATTN_IMPL,
     VLLM_MLA_ATTN_IMPL,
 )
+from vllm.model_executor.models.transformers.fx_utils import forward_parameters
 from vllm.model_executor.models.transformers.utils import (
     attrsetter,
     can_enable_torch_compile,
@@ -144,6 +146,10 @@ NESTED_ATTN_SCALE_MAPPER = WeightsMapper(
 checkpoint KV-cache scales belong to the nested vLLM `Attention`, but the cache scale
 mapper skips them because they already end in `.attn.k_scale`."""
 
+VLLM_ATTN_KWARG = "vllm_attn"
+"""Keyword argument in which a looped model's attention module hands the attention
+interface the vLLM `Attention` instance of the call's cache layer."""
+
 FULL_ATTENTION_UP_TO = {
     "chunked_attention": "attention_chunk_size",
     "indexed_attention": "index_topk",
@@ -163,6 +169,21 @@ class PPMissingScalar(PPMissingLayer):
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
         return self.zero
+
+
+class LoopedAttention(nn.ModuleDict):
+    """The `Attention` for each pass of a looped model's attention module. All of them
+    load the KV-cache scales a checkpoint stores for the module."""
+
+    def load_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[str]:
+        for name, weight in weights:
+            for offset, attn in self.items():
+                if (param := getattr(attn, name, None)) is not None:
+                    loader = getattr(param, "weight_loader", default_weight_loader)
+                    loader(param, weight)
+                    yield f"{offset}.{name}"
 
 
 class PreTrainedModelClasses(NamedTuple):
@@ -820,6 +841,25 @@ class Base(
             self.pp_group.world_size,
         )
 
+    def _get_cache_offsets(
+        self, layer: int, attn_module: nn.Module
+    ) -> list[int] | None:
+        """The offsets from `layer` of the cache layers `attn_module` owns, one for each
+        pass of a looped model. `None` if all its calls use the same one."""
+        if "cache_offset" not in forward_parameters(type(attn_module)):
+            return None
+        self.check_version("5.28.0.dev0", "looped models")
+        owners = self.text_config.cache_layer_owners
+        if self.pp_group.world_size > 1 and len(set(owners)) < len(owners):
+            raise ValueError(
+                "Transformers modeling backend does not support pipeline "
+                "parallelism for looped models."
+            )
+        if getattr(self.text_config, "recurrent_kv_cache_mode", None) == "last_loop":
+            # Later passes overwrite the KV of earlier ones
+            return None
+        return [i - layer for i, owner in enumerate(owners) if owner == layer]
+
     def _create_attention_instances(self, prefix: str = ""):
         """Create `Attention` instances to inform KV cache allocation."""
         text_config = self.text_config
@@ -933,7 +973,20 @@ class Base(
                 if (sinks := attn_fuser.sinks(attn_module)) is not None:
                     kwargs["sinks"] = sinks
 
-            attn_instance = attn_cls(**kwargs)
+            offsets = self._get_cache_offsets(i, attn_module)
+            if offsets is None:
+                attn_instance = attn_cls(**kwargs)
+            else:
+                attn_instance = LoopedAttention()
+                for offset in offsets:
+                    # Named after its cache layer, which vLLM reads off the name
+                    kwargs["prefix"] = re.sub(
+                        r"\.\d+\.", f".{i + offset}.", kwargs["prefix"], count=1
+                    )
+                    attn_instance[str(offset)] = attn_cls(**kwargs)
+                attn_module.register_forward_pre_hook(
+                    self._select_attention, with_kwargs=True
+                )
 
             # Attach the instance to the module it serves, which is the only way it
             # is in the module tree at all: a plain dict is invisible to
@@ -948,6 +1001,12 @@ class Base(
         attn_prefixes = (prefix for prefix, _ in self.attention_fusers.values())
         if any(p.endswith(f".{VLLM_ATTN_ATTR}") for p in attn_prefixes):
             self.hf_to_vllm_mapper |= NESTED_ATTN_SCALE_MAPPER
+
+    @staticmethod
+    def _select_attention(module: nn.Module, args, kwargs):
+        """Hand the attention interface the `Attention` of the call's cache layer."""
+        attn = getattr(module, VLLM_ATTN_ATTR)[str(kwargs.get("cache_offset", 0))]
+        return args, kwargs | {VLLM_ATTN_KWARG: attn}
 
     def _get_attn_cls(self) -> type[AttentionLayerBase]:
         """Return the `Attention` class to use for this model's layers."""

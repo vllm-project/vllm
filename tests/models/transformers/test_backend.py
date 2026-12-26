@@ -44,6 +44,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
 )
+from vllm.model_executor.layers.quantization.kv_cache import KVCacheScaleParameter
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     record_metadata_for_reloading,
@@ -69,6 +70,7 @@ from vllm.model_executor.models.transformers.fusers.attention import (
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
     ShardId,
     StageMissingLayer,
     WeightsMapper,
@@ -120,6 +122,7 @@ def check_implementation(
     kwargs_ref: dict[str, Any] | None = None,
     kwargs_test: dict[str, Any] | None = None,
     num_fused: dict[str, int] | None = None,
+    num_loops: int = 1,
     **kwargs,
 ):
     if num_fused is None:
@@ -147,7 +150,7 @@ def check_implementation(
         from vllm.model_executor.layers.attention import Attention
 
         counts = model_test.apply_model(partial(count_modules, cls=Attention))
-        assert counts == [num_layers] * tp_size
+        assert counts == [num_layers * num_loops] * tp_size
 
         outputs_test = model_test.generate_greedy_logprobs(*args)
 
@@ -358,6 +361,21 @@ def test_hybrid_attention(vllm_runner: type[VllmRunner]) -> None:
         model="vllm/tiny-random-Gemma2ForCausalLM",
         kwargs_ref=kwargs_ref,
         kwargs_test=kwargs_test,
+    )
+
+
+def test_looped_model(
+    hf_runner: type[HfRunner], vllm_runner: type[VllmRunner], example_prompts: list[str]
+) -> None:
+    """Each pass of a looped model through its shared layers has its own KV cache."""
+    pytest.importorskip("transformers.models.nanbeige")
+    check_implementation(
+        hf_runner,
+        vllm_runner,
+        example_prompts,
+        "Nanbeige/Nanbeige4.2-3B",
+        kwargs_test={"model_impl": "transformers"},
+        num_loops=2,
     )
 
 
@@ -995,6 +1013,63 @@ def test_attention_dispatch_is_required():
         match="Layer 0 does not dispatch through the Transformers attention interface",
     ):
         Base._create_attention_instances(model)
+
+
+class StubAttention(nn.Module):
+    def __init__(self, prefix: str, **kwargs):
+        super().__init__()
+        self.layer_name = prefix
+        self.k_scale = KVCacheScaleParameter()
+
+
+@pytest.mark.skipif(
+    not hasattr(PreTrainedConfig, "cache_layer_owners"),
+    reason="Looped models need a newer transformers",
+)
+@pytest.mark.parametrize(
+    ("cache_mode", "cache_layers"), [("per_loop", [1, 4, 5]), ("last_loop", [1])]
+)
+def test_looped_model_attention(cache_mode: str, cache_layers: list[int]):
+    """A looped layer has an `Attention` for each pass, or one if the passes share
+    their KV cache. Each loads the KV-cache scales stored for the layer."""
+    # Layer 1 runs three times, and the extra passes use cache layers 4 and 5
+    model = build_model(
+        "dory",
+        n_input_layers=1,
+        n_output_layers=NUM_LAYERS - 2,
+        n_recurrent_loops=3,
+        recurrent_kv_cache_mode=cache_mode,
+    )
+    attention = model.layers[1].self_attn
+    fuser = AttentionFuser.match(None, attention)
+    stub = SimpleNamespace(
+        text_config=model.config,
+        model_config=SimpleNamespace(
+            model_arch_config=[SimpleNamespace(head_size=16)] * NUM_LAYERS,
+            get_num_attention_heads=lambda parallel_config, arch_config: 4,
+            get_num_kv_heads=lambda parallel_config, arch_config: 4,
+        ),
+        parallel_config=None,
+        cache_config=None,
+        quant_config=None,
+        attention_fusers={1: ("layers.1.self_attn", fuser)},
+        get_submodule=model.get_submodule,
+        pp_group=SimpleNamespace(world_size=1),
+        _get_attn_cls=lambda: StubAttention,
+        _pp_indices=lambda: (1, 2),
+        _select_attention=Base._select_attention,
+        check_version=Base.check_version,
+    )
+    stub._get_cache_offsets = partial(Base._get_cache_offsets, stub)
+    Base._create_attention_instances(stub)
+    AutoWeightsLoader(attention).load_weights([("attn.k_scale", torch.tensor(0.5))])
+
+    scales = {
+        module.layer_name: module.k_scale.item()
+        for module in attention.modules()
+        if isinstance(module, StubAttention)
+    }
+    assert scales == {f"layers.{i}.self_attn.attn": 0.5 for i in cache_layers}
 
 
 @pytest.mark.parametrize(
