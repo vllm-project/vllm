@@ -410,3 +410,78 @@ async def test_batched_reasoning_wiring_matches_single_chat() -> None:
         chat_template_kwargs=engine_chat_template_kwargs,
     )
     assert reasoner.is_reasoning_end([]) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_global_cleanup
+async def test_batch_submits_each_conversation_before_rendering_next(serving) -> None:
+    """Submit conversation i before rendering conversation i+1 so concurrent
+    requests sharing its media items cannot overtake it in P1's cache."""
+    events: list[tuple[str, int]] = []
+
+    async def preprocess_chat(single_request, messages, tool_dicts=None):
+        idx = int(messages[0]["content"])
+        events.append(("render", idx))
+        return messages, [{"type": "token", "prompt_token_ids": [1, 2, 3]}]
+
+    def generate(_prompt, _params, request_id, **_kwargs):
+        idx = int(request_id.rsplit("_", 1)[1])
+        events.append(("generate", idx))
+        return _generator(idx, str(idx))
+
+    serving.online_renderer.preprocess_chat = preprocess_chat
+    serving.online_renderer.validate_chat_template = lambda **_kwargs: None
+    serving.engine_client.errored = False
+    serving.engine_client.generate.side_effect = generate
+
+    request = BatchChatCompletionRequest(
+        model=MOCK_MODEL_NAME,
+        messages=[
+            [{"role": "user", "content": "0"}],
+            [{"role": "user", "content": "1"}],
+        ],
+    )
+    response = await serving.create_batch_chat_completion(request)
+
+    assert not isinstance(response, ErrorResponse)
+    assert events == [("render", 0), ("generate", 0), ("render", 1), ("generate", 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_global_cleanup
+async def test_batch_closes_submitted_generators_when_later_item_fails(serving) -> None:
+    """A failure while rendering a later conversation aborts earlier items."""
+    closed = False
+
+    class _TrackedStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            nonlocal closed
+            closed = True
+
+    async def preprocess_chat(_single_request, messages, tool_dicts=None):
+        if messages[0]["content"] == "bad":
+            raise VLLMValidationError("bad conversation")
+        return messages, [{"type": "token", "prompt_token_ids": [1, 2, 3]}]
+
+    serving.online_renderer.preprocess_chat = preprocess_chat
+    serving.online_renderer.validate_chat_template = lambda **_kwargs: None
+    serving.engine_client.errored = False
+    serving.engine_client.generate.side_effect = lambda *_a, **_kw: _TrackedStream()
+
+    request = BatchChatCompletionRequest(
+        model=MOCK_MODEL_NAME,
+        messages=[
+            [{"role": "user", "content": "ok"}],
+            [{"role": "user", "content": "bad"}],
+        ],
+    )
+    with pytest.raises(VLLMValidationError, match="bad conversation"):
+        await serving.create_batch_chat_completion(request)
+
+    assert closed
