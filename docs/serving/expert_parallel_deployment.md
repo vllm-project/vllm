@@ -176,6 +176,14 @@ Behavior:
 - Use `--enable-eplb` with this backend to rebalance experts across ranks. vLLM moves the packed expert weights and passes physical expert IDs to the megakernel.
 - Reloading weights (`reload_weights`) remains unsupported on SM107 with this backend. The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
 
+### FlashInfer MegaMoE on Hopper
+
+`--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel` runs FlashInfer's CuTeDSL MegaMoE on Hopper (SM90) GPUs for block-FP8, MXFP4 and NVFP4 expert checkpoints, with FP8 activations. There is nothing to configure.
+
+- The megakernel's token buffers hold 64, 256 and 1024 tokens with `flashinfer-python` 0.7.4; a FlashInfer that provides capacities for the layer replaces them.
+- With sequence-parallel MoE and EP over the TP group, each rank's buffers hold `max_num_batched_tokens / tensor_parallel_size` rows.
+- EPLB is not supported with MXFP4 or NVFP4 experts.
+
 ## Multi-Node Deployment
 
 For multi-node deployment, use the DeepEP communication kernel with one of two modes (see [Backend Selection Guide](#backend-selection-guide) above).

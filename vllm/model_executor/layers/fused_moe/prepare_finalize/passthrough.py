@@ -19,6 +19,14 @@ class PassThroughPrepareAndFinalize(MoEPrepareAndFinalizeNoDPEPModular):
     """Hands activations and routing straight to experts that own their EP
     communication."""
 
+    _topk_indices_dtype: torch.dtype | None = None
+
+    def post_init_setup(self, fused_experts: mk.FusedMoEExperts) -> None:
+        self._topk_indices_dtype = getattr(fused_experts, "topk_indices_dtype", None)
+
+    def topk_indices_dtype(self) -> torch.dtype | None:
+        return self._topk_indices_dtype
+
     def output_is_reduced(self) -> bool:
         return True
 
