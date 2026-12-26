@@ -36,8 +36,8 @@
 //! The grammar writes `<|start|>`, `<|message|>`, and `<|eom|>` as their
 //! special tokens: matched by spelling, XGrammar also lets the model spell
 //! them in ordinary tokens, which steers it off the format. Free text
-//! excludes their spelling, which the parser reads as structure whichever
-//! tokens spell it.
+//! excludes their spelling, which also bars the special tokens that the
+//! parser reads as structure.
 
 use xgrammar_structural_tag::NormalizedToolChoice;
 use xgrammar_structural_tag::format::{Format, TagFormat, TokenBoundary};
