@@ -161,6 +161,20 @@ Notes and current limits:
 - **Platform requirements:** `enable_kv_checksum` requires Triton on CUDA, ROCm, or XPU.
 - **Mamba state support:** Hybrid and Mamba models verify each request's transferred Mamba state slot. Layers that declare TP-sharded components (`MambaSpec.component_specs`, such as Gated Delta Net, Mamba2, linear attention, and short conv) match across different TP sizes and conv state layouts. Other Mamba layers verify when both sides use the same TP size or replicate state across TP, and fail verification otherwise.
 
+### Metrics
+
+With `enable_kv_checksum`, each instance exports these Prometheus counters:
+
+| Metric | Side | Counts |
+| ------ | ---- | ------ |
+| `vllm:kv_checksum_loads_total{result}` | consumer | Loads checked: `verified`, `mismatch` (corrupt KV) or `unverified` (not comparable) |
+| `vllm:kv_checksum_unverified_loads_total{reason}` | consumer | Unverified loads by reason, e.g. `missing` (no producer checksums) or `unaligned_start` (prefix cache hit inside a producer block). A load with several reasons counts once for each |
+| `vllm:kv_checksum_mismatched_blocks_total` | consumer | Loaded blocks whose checksum differs from the producer's |
+| `vllm:kv_checksum_sent_total` | producer | Requests whose checksums were sent |
+| `vllm:kv_checksum_unsent_total{reason}` | producer | Requests whose checksums were not sent, by reason |
+
+Both `mismatch` and `unverified` loads take the `kv_load_failure_policy` path, so with `"fail"` they also count in `vllm:request_success_total{finished_reason="error"}`. A sustained `missing` count usually means a proxy between prefill and decode drops the `kv_checksums` field of `kv_transfer_params`.
+
 ## Development
 
 We implement disaggregated prefilling by running 2 vLLM instances. One for prefill (we call it prefill instance) and one for decode (we call it decode instance), and then use a connector to transfer the prefill KV caches and results from prefill instance to decode instance.
