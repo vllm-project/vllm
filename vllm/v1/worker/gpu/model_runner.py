@@ -1963,7 +1963,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
-            dispatch_num_reqs,
+            num_reqs,
             num_toks,
             uniform_tok_count,
             self.dp_size,
@@ -1977,6 +1977,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            num_graph_reqs=dispatch_num_reqs,
         )
 
         if batch_desc.num_tokens == 0:
