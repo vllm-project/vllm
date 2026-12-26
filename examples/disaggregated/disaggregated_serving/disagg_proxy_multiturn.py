@@ -45,6 +45,10 @@ Usage:
         --prefiller-host 10.0.0.1 --prefiller-port 8100 \\
         --decoder-host 10.0.0.2 --decoder-port 8200
 
+    Endpoints may equally be given as host:port pairs via
+    --prefiller-instance/--decoder-instance (e.g. 10.0.0.1:8100),
+    which also accepts IPv6 bracket form ([::1]:8100).
+
 Benchmarking:
     Use `benchmarks/multi_turn/benchmark_serving_multi_turn.py` with
     the `--send-conversation-id` flag to inject a per-conversation
@@ -67,6 +71,9 @@ Example:
 Dependencies:
     pip install fastapi uvicorn httpx
 
+    Needs a vllm install too: the host:port parsing reuses
+    `vllm.utils.network_utils`, as other examples do.
+
 """
 
 from __future__ import annotations
@@ -85,6 +92,8 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+
+from vllm.utils.network_utils import join_host_port, split_host_port
 
 # Logging
 logging.basicConfig(
@@ -341,7 +350,7 @@ async def lifespan(app: FastAPI):
             ServiceClient(
                 client=httpx.AsyncClient(
                     timeout=None,
-                    base_url=f"http://{host}:{port}/v1",
+                    base_url=f"http://{join_host_port(host, port)}/v1",
                 ),
                 host=host,
                 port=port,
@@ -354,7 +363,7 @@ async def lifespan(app: FastAPI):
             ServiceClient(
                 client=httpx.AsyncClient(
                     timeout=None,
-                    base_url=f"http://{host}:{port}/v1",
+                    base_url=f"http://{join_host_port(host, port)}/v1",
                 ),
                 host=host,
                 port=port,
@@ -531,6 +540,33 @@ async def health():
 
 
 # CLI
+def _resolve_instances(
+    parser: argparse.ArgumentParser,
+    role: str,
+    instances: list[str] | None,
+    hosts: list[str] | None,
+    ports: list[int] | None,
+    default: tuple[str, int],
+) -> list[tuple[str, int]]:
+    """Resolve one role's endpoints from either flag form."""
+    if instances is not None:
+        if hosts is not None or ports is not None:
+            parser.error(
+                f"--{role}-instance cannot be combined with --{role}-host/--{role}-port"
+            )
+        try:
+            return [split_host_port(instance) for instance in instances]
+        except (ValueError, IndexError) as exc:
+            parser.error(f"Invalid --{role}-instance value, expected HOST:PORT: {exc}")
+
+    # Legacy form: a half left out falls back to the role's default endpoint.
+    hosts = hosts if hosts is not None else [default[0]]
+    ports = ports if ports is not None else [default[1]]
+    if len(hosts) != len(ports):
+        parser.error(f"Number of {role} hosts must match ports")
+    return list(zip(hosts, ports))
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Disaggregated P/D proxy with bidirectional KV transfer",
@@ -542,7 +578,7 @@ def parse_args() -> argparse.Namespace:
         "--prefiller-hosts",
         dest="prefiller_hosts",
         nargs="+",
-        default=["localhost"],
+        default=None,
     )
     p.add_argument(
         "--prefiller-port",
@@ -550,14 +586,26 @@ def parse_args() -> argparse.Namespace:
         dest="prefiller_ports",
         type=int,
         nargs="+",
-        default=[8100],
+        default=None,
+    )
+    p.add_argument(
+        "--prefiller-instance",
+        "--prefiller-instances",
+        dest="prefiller_instances",
+        nargs="+",
+        metavar="HOST:PORT",
+        help=(
+            "Prefiller endpoints as host:port, e.g. 10.0.1.11:8100 or "
+            "[::1]:8100. Replaces --prefiller-host/--prefiller-port, "
+            "which stay supported."
+        ),
     )
     p.add_argument(
         "--decoder-host",
         "--decoder-hosts",
         dest="decoder_hosts",
         nargs="+",
-        default=["localhost"],
+        default=None,
     )
     p.add_argument(
         "--decoder-port",
@@ -565,17 +613,38 @@ def parse_args() -> argparse.Namespace:
         dest="decoder_ports",
         type=int,
         nargs="+",
-        default=[8200],
+        default=None,
+    )
+    p.add_argument(
+        "--decoder-instance",
+        "--decoder-instances",
+        dest="decoder_instances",
+        nargs="+",
+        metavar="HOST:PORT",
+        help=(
+            "Decoder endpoints as host:port, e.g. 10.0.1.11:8200 or "
+            "[::1]:8200. Replaces --decoder-host/--decoder-port, "
+            "which stay supported."
+        ),
     )
     args = p.parse_args()
 
-    if len(args.prefiller_hosts) != len(args.prefiller_ports):
-        p.error("Number of prefiller hosts must match ports")
-    if len(args.decoder_hosts) != len(args.decoder_ports):
-        p.error("Number of decoder hosts must match ports")
-
-    args.prefiller_instances = list(zip(args.prefiller_hosts, args.prefiller_ports))
-    args.decoder_instances = list(zip(args.decoder_hosts, args.decoder_ports))
+    args.prefiller_instances = _resolve_instances(
+        p,
+        "prefiller",
+        args.prefiller_instances,
+        args.prefiller_hosts,
+        args.prefiller_ports,
+        ("localhost", 8100),
+    )
+    args.decoder_instances = _resolve_instances(
+        p,
+        "decoder",
+        args.decoder_instances,
+        args.decoder_hosts,
+        args.decoder_ports,
+        ("localhost", 8200),
+    )
     return args
 
 
