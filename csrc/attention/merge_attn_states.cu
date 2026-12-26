@@ -57,9 +57,9 @@ __global__ void merge_attn_states_kernel(
   output_t* output_head_ptr = output + dst_head_offset;
 
   // Pre-invert scale: multiplication is faster than division
-  float fp8_scale_inv = 1.0f;
+  Fp8Scale fp8_scale{};
   if constexpr (USE_FP8_OUTPUT) {
-    fp8_scale_inv = vllm::fp8_reciprocal_scale(*output_scale);
+    fp8_scale = fp8_reciprocal_scale(*output_scale);
   }
 
   // If token_idx >= prefix_num_tokens, just copy from suffix
@@ -76,8 +76,7 @@ __global__ void merge_attn_states_kernel(
           val[i] =
               vllm::to_float(reinterpret_cast<const scalar_t*>(&s_out_pack)[i]);
         }
-        vllm::scaled_fp8_conversion_vec<true, output_t, pack_size>(
-            o_out_pack, val, fp8_scale_inv);
+        fp8_scale.convert_vec<pack_size>(o_out_pack, val);
         reinterpret_cast<output_pack_t*>(
             output_head_ptr)[pack_offset / pack_size] =
             *reinterpret_cast<output_pack_t*>(o_out_pack);
@@ -128,8 +127,7 @@ __global__ void merge_attn_states_kernel(
           val[i] =
               vllm::to_float(reinterpret_cast<const scalar_t*>(&p_out_pack)[i]);
         }
-        vllm::scaled_fp8_conversion_vec<true, output_t, pack_size>(
-            o_out_pack, val, fp8_scale_inv);
+        fp8_scale.convert_vec<pack_size>(o_out_pack, val);
         reinterpret_cast<output_pack_t*>(
             output_head_ptr)[pack_offset / pack_size] =
             *reinterpret_cast<output_pack_t*>(o_out_pack);
@@ -174,8 +172,7 @@ __global__ void merge_attn_states_kernel(
     // Convert and store
     if constexpr (USE_FP8_OUTPUT) {
       output_t o_out_pack[pack_size];
-      vllm::scaled_fp8_conversion_vec<true, output_t, pack_size>(
-          o_out_pack, o_out_f, fp8_scale_inv);
+      fp8_scale.convert_vec<pack_size>(o_out_pack, o_out_f);
       reinterpret_cast<output_pack_t*>(
           output_head_ptr)[pack_offset / pack_size] =
           *reinterpret_cast<output_pack_t*>(o_out_pack);

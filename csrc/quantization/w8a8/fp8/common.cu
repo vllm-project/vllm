@@ -54,14 +54,13 @@ __device__ __forceinline__ float block_reduce_max(float v, float* warp_max) {
 }
 
 // Scalar and 16-wide ops for vectorize_with_alignment.
-template <typename scalar_t, typename fp8_type, bool is_scale_inverted>
+template <typename scalar_t, typename fp8_type>
 struct ScaledFp8QuantOp {
-  float scale;
+  Fp8Scale scale;
 
   __device__ __forceinline__ void operator()(fp8_type& dst,
                                              const scalar_t& src) const {
-    dst = scaled_fp8_conversion<is_scale_inverted, fp8_type>(
-        static_cast<float>(src), scale);
+    dst = scale.convert<fp8_type>(static_cast<float>(src));
   }
 
   __device__ __forceinline__ void operator()(
@@ -72,8 +71,7 @@ struct ScaledFp8QuantOp {
     for (int i = 0; i < kFp8QuantVecSize; ++i) {
       val[i] = static_cast<float>(src.val[i]);
     }
-    scaled_fp8_conversion_vec<is_scale_inverted, fp8_type, kFp8QuantVecSize>(
-        dst.val, val, scale);
+    scale.convert_vec<kFp8QuantVecSize>(dst.val, val);
   }
 };
 
@@ -105,10 +103,10 @@ __global__ void scaled_fp8_quant_kernel_strided_group_shape(
   };
 
   int cached_gj = -1;
-  float cached_inv_scale = 0.0f;
+  Fp8Scale cached_inv_scale{};
   auto get_inv_scale_cached = [&](int gj) {
     if (gj != cached_gj) {
-      cached_inv_scale = 1.0f / scale[scale_row_base + gj * scale_stride_j];
+      cached_inv_scale = get_inv_scale(gj);
       cached_gj = gj;
     }
     return cached_inv_scale;
@@ -116,8 +114,8 @@ __global__ void scaled_fp8_quant_kernel_strided_group_shape(
 
   constexpr int VEC_SIZE = 16;  // FP8 so vectorize to 128 bits
   auto scaled_fp8_conversion_vectorized = [&](const scalar_t* in, fp8_type* out,
-                                              int size, float inv_scale) {
-    const ScaledFp8QuantOp<scalar_t, fp8_type, true> op{inv_scale};
+                                              int size, Fp8Scale inv_scale) {
+    const ScaledFp8QuantOp<scalar_t, fp8_type> op{inv_scale};
     vectorize_with_alignment<VEC_SIZE>(in, out, size, tid, blockDim.x, op, op);
   };
 
@@ -138,8 +136,8 @@ __global__ void scaled_fp8_quant_kernel_strided_group_shape(
     // Scalar path for small column groups (group_n < VEC_SIZE)
     for (int n = tid; n < hidden_size; n += blockDim.x) {
       const int gj = n / group_n;
-      token_out[n] = scaled_fp8_conversion<true, fp8_type>(
-          static_cast<float>(token_in[n]), get_inv_scale_cached(gj));
+      token_out[n] = get_inv_scale_cached(gj).template convert<fp8_type>(
+          static_cast<float>(token_in[n]));
     }
   }
 }
@@ -211,8 +209,7 @@ __global__ void scaled_fp8_quant_kernel_strided_dynamic(
   const scalar_t* token_in = input + token_idx * in_row_stride;
   fp8_type* token_out = out + token_idx * out_row_stride;
 
-  const ScaledFp8QuantOp<scalar_t, fp8_type, true> op{
-      fp8_reciprocal_scale(*scale)};
+  const ScaledFp8QuantOp<scalar_t, fp8_type> op{fp8_reciprocal_scale(*scale)};
   vectorize_with_alignment<kFp8QuantVecSize>(token_in, token_out, hidden_size,
                                              tid, blockDim.x, op, op);
 }
@@ -253,7 +250,7 @@ __global__ void dynamic_per_token_scaled_fp8_quant_kernel_strided(
   __syncthreads();
 
   // 2) quantize
-  const ScaledFp8QuantOp<scalar_t, fp8_type, false> op{token_scale};
+  const ScaledFp8QuantOp<scalar_t, fp8_type> op{{token_scale, false}};
   vectorize_with_alignment<kFp8QuantVecSize>(token_in, token_out, hidden_size,
                                              tid, blockDim.x, op, op);
 }
