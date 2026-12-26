@@ -4,6 +4,7 @@
 import json
 from contextlib import nullcontext
 from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -119,6 +120,114 @@ def test_qwen4_training_extraction_source(
     else:
         with pytest.raises(ValueError, match="aux_hidden_state"):
             resolve_aux_hidden_state_source(spec)
+
+
+def _make_qwen4_dflash_spec(
+    tmp_path: Path,
+    target_model_config: ModelConfig,
+    draft_extra: dict,
+    target_hf_overrides: dict | None = None,
+) -> SpeculativeConfig:
+    if target_hf_overrides is not None:
+        target_dir = tmp_path / "target_override"
+        target_dir.mkdir(exist_ok=True)
+        (target_dir / "config.json").write_text(
+            Path(target_model_config.model).joinpath("config.json").read_text()
+        )
+        target_model_config = ModelConfig(
+            str(target_dir),
+            skip_tokenizer_init=True,
+            hf_overrides=target_hf_overrides,
+        )
+    draft_dir = tmp_path / "draft"
+    draft_dir.mkdir(exist_ok=True)
+    draft_cfg: dict = {
+        "architectures": ["DFlashDraftModel"],
+        "model_type": "qwen3",
+        "vocab_size": 64,
+        "hidden_size": 16,
+        "intermediate_size": 32,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 8,
+        "block_size": 4,
+        "dflash_config": {
+            "mask_token_id": 0,
+            "target_layer_ids": [0, 1],
+        },
+    }
+    for key, value in draft_extra.items():
+        if key == "dflash_config" and isinstance(value, dict):
+            draft_cfg["dflash_config"] = {**draft_cfg["dflash_config"], **value}
+        else:
+            draft_cfg[key] = value
+    (draft_dir / "config.json").write_text(json.dumps(draft_cfg))
+    return SpeculativeConfig(
+        model=str(draft_dir),
+        method="dflash",
+        num_speculative_tokens=3,
+        target_model_config=target_model_config,
+        target_parallel_config=ParallelConfig(),
+    )
+
+
+@pytest.mark.parametrize("source", ["hc_mean", "hc_mix"])
+def test_qwen4_dflash_nested_aux_hidden_state_source(
+    tmp_path: Path, qwen4_model_config: ModelConfig, source: str
+) -> None:
+    """DFlash checkpoints may store `aux_hidden_state` inside `dflash_config`."""
+    spec = _make_qwen4_dflash_spec(
+        tmp_path,
+        qwen4_model_config,
+        {"dflash_config": {"aux_hidden_state": source}},
+    )
+    assert resolve_aux_hidden_state_source(spec) == source
+
+
+def test_qwen4_dflash_invalid_nested_aux_hidden_state_rejected(
+    tmp_path: Path, qwen4_model_config: ModelConfig
+) -> None:
+    spec = _make_qwen4_dflash_spec(
+        tmp_path,
+        qwen4_model_config,
+        {"dflash_config": {"aux_hidden_state": "invalid"}},
+    )
+    with pytest.raises(ValueError, match="Unsupported Qwen4Exp aux_hidden_state"):
+        resolve_aux_hidden_state_source(spec)
+
+
+def test_qwen4_specforge_sglang_artifact_defaults_to_hc_mix(
+    tmp_path: Path, qwen4_model_config: ModelConfig
+) -> None:
+    """SpecForge SGLang DFlash checkpoints omit `aux_hidden_state` and use `hc_mix`."""
+    spec = _make_qwen4_dflash_spec(
+        tmp_path,
+        qwen4_model_config,
+        {"specforge_artifact": {"format": "sglang"}},
+    )
+    assert resolve_aux_hidden_state_source(spec) == "hc_mix"
+
+    # Explicit `--hf-overrides` overrides `dflash_config` and `specforge_artifact`.
+    overridden = _make_qwen4_dflash_spec(
+        tmp_path,
+        qwen4_model_config,
+        {
+            "dflash_config": {"aux_hidden_state": "hc_mix"},
+            "specforge_artifact": {"format": "sglang"},
+        },
+        target_hf_overrides={"aux_hidden_state": "hc_mean"},
+    )
+    assert resolve_aux_hidden_state_source(overridden) == "hc_mean"
+
+    # Non-SGLang artifacts without `aux_hidden_state` still fail explicitly.
+    non_sglang = _make_qwen4_dflash_spec(
+        tmp_path,
+        qwen4_model_config,
+        {"specforge_artifact": {"format": "hf"}},
+    )
+    with pytest.raises(ValueError, match="aux_hidden_state"):
+        resolve_aux_hidden_state_source(non_sglang)
 
 
 def test_moe_sp_rejects_pipeline_parallel() -> None:
