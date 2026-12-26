@@ -15,14 +15,16 @@ import torch.nn.functional as F
 
 from vllm.config.mamba import MambaConfig
 from vllm.model_executor.layers.mamba.ops.replayssm import (
-    ReplaySSMBatchMetadata,
-    ReplaySSMDecodeContext,
     TrackerReplayState,
 )
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (  # noqa: E501
     replayssm_materialize,
 )
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import TritonSSUBackend
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+    Mamba2ReplayBatchMetadata,
+    Mamba2ReplayDecodeContext,
+    TritonSSUBackend,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -115,8 +117,8 @@ def test_replayssm_spec_decode_matches_recurrence(
             B,
             C,
             out=out,
-            ctx=ReplaySSMDecodeContext(
-                ReplaySSMBatchMetadata(slots, cu_seqlens, T, max_window, None, None),
+            ctx=Mamba2ReplayDecodeContext(
+                Mamba2ReplayBatchMetadata(slots, cu_seqlens, T, max_window, None, None),
                 x_cache,
                 B_cache,
                 dt_cache,

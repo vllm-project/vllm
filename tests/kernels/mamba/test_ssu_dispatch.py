@@ -19,13 +19,13 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
 )
 from vllm.model_executor.layers.mamba.ops.replayssm import (
-    ReplaySSMBatchMetadata,
-    ReplaySSMDecodeContext,
     TrackerReplayState,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     FlashInferReplayWorkspace,
     FlashInferSSUBackend,
+    Mamba2ReplayBatchMetadata,
+    Mamba2ReplayDecodeContext,
     TritonSSUBackend,
     get_mamba_ssu_backend,
     initialize_mamba_ssu_backend,
@@ -868,7 +868,7 @@ def test_replayssm_mixer_selects_flashinfer_layout(
         if query_start_loc_d is not None
         else None,
         seq_lens=torch.tensor([104, 102], dtype=torch.int32),
-        replayssm_decode=ReplaySSMBatchMetadata(
+        replayssm_decode=Mamba2ReplayBatchMetadata(
             slots, query_start_loc_d, 1 + mixer.num_spec, 16, None, scratch
         ),
     )
@@ -930,7 +930,7 @@ def test_flashinfer_replay_seeds_across_cache_groups(checkpointing_kernel):
     ]
     slots = torch.tensor([1], dtype=torch.int32)
     scratch = FlashInferReplayWorkspace(*(torch.empty(1) for _ in range(3)))
-    batch = ReplaySSMBatchMetadata(slots, None, 1, 16, None, scratch)
+    batch = Mamba2ReplayBatchMetadata(slots, None, 1, 16, None, scratch)
     x = torch.empty(1, 1, 1)
     layers = {}
     for name in names:
@@ -964,12 +964,10 @@ def test_flashinfer_replay_seeds_across_cache_groups(checkpointing_kernel):
         )
         seeds = []
         for layer in layers.values():
-            ctx = ReplaySSMDecodeContext(
+            ctx = Mamba2ReplayDecodeContext(
                 batch,
                 *layer.kv_cache[-4:-1],
-                TrackerReplayState(
-                    layer._replayssm_ring_start, layer._replayssm_prev_num_accepted
-                ),
+                layer._replayssm_tracker,
                 layer._plans_replayssm_decode,
                 None,
                 layer._replayssm_aux,
@@ -986,6 +984,14 @@ def test_flashinfer_replay_seeds_across_cache_groups(checkpointing_kernel):
             assert seed.data_ptr() == seeds[0].data_ptr() + i * seed.element_size()
         pointers.append(seeds[0].data_ptr())
     assert pointers[0] == pointers[1]
+
+    kv.kv_cache_groups = kv.kv_cache_groups[:1]
+    assign_replayssm_decode_planners(kv, layers)
+    for i, layer in enumerate(layers.values()):
+        assert (layer._replayssm_aux is not None) == (i in (1, 3))
+    config.enable_stochastic_rounding = False
+    assign_replayssm_decode_planners(kv, layers)
+    assert all(layer._replayssm_aux is None for layer in layers.values())
 
 
 def test_replayssm_ring_shape_extends_groups_for_head_shards():
@@ -1208,8 +1214,8 @@ def test_shared_graph_mixed_flush_checkpoint_bytes(dtype, philox_rounds):
         *allocate_checkpointing_ssu_scratch(3, 16, 1, 16, x.dtype, x.device)
     )
     slots = torch.tensor([2, 1, NULL_BLOCK_ID], device="cuda")
-    ctx = ReplaySSMDecodeContext(
-        batch=ReplaySSMBatchMetadata(slots, None, 1, 16, None, scratch),
+    ctx = Mamba2ReplayDecodeContext(
+        batch=Mamba2ReplayBatchMetadata(slots, None, 1, 16, None, scratch),
         x_cache=x_cache,
         B_cache=b_cache,
         dt_cache=dt_cache,

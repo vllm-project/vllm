@@ -73,10 +73,10 @@ from vllm.model_executor.layers.mamba.ops.hip_gdn_chunk import (
     is_hip_gdn_supported,
 )
 from vllm.model_executor.layers.mamba.ops.replayssm_config import GDN_MAX_BUFFER_LEN
+from vllm.model_executor.layers.mamba.ops.replayssm_plan import maybe_plan_replay_decode
 from vllm.model_executor.layers.mamba.ops.scatter_states import (
     scatter_states,
 )
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import plan_replayssm_decode
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
@@ -2752,6 +2752,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             kv_cache = self.kv_cache
             # Column 0 holds the live checkpoint slot. The runner advances the
             # ring trackers after rejection sampling.
+            tracker = self._replayssm_tracker
             gdn_replayssm_verify(
                 mixed_qkv_spec,
                 a_spec,
@@ -2762,8 +2763,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 kv_cache[2],
                 kv_cache[3],
                 kv_cache[4],
-                self._replayssm_ring_start,
-                self._replayssm_prev_num_accepted,
+                tracker.ring_start,
+                tracker.num_committed,
                 spec_state_indices_tensor[:num_spec_decodes, 0],
                 spec_query_start_loc[: num_spec_decodes + 1],
                 spec_out,
@@ -3428,19 +3429,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         checkpoint state is rewritten only on flush. The group's planner layer
         first fills this step's `write_pos`/`is_flush` rows.
         """
-        assert attn_metadata.write_pos_d is not None
-        assert attn_metadata.is_flush_d is not None
-        if self._plans_replayssm_decode:
-            assert self.replayssm_buffer_len is not None
-            plan_replayssm_decode(
-                self._replayssm_ring_start,
-                state_indices,
-                attn_metadata.write_pos_d,
-                attn_metadata.is_flush_d,
-                buffer_len=self.replayssm_buffer_len,
-                seq_lens=attn_metadata.replayssm_seq_lens_d,
-                align_block_size=attn_metadata.replayssm_align_block_size,
-            )
+        plan = attn_metadata.replay_decode_plan
+        assert plan is not None and self.replayssm_buffer_len is not None
+        maybe_plan_replay_decode(
+            plan,
+            self._replayssm_cursor,
+            state_indices,
+            logical_window=self.replayssm_buffer_len,
+            is_planner_layer=self._plans_replayssm_decode,
+        )
         _, ssm_state, d_cache, k_cache, g_cache, _ = self.kv_cache
         fused_recurrent_gated_delta_rule_replayssm(
             mixed_qkv=mixed_qkv,
@@ -3455,8 +3452,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             g_cache=g_cache,
             out=out,
             ssm_state_indices=state_indices,
-            write_pos=attn_metadata.write_pos_d,
-            is_flush=attn_metadata.is_flush_d,
+            write_pos=plan.write_pos,
+            is_flush=plan.is_flush,
             use_qk_l2norm_in_kernel=True,
         )
 

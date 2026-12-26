@@ -1,23 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Shared inputs for Mamba2 ReplaySSM decode."""
+"""ReplaySSM decode inputs shared by Mamba2 and GDN."""
 
+import math
 from typing import NamedTuple, Protocol, Self
 
 import torch
 
-from vllm.v1.kv_cache_interface import MambaSpec
-
-
-class ReplaySSMWorkspaceConfig(NamedTuple):
-    spec: MambaSpec
-    max_num_seqs: int
-    capture_size: int
-    verification_len: int
-    logical_window: int
-    dtype: torch.dtype
-    device: torch.device
-    use_trackers: bool
+from vllm.config.cache import CacheConfig
 
 
 class ReplaySSMWorkspace(Protocol):
@@ -32,14 +22,26 @@ class ReplayDecodePlan(NamedTuple):
     seq_lens: torch.Tensor | None
     align_block_size: int
 
-
-class ReplaySSMBatchMetadata(NamedTuple):
-    state_batch_indices: torch.Tensor
-    cu_seqlens: torch.Tensor | None
-    verification_len: int
-    logical_window: int
-    plan: ReplayDecodePlan | None
-    workspace: ReplaySSMWorkspace | None
+    @classmethod
+    def for_batch(
+        cls,
+        write_pos: torch.Tensor,
+        is_flush: torch.Tensor,
+        *,
+        size: int,
+        seq_lens: torch.Tensor,
+        num_reqs: int,
+        cache_config: CacheConfig,
+        block_size: int,
+    ) -> Self:
+        """Bind output views and optional prefix alignment for this batch."""
+        align = cache_config.enable_prefix_caching
+        return cls(
+            write_pos[:size],
+            is_flush[:size],
+            seq_lens[:num_reqs] if align else None,
+            get_replayssm_align_block_size(cache_config, block_size) if align else 0,
+        )
 
 
 class TrackerReplayState(NamedTuple):
@@ -51,29 +53,15 @@ class CursorReplayState(NamedTuple):
     ring_pos: torch.Tensor
 
 
-class ReplaySSMLayerAux:
-    """Backend-owned per-layer data."""
+def get_replayssm_align_block_size(cache_config: CacheConfig, block_size: int) -> int:
+    """`plan_replayssm_decode` alignment for a Mamba group with prefix caching.
 
-    __slots__ = ()
-
-
-class ReplaySSMDecodeContext(NamedTuple):
-    """Batch inputs and the current layer's page views."""
-
-    batch: ReplaySSMBatchMetadata
-    x_cache: torch.Tensor
-    B_cache: torch.Tensor
-    dt_cache: torch.Tensor
-    history: TrackerReplayState | CursorReplayState
-    is_planner_layer: bool
-    state_scale: torch.Tensor | None
-    aux: ReplaySSMLayerAux | None
-
-    def tracker(self) -> TrackerReplayState:
-        assert isinstance(self.history, TrackerReplayState)
-        indices = self.batch.state_batch_indices
-        assert indices.ndim == 1 and indices.is_contiguous()
-        assert self.x_cache.size(2) == (
-            self.batch.logical_window + self.batch.verification_len
-        )
-        return self.history
+    A prefix-cache hit may resume a request at any prefix match unit inside a
+    Mamba block, as a one-token decode in a copied block whose ring counter
+    belongs to another request. Restarting the ring on every unit makes that
+    step start from the exact cached state; with a unit that is a multiple of
+    the ring length this adds no flushes.
+    """
+    if cache_config.prefix_match_unit is None:
+        return block_size
+    return math.gcd(block_size, cache_config.prefix_match_unit)

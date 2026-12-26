@@ -22,9 +22,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 from vllm.model_executor.layers.mamba.kda_checkpoint import (
     FLASHINFER_KDA_CHECKPOINT_ALIGNMENT,
 )
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
-    get_replayssm_align_block_size,
-)
+from vllm.model_executor.layers.mamba.ops.replayssm import ReplayDecodePlan
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
@@ -189,14 +187,7 @@ class GDNAttentionMetadata:
     # slice instead of gathering by spec_token_indx/non_spec_token_indx.
     is_spec_prefix_contiguous: bool = False
 
-    # ReplaySSM standard decode: per-row ring cursor and flush flag. The first
-    # layer of each cache group fills them on the GPU from per-slot ring
-    # counters (see plan_replayssm_decode); prefix caching also reads the rows'
-    # sequence lengths. None unless use_replayssm is enabled.
-    write_pos_d: torch.Tensor | None = None
-    is_flush_d: torch.Tensor | None = None
-    replayssm_seq_lens_d: torch.Tensor | None = None
-    replayssm_align_block_size: int = 0
+    replay_decode_plan: ReplayDecodePlan | None = None
 
     # Pre-computed FLA chunk metadata (avoids GPU->CPU sync in prepare_chunk_indices)
     chunk_indices: torch.Tensor | None = None
@@ -806,21 +797,18 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             f"num_decodes: {num_decodes}, num_spec_decodes: {num_spec_decodes}"
         )
 
-        write_pos_d = None
-        is_flush_d = None
-        replayssm_seq_lens_d = None
-        replayssm_align_block_size = 0
+        replay_decode_plan = None
         if self.use_replayssm and spec_sequence_masks is None and num_decodes > 0:
-            # All rows: a padded full-CUDA-graph batch plans its NULL_BLOCK_ID
-            # rows as no-ops.
-            write_pos_d = self.decode_write_pos_d[: m.num_reqs]
-            is_flush_d = self.decode_is_flush_d[: m.num_reqs]
-            cache_config = self.vllm_config.cache_config
-            if cache_config.enable_prefix_caching:
-                replayssm_seq_lens_d = m.seq_lens[: m.num_reqs]
-                replayssm_align_block_size = get_replayssm_align_block_size(
-                    cache_config, self.kv_cache_spec.block_size
-                )
+            # Reserve all rows for FULL graph padding. Only decode slots are planned.
+            replay_decode_plan = ReplayDecodePlan.for_batch(
+                self.decode_write_pos_d,
+                self.decode_is_flush_d,
+                size=m.num_reqs,
+                seq_lens=m.seq_lens,
+                num_reqs=m.num_reqs,
+                cache_config=self.vllm_config.cache_config,
+                block_size=self.kv_cache_spec.block_size,
+            )
 
         # Prepare per-request tensors for cudagraph. m.num_actual_tokens is
         # token-padded for FULL graph replay, but the GDN state/query/accepted
@@ -915,10 +903,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             num_accepted_tokens=num_accepted_tokens,
             uniform_spec_sequence_length=uniform_spec_sequence_length,
             is_spec_prefix_contiguous=is_spec_prefix_contiguous,
-            write_pos_d=write_pos_d,
-            is_flush_d=is_flush_d,
-            replayssm_seq_lens_d=replayssm_seq_lens_d,
-            replayssm_align_block_size=replayssm_align_block_size,
+            replay_decode_plan=replay_decode_plan,
             nums_dict=nums_dict,
             non_spec_query_lens_cpu=non_spec_query_lens_host,
             batch_ptr=batch_ptr,

@@ -42,12 +42,6 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_update,
 )
 from vllm.model_executor.layers.mamba.ops.layernorm_gated import rms_norm_gated
-from vllm.model_executor.layers.mamba.ops.replayssm import (
-    CursorReplayState,
-    ReplaySSMDecodeContext,
-    ReplaySSMLayerAux,
-    TrackerReplayState,
-)
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (  # noqa: E501
     replayssm_materialize,
 )
@@ -64,7 +58,10 @@ from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
     quantize_ssm_state,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+    Mamba2ReplayDecodeContext,
+    Mamba2ReplayLayerAux,
     get_mamba_ssu_backend,
+    resolve_mamba_ssu_backend,
     selective_state_update,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -660,7 +657,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.kv_cache = tuple(torch.tensor([]) for _ in range(_n_state))
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
-        self._replayssm_aux: ReplaySSMLayerAux | None = None
+        self._replayssm_aux: Mamba2ReplayLayerAux | None = None
 
         self.num_spec = vllm_config.num_speculative_tokens
 
@@ -924,18 +921,27 @@ class MambaMixer2(MambaBase, PluggableLayer):
         logger.debug("Mamba2 SSD kernel warmup completed for layer %s", self.prefix)
         torch.accelerator.empty_cache()
 
+    def get_replayssm_aux_binder(
+        self, *, active: bool
+    ) -> Callable[[Sequence[Self]], None] | None:
+        if active and self.mamba_config.enable_stochastic_rounding:
+            backend = resolve_mamba_ssu_backend(self.mamba_config, use_replayssm=True)
+            if backend.replayssm_aux_binder is not None:
+                return backend.replayssm_aux_binder
+        self._replayssm_aux = None
+        return None
+
     def _make_replayssm_decode_context(
         self, metadata: Mamba2AttentionMetadata
-    ) -> ReplaySSMDecodeContext:
+    ) -> Mamba2ReplayDecodeContext:
         batch = metadata.replayssm_decode
         assert batch is not None
-        ring_start = self._replayssm_ring_start
         history = (
-            TrackerReplayState(ring_start, self._replayssm_prev_num_accepted)
+            self._replayssm_tracker
             if self.use_replayssm_trackers
-            else CursorReplayState(ring_start)
+            else self._replayssm_cursor
         )
-        return ReplaySSMDecodeContext(
+        return Mamba2ReplayDecodeContext(
             batch,
             self.kv_cache[-4],
             self.kv_cache[-3],

@@ -14,12 +14,11 @@ from vllm.model_executor.layers.mamba.abstract import (
 )
 from vllm.model_executor.layers.mamba.ops.replayssm import (
     ReplayDecodePlan,
-    ReplaySSMBatchMetadata,
     ReplaySSMWorkspace,
-    ReplaySSMWorkspaceConfig,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
-    get_replayssm_align_block_size,
+    Mamba2ReplayBatchMetadata,
+    Mamba2ReplayWorkspaceConfig,
     resolve_mamba_ssu_backend,
 )
 from vllm.utils.math_utils import cdiv
@@ -81,7 +80,7 @@ class BaseMambaAttentionMetadata:
     nums_dict: dict | None = None
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
-    replayssm_decode: ReplaySSMBatchMetadata | None = None
+    replayssm_decode: Mamba2ReplayBatchMetadata | None = None
 
 
 class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
@@ -150,7 +149,7 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                 vllm_config.mamba_config, use_replayssm=True
             )
             self.replayssm_workspace = backend_cls.create_replayssm_workspace(
-                ReplaySSMWorkspaceConfig(
+                Mamba2ReplayWorkspaceConfig(
                     spec=kv_cache_spec,
                     max_num_seqs=scheduler_config.max_num_seqs,
                     capture_size=self.decode_cudagraph_max_bs,
@@ -565,7 +564,7 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         indices: torch.Tensor,
         cu_seqlens: torch.Tensor | None,
         full_graph: bool,
-    ) -> ReplaySSMBatchMetadata:
+    ) -> Mamba2ReplayBatchMetadata:
         # Use the final row count and this group's buffers, including when
         # update_block_table reuses another group's metadata.
         size = indices.size(0)
@@ -578,22 +577,17 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             else:
                 indices = slots.contiguous()
         else:
-            cache_config = self.vllm_config.cache_config
-            seq_lens = None
-            align_block_size = 0
-            if cache_config.enable_prefix_caching:
-                seq_lens = metadata.seq_lens[: metadata.num_reqs]
-                align_block_size = get_replayssm_align_block_size(
-                    cache_config, self.kv_cache_spec.block_size
-                )
-            plan = ReplayDecodePlan(
-                self.decode_write_pos_d[:size],
-                self.decode_is_flush_d[:size],
-                seq_lens,
-                align_block_size,
+            plan = ReplayDecodePlan.for_batch(
+                self.decode_write_pos_d,
+                self.decode_is_flush_d,
+                size=size,
+                seq_lens=metadata.seq_lens,
+                num_reqs=metadata.num_reqs,
+                cache_config=self.vllm_config.cache_config,
+                block_size=self.kv_cache_spec.block_size,
             )
         workspace = self.replayssm_workspace
-        return ReplaySSMBatchMetadata(
+        return Mamba2ReplayBatchMetadata(
             state_batch_indices=indices,
             cu_seqlens=cu_seqlens,
             verification_len=self.replayssm_verification_len,
