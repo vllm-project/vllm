@@ -5452,6 +5452,47 @@ class rocm_aiter_ops:
 
     @staticmethod
     @functools.cache
+    def _gated_rmsnorm_fp8_group_quant_importable() -> bool:
+        try:
+            from aiter.ops.gated_rmsnorm_fp8_group_quant import (  # noqa: F401
+                gated_rmsnorm_fp8_group_quant,
+            )
+
+            return True
+        except ImportError:
+            return False
+
+    @classmethod
+    @if_aiter_supported
+    def is_gated_rmsnorm_fp8_group_quant_available(cls) -> bool:
+        return cls._AITER_ENABLED and cls._gated_rmsnorm_fp8_group_quant_importable()
+
+    @staticmethod
+    def gated_rmsnorm_fp8_group_quant(
+        out: torch.Tensor,
+        scale: torch.Tensor,
+        x: torch.Tensor,
+        z: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        group_size: int = 128,
+    ) -> None:
+        """Per-head `rms_norm(x) * silu(z)`, quantized to FP8 per group.
+
+        x, z: `[M, H, D]`, unit inner stride (z may be a strided view).
+        out: `[M, H * D]` FP8. scale: fp32 `[M, H * D // group_size]`,
+        row-major (AITER's `transpose_scale=False`).
+        """
+        if out.numel() == 0:
+            return
+        from aiter.ops.gated_rmsnorm_fp8_group_quant import (
+            gated_rmsnorm_fp8_group_quant,
+        )
+
+        gated_rmsnorm_fp8_group_quant(out, scale, x, z, weight, eps, group_size, False)
+
+    @staticmethod
+    @functools.cache
     def is_triton_gemm_w8a8_tuned(n: int, k: int) -> bool:
         if not current_platform.is_rocm():
             return False

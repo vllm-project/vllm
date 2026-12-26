@@ -27,9 +27,10 @@
 Mirrors `../nvidia/model.py` (eager + breakable CUDA graphs) with the ROCm
 counterparts of its fusions: Triton Gemma RMSNorm instead of FlashInfer's, the
 row-parallel all-reduce deferred into AITER's fused all-reduce + Gemma RMSNorm,
-and the fused QK-norm + RoPE + gate kernel. FlashInfer's FP8 / NVFP4 norm-quant
-fusions have no ROCm counterpart here, so the norms emit unquantized
-activations.
+and the fused QK-norm + RoPE + gate kernel. Of FlashInfer's norm-quant fusions
+only block FP8 has a ROCm counterpart here: for AITER block-FP8 linears the
+Gemma and GDN gated norms emit FP8 with group-128 scales; otherwise the norms
+emit unquantized activations.
 """
 
 from collections.abc import Iterable
@@ -57,6 +58,11 @@ from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     fused_allreduce_gemma_rms_norm,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -66,6 +72,10 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncCalculator,
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kFp8Dynamic128Sym,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -119,7 +129,11 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.minimax_m3.amd.ops.gemma_rmsnorm import (
+    FP8_GROUP_SIZE,
+    FP8_GROUP_VALUE_DTYPE,
     gemma_fused_add_rmsnorm,
+    gemma_fused_add_rmsnorm_fp8_group_quant,
+    gemma_fused_add_rmsnorm_fp8_group_quant_and_bf16,
     gemma_rmsnorm,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -130,11 +144,81 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 
 
+def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
+    """The input quant key of `linear` that the fused norms can produce:
+    dynamic group-128 OCP FP8, whose scales AITER's block-FP8 linear reads
+    row-major.
+
+    Checked per call: LoRA hides the key (requires_unquantized_input).
+    """
+    key = get_input_quant_key(linear)
+    if (
+        key == kFp8Dynamic128Sym
+        and key.dtype == FP8_GROUP_VALUE_DTYPE
+        and linear.input_size_per_partition % FP8_GROUP_SIZE == 0
+    ):
+        return key
+    return None
+
+
 def _fused_gdn_gated_rms_norm(
-    *, out: torch.Tensor, out_proj: nn.Module, **kwargs
-) -> torch.Tensor:
-    fused_gdn_gated_rms_norm(out=out, **kwargs)
-    return out
+    *,
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    out_proj: LinearBase,
+    eps: float,
+    num_v_heads: int,
+    head_v_dim: int,
+    norm_before_gate: bool,
+    activation: str,
+) -> torch.Tensor | QuantizedActivation:
+    """GDN gated norm, quantized for out_proj when it takes block FP8 with one
+    group-128 scale per head (AITER's fused gated RMSNorm + group quant)."""
+    key = _norm_quant_key(out_proj)
+    if (
+        key is None
+        or head_v_dim != FP8_GROUP_SIZE
+        or not norm_before_gate
+        or activation not in ("silu", "swish")
+        or x.dtype != torch.bfloat16
+        or weight.dtype != x.dtype
+        # AITER indexes the output with int32.
+        or x.numel() >= 2**31
+        or not rocm_aiter_ops.is_gated_rmsnorm_fp8_group_quant_available()
+    ):
+        fused_gdn_gated_rms_norm(
+            x=x,
+            z=z,
+            weight=weight,
+            out=out,
+            eps=eps,
+            num_v_heads=num_v_heads,
+            head_v_dim=head_v_dim,
+            norm_before_gate=norm_before_gate,
+            activation=activation,
+        )
+        return out
+    num_tokens = x.shape[0]
+    q = torch.empty(x.shape, dtype=key.dtype, device=x.device)
+    scale = torch.empty((num_tokens, num_v_heads), dtype=torch.float32, device=x.device)
+    rocm_aiter_ops.gated_rmsnorm_fp8_group_quant(
+        q,
+        scale,
+        x.view(num_tokens, num_v_heads, head_v_dim),
+        z.view(num_tokens, num_v_heads, head_v_dim),
+        weight,
+        eps,
+        FP8_GROUP_SIZE,
+    )
+    return QuantizedActivation(
+        data=q,
+        scale=scale,
+        orig_dtype=x.dtype,
+        orig_shape=x.shape,
+        quant_key=key,
+    )
 
 
 class Qwen3_5RMSNorm(nn.Module):
@@ -178,6 +262,48 @@ class Qwen3_5RMSNorm(nn.Module):
         if self.reduce_inputs:
             return fused_allreduce_gemma_rms_norm(x, residual, self)
         return self(x, residual)
+
+    def forward_fused(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None,
+        linear: LinearBase | None,
+        *,
+        write_y: bool = False,
+    ) -> tuple[QuantizedActivation | None, torch.Tensor | None, torch.Tensor]:
+        """`forward_reduced` with the consumer `linear`'s input quantization
+        fused into the add + norm when `linear` takes dynamic group-128 FP8,
+        `residual` is given, x is bf16 and the norm absorbs no all-reduce.
+
+        Returns the quantized normed activation (or None), the normed
+        activation in x's dtype (when the quantized one is None, or when
+        `write_y`; else None) and the residual (x when `residual` is None).
+        """
+        key = None if linear is None else _norm_quant_key(linear)
+        if (
+            key is None
+            or residual is None
+            or self.reduce_inputs
+            or x.dtype != torch.bfloat16
+        ):
+            return None, *self.forward_reduced(x, residual)
+        y = None
+        if write_y:
+            q, scale, y, residual = gemma_fused_add_rmsnorm_fp8_group_quant_and_bf16(
+                x, residual, self.weight, self.variance_epsilon
+            )
+        else:
+            q, scale, residual = gemma_fused_add_rmsnorm_fp8_group_quant(
+                x, residual, self.weight, self.variance_epsilon
+            )
+        qa = QuantizedActivation(
+            data=q,
+            scale=scale,
+            orig_dtype=x.dtype,
+            orig_shape=x.shape,
+            quant_key=key,
+        )
+        return qa, y, residual
 
 
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
@@ -324,15 +450,25 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             return super().forward(hidden_states, residual, positions, **kwargs)
 
         # Each norm absorbs the preceding row-parallel linear's deferred
-        # all-reduce (reduce_inputs). layer_scale commutes with it.
-        hidden_states, residual = self.input_layernorm.forward_reduced(
-            hidden_states, residual
+        # all-reduce (reduce_inputs) or quantizes for its consumer when it
+        # can. layer_scale commutes with the deferred all-reduce.
+        is_gdn = self.layer_type == "linear_attention"
+        in_proj = self.linear_attn.in_proj_qkvz if is_gdn else self.self_attn.qkv_proj
+        # GDN's in_proj_ba reads the unquantized normed activation.
+        in_proj_input, hidden_states, residual = self.input_layernorm.forward_fused(
+            hidden_states,
+            residual,
+            in_proj,
+            write_y=is_gdn,
         )
-        if self.layer_type == "linear_attention":
-            hidden_states = self.linear_attn(hidden_states)
+        if is_gdn:
+            hidden_states = self.linear_attn.forward_hip(
+                hidden_states, qkvz_input=in_proj_input
+            )
         else:
             hidden_states = self.self_attn(
-                hidden_states=hidden_states, positions=positions
+                hidden_states=hidden_states if in_proj_input is None else in_proj_input,
+                positions=positions,
             )
 
         if self.layer_scale:
@@ -345,10 +481,14 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                     self.attn_layer_scale.to(hidden_states.dtype) + 1
                 )
 
-        hidden_states, residual = self.post_attention_layernorm.forward_reduced(
-            hidden_states, residual
+        # The MoE router needs the unquantized activation.
+        gate_up = self.mlp.gate_up_proj if isinstance(self.mlp, Qwen3NextMLP) else None
+        mlp_input, hidden_states, residual = (
+            self.post_attention_layernorm.forward_fused(
+                hidden_states, residual, gate_up
+            )
         )
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.mlp(hidden_states if mlp_input is None else mlp_input)
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:

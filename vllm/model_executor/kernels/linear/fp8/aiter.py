@@ -17,6 +17,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
+    kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
 )
 from vllm.model_executor.utils import replace_parameter
@@ -526,6 +527,23 @@ class AiterFp8BlockLinearKernel(Fp8BlockLinearKernel):
             )
             layer.aiter_bpreshuffled = True
 
+    def input_quant_key(self) -> QuantKey | None:
+        """Dynamic group-128 OCP FP8 activations can be quantized outside the
+        kernel. The producer must write the scales row-major, `(M, K // 128)`
+        contiguous, as `self.quant_fp8` (AITER's per-1x128 quant) does: the CK
+        and Triton block-scale GEMMs read them that way. The B-preshuffle GEMM
+        reads column-major scales and keeps quantizing its own input, as does
+        FNUZ FP8 (gfx942), for which no producer is tested."""
+        key = self.config.activation_quant_key
+        if (
+            key == kFp8Dynamic128Sym
+            and not self.use_bpreshuffle
+            and not self.config.activation_scale_ue8m0
+            and not current_platform.is_fp8_fnuz()
+        ):
+            return key
+        return None
+
     @classmethod
     def is_supported(cls, compute_capability=None):
         if (
@@ -586,10 +604,13 @@ class AiterFp8BlockLinearKernel(Fp8BlockLinearKernel):
             gemm_a8w8_blockscale_op = (
                 rocm_aiter_ops.triton_gemm_a8w8_blockscale_preshuffle
             )
-        elif self.use_triton:
-            gemm_a8w8_blockscale_op = rocm_aiter_ops.triton_gemm_a8w8_blockscale
         else:
-            gemm_a8w8_blockscale_op = rocm_aiter_ops.gemm_a8w8_blockscale
+            # The CK GEMM reads As as row-major memory whatever its strides.
+            As = As.contiguous()
+            if self.use_triton:
+                gemm_a8w8_blockscale_op = rocm_aiter_ops.triton_gemm_a8w8_blockscale
+            else:
+                gemm_a8w8_blockscale_op = rocm_aiter_ops.gemm_a8w8_blockscale
 
         return gemm_a8w8_blockscale_op(
             A, B, As, Bs, list(self.weight_group_shape), output_dtype=out_dtype

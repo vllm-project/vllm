@@ -1682,19 +1682,52 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         output, _ = self.out_proj(core_attn_out.flatten(-2))
         return output
 
+    def _fused_norm_output_projection(
+        self,
+        core_attn_out: torch.Tensor,
+        z: torch.Tensor,
+    ) -> torch.Tensor:
+        """Part 3 through the model's `fused_gdn_gated_rms_norm` hook, which may
+        hand out_proj its input already quantized. `z` is
+        `[num_tokens, value_dim // tp_size]` and may be a strided view into the
+        in_proj_qkvz output."""
+        assert self._fused_gdn_gated_rms_norm is not None
+        out2d = core_attn_out.view(core_attn_out.size(0), -1)
+        out_proj_input = self._fused_gdn_gated_rms_norm(
+            x=out2d,
+            z=z,
+            weight=self.norm.weight,
+            out=out2d,
+            out_proj=self.out_proj,
+            eps=self.norm.eps,
+            num_v_heads=self.num_v_heads // self.tp_size,
+            head_v_dim=self.head_v_dim,
+            norm_before_gate=self.norm.norm_before_gate,
+            activation=self.norm.activation,
+        )
+        output, _ = self.out_proj(out_proj_input)
+        return output
+
     def forward_hip(
         self,
         hidden_states: torch.Tensor,
+        qkvz_input: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         """ROCm forward using AITER Triton fused projection+attention when
-        available, otherwise falling back to the generic CUDA path."""
+        available, otherwise falling back to the generic CUDA path.
+
+        `qkvz_input`, if given, is `hidden_states` pre-quantized for
+        in_proj_qkvz; in_proj_ba still reads `hidden_states`.
+        """
         if (
             GDN_AITER_TRITON_AVAILABLE
             and self.beta_scale == 1.0
             and not self.enable_fused_gdn_spec_decode
         ):
             num_tokens = hidden_states.size(0)
-            projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
+            projected_states_qkvz, _ = self.in_proj_qkvz(
+                hidden_states if qkvz_input is None else qkvz_input
+            )
             projected_states_ba, _ = self.in_proj_ba(hidden_states)
             projected_states_qkvz = projected_states_qkvz.view(num_tokens, -1)
             projected_states_ba = projected_states_ba.view(num_tokens, -1)
@@ -1733,12 +1766,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # Flat [q, k, v, z] layout: read z in place, so prefill does
                 # not copy it into z_out.
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
-                z = projected_states_qkvz[:, qkv_size:].view(
-                    num_tokens, -1, self.head_v_dim
-                )
+                z = projected_states_qkvz[:, qkv_size:]
+                if self._fused_gdn_gated_rms_norm is not None:
+                    return self._fused_norm_output_projection(core_attn_out, z)
+                z = z.view(num_tokens, -1, self.head_v_dim)
             return self._output_projection(core_attn_out, z)
         else:
-            return self.forward_cuda(hidden_states)
+            return self.forward_cuda(hidden_states, qkvz_input=qkvz_input)
 
     def forward_cuda(
         self,
@@ -1844,21 +1878,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self._fused_gdn_gated_rms_norm is not None
             and not self.gqa_interleaved_layout
         ):
-            out2d = core_attn_out.view(num_tokens, -1)
-            out_proj_input = self._fused_gdn_gated_rms_norm(
-                x=out2d,
-                z=z,
-                weight=self.norm.weight,
-                out=out2d,
-                out_proj=self.out_proj,
-                eps=self.norm.eps,
-                num_v_heads=self.num_v_heads // self.tp_size,
-                head_v_dim=self.head_v_dim,
-                norm_before_gate=self.norm.norm_before_gate,
-                activation=self.norm.activation,
-            )
-            output, _ = self.out_proj(out_proj_input)
-            return output
+            return self._fused_norm_output_projection(core_attn_out, z)
 
         # ============================================================
         # Part 3: Output Projection

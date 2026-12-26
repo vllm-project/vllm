@@ -8,6 +8,8 @@ tests assert the two agree within tolerance:
   * Gemma RMSNorm (plain + fused-add-residual)  -> fp32 PyTorch normalize
   * Fused-add Gemma RMSNorm + MXFP8 epilogue     -> norm, then mxfp8_e4m3_quantize
                                                    (bitwise)
+  * Fused-add Gemma RMSNorm + group-128 FP8      -> norm, then AITER group quant
+                                                   (bitwise)
   * SwiGLU-OAI (split layout)                    -> fp32 PyTorch elementwise
   * Fused MXFP8 activation quant (Triton)        -> _mxfp8_e4m3_quantize_torch
   * Native MXFP8 linear (dot_scaled)             -> dequant-to-bf16 @ matmul
@@ -28,6 +30,8 @@ CDNA4 gfx95x (`@requires_gfx950`) since gfx942 uses the BF16 emulation path.
 
 Run:  pytest tests/kernels/test_minimax_m3_amd_ops.py -v
 """
+
+import importlib.util
 
 import pytest
 import torch
@@ -54,6 +58,8 @@ from vllm.models.minimax_m3.amd.model import (  # noqa: E402
 )
 from vllm.models.minimax_m3.amd.ops import (  # noqa: E402
     gemma_fused_add_rmsnorm,
+    gemma_fused_add_rmsnorm_fp8_group_quant,
+    gemma_fused_add_rmsnorm_fp8_group_quant_and_bf16,
     gemma_fused_add_rmsnorm_mxfp8,
     gemma_fused_add_rmsnorm_mxfp8_and_bf16,
     gemma_rmsnorm,
@@ -233,6 +239,70 @@ def test_gemma_fused_add_rmsnorm_mxfp8_and_bf16_bitwise_eq_unfused(n, dtype):
     assert torch.equal(got_scale, ref_scale)
     assert torch.equal(got_res, ref_res)
     assert got_q.shape == (m, n)
+
+
+requires_aiter = pytest.mark.skipif(
+    importlib.util.find_spec("aiter") is None, reason="needs AITER"
+)
+
+
+def _aiter_group_fp8_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The quant of the unfused path: AITER's block-FP8 linear quantizes its
+    bf16 input with QuantFP8, i.e. this."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    return rocm_aiter_ops.group_fp8_quant(x, 128)
+
+
+# 5120: Qwen3.6-27B hidden size, not a power of two.
+@requires_gfx950
+@requires_aiter
+@pytest.mark.parametrize("n", [2048, 5120, 6144])
+@torch.inference_mode()
+def test_gemma_fused_add_rmsnorm_fp8_group_quant_bitwise_eq_unfused(n):
+    """The group-128 FP8 epilogue writes the same values, row-major scales and
+    residual as `gemma_fused_add_rmsnorm` followed by AITER's group quant."""
+    x, res, w = _mxfp8_edge_case_inputs(n, torch.bfloat16)
+    m = x.shape[0]
+    # A leading batch dim is flattened into the quantized rows.
+    x, res = x.unsqueeze(0), res.unsqueeze(0)
+
+    got_q, got_scale, got_res = gemma_fused_add_rmsnorm_fp8_group_quant(x, res, w, EPS)
+    normed, ref_res = gemma_fused_add_rmsnorm(x, res, w, EPS)
+    ref_q, ref_scale = _aiter_group_fp8_quant(normed.reshape(m, n))
+
+    assert got_q.shape == (m, n) and got_q.dtype == torch.float8_e4m3fn
+    assert got_scale.shape == (m, n // 128) and got_scale.dtype == torch.float32
+    assert got_scale.is_contiguous()
+    assert got_res.shape == x.shape
+    # All-zero groups reach the amax floor.
+    assert (ref_q.float().view(m, -1, 128) == 0).all(-1).any()
+    assert torch.equal(got_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(got_scale, ref_scale.view(m, n // 128))
+    assert torch.equal(got_res, ref_res)
+
+
+@requires_gfx950
+@requires_aiter
+@pytest.mark.parametrize("n", [2048, 5120])
+@torch.inference_mode()
+def test_gemma_fused_add_rmsnorm_fp8_group_quant_and_bf16_bitwise_eq_unfused(n):
+    """The variant that also stores the normed rows matches the unfused norm
+    (bf16 output) and norm + AITER's group quant (values, scales)."""
+    x, res, w = _mxfp8_edge_case_inputs(n, torch.bfloat16)
+    m = x.shape[0]
+
+    got_q, got_scale, got_normed, got_res = (
+        gemma_fused_add_rmsnorm_fp8_group_quant_and_bf16(x, res, w, EPS)
+    )
+    normed, ref_res = gemma_fused_add_rmsnorm(x, res, w, EPS)
+    ref_q, ref_scale = _aiter_group_fp8_quant(normed)
+
+    assert got_normed.shape == x.shape and got_normed.dtype == torch.bfloat16
+    assert torch.equal(got_normed, normed)
+    assert torch.equal(got_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(got_scale, ref_scale.view(m, n // 128))
+    assert torch.equal(got_res, ref_res)
 
 
 @pytest.mark.parametrize("return_normed", [True, False])
