@@ -858,6 +858,25 @@ def _apply_token_matches_with_placeholders(
     Mapping[str, list[PlaceholderFeaturesInfo]],
 ]:
     matched_updates, result = _plan_prompt_updates(token_ids, mm_prompt_updates)
+    new_token_ids, placeholders = _apply_matched_updates(
+        matched_updates,
+        mm_prompt_updates,
+        lambda new_ids, start, end: new_ids.extend(token_ids[start:end]),
+    )
+
+    return new_token_ids, result, placeholders
+
+
+def _apply_matched_updates(
+    matched_updates: Sequence[_MatchedUpdate],
+    mm_prompt_updates: "MultiModalPromptUpdates",
+    extend_kept: Callable[[list[int], int, int | None], None],
+) -> tuple[list[int], dict[str, list[PlaceholderFeaturesInfo]]]:
+    """Build the new prompt and locate the placeholders of each item in it.
+
+    `extend_kept` adds the tokens of a prompt span that no update replaces to the
+    new prompt, given the new prompt so far and the start and end of the span.
+    """
     placeholders: dict[str, list[PlaceholderFeaturesInfo]] = {
         modality: [] for modality in mm_prompt_updates
     }
@@ -875,7 +894,7 @@ def _apply_token_matches_with_placeholders(
         else:
             assert_never(update.mode)
 
-        new_token_ids.extend(token_ids[prev_end_idx:end_idx_to_insert])
+        extend_kept(new_token_ids, prev_end_idx, end_idx_to_insert)
         start_idx = len(new_token_ids)
 
         tokens = update.content.full
@@ -897,14 +916,14 @@ def _apply_token_matches_with_placeholders(
 
         prev_end_idx = match.end_idx
 
-    new_token_ids.extend(token_ids[prev_end_idx:])
+    extend_kept(new_token_ids, prev_end_idx, None)
 
     # Items with distinct targets (e.g. `<|image_2|>` before `<|image_1|>`)
     # can be matched out of order, but callers index placeholders by item
     for modality_placeholders in placeholders.values():
         modality_placeholders.sort(key=lambda p: p.item_idx)
 
-    return new_token_ids, result, placeholders
+    return new_token_ids, placeholders
 
 
 def _iter_placeholders(
@@ -2017,7 +2036,11 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         self,
         token_ids: list[int],
         mm_prompt_updates: MultiModalPromptUpdates,
-    ) -> tuple[list[int], MultiModalPromptUpdatesApplyResult]:
+    ) -> tuple[
+        list[int],
+        MultiModalPromptUpdatesApplyResult,
+        Mapping[str, list[PlaceholderFeaturesInfo]],
+    ]:
         """Apply multi-modal prompt updates in text space.
 
         A non-special-token target may be tokenized differently inside the
@@ -2223,32 +2246,18 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             mm_prompt_updates, iter_valid_matches
         )
 
-        new_token_ids = list[int]()
-
-        def keep(start_idx: int, end_idx: int | None) -> None:
+        def extend_kept(
+            new_token_ids: list[int], start_idx: int, end_idx: int | None
+        ) -> None:
             for seg_start, seg_end, seg_ids in iter_segments(start_idx, end_idx):
                 text = prompt_text[seg_start:seg_end]
                 new_token_ids.extend(seg_ids or encode(text, new_token_ids[-1:]))
 
-        prev_end_idx = 0
-        for matched_update in matched_updates:
-            update = matched_update.update
-            match = matched_update.match
+        new_token_ids, placeholders = _apply_matched_updates(
+            matched_updates, mm_prompt_updates, extend_kept
+        )
 
-            if update.mode == UpdateMode.INSERT:
-                end_idx_to_insert = match.end_idx
-            elif update.mode == UpdateMode.REPLACE:
-                end_idx_to_insert = match.start_idx
-            else:
-                assert_never(update.mode)
-
-            keep(prev_end_idx, end_idx_to_insert)
-            new_token_ids.extend(update.content.full)
-            prev_end_idx = match.end_idx
-
-        keep(prev_end_idx, None)
-
-        return new_token_ids, result
+        return new_token_ids, result, placeholders
 
     def _matched_updates_from_result(
         self,
@@ -2283,31 +2292,23 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             )
         )
 
-        if all(
+        if not all(
             all(update_idx is not None for update_idx in update_idxs)
             for update_idxs in match_result.values()
         ):
-            placeholders = {
-                modality: modality_placeholders
-                for modality, modality_placeholders in placeholders.items()
-                if modality_placeholders
-            }
-            return new_token_ids, placeholders
+            # A non-special-token target may be tokenized differently inside
+            # the prompt, so fall back to performing the updates on the
+            # decoded text, then encoding the result back.
+            new_token_ids, match_result, placeholders = (
+                self._apply_prompt_updates_via_text(token_ids, mm_prompt_updates)
+            )
+            self._matched_updates_from_result(mm_prompt_updates, match_result)
 
-        # A non-special-token target may be tokenized differently inside
-        # the prompt, so fall back to performing the updates on the
-        # decoded text, then encoding the result back.
-        new_token_ids, match_result = self._apply_prompt_updates_via_text(
-            token_ids,
-            mm_prompt_updates,
-        )
-
-        placeholders = self._find_mm_placeholders(
-            new_token_ids,
-            self._matched_updates_from_result(mm_prompt_updates, match_result),
-        )
-
-        return new_token_ids, placeholders
+        return new_token_ids, {
+            modality: modality_placeholders
+            for modality, modality_placeholders in placeholders.items()
+            if modality_placeholders
+        }
 
     def _validate_mm_kwargs(
         self,
