@@ -4084,6 +4084,16 @@ fn kv_event_sources_only_include_complete_publisher_bound_layouts() {
     first = ready_for_rank(4);
     first.kv_cache_lookup = None;
     unavailable(&first);
+
+    // Even the empty metadata marker may not fit alongside the original sources.
+    use prost::Message as _;
+    let limit = oversized.len();
+    first.kv_events_config.as_mut().unwrap().topic = oversized;
+    let mut original = kv_event_discovery(&[&first]);
+    original.cache_metadata = None;
+    let excess = original.encoded_len() - limit;
+    first.kv_events_config.as_mut().unwrap().topic.truncate(limit - excess);
+    assert_eq!(kv_event_discovery(&[&first]).encoded_len(), limit);
 }
 
 fn kv_event_ready(rank: u32) -> EngineCoreReadyResponse {

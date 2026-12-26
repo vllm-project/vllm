@@ -4,6 +4,7 @@
 from typing import Any
 
 from vllm import envs
+from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.sched.interface import SchedulerInterface
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
@@ -51,11 +52,7 @@ def get_kv_cache_lookup(
             return None
         cls = group.manager_cls
         if cls is MambaManager:
-            params = group.manager_config.params
-            if (
-                not isinstance(params, MambaManager.Params)
-                or not params.enable_prefix_caching
-            ):
+            if not is_mamba_prefix_caching_group(group):
                 return None
         elif cls not in (
             FullAttentionManager,

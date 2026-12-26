@@ -597,14 +597,19 @@ pub(super) fn kv_event_discovery(
     const MAX_SIZE: usize = 4 * 1024 * 1024;
     let mut response = pb::GetKvEventSourcesResponse {
         sources: ready.iter().copied().flat_map(kv_event_sources).collect(),
-        cache_metadata: Some(kv_cache_metadata(ready, true).unwrap_or_default()),
+        cache_metadata: None,
     };
     // Keep required prefill backoff when trimming optional connector data.
-    if response.encoded_len() > MAX_SIZE {
-        response.cache_metadata = Some(kv_cache_metadata(ready, false).unwrap_or_default());
-        if response.encoded_len() > MAX_SIZE {
-            response.cache_metadata = Some(pb::KvCacheMetadata::default());
+    for include_optional in [true, false] {
+        let metadata = kv_cache_metadata(ready, include_optional).unwrap_or_default();
+        response.cache_metadata = Some(metadata);
+        if response.encoded_len() <= MAX_SIZE {
+            return response;
         }
+    }
+    response.cache_metadata = Some(pb::KvCacheMetadata::default());
+    if response.encoded_len() > MAX_SIZE {
+        response.cache_metadata = None;
     }
     response
 }
