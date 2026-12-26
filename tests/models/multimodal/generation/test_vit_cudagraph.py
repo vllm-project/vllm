@@ -2616,3 +2616,214 @@ def test_llava_next_encoder_cudagraph(dist_init, tmp_path):
     with gpu_sync_allowed():
         model.multi_modal_projector.linear_1.to("cpu")
     assert model.get_encoder_cudagraph_config().modalities == []
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+def test_cohere2_vision_encoder_cudagraph(dist_init, tmp_path):
+    """Verify Cohere2VisionForConditionalGeneration encoder graph capture,
+    variable-patch reordering/scatter-back, buffer isolation, eager fallback,
+    and safety guards."""
+    import json
+
+    import torch
+
+    from vllm.config import CompilationConfig, ModelConfig, VllmConfig
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.model_executor.models.cohere2_vision import (
+        Cohere2VisionForConditionalGeneration,
+    )
+    from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
+    from vllm.model_executor.models.utils import StageMissingLayer
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    cfg_dir = tmp_path / "cohere2_vision_tiny"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "cohere2_vision",
+                "architectures": ["Cohere2VisionForConditionalGeneration"],
+                "downsample_factor": 2,
+                "alignment_intermediate_size": 512,
+                "image_token_id": 255036,
+                "text_config": {
+                    "model_type": "cohere2",
+                    "vocab_size": 256000,
+                    "hidden_size": 256,
+                    "intermediate_size": 512,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 4,
+                    "max_position_embeddings": 2048,
+                },
+                "vision_config": {
+                    "model_type": "siglip_vision_model",
+                    "hidden_size": 256,
+                    "intermediate_size": 512,
+                    "num_attention_heads": 4,
+                    "num_hidden_layers": 2,
+                    "image_size": 64,
+                    "patch_size": 16,
+                    "num_channels": 3,
+                },
+            }
+        )
+    )
+
+    device = torch.device(current_platform.device_type, 0)
+    dtype = torch.bfloat16
+
+    # patches_per_side = 64 // 16 = 4; downsample_factor = 2 -> 4 tokens/patch.
+    # budget = 36 covers up to 9 patches across up to 3 images.
+    vllm_cfg = VllmConfig(
+        model_config=ModelConfig(
+            str(cfg_dir),
+            dtype="bfloat16",
+            max_model_len=2048,
+            skip_tokenizer_init=True,
+        ),
+        compilation_config=CompilationConfig(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=[36],
+            encoder_cudagraph_max_vision_items_per_batch=3,
+        ),
+    )
+    with set_default_torch_dtype(dtype):
+        model = initialize_model(vllm_cfg)
+        assert isinstance(model, Cohere2VisionForConditionalGeneration)
+        assert supports_encoder_cudagraph(model)
+        model = model.to(device).eval()
+
+    torch.manual_seed(0)
+    for name, param in model.named_parameters():
+        if "norm" in name and param.ndim == 1:
+            param.data.zero_() if "bias" in name else param.data.fill_(1.0)
+        else:
+            param.data.normal_(std=0.05)
+
+    cg_cfg = model.get_encoder_cudagraph_config()
+    assert cg_cfg.modalities == ["image"]
+    assert cg_cfg.buffer_keys == ["pixel_values"]
+    assert cg_cfg.out_hidden_size == 256
+    assert cg_cfg.paths["default"].min_token_budget == 4
+    assert cg_cfg.eager_fallback_fast_path is True
+    assert model.get_max_frames_per_video() == 0
+    min_b, max_b = model.get_encoder_cudagraph_budget_range(vllm_cfg)
+    assert min_b == 4
+    assert max_b >= min_b
+
+    mgr = EncoderCudaGraphManager(
+        vllm_config=vllm_cfg, device=device, dtype=dtype, model=model
+    )
+    assert mgr.path_token_budgets["default"] == [4 * i for i in range(1, 10)]
+
+    with graph_capture(device=device):
+        mgr.capture(graph_pool=current_platform.graph_pool_handle())
+        torch.accelerator.synchronize()
+
+    def make_patches(num_patches: int, seed: int) -> torch.Tensor:
+        gen = torch.Generator(device=device).manual_seed(seed)
+        return torch.randn(
+            (num_patches, 3, 64, 64), generator=gen, device=device, dtype=dtype
+        )
+
+    with torch.inference_mode():
+        # Variable-patch multi-image batch ordered smallest-first [1, 3, 5] = 9
+        # patches (36 tokens) to exercise largest-first sorting & scatter-back.
+        var_batch = {
+            "pixel_values": make_patches(9, seed=11),
+            "num_patches": torch.tensor([1, 3, 5], dtype=torch.int64),
+        }
+        specs = model.get_encoder_cudagraph_item_specs(var_batch)
+        assert [(s.input_size, s.output_tokens) for s in specs] == [
+            (1, 4),
+            (3, 12),
+            (5, 20),
+        ]
+
+        # Exercise select_encoder_cudagraph_items: empty, identity, and subset.
+        empty_sel = model.select_encoder_cudagraph_items(var_batch, [])
+        assert empty_sel["pixel_values"].shape[0] == 0
+        assert empty_sel["num_patches"].numel() == 0
+        assert (
+            model.select_encoder_cudagraph_items(var_batch, [0, 1, 2])["pixel_values"]
+            is var_batch["pixel_values"]
+        )
+        subset = model.select_encoder_cudagraph_items(var_batch, [2, 0])
+        assert subset["num_patches"].tolist() == [5, 1]
+        torch.testing.assert_close(
+            subset["pixel_values"][:5], var_batch["pixel_values"][4:9]
+        )
+        torch.testing.assert_close(
+            subset["pixel_values"][5:6], var_batch["pixel_values"][0:1]
+        )
+
+        eager_var = model.embed_multimodal(**var_batch)
+        before = mgr.get_cumulative_stats()
+        cg_var = mgr.execute(var_batch)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 3
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        for spec, actual, ref in zip(specs, cg_var, eager_var):
+            assert actual.shape == (spec.output_tokens, 256)
+            torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
+        saved_var = [t.clone() for t in cg_var]
+
+        # Second batch (2 images: [2, 4] = 6 patches -> budget 24).
+        batch_2 = {
+            "pixel_values": make_patches(6, seed=29),
+            "num_patches": torch.tensor([2, 4], dtype=torch.int64),
+        }
+        eager_2 = model.embed_multimodal(**batch_2)
+        before = mgr.get_cumulative_stats()
+        cg_2 = mgr.execute(batch_2)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 2
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        for actual, ref in zip(cg_2, eager_2):
+            torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
+
+        # Replay of batch_2 must not mutate previously returned var_batch outputs.
+        for prev, snap in zip(cg_var, saved_var):
+            torch.testing.assert_close(prev, snap, rtol=0.0, atol=0.0)
+
+        # Budget-overflow eager fallback (2 images: [5, 5] = 10 patches > 9).
+        overflow_batch = {
+            "pixel_values": make_patches(10, seed=43),
+            "num_patches": torch.tensor([5, 5], dtype=torch.int64),
+        }
+        eager_overflow = model.embed_multimodal(**overflow_batch)
+        before = mgr.get_cumulative_stats()
+        fallback_out = mgr.execute(overflow_batch)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 0
+        assert after["graph_misses"] - before["graph_misses"] == 2
+        for actual, ref in zip(fallback_out, eager_overflow):
+            torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
+
+    # Dynamic FP8 encoder attention must disable CUDA graph capture.
+    attn_layer = model.vision_tower.vision_model.encoder.layers[0].self_attn.attn
+    attn_layer._fp8_dynamic_scale = True
+    try:
+        assert model.get_encoder_cudagraph_config().modalities == []
+    finally:
+        attn_layer._fp8_dynamic_scale = False
+    assert model.get_encoder_cudagraph_config().modalities == ["image"]
+
+    # Missing vision/projector pipeline stage must disable CUDA graph capture.
+    orig_proj = model.multi_modal_projector
+    model.multi_modal_projector = StageMissingLayer("vision")  # type: ignore[assignment]
+    try:
+        assert model.get_encoder_cudagraph_config().modalities == []
+    finally:
+        model.multi_modal_projector = orig_proj
+
+    # CPU-offloaded encoder/projector weights must disable CUDA graph capture.
+    with gpu_sync_allowed():
+        model.multi_modal_projector.linear_1.to("cpu")
+    assert model.get_encoder_cudagraph_config().modalities == []
