@@ -139,15 +139,42 @@ def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b, n, k):
     assert torch.equal(single_output[0], batch_output[0])
 
 
-def test_hopper_generic_matmul_config_fallback(monkeypatch):
-    """Untuned Hopper bf16 shapes use generic M buckets; tuned shapes win."""
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        current_platform, "get_device_capability", lambda: DeviceCapability(9, 0)
-    )
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(120),
+    reason="SM120 BF16 fallback tiles",
+)
+def test_sm120_bf16_fallback_batch_invariance():
+    """Each row of an untuned Qwen projection must match across M buckets."""
+    torch.manual_seed(42)
+    a = torch.randn((65, 2560), dtype=torch.bfloat16, device=DEVICE_TYPE)
+    b = torch.randn((18432, 2560), dtype=torch.bfloat16, device=DEVICE_TYPE).t()
+    solo = torch.cat([matmul_persistent(row[None], b) for row in a])
+    for m in (16, 17, 32, 33, 64, 65):
+        actual = matmul_persistent(a[:m], b)
+        assert torch.equal(actual.view(torch.int16), solo[:m].view(torch.int16)), m
+
+
+@pytest.fixture
+def mock_cuda_capability(monkeypatch):
+    """Simulate CUDA capabilities and restore the per-device cache after the test."""
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", None)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+
+    def set_capability(major, minor):
+        monkeypatch.setattr(
+            current_platform,
+            "get_device_capability",
+            lambda: DeviceCapability(major, minor),
+        )
+
+    return set_capability
+
+
+def test_hopper_generic_matmul_config_fallback(mock_cuda_capability):
+    """Untuned Hopper bf16 shapes use generic M buckets; tuned shapes win."""
+    mock_cuda_capability(9, 0)
 
     default = {
         "BLOCK_SIZE_M": 128,
@@ -183,14 +210,38 @@ def test_hopper_generic_matmul_config_fallback(monkeypatch):
     )
 
 
-def test_hopper_generic_matmul_config_is_bf16_only_and_hopper_only(monkeypatch):
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        current_platform, "get_device_capability", lambda: DeviceCapability(8, 9)
+def test_sm120_generic_matmul_config_fallback(mock_cuda_capability):
+    mock_cuda_capability(12, 0)
+    default = {"BLOCK_SIZE_M": 128}
+    for m, block_m in (
+        (1, 16),
+        (16, 16),
+        (17, 32),
+        (32, 32),
+        (33, 64),
+        (64, 64),
+        (65, 128),
+        (2049, 128),
+    ):
+        result = bi_configs._get_matmul_config(m, 12345, 6789, torch.bfloat16, default)
+        assert result == {
+            "BLOCK_SIZE_M": block_m,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 3,
+        }
+
+    tuned = bi_configs._get_matmul_config(1, 12288, 2048, torch.bfloat16, default)
+    assert tuned["num_stages"] == 5
+    assert (
+        bi_configs._get_matmul_config(1, 12345, 6789, torch.float16, default) is default
     )
-    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
-    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
-    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", None)
+
+
+def test_generic_matmul_config_skips_ada(mock_cuda_capability):
+    mock_cuda_capability(8, 9)
     default = {"BLOCK_SIZE_M": 128}
 
     assert (
