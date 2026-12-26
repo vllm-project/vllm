@@ -374,6 +374,8 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
             allowed_media_domains=self._tracker.allowed_media_domains,
             decoded_budget=self._tracker.decoded_budget,
             download_budget=self._tracker.download_budget,
+            # The renderer only decodes the cache misses of the `image` modality.
+            defer_image_decode=not self._tracker.use_unified_vision_chunk_modality,
         )
 
     @property
