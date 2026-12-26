@@ -309,7 +309,9 @@ class OnlineDerenderer:
         return_tokens_as_token_ids = self._return_tokens_as_token_ids(chat_request)
 
         for choice in generate_response.choices:
-            if not choice.token_ids:
+            if choice.token_ids is None or (
+                not choice.token_ids and choice.finish_reason != "abort"
+            ):
                 raise ValueError(f"choice {choice.index} has empty or null token_ids")
 
             resolved_logprobs = (
@@ -338,7 +340,7 @@ class OnlineDerenderer:
                 spaces_between_special_tokens=spaces_between,
             )
 
-            if has_parser:
+            if has_parser and choice.token_ids:
                 assert chat_request is not None
                 message, choice_reasoning_tokens = self._parse_and_assemble(
                     decoded_text,
@@ -1101,7 +1103,9 @@ class OnlineDerenderer:
             )
             prompt_logprobs = _resolve_prompt_logprobs(gen.prompt_logprobs, tokenizer)
             for choice in gen.choices:
-                if not choice.token_ids:
+                if choice.token_ids is None or (
+                    not choice.token_ids and choice.finish_reason != "abort"
+                ):
                     raise ValueError(
                         f"choice {choice.index} in response {gen.request_id} "
                         "has empty or null token_ids"
