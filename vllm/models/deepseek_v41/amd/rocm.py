@@ -870,11 +870,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     def process_weights_after_loading(self) -> None:
         rocm_pack_small_m_wo_a(self.wo_a, self.n_local_groups)
         packed, scratch, op = None, None, _mla_query_small_m_op()
-        # An indexer or a compressor also reads what this kernel keeps to itself.
-        extra = self.indexer, self.compressor, self.akr
         # The kernel reads wq_b's copy too.
         usable = vars(self.wq_b).get("_small_m_weight") is not None and not (
-            any(extra) or self.use_pcp or self.kv_mxfp8
+            self.akr or self.use_pcp or self.kv_mxfp8
         )
         if op and usable:
             weight, heads = self.fused_wqa_wkv.weight.data, self.n_local_heads
@@ -1009,8 +1007,11 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             aux_streams = self.aux_stream_list
             self.aux_stream_list = None
             try:
-                q = self._small_m_query(positions, hidden_states)
-                if q is not None:
+                one = None
+                if self.indexer is None and self.compressor is None:
+                    one = self._small_m_query(positions, hidden_states)
+                if one is not None:
+                    q = one[0]
                     attn_out = self._alloc_attn_out(q.shape[0], hidden_states)
                     self._sparse_indexer_and_attn(
                         hidden_states, None, None, None, q, q, positions, attn_out
@@ -1043,8 +1044,10 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
     def _small_m_query(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
-    ) -> torch.Tensor | None:
-        """Insert this step's KV and return `q` in one AITER launch, None without."""
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """Insert this step's KV and return `q` in one AITER launch, None without.
+
+        An indexer also gets the normalized low-rank q that its own wq_b reads."""
         packed_wqa_wkv, rows = self._small_m_wqa_wkv, hidden_states.shape[0]
         if packed_wqa_wkv is None or not 0 < rows <= 16:
             return None
@@ -1066,7 +1069,10 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         swa_metadata = cast(
             DeepseekSparseSWAMetadata, attn_metadata[self.swa_cache_layer.prefix]
         )
-        return op.mla_query_bf16_small_m(
+        qr = None
+        if self.indexer is not None:
+            qr = hidden_states.new_empty(rows, self.q_lora_rank)
+        q = op.mla_query_bf16_small_m(
             hidden_states.contiguous(),
             packed_wqa_wkv,
             packed_wq_b,
@@ -1079,7 +1085,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             cache.view(cache.shape[0], -1),
             swa_metadata.block_size,
             self._small_m_scratch,
+            qr,
         )
+        return q, qr
 
     def _forward_csa2_full(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
@@ -1107,6 +1115,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         assert aux_streams is not None and len(aux_streams) >= 2
 
         def default_chain():
+            one = self._small_m_query(positions, hidden_states)
+            if one is not None:
+                return one[0], one[1], None, one[0]
             qr_kv = self._fused_wqa_wkv_gemm(hidden_states)
             qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
             q = self._wq_b_proj(qr, qr_scale).view(
@@ -1189,6 +1200,18 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         indexer = self.indexer
         assert indexer is not None
         attn_metadata = get_forward_context().attn_metadata
+        one = self._small_m_query(positions, hidden_states)
+        if one is not None:
+            q, qr = one
+            index = indexer.forward_q(
+                qr,
+                None,
+                None,
+                positions,
+                self.indexer_rotary_emb,
+                hidden_states,
+            )
+            return q, q, *index
         if indexer.projects_weights(hidden_states):
             qr_kv, indexer_weights = self._fused_wqa_wkv_gemm(hidden_states), None
         else:

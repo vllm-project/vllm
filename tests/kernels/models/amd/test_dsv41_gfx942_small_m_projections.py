@@ -266,6 +266,7 @@ def query_layer(aiter_gemm, monkeypatch):
         rotary_emb=SimpleNamespace(cos_sin_cache=cos_sin),
         swa_cache_layer=SimpleNamespace(kv_cache=cache, prefix="swa"),
         eps=EPS,
+        q_lora_rank=1280,
         n_local_heads=64,
         **dict.fromkeys(("indexer", "compressor", "akr", "_small_m_scratch")),
         **dict.fromkeys(("use_pcp", "kv_mxfp8"), False),
@@ -274,7 +275,7 @@ def query_layer(aiter_gemm, monkeypatch):
     def launches(positions, x):
         qr, kv = project(x).split([1280, 512], dim=-1)
         qr, kv = fused_q_kv_rmsnorm(qr, kv, q_norm, kv_norm, EPS)
-        return torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+        q = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
             wq_b_linear(qr).view(-1, 64, 512),
             kv,
             cache.view(NUM_BLOCKS, -1),
@@ -289,6 +290,7 @@ def query_layer(aiter_gemm, monkeypatch):
             True,
             False,
         )
+        return q, qr
 
     cls = rocm.DeepseekV41ROCMAiterMLAAttention
     layer.process_weights = lambda: cls.process_weights_after_loading(layer)
@@ -303,8 +305,11 @@ def _query_inputs(rows: int):
     return torch.randint(0, 4096, (rows,), device="cuda"), x
 
 
+@pytest.mark.parametrize("indexer", [None, object()], ids=["plain", "indexer"])
 @torch.inference_mode()
-def test_one_launch_query_matches_the_four_launches(aiter_gemm, query_layer):
+def test_one_launch_query_matches_the_four_launches(aiter_gemm, query_layer, indexer):
+    query_layer.indexer = indexer
+    query_layer.process_weights()
     slots = query_layer.metadata.slot_mapping
     for rows in (1, 3, 8, 9, 16):
         inputs = _query_inputs(rows)
@@ -313,10 +318,12 @@ def test_one_launch_query_matches_the_four_launches(aiter_gemm, query_layer):
         for run in (query_layer.launches, query_layer.one_launch):
             aiter_gemm.mla_query_bf16_small_m.reset_mock()
             query_layer.pages.fill_(0xA5)
-            results.append((run(*inputs), query_layer.pages.clone()))
+            results.append((*run(*inputs), query_layer.pages.clone()))
         aiter_gemm.mla_query_bf16_small_m.assert_called_once()
-        assert all(torch.equal(a, b) for a, b in zip(*results))
-        assert (results[0][1] != 0xA5).any()
+        (q, qr, pages), (new_q, new_qr, new_pages) = results
+        assert torch.equal(q, new_q) and torch.equal(pages, new_pages)
+        assert new_qr is None if indexer is None else torch.equal(qr, new_qr)
+        assert (pages != 0xA5).any()
 
 
 @torch.inference_mode()
@@ -325,7 +332,7 @@ def test_one_launch_query_in_a_graph_and_out_of_range(aiter_gemm, query_layer):
     query_layer.metadata.slot_mapping = query_layer.metadata.slot_mapping[:4]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        q = query_layer.one_launch(positions, x)
+        q, _ = query_layer.one_launch(positions, x)
     for new, old in zip(_query_inputs(4), (positions, x)):
         old.copy_(new)
     query_layer.fused_wqa_wkv.load(1)
@@ -334,7 +341,7 @@ def test_one_launch_query_in_a_graph_and_out_of_range(aiter_gemm, query_layer):
     graph.replay()
     pages = query_layer.pages.clone()
     query_layer.pages.zero_()
-    assert torch.equal(q, query_layer.launches(positions, x))
+    assert torch.equal(q, query_layer.launches(positions, x)[0])
     assert torch.equal(pages, query_layer.pages)
     assert query_layer.one_launch(*_query_inputs(17)) is None
 
@@ -344,7 +351,7 @@ def test_no_copy_for_layers_that_cannot_use_it(aiter_gemm, query_layer, monkeypa
     for owner, name, value in (
         (type(current_platform), "get_device_name", mi325x),
         (query_layer, "n_local_heads", 8),
-        (query_layer, "indexer", object()),
+        (query_layer, "akr", object()),
         (query_layer.wq_b, "_small_m_weight", None),
         (envs, "VLLM_BATCH_INVARIANT", True),
     ):
