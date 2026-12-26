@@ -556,6 +556,7 @@ def extend_kv_cache(
         shrink=True,
     )
     runner.kv_cache_config.num_blocks = kv_cache.num_committed_blocks
+    runner.kv_block_copy_plan = None
     logger.info(
         "Extended KV cache to %d blocks (%.2f GiB).",
         kv_cache.num_committed_blocks,

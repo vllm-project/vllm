@@ -214,9 +214,9 @@ from vllm.v1.worker.gpu.ubatch_utils import (
 )
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
+    KVBlockCopyPlan,
     KVBlockZeroer,
     clear_layer_kv_caches,
-    copy_kv_cache_blocks_inplace,
     get_uniform_decode_token_count,
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
@@ -253,6 +253,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Lazily initialized in _init_kv_zero_meta() when the KV cache needs
         # zeroing (e.g. hybrid models with fp8 KV cache).
         self.kv_block_zeroer: KVBlockZeroer | None = None
+        # Avoid allocating copy metadata unless a partial prefix hit needs it.
+        self.kv_block_copy_plan: KVBlockCopyPlan | None = None
 
         self.vocab_size = self.model_config.get_vocab_size()
         masked = self.model_config.masked_token_ids
@@ -937,6 +939,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
+        self.kv_block_copy_plan = None
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
 
         if is_profiling:
@@ -1488,12 +1491,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
-        if scheduler_output.kv_cache_block_copies:
-            copy_kv_cache_blocks_inplace(
-                self.kv_caches,
-                self.kv_cache_config.num_blocks,
-                scheduler_output.kv_cache_block_copies,
-            )
+        if copies := scheduler_output.kv_cache_block_copies:
+            if self.kv_block_copy_plan is None:
+                self.kv_block_copy_plan = KVBlockCopyPlan(
+                    self.kv_caches, self.kv_cache_config.num_blocks
+                )
+            self.kv_block_copy_plan.copy(copies)
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
@@ -2729,6 +2732,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.cudagraph_manager = None
         self.fast_prefill = None
         self.pooling_runner = None
+        self.kv_block_copy_plan = None
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()
         if hasattr(self, "kv_caches_by_layer"):

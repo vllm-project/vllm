@@ -975,8 +975,9 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
     from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews
     from vllm.v1.worker import extensible_kv_cache
     from vllm.v1.worker.gpu import attn_utils
+    from vllm.v1.worker.utils import KVBlockCopyPlan
 
-    host, old_device, new_device = (torch.tensor([float(i)]) for i in range(3))
+    host, old_device, new_device = torch.zeros(4), torch.ones(4), torch.full((8,), 2.0)
     monkeypatch.setattr(
         attn_utils,
         "get_shared_kv_cache_layers",
@@ -1002,6 +1003,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
 
     names = ("host", "host_reader", "device", "device_reader")
     runner = SimpleNamespace(
+        kv_block_copy_plan=KVBlockCopyPlan([old_device], num_blocks=4),
         extensible_kv_cache=SimpleNamespace(
             committed_kv_cache_tensors=lambda config, layout, num_blocks: [],
             num_committed_blocks=8,
@@ -1056,6 +1058,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
     # The host-resident layer itself is not rebound.
     assert bound == {name: expected[name] for name in names if name != "host"}
     assert runner.kv_caches_by_layer == expected
+    assert runner.kv_block_copy_plan is None
 
 
 GiB = GiB_bytes
@@ -1216,18 +1219,24 @@ def test_discarding_the_kv_cache_releases_an_extensible_one(
     monkeypatch: pytest.MonkeyPatch,
 ):
     from vllm.v1.worker.gpu_worker import Worker
+    from vllm.v1.worker.utils import KVBlockCopyPlan
 
     log: list[str] = []
     monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: False)
     kv_cache = SimpleNamespace(release_physical=lambda: log.append("release"))
+    plan = KVBlockCopyPlan([torch.empty(2, 8)], num_blocks=2)
     worker = SimpleNamespace(
-        model_runner=SimpleNamespace(extensible_kv_cache=kv_cache),
+        model_runner=SimpleNamespace(
+            extensible_kv_cache=kv_cache, kv_block_copy_plan=plan
+        ),
         sleep_mode_backend=SimpleNamespace(discard=lambda tags: log.append("pool")),
     )
-    Worker.discard(worker, ("kv_cache",))
-    assert log == ["release", "pool"]
     Worker.discard(worker, ("weights",))
-    assert log == ["release", "pool", "pool"]
+    assert log == ["pool"]
+    assert worker.model_runner.kv_block_copy_plan is plan
+    Worker.discard(worker, ("kv_cache",))
+    assert log == ["pool", "release", "pool"]
+    assert worker.model_runner.kv_block_copy_plan is None
 
 
 def test_shutdown_frees_a_model_whose_loader_references_it():
