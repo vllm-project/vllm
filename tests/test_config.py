@@ -934,28 +934,6 @@ def test_pd_dcp_interleave_size_respects_explicit_settings(
         config.validate_block_size()
 
 
-def test_kv_offloading_does_not_adjust_dcp_interleave_size():
-    config = VllmConfig(
-        cache_config=CacheConfig(block_size=16),
-        device_config=DeviceConfig(device="cpu"),
-        parallel_config=ParallelConfig(
-            tensor_parallel_size=2,
-            decode_context_parallel_size=2,
-            cp_kv_cache_interleave_size=1,
-            distributed_executor_backend="mp",
-        ),
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="OffloadingConnector",
-            kv_role="kv_both",
-        ),
-    )
-
-    kv_cache_groups = [SimpleNamespace(block_size=16)]
-    config.adjust_dcp_kv_cache_interleave_size(kv_cache_groups)
-
-    assert config.parallel_config.cp_kv_cache_interleave_size == 1
-
-
 @pytest.mark.parametrize(
     ("explicit_interleave", "with_mtp", "expected"),
     [
@@ -995,6 +973,92 @@ def test_moriio_dcp_interleave_size_defaults_to_block_size(
     VllmConfig.adjust_dcp_kv_cache_interleave_size(config, kv_cache_groups)
 
     assert config.parallel_config.cp_kv_cache_interleave_size == expected
+
+
+@pytest.mark.parametrize(
+    ("connectors", "dcp_size", "explicit_interleave", "with_spec", "expected"),
+    [
+        (None, 2, None, False, 1),
+        ("MooncakeStoreConnector", 2, None, False, 16),
+        ("MooncakeStoreConnector", 1, None, False, 1),
+        ("MooncakeStoreConnector", 2, 1, False, 1),
+        ("MooncakeStoreConnector", 2, 8, False, 8),
+        ("MooncakeStoreConnector", 2, "deprecated-8", False, 8),
+        ("MooncakeStoreConnector", 2, 3, False, 3),
+        ("MooncakeConnector", 2, None, False, 16),
+        ("MooncakePullConnector", 2, None, False, 16),
+        ("OffloadingConnector", 2, None, False, 16),
+        (("MooncakeConnector", "MooncakeStoreConnector"), 2, None, False, 16),
+        (("MooncakeStoreConnector", "OffloadingConnector"), 2, None, False, 16),
+        (("MoRIIOConnector", "MooncakeStoreConnector"), 2, None, False, 16),
+        (("MoRIIOConnector", "MooncakeStoreConnector"), 2, None, True, 1),
+    ],
+)
+def test_kv_transfer_dcp_interleave_size_auto_resolution(
+    connectors, dcp_size, explicit_interleave, with_spec, expected
+):
+    deprecated = explicit_interleave == "deprecated-8"
+    if deprecated:
+        explicit_interleave = None
+    is_multi = isinstance(connectors, tuple)
+    kv_transfer_config = (
+        None
+        if connectors is None
+        else KVTransferConfig(
+            kv_connector="MultiConnector" if is_multi else connectors,
+            kv_role="kv_both",
+            kv_connector_extra_config=(
+                {
+                    "connectors": [
+                        {"kv_connector": c, "kv_role": "kv_both"} for c in connectors
+                    ]
+                }
+                if is_multi
+                else {}
+            ),
+        )
+    )
+    has_moriio = is_multi and "MoRIIOConnector" in connectors
+    config = VllmConfig(
+        cache_config=CacheConfig(block_size=16),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=explicit_interleave or 1,
+            _allow_auto_resolve_cp_interleave_size=explicit_interleave is None,
+            dcp_kv_cache_interleave_size=8 if deprecated else 1,
+            distributed_executor_backend="mp",
+        ),
+        speculative_config=SpeculativeConfig(method="suffix") if with_spec else None,
+        kv_transfer_config=None if has_moriio else kv_transfer_config,
+    )
+    if has_moriio:
+        config.kv_transfer_config = kv_transfer_config
+    kv_cache_groups = [
+        KVCacheGroup(
+            kv_cache_specs={
+                "layer.0": AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=128,
+                    dtype=torch.float16,
+                )
+            },
+            manager_config=FullAttentionManager.config(),
+            block_size=16,
+            dcp_sharded=True,
+        )
+    ]
+
+    config.adjust_dcp_kv_cache_interleave_size(kv_cache_groups)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == expected
+    if explicit_interleave == 3:
+        with pytest.raises(AssertionError, match="divisible by"):
+            config.validate_block_size()
+    else:
+        config.validate_block_size()
 
 
 def test_empty_kv_cache_groups_preserve_dcp_interleave_size():

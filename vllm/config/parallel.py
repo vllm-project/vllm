@@ -653,12 +653,12 @@ class ParallelConfig:
     Block_size should be divisible by cp_kv_cache_interleave_size.
 
     When --cp-kv-cache-interleave-size is omitted (None), the interleave size
-    is resolved automatically based on NIXL or MoRIIO transfer requirements.
-    Explicit settings take priority.
+    is resolved automatically to the KV block size when KV transfer is enabled
+    with DCP. Explicit settings take priority.
     """
 
     _allow_auto_resolve_cp_interleave_size: bool = True
-    """Whether NIXL or MoRIIO may select the interleave size automatically."""
+    """Whether KV transfer may select the interleave size automatically."""
 
     data_parallel_index: int = Field(init=False)
     """Equal to the data parallel rank but not used for torch process groups

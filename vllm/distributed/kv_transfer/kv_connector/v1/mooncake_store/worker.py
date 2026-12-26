@@ -2137,10 +2137,18 @@ class MooncakeStoreWorker:
         self, metadata: KeyMetadata, group_id: int, group: KVCacheGroup
     ) -> KeyMetadata:
         if not self._shares_mla_keys(group):
+            store_namespace = metadata.store_namespace
+            if (
+                self.dcp_size > 1
+                and group.dcp_sharded
+                and self.cp_kv_cache_interleave_size != 1
+            ):
+                store_namespace += f"@dcp_interleave:{self.cp_kv_cache_interleave_size}"
             return dataclasses.replace(
                 metadata,
                 group_id=group_id,
                 tp_rank=self.tp_rank // self._group_tp_replication_factors[group_id],
+                store_namespace=store_namespace,
             )
         layer_specs = cast(tuple[AttentionSpec, ...], _group_layer_specs(group))
         schema = hash_factors(

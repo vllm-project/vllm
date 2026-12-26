@@ -4041,8 +4041,8 @@ class VllmConfig:
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
-        """Resolve the NIXL and MoRIIO P/D DCP interleave from the global KV
-        cache groups.
+        """Resolve the KV transfer DCP interleave from the global KV cache
+        groups.
 
         Called once by the engine core before profiling; workers only assign the
         result via `set_kv_cache_layout`.
@@ -4072,19 +4072,17 @@ class VllmConfig:
         if self.kv_transfer_config.has_connector("MoRIIOConnector"):
             # MoRIIO copies each group of interleaved tokens separately. ROCm's
             # MLA backend needs interleave 1 for speculative decoding with DCP.
-            if (
-                self.speculative_config is not None
-                or self.parallel_config.dcp_kv_cache_interleave_size > 1
-            ):
+            if self.speculative_config is not None:
                 return
             # Recurrent-state groups are not split by DCP and can have block
             # sizes that do not divide the attention block size.
             kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
             if not kv_cache_groups:
                 return
-        elif not self.kv_transfer_config.has_connector("NixlPullConnector"):
-            return
-        if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
+        if (
+            not self.parallel_config._allow_auto_resolve_cp_interleave_size
+            or self.parallel_config.dcp_kv_cache_interleave_size > 1
+        ):
             return
 
         # Get the kernel block_size, but don't use resolve_kv_cache_block_size to avoid
@@ -4111,7 +4109,7 @@ class VllmConfig:
         """
         block_size = self.cache_config.block_size
 
-        # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
+        # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved
         # interleave is already the local block size here.
         if self.parallel_config.decode_context_parallel_size > 1:
             assert (
