@@ -134,6 +134,36 @@ def _constrain_cdna_tiles(num_rows: int, num_experts: int) -> None:
         update_opt_flags_constraints({"block_m": _cdna4_block_m(num_rows, num_experts)})
 
 
+# triton_kernels switches gfx12x from 16-row to 64-row tiles above 512 rows, whatever
+# the number of experts. While experts still get few rows each, most of a 64-row tile
+# is padding, so keep a smaller block_m until they can fill it.
+_GFX12X_DEFAULT_SMALL_TILE_MAX_ROWS = 512
+# Below 32, since routing is uneven and some experts already need a second tile.
+_GFX12X_MAX_ROWS_PER_EXPERT = 28
+_GFX12X_DEFAULT_TILES = dict.fromkeys(("block_m", "block_n", "block_k", "num_warps"))
+
+
+def _gfx12x_tiles(num_rows: int, num_experts: int) -> dict[str, int | None]:
+    """Matmul tiles for gfx12x; None values keep the triton_kernels default."""
+    per_expert = num_rows // max(1, num_experts)
+    if (
+        num_rows <= _GFX12X_DEFAULT_SMALL_TILE_MAX_ROWS
+        or per_expert >= _GFX12X_MAX_ROWS_PER_EXPERT
+    ):
+        return _GFX12X_DEFAULT_TILES
+    block_m = 16 if per_expert < 16 else 32
+    return {"block_m": block_m, "block_n": 64, "block_k": 256, "num_warps": 4}
+
+
+def _constrain_gfx12x_tiles(num_rows: int, num_experts: int) -> None:
+    """Pin the matmul tiles for the following calls on gfx12x (triton_kernels 3.8)."""
+    from vllm.platforms.rocm import on_gfx12x
+
+    if on_gfx12x():
+        # Constraints persist across calls, so the default has to be restored too.
+        update_opt_flags_constraints(_gfx12x_tiles(num_rows, num_experts))
+
+
 def _patch_make_bitmatrix_metadata() -> None:
     """Monkey-patch make_bitmatrix_metadata to support non-power-of-2 top_k.
 
@@ -796,6 +826,7 @@ def triton_kernel_fused_experts(
         assert quant_config is not None
         M, K = hidden_states.shape[-2:]
         _constrain_cdna_tiles(M * topk, w1.shape[0])
+        _constrain_gfx12x_tiles(M * topk, w1.shape[0])
         a_ragged = routing_data.ragged
         gather_tok = routing_data.gather_tok
         gammas = routing_data.gate_scal
@@ -1440,6 +1471,7 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             act_out_dim = self.adjust_N_for_activation(w1.shape[2], activation)
             M, K = hidden_states.shape[-2:]
             _constrain_cdna_tiles(M * topk, w1.shape[0])
+            _constrain_gfx12x_tiles(M * topk, w1.shape[0])
             a_ragged = routing_data.ragged
             gather_tok = routing_data.gather_tok
             gammas = routing_data.gate_scal

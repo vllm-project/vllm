@@ -36,6 +36,7 @@ from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe imp
     _GFX942_DECODE_TILES,
     _TK38_SCATTER_COMBINE,
     _cdna4_block_m,
+    _gfx12x_tiles,
     _sm12x_block_m,
     masked_moe_sum,
     triton_kernel_moe_forward,
@@ -671,3 +672,80 @@ def test_masked_moe_sum_without_topk_ids():
     out = torch.empty((M, K), dtype=torch.bfloat16, device="cuda")
     masked_moe_sum(inp, None, out)
     torch.testing.assert_close(out, inp.float().sum(dim=1).to(torch.bfloat16))
+
+
+def _gfx12x_expected_tiles(block_m: int | None) -> dict[str, int | None]:
+    if block_m is None:  # triton_kernels default
+        return dict.fromkeys(("block_m", "block_n", "block_k", "num_warps"))
+    return {"block_m": block_m, "block_n": 64, "block_k": 256, "num_warps": 4}
+
+
+@pytest.mark.parametrize(
+    ("num_rows", "num_experts", "block_m"),
+    [
+        (512, 32, None),
+        (516, 32, 32),
+        (895, 32, 32),
+        (896, 32, None),
+        (512, 128, None),
+        (516, 128, 16),
+        (2047, 128, 16),
+        (2048, 128, 32),
+        (3583, 128, 32),
+        (3584, 128, None),
+    ],
+)
+def test_gfx12x_tiles(num_rows: int, num_experts: int, block_m: int | None) -> None:
+    assert _gfx12x_tiles(num_rows, num_experts) == _gfx12x_expected_tiles(block_m)
+
+
+@pytest.mark.parametrize("entry", ["fused", "unfused"])
+def test_gfx12x_tiles_are_set_per_call(monkeypatch, entry) -> None:
+    """Both matmul paths pin the tiles on every call, and restore the default."""
+    import vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe as gptoss_moe  # noqa: E501
+    import vllm.platforms.rocm as rocm_plat
+
+    class _TilesSelected(Exception):
+        pass
+
+    def _stop_at_tiles(constraints):
+        raise _TilesSelected(constraints)
+
+    monkeypatch.setattr(gptoss_moe, "triton_kernels_version", "3.8")
+    monkeypatch.setattr(gptoss_moe, "_constrain_cdna_tiles", lambda *a: None)
+    monkeypatch.setattr(gptoss_moe, "update_opt_flags_constraints", _stop_at_tiles)
+    monkeypatch.setattr(rocm_plat, "on_gfx12x", lambda: True)
+
+    cls = {
+        "fused": gptoss_moe.OAITritonExperts,
+        "unfused": gptoss_moe.UnfusedOAITritonExperts,
+    }[entry]
+    experts = object.__new__(cls)
+    experts.quant_config = gptoss_moe.FUSED_MOE_UNQUANTIZED_CONFIG
+    monkeypatch.setattr(experts, "_make_routing_data", lambda *a: (None, None, None))
+
+    k, e, topk = 16, 32, 4
+    for m, block_m in ((129, 32), (128, None)):
+        x = torch.zeros((m, k), dtype=torch.bfloat16)
+        with pytest.raises(_TilesSelected) as selected:
+            experts.apply(
+                output=torch.zeros_like(x),
+                hidden_states=x,
+                w1=torch.zeros((e, k, 2 * k), dtype=torch.bfloat16),
+                w2=torch.zeros((e, k, k), dtype=torch.bfloat16),
+                topk_weights=torch.ones((m, topk), dtype=torch.float32),
+                topk_ids=torch.zeros((m, topk), dtype=torch.int32),
+                activation=gptoss_moe.MoEActivation.SWIGLUOAI,
+                global_num_experts=e,
+                expert_map=None,
+                a1q_scale=None,
+                a2_scale=None,
+                workspace13=None,
+                workspace2=None,
+                expert_tokens_meta=None,
+                apply_router_weight_on_input=False,
+            )
+        assert selected.value.args == (_gfx12x_expected_tiles(block_m),)
+
+    monkeypatch.setattr(rocm_plat, "on_gfx12x", lambda: False)
+    gptoss_moe._constrain_gfx12x_tiles(516, e)
