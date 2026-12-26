@@ -47,6 +47,7 @@ from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd import index_select
 from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims
 from vllm.platforms import current_platform
+from vllm.utils import jit_monitor
 
 if TYPE_CHECKING:
     from vllm.models.deepseek_v41.amd.model import DeepseekV4DecoderLayer
@@ -522,6 +523,30 @@ class MonoDecodeLayer:
         )
         self._weights: MonoLayerWeights | None = None
         self.next_layer: DeepseekV4DecoderLayer | None = None
+        # the step widths this layer ran before serving, and whether one of
+        # them was a FULL graph capture (`_cold`)
+        self._warm_rows: set[int] = set()
+        self._captured = False
+
+    def _cold(self, rows: int) -> bool:
+        """Whether this step would build its kernels while serving, which stalls
+        every request for seconds (FlyDSL traces a new width also when its binary
+        is in the disk cache). The replay batch of a long prompt's chunk can be a
+        decode-only step of a width that no graph has. Without captured graphs
+        every width builds at its first step."""
+        if not (self._captured and jit_monitor.is_active()) or rows in self._warm_rows:
+            return False
+        logger.info_once(
+            "DSv4.1 mono decode: steps of %d rows take the original path, as no "
+            "startup step built their kernels",
+            rows,
+        )
+        return True
+
+    def _ran(self, rows: int) -> None:
+        if not jit_monitor.is_active():
+            self._warm_rows.add(rows)
+            self._captured |= torch.cuda.is_current_stream_capturing()
 
     @staticmethod
     def create(
@@ -912,6 +937,8 @@ class MonoDecodeLayer:
                 or swa.token_to_req_indices is None
             ):
                 why = "SWA decode metadata missing"
+            elif self._cold(rows):
+                why = f"no kernels built for {rows} rows"
         return why, swa, comp
 
     def takes_step(self, layer: "DeepseekV4DecoderLayer", rows: int) -> bool:
@@ -1019,6 +1046,7 @@ class MonoDecodeLayer:
                 ),
                 comp_block_table=comp.block_table,
             )
+        self._ran(x.shape[0])
         return runner.forward(
             self.weights(layer),
             x,
@@ -1052,11 +1080,14 @@ class MonoDecodeLayer:
         output, and the attention seam's outputs; None when this step takes the
         original path (the caller then reduces `part` itself)."""
         why, _, _ = self._decode_step(layer, part.shape[0])
+        if why is None and self._cold(part.shape[0]):
+            why = f"no kernels built for {part.shape[0]} rows"
         tensors = (part, residual, post_mix, res_mix, pre_mix)
         if why is None and not all(t.is_contiguous() for t in tensors):
             why = "non-contiguous layer inputs"
         if why is not None:
             return self._skip(why)
+        self._ran(part.shape[0])
         runner = _mono_runner(part.device, plain_fp8_kv=self.plain_fp8_kv)
         logger.info_once(
             "DSv4.1 mono decode FFN launch active (decode steps of <= %d rows)",
