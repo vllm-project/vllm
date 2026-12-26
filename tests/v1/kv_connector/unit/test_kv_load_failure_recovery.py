@@ -143,6 +143,55 @@ def test_failed_async_load_does_not_block_completed_loads():
         assert request.request_id in scheduler_output.num_scheduled_tokens
 
 
+def test_failed_async_load_does_not_hold_inflight_kv_load_slot():
+    """A failed async KV load that freed its blocks and moved back to waiting
+    must release its completed-waiting slot for new async KV loads."""
+    vllm_config = create_vllm_config(kv_load_failure_policy="recompute", max_num_seqs=1)
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 2
+    scheduler = create_scheduler(vllm_config, num_blocks=100)
+    failed = create_request(num_tokens=4 * 16)
+    loaded = create_request(num_tokens=4 * 16)
+    new_requests = [create_request(num_tokens=4 * 16) for _ in range(2)]
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.may_load_async.return_value = True
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(
+            {
+                failed.request_id: 3 * 16,
+                loaded.request_id: 2 * 16,
+                **{request.request_id: 2 * 16 for request in new_requests},
+            },
+            async_load=True,
+        )
+    )
+    scheduler.connector.take_events.return_value = ()
+
+    for request in (failed, loaded):
+        scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+    assert failed.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert loaded.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    output = create_model_runner_output(
+        [], finished_recving={failed.request_id, loaded.request_id}
+    )
+    assert output.kv_connector_output is not None
+    output.kv_connector_output.failed_recving = {failed.request_id}
+    scheduler.update_from_output(scheduler_output, output)
+
+    for request in new_requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+
+    assert loaded.status == RequestStatus.RUNNING
+    assert failed.num_computed_tokens == 0
+    assert failed in scheduler.waiting
+    assert [request.status for request in new_requests] == [
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+    ]
+
+
 @pytest.mark.parametrize("policy", ["fail", "recompute"])
 def test_prompt_embeds_of_loaded_tokens_sent_unless_recomputing(policy):
     """Workers are sent only the prompt_embeds rows past KV loaded by the

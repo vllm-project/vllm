@@ -4177,6 +4177,7 @@ class Scheduler(SchedulerInterface):
                 # (Freed blocks are re-recorded for zeroing when
                 # reallocated, so the skipped blocks need no handling.)
                 self.kv_cache_manager.free(request)
+                self._set_kv_fetch_stage(request, None)
 
             self.failed_recving_kv_req_ids.remove(request.request_id)
         else:
