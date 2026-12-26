@@ -3,13 +3,8 @@
 
 use std::time::Instant;
 
-use futures::{Stream, StreamExt};
-
-use super::streaming::{StreamedResponseHandler, sse_data};
-use super::{
-    ChatChunk, RequestFuncInput, RequestFuncOutput, build_headers, finish_stream,
-    update_server_metrics,
-};
+use super::streaming::read_stream;
+use super::{ChatChoice, RequestFuncInput, RequestFuncOutput, build_headers};
 use crate::error::Result;
 
 /// Backend for OpenAI Chat Completions API (/v1/chat/completions).
@@ -53,7 +48,8 @@ impl OpenAIChatBackend {
         match request.send().await {
             Ok(response) => {
                 if response.status().is_success() {
-                    read_stream(response.bytes_stream(), &mut output, st).await;
+                    read_stream::<ChatChoice, _, _, _>(response.bytes_stream(), &mut output, st)
+                        .await;
                 } else {
                     let status = response.status();
                     let body = response.text().await.unwrap_or_default();
@@ -73,95 +69,6 @@ impl OpenAIChatBackend {
 
         Ok(output)
     }
-}
-
-/// Read a chat completions SSE body into `output`, one `add_chunk` call per
-/// stream item. `send_request` passes the response body; tests pass recorded
-/// chunks directly.
-pub(super) async fn read_stream<S, B, E>(mut stream: S, output: &mut RequestFuncOutput, st: Instant)
-where
-    S: Stream<Item = std::result::Result<B, E>> + Unpin,
-    B: AsRef<[u8]>,
-    E: std::fmt::Display,
-{
-    let mut handler = StreamedResponseHandler::new();
-    let mut most_recent_timestamp = st;
-    let mut generated_text = String::new();
-    let mut first_token_received = false;
-    let mut saw_done = false;
-    let mut error = None;
-
-    while let Some(chunk_result) = stream.next().await {
-        let chunk_bytes = match chunk_result {
-            Ok(b) => b,
-            Err(e) => {
-                output.success = false;
-                output.error = format!("Stream error: {e}");
-                return;
-            }
-        };
-
-        let messages = handler.add_chunk(chunk_bytes.as_ref());
-        for message in messages {
-            // Take the data: line of each event, which may carry other
-            // fields (Dynamo sends "event: message\ndata: {...}").
-            // Comments and other events without data are skipped.
-            let Some(chunk) = sse_data(message) else {
-                continue;
-            };
-
-            if chunk == "[DONE]" {
-                saw_done = true;
-                continue;
-            }
-
-            let timestamp = Instant::now();
-
-            let data: ChatChunk = match serde_json::from_str(&chunk) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-
-            if let Some(e) = data.stream_error.message(chunk) {
-                error = Some(e);
-                continue;
-            }
-
-            update_server_metrics(output, data.metrics.as_ref());
-
-            // The opening role chunk and empty deltas carry no
-            // token, so they set neither TTFT nor an ITL sample.
-            if let Some(delta) = data
-                .choices
-                .first()
-                .and_then(|c| c.delta.as_ref())
-                .filter(|d| d.has_streamed_output())
-            {
-                let content = delta.content.as_deref().unwrap_or("");
-
-                if !first_token_received {
-                    first_token_received = true;
-                    output.ttft = timestamp.duration_since(st).as_secs_f64();
-                } else {
-                    output.itl.push(timestamp.duration_since(most_recent_timestamp).as_secs_f64());
-                }
-
-                generated_text.push_str(content);
-                // Only token chunks advance the request end;
-                // the trailing usage chunk carries no token.
-                most_recent_timestamp = timestamp;
-            }
-            // Separate `if` (not `else if`) — Dynamo may send
-            // both choices and usage in the same chunk.
-            if let Some(usage) = &data.usage {
-                usage.apply(output);
-            }
-        }
-    }
-
-    output.generated_text = generated_text;
-    finish_stream(output, error, first_token_received, saw_done);
-    output.latency = most_recent_timestamp.duration_since(st).as_secs_f64();
 }
 
 /// Build a JSON payload for text-only (non-multimodal) requests using serde_json.
