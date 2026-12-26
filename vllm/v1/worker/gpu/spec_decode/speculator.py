@@ -52,6 +52,7 @@ from vllm.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
@@ -167,6 +168,10 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+
+    def set_lora_manager(self, lora_manager: "LRUCacheWorkerLoRAManager") -> None:
+        """Called after the draft model loads when LoRA is enabled, so a drafter
+        sharing the target's weights can install its draft adapter mapping."""
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
