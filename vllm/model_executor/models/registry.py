@@ -216,6 +216,10 @@ _TEXT_GENERATION_MODELS = {
     "Qwen3_5ForCausalLM": ("vllm.models.qwen3_5", "Qwen3_5ForCausalLM"),
     "Qwen3_5MoeForCausalLM": ("vllm.models.qwen3_5", "Qwen3_5MoeForCausalLM"),
     "RicursiveForCausalLM": ("ricursive", "RicursiveForCausalLM"),
+    "SageNCPForCausalLM": (
+        "vllm.models.sage_ncp",
+        "SageNCPForCausalLM",
+    ),
     "Step1ForCausalLM": ("step1", "Step1ForCausalLM"),
     "Step3TextForCausalLM": ("step3_text", "Step3TextForCausalLM"),
     "Step3p5ForCausalLM": ("step3p5", "Step3p5ForCausalLM"),
@@ -680,6 +684,10 @@ _MULTIMODAL_MODELS = {
         "Qwen4ExpForConditionalGeneration",
     ),
     "RForConditionalGeneration": ("rvl", "RForConditionalGeneration"),
+    "SageNCPVLForConditionalGeneration": (
+        "vllm.models.sage_ncp",
+        "SageNCPVLForConditionalGeneration",
+    ),
     "SkyworkR1VChatModel": ("skyworkr1v", "SkyworkR1VChatModel"),
     "SmolVLMForConditionalGeneration": ("smolvlm", "SmolVLMForConditionalGeneration"),
     "StepVLForConditionalGeneration": ("step_vl", "StepVLForConditionalGeneration"),
