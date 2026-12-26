@@ -52,7 +52,8 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
         self._nvfp4 = isinstance(embedding_method, Qwen4ExpPLENvFp4EmbeddingMethod)
         device = torch.get_default_device()
         self._pin_memory = (
-            device.type == "cuda" and current_platform.is_pin_memory_available()
+            device.type in ("cuda", "xpu")
+            and current_platform.is_pin_memory_available()
         )
         rows = (max_total_tokens, num_ngram_heads)
         self._host_ids = torch.empty(
