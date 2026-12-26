@@ -61,9 +61,15 @@ __global__ void rms_norm_static_fp8_quant_kernel(
 
   auto* v_in = reinterpret_cast<const vec_n_t<scalar_t, VEC_SIZE>*>(input_row);
   auto* v_w = reinterpret_cast<const vec_n_t<scalar_t, VEC_SIZE>*>(weight);
+  fp8_type* out_row = out + token_idx * hidden_size;
+  const bool out_aligned =
+      (reinterpret_cast<uintptr_t>(out_row) &
+       (sizeof(vec_n_t<fp8_type, VEC_SIZE>) - 1)) == 0;
+  auto* v_out = reinterpret_cast<vec_n_t<fp8_type, VEC_SIZE>*>(out_row);
   for (int idx = threadIdx.x; idx < hidden_size / VEC_SIZE; idx += blockDim.x) {
     vec_n_t<scalar_t, VEC_SIZE> src1 = v_in[idx];
     vec_n_t<scalar_t, VEC_SIZE> src2 = v_w[idx];
+    vec_n_t<fp8_type, VEC_SIZE> dst;
 #pragma unroll
     for (int j = 0; j < VEC_SIZE; j++) {
       float x = static_cast<float>(src1.val[j]);
@@ -74,9 +80,16 @@ __global__ void rms_norm_static_fp8_quant_kernel(
       // Without this round, the fused path is strictly more accurate and
       // disagrees with the composite at exact E4M3 quantization tie boundaries.
       scalar_t out_norm = static_cast<scalar_t>(x * s_variance * w);
-      out[token_idx * hidden_size + idx * VEC_SIZE + j] =
-          scaled_fp8_conversion<true, fp8_type>(static_cast<float>(out_norm),
-                                                scale_inv);
+      dst.val[j] = scaled_fp8_conversion<true, fp8_type>(
+          static_cast<float>(out_norm), scale_inv);
+    }
+    if (out_aligned) {
+      v_out[idx] = dst;
+    } else {
+#pragma unroll
+      for (int j = 0; j < VEC_SIZE; j++) {
+        out_row[idx * VEC_SIZE + j] = dst.val[j];
+      }
     }
   }
 }
@@ -135,12 +148,15 @@ fused_add_rms_norm_static_fp8_quant_kernel(
   // invert scale to avoid division
   float const scale_inv = 1.0f / *scale;
 
+  auto* __restrict__ out_v =
+      reinterpret_cast<vec_n_t<fp8_type, width>*>(out);
   for (int idx = threadIdx.x; idx < vec_hidden_size; idx += blockDim.x) {
     int64_t id = token_idx * vec_hidden_size + idx;
     _f16Vec<scalar_t, width> res = residual_v[id];
     _f16Vec<scalar_t, width> w = weight_v[idx];
     using Converter = _typeConvert<scalar_t>;
     using HipT = typename Converter::hip_type;
+    vec_n_t<fp8_type, width> out_vec;
 #pragma unroll
     for (int i = 0; i < width; ++i) {
       float x = Converter::convert(res.data[i]);
@@ -150,9 +166,10 @@ fused_add_rms_norm_static_fp8_quant_kernel(
       // backend's hip_type for the intermediate since c10::Half/BFloat16 has
       // ambiguous conversions on CUDA and no implicit conversion on ROCm.
       HipT out_norm_h = Converter::convert(x * s_variance * wf);
-      out[id * width + i] = scaled_fp8_conversion<true, fp8_type>(
+      out_vec.val[i] = scaled_fp8_conversion<true, fp8_type>(
           Converter::convert(out_norm_h), scale_inv);
     }
+    out_v[id] = out_vec;
   }
 }
 
@@ -298,11 +315,12 @@ void fused_add_rms_norm_static_fp8_quant(
     However, this requires each tensor's data to be aligned to 16
     bytes.
    */
+  auto out_ptr = reinterpret_cast<std::uintptr_t>(out.data_ptr());
   auto inp_ptr = reinterpret_cast<std::uintptr_t>(input.data_ptr());
   auto res_ptr = reinterpret_cast<std::uintptr_t>(residual.data_ptr());
   auto wt_ptr = reinterpret_cast<std::uintptr_t>(weight.data_ptr());
-  bool ptrs_are_aligned =
-      inp_ptr % 16 == 0 && res_ptr % 16 == 0 && wt_ptr % 16 == 0;
+  bool ptrs_are_aligned = out_ptr % 8 == 0 && inp_ptr % 16 == 0 &&
+                          res_ptr % 16 == 0 && wt_ptr % 16 == 0;
   if (ptrs_are_aligned && hidden_size % 8 == 0 && input_stride % 8 == 0 &&
       !batch_invariant_launch) {
     LAUNCH_FUSED_ADD_RMS_NORM(8);
