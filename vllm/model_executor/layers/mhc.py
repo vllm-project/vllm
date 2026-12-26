@@ -33,6 +33,7 @@ def _has_tilelang_mhc() -> bool:
 
 HAS_TILELANG_MHC = _has_tilelang_mhc()
 HAS_AITER_MHC = is_aiter_found_and_supported()
+HAS_CPU_MHC = hasattr(torch.ops._C, "hc_pre_fused_cpu")
 
 
 @cache
@@ -302,7 +303,8 @@ class MHCPreOp(CustomOp):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return mhc_kernels.mhc_pre_cpu(
+        mhc_pre = mhc_kernels.mhc_pre_cpu if HAS_CPU_MHC else self.forward_native
+        return mhc_pre(
             residual,
             fn,
             hc_scale,
@@ -667,13 +669,14 @@ class MHCPostOp(CustomOp):
         post_layer_mix: torch.Tensor,
         comb_res_mix: torch.Tensor,
     ) -> torch.Tensor:
-        return mhc_kernels.mhc_post_cpu(x, residual, post_layer_mix, comb_res_mix)
+        mhc_post = mhc_kernels.mhc_post_cpu if HAS_CPU_MHC else self.forward_native
+        return mhc_post(x, residual, post_layer_mix, comb_res_mix)
 
 
 # --8<-- [start:hc_head]
 @CustomOp.register("hc_head")
 class HCHeadOp(CustomOp):
-    """HC head reduction for DeepSeek V4.
+    """HC head reduction.
 
     Computes gates from the RMS-normalized flattened HC residual and
     returns out = sum_i gate_i * residual_i, collapsing hc_mult streams
@@ -751,8 +754,18 @@ class HCHeadOp(CustomOp):
 
         return out.view(*outer_shape, hidden_size)
 
-    def forward_native(self, *args, **kwargs):
-        raise NotImplementedError("Native implementation of hc_head is not available")
+    def forward_native(
+        self,
+        hidden_states: torch.Tensor,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        rms_norm_eps: float,
+        hc_eps: float,
+    ) -> torch.Tensor:
+        return mhc_kernels.hc_head_torch(
+            hidden_states, hc_fn, hc_scale, hc_base, rms_norm_eps, hc_eps
+        )
 
     def forward_xpu(
         self,
@@ -781,9 +794,8 @@ class HCHeadOp(CustomOp):
         rms_norm_eps: float,
         hc_eps: float,
     ) -> torch.Tensor:
-        return mhc_kernels.hc_head_fused_cpu(
-            hidden_states, hc_fn, hc_scale, hc_base, rms_norm_eps, hc_eps
-        )
+        hc_head = mhc_kernels.hc_head_fused_cpu if HAS_CPU_MHC else self.forward_native
+        return hc_head(hidden_states, hc_fn, hc_scale, hc_base, rms_norm_eps, hc_eps)
 
 
 # --8<-- [start:mhc_fused_post_pre]
@@ -1026,6 +1038,25 @@ class MHCFusedPostPreOp(CustomOp):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not HAS_CPU_MHC:
+            return self.forward_native(
+                x,
+                residual,
+                post_layer_mix,
+                comb_res_mix,
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                n_splits,
+                tile_n,
+                norm_weight,
+                norm_eps,
+            )
         # Decompose into post + pre (no fused kernel available).
         residual_cur = mhc_kernels.mhc_post_cpu(
             x, residual, post_layer_mix, comb_res_mix
