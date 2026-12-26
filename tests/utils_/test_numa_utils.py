@@ -4,6 +4,7 @@
 import os
 from copy import deepcopy
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -159,6 +160,7 @@ def _patch_pct_gates(
 
     monkeypatch.setattr("builtins.open", fake_open)
     monkeypatch.setattr("pathlib.Path.read_text", fake_read_text)
+    monkeypatch.setattr(numa_utils, "_get_constrained_cpu_affinity", lambda: None)
     numa_utils._pct_sku_config.cache_clear()
 
 
@@ -639,6 +641,10 @@ def _patch_auto_numa(
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", start_method)
     monkeypatch.setattr(numa_utils, "_is_auto_numa_available", lambda **kwargs: True)
     monkeypatch.setattr(numa_utils, "get_auto_numa_nodes", detect)
+    monkeypatch.setattr(numa_utils, "_get_constrained_cpu_affinity", lambda: None)
+    monkeypatch.setattr(
+        "vllm.utils.cpu_resource_utils.get_memory_affinity", lambda pid=0: []
+    )
     monkeypatch.setattr(
         "vllm.platforms.current_platform.device_count", lambda: visible_gpus
     )
@@ -817,11 +823,8 @@ def test_configure_subprocess_respects_existing_mempolicy(
     monkeypatch.setattr("vllm.platforms.current_platform.is_cuda_alike", lambda: True)
     monkeypatch.setattr(numa_utils.os.path, "isdir", lambda path: True)
     monkeypatch.setattr(numa_utils.psutil, "cpu_count", lambda: 4)
-    monkeypatch.setattr(
-        numa_utils.psutil,
-        "Process",
-        lambda pid: SimpleNamespace(cpu_affinity=lambda: [0, 1, 2, 3]),
-    )
+    monkeypatch.setattr(numa_utils, "_SYS_CPU_ONLINE_PATH", Path("/nonexistent/online"))
+    monkeypatch.setattr(numa_utils, "_get_current_cpu_affinity", lambda: {0, 1, 2, 3})
     monkeypatch.setattr(
         "vllm.platforms.current_platform.get_all_device_numa_nodes",
         lambda: [0],
@@ -1074,10 +1077,15 @@ def test_auto_numa_checks_cpu_affinity(monkeypatch, affinity):
     monkeypatch.setattr("vllm.platforms.current_platform.is_cuda_alike", lambda: True)
     monkeypatch.setattr(numa_utils.os.path, "isdir", lambda path: True)
     monkeypatch.setattr(numa_utils.psutil, "cpu_count", lambda: 4)
-    process = SimpleNamespace()
-    if affinity is not None:
-        process.cpu_affinity = lambda: affinity
-    monkeypatch.setattr(numa_utils.psutil, "Process", lambda pid: process)
+    monkeypatch.setattr(numa_utils, "_SYS_CPU_ONLINE_PATH", Path("/nonexistent/online"))
+    monkeypatch.setattr(
+        numa_utils, "_PROC_THREAD_CGROUP_PATH", Path("/nonexistent/cgroup")
+    )
+    monkeypatch.setattr(
+        numa_utils,
+        "_get_current_cpu_affinity",
+        lambda: None if affinity is None else set(affinity),
+    )
     monkeypatch.setattr(numa_utils, "_get_mempolicy", lambda: 0)
     monkeypatch.setattr(
         "vllm.platforms.current_platform.get_all_device_numa_nodes",
@@ -1152,3 +1160,123 @@ def test_unavailable_auto_numa_keeps_concurrent_worker_start(monkeypatch):
 
     assert numa_bind is False
     assert concurrent
+
+
+@pytest.mark.parametrize(
+    ("mode", "affinity", "cgroup_cpulist", "online_cpulist", "expected"),
+    [
+        ("v2_nested", {0, 1, 8, 9}, "0-1,8-9", "0-15", True),
+        ("v2_nested", {0, 1, 2, 3}, "0-3", "0-15", False),
+        ("v2_nested", {0, 8}, "0-1,8-9", "0-15", False),
+        # v1 raw cpuset.cpus intersected with sparse online CPUs (CPU 9 offline)
+        ("v1_raw", {0, 1, 8}, "0-1,8-9", "0-8,10-15", True),
+        # unreadable /proc/self/cgroup fails closed
+        ("unreadable", {0, 1, 8, 9}, "", "0-15", False),
+    ],
+)
+def test_auto_numa_available_with_container_cpuset(
+    monkeypatch, tmp_path, mode, affinity, cgroup_cpulist, online_cpulist, expected
+):
+    node_root = tmp_path / "node"
+    for idx, cpulist in ((0, "0-7"), (1, "8-15")):
+        node_dir = node_root / f"node{idx}"
+        node_dir.mkdir(parents=True)
+        (node_dir / "cpulist").write_text(cpulist)
+
+    cgroup_root = tmp_path / "cgroup"
+    mountinfo = tmp_path / "mountinfo"
+    proc_cgroup = tmp_path / "proc_cgroup"
+    if mode == "v2_nested":
+        nested = cgroup_root / "kubepods" / "pod1"
+        nested.mkdir(parents=True)
+        (nested / "cpuset.cpus.effective").write_text(cgroup_cpulist)
+        proc_cgroup.write_text("0::/kubepods/pod1\n")
+        mountinfo.write_text(f"1 0 0:1 / {cgroup_root} rw - cgroup2 cgroup2 rw\n")
+    elif mode == "v1_raw":
+        v1_mount = tmp_path / "cg_cpuset"
+        nested = v1_mount / "docker" / "c1"
+        nested.mkdir(parents=True)
+        (nested / "cpuset.cpus").write_text(cgroup_cpulist)
+        proc_cgroup.write_text("4:cpuset:/docker/c1\n0::/\n")
+        mountinfo.write_text(f"2 0 0:2 / {v1_mount} rw - cgroup cgroup rw,cpuset\n")
+    else:
+        proc_cgroup = tmp_path / "missing_cgroup"
+        mountinfo = tmp_path / "missing_mountinfo"
+
+    online_path = tmp_path / "online"
+    online_path.write_text(online_cpulist)
+
+    monkeypatch.setattr(numa_utils, "_SYS_NODE_ROOT", node_root)
+    monkeypatch.setattr(numa_utils, "_PROC_THREAD_CGROUP_PATH", proc_cgroup)
+    monkeypatch.setattr(numa_utils, "_PROC_SELF_MOUNTINFO_PATH", mountinfo)
+    monkeypatch.setattr(numa_utils, "_SYS_CPU_ONLINE_PATH", online_path)
+    monkeypatch.setattr("vllm.platforms.current_platform.is_cuda_alike", lambda: True)
+    monkeypatch.setattr(
+        "vllm.platforms.current_platform.get_all_device_numa_nodes",
+        lambda: [0, 1],
+        raising=False,
+    )
+    monkeypatch.setattr(numa_utils.os.path, "isdir", lambda path: True)
+    monkeypatch.setattr(numa_utils, "_get_mempolicy", lambda: numa_utils._MPOL_DEFAULT)
+    monkeypatch.setattr(numa_utils, "_get_current_cpu_affinity", lambda: affinity)
+
+    assert (
+        numa_utils._is_auto_numa_available(verbose=False, require_unbound_process=True)
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("allowed_cpus", "allowed_mems", "expected"),
+    [
+        ({0, 1, 8, 9}, [0, 2], False),  # node 2 has no CPUs in cpuset
+        ({0, 1, 16, 17}, [0, 1], False),  # node 2 excluded from Mems_allowed_list
+        ({0, 1, 16, 17}, [0, 2], True),
+    ],
+)
+def test_can_auto_bind_checks_cpuset_and_mems_allowed(
+    monkeypatch, tmp_path, allowed_cpus, allowed_mems, expected
+):
+    node_root = tmp_path / "node"
+    for idx, cpulist in ((0, "0-7"), (1, "8-15"), (2, "16-23")):
+        node_dir = node_root / f"node{idx}"
+        node_dir.mkdir(parents=True)
+        (node_dir / "cpulist").write_text(cpulist)
+
+    _patch_auto_numa(monkeypatch, "spawn", lambda: [0, 2], visible_gpus=2)
+    monkeypatch.setattr(numa_utils, "_SYS_NODE_ROOT", node_root)
+    monkeypatch.setattr(
+        numa_utils, "_get_constrained_cpu_affinity", lambda: allowed_cpus
+    )
+    monkeypatch.setattr(
+        "vllm.utils.cpu_resource_utils.get_memory_affinity",
+        lambda pid=0: allowed_mems,
+    )
+
+    vllm_config = _make_config(numa_bind=None, tensor_parallel_size=2)
+    assert (
+        numa_utils._can_auto_bind(vllm_config.parallel_config, local_rank=0) is expected
+    )
+
+
+def test_pct_cpu_binding_filters_and_falls_back_under_constrained_cpuset(monkeypatch):
+    _patch_pct_gates(
+        monkeypatch,
+        model_match=True,
+        highest_perf=46,
+        cpulist_by_node={0: "0-15", 1: "16-31"},
+        sku="6776P",
+    )
+
+    # Node 1 has no priority cores in allowed cpuset (stride=16 -> 16,17 excluded)
+    monkeypatch.setattr(
+        numa_utils, "_get_constrained_cpu_affinity", lambda: {0, 1, 18, 19}
+    )
+    assert numa_utils._maybe_get_pct_cpu_binding([0, 1]) is None
+    assert numa_utils._maybe_get_pct_cpu_binding([1]) is None
+
+    # Both nodes have a strict subset of priority cores -> filtered cleanly
+    monkeypatch.setattr(
+        numa_utils, "_get_constrained_cpu_affinity", lambda: {1, 2, 16, 18}
+    )
+    assert numa_utils._maybe_get_pct_cpu_binding([0, 1]) == [1, 16]
