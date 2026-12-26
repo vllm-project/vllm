@@ -19,6 +19,14 @@ from vllm.reasoning import ReasoningParser, ReasoningParserManager
 
 parser_name = "granite_thinking_parser"
 
+_SPECIAL_TOKEN_IDS = {
+    "<think>": 1,
+    "</think>": 2,
+    "<|start_of_role|>": 3,
+    "<|end_of_role|>": 4,
+    "<|end_of_text|>": 5,
+}
+
 
 class ReasoningCase(TypedDict):
     output: str
@@ -28,10 +36,7 @@ class ReasoningCase(TypedDict):
 
 class GraniteThinkingTokenizer:
     def __init__(self):
-        self._vocab = {
-            "<think>": 1,
-            "</think>": 2,
-        }
+        self._vocab = _SPECIAL_TOKEN_IDS
         self._inv_vocab = {v: k for k, v in self._vocab.items()}
         self._pattern = re.compile(r"(<think>|</think>)")
 
@@ -436,8 +441,6 @@ def test_granite_thinking_keeps_truncated_reasoning(
 
 # ── DelegatingParser / parse_delta streaming tests ───────────────────
 
-_SPECIAL_TOKEN_IDS = {"<think>": 1, "</think>": 2}
-
 
 def _token_id(token: str) -> int:
     return _SPECIAL_TOKEN_IDS.get(token, 0)
@@ -470,6 +473,33 @@ def _run_parse_delta(parser, tokenizer, text, request):
         if delta.content:
             content_parts.append(delta.content)
     return "".join(reasoning_parts), "".join(content_parts)
+
+
+@pytest.mark.parametrize(
+    "turn_boundary",
+    ["<|start_of_role|>", "<|end_of_role|>", "<|end_of_text|>"],
+)
+def test_granite_prior_turn_think_end_keeps_streaming_reasoning(
+    tokenizer: PreTrainedTokenizerBase,
+    turn_boundary: str,
+):
+    parser = _make_reasoning_parser(tokenizer)
+    prompt_token_ids = [
+        _SPECIAL_TOKEN_IDS["</think>"],
+        _SPECIAL_TOKEN_IDS[turn_boundary],
+    ]
+
+    delta = parser.parse_delta(
+        "new reasoning",
+        [0],
+        ChatCompletionRequest(model="test-model", messages=[]),
+        prompt_token_ids=prompt_token_ids,
+        finished=False,
+    )
+
+    assert delta is not None
+    assert delta.reasoning == "new reasoning"
+    assert delta.content is None
 
 
 def test_granite_thinking_streaming_enable_thinking_false(
