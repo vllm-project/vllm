@@ -4702,6 +4702,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         base_model_name: Some("base-model".to_string()),
         load_inplace: true,
         is_3d_lora_weight: true,
+        lora_version: Some("step-1".to_string()),
     };
     let decoded_lora_request: EngineCoreRequest =
         rmp_serde::from_slice(&lora_request_bytes).unwrap();
@@ -4729,6 +4730,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             base_model_name: None,
             load_inplace: true,
             is_3d_lora_weight: false,
+            lora_version: None,
         },
     );
 }
