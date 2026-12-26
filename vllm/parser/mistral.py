@@ -746,6 +746,7 @@ class MistralParser(ParserEngine):
             elif self.streaming_state == StreamingState.WAITING_FOR_ARGUMENTS_START:
                 delta_to_be_parsed, delta_text = self._split_delta(
                     delta_text=delta_text,
+                    stop_after_colon=1,
                     stop_after_opening_curly_braces=1,
                     stop_after_closing_curly_braces=1,
                 )
