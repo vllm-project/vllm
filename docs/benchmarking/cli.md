@@ -209,6 +209,47 @@ failures by HTTP status. `--save-result` includes the same counts in
 requiring `--save-detailed`. `unknown` means the client recorded no HTTP status,
 for example after a connection error or an invalid stream. Readiness checks,
 warmups, and probes are excluded. The field is omitted if all requests succeed.
+Requests cancelled by `--cancellation-rate` are not counted.
+
+#### Request Cancellation Workloads
+
+To exercise serving under client abandonment, select a reproducible fraction of
+requests for cancellation. This is useful when testing agent branches that are
+discarded or interactive generations that users interrupt:
+
+```bash
+vllm bench serve --backend openai --model <model> \
+  --dataset-name random --num-prompts 100 --request-rate 10 \
+  --cancellation-rate 0.25 --cancellation-delay 0.5 --seed 42 \
+  --save-result --save-detailed
+```
+
+The client selects `floor(num_prompts * cancellation_rate)` requests using
+`--seed`. If this count rounds down to zero, the client warns and sends all
+requests normally. The selection uses a separate random generator, so enabling
+it does not change the dataset or arrival schedule. This option supports the
+`openai`, `vllm`, `openai-chat` and `openai-responses` backends and is disabled
+by default. It is available in the Python client; leave `VLLM_USE_RUST_BENCH`
+disabled for this workload.
+
+For each selected request, the deadline starts after acquiring the
+`--max-concurrency` permit, just before invoking the HTTP request function.
+Client queue time is excluded; connection setup, server queueing and generation
+are included. A request that finishes before its deadline retains its normal
+result. Readiness checks, warmups and probe requests are never selected.
+The delay must be finite and positive when cancellation is enabled; it is
+ignored when `--cancellation-rate` is zero.
+
+The result reports `cancelled` separately from `completed` and `failed`.
+`cancellation_targeted` records how many requests were selected, and detailed
+results include a per-request `cancellations` list. Cancellation closes the HTTP
+stream and awaits client cleanup. The client does not measure when the server
+reclaims KV cache or finishes aborting the engine request.
+
+Token throughput, goodput and latency summaries include successful requests
+only. Partial output from cancelled requests is not counted, so token throughput
+is not a measure of all server work under this workload. In detailed results,
+the latency of a cancelled request is the time until client cleanup completes.
 
 #### Understanding the Latency Metrics
 
