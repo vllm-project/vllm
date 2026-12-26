@@ -504,14 +504,9 @@ class LlavaNextForConditionalGeneration(
 
         patch_embeddings = self._process_image_pixels(image_input)
 
-        image_sizes = image_input.get("image_sizes")
-        if image_sizes is None:
-            batch_size = len(image_input["data"])
-            vision_config = self.config.vision_config
-            default_height = default_width = vision_config.image_size
-            image_sizes = torch.as_tensor(
-                [[default_height, default_width] for _ in range(batch_size)]
-            )
+        image_sizes = self._resolve_image_sizes(
+            image_input.get("image_sizes"), len(patch_embeddings)
+        )
 
         return [
             self._merge_image_patch_embeddings(
