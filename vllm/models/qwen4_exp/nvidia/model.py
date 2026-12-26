@@ -166,12 +166,12 @@ _QWEN4_EXP_IGNORED_MISSING_SUFFIXES = [
 # into adjacent logical shards of a MergedColumnParallelLinear.
 _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
     orig_to_new_stacked={
-        "hyper_connection.input_mix_weight_down.weight": (
-            "hyper_connection.input_mix_weight_down_block_inject.weight",
+        "hyper_connection.input_mix_weight_down.": (
+            "hyper_connection.input_mix_weight_down_block_inject.",
             0,
         ),
-        "hyper_connection.block_inject_weight.weight": (
-            "hyper_connection.input_mix_weight_down_block_inject.weight",
+        "hyper_connection.block_inject_weight.": (
+            "hyper_connection.input_mix_weight_down_block_inject.",
             1,
         ),
         "ple.key_proj": ("ple.kv_proj", 0),
@@ -360,10 +360,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
         )
         self.attn_hyper_connection = GatedResidual(
             hc_config,
+            quant_config=quant_config,
             prefix=maybe_prefix(prefix, "attn_hyper_connection"),
         )
         self.mlp_hyper_connection = GatedResidual(
             hc_config,
+            quant_config=quant_config,
             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
         )
 
@@ -578,6 +580,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             self.hyper_connection_mixer = GatedResidual(
                 hc_config,
                 use_combine=False,
+                quant_config=vllm_config.quant_config,
                 prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
             )
         else:
