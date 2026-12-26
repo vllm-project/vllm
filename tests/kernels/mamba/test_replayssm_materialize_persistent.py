@@ -37,8 +37,7 @@ ACTIVE = {
     # Entries at or past num_reqs are ignored.
     "past_num_reqs": (4, [2, 0, -1, -1, 9, 11]),
 }
-# None: the default grid (one item per program here); small grids make each
-# program loop over many items.
+# None: the default grid; small grids make each program loop over many items.
 NUM_PROGRAMS = [None, 1, 5]
 
 # (Mamba2, state dtype, ring dtype). Mamba2's rings hold the input dtype.
@@ -168,24 +167,65 @@ def test_materialize_matches_publishing_each_request_alone(
     active[: len(entries)] = torch.tensor(entries, dtype=torch.int32)
     before = [s.clone() for s in states]
     reference = [s.clone() for s in states]
-    if num_programs is not None:
-        monkeypatch.setattr(
-            mamba2_replayssm if mamba2 else gdn_replayssm,
-            "replayssm_materialize_num_programs",
-            lambda device, num_items: min(num_items, num_programs),
-        )
-
     for req in entries[:num_reqs]:
         if req >= 0:
             alone = torch.full_like(active, -1)
             alone[0] = req
             launch(reference, *plan, alone, num_reqs=1)
+    if num_programs is not None:
+        monkeypatch.setattr(
+            mamba2_replayssm if mamba2 else gdn_replayssm,
+            "replayssm_materialize_num_programs",
+            lambda device, num_items, *_args: min(num_items, num_programs),
+        )
     launch(states, *plan, active, num_reqs=num_reqs)
 
     for new, ref in zip(states, reference):
         assert torch.equal(new, ref)
     changed = any(not torch.equal(n, b) for n, b in zip(states, before))
     assert changed == (pattern != "none")
+
+
+@pytest.mark.parametrize("num_programs", NUM_PROGRAMS)
+@pytest.mark.parametrize("mamba2", [False, True])
+def test_materialize_inplace_aliasing(monkeypatch, mamba2, num_programs):
+    """In-place publication (`src == dst`) with non-zero replay prefixes must
+    process each (request, layer, tile) exactly once."""
+    set_random_seed(0)
+    device = current_platform.device_type
+    ring_len = 9
+    states, launch = _materializer(
+        mamba2, device, NUM_LAYERS, torch.bfloat16, torch.bfloat16, NUM_SLOTS
+    )
+    slots = torch.empty((NUM_LAYERS, MAX_NUM_REQS), device=device, dtype=torch.int32)
+    for layer in range(NUM_LAYERS):
+        perm = torch.randperm(NUM_SLOTS - 1, device=device)[:MAX_NUM_REQS] + 1
+        slots[layer] = perm.int()
+    ring_start = torch.randint(0, ring_len, (MAX_NUM_REQS,), device=device).int()
+    prefix_len = torch.randint(1, ring_len, (MAX_NUM_REQS,), device=device).int()
+    plan = (slots, slots, ring_start, prefix_len)
+
+    num_reqs, entries = ACTIVE["some"]
+    active = torch.full((MAX_NUM_REQS,), -1, device=device, dtype=torch.int32)
+    active[: len(entries)] = torch.tensor(entries, dtype=torch.int32)
+    before = [s.clone() for s in states]
+    reference = [s.clone() for s in states]
+    for req in entries[:num_reqs]:
+        if req >= 0:
+            alone = torch.full_like(active, -1)
+            alone[0] = req
+            launch(reference, *plan, alone, num_reqs=1)
+    if num_programs is not None:
+        monkeypatch.setattr(
+            mamba2_replayssm if mamba2 else gdn_replayssm,
+            "replayssm_materialize_num_programs",
+            lambda device, num_items, *_args: min(num_items, num_programs),
+        )
+    launch(states, *plan, active, num_reqs=num_reqs)
+
+    for new, ref in zip(states, reference):
+        assert torch.equal(new, ref)
+    assert any(not torch.equal(n, b) for n, b in zip(states, before))
 
 
 @pytest.mark.parametrize("mamba2", [False, True])

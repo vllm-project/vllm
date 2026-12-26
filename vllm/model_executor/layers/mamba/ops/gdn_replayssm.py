@@ -33,6 +33,7 @@ the trackers after rejection sampling with the same predicate.
 import torch
 
 from vllm.model_executor.layers.mamba.ops.replayssm_config import (
+    GDN_MATERIALIZE_PROGRAMS_PER_CU,
     get_replayssm_config,
     replayssm_materialize_num_programs,
 )
@@ -738,87 +739,6 @@ def gdn_replayssm_verify(
     )
 
 
-@triton.jit
-def _gdn_replayssm_materialize_tile(
-    state_ptrs,
-    state_slot_strides,
-    d_cache_ptrs,
-    d_cache_slot_strides,
-    k_cache_ptrs,
-    k_cache_slot_strides,
-    g_cache_ptrs,
-    g_cache_slot_strides,
-    ring_start_ptr,
-    replay_prefix_len_ptr,
-    req,
-    src,
-    dst,
-    pid_l,
-    pid_hv,
-    STATE_DTYPE: tl.constexpr,
-    RING_DTYPE: tl.constexpr,
-    R: tl.constexpr,
-    BH: tl.constexpr,
-    H: tl.constexpr,
-    HV: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    BV: tl.constexpr,
-    DOT_DTYPE: tl.constexpr,
-    RING_FP32: tl.constexpr,
-):
-    """Write one (layer, value head x value tile) of `src`'s checkpoint
-    advanced by a ring prefix into `dst`."""
-    NV: tl.constexpr = V // BV
-    i_hv = pid_hv // NV
-    i_v = pid_hv % NV
-    i_h = i_hv // (HV // H)
-
-    state = tl.load(state_ptrs + pid_l).to(tl.pointer_type(STATE_DTYPE))
-    state_stride = tl.load(state_slot_strides + pid_l)
-    d_cache = tl.load(d_cache_ptrs + pid_l).to(tl.pointer_type(RING_DTYPE))
-    k_cache = tl.load(k_cache_ptrs + pid_l).to(tl.pointer_type(RING_DTYPE))
-    g_cache = tl.load(g_cache_ptrs + pid_l).to(tl.pointer_type(tl.float32))
-
-    start = tl.load(ring_start_ptr + req)
-    n = tl.load(replay_prefix_len_ptr + req)
-    o_k = tl.arange(0, K)
-    o_v = i_v * BV + tl.arange(0, BV)
-    o_hist = tl.arange(0, BH)
-    is_hist = o_hist < n
-    rows = ((start + o_hist) % R).to(tl.int64)
-
-    offs = i_hv * V * K + o_k[:, None] + o_v[None, :] * K
-    b_h = tl.load(state + src * state_stride + offs).to(tl.float32)
-    d_base = d_cache + src * tl.load(d_cache_slot_strides + pid_l) + i_hv * R * V
-    k_base = k_cache + src * tl.load(k_cache_slot_strides + pid_l) + i_h * R * K
-    g_base = g_cache + src * tl.load(g_cache_slot_strides + pid_l) + i_hv * R
-    b_kh = tl.load(
-        k_base + rows[:, None] * K + o_k[None, :],
-        mask=is_hist[:, None],
-        other=0,
-    )
-    b_dh = tl.load(
-        d_base + rows[:, None] * V + o_v[None, :],
-        mask=is_hist[:, None],
-        other=0,
-    ).to(tl.float32)
-    b_Gh = tl.load(g_base + rows, mask=is_hist, other=0.0)
-    g_last = tl.load(g_base + ((start + n - 1 + R) % R), mask=n > 0, other=0.0)
-    b_Dc = b_dh * tl.where(is_hist, tl.exp(g_last - b_Gh), 0.0)[:, None]
-    b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, DOT_DTYPE)
-    b_kh_hi, b_kh_lo = _split_hi_lo(b_kh, DOT_DTYPE)
-    b_kht = tl.trans(b_kh_hi)
-    # As in the verify kernel's fold: the decayed checkpoint starts the
-    # accumulator, scaled like the residual dots.
-    b_h = tl.dot(b_kht, b_Dc_lo, b_h * (tl.exp(g_last) * LO_SCALE))
-    if RING_FP32:
-        # fp32 rings: also the residual of the keys (see the verify kernel).
-        b_h = tl.dot(tl.trans(b_kh_lo), b_Dc_hi, b_h)
-    b_h = tl.dot(b_kht, b_Dc_hi, b_h * LO_UNSCALE)
-    tl.store(state + dst * state_stride + offs, b_h.to(STATE_DTYPE))
-
-
 @triton.jit(do_not_specialize=["num_reqs", "num_layers"])
 def _gdn_replayssm_materialize_kernel(
     state_ptrs,
@@ -857,7 +777,8 @@ def _gdn_replayssm_materialize_kernel(
     head x value tile) work items. The active span is read here, so a step
     without prefix snapshots is one short launch.
     """
-    NUM_TILES: tl.constexpr = HV * (V // BV)
+    NV: tl.constexpr = V // BV
+    NUM_TILES: tl.constexpr = HV * NV
     items_per_req = num_layers * NUM_TILES
     num_items = (
         replayssm_active_span(active_request_indices_ptr, num_reqs, ACTIVE_BLOCK)
@@ -871,34 +792,56 @@ def _gdn_replayssm_materialize_kernel(
         src = tl.load(src_slots_ptr + slot, mask=active, other=PAD_SLOT_ID).to(tl.int64)
         dst = tl.load(dst_slots_ptr + slot, mask=active, other=PAD_SLOT_ID).to(tl.int64)
         if (src != PAD_SLOT_ID) & (dst != PAD_SLOT_ID):
-            _gdn_replayssm_materialize_tile(
-                state_ptrs,
-                state_slot_strides,
-                d_cache_ptrs,
-                d_cache_slot_strides,
-                k_cache_ptrs,
-                k_cache_slot_strides,
-                g_cache_ptrs,
-                g_cache_slot_strides,
-                ring_start_ptr,
-                replay_prefix_len_ptr,
-                req,
-                src,
-                dst,
-                pid_l,
-                item % NUM_TILES,
-                STATE_DTYPE,
-                RING_DTYPE,
-                R,
-                BH,
-                H,
-                HV,
-                K,
-                V,
-                BV,
-                DOT_DTYPE,
-                RING_FP32,
+            pid_hv = item % NUM_TILES
+            i_hv = pid_hv // NV
+            i_v = pid_hv % NV
+            i_h = i_hv // (HV // H)
+
+            state = tl.load(state_ptrs + pid_l).to(tl.pointer_type(STATE_DTYPE))
+            state_stride = tl.load(state_slot_strides + pid_l)
+            d_cache = tl.load(d_cache_ptrs + pid_l).to(tl.pointer_type(RING_DTYPE))
+            k_cache = tl.load(k_cache_ptrs + pid_l).to(tl.pointer_type(RING_DTYPE))
+            g_cache = tl.load(g_cache_ptrs + pid_l).to(tl.pointer_type(tl.float32))
+
+            start = tl.load(ring_start_ptr + req)
+            n = tl.load(replay_prefix_len_ptr + req)
+            o_k = tl.arange(0, K)
+            o_v = i_v * BV + tl.arange(0, BV)
+            o_hist = tl.arange(0, BH)
+            is_hist = o_hist < n
+            rows = ((start + o_hist) % R).to(tl.int64)
+
+            offs = i_hv * V * K + o_k[:, None] + o_v[None, :] * K
+            b_h = tl.load(state + src * state_stride + offs).to(tl.float32)
+            d_base = (
+                d_cache + src * tl.load(d_cache_slot_strides + pid_l) + i_hv * R * V
             )
+            k_base = k_cache + src * tl.load(k_cache_slot_strides + pid_l) + i_h * R * K
+            g_base = g_cache + src * tl.load(g_cache_slot_strides + pid_l) + i_hv * R
+            b_kh = tl.load(
+                k_base + rows[:, None] * K + o_k[None, :],
+                mask=is_hist[:, None],
+                other=0,
+            )
+            b_dh = tl.load(
+                d_base + rows[:, None] * V + o_v[None, :],
+                mask=is_hist[:, None],
+                other=0,
+            ).to(tl.float32)
+            b_Gh = tl.load(g_base + rows, mask=is_hist, other=0.0)
+            g_last = tl.load(g_base + ((start + n - 1 + R) % R), mask=n > 0, other=0.0)
+            b_Dc = b_dh * tl.where(is_hist, tl.exp(g_last - b_Gh), 0.0)[:, None]
+            b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, DOT_DTYPE)
+            b_kh_hi, b_kh_lo = _split_hi_lo(b_kh, DOT_DTYPE)
+            b_kht = tl.trans(b_kh_hi)
+            # As in the verify kernel's fold: the decayed checkpoint starts the
+            # accumulator, scaled like the residual dots.
+            b_h = tl.dot(b_kht, b_Dc_lo, b_h * (tl.exp(g_last) * LO_SCALE))
+            if RING_FP32:
+                # fp32 rings: also the residual of the keys (see the verify kernel).
+                b_h = tl.dot(tl.trans(b_kh_lo), b_Dc_hi, b_h)
+            b_h = tl.dot(b_kht, b_Dc_hi, b_h * LO_UNSCALE)
+            tl.store(state + dst * state_stride + offs, b_h.to(STATE_DTYPE))
 
 
 def gdn_replayssm_materialize(
@@ -945,7 +888,9 @@ def gdn_replayssm_materialize(
     num_tiles = num_v_heads * (head_v_dim // block_v)
     grid = (
         replayssm_materialize_num_programs(
-            src_slots.device, num_reqs * num_layers * num_tiles
+            src_slots.device,
+            num_reqs * num_layers * num_tiles,
+            GDN_MATERIALIZE_PROGRAMS_PER_CU,
         ),
     )
     _gdn_replayssm_materialize_kernel[grid](

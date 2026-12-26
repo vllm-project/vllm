@@ -120,20 +120,23 @@ def _gdn_verify(
     return ("tile", min(_tier(tiers, num_state_heads) or head_v_dim, head_v_dim))
 
 
-# Materialize kernels (GDN and Mamba2) run a persistent grid of at most this
-# many programs per compute unit; each program strides over the (active
-# request, layer, tile) work items. Only the GPU knows how many requests are
-# active (most steps have none), so the grid must not scale with the batch: an
-# idle step then costs one short launch instead of a no-op program per item.
-MATERIALIZE_PROGRAMS_PER_CU = 4
+# Materialize kernels (GDN and Mamba2) run a persistent grid capped per compute
+# unit; each program strides over the (active request, layer, tile) work items.
+# Only the GPU knows how many requests are active (most steps have none), so
+# the grid must not scale with the batch. Caps match SM residency (~167 regs ->
+# 3 for GDN, ~79 regs -> 6 for Mamba2) so active launches avoid a partial wave.
+GDN_MATERIALIZE_PROGRAMS_PER_CU = 3
+MAMBA2_MATERIALIZE_PROGRAMS_PER_CU = 6
 
 
-def replayssm_materialize_num_programs(device: torch.device, num_items: int) -> int:
+def replayssm_materialize_num_programs(
+    device: torch.device, num_items: int, programs_per_cu: int
+) -> int:
     """Persistent grid size for up to `num_items` materialize work items."""
     index = device.index
     if index is None:
         index = torch.accelerator.current_device_index()
-    max_programs = MATERIALIZE_PROGRAMS_PER_CU * num_compute_units(index)
+    max_programs = programs_per_cu * num_compute_units(index)
     return max(1, min(num_items, max_programs))
 
 
