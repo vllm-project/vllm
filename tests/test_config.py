@@ -3912,7 +3912,7 @@ def test_eagle_draft_eplb_opt_out_disables_elastic_ep_on_draft(
 ):
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 4)
-    draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 4)
+    draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 0)
     target_parallel_config = _eplb_parallel_config(0)
     target_parallel_config.enable_elastic_ep = True
 
@@ -3940,8 +3940,9 @@ def test_eagle_draft_eplb_opt_out_disables_elastic_ep_on_draft(
 
 
 @pytest.mark.skip_global_cleanup
-def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("draft_enable_eplb", [True, False])
+def test_dspark_moe_draft_rejects_elastic_ep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draft_enable_eplb: bool
 ):
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
@@ -3949,28 +3950,14 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
     target_parallel_config = _eplb_parallel_config(4)
     target_parallel_config.enable_elastic_ep = True
 
-    with pytest.raises(
-        ValueError,
-        match=(
-            "EPLB for a DSpark draft is not supported with Elastic EP. "
-            "Set speculative_config.draft_enable_eplb=false to disable draft EPLB."
-        ),
-    ):
+    with pytest.raises(ValueError, match="Elastic EP does not support MoE draft"):
         SpeculativeConfig(
             method="dspark",
             num_speculative_tokens=1,
             target_model_config=target_model_config,
             target_parallel_config=target_parallel_config,
+            draft_enable_eplb=draft_enable_eplb,
         )
-
-    speculative_config = SpeculativeConfig(
-        method="dspark",
-        num_speculative_tokens=1,
-        target_model_config=target_model_config,
-        target_parallel_config=target_parallel_config,
-        draft_enable_eplb=False,
-    )
-    assert not speculative_config.draft_enable_eplb
 
 
 @pytest.mark.skip_global_cleanup
