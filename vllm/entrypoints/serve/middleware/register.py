@@ -12,6 +12,10 @@ from vllm.logger import init_logger
 from vllm.tasks import SupportedTask
 
 from .log_response import log_response
+from .request_body_limit import (
+    RequestBodyLimitMiddleware,
+    resolve_http_max_request_body_size,
+)
 
 logger = init_logger(__name__)
 
@@ -21,6 +25,13 @@ def init_entrypoints_middleware(
     app: FastAPI,
     supported_tasks: tuple["SupportedTask", ...],
 ):
+    if (
+        max_body_size := resolve_http_max_request_body_size(
+            getattr(args, "http_max_request_body_size", None)
+        )
+    ) is not None:
+        app.add_middleware(RequestBodyLimitMiddleware, max_body_size=max_body_size)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=args.allowed_origins,
