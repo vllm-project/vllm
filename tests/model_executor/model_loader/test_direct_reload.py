@@ -661,11 +661,14 @@ def test_replace_parameter_keeps_the_target_checkpoint_layout():
 def test_replace_parameter_keeps_only_the_target_reload_fill_flag():
     model = _cold_start(_checkpoint())
     model.mimo.weight.fill_on_reload = True
+    model.mimo.weight.reset_on_reload = 1.0
     replace_parameter(model.proj, "weight", model.mimo.weight)
     assert not hasattr(model.proj.weight, "fill_on_reload")
+    assert not hasattr(model.proj.weight, "reset_on_reload")
     weight = model.mimo.weight
     replace_parameter(model.mimo, "weight", weight.data.t().contiguous())  # kept
     assert model.mimo.weight is weight and weight.fill_on_reload
+    assert weight.reset_on_reload == 1.0
 
 
 def _with_padded_rows(monkeypatch, fn=_pack, flag=True):
@@ -712,6 +715,49 @@ def test_unflagged_padding_keeps_stale_bytes(monkeypatch):
     _reload(model, _checkpoint(1.01))
     expected = _state(_cold_start(_checkpoint(1.01)))
     assert not torch.equal(_state(model)["rows.weight"][1], expected["rows.weight"][1])
+
+
+def test_reset_on_reload_marks_what_the_update_does_not_write(monkeypatch):
+    # rows [4:] stand for scales the checkpoint omits: post-load processing has
+    # to see the mark again, not the converted bytes of the last load
+    _with_padded_rows(monkeypatch, flag=False)
+    with_rows = _ToyModel.__init__
+
+    def with_marked_rows(self):
+        with_rows(self)
+        self.rows.weight.data.fill_(float("nan"))
+        self.rows.weight.reset_on_reload = float("nan")
+        # its loader writes this one without reporting it
+        self.online.weight_scale.reset_on_reload = float("nan")
+
+    monkeypatch.setattr(_ToyModel, "__init__", with_marked_rows)
+    model = _cold_start(_checkpoint())
+    ptrs = _ptrs(_state(model))
+    updated = _checkpoint(1.01)
+    _reload(model, updated)
+    _assert_same(_state(model), _state(_cold_start(updated)))
+    assert _ptrs(_state(model)) == ptrs
+
+    # a tensor that level 2 sleep preserved and the update omits keeps its bytes
+    model.attn.kv_b.weight.reset_on_reload = float("nan")
+    config = SimpleNamespace(
+        **vars(_MODEL_CONFIG), sleep_preserve_parameter_names=["attn.kv_b.*"]
+    )
+    begin_direct_reload(model)  # an update that fails before its finish
+    begin_direct_reload(model)
+    assert model.attn.kv_b.weight.isnan().all()
+    model.load_weights([(n, w) for n, w in updated.items() if "kv_b" not in n])
+    finish_direct_reload(model, config, _DEVICE)
+    _assert_same(_state(model), _state(_cold_start(updated)))
+    del model.attn.kv_b.weight.reset_on_reload
+
+    # a partial update that leaves the layers out keeps their weights
+    kept = ("rows.weight", "online.weight")
+    sent = {n: w for n, w in _checkpoint(1.02).items() if n not in kept}
+    _reload(model, sent, allow_partial=True)
+    assert not any(hasattr(p, "_before_reset") for p in model.parameters())
+    expected = dict(sent, **{n: updated[n] for n in kept})
+    _assert_same(_state(model), _state(_cold_start(expected)))
 
 
 def test_flagged_tensor_shared_from_another_model_not_zeroed(monkeypatch):

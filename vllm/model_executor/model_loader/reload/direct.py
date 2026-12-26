@@ -23,6 +23,11 @@ zero-fills each such tensor this model owns whole, as its checkpoint-layout
 view (padding the loaders skip or fill, and a load plan skips loader fills);
 a tensor shared with another model (draft and target) is zeroed only by its
 owner's `begin`.
+A parameter with a `reset_on_reload` value is filled with it at `begin`, so
+post-load processing sees the entries an update does not write, as on a cold
+start. A linear or MoE layer that a partial update leaves out whole, and a
+parameter that level 2 sleep preserves and the update omits, get their bytes
+back, except in the first update after a dummy start.
 """
 
 import weakref
@@ -212,6 +217,13 @@ def _check_update_complete(
         if params.get(n, n) not in covered
         and not any(fnmatchcase(n, p) for p in preserved)
     )
+    for n in required:
+        # preserved and not sent: undo `begin`'s `reset_on_reload` fill
+        if n not in params or params[n] in covered:
+            continue
+        kept = getattr(params[n], "_before_reset", None)
+        if kept is not None and any(fnmatchcase(n, p) for p in preserved):
+            params[n].data.copy_(kept)
     left_out: set[int] = set()
     if allow_partial:
         # `begin` zero-filled these, so even a partial update must resend them
@@ -250,6 +262,8 @@ def _keep_left_out(
                 "partial update must send all of a layer's parameters or none"
             )
         for p in own:
+            if (kept := getattr(p, "_before_reset", None)) is not None:
+                p.data.copy_(kept)
             if (layout := p.__dict__.pop("_runtime_layout", None)) is not None:
                 shape, stride, dtype, offset = layout
                 p.data = storage_view(p.untyped_storage(), offset, shape, stride, dtype)
@@ -434,6 +448,10 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
             # Reset padding: loaders skip it or fill it, and a load plan skips
             # loader fills. Erases the checkpoint region too.
             t.data.zero_()
+        if (value := getattr(t, "reset_on_reload", None)) is not None:
+            if not hasattr(t, "_before_reset"):  # else kept from a failed update
+                t._before_reset = t.data.clone()
+            t.data.fill_(value)
     logger.info(
         "direct reload: %d tensors viewed back to checkpoint layout", len(views)
     )
@@ -459,6 +477,8 @@ def finish_direct_reload(
     if device.type != "cpu":
         torch.accelerator.synchronize()  # engines may write on other streams
     skip = _keep_left_out(model, sent, left_out)
+    for p in model.parameters():
+        p.__dict__.pop("_before_reset", None)
 
     # One-shot "already processed" guards would make the rerun below a no-op
     # and leave the freshly written checkpoint layout in place. Only quant

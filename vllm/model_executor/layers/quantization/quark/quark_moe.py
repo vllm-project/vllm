@@ -2322,6 +2322,10 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
         layer.register_parameter("w2_input_scale_2", w2_input_scale_2)
         set_weight_attrs(w2_input_scale_2, extra_weight_attrs)
 
+        # Positive, as the conversion refuses negative activation scales.
+        for param in (w13_input_scale_2, w2_input_scale_2):
+            set_weight_attrs(param, {"dummy_weight_value": 1e-2})
+
     def dequantize_weight(
         self, layer: torch.nn.Module
     ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:

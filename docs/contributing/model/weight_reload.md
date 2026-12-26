@@ -225,6 +225,11 @@ modules.
   update: set `param.fill_on_reload = True` at construction. Begin zeroes the
   whole tensor, so every update must resend it. `MergedColumnParallelLinear(padding_size=...)` and
   `RoutedExperts` already do this.
+- **Mark entries a checkpoint may omit.** Post-load processing overwrites the
+  value they were constructed with. Set `param.reset_on_reload = value` at
+  construction to start every update from it, as `ModelOptNvFp4FusedMoE` does
+  with NaN for its scales. Use it on linear and MoE layers only: a partial
+  update restores no other layer it leaves out.
 - **Wrappers delegate.** A quant method that wraps another (as
   `FusedMoEModularMethod` does for LoRA MoE) forwards
   `process_weights_after_loading` to the wrapped one.
@@ -280,7 +285,7 @@ See also [Base Classes and Custom Engines](../../training/weight_updates/engines
   yourself, report it with `mark_loaded(model, param_name)`, using the
   model's parameter name, not the checkpoint name.
 - **Order your streams.** Writes on a side stream must wait on the caller's
-  stream, which begin uses to zero-fill padding.
+  stream, which begin uses to fill padding and `reset_on_reload` parameters.
 - **Send every weight.** Each update covers every checkpoint parameter the
   model owns, with the exceptions listed in
   [Direct Weight Reload](../../training/weight_updates/direct_reload.md#how-it-works).
