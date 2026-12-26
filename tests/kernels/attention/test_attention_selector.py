@@ -12,6 +12,7 @@ from vllm.config import (
     AttentionConfig,
     CacheConfig,
     ParallelConfig,
+    SpeculativeConfig,
     VllmConfig,
     set_current_vllm_config,
 )
@@ -383,6 +384,43 @@ def test_dflash_dspark_model_tag_skips_pcp_backend_requirement(pcp_size, tag):
 
     expected = pcp_size > 1 and tag == "backbone"
     assert [config.use_pcp for config in selector_configs] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("tag", "expected"),
+    [
+        ("backbone", True),
+        ("dspark_head", False),
+        ("dflash_head", False),
+        ("eagle_head", True),
+        ("draft_model", True),
+    ],
+)
+def test_model_tag_adaptive_verification_gate(tag, expected):
+    from vllm.compilation.backends import set_model_tag
+
+    with patch("vllm.platforms.current_platform", CpuPlatform()):
+        vllm_config = VllmConfig()
+    vllm_config.speculative_config = SpeculativeConfig(
+        method="suffix", enable_adaptive_verification=True
+    )
+    selector_configs: list[AttentionSelectorConfig] = []
+
+    def record_selection(backend, attn_selector_config, num_heads=None, **kwargs):
+        selector_configs.append(attn_selector_config)
+        return object
+
+    tag_ctx = nullcontext() if tag == "backbone" else set_model_tag(tag)
+    with (
+        set_current_vllm_config(vllm_config),
+        patch("vllm.v1.attention.selector._cached_get_attn_backend", record_selection),
+        tag_ctx,
+    ):
+        get_attn_backend(16, torch.bfloat16, None)
+
+    assert [config.use_adaptive_verification for config in selector_configs] == [
+        expected
+    ]
 
 
 @pytest.mark.parametrize("auto_value", ["auto", "AUTO", "Auto"])
@@ -899,3 +937,89 @@ def test_gemma4_without_fa4_backend(architecture, kv_cache_dtype, expected):
     ):
         Gemma4Config.verify_and_update_config(config)
     assert config.attention_config.backend == AttentionBackendEnum[expected]
+
+
+def _dspark_adaptive_vllm_config(
+    *,
+    hf_overrides: dict | None = None,
+    **engine_args,
+) -> VllmConfig:
+    from vllm.engine.arg_utils import EngineArgs
+
+    overrides = {"index_topk": 8192, "index_kpool": 64}
+    if hf_overrides is not None:
+        overrides.update(hf_overrides)
+    return EngineArgs(
+        model="deepseek-ai/DeepSeek-V2-Lite-Chat",
+        speculative_config={
+            "method": "dspark",
+            "enable_adaptive_verification": True,
+            "num_speculative_tokens": 3,
+            "draft_sample_method": "probabilistic",
+            "rejection_sample_method": "block",
+        },
+        kv_cache_dtype="fp8",
+        hf_overrides=overrides,
+        **engine_args,
+    ).create_engine_config()
+
+
+@blackwell_only
+def test_varlen_gate_keeps_trtllm_sparse_backend_selectable(blackwell_selection):
+    from vllm.v1.attention.selector import get_attn_backend
+
+    with set_current_vllm_config(_dspark_adaptive_vllm_config()):
+        backend = get_attn_backend(
+            576, torch.bfloat16, "fp8", use_mla=True, use_sparse=True
+        )
+    assert backend.get_name() == "FLASHINFER_MLA_SPARSE"
+
+
+@blackwell_only
+def test_dspark_adaptive_verification_rejects_flashmla_sparse(blackwell_selection):
+    from vllm.v1.attention.selector import get_attn_backend
+
+    config = _dspark_adaptive_vllm_config(hf_overrides={"qk_nope_head_dim": 64})
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(ValueError) as excinfo,
+    ):
+        get_attn_backend(576, torch.bfloat16, "fp8", use_mla=True, use_sparse=True)
+    reasons = str(excinfo.value)
+    assert "variable-length decode cudagraph" in reasons
+    assert "qk_nope_head_dim" in reasons
+
+
+@blackwell_only
+def test_varlen_gate_defers_without_current_config():
+    """Selection contexts without a current config must not reject."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
+
+    assert FlashMLASparseBackend.supports_varlen_decode_cudagraph()
+    assert FlashInferBackend.supports_varlen_decode_cudagraph()
+
+
+@blackwell_only
+def test_flashinfer_backend_varlen_support(blackwell_selection, monkeypatch):
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+    # external_launcher configs set this in os.environ; restore it afterwards.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    varlen = FlashInferBackend.supports_varlen_decode_cudagraph
+    with set_current_vllm_config(_dspark_adaptive_vllm_config()):
+        assert varlen() is True
+    with set_current_vllm_config(
+        _dspark_adaptive_vllm_config(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=8,
+            distributed_executor_backend="external_launcher",
+        )
+    ):
+        assert varlen() is False
+    with set_current_vllm_config(
+        _dspark_adaptive_vllm_config(
+            attention_config=AttentionConfig(use_non_causal=True)
+        )
+    ):
+        assert varlen() is False
