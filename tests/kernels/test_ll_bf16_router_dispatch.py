@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Device-free dispatch and split-K default tests for the SM12x ll_bf16 router path."""
+"""Device-free dispatch and split-K default tests for the ll_bf16 router path."""
 
 import pytest
 import torch
@@ -20,7 +20,9 @@ class _Platform:
         return False
 
     def is_device_capability(self, capability) -> bool:
-        return False
+        if isinstance(capability, tuple):
+            capability = 10 * capability[0] + capability[1]
+        return self._capability == capability
 
     def is_device_capability_family(self, capability: int) -> bool:
         return self._capability // 10 == capability // 10
@@ -136,13 +138,17 @@ def test_sm120_gate_linear_ll_bf16_guards(monkeypatch, params_dtype, bias, out_d
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-def test_sm120_gate_linear_dispatch_limit(monkeypatch, compiled):
+@pytest.mark.parametrize(("capability", "limit"), [(90, 16), (100, 16), (120, 32)])
+@pytest.mark.parametrize("small_first", [False, True])
+def test_gate_linear_dispatch_limit(
+    monkeypatch, compiled, capability, limit, small_first
+):
     """The batch size selects the kernel at run time, also in a compiled graph.
 
     vLLM drops the Dynamo guards, so a Python branch on the batch size keeps
     the choice of the first traced batch.
     """
-    gate = _make_router_gate_linear(monkeypatch).to(_DEVICE)
+    gate = _make_router_gate_linear(monkeypatch, capability=capability).to(_DEVICE)
     from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
 
     calls = []
@@ -158,19 +164,30 @@ def test_sm120_gate_linear_dispatch_limit(monkeypatch, compiled):
     monkeypatch.setattr(ll_bf16, "ll_bf16_gemm", fake_ll_bf16)
     monkeypatch.setattr(torch, "mm", fake_mm)
     if compiled:
+        # Dropped guards can reuse a previous case's platform-specific limit.
+        torch.compiler.reset()
         gate.compile(
             backend="eager",
             fullgraph=True,
             dynamic=True,
             options={"guard_filter_fn": torch.compiler.skip_all_guards_unsafe},
         )
-    for tokens, kernel in ((40, "mm"), (33, "mm"), (32, "ll_bf16"), (1, "ll_bf16")):
+    cases = [(40, "mm"), (limit + 1, "mm"), (limit, "ll_bf16"), (1, "ll_bf16")]
+    if small_first:
+        cases = cases[2:3] + cases[:2] + cases[3:]
+    for tokens, kernel in cases:
         x = torch.randn(tokens, 5120, dtype=torch.bfloat16, device=_DEVICE)
         out, bias = gate(x)
         assert bias is None
         assert out.shape == (tokens, 384)
         assert out.dtype == torch.float32
         assert calls.pop() == (kernel, tokens)
+
+    empty = x.new_empty((0, x.shape[1]))
+    out, _ = gate(empty)
+    assert out.shape == (0, 384)
+    assert out.dtype == torch.float32
+    assert not calls
 
 
 @pytest.mark.parametrize(
