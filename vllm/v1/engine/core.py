@@ -396,6 +396,13 @@ class EngineCore:
             scheduler_block_size,
             hash_block_size,
         )
+        if vllm_config.cache_config.enable_prefix_caching and any(
+            group.prefix_cacheable for group in kv_cache_groups
+        ):
+            logger.info(
+                "Local prefix cache hits require at least %d shared prefix tokens.",
+                cache_hit_alignment_tokens,
+            )
         for config in (scheduler_kv_cache_config, *worker_configs):
             config.hash_block_size = hash_block_size
             config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
