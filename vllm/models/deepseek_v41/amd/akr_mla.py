@@ -24,6 +24,7 @@ from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
+    apply_lora_if_wrapped,
     decode_rows,
     mxfp8_linear,
     prepared,
@@ -130,7 +131,11 @@ def wo_a_rows_ok(layer, m: int) -> bool:
 
 def wo_a(layer, attn_out: QuantizedActivation) -> QuantizedActivation | None:
     """wo_a's MXFP8 output for wo_b, or None, having launched nothing."""
-    if not wo_a_serves(layer, attn_out):
+    from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
+
+    if not wo_a_serves(layer, attn_out) or (
+        not layer.akr.want_codes and not takes_rocm_mxfp8_input(layer.wo_b)
+    ):
         return None
     codes, scale = layer.akr.wo_a(attn_out.data, attn_out.scale)
     return quant_activation(codes, scale, attn_out.orig_dtype)
@@ -152,7 +157,8 @@ def wo_a_wo_b(layer, attn_out: QuantizedActivation) -> torch.Tensor | None:
     # the entry decides on the row count, which wo_a's bf16 output shares
     if not covered(st.wo_b.op, st.wo_b.blocker(attn_out.data)):
         return None
-    return st.wo_b(st.wo_a_bf16(attn_out.data, attn_out.scale))
+    z_bf16 = st.wo_a_bf16(attn_out.data, attn_out.scale)
+    return apply_lora_if_wrapped(layer.wo_b, z_bf16, st.wo_b(z_bf16))
 
 
 def post_load(model, draft: bool) -> None:
@@ -170,17 +176,25 @@ def post_load(model, draft: bool) -> None:
             and layer._plain_fp8_kv
             and layer._use_aiter_sparse_mla
         )
+        # Leave grouped wo_a on stock when LoRA-wrapped (no silent LoRA bypass).
+        wo_a_has_lora = hasattr(layer.wo_a, "base_layer")
         w = getattr(layer.wo_a, "weight_preshuffled", None)
         scale = getattr(layer.wo_a, "weight_scale", None)
-        if ROUTES.on("wo_a") and w is not None and scale is not None:
+        if (
+            ROUTES.on("wo_a")
+            and not wo_a_has_lora
+            and w is not None
+            and scale is not None
+        ):
             st.wo_a = prepared(
                 "wo_a",
                 prepare_mxfp8_grouped_gemm(w, scale, layer.n_local_groups),
             )
+        wo_b_base = getattr(layer.wo_b, "base_layer", layer.wo_b)
         if (
             ROUTES.on("wo_b")
             and st.wo_a is not None
-            and getattr(layer.wo_b, "tp_size", 1) == 1
+            and getattr(wo_b_base, "tp_size", 1) == 1
         ):
             st.wo_b = prepared("wo_b", mxfp8_linear(layer.wo_b))
             if st.wo_b is not None:

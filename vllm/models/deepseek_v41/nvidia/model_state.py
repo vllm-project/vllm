@@ -702,6 +702,18 @@ class DeepseekV41ModelState(DefaultModelState):
             is_padding = self._kept_is_padding[:num_padded]
             is_padding[:num_real].fill_(False)
             is_padding[num_real:].fill_(True)
+        q_ends = np.cumsum(query_lens, dtype=np.int64)
+        rows_cpu = (
+            np.concatenate(
+                [
+                    np.arange(int(qe - kl), int(qe), dtype=np.int64)
+                    for qe, kl in zip(q_ends, kept_lens)
+                    if kl > 0
+                ]
+            )
+            if num_tokens > 0
+            else np.empty(0, dtype=np.int64)
+        )
         layers.replay_batch = ReplayBatch(
             self._kept_rows[:num_tokens],
             create_forward_context(
@@ -717,6 +729,7 @@ class DeepseekV41ModelState(DefaultModelState):
             ),
             run_graph,
             num_padded if self.pcp_size > 1 else None,
+            rows_cpu=rows_cpu,
         )
 
     def capture_inner_cudagraphs(

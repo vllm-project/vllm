@@ -16,6 +16,7 @@ break out to the replay batch, which may run in a graph of its own
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -36,6 +37,7 @@ class ReplayBatch:
     forward_context: ForwardContext
     run_graph: Callable[..., tuple[torch.Tensor, ...]] | None = None
     num_padded: int | None = None
+    rows_cpu: np.ndarray | None = None
 
 
 class DecoderReplayLayers:
@@ -71,6 +73,63 @@ class DecoderReplayLayers:
         # this many tokens or more break out to the replay batch.
         self.trim_threshold: int | None = None
         self._break_outputs: list[torch.Tensor] | None = None
+        self._punica_wrapper: object | None = None
+        self._punica_searched = False
+
+    def _get_punica_wrapper(self):
+        if self._punica_searched:
+            return self._punica_wrapper
+        self._punica_searched = True
+        model = getattr(self.run_layers, "__self__", None)
+        if model is not None and hasattr(model, "layers"):
+            start = getattr(model, "decoder_replay_start", 0)
+            for layer in model.layers[start:]:
+                for mod in layer.modules():
+                    pw = getattr(mod, "punica_wrapper", None)
+                    if pw is not None and hasattr(pw, "token_mapping_meta"):
+                        self._punica_wrapper = pw
+                        return pw
+        return None
+
+    def _slice_lora_meta_inplace(
+        self, pw, replay_batch: ReplayBatch
+    ) -> tuple[np.ndarray | None, torch.Tensor]:
+        """Mutate `pw.token_mapping_meta` in place so captured replay graphs keep
+        valid static pointers and read sliced indices."""
+        meta = pw.token_mapping_meta
+        saved_cpu = getattr(meta, "token_lora_slots_cpu", None)
+        if saved_cpu is not None:
+            saved_cpu = saved_cpu.copy()
+        orig_tok = pw.token_lora_indices
+        bd = getattr(replay_batch.forward_context, "batch_descriptor", None)
+        num_padded = (
+            replay_batch.num_padded
+            if replay_batch.num_padded is not None
+            else (
+                bd.num_tokens
+                if replay_batch.run_graph is not None and bd is not None
+                else None
+            )
+        )
+        if hasattr(meta, "slice_rows"):
+            meta.slice_rows(
+                orig_tok,
+                replay_batch.rows,
+                num_padded,
+                rows_cpu=replay_batch.rows_cpu,
+                inplace=True,
+            )
+            return saved_cpu, orig_tok
+        n_rows = int(replay_batch.rows.numel())
+        need = max(n_rows, int(num_padded)) if num_padded is not None else n_rows
+        sub_tok = orig_tok.index_select(0, replay_batch.rows)
+        if need > n_rows:
+            pad = torch.full(
+                (need - n_rows,), -1, dtype=sub_tok.dtype, device=sub_tok.device
+            )
+            sub_tok = torch.cat((sub_tok, pad), dim=0)
+        meta.prepare_tensors(sub_tok)
+        return saved_cpu, orig_tok
 
     def __call__(
         self, hidden_states: torch.Tensor | MoEOutput, *states: torch.Tensor | None
@@ -120,22 +179,35 @@ class DecoderReplayLayers:
         assert isinstance(hidden_states, torch.Tensor)
         rows = replay_batch.rows
         inputs = (hidden_states, *states)
-        with override_forward_context(replay_batch.forward_context):
-            if replay_batch.run_graph is not None:
-                row_outputs = replay_batch.run_graph(rows, inputs)
-            else:
-                row_inputs = [
-                    None if t is None else t.index_select(0, rows) for t in inputs
-                ]
-                if replay_batch.num_padded is not None:
-                    padding = replay_batch.num_padded - rows.numel()
+        pw = self._get_punica_wrapper()
+        saved_lora: tuple[np.ndarray | None, torch.Tensor] | None = None
+        if pw is not None:
+            saved_lora = self._slice_lora_meta_inplace(pw, replay_batch)
+        try:
+            with override_forward_context(replay_batch.forward_context):
+                if replay_batch.run_graph is not None:
+                    row_outputs = replay_batch.run_graph(rows, inputs)
+                else:
                     row_inputs = [
-                        None
-                        if t is None
-                        else torch.cat((t, t.new_zeros((padding, *t.shape[1:]))))
-                        for t in row_inputs
+                        None if t is None else t.index_select(0, rows) for t in inputs
                     ]
-                row_outputs = self.run_layers(*row_inputs)
+                    if replay_batch.num_padded is not None:
+                        padding = replay_batch.num_padded - rows.numel()
+                        row_inputs = [
+                            None
+                            if t is None
+                            else torch.cat((t, t.new_zeros((padding, *t.shape[1:]))))
+                            for t in row_inputs
+                        ]
+                    row_outputs = self.run_layers(*row_inputs)
+        finally:
+            if pw is not None and saved_lora is not None:
+                saved_cpu, orig_tok = saved_lora
+                meta = pw.token_mapping_meta
+                if saved_cpu is not None and hasattr(meta, "prepare_from_cpu"):
+                    meta.prepare_from_cpu(saved_cpu)
+                else:
+                    meta.prepare_tensors(orig_tok)
         # The trimmed rows' outputs stay zero; nothing reads them.
         num_tokens = hidden_states.shape[0]
         return tuple(

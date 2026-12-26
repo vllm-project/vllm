@@ -41,6 +41,8 @@ class QuantizedActivation:
     orig_shape: torch.Size
     quant_key: QuantKey
     scale_layout: ScaleLayout | None = None
+    # Optional unquantized activation retained for fused side branches (e.g. LoRA).
+    source: torch.Tensor | None = None
 
     def flatten(self) -> "QuantizedActivation":
         """Return a view with all leading dimensions collapsed into one.
@@ -49,14 +51,18 @@ class QuantizedActivation:
         with the data; per-tensor and pre-flattened (e.g. swizzled) scales are
         kept as they are.
         """
-        data, scale = self.data, self.scale
+        data, scale, source = self.data, self.scale, self.source
         if data.ndim > 2:
             if scale.ndim == data.ndim:
                 scale = scale.view(-1, scale.shape[-1])
             data = data.view(-1, data.shape[-1])
+        if source is not None and source.ndim > 2:
+            source = source.view(-1, source.shape[-1])
         *lead, hidden = self.orig_shape
         orig_shape = torch.Size((math.prod(lead), hidden))
-        return replace(self, data=data, scale=scale, orig_shape=orig_shape)
+        return replace(
+            self, data=data, scale=scale, orig_shape=orig_shape, source=source
+        )
 
     def weak_ref(self) -> "QuantizedActivation":
         """Return a copy with non-owning tensor references for CUDA graph replay."""
@@ -66,6 +72,7 @@ class QuantizedActivation:
             self,
             data=weak_ref_tensor(self.data),
             scale=weak_ref_tensor(self.scale),
+            source=None if self.source is None else weak_ref_tensor(self.source),
         )
 
 
