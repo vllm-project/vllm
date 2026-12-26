@@ -841,6 +841,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
             dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
             sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
+            trailing_null_blocks=[
+                getattr(g.manager_config.params, "num_speculative_blocks", 0)
+                for g in kv_cache_groups
+            ],
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,

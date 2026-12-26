@@ -2183,6 +2183,8 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         self.prefix_caching = params.enable_prefix_caching
         self.num_speculative_blocks: int = params.num_speculative_blocks
+        self.lazy_spec_blocks: bool = False
+        self._req_spec_blocks: dict[str, int] = {}
         self.prefill_checkpoint_alignment = params.prefill_checkpoint_alignment
         self.has_prefill_checkpoint_blocks = (
             self.enable_caching and params.num_prefill_checkpoint_blocks > 0
@@ -2494,6 +2496,18 @@ class MambaManager(SingleTypeKVCacheManager):
             new_computed_blocks[-1]
         )
 
+    def _resolve_spec_blocks(
+        self, request_id: str, num_spec_tokens: int | None
+    ) -> tuple[int, int]:
+        if not self.lazy_spec_blocks or not self.prefix_caching:
+            return self.num_speculative_blocks, self.num_speculative_blocks
+        prev_k = self._req_spec_blocks.get(request_id, 0)
+        if num_spec_tokens is None:
+            # Conservative upper bound for admission/reservation queries.
+            return prev_k, self.num_speculative_blocks
+        target_k = min(self.num_speculative_blocks, max(prev_k, num_spec_tokens))
+        return prev_k, target_k
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -2506,6 +2520,7 @@ class MambaManager(SingleTypeKVCacheManager):
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
         retention_interval: int | None = None,
+        num_spec_tokens: int | None = None,
     ) -> int:
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
@@ -2529,12 +2544,11 @@ class MambaManager(SingleTypeKVCacheManager):
             # We can ignore lookahead tokens because current draft models don't have
             # mamba layers.
             num_tokens = num_tokens_main_model
+            prev_k, target_k = self._resolve_spec_blocks(request_id, num_spec_tokens)
 
             # NOTE(tdouble): this is an over-estimate of how many blocks we need because
             # num_tokens can include draft tokens that will later be rejected.
-            num_required_blocks = (
-                cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
-            )
+            num_required_blocks = cdiv(num_tokens, self.block_size) + target_k
             blocks_allocated = request_id in self._allocated_block_reqs
             req_blocks = self.req_to_blocks[request_id]
             num_hit_blocks = len(new_computed_blocks) + len(req_blocks)
@@ -2555,7 +2569,11 @@ class MambaManager(SingleTypeKVCacheManager):
                 num_external_blocks = num_hit_blocks - num_local_blocks
             num_table_new_blocks = max(num_required_blocks - num_hit_blocks, 0)
             if num_table_new_blocks > 0:
-                table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
+                table_cap = (
+                    1 + max(target_k - prev_k, 0)
+                    if blocks_allocated
+                    else 1 + target_k
+                )
                 num_table_new_blocks = min(num_table_new_blocks, table_cap)
 
             has_partial_hit = (
@@ -2582,7 +2600,11 @@ class MambaManager(SingleTypeKVCacheManager):
             return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
-        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+        self,
+        request_id: str,
+        num_tokens: int,
+        num_tokens_main_model: int,
+        num_spec_tokens: int | None = None,
     ) -> list[KVCacheBlock]:
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
@@ -2599,33 +2621,30 @@ class MambaManager(SingleTypeKVCacheManager):
             # We can ignore lookahead tokens because current draft models don't have
             # mamba layers.
             num_tokens = num_tokens_main_model
+            prev_k, target_k = self._resolve_spec_blocks(request_id, num_spec_tokens)
             req_blocks: list[KVCacheBlock] = self.req_to_blocks[request_id]
             # NOTE(tdouble): this is an over-estimate of how many blocks we need because
             # num_tokens can include draft tokens that will later be rejected.
-            num_required_blocks = (
-                cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
-            )
+            num_required_blocks = cdiv(num_tokens, self.block_size) + target_k
             partial_hit = self._partial_hit_reqs.get(request_id)
             has_partial_hit = partial_hit is not None
             prev_block_len = len(req_blocks)
             blocks_allocated = request_id in self._allocated_block_reqs
 
             if num_required_blocks > prev_block_len:
-                # Record the last state block
+                num_skipped_blocks = num_required_blocks - target_k - 1
+                # Record the last state block when the running base block advances.
                 if blocks_allocated:
                     # We always save the running state at the last
-                    # (1 + num_speculative_blocks) block
-                    self.last_state_block_idx[request_id] = (
-                        prev_block_len - 1 - self.num_speculative_blocks
-                    )
+                    # (1 + prev_k) block.
+                    prev_base_idx = prev_block_len - 1 - prev_k
+                    if num_skipped_blocks > prev_base_idx:
+                        self.last_state_block_idx[request_id] = prev_base_idx
                 elif prev_block_len > 0:
                     # When a new request hits the prefix cache, the last block
                     # saves the hit state.
                     self.last_state_block_idx[request_id] = prev_block_len - 1
 
-                num_skipped_blocks = (
-                    num_required_blocks - self.num_speculative_blocks - 1
-                )
                 if prev_block_len < num_skipped_blocks:
                     req_blocks.extend(
                         [
@@ -2634,11 +2653,9 @@ class MambaManager(SingleTypeKVCacheManager):
                         ]
                     )
 
-                if blocks_allocated:
+                if blocks_allocated and prev_k > 0:
                     # Relocate exclusively owned scratch blocks this step leaves behind.
-                    for block_idx in range(
-                        prev_block_len - self.num_speculative_blocks, prev_block_len
-                    ):
+                    for block_idx in range(prev_block_len - prev_k, prev_block_len):
                         if block_idx < num_skipped_blocks:
                             self._relocate_speculative_block(req_blocks, block_idx)
                         else:
@@ -2652,10 +2669,12 @@ class MambaManager(SingleTypeKVCacheManager):
             # over-allocated at last round.
             if num_new_blocks == 0:
                 self._allocated_block_reqs.add(request_id)
+                if self.lazy_spec_blocks:
+                    self._req_spec_blocks[request_id] = target_k
                 return []
 
             max_table_new_blocks = (
-                1 if blocks_allocated else 1 + self.num_speculative_blocks
+                1 + max(target_k - prev_k, 0) if blocks_allocated else 1 + target_k
             )
             assert num_table_new_blocks <= max_table_new_blocks
             new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
@@ -2696,6 +2715,8 @@ class MambaManager(SingleTypeKVCacheManager):
                     returned_blocks = [cow_block] + returned_blocks
             req_blocks.extend(new_blocks)
             self._allocated_block_reqs.add(request_id)
+            if self.lazy_spec_blocks:
+                self._req_spec_blocks[request_id] = target_k
             self._partial_hit_reqs.pop(request_id, None)
             returned_blocks.extend(new_blocks)
             return returned_blocks
@@ -2805,6 +2826,7 @@ class MambaManager(SingleTypeKVCacheManager):
         return self.kv_cache_group_id, source_block, boundary_tokens
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._req_spec_blocks.pop(request_id, None)
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
             self.last_state_block_idx.pop(request_id, None)
