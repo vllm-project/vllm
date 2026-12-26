@@ -744,6 +744,7 @@ def kv_cache_lent_for_weight_update(
     *,
     reclaimable: bool,
     fail_if_short: bool,
+    extra_bytes: int = 0,
 ) -> Generator[None]:
     """Make room for a layerwise weight update of model within the context.
 
@@ -758,7 +759,11 @@ def kv_cache_lent_for_weight_update(
         yield
         return
     lent = _release_for_weight_update(
-        kv_cache, model, reclaimable=reclaimable, fail_if_short=fail_if_short
+        kv_cache,
+        model,
+        reclaimable=reclaimable,
+        fail_if_short=fail_if_short,
+        extra_bytes=extra_bytes,
     )
     # Weight processing allocates through torch, beyond the cap sized for
     # serving.
@@ -784,13 +789,18 @@ def _release_for_weight_update(
     *,
     reclaimable: bool,
     fail_if_short: bool,
+    extra_bytes: int = 0,
 ) -> bool:
     """Whether kv_cache was released to fit the update; see the caller."""
     if not kv_cache.buffer.physical_bytes:
         # Released by sleep or release_kv_cache_memory(), which also restores it.
         return False
     layer_bytes = max_layer_reload_bytes(model)
-    needed = WEIGHT_UPDATE_PEAK_LAYER_FACTOR * layer_bytes
+    needed = (
+        KV_CACHE_NON_TORCH_RESERVE_BYTES
+        + WEIGHT_UPDATE_PEAK_LAYER_FACTOR * layer_bytes
+        + extra_bytes
+    )
     free = (
         current_platform.free_device_memory()
         + torch.accelerator.memory_reserved()

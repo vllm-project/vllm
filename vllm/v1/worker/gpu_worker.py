@@ -1996,6 +1996,9 @@ class Worker(WorkerBase):
                 draft_model or self.model_runner.get_model(),
                 reclaimable=self._kv_cache_reclaimable,
                 fail_if_short=False,
+                extra_bytes=getattr(
+                    self.weight_transfer_engine, "receive_buffer_bytes", 0
+                ),
             )
         )
         self._weight_update_active = True
