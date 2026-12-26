@@ -12,7 +12,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
     with_cancellation,
 )
 
-from .protocol import TokenEmbeddingRequest
+from .protocol import TokenEmbeddingRequest, TokenEmbeddingResponse
 from .serving import ServingTokenEmbedding
 
 router = APIRouter()
@@ -25,6 +25,7 @@ def token_embedding(request: Request) -> ServingTokenEmbedding:
 @router.post(
     "/v1/embeddings",
     dependencies=[Depends(validate_json_request)],
+    response_model=TokenEmbeddingResponse,
     responses={
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},

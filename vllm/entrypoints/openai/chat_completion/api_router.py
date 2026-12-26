@@ -85,6 +85,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
 @router.post(
     "/v1/chat/completions/batch",
     dependencies=[Depends(validate_json_request)],
+    response_model=ChatCompletionResponse,
     responses={
         HTTPStatus.OK.value: {},
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},

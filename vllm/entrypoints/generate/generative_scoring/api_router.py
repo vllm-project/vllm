@@ -27,6 +27,7 @@ def generative_scoring(request: Request) -> ServingGenerativeScoring | None:
 @router.post(
     "/generative_scoring",
     dependencies=[Depends(validate_json_request)],
+    response_model=GenerativeScoringResponse,
     responses={
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
