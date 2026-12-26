@@ -399,6 +399,7 @@ pub(crate) fn loaded_tool_search_request(searched: bool) -> ChatRequest {
                 content: vec![ChatContentPart::tool_reference("get_weather")].into(),
                 tool_call_id: "call_1".to_string(),
                 tools: Some(vec![get_weather]),
+                name: None,
             },
             ChatMessage::user("go on"),
         ]);
