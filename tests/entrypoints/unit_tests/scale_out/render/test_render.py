@@ -10,7 +10,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import meteorjson
 import pytest
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
 
 from tests.entrypoints.unit_tests.openai.chat_completion.test_serving_chat import (
     MockModelConfig,
@@ -37,6 +39,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     PlaceholderRangeInfo,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
@@ -97,6 +100,15 @@ def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
     )
     monkeypatch.setattr(serving, "_check_model", AsyncMock(return_value=None))
     return serving
+
+
+def _render_http_client(serving: ServingRender) -> TestClient:
+    app = FastAPI()
+    init_exception_handler(app)
+    app.include_router(router)
+    app.state.serving_render = serving
+    app.state.args = SimpleNamespace(log_error_stack=False)
+    return TestClient(app)
 
 
 @pytest.mark.asyncio
@@ -470,3 +482,26 @@ async def test_render_responses_carries_reasoning_parser_kwargs(
         assert kwargs == {}
     else:
         assert kwargs["enable_thinking"] is False
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("header_value", ["", "   ", "\t\n"])
+def test_completions_render_ignores_empty_or_whitespace_x_request_id(
+    monkeypatch: pytest.MonkeyPatch, header_value: str
+):
+    """POST /v1/completions/render must ignore empty or whitespace X-Request-Id
+    and fall back to the body request_id."""
+    serving = _build_serving_render(monkeypatch)
+    monkeypatch.setattr(
+        serving.online_renderer,
+        "render_completion",
+        AsyncMock(return_value=[{"prompt_token_ids": [7, 8, 9]}]),
+    )
+    response = _render_http_client(serving).post(
+        "/v1/completions/render",
+        json={"model": MODEL_NAME, "prompt": "Hello", "request_id": "body-id"},
+        headers={"X-Request-Id": header_value},
+    )
+
+    assert response.status_code == 200
+    assert [item["request_id"] for item in response.json()] == ["cmpl-body-id"]
