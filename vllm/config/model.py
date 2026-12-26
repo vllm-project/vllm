@@ -1742,21 +1742,14 @@ class ModelConfig:
                 "Supported models implement the `SupportsPP` interface."
             )
 
-        # With a smaller Q group, only the layer knows whether it replicates Q.
-        q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
-        if q_tp == tensor_parallel_size:
-            self.verify_dcp(parallel_config)
-
-        self._verify_mm_tensor_ipc(parallel_config)
-
-    def verify_dcp(self, parallel_config: ParallelConfig) -> None:
-        total_num_attention_heads = self.model_arch_config.total_num_attention_heads
-        tensor_parallel_size = parallel_config.tensor_parallel_size
         prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
+        q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
         if (
             decode_context_parallel_size > prefill_context_parallel_size
             and not self.use_mla
+            # With replicated queries, a DCP group's ranks share all their heads.
+            and q_tp == tensor_parallel_size
         ):
             if decode_context_parallel_size % prefill_context_parallel_size != 0:
                 raise ValueError(
@@ -1829,7 +1822,6 @@ class ModelConfig:
                         f"dcp_size // pcp_size ({dcp_over_tp}) for GQA/MQA."
                     )
 
-    def _verify_mm_tensor_ipc(self, parallel_config: ParallelConfig) -> None:
         # torch_shm uses a single IPC queue to rank 0; DP>1 is
         # incompatible because API servers can't know which
         # CoreEngine the scheduler will assign work to. TP>1 is
