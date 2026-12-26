@@ -2376,3 +2376,17 @@ class TestThinkMarkupWithoutReasoningParser:
         assert tool_calls is not None and len(tool_calls) == 1
         assert tool_calls[0].name == "get_weather"
         assert content == think
+
+
+def test_single_pass_parse_flushes_post_tool_content():
+    """Non-streaming parse() must not leave post-tool content in _deferred_content."""
+    engine = _make_engine(_hermes_config())
+    text = (
+        "Intro text.<tool_call>\n"
+        '{"name": "get_weather", "arguments": {"city": "Paris"}}\n'
+        "</tool_call> middle text  trailing."
+    )
+    _, content, info = engine._single_pass_parse(text, [])
+    assert info.tools_called
+    assert content == "Intro text. middle text  trailing."
+    assert engine._deferred_content == ""
