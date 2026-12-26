@@ -39,6 +39,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     is_quantized_kv_cache,
 )
+from vllm.v1.worker.gpu.spec_decode.extract_hidden_states_config import (
+    ExtractHiddenStatesSpeculatorConfig,
+)
 
 ########## Custom Ops ########
 
@@ -324,7 +327,11 @@ class ExtractHiddenStatesModel(nn.Module):
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         self.hf_config = speculative_config.draft_model_config.hf_config
-        self.hidden_size = vllm_config.model_config.get_hidden_size()
+        self.hidden_size = (
+            ExtractHiddenStatesSpeculatorConfig.get_extracted_hidden_size(
+                speculative_config
+            )
+        )
         self.target_num_hidden_layers = (
             vllm_config.model_config.get_total_num_hidden_layers()
         )

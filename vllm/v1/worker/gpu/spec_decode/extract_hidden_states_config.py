@@ -42,8 +42,26 @@ class ExtractHiddenStatesSpeculatorConfig(SpeculatorConfig):
         spec.draft_model_config.hf_config = ExtractHiddenStatesConfig(
             spec.draft_model_config.hf_config, **hf_config
         )
+        cls.get_extracted_hidden_size(spec)
         spec.update_arch_()
         spec.draft_parallel_config = spec.target_parallel_config
+
+    @classmethod
+    def get_extracted_hidden_size(cls, spec: "SpeculativeConfig") -> int:
+        target = spec.target_model_config
+        width = target.get_hidden_size()
+        draft = spec.draft_model_config
+        aux_source = getattr(
+            getattr(draft, "hf_config", None), "aux_hidden_state", None
+        )
+        if aux_source == "hc_raw":
+            text = target.hf_text_config
+            if text.model_type not in ("qwen4_exp_text", "qwen4_moe_text"):
+                raise ValueError(
+                    "aux_hidden_state='hc_raw' is only supported for Qwen4 models."
+                )
+            width *= text.hc_count
+        return width
 
     @property
     def uses_aux_hidden_states(self) -> bool:

@@ -253,21 +253,27 @@ class GatedResidual(HyperConnectionBase):
 
 
 _AUX_HIDDEN_STATE_SOURCES = ("hc_mean", "hc_mix")
+_EXTRACT_AUX_HIDDEN_STATE_SOURCES = ("hc_mean", "hc_mix", "hc_raw")
 
 
 def resolve_aux_hidden_state_source(spec_config: object | None) -> str:
-    """Validate and return the Qwen4Exp aux hidden-state tap ('hc_mean' or 'hc_mix')."""
+    """Validate and return the Qwen4Exp aux hidden-state tap."""
     method = getattr(spec_config, "method", None)
-    if method not in ("dflash", "dspark", "extract_hidden_states"):
+    if method in ("dflash", "dspark"):
+        allowed = _AUX_HIDDEN_STATE_SOURCES
+    elif method == "extract_hidden_states":
+        allowed = _EXTRACT_AUX_HIDDEN_STATE_SOURCES
+    else:
         return "hc_mean"
     draft_model_config = getattr(spec_config, "draft_model_config", None)
     draft_hf_cfg = getattr(draft_model_config, "hf_config", None)
     aux_source = getattr(draft_hf_cfg, "aux_hidden_state", None)
+    allowed_str = ", ".join(repr(s) for s in allowed)
     if aux_source is None or aux_source == "":
         if method == "extract_hidden_states":
             raise ValueError(
                 "Qwen4Exp extraction requires draft_model_config.hf_config."
-                "aux_hidden_state to be set to 'hc_mean' or 'hc_mix'."
+                f"aux_hidden_state to be set to one of {allowed_str}."
             )
         raise ValueError(
             "Qwen4Exp speculative decoding with DFlash/DSpark requires the "
@@ -276,10 +282,10 @@ def resolve_aux_hidden_state_source(spec_config: object | None) -> str:
             '`--hf-overrides \'{"aux_hidden_state": "hc_mean"}\'` or '
             '`--hf-overrides \'{"aux_hidden_state": "hc_mix"}\'`.'
         )
-    if aux_source not in _AUX_HIDDEN_STATE_SOURCES:
+    if aux_source not in allowed:
         raise ValueError(
-            f"Unsupported Qwen4Exp aux_hidden_state source: {aux_source!r}. "
-            "Expected 'hc_mean' or 'hc_mix'."
+            f"Unsupported Qwen4Exp aux_hidden_state source for {method!r}: "
+            f"{aux_source!r}. Expected one of {allowed_str}."
         )
     return str(aux_source)
 

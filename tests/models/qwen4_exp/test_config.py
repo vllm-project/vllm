@@ -31,6 +31,9 @@ from vllm.models.qwen4_exp.nvidia.model import (
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+from vllm.v1.worker.gpu.spec_decode.extract_hidden_states_config import (
+    ExtractHiddenStatesSpeculatorConfig,
+)
 
 from ...utils import spawn_new_process_for_each_test
 
@@ -90,7 +93,7 @@ def test_qwen4_moe_checkpoint_config_loads(qwen4_model_config: ModelConfig) -> N
     assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
 
 
-@pytest.mark.parametrize("source", ["hc_mean", "hc_mix", None, "invalid"])
+@pytest.mark.parametrize("source", ["hc_mean", "hc_mix", "hc_raw", None, "invalid"])
 def test_qwen4_training_extraction_source(
     qwen4_model_config: ModelConfig, source: str | None
 ) -> None:
@@ -114,11 +117,153 @@ def test_qwen4_training_extraction_source(
     else:
         with pytest.raises(NotImplementedError, match="speculative decoding methods"):
             verify(config)
-    if source in ("hc_mean", "hc_mix"):
+    expected_width = qwen4_model_config.get_hidden_size() * (
+        qwen4_model_config.hf_text_config.hc_count if source == "hc_raw" else 1
+    )
+    assert (
+        ExtractHiddenStatesSpeculatorConfig.get_extracted_hidden_size(spec)
+        == expected_width
+    )
+    if source in ("hc_mean", "hc_mix", "hc_raw"):
         assert resolve_aux_hidden_state_source(spec) == source
     else:
         with pytest.raises(ValueError, match="aux_hidden_state"):
             resolve_aux_hidden_state_source(spec)
+
+
+@pytest.mark.parametrize("method", ["dflash", "dspark"])
+def test_qwen4_hc_raw_rejected_for_dflash_dspark(method: str) -> None:
+    spec = SimpleNamespace(
+        method=method,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(aux_hidden_state="hc_raw")
+        ),
+    )
+    with pytest.raises(ValueError, match="aux_hidden_state"):
+        resolve_aux_hidden_state_source(spec)
+
+
+def test_extract_hidden_states_hc_raw_rejects_non_qwen4(tmp_path) -> None:
+    config = {
+        "model_type": "llama",
+        "architectures": ["LlamaForCausalLM"],
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "vocab_size": 64,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    target_config = ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+    with pytest.raises(ValueError, match="only supported for Qwen4"):
+        SpeculativeConfig(
+            method="extract_hidden_states",
+            num_speculative_tokens=1,
+            target_model_config=target_config,
+            target_parallel_config=ParallelConfig(),
+            draft_model_config={
+                "hf_config": {
+                    "eagle_aux_hidden_state_layer_ids": [2],
+                    "aux_hidden_state": "hc_raw",
+                }
+            },
+        )
+
+
+@spawn_new_process_for_each_test
+@pytest.mark.parametrize("backend", ["amd", "nvidia"])
+@pytest.mark.parametrize("source", ["hc_mean", "hc_mix", "hc_raw"])
+def test_qwen4_exp_aux_hidden_state_forward_modes(backend: str, source: str) -> None:
+    """Verify hc_mean, hc_mix, and hc_raw capture expected shapes and tensors."""
+    mod_name = f"vllm.models.qwen4_exp.{backend}.model"
+    mod = import_module(mod_name)
+    model = object.__new__(mod.Qwen4ExpModel)
+    torch.nn.Module.__init__(model)
+    model.config = _text_config(
+        hidden_size=4, hc_count=2, num_hidden_layers=2, ple_layer_ids=[]
+    )
+    model.start_layer = 0
+    model.end_layer = 2
+    model.use_hc_sequence_parallel = False
+    model.use_sequence_parallel = False
+    model._aux_hidden_state_source = source
+    model.aux_hidden_state_layers = (0, 2)
+    model._mtp_hidden_buffer = None
+    if backend == "amd":
+        model.mono = None
+
+    class _LayerStub:
+        ple = None
+        mlp_hyper_connection = SimpleNamespace(
+            combine=lambda h, out, inj: h + out.repeat(1, 2)
+        )
+
+        def __call__(
+            self,
+            *,
+            hidden_states,
+            prev_block_output,
+            prev_injection,
+            aux_hidden_state_source=None,
+            **kwargs,
+        ):
+            pre_gr = (
+                hidden_states
+                if prev_block_output is None
+                else hidden_states + prev_block_output.repeat(1, 2)
+            )
+            post_gr = pre_gr.unflatten(-1, (2, 4)).sum(dim=1)
+            out = post_gr + 1.0
+            inj = torch.ones(hidden_states.shape[0], 2)
+            if aux_hidden_state_source == "hc_mix":
+                return pre_gr, out, inj, post_gr
+            if aux_hidden_state_source == "hc_raw":
+                return pre_gr, out, inj, pre_gr
+            return pre_gr, out, inj
+
+    model.layers = [_LayerStub(), _LayerStub()]
+    model.hyper_connection_mixer = SimpleNamespace(
+        combine_and_mix=lambda h, out, inj: (
+            h + out.repeat(1, 2),
+            (h + out.repeat(1, 2)).unflatten(-1, (2, 4)).sum(dim=1),
+            None,
+        ),
+        mix=lambda h: (h, h.unflatten(-1, (2, 4)).sum(dim=1), None),
+    )
+
+    embeds = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    # Differing stream values let us distinguish mean vs sum (mix) vs raw.
+    pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    with patch(f"{mod_name}.get_pp_group", return_value=pp):
+        sample_hidden, aux_states = model.forward(
+            input_ids=None,
+            positions=torch.arange(3),
+            inputs_embeds=embeds,
+        )
+
+    assert len(aux_states) == 2
+    init_multi = embeds.repeat(1, 2)
+    layer0_out = init_multi.unflatten(-1, (2, 4)).sum(dim=1) + 1.0
+    layer1_pre = init_multi + layer0_out.repeat(1, 2)
+    layer1_out = layer1_pre.unflatten(-1, (2, 4)).sum(dim=1) + 1.0
+    final_multi = layer1_pre + layer1_out.repeat(1, 2)
+
+    if source == "hc_raw":
+        torch.testing.assert_close(aux_states[0], init_multi)
+        torch.testing.assert_close(aux_states[1], final_multi)
+    elif source == "hc_mix":
+        torch.testing.assert_close(
+            aux_states[0], init_multi.unflatten(-1, (2, 4)).sum(1)
+        )
+        torch.testing.assert_close(aux_states[1], sample_hidden)
+    else:
+        torch.testing.assert_close(
+            aux_states[0], init_multi.unflatten(-1, (2, 4)).mean(1)
+        )
+        torch.testing.assert_close(
+            aux_states[1], final_multi.unflatten(-1, (2, 4)).mean(1)
+        )
 
 
 def test_moe_sp_rejects_pipeline_parallel() -> None:
