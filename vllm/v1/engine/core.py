@@ -1427,12 +1427,6 @@ class EngineCoreProc(EngineCore):
             kv_transfer_config.engine_id if kv_transfer_config is not None else None
         )
 
-        # Receiver for tensor IPC
-        self.tensor_ipc_receiver: TensorIpcReceiver | None = None
-        if tensor_queue is not None:
-            self.tensor_ipc_receiver = TensorIpcReceiver(tensor_queue)
-            logger.info("Using tensor IPC queue for multimodal tensor sharing")
-
         with self._perform_handshakes(
             handshake_address,
             identity,
@@ -1486,6 +1480,12 @@ class EngineCoreProc(EngineCore):
             # Cache the tasks for the ready response: the handshake below must not
             # wait on a worker RPC.
             self.get_supported_tasks()
+
+            # Capture the worker's stream before starting the input thread.
+            self.tensor_ipc_receiver: TensorIpcReceiver | None = None
+            if tensor_queue is not None:
+                self.tensor_ipc_receiver = TensorIpcReceiver(tensor_queue)
+                logger.info("Using tensor IPC queue for multimodal tensor sharing")
 
             # Background Threads and Queues for IO. These enable us to
             # overlap ZMQ socket IO with GPU since they release the GIL,

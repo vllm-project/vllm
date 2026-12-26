@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Barrier as BarrierType
 from multiprocessing.synchronize import Event as EventType
-from queue import Empty
+from queue import Empty, Queue
 from typing import Any
 
 import pytest
@@ -253,6 +253,30 @@ def test_cuda_tensor_queue_basic():
     assert decoder_result["matches_expected"], "Tensor shape mismatch"
     assert "cuda" in decoder_result["device"], "Tensor not on CUDA device"
     assert decoder_result["label"] == "cuda-msgpack"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_cuda_receiver_orders_consumer_stream():
+    """The consumer must wait for CUDA work on the queue reader's stream."""
+    consumer = torch.cuda.Stream()
+    reader = torch.cuda.Stream()
+    tensor = torch.zeros(1, device="cuda")
+    queue = Queue()
+    queue.put(TensorIpcData("sender", 0, 0, tensor))
+    handle = {"sender_id": "sender", "message_id": 0, "tensor_id": 0}
+    graph = torch.cuda.CUDAGraph()
+
+    # Capture requires the reader to rejoin the consumer, independent of timing.
+    with torch.cuda.graph(graph, stream=consumer):
+        receiver = TensorIpcReceiver(queue)
+        reader.wait_stream(consumer)
+        with torch.cuda.stream(reader):
+            tensor.fill_(42)
+            received = receiver("float32", (1,), handle)
+        result = received.clone()
+
+    graph.replay()
+    assert result.item() == 42
 
 
 def test_cpu_tensor_fallback():
