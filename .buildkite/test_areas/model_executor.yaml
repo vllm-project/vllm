@@ -95,7 +95,8 @@ steps:
   key: weight-reload-refit
   automatic_shard: true
   timeout_in_minutes: 45
-  # Loader and reload coverage, including compact MoNE checkpoints.
+  # Loader and reload coverage, including compact MoNE checkpoints and the
+  # reload test's gpt-oss and Qwen3-MoE FP8 paths.
   source_file_dependencies:
   - vllm/config/
   - vllm/device_allocator/
@@ -163,6 +164,7 @@ steps:
   - vllm/model_executor/models/qwen2.py
   - vllm/model_executor/models/qwen3.py
   - vllm/model_executor/models/qwen3_moe.py
+  - vllm/models/qwen3_5/
   - vllm/utils/deep_gemm.py
   - vllm/v1/attention/backends/flashinfer.py
   - vllm/v1/worker/extensible_kv_cache.py
