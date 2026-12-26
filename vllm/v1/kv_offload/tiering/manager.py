@@ -221,6 +221,11 @@ class TieringTransferJob(TransferJob):
         return True
 
     @property
+    def is_alloc_failed(self) -> bool:
+        """Whether materialize() found no room in the primary tier."""
+        return self._is_alloc_failed
+
+    @property
     def is_cancelled(self) -> bool:
         return self._is_cancelled
 
@@ -582,9 +587,13 @@ class TieringOffloadingManager(OffloadingManager):
         self._inflight_promotion_keys: set[OffloadKey] = set()
         # Keys of in-flight promotions that have not claimed a primary slot.
         self._unallocated_promotion_keys: set[OffloadKey] = set()
-        # Requests whose promotion failed to allocate primary slots
-        # atleast once. Request discarded in _maybe_finalize_request.
+        # Requests that promote no more: a promotion ended before it claimed
+        # primary slots, or a second one found no room for them. Discarded in
+        # _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
+        # Requests whose promotion found no room for the slots its commit was
+        # admitted for. Cleared wherever the set above is.
+        self._lost_claim_requests: set[str] = set()
 
     @override
     def on_workers_ready(self) -> None:
@@ -812,10 +821,16 @@ class TieringOffloadingManager(OffloadingManager):
         self._forget_promotions(transfer_job.requested_keys)
 
         if not transfer_job.is_materialized():
-            ## Promotion failed. lets not doom the request into a retry loop.
+            # A failed claim lost the room its commit counted on, so let the
+            # next commit check the room again, once. Otherwise the promotion
+            # failed: don't doom the request into a retry loop.
             req_id = transfer_job.req_context.req_id
             if req_id in self._req_state:
-                self._promotion_failed_requests.add(req_id)
+                is_lost_claim = transfer_job.is_alloc_failed
+                if is_lost_claim and req_id not in self._lost_claim_requests:
+                    self._lost_claim_requests.add(req_id)
+                else:
+                    self._promotion_failed_requests.add(req_id)
             self._maybe_update_plan_sources(
                 job_metadata, set(transfer_job.requested_keys)
             )
@@ -2169,6 +2184,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._metrics.on_request_finished(state.req_context)
         del self._req_state[req_id]
         self._promotion_failed_requests.discard(req_id)
+        self._lost_claim_requests.discard(req_id)
         self._ready_lookups.discard(req_id)
         self._issued_lookups.discard(req_id)
 
@@ -2238,6 +2254,7 @@ class TieringOffloadingManager(OffloadingManager):
             # skip a second tier poll.
             self._processed_jobs_this_step = False
         self._promotion_failed_requests.difference_update(context.preempted_req_ids)
+        self._lost_claim_requests.difference_update(context.preempted_req_ids)
 
         # Keys parked by this step's prepare_store cannot have completed yet, so
         # they are simply re-parked here and retried on the next step. That is
@@ -2344,6 +2361,7 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
             state.commit_pins.clear()
         self._promotion_failed_requests.clear()
+        self._lost_claim_requests.clear()
         self._metrics.assert_idle()
 
         finished_req_ids = []

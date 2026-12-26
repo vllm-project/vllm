@@ -795,10 +795,16 @@ class TestTieringOffloadingManager:
             secondary_tiers=[self.secondary_tier1, self.secondary_tier2],
         )
 
-    def _simulate_on_schedule_end(self, new_req_ids: list[str] | None = None):
+    def _simulate_on_schedule_end(
+        self,
+        new_req_ids: list[str] | None = None,
+        preempted_req_ids: tuple[str, ...] = (),
+    ):
         """Simulate end of scheduler step: lifecycle flush + drain events."""
         ctx = ScheduleEndContext(
-            new_req_ids=new_req_ids or [], preempted_req_ids=(), live_plan_req_ids=()
+            new_req_ids=new_req_ids or [],
+            preempted_req_ids=preempted_req_ids,
+            live_plan_req_ids=(),
         )
         self.manager.on_schedule_end(ctx)
         list(self.manager.take_events())
@@ -2534,9 +2540,47 @@ class TestTieringOffloadingManager:
             chunk = self.primary_tier._policy.get(key)
             assert chunk is not None and chunk.ref_cnt == 0
 
-        # The next step reads the failed claim back.
+        # The next step reads the failed claim back; the write still holds the slot.
         self._simulate_on_schedule_end()
-        assert _CTX.req_id in self.manager._promotion_failed_requests
+        assert self.manager.commit_hits(plan, positions_for(plan), _CTX) is None
+
+    @pytest.mark.parametrize(
+        "num_lost_claims, preempted, promotes",
+        [(1, False, True), (2, False, False), (2, True, True)],
+    )
+    def test_promotion_that_loses_its_room_is_committed_again(
+        self, manager_setup, num_lost_claims, preempted, promotes
+    ):
+        """A store after the commit can take the room its promotions counted on.
+        The request's next commit promotes again, but not after a second loss,
+        unless a preemption came between the two."""
+        promoted = to_keys(range(3))
+        for key in promoted:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+
+        for i in range(num_lost_claims):
+            self._commit_promotion(promoted)
+            writer = ReqContext(req_id=f"writer-{i}")
+            self._start_request(writer)
+            keys = to_keys(range(10 * i + 10, 10 * i + 15))
+            positions, trigger = positions_for(keys), StoreTrigger.ON_COMPUTE
+            output = self.manager.prepare_store(
+                keys, positions, writer, trigger=trigger
+            )
+            assert output is not None and output.keys_to_store == keys
+            self._simulate_on_schedule_end()
+            self.manager.complete_store(keys, positions, writer, trigger=trigger)
+            self._simulate_on_schedule_end(
+                preempted_req_ids=(_CTX.req_id,) if preempted and i == 0 else ()
+            )
+
+        assert self.primary_tier.get_num_available_chunks() == 5
+        committed = self.manager.commit_hits(promoted, positions_for(promoted), _CTX)
+        assert (committed is not None) == promotes
+        self._simulate_on_schedule_end()
+        committed = self.manager.commit_hits(promoted, positions_for(promoted), _CTX)
+        assert (committed is not None and committed.readable) == promotes
 
     def test_commit_counts_the_residents_its_promotion_pins(self, manager_setup):
         """A promoting commit needs room for its evictable residents too, since
@@ -3205,6 +3249,8 @@ class TestTieringOffloadingManager:
         self._start_request(other)
         self._write_primary(residents, reader)
         self.secondary_tier1.chunks[key] = True
+        # The request has lost a claim before, so the next one ends its promotions.
+        self.manager._lost_claim_requests.add(_CTX.req_id)
 
         # A concurrent load takes all five slots before the promotion claims one.
         self._commit_promotion([key])
