@@ -23,6 +23,7 @@ from pydantic import ConfigDict, Field, model_validator
 import vllm.envs as envs
 from vllm.logger import enable_trace_function_call, init_logger
 from vllm.platforms import current_platform
+from vllm.reasoning import ReasoningParserManager
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
@@ -2556,6 +2557,11 @@ class VllmConfig:
             self.instance_id = random_uuid()[:5]
 
         if self.reasoning_config is not None and self.model_config is not None:
+            # The parser's name is resolved wherever the config is built, also
+            # in a process that received it pickled and rebuilds it.
+            plugin = self.structured_outputs_config.reasoning_parser_plugin
+            if plugin:
+                ReasoningParserManager.import_reasoning_parser(plugin)
             self.reasoning_config.initialize_token_ids(self.model_config)
             if not self.reasoning_config.enabled:
                 logger.warning_once(
