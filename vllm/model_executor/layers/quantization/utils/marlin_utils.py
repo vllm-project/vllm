@@ -419,20 +419,19 @@ def get_marlin_workspace(device: torch.device) -> torch.Tensor:
 
     Marlin resets its locks after each call, so ordered calls can reuse them.
     """
-    from vllm.utils.torch_utils import current_stream
     from vllm.v1.worker.workspace import (
         current_workspace_manager,
         is_workspace_manager_initialized,
     )
 
-    if not is_workspace_manager_initialized():
+    def make_locks() -> torch.Tensor:
         return marlin_make_workspace_new(device, MARLIN_MAX_BLOCKS_PER_SM)
 
-    return current_workspace_manager().get_persistent(
-        ("marlin_locks", current_stream()),
-        (num_compute_units(device.index) * MARLIN_MAX_BLOCKS_PER_SM,),
-        torch.int,
-        zero_init=True,
+    if not is_workspace_manager_initialized():
+        return make_locks()
+
+    return current_workspace_manager().get_stream_local_resource(
+        "marlin_locks", make_locks
     )
 
 

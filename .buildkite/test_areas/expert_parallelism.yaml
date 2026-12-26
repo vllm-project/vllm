@@ -15,6 +15,8 @@ steps:
   - tests/distributed/test_eplb_utils.py
   - vllm/v1/worker/sentinel/eplb_redistribute.py
   - tests/distributed/test_eplb_extension_hooks.py
+  - vllm/model_executor/layers/fused_moe/runner/shared_experts.py
+  - tests/distributed/test_eplb_shared_experts_overlap.py
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
   commands:
@@ -22,6 +24,7 @@ steps:
   - pytest -v -s tests/distributed/test_eplb_migration_scheduler.py
   - pytest -v -s tests/distributed/test_eplb_utils.py
   - pytest -v -s tests/distributed/test_eplb_extension_hooks.py
+  - pytest -v -s tests/distributed/test_eplb_shared_experts_overlap.py
   mirror:
     amd:
       automatic_shard: true
@@ -37,6 +40,8 @@ steps:
       - tests/distributed/test_eplb_utils.py
       - vllm/v1/worker/sentinel/eplb_redistribute.py
       - tests/distributed/test_eplb_extension_hooks.py
+      - vllm/model_executor/layers/fused_moe/runner/shared_experts.py
+      - tests/distributed/test_eplb_shared_experts_overlap.py
       - vllm/config/parallel.py
       - vllm/platforms/interface.py
       - vllm/platforms/rocm.py

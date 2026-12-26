@@ -36,6 +36,19 @@ _VIEW_ALIGNMENT = 256
 # Global workspace manager instance
 _manager: "WorkspaceManager | None" = None
 _workspace_lane: ContextVar[int] = ContextVar("vllm_workspace_lane", default=0)
+_extra_stream: ContextVar[torch.cuda.Stream | None] = ContextVar(
+    "vllm_workspace_extra_stream", default=None
+)
+
+
+@contextmanager
+def warmup_workspace_stream(stream: torch.cuda.Stream) -> Generator[None]:
+    """Also prepare stream-local resources used in this scope for another stream."""
+    token = _extra_stream.set(stream)
+    try:
+        yield
+    finally:
+        _extra_stream.reset(token)
 
 
 @contextmanager
@@ -159,7 +172,10 @@ class WorkspaceManager:
         With torch.compile, call this inside a runtime custom op so resource
         selection happens during execution.
         """
-        resources = self._persistent_resources[self._get_workspace_id()]
+        return self._get_resource(self._get_workspace_id(), key, factory)
+
+    def _get_resource(self, slot: int, key: Hashable, factory: Callable[[], T]) -> T:
+        resources = self._persistent_resources[slot]
         if key not in resources:
             if self._locked:
                 raise AssertionError(
@@ -168,6 +184,19 @@ class WorkspaceManager:
                 )
             resources[key] = factory()
         return cast(T, resources[key])
+
+    def get_stream_local_resource(self, key: Hashable, factory: Callable[[], T]) -> T:
+        """Cache independent resources for streams that can execute concurrently."""
+        from vllm.utils.torch_utils import current_stream
+
+        slot = self._get_workspace_id()
+        stream = current_stream()
+        if not self._locked and (extra := _extra_stream.get()) is not None:
+            # Profiling may run only microbatch zero in the active lane.
+            lane = slot % self._num_lanes
+            for peer in range(lane, len(self._persistent_resources), self._num_lanes):
+                self._get_resource(peer, (key, extra), factory)
+        return self._get_resource(slot, (key, stream), factory)
 
     def get_persistent(
         self,
