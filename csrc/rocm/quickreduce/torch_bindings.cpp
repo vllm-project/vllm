@@ -17,6 +17,14 @@ void qr_all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
                    torch::stable::Tensor& out, int64_t quant_level,
                    bool cast_bf2half = false);
 int64_t qr_max_size();
+int64_t init_pcie_small_ar(int64_t rank, int64_t world_size);
+void pcie_small_ar_destroy(int64_t ptr);
+torch::stable::Tensor pcie_small_ar_get_handle(int64_t ptr);
+void pcie_small_ar_open_handles(
+    int64_t ptr, const std::vector<torch::stable::Tensor>& handles);
+void pcie_small_ar_all_reduce(int64_t ptr, torch::stable::Tensor& inp,
+                              torch::stable::Tensor& out);
+int64_t pcie_small_ar_max_elems();
 #endif
 
 // Note on op signatures:
@@ -41,14 +49,26 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_custom_ar, custom_ar) {
   custom_ar.def("qr_get_handle(int fa) -> Tensor");
   custom_ar.def("qr_open_handles(int _fa, Tensor[](b!) handles) -> ()");
   custom_ar.def("qr_max_size() -> int");
+  // Tiny-message PCIe peer all-reduce (gfx1201, TP2, bf16 <= 8 KiB).
+  custom_ar.def("pcie_small_ar_all_reduce(int fa, Tensor inp, Tensor out) -> ()");
+  custom_ar.def("init_pcie_small_ar(int rank, int world_size) -> int");
+  custom_ar.def("pcie_small_ar_destroy(int fa) -> ()");
+  custom_ar.def("pcie_small_ar_get_handle(int fa) -> Tensor");
+  custom_ar.def(
+      "pcie_small_ar_open_handles(int fa, Tensor[](b!) handles) -> ()");
+  custom_ar.def("pcie_small_ar_max_elems() -> int");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C_custom_ar, CUDA, custom_ar) {
   custom_ar.impl("qr_all_reduce", TORCH_BOX(&qr_all_reduce));
+  custom_ar.impl("pcie_small_ar_all_reduce",
+                 TORCH_BOX(&pcie_small_ar_all_reduce));
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C_custom_ar, CPU, custom_ar) {
   custom_ar.impl("qr_open_handles", TORCH_BOX(&qr_open_handles));
+  custom_ar.impl("pcie_small_ar_open_handles",
+                 TORCH_BOX(&pcie_small_ar_open_handles));
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C_custom_ar, CompositeExplicitAutograd, custom_ar) {
@@ -56,5 +76,12 @@ STABLE_TORCH_LIBRARY_IMPL(_C_custom_ar, CompositeExplicitAutograd, custom_ar) {
   custom_ar.impl("qr_destroy", TORCH_BOX(&qr_destroy));
   custom_ar.impl("qr_get_handle", TORCH_BOX(&qr_get_handle));
   custom_ar.impl("qr_max_size", TORCH_BOX(&qr_max_size));
+  custom_ar.impl("init_pcie_small_ar", TORCH_BOX(&init_pcie_small_ar));
+  custom_ar.impl("pcie_small_ar_destroy",
+                 TORCH_BOX(&pcie_small_ar_destroy));
+  custom_ar.impl("pcie_small_ar_get_handle",
+                 TORCH_BOX(&pcie_small_ar_get_handle));
+  custom_ar.impl("pcie_small_ar_max_elems",
+                 TORCH_BOX(&pcie_small_ar_max_elems));
 }
 #endif

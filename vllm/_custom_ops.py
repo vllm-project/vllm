@@ -3626,6 +3626,31 @@ def qr_max_size() -> int:
     return torch.ops._C_custom_ar.qr_max_size()
 
 
+# tiny-message PCIe peer all-reduce (gfx1201, TP2, bf16 <= 8 KiB)
+def init_pcie_small_ar(rank: int, world_size: int) -> int:
+    return torch.ops._C_custom_ar.init_pcie_small_ar(rank, world_size)
+
+
+def pcie_small_ar_destroy(ptr: int) -> None:
+    torch.ops._C_custom_ar.pcie_small_ar_destroy(ptr)
+
+
+def pcie_small_ar_all_reduce(ptr: int, inp: torch.Tensor, out: torch.Tensor) -> None:
+    torch.ops._C_custom_ar.pcie_small_ar_all_reduce(ptr, inp, out)
+
+
+def pcie_small_ar_get_handle(ptr: int) -> torch.Tensor:
+    return torch.ops._C_custom_ar.pcie_small_ar_get_handle(ptr)
+
+
+def pcie_small_ar_open_handles(ptr: int, handles: list[torch.Tensor]) -> None:
+    torch.ops._C_custom_ar.pcie_small_ar_open_handles(ptr, handles)
+
+
+def pcie_small_ar_max_elems() -> int:
+    return torch.ops._C_custom_ar.pcie_small_ar_max_elems()
+
+
 def sm100_cutlass_mla_decode(
     out: torch.Tensor,
     lse: torch.Tensor,

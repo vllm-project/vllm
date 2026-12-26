@@ -63,6 +63,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
             use_aiter_allreduce = False
+            use_rocm_pcie_small_ar = False
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
@@ -82,12 +83,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 and not envs.VLLM_BATCH_INVARIANT
                 and bool(rocm_aiter_ops.is_custom_all_reduce_enabled())
             )
+            use_rocm_pcie_small_ar = (
+                envs.VLLM_ROCM_USE_PCIE_SMALL_AR and not envs.VLLM_BATCH_INVARIANT
+            )
 
         self.use_custom_allreduce = use_custom_allreduce
         self.use_torch_symm_mem = use_torch_symm_mem
         self.use_flashinfer_allreduce = use_flashinfer_allreduce
         self.use_flashinfer_pcie_ipc_allreduce = use_flashinfer_pcie_ipc_allreduce
         self.use_aiter_allreduce = use_aiter_allreduce
+        self.use_rocm_pcie_small_ar = use_rocm_pcie_small_ar
 
         # lazy import to avoid documentation build error
         from vllm.distributed.device_communicators.custom_all_reduce import (
@@ -102,6 +107,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
         from vllm.distributed.device_communicators.quick_all_reduce import (
             QuickAllReduce,
+        )
+        from vllm.distributed.device_communicators.rocm_pcie_small_ar import (
+            RocmPcieSmallAllReduce,
         )
         from vllm.distributed.device_communicators.symm_mem import (
             SymmMemAllGather,
@@ -127,6 +135,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
+        self.rocm_pcie_small_ar_comm: RocmPcieSmallAllReduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
 
@@ -141,6 +150,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if self.device_group is not None and uses_nccl_symm_mem_backend(self.device)
             else None
         )
+        if self.use_rocm_pcie_small_ar and self.world_size > 1:
+            self.rocm_pcie_small_ar_comm = RocmPcieSmallAllReduce(
+                group=self.cpu_group,
+                device=self.device,
+            )
+            if self.rocm_pcie_small_ar_comm.disabled:
+                self.rocm_pcie_small_ar_comm = None
+
         if use_torch_symm_mem and current_platform.is_cuda():
             self.symm_mem_comm = SymmMemCommunicator(
                 group=self.cpu_group,
@@ -345,6 +362,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         depends on the input tensor.
         """
         all_potential_ar_backends = [
+            "ROCM_PCIE_SMALL_AR",
             "FLASHINFER_PCIE_IPC",
             "FLASHINFER",
             "NCCL_SYMM_MEM",
@@ -355,6 +373,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "PYNCCL",
         ]
         enabled_ar_backends: list[str] = []
+        if (
+            self.rocm_pcie_small_ar_comm is not None
+            and not self.rocm_pcie_small_ar_comm.disabled
+        ):
+            enabled_ar_backends.append("ROCM_PCIE_SMALL_AR")
         if (
             self.fi_pcie_ipc_ar_comm is not None
             and not self.fi_pcie_ipc_ar_comm.disabled
@@ -415,6 +438,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
 
     def all_reduce(self, input_):
+        small_ar_comm = self.rocm_pcie_small_ar_comm
+        if (
+            small_ar_comm is not None
+            and not small_ar_comm.disabled
+            and small_ar_comm.should_use(input_)
+        ):
+            return small_ar_comm.all_reduce(input_)
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None
@@ -950,6 +980,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_pcie_ipc_ar_comm is not None:
             self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None
+        if self.rocm_pcie_small_ar_comm is not None:
+            self.rocm_pcie_small_ar_comm.destroy()
+            self.rocm_pcie_small_ar_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()
             self.all2all_manager = None  # type: ignore[assignment]
