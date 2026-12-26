@@ -199,3 +199,44 @@ def test_non_text_parts_are_rejected(tokenizer):
     image = {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
     with pytest.raises(ValueError, match="only text content parts.*'input_image'"):
         encode_ergo_messages([{"role": "user", "content": [image]}], tokenizer)
+
+
+def _encode_reply(tokenizer, assistant):
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", **assistant},
+        {"role": "user", "content": "Why?"},
+    ]
+    return encode_ergo_messages(messages, tokenizer)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"refusal": "No."},
+        {"content": None, "refusal": "No."},
+        {"content": "", "refusal": "No."},
+        {"content": [], "refusal": "No."},
+    ],
+)
+def test_assistant_refusal_renders_when_content_is_empty(tokenizer, reply):
+    """A top-level refusal stands in for absent/empty assistant content, as
+    in chat-message normalization, instead of rendering an empty turn."""
+    assert _encode_reply(tokenizer, reply) == _encode_reply(
+        tokenizer, {"content": "No."}
+    )
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Yes.",
+        [{"type": "text", "text": "Yes."}],
+    ],
+)
+def test_assistant_content_takes_precedence_over_refusal(tokenizer, content):
+    """Non-empty content wins over a top-level refusal, matching
+    chat-message normalization."""
+    assert _encode_reply(
+        tokenizer, {"content": content, "refusal": "No."}
+    ) == _encode_reply(tokenizer, {"content": content})

@@ -188,7 +188,12 @@ def encode_ergo_messages(
             ids.append(ctrl[REASONING_START])
             ids += enc(reasoning)
             ids.append(ctrl[REASONING_END])
-            ids += enc(_text(msg.get("content")))
+            content = msg.get("content")
+            if not content:
+                refusal = msg.get("refusal")
+                if isinstance(refusal, str):
+                    content = refusal
+            ids += enc(_text(content))
             for call in msg.get("tool_calls") or []:
                 ids.append(ctrl[FUNCTION_START])
                 ids += enc(_tool_call_payload(call))
