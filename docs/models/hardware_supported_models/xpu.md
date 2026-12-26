@@ -61,24 +61,25 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 
 ### Multimodal Language Models
 
-| Model                         | Architecture                         | Dtype           |
-| ----------------------------- | ------------------------------------ | --------------- |
-| OpenGVLab/InternVL3_5-8B      | InternVLForConditionalGeneration     | BF16/Online FP8 |
-| OpenGVLab/InternVL3_5-14B     | InternVLForConditionalGeneration     | BF16/Online FP8 |
-| OpenGVLab/InternVL3_5-30B-A3B | InternVLForConditionalGeneration     | BF16/Online FP8 |
-| OpenGVLab/InternVL3_5-38B     | InternVLForConditionalGeneration     | BF16/Online FP8 |
-| meta-models/Muse-Glimmer-30B  | MuseGlimmerForConditionalGeneration  | BF16/Online FP8 |
-| Qwen/Qwen2-VL-7B-Instruct     | Qwen2VLForConditionalGeneration      | BF16/Online FP8 |
-| Qwen/Qwen2.5-VL-72B-Instruct  | Qwen2VLForConditionalGeneration      | BF16/Online FP8 |
-| Qwen/Qwen2.5-VL-32B-Instruct  | Qwen2VLForConditionalGeneration      | BF16/Online FP8 |
-| Qwen/Qwen3-VL-32B-Instruct    | Qwen3VLForConditionalGeneration      | BF16/Online FP8 |
-| Qwen/Qwen3.5-35B-A3B          | Qwen3_5MoeForConditionalGeneration   | BF16/Online FP8 |
-| Qwen/Qwen4-35B-A3B-FP8        | Qwen4MoeForConditionalGeneration     | FP8             |
-| google/gemma-3-27b-it         | Gemma3ForConditionalGeneration       | BF16/Online FP8 |
-| google/gemma-4-31B-it         | Gemma4ForConditionalGeneration       | BF16/Online FP8 |
-| google/gemma-4-26B-A4B-it     | Gemma4ForConditionalGeneration       | BF16/Online FP8 |
-| THUDM/GLM-4v-9B               | GLM4vForConditionalGeneration        | BF16/Online FP8 |
-| openbmb/MiniCPM-V-4           | MiniCPMVForConditionalGeneration     | BF16/Online FP8 |
+| Model                                    | Architecture                         | Dtype           |
+| ---------------------------------------- | ------------------------------------ | --------------- |
+| OpenGVLab/InternVL3_5-8B                 | InternVLForConditionalGeneration     | BF16/Online FP8 |
+| OpenGVLab/InternVL3_5-14B                | InternVLForConditionalGeneration     | BF16/Online FP8 |
+| OpenGVLab/InternVL3_5-30B-A3B            | InternVLForConditionalGeneration     | BF16/Online FP8 |
+| OpenGVLab/InternVL3_5-38B                | InternVLForConditionalGeneration     | BF16/Online FP8 |
+| meta-models/Muse-Glimmer-30B             | MuseGlimmerForConditionalGeneration  | BF16/Online FP8 |
+| mistralai/NemoChonk-Nano-95B-A7B-Preview | Mistral5ForConditionalGeneration     | MXFP4/MXFP8     |
+| Qwen/Qwen2-VL-7B-Instruct                | Qwen2VLForConditionalGeneration      | BF16/Online FP8 |
+| Qwen/Qwen2.5-VL-72B-Instruct             | Qwen2VLForConditionalGeneration      | BF16/Online FP8 |
+| Qwen/Qwen2.5-VL-32B-Instruct             | Qwen2VLForConditionalGeneration      | BF16/Online FP8 |
+| Qwen/Qwen3-VL-32B-Instruct               | Qwen3VLForConditionalGeneration      | BF16/Online FP8 |
+| Qwen/Qwen3.5-35B-A3B                     | Qwen3_5MoeForConditionalGeneration   | BF16/Online FP8 |
+| Qwen/Qwen4-35B-A3B-FP8                   | Qwen4MoeForConditionalGeneration     | FP8             |
+| google/gemma-3-27b-it                    | Gemma3ForConditionalGeneration       | BF16/Online FP8 |
+| google/gemma-4-31B-it                    | Gemma4ForConditionalGeneration       | BF16/Online FP8 |
+| google/gemma-4-26B-A4B-it                | Gemma4ForConditionalGeneration       | BF16/Online FP8 |
+| THUDM/GLM-4v-9B                          | GLM4vForConditionalGeneration        | BF16/Online FP8 |
+| openbmb/MiniCPM-V-4                      | MiniCPMVForConditionalGeneration     | BF16/Online FP8 |
 
 Qwen3.5 models on XPU use eager execution. MoE decode fusion is opt-in; see the
 [configuration and supported deployments](https://github.com/vllm-project/vllm/blob/main/vllm/models/qwen3_5/xpu/specialized_decode/README.md).
@@ -86,6 +87,9 @@ Qwen3.5 models on XPU use eager execution. MoE decode fusion is opt-in; see the
 Qwen4 on XPU is tested with the FP8 checkpoint on 4x Arc Pro B60 (`--tensor-parallel-size 4`)
 and 2x Arc Pro B70 (`--tensor-parallel-size 2`), with a BF16 (`--kv-cache-dtype auto` or
 `bfloat16`), FP8 (`fp8`) or NVFP4 (`nvfp4`) KV cache.
+
+Mistral 5 Nano on XPU is tested text-only (`--language-model-only`) on 4x Arc Pro B70
+(`--tensor-parallel-size 4`).
 
 ### Embedding and Reranker Language Models
 
