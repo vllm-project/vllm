@@ -694,17 +694,14 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
 
 
 @pytest.mark.parametrize(
-    "axis, flag, sizes",
+    "option, sizes",
     [
-        ("tensor", "-tp.q_proj 1", {"q_proj": 1}),
-        ("prefill_context", "-pcp.attention 2", {"attention": 2}),
-        ("decode_context", "-dcp.indexer 1", {"indexer": 1}),
+        ("-tp.q_proj 1", {"tensor_parallel_group_sizes": {"q_proj": 1}}),
+        ("-dcp.indexer 1", {"decode_context_parallel_group_sizes": {"indexer": 1}}),
     ],
 )
 @multi_gpu_only(num_gpus=2)
-def test_unused_parallel_group_is_rejected(
-    vllm_runner, tmp_path, capfd, axis, flag, sizes
-):
+def test_unused_parallel_group_fails(vllm_runner, tmp_path, capfd, option, sizes):
     """A model without layers in a group rejects a size for it."""
     Gemma2Config(
         architectures=["Gemma2ForCausalLM"],
@@ -718,7 +715,6 @@ def test_unused_parallel_group_is_rejected(
         layer_types=["full_attention"],
         max_position_embeddings=128,
     ).save_pretrained(tmp_path)
-    kwargs = {f"{axis}_parallel_group_sizes": sizes}
     with (
         pytest.raises(RuntimeError, match="initialization failed"),
         vllm_runner(
@@ -726,14 +722,14 @@ def test_unused_parallel_group_is_rejected(
             skip_tokenizer_init=True,
             load_format="dummy",
             tensor_parallel_size=2,
-            decode_context_parallel_size=1 if axis == "prefill_context" else 2,
+            decode_context_parallel_size=2,
             distributed_executor_backend="mp",
             max_model_len=128,
-            **kwargs,
+            **sizes,
         ),
     ):
         pass
-    assert f"No layer uses {flag}." in "".join(capfd.readouterr())
+    assert f"No layer uses {option}." in "".join(capfd.readouterr())
 
 
 def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.ndarray:

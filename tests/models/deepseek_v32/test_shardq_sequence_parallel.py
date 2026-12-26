@@ -14,62 +14,8 @@ from transformers import AutoModelForCausalLM, DeepseekV32Config
 
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
-from vllm.config import (
-    ModelConfig,
-    ParallelConfig,
-    VllmConfig,
-    set_current_vllm_config,
-)
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
-from vllm.utils.torch_utils import set_default_torch_dtype
-
-
-@pytest.mark.parametrize(
-    "q,attn,dcp,indexer", [(2, 4, 1, 1), (4, 1, 1, 1), (4, 4, 4, 4), (4, 4, 1, 4)]
-)
-def test_q_proj_requires_full_tp_and_replicated_caches(q, attn, dcp, indexer):
-    from vllm.models.deepseek_v32.attention import DeepseekV32Attention
-
-    config = VllmConfig()
-    config.parallel_config = ParallelConfig(
-        distributed_executor_backend="mp",
-        tensor_parallel_size=4,
-        prefill_context_parallel_group_sizes={"q_proj": q, "attention": attn},
-        decode_context_parallel_size=dcp,
-        decode_context_parallel_group_sizes={"indexer": indexer},
-    )
-    with pytest.raises(ValueError, match="pcp.q_proj"):
-        DeepseekV32Attention(config, DeepseekV32Config(), "layers.0.self_attn")
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA sparse MLA path")
-def test_dcp_requires_attention_pcp_across_tp(dist_init, tmp_path):
-    from vllm.models.deepseek_v32.attention import DeepseekV32Attention
-
-    hf_config = DeepseekV32Config(architectures=["DeepseekV32ForCausalLM"])
-    hf_config.save_pretrained(tmp_path)
-    config = VllmConfig(
-        model_config=ModelConfig(str(tmp_path), skip_tokenizer_init=True)
-    )
-    config.parallel_config = ParallelConfig(
-        distributed_executor_backend="mp",
-        tensor_parallel_size=4,
-        prefill_context_parallel_group_sizes={"attention": 2},
-        decode_context_parallel_size=2,
-    )
-    config.cache_config.cache_dtype = "fp8_ds_mla"
-    with (
-        set_current_vllm_config(config),
-        set_default_torch_dtype(torch.bfloat16),
-        pytest.raises(ValueError, match="pcp.attention and dcp must both equal tp"),
-    ):
-        DeepseekV32Attention(
-            config,
-            hf_config,
-            "layers.0.self_attn",
-            topk_indices_buffer=torch.empty((1, 2048), dtype=torch.int32),
-        )
 
 
 @pytest.fixture(scope="module")

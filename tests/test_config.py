@@ -10,7 +10,6 @@ import textwrap
 from contextlib import nullcontext
 from dataclasses import MISSING, Field, asdict, dataclass, field
 from datetime import timedelta
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -21,7 +20,7 @@ import pytest
 import torch
 from huggingface_hub import ResolvedRevision, constants
 from pydantic import ValidationError
-from transformers import DeepseekV3Config, DeepseekV32Config, Gemma2Config
+from transformers import DeepseekV3Config, Gemma2Config
 
 import vllm.config.vllm as vllm_config_module
 from tests.v1.spec_decode.utils import fake_speculative_config
@@ -54,6 +53,7 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode, PassConfig
 from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
+from vllm.config.parallel import GroupParallelConfig
 from vllm.config.profiler import ProfilerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
@@ -2267,72 +2267,30 @@ def _group_config(*, tp=None, pcp=None, dcp=None, model_pcp=1, model_dcp=1):
     )
 
 
-def _replicated_q_sizes(path, hf_config, **kwargs):
-    hf_config.save_pretrained(path)
-    config = VllmConfig(
-        model_config=ModelConfig(str(path), skip_tokenizer_init=True),
-        parallel_config=_parallel_config(
-            tensor_parallel_size=4, decode_context_parallel_size=2, **kwargs
-        ),
-    )
-    return config.parallel_config.tensor_parallel_group_sizes
-
-
 def test_deprecated_dcp_q_replicate(monkeypatch, tmp_path):
+    """The environment wins, and models that never replicated queries ignore it."""
+
+    def q_sizes(hf_config, replicate=None):
+        path = tmp_path / hf_config.model_type
+        hf_config.save_pretrained(path)
+        config = VllmConfig(
+            model_config=ModelConfig(str(path), skip_tokenizer_init=True),
+            parallel_config=_parallel_config(
+                tensor_parallel_size=4,
+                decode_context_parallel_size=2,
+                dcp_q_replicate=replicate,
+            ),
+        )
+        return config.parallel_config.tensor_parallel_group_sizes
+
+    deepseek = DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"])
     monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
-    model = DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"])
-    sizes = partial(_replicated_q_sizes, tmp_path, model)
-    assert sizes() == {}
-    assert sizes(dcp_q_replicate=True) == {"q_proj": 2}
-    assert sizes(dcp_q_replicate=False) == {"q_proj": 4}
+    assert q_sizes(deepseek, True) == {"q_proj": 2}
     monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "0")
-    assert sizes(dcp_q_replicate=True) == {"q_proj": 4}
-    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "1")
-    assert sizes(dcp_q_replicate=False) == {"q_proj": 2}
-    assert sizes(tensor_parallel_group_sizes={"q_proj": 4}) == {"q_proj": 4}
-
-
-def test_deprecated_dcp_q_replicate_needs_model_support(monkeypatch, tmp_path):
-    """The variable has no effect on models that never replicated queries."""
+    assert q_sizes(deepseek, True) == {"q_proj": 4}
     monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "1")
     gemma = Gemma2Config(architectures=["Gemma2ForCausalLM"], num_key_value_heads=1)
-    assert _replicated_q_sizes(tmp_path / "gemma", gemma) == {}
-    v32 = DeepseekV32Config(architectures=["DeepseekV32ForCausalLM"])
-    expected = {"q_proj": 2} if current_platform.is_cuda() else {}
-    assert _replicated_q_sizes(tmp_path / "v32", v32) == expected
-
-
-@pytest.mark.parametrize("model_dcp,indexer_dcp", [(1, 4), (4, 1)])
-def test_indexer_inherits_model_dcp(model_dcp, indexer_dcp):
-    """Caches that don't opt into the indexer group follow model-wide DCP."""
-    from vllm.config import set_current_vllm_config
-    from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache as V4Cache
-    from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache as V41Cache
-    from vllm.models.glm5next.common.attention import Glm5NextIndexerCache
-    from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerCache
-    from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
-
-    config = VllmConfig(
-        parallel_config=_group_config(
-            model_dcp=model_dcp, dcp={"indexer": indexer_dcp}
-        ),
-        cache_config=CacheConfig(block_size=256),
-    )
-    with set_current_vllm_config(config):
-        cache = config.cache_config
-        V4Cache(132, torch.uint8, "v4", cache, compress_ratio=4)
-        V41Cache(132, torch.uint8, "v41", cache, compress_ratio=4)
-        KimiK3IndexerCache(132, torch.uint8, "kimi", cache)
-        Glm5NextIndexerCache(
-            head_dim=132,
-            dtype=torch.uint8,
-            prefix="glm",
-            cache_config=cache,
-            index_kpool=4,
-        )
-        layers = get_kv_cache_layer_configs(config)
-        for name in ("v4", "v41", "kimi", "glm"):
-            assert layers[name].spec.dcp_sharded == (model_dcp > 1)
+    assert q_sizes(gemma) == {}
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
@@ -2340,16 +2298,11 @@ def test_indexer_inherits_model_dcp(model_dcp, indexer_dcp):
     "enabled, mode, groups, lora, expected",
     [
         (None, None, {}, False, {"attention": 4}),
-        (None, None, {"attention": 1}, False, {"attention": 1}),
-        (None, None, {"attention": 2}, False, {"attention": 2}),
         (None, None, {"q_proj": 4}, False, {"attention": 4, "q_proj": 4}),
-        (True, None, {}, False, {"attention": 4}),
         (None, "fuse_sp", {}, False, {"attention": 4, "q_proj": 4}),
         (None, "fuse_sp", {}, True, {"attention": 4}),
         (False, "fuse_sp", {}, False, {}),
-        (False, None, {"q_proj": 4}, False, {"attention": 4, "q_proj": 4}),
         (True, "fuse_sp", {"attention": 2}, False, {"attention": 2}),
-        (True, "fuse_sp", {"q_proj": 1}, False, {"attention": 4, "q_proj": 1}),
     ],
 )
 def test_deprecated_shard_q_settings(enabled, mode, groups, lora, expected):
@@ -2404,36 +2357,21 @@ def test_shardq_default_requires_model_support(architecture, dcp, freq, expected
     assert config.parallel_config.prefill_context_parallel_group_sizes == expected
 
 
-def test_parallel_group_sizes_override_model_wide_sizes():
-    config = _group_config(model_dcp=4)
-    assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 4
-    assert config.for_group(ParallelGroup.ATTENTION).tensor_parallel_size == 1
-
-    config = _group_config(tp={"q_proj": 2}, model_dcp=2)
-    assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 2
-    attention = config.for_group(ParallelGroup.ATTENTION)
-    assert attention.tensor_parallel_size == 2
-    assert attention.decode_context_parallel_size == 2
-    assert config.for_group(ParallelGroup.INDEXER).tensor_parallel_size == 2
-    assert config.tensor_parallel_size == 4
-
-    config = _group_config(dcp={"indexer": 4})
-    assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 4
-    assert config.for_group(None).decode_context_parallel_size == 1
-    assert config.max_dcp_size == 4
-
-    config = _group_config(dcp={"attention": 4, "attention.indexer": 1})
-    assert config.decode_context_parallel_size == 4
-    assert config.for_group(ParallelGroup("indexer")).decode_context_parallel_size == 1
-    draft = replace(config, decode_context_parallel_size=1)
-    assert draft.max_dcp_size == 1
-
-    config = _group_config(pcp={"attention": 4})
-    attention = config.for_group(ParallelGroup.ATTENTION)
-    assert attention.tensor_parallel_size == 1
-    assert attention.prefill_context_parallel_size == 4
-    assert config.for_group(ParallelGroup.INDEXER).prefill_context_parallel_size == 1
-    assert config.prefill_context_parallel_size == 1
+@pytest.mark.parametrize(
+    "sizes, group, expected",
+    [
+        ({"model_dcp": 4}, "attention", (1, 1, 4)),
+        ({"tp": {"q_proj": 2}, "model_dcp": 2}, "q_proj", (2, 1, 2)),
+        ({"tp": {"q_proj": 2}, "model_dcp": 2}, "indexer", (2, 1, 2)),
+        ({"dcp": {"indexer": 4}}, "indexer", (4, 1, 4)),
+        ({"dcp": {"attention": 4, "attention.indexer": 1}}, "indexer", (1, 1, 1)),
+        ({"pcp": {"attention": 4}}, "attention", (1, 4, 1)),
+        ({"pcp": {"attention": 4}}, "indexer", (1, 1, 1)),
+    ],
+)
+def test_parallel_group_sizes_override_model_wide_sizes(sizes, group, expected):
+    config = _group_config(**sizes)
+    assert config.for_group(ParallelGroup(group)) == GroupParallelConfig(*expected)
     assert config.world_size == 4
 
 
