@@ -69,9 +69,14 @@ def validate_cache_salt(cache_salt: object) -> None:
 
 
 def validate_beam_search_request(data: dict) -> None:
-    """Reject logprob options that beam search does not compute."""
+    """Reject options that beam search does not compute or honor."""
     if not data.get("use_beam_search"):
         return
+    if data.get("reproducible"):
+        raise VLLMValidationError(
+            "`reproducible` is not supported with beam search.",
+            parameter="reproducible",
+        )
     if data.get("logprob_token_ids"):
         raise VLLMValidationError(
             "`logprob_token_ids` is not supported with beam search.",

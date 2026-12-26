@@ -254,6 +254,9 @@ pub struct ChatCompletionRequest {
     /// Salt for prefix cache isolation in multi-user environments
     pub cache_salt: Option<String>,
 
+    /// Require batch-invariant output bits. Not supported by this frontend.
+    pub reproducible: Option<bool>,
+
     /// KV transfer parameters for disaggregated serving
     pub kv_transfer_params: Option<HashMap<String, Value>>,
 
@@ -346,6 +349,7 @@ impl Default for ChatCompletionRequest {
             return_weight_versions: None,
             routed_experts_prompt_start: None,
             cache_salt: None,
+            reproducible: None,
             kv_transfer_params: None,
             ec_transfer_params: None,
             vllm_xargs: None,
