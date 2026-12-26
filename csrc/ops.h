@@ -450,6 +450,14 @@ void fused_kda_decode(
 
 #endif
 
+#ifdef VLLM_ENABLE_FP8_SKINNY_MM
+void fp8_skinny_mm(torch::stable::Tensor& out, torch::stable::Tensor const& a,
+                   torch::stable::Tensor const& b,
+                   torch::stable::Tensor const& a_scale,
+                   torch::stable::Tensor const& b_scale,
+                   std::optional<torch::stable::Tensor> const& bias);
+#endif
+
 #ifdef VLLM_ENABLE_FUSED_GDN_DECODE
 void fused_gdn_decode_post_conv_mtp(
     torch::stable::Tensor const& mixed_qkv, torch::stable::Tensor const& a,
