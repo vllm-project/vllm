@@ -63,6 +63,7 @@ from vllm.multimodal.cache.shm import ShmObjectStoreSenderCache
 from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
+    PlaceholderRange,
 )
 from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.s3_transport import S3MMReader
@@ -76,6 +77,7 @@ from vllm.multimodal.tensor_transport import (
     run_in_read_slot,
     validate_mm_tensor_request_size,
 )
+from vllm.multimodal.utils import argsort_mm_positions
 from vllm.outputs import RequestOutput
 from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
 from vllm.renderers.online_derenderer import OnlineDerenderer
@@ -307,6 +309,36 @@ class ServingTokens(GenerateBaseServing):
             for mm_hash, item in zip(mm_hashes[modality], items, strict=True):
                 if item is not None:
                     cache.validate_input_item(item, mm_hash)
+
+    def _touch_mm_cache_lookups(
+        self,
+        mm_kwargs: dict[str, list[MultiModalKwargsItem | None]],
+        mm_hashes: dict[str, list[str]],
+        mm_placeholders: dict[str, list[PlaceholderRange]],
+    ) -> None:
+        """Touch P0 cache entries referenced by `mm_hashes` without inline data.
+
+        Mirrors P1's `BaseMultiModalReceiverCache.get_and_update_features`,
+        which updates eviction order in placeholder-offset order before any
+        new items from `content_parts` are inserted.
+        """
+        cache = self.online_renderer.renderer.mm_processor_cache
+        if cache is None:
+            return
+
+        lookup_hashes = [
+            mm_hashes[modality][idx]
+            for modality, idx in argsort_mm_positions(mm_placeholders)
+            if mm_kwargs[modality][idx] is None
+        ]
+        if not lookup_hashes:
+            return
+
+        try:
+            for mm_hash in lookup_hashes:
+                cache.touch_sender_cache_item(mm_hash)
+        finally:
+            cache.release_sender_touches()
 
     async def serve_tokens(
         self,
@@ -673,6 +705,8 @@ class ServingTokens(GenerateBaseServing):
             ):
                 raise VLLMValidationError(error)
 
+        content_parts_prompt: TokensPrompt | None = None
+        start = 0
         if request.content_parts:
             # Items in features are already expanded; render every token
             # after the last of them, so new placeholders must lie there.
@@ -724,17 +758,8 @@ class ServingTokens(GenerateBaseServing):
                 prompt["mm_processor_kwargs"] = request.mm_processor_kwargs
             if media_io_kwargs is not None:
                 prompt["media_io_kwargs"] = media_io_kwargs
-            try:
-                (engine_input,) = await self.online_renderer.renderer.render_cmpl_async(
-                    [prompt], skip_mm_cache=request.return_prompt_features
-                )
-            except PromptUpdateMismatchError as e:
-                if not features:
-                    raise
-                raise VLLMValidationError(
-                    f"{e}; content_parts placeholders must come after the last "
-                    f"features range, which ends at offset {start}"
-                ) from e
+            content_parts_prompt = prompt
+
         if features:
             mm_placeholders = rebuild_mm_placeholders(features.mm_placeholders)
 
@@ -822,7 +847,20 @@ class ServingTokens(GenerateBaseServing):
 
             token_ids = request.token_ids
             mm_hashes = {m: list(h) for m, h in features.mm_hashes.items()}
-            if request.content_parts:
+            self._touch_mm_cache_lookups(mm_kwargs, features.mm_hashes, mm_placeholders)
+            if content_parts_prompt is not None:
+                try:
+                    (
+                        engine_input,
+                    ) = await self.online_renderer.renderer.render_cmpl_async(
+                        [content_parts_prompt],
+                        skip_mm_cache=request.return_prompt_features,
+                    )
+                except PromptUpdateMismatchError as e:
+                    raise VLLMValidationError(
+                        f"{e}; content_parts placeholders must come after the last "
+                        f"features range, which ends at offset {start}"
+                    ) from e
                 rendered = cast(MultiModalInput, engine_input)
                 token_ids = token_ids[:start] + rendered["prompt_token_ids"]
                 for m, ps in rendered.get("mm_placeholders", {}).items():
@@ -841,7 +879,12 @@ class ServingTokens(GenerateBaseServing):
             )
             if metadata_only:
                 engine_input["mm_metadata_only"] = metadata_only
-        elif not request.content_parts:
+        elif content_parts_prompt is not None:
+            (engine_input,) = await self.online_renderer.renderer.render_cmpl_async(
+                [content_parts_prompt],
+                skip_mm_cache=request.return_prompt_features,
+            )
+        else:
             (engine_input,) = await self.online_renderer.preprocess_completion(
                 request,
                 prompt_input=request.token_ids,
