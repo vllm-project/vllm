@@ -411,11 +411,12 @@ mod tests {
     /// `tests/benchmarks/test_stream_conformance.py`.
     const STREAM_CASES: &str = include_str!("../../../../../tests/benchmarks/stream_cases.json");
 
-    /// Serve the chunks as one HTTP chunk each, all in a single write, then
-    /// close. Hyper never reads past the end of an HTTP chunk but can split
-    /// one into several reads, so the reads need not match the fixture's.
-    fn spawn_case_server(chunks: Vec<Vec<u8>>) -> std::net::SocketAddr {
-        use std::io::{BufRead, BufReader, Read, Write};
+    /// Accept one request on a local socket, read it to its end and let
+    /// `respond` write the raw HTTP response. Shared by the backend tests.
+    pub(super) fn spawn_server(
+        respond: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> std::net::SocketAddr {
+        use std::io::{BufRead, BufReader, Read};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -436,6 +437,18 @@ mod tests {
                 }
             }
             reader.read_exact(&mut vec![0; content_length]).unwrap();
+            respond(&mut stream);
+        });
+        addr
+    }
+
+    /// Serve the chunks as one HTTP chunk each, all in a single write, then
+    /// close. Hyper never reads past the end of an HTTP chunk but can split
+    /// one into several reads, so the reads need not match the fixture's.
+    fn spawn_case_server(chunks: Vec<Vec<u8>>) -> std::net::SocketAddr {
+        use std::io::Write;
+
+        spawn_server(move |stream| {
             let mut response = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
                                  transfer-encoding: chunked\r\nconnection: close\r\n\r\n"
                 .to_vec();
@@ -446,8 +459,7 @@ mod tests {
             }
             response.extend_from_slice(b"0\r\n\r\n");
             stream.write_all(&response).unwrap();
-        });
-        addr
+        })
     }
 
     fn case_chunks(case: &serde_json::Value) -> Vec<Vec<u8>> {
@@ -503,10 +515,7 @@ mod tests {
                 record.insert(key.into(), got[key].clone());
             }
         } else if got["success"] == false {
-            let error = got["error"].as_str().unwrap();
-            let last = error.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
             record.insert("success".into(), false.into());
-            record.insert("error_contains".into(), last.into());
         } else {
             for key in fields {
                 if expect.get(key).is_some_and(|want| &got[key] != want) {
@@ -523,9 +532,7 @@ mod tests {
     ) -> serde_json::Value {
         let mut merged = expect.as_object().unwrap().clone();
         merged.extend(gap_got.as_object().unwrap().clone());
-        if gap_got["success"] == true {
-            merged.remove("error_contains");
-        }
+        merged.remove("error_contains");
         merged.into()
     }
 

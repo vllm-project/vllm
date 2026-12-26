@@ -17,7 +17,8 @@ relied on.
 
 A case lists a client under `known_gap` while that client does not meet it yet.
 `got` records what the client reports instead, for the fields that differ; every
-other field must still match `expect`.
+other field must still match `expect`. A gap where the client fails records only
+`"success": false`, so rewording an error does not touch the case file.
 """
 
 import asyncio
@@ -163,9 +164,7 @@ def _gap_got(expect: dict[str, Any], got: dict[str, Any]) -> dict[str, Any]:
     if got["success"] and not expect["success"]:
         return {"success": True, **{key: got[key] for key in FIELDS}}
     if not got["success"]:
-        # The last line names the exception when the error is a traceback.
-        lines = [line for line in got["error"].splitlines() if line.strip()]
-        return {"success": False, "error_contains": lines[-1] if lines else ""}
+        return {"success": False}
     return {
         key: got[key] for key in FIELDS if key in expect and got[key] != expect[key]
     }
@@ -173,8 +172,7 @@ def _gap_got(expect: dict[str, Any], got: dict[str, Any]) -> dict[str, Any]:
 
 def _gap_expect(expect: dict[str, Any], gap_got: dict[str, Any]) -> dict[str, Any]:
     merged = {**expect, **gap_got}
-    if gap_got.get("success") is True:
-        merged.pop("error_contains", None)
+    merged.pop("error_contains", None)
     return merged
 
 
