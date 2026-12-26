@@ -1371,10 +1371,18 @@ def _shared_sf_tma_layout(sf: torch.Tensor, block_m: int) -> torch.Tensor:
 
 
 @requires_sm90_or_sm100
-@FP8_HIDDEN_QUANTS
+@pytest.mark.parametrize(
+    "hidden_quant,compact",
+    [
+        (kMxfp8Dynamic, False),
+        (MEGA_MOE_MXFP4_SM90.hidden_quant, False),
+        (MEGA_MOE_MXFP4_SM90.hidden_quant, True),
+    ],
+    ids=["mxfp8", "fp8_128_fp32", "fp8_128_fp32_compact"],
+)
 @pytest.mark.parametrize("shared_block_m", [8, 16, 32, 64, 96, 128, 192])
-def test_prepare_megamoe_inputs_stages_shared_scale_tma_layout(
-    shared_block_m, hidden_quant
+def test_prepare_megamoe_inputs_stages_shared_scale_layout(
+    shared_block_m, hidden_quant, compact
 ):
     device = torch.device("cuda")
     num_tokens = shared_block_m + 7
@@ -1406,7 +1414,9 @@ def test_prepare_megamoe_inputs_stages_shared_scale_tma_layout(
     )
 
     ref_x, ref_x_sf = _reference_fp8_cast(hidden_states, hidden_quant)
-    ref_shared_x_sf = _shared_sf_tma_layout(ref_x_sf, shared_block_m)
+    ref_shared_x_sf = (
+        ref_x_sf if compact else _shared_sf_tma_layout(ref_x_sf, shared_block_m)
+    )
     num_shared_rows = ref_shared_x_sf.shape[0]
 
     fused_x = torch.empty_like(ref_x)
@@ -1430,7 +1440,7 @@ def test_prepare_megamoe_inputs_stages_shared_scale_tma_layout(
         fused_topk_idx,
         fused_topk_weights,
         shared_x_sf=fused_shared_x_sf,
-        shared_block_m=shared_block_m,
+        shared_block_m=None if compact else shared_block_m,
         hidden_quant=hidden_quant,
     )
     torch.accelerator.synchronize()
