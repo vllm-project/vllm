@@ -90,6 +90,14 @@ mkdir -p /dev/nvidia-caps-imex-channels
 mknod /dev/nvidia-caps-imex-channels/channel0 c "$major" 0
 ```
 
+Without a channel, UCX can pass the KV cache to peers on the same host as POSIX file descriptors instead, through a directory every prefill and decode process sees at the same path. This needs a UCX that has `UCX_CUDA_IPC_FD_EXCHANGE_DIR` (`ucx_info -c | grep FD_EXCHANGE`). Set it for every process, and vLLM keeps the extensible KV cache on and exports it as POSIX file descriptors:
+
+```bash
+export UCX_CUDA_IPC_FD_EXCHANGE_DIR=/run/ucx-fd  # at most 32 characters
+```
+
+The processes must run with the same user and group IDs. In separate containers or pods, each process must also see the GPU of its peers: the file descriptor reaches the other process, but CUDA cannot import memory of a GPU it does not see.
+
 Check the transport with `UCX_PROTO_INFO=y`: KV reads should show `cuda_ipc`, not `tcp`. Transfers across hosts use RDMA and need no channel: pass `--enable-extensible-kv-cache` to keep the feature on.
 
 #### Intel XPU

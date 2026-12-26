@@ -69,9 +69,15 @@ class KVCacheAccess(enum.IntFlag):
     LEGACY_IPC = enum.auto()
     """Shares it through legacy CUDA IPC: the extensible KV cache is unsupported."""
 
+    EXPORTS_FD_OPTIONAL = enum.auto()
+
     def needs_single_chunk(self) -> bool:
         """Whether each segment must be backed by one physical allocation."""
-        exports = KVCacheAccess.EXPORTS_FD | KVCacheAccess.EXPORTS_FABRIC
+        exports = (
+            KVCacheAccess.EXPORTS_FD
+            | KVCacheAccess.EXPORTS_FABRIC
+            | KVCacheAccess.EXPORTS_FD_OPTIONAL
+        )
         return bool(self & (KVCacheAccess.REGISTERS | exports))
 
 
