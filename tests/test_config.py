@@ -22,6 +22,7 @@ from huggingface_hub import ResolvedRevision, constants
 from pydantic import ValidationError
 
 import vllm.config.vllm as vllm_config_module
+from tests.v1.core.utils import new_kv_cache_group, new_mamba_layer
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.compilation.backends import VllmBackend
@@ -67,7 +68,7 @@ from vllm.transformers_utils.config import (
 )
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dfly.config import DFlySpeculatorConfig
@@ -1967,10 +1968,58 @@ def test_late_piecewise_restrictions_without_compilation(monkeypatch, engine_kwa
     assert config.compilation_config.max_cudagraph_capture_size == 0
 
 
-def test_resolve_cudagraph_mode_skips_mamba_block_check_while_profiling():
+@pytest.fixture
+def mamba_kv_cache_config() -> KVCacheConfig:
+    layer = new_mamba_layer(num_speculative_blocks=0)
+    return KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["mamba"], layer)],
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "sizes", "token_cap", "query_len", "should_raise"),
+    [
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 2, 4], None, 1, False),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, [1, 2, 4], None, 1, False),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 2, 8], 4, 1, False),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, [], None, 1, False),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 2, 8], None, 1, True),
+        (CUDAGraphMode.FULL, [1, 2, 4], None, 1, True),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 2, 4], None, 2, True),
+    ],
+)
+def test_resolve_cudagraph_mode_mamba_capture_limit(
+    mamba_kv_cache_config, mode, sizes, token_cap, query_len, should_raise
+):
+    """Only a separate single-token decode grid bounds the Mamba check."""
+    config = CompilationConfig(
+        cudagraph_mode=mode,
+        prefill_cudagraph_capture_token_sizes=[32],
+        decode_cudagraph_capture_request_sizes=sizes,
+        max_decode_cudagraph_capture_tokens=token_cap,
+        max_cudagraph_capture_size=32,
+    )
+    error = pytest.raises(ValueError, match="exceeds available Mamba cache blocks")
+    with error if should_raise else nullcontext():
+        resolved = config.resolve_cudagraph_mode_and_sizes(
+            AttentionCGSupport.ALWAYS,
+            "Mamba",
+            uniform_decode_query_len=query_len,
+            kv_cache_config=mamba_kv_cache_config,
+            max_num_reqs=32,
+        )
+        assert resolved == mode
+        assert config.prefill_cudagraph_capture_token_sizes == [32]
+
+
+def test_resolve_cudagraph_mode_skips_mamba_block_check_while_profiling(
+    mamba_kv_cache_config,
+):
     """Cudagraph memory profiling uses a minimal KV cache, so the Mamba
     block-count guard must only fire for the real cache sizing."""
-    kv_cache_config = SimpleNamespace(has_mamba_layers=True, num_blocks=4)
+    kv_cache_config = mamba_kv_cache_config
 
     compilation_config = CompilationConfig(
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
