@@ -87,6 +87,44 @@ _QKV_PARAM = re.compile(
     r"^layers\.(\d+)\.self_attn\.qkv_proj\.(weight|weight_scale|bias)$"
 )
 
+# Storage suffixes of a quantized linear layer (Exl3 sidecars). An
+# unquantized ``.weight`` entry is stale when one of these siblings exists.
+_QUANTIZED_STORAGE_SUFFIXES = ("trellis", "suh", "svh")
+
+
+def _drop_stale_unquantized_weights(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    mapper: WeightsMapper,
+    param_names: set[str],
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """Drop stale unquantized ``.weight`` entries from a weight stream.
+
+    Exl3 draft checkpoints can carry an unquantized ``.weight`` entry next to
+    a layer's quantized storage; the layer exposes no ``weight`` parameter,
+    so the entry can only fail the load. Only that case is dropped: every
+    other entry passes through untouched, so unexpected keys keep raising in
+    AutoWeightsLoader as usual. The stream is consumed lazily, and dropped
+    entries are summarized in a warning once it is exhausted.
+    """
+    dropped: list[str] = []
+    for name, tensor in weights:
+        mapped = mapper.map_name(name)
+        if mapped is not None and mapped.endswith(".weight"):
+            stem = mapped.removesuffix(".weight")
+            if mapped not in param_names and any(
+                f"{stem}.{suffix}" in param_names
+                for suffix in _QUANTIZED_STORAGE_SUFFIXES
+            ):
+                dropped.append(name)
+                continue
+        yield name, tensor
+    if dropped:
+        logger.warning(
+            "Dropped %d stale unquantized weight(s) with quantized siblings: %s",
+            len(dropped),
+            dropped,
+        )
+
 
 def _load_context_kv_rows(
     param: torch.Tensor, loaded_weight: torch.Tensor, row_offset: int
@@ -622,6 +660,11 @@ class DFlashQwen3Model(nn.Module):
         assert speculative_config is not None
         self.config = speculative_config.draft_model_config.hf_config
         self.vocab_size = self.config.vocab_size
+        # Resolve the draft's own quant config here. vllm_config derives
+        # from the target's config (the draft loaders build it with
+        # dataclasses.replace), so its quant_config field holds the target's
+        # config unless a caller overwrote it; the model must not depend on
+        # that.
         self.quant_config = get_draft_quant_config(vllm_config)
         if self.quant_config is not None and self.quant_config_mapper is not None:
             self.quant_config.apply_vllm_mapper(self.quant_config_mapper)
@@ -1048,6 +1091,16 @@ class DFlashQwen3Model(nn.Module):
         return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # When the draft is quantized, tolerate Exl3 checkpoints that mix a
+        # stale unquantized ``.weight`` entry with a layer's quantized storage
+        # (see _drop_stale_unquantized_weights). Unquantized drafts keep the
+        # stock strict behavior with no filtering.
+        if self.quant_config is not None:
+            weights = _drop_stale_unquantized_weights(
+                weights,
+                self.hf_to_vllm_mapper,
+                {name for name, _ in self.named_parameters()},
+            )
         proj = self._context_kv_proj
         if proj is not None:
             weights = self._tee_context_kv(weights)
@@ -1093,7 +1146,6 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             prefix=maybe_prefix(prefix, "model"),
             start_layer_id=target_layer_num,
         )
-
         logit_scale = getattr(self.config, "logit_scale", 1.0)
         self.lm_head = ParallelLMHead(
             self.config.draft_vocab_size,
