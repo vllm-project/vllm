@@ -645,6 +645,69 @@ def test_flash_attn_accepts_handled_fp8_variants(
     assert FlashAttentionBackend.supports_kv_cache_dtype(kv_cache_dtype)
 
 
+@pytest.mark.parametrize(
+    "head_size,capability,supported",
+    [
+        (256, DeviceCapability(7, 5), True),
+        (512, DeviceCapability(7, 5), False),
+        (512, DeviceCapability(8, 0), True),
+    ],
+)
+def test_flashinfer_rejects_head_size_above_256_on_sm75(
+    head_size, capability, supported
+):
+    """SM75's 64 KiB opt-in smem ceiling cannot hold head_size > 256, so
+    auto-selection must not pick FlashInfer for such models on Turing."""
+    pytest.importorskip("flashinfer")
+    from vllm.v1.attention.backends import flashinfer as flashinfer_backend
+
+    reason = flashinfer_backend.FlashInferBackend.supports_combination(
+        head_size=head_size,
+        dtype=torch.float16,
+        kv_cache_dtype=None,
+        block_size=16,
+        use_mla=False,
+        has_sink=False,
+        use_sparse=False,
+        use_mm_prefix=False,
+        device_capability=capability,
+    )
+    assert (reason is None) == supported
+
+
+def test_flashinfer_rejects_bf16_on_sm75():
+    pytest.importorskip("flashinfer")
+    from vllm.v1.attention.backends import flashinfer as flashinfer_backend
+
+    backend = flashinfer_backend.FlashInferBackend
+    assert backend.supports_compute_capability(DeviceCapability(7, 5))
+    kwargs = dict(
+        head_size=128,
+        dtype=torch.float16,
+        kv_cache_dtype=None,
+        block_size=16,
+        use_mla=False,
+        has_sink=False,
+        use_sparse=False,
+        use_mm_prefix=False,
+        device_capability=DeviceCapability(7, 5),
+    )
+    assert backend.supports_combination(**kwargs) is None
+    assert (
+        backend.supports_combination(**{**kwargs, "dtype": torch.bfloat16}) is not None
+    )
+    assert (
+        backend.supports_combination(
+            **{
+                **kwargs,
+                "dtype": torch.bfloat16,
+                "device_capability": DeviceCapability(8, 0),
+            }
+        )
+        is None
+    )
+
+
 blackwell_only = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="FA4 is CUDA-only"
 )
