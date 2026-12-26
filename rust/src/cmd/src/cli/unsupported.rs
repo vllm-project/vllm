@@ -242,6 +242,11 @@ pub struct TopLevelUnsupportedArgs {
 /// pure engine passthrough.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Args, Deserialize)]
 pub struct EngineUnsupportedArgs {
+    /// Default number of output tokens for requests that do not set
+    /// `max_tokens`, `max_completion_tokens` or `max_output_tokens`.
+    #[arg(long)]
+    pub default_max_tokens: Option<Unsupported>,
+
     /// If `True`, enables passing text embeddings as inputs via the
     /// `prompt_embeds` key.
     ///
