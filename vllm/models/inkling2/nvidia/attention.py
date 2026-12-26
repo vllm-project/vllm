@@ -294,6 +294,10 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         supported: tuple[str, ...] = ("auto", "bfloat16")
         if current_platform.is_device_capability_family(120):
             supported += ("float16", "fp8", "fp8_e4m3")
+        elif current_platform.is_device_capability_family(90):
+            # Hopper runs the same Triton attention (ops/attention_sm90.py),
+            # which loads E4M3 keys and values.
+            supported += ("fp8", "fp8_e4m3")
         elif not current_platform.has_device_capability(90):
             supported += ("fp8", "fp8_e4m3")  # SM8x (software E4M3 below SM89)
         if cache_dtype not in supported:
