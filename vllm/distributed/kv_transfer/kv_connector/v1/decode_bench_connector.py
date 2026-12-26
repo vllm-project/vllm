@@ -66,6 +66,7 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
+    KVCacheViews,
     KVQuantMode,
 )
 
@@ -455,6 +456,9 @@ class DecodeBenchConnectorWorker:
 
         # Will be populated via register_kv_caches
         self.kv_caches: dict[str, torch.Tensor] | None = None
+        self._block_sizes = tuple(
+            group.block_size for group in kv_cache_config.kv_cache_groups
+        )
 
         # Layers whose uint8 KV cache stores plain fp8 values
         self._fp8_dtypes: dict[str, torch.dtype] = {}
@@ -590,6 +594,10 @@ class DecodeBenchConnectorWorker:
 
         # Get the layers that belong to this group
         layer_names = self.group_to_layers.get(group_idx, [])
+        blocks_per_page = 1
+        if isinstance(self.kv_caches, KVCacheViews):
+            kernel_size = self.kv_caches.kernel_block_sizes[group_idx]
+            blocks_per_page = self._block_sizes[group_idx] // kernel_size
 
         # Fill only the layers in this group
         for layer_name in layer_names:
@@ -601,14 +609,11 @@ class DecodeBenchConnectorWorker:
 
             kv_cache = self.kv_caches[layer_name]
 
-            # Attention layers store KV as a single block-indexed tensor whose
-            # first dim is num_blocks; fill the requested block rows. Hybrid /
-            # linear-attention layers (e.g. Mamba, Kimi Delta Attention) store
-            # their state as a list/tuple of tensors that are NOT block-indexed
-            # — each tensor is a single state buffer with no num_blocks
-            # dimension — so fill each tensor in its entirety with the same
-            # dummy values.
             if isinstance(kv_cache, torch.Tensor):
+                # The scheduler selects manager blocks, each spanning one or
+                # more consecutive kernel blocks in the registered view.
+                if blocks_per_page > 1:
+                    kv_cache = kv_cache.unflatten(0, (-1, blocks_per_page))
                 fill_dtype = self._fp8_dtypes.get(layer_name, kv_cache.dtype)
                 self._fill_block_tensor(
                     kv_cache, block_ids, fill_mean, fill_std, fill_dtype

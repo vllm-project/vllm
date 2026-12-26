@@ -52,6 +52,7 @@ from .utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    kv_cache_views,
 )
 
 
@@ -325,8 +326,9 @@ def test_decode_bench_connector_prefix_hit_fills_only_suffix_blocks():
             assert torch.allclose(kv_cache[block_id], torch.tensor(0.015))
 
 
-def test_decode_bench_connector_fills_each_hma_group():
-    """Each cache group is filled using its own block IDs."""
+@pytest.mark.parametrize("kernel_block_size", [16, 4])
+def test_decode_bench_connector_fills_each_hma_group(kernel_block_size):
+    """Each group fills all kernel blocks of its selected manager blocks."""
     block_size = 16
     num_gpu_blocks = 8
     vllm_config = create_vllm_config(
@@ -353,13 +355,15 @@ def test_decode_bench_connector_fills_each_hma_group():
         KVConnectorRole.WORKER,
         kv_cache_config,
     )
-    group_0_cache = torch.zeros(num_gpu_blocks, 2)
-    group_1_cache = torch.zeros(num_gpu_blocks, 2)
+    ratio = block_size // kernel_block_size
+    group_0_cache = torch.zeros(num_gpu_blocks, 1, block_size, 2)
+    group_1_cache = torch.zeros(num_gpu_blocks * ratio, 1, kernel_block_size, 2)
     connector.register_kv_caches(
-        {
-            "group_0_layer": group_0_cache,
-            "group_1_layer": group_1_cache,
-        }
+        kv_cache_views(
+            kv_cache_config,
+            {"group_0_layer": group_0_cache, "group_1_layer": group_1_cache},
+            kernel_block_sizes=(block_size, kernel_block_size),
+        )
     )
     connector.bind_connector_metadata(
         DecodeBenchConnectorMetadata(reqs_to_fill={"request": (([1], [5]), block_size)})
@@ -371,8 +375,9 @@ def test_decode_bench_connector_fills_each_hma_group():
 
     assert torch.allclose(group_0_cache[1], torch.tensor(0.015))
     assert torch.count_nonzero(group_0_cache[5]) == 0
-    assert torch.count_nonzero(group_1_cache[1]) == 0
-    assert torch.allclose(group_1_cache[5], torch.tensor(0.015))
+    expected = torch.zeros_like(group_1_cache)
+    expected[5 * ratio : 6 * ratio] = 0.015
+    assert torch.equal(group_1_cache, expected)
 
 
 def test_decode_bench_connector_zero_fills_circular_buffer_groups():
