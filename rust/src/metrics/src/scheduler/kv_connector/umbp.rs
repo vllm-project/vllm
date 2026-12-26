@@ -8,7 +8,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::registry::Registry;
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineLabels, U64Counter};
+use crate::{EngineLabels, Histogram, U64Counter};
 
 /// Interval counters of one UMBP store transfer operation.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -21,6 +21,12 @@ pub struct UmbpOperationCounts {
     pub failed: u64,
     /// Bytes in successfully completed transfer ranges.
     pub num_bytes: u64,
+    /// Seconds each completed job waited for a transfer thread.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue_seconds: Vec<f64>,
+    /// Seconds of runtime work of each completed job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_seconds: Vec<f64>,
 }
 
 /// UMBP store connector telemetry grouped by operation name.
@@ -49,6 +55,22 @@ struct UmbpOperationLabels {
 
 type UmbpOperationCounterFamily = Family<UmbpOperationLabels, U64Counter>;
 
+// Buckets copied verbatim from the Python `UMBPStorePromMetrics` class so
+// dashboards built against either frontend are interchangeable. The 30s
+// bucket matches the default `timeout_ms`; both queueing and execution
+// durations may exceed it and fall into +Inf, since the timeout makes a wait
+// raise rather than stopping the transfer.
+const TRANSFER_TIME_BUCKETS: [f64; 17] = [
+    1e-4, 2.5e-4, 5e-4, 1e-3, 2.5e-3, 5e-3, 1e-2, 2.5e-2, 5e-2, 1e-1, 2.5e-1, 5e-1, 1.0, 2.5, 5.0,
+    10.0, 30.0,
+];
+
+fn transfer_time_histogram() -> Histogram {
+    Histogram::new(TRANSFER_TIME_BUCKETS.iter().copied())
+}
+
+type UmbpOperationHistogramFamily = Family<UmbpOperationLabels, Histogram, fn() -> Histogram>;
+
 /// UMBP store connector telemetry. Mirrors `UMBPStorePromMetrics`.
 #[derive(Clone)]
 pub(super) struct UmbpMetrics {
@@ -56,6 +78,8 @@ pub(super) struct UmbpMetrics {
     transfer_completed_total: UmbpOperationCounterFamily,
     transfer_failed_total: UmbpOperationCounterFamily,
     transfer_bytes_total: UmbpOperationCounterFamily,
+    transfer_queue_time_seconds: UmbpOperationHistogramFamily,
+    transfer_execution_time_seconds: UmbpOperationHistogramFamily,
 }
 
 impl UmbpMetrics {
@@ -88,11 +112,43 @@ impl UmbpMetrics {
             transfer_bytes_total.clone(),
         );
 
+        let transfer_queue_time_seconds =
+            Family::new_with_constructor(transfer_time_histogram as fn() -> Histogram);
+        registry.register(
+            "vllm:umbp_transfer_queue_time_seconds",
+            "Time a UMBP transfer job waited for a transfer thread, from job creation until \
+             a transfer thread starts it. For operation=store this also covers preparing the \
+             GPU ready events before the job is queued. Observed only for jobs that completed \
+             every object they carried; failed, refused and cancelled jobs record no \
+             duration, so this is a strict subset of the population of \
+             vllm:umbp_transfer_bytes_total, which also counts the bytes a partly failed job \
+             delivered",
+            transfer_queue_time_seconds.clone(),
+        );
+
+        let transfer_execution_time_seconds =
+            Family::new_with_constructor(transfer_time_histogram as fn() -> Histogram);
+        registry.register(
+            "vllm:umbp_transfer_execution_time_seconds",
+            "Runtime work of a UMBP transfer job, from the start of the transfer until its \
+             terminal status: the same span the job's deadline covers, which for \
+             operation=store includes waiting on the GPU events that make the KV readable. \
+             Observed only for jobs that completed every object they carried, a strict \
+             subset of the population of vllm:umbp_transfer_bytes_total, so dividing those \
+             bytes by this sum overstates bandwidth; pairing bytes with a duration over one \
+             population is left to a later bandwidth metric. Excludes the scheduler-side \
+             lookup before submission and the delay from completion to the worker observing \
+             it",
+            transfer_execution_time_seconds.clone(),
+        );
+
         Self {
             transfer_submitted_total,
             transfer_completed_total,
             transfer_failed_total,
             transfer_bytes_total,
+            transfer_queue_time_seconds,
+            transfer_execution_time_seconds,
         }
     }
 
@@ -107,6 +163,14 @@ impl UmbpMetrics {
             self.transfer_completed_total.get_or_create(&labels).inc_by(counts.completed);
             self.transfer_failed_total.get_or_create(&labels).inc_by(counts.failed);
             self.transfer_bytes_total.get_or_create(&labels).inc_by(counts.num_bytes);
+            // Like Python, an operation reporting counters alone creates no
+            // timing series.
+            for seconds in &counts.queue_seconds {
+                self.transfer_queue_time_seconds.get_or_create(&labels).observe(*seconds);
+            }
+            for seconds in &counts.execution_seconds {
+                self.transfer_execution_time_seconds.get_or_create(&labels).observe(*seconds);
+            }
         }
     }
 }
@@ -157,5 +221,43 @@ mod tests {
             vllm:umbp_transfer_submitted_total{model_name="model",engine="0",operation="load"} 6
             vllm:umbp_transfer_submitted_total{model_name="model",engine="0",operation="store"} 2"#]]
         .assert_eq(&umbp_series());
+    }
+
+    /// Records the queueing and execution samples Python sends into the
+    /// timing histograms, one series per reported operation. An operation
+    /// that reports counters alone gets no timing series, as in Python.
+    #[test]
+    fn umbp_transfer_durations_are_recorded_into_timing_histograms() {
+        let metrics = Metrics::new();
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
+        let timing_series = || {
+            metrics
+                .render()
+                .unwrap()
+                .lines()
+                .filter(|line| {
+                    line.contains("_time_seconds_sum") || line.contains("_time_seconds_count")
+                })
+                .sorted()
+                .join("\n")
+        };
+
+        let kv_connector_stats: KvConnectorStats = serde_json::from_value(serde_json::json!({
+            "load": {
+                "submitted": 2, "completed": 2, "failed": 0, "num_bytes": 8192,
+                "queue_seconds": [0.0002, 0.5], "execution_seconds": [0.003],
+            },
+            "store": {"submitted": 1, "completed": 1, "failed": 0, "num_bytes": 4096},
+        }))
+        .unwrap();
+        handles.kv_connector.record(&kv_connector_stats);
+        handles.kv_connector.record(&kv_connector_stats);
+
+        expect![[r#"
+            vllm:umbp_transfer_execution_time_seconds_count{model_name="model",engine="0",operation="load"} 2
+            vllm:umbp_transfer_execution_time_seconds_sum{model_name="model",engine="0",operation="load"} 0.006
+            vllm:umbp_transfer_queue_time_seconds_count{model_name="model",engine="0",operation="load"} 4
+            vllm:umbp_transfer_queue_time_seconds_sum{model_name="model",engine="0",operation="load"} 1.0004"#]]
+        .assert_eq(&timing_series());
     }
 }

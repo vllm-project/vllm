@@ -158,13 +158,22 @@ class UMBPStoreConnectorWorker:
         self, request_id: str, result: TransferJobState, *, is_load: bool
     ) -> bool:
         operation = "load" if is_load else "store"
+        succeeded = result.status == TransferJobStatus.COMPLETED
+        # Durations cover only jobs that delivered every object they carried,
+        # so failures cannot skew the latency of a successful restore. The
+        # byte counter keeps its own, wider population: it also counts what a
+        # partly failed job delivered.
+        timed = succeeded and bool(result.completed_keys)
+        queued = result.queued_seconds if timed else None
+        executed = result.execution_seconds if timed else None
         self._stats.record(
             operation,
             completed=len(result.completed_keys),
             failed=len(result.failed_keys),
             num_bytes=result.completed_bytes,
+            queue_seconds=() if queued is None else (queued,),
+            execution_seconds=() if executed is None else (executed,),
         )
-        succeeded = result.status == TransferJobStatus.COMPLETED
         if not succeeded:
             logger.debug(
                 "UMBP %s failed request=%s status=%s error=%s",

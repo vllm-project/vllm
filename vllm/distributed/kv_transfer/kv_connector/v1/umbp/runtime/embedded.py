@@ -584,8 +584,9 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         plans: tuple[BlockTransferPlan, ...] | BlockLoadBatch,
         range_args: _LoadArgs | None = None,
     ) -> TransferJobState:
+        job.started_at = now = time.monotonic()
         with self._job_lock:
-            self._load_deadlines[id(job)] = time.monotonic() + self._timeout_s
+            self._load_deadlines[id(job)] = now + self._timeout_s
         if not plans:
             job.complete()
             return job
@@ -667,8 +668,9 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         range_args: _StoreArgs | None = None,
     ) -> TransferJobState:
         # Timed from here: a store queued behind others has not stalled.
+        job.started_at = now = time.monotonic()
         with self._job_lock:
-            self._store_deadlines[id(job)] = time.monotonic() + self._timeout_s
+            self._store_deadlines[id(job)] = now + self._timeout_s
         for event in ready_events:
             event.synchronize()
         if not plans:
