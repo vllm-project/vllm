@@ -1006,15 +1006,41 @@ def test_moriio_dcp_interleave_size_defaults_to_block_size(
         ("MooncakeStoreConnector", 2, 8, False, 8),
         ("MooncakeStoreConnector", 2, "deprecated-8", False, 8),
         ("MooncakeStoreConnector", 2, 3, False, 3),
+        (
+            {
+                "kv_connector": "MooncakeStoreConnector",
+                "kv_connector_module_path": "ext.mod",
+            },
+            2,
+            None,
+            False,
+            1,
+        ),
         ("MooncakeConnector", 2, None, False, 1),
         ("MooncakePullConnector", 2, None, False, 1),
-        (("MooncakeStoreConnector", "OffloadingConnector"), 2, None, False, 16),
+        (("MooncakeStoreConnector", "MooncakeStoreConnector"), 2, None, False, 16),
+        (
+            (
+                "MooncakeStoreConnector",
+                {
+                    "kv_connector": "MooncakeStoreConnector",
+                    "kv_connector_module_path": "ext.mod",
+                },
+            ),
+            2,
+            None,
+            False,
+            1,
+        ),
+        (("MooncakeStoreConnector", "OffloadingConnector"), 2, None, False, 1),
+        (("MooncakeStoreConnector", "UMBPStoreConnector"), 2, None, False, 1),
         (("NixlPullConnector", "MooncakeStoreConnector"), 2, None, False, 16),
         (("MoRIIOConnector", "MooncakeStoreConnector"), 2, None, False, 16),
         (("MoRIIOConnector", "MooncakeStoreConnector"), 2, None, True, 1),
         (("MooncakeConnector", "MooncakeStoreConnector"), 2, None, False, 1),
         (("MooncakePullConnector", "MooncakeStoreConnector"), 2, None, False, 1),
         (("NixlPushConnector", "MooncakeStoreConnector"), 2, None, False, 1),
+        ((), 2, None, False, 1),
     ],
 )
 def test_mooncake_dcp_interleave_size_auto_resolution(
@@ -1024,20 +1050,29 @@ def test_mooncake_dcp_interleave_size_auto_resolution(
     if deprecated:
         explicit_interleave = None
     is_multi = isinstance(connectors, tuple)
-    kv_transfer_config = KVTransferConfig(
-        kv_connector="MultiConnector" if is_multi else connectors,
-        kv_role="kv_both",
-        kv_connector_extra_config=(
-            {
-                "connectors": [
-                    {"kv_connector": c, "kv_role": "kv_both"} for c in connectors
-                ]
-            }
-            if is_multi
-            else {}
-        ),
+    if isinstance(connectors, dict):
+        kv_transfer_config = KVTransferConfig(kv_role="kv_both", **connectors)
+    else:
+        kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector" if is_multi else connectors,
+            kv_role="kv_both",
+            kv_connector_extra_config=(
+                {
+                    "connectors": [
+                        {"kv_role": "kv_both", **c}
+                        if isinstance(c, dict)
+                        else {"kv_connector": c, "kv_role": "kv_both"}
+                        for c in connectors
+                    ]
+                }
+                if is_multi
+                else {}
+            ),
+        )
+    defer_ktc = isinstance(connectors, dict) or (
+        is_multi
+        and any(c == "MoRIIOConnector" or isinstance(c, dict) for c in connectors)
     )
-    has_moriio = is_multi and "MoRIIOConnector" in connectors
     config = VllmConfig(
         cache_config=CacheConfig(block_size=16),
         device_config=DeviceConfig(device="cpu"),
@@ -1050,9 +1085,9 @@ def test_mooncake_dcp_interleave_size_auto_resolution(
             distributed_executor_backend="mp",
         ),
         speculative_config=SpeculativeConfig(method="suffix") if with_spec else None,
-        kv_transfer_config=None if has_moriio else kv_transfer_config,
+        kv_transfer_config=None if defer_ktc else kv_transfer_config,
     )
-    if has_moriio:
+    if defer_ktc:
         config.kv_transfer_config = kv_transfer_config
     kv_cache_groups = [
         KVCacheGroup(

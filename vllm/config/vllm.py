@@ -4079,21 +4079,18 @@ class VllmConfig:
             kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
             if not kv_cache_groups:
                 return
-        elif not (
-            self.kv_transfer_config.has_connector("NixlPullConnector")
-            or (
-                self.kv_transfer_config.has_connector("MooncakeStoreConnector")
-                and not any(
-                    self.kv_transfer_config.has_connector(c)
-                    for c in (
-                        "MooncakeConnector",
-                        "MooncakePullConnector",
-                        "NixlPushConnector",
-                    )
+        elif not self.kv_transfer_config.has_connector("NixlPullConnector"):
+            children = self.kv_transfer_config._connector_children()
+            if (
+                self.kv_transfer_config.kv_connector_module_path is not None
+                or not children
+                or any(
+                    child.get("kv_connector") != "MooncakeStoreConnector"
+                    or child.get("kv_connector_module_path") is not None
+                    for child in children
                 )
-            )
-        ):
-            return
+            ):
+                return
         if (
             not self.parallel_config._allow_auto_resolve_cp_interleave_size
             or self.parallel_config.dcp_kv_cache_interleave_size > 1
