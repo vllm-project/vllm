@@ -1212,6 +1212,18 @@ class SpeculativeConfig:
             # Checkpoints that ship only the text config resolve to the
             # `qwen3_5_text` / `qwen3_5_moe_text` model types and carry the
             # same `mtp_num_hidden_layers` field as the multimodal ones.
+            if hf_config.model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
+                # Match Qwen3_5ForCausalLMConfig: text-only targets use 1D
+                # positions even when the checkpoint inherits VL RoPE fields.
+                rope = getattr(hf_config, "rope_parameters", None)
+                if isinstance(rope, dict):
+                    rope.pop("mrope_section", None)
+                    rope.pop("mrope_interleaved", None)
+
+                # Preserve the decoder's dense/MoE type before rewriting the
+                # outer config for MTP dispatch. Flat configs otherwise return
+                # themselves from get_text_config().
+                hf_config.text_config = copy.deepcopy(hf_config)
             is_moe = hf_config.model_type in ("qwen3_5_moe", "qwen3_5_moe_text")
             hf_config.model_type = "qwen3_5_mtp"
             n_predict = getattr(hf_config, "mtp_num_hidden_layers", None)
