@@ -1830,23 +1830,35 @@ def test_short_conv_same_step_hit_waits_a_step(async_scheduling: bool):
     assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
 
 
+@pytest.mark.parametrize("group_kind", ["short_conv", "mamba"])
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_short_conv_same_step_hit_admits_independent_request(async_scheduling: bool):
-    """A deferred same-step hit on a `same_step_hits=False` group skips only
-    the copy: an independent request queued behind it joins the first step
-    when KV space allows, while the copy waits one step and takes the hit."""
+def test_same_step_hit_deferral_admits_independent_request(
+    group_kind: str, async_scheduling: bool
+):
+    """A deferred same-step hit on an unmaterialized group (`same_step_hits=False`
+    or Mamba) skips only the copy: an independent request queued behind it joins
+    the first step when KV space allows, while the copy waits one step and takes
+    the hit."""
     block_size = 16
-    scheduler = create_scheduler(
-        enable_prefix_caching=True,
-        block_size=block_size,
-        async_scheduling=async_scheduling,
-        mamba_layer_config=SlidingWindowManager.layer_config(
+    layer_config = (
+        SlidingWindowManager.layer_config(
             AttentionSpec(
                 block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
             ),
             sliding_window=4,
             same_step_hits=False,
-        ),
+        )
+        if group_kind == "short_conv"
+        else MambaManager.layer_config(
+            MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        )
+    )
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        async_scheduling=async_scheduling,
+        mamba_layer_config=layer_config,
     )
     num_tokens = 3 * block_size + 5
     a, c = create_requests(

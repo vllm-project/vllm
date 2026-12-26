@@ -1430,7 +1430,9 @@ class Scheduler(SchedulerInterface):
                         )
                     if (
                         num_new_local_computed_tokens > 0
-                        and self.kv_cache_manager.defers_hit(new_computed_blocks)
+                        and self.kv_cache_manager.has_unmaterialized_hit(
+                            new_computed_blocks, num_new_local_computed_tokens
+                        )
                     ):
                         skip_request(request_queue)
                         continue

@@ -438,8 +438,9 @@ def test_dflash_window_admission_reserves_at_most_the_request_span(
 
 
 def test_sparse_swa_capped_admission_defers_same_step_hit():
-    """Capped admission defers hits cached in the same step when
-    `same_step_hits=False`, then admits them once the next step starts."""
+    """Same-step hits on `SparseSlidingWindowManager(same_step_hits=False)` are
+    flagged as unmaterialized until the next step starts, without inflating
+    capped admission counts."""
     layer = SparseSlidingWindowManager.layer_config(
         AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32),
         sliding_window=4,
@@ -492,9 +493,11 @@ def test_sparse_swa_capped_admission_defers_same_step_hit():
             reachable_boundaries=(99, 100, 0),
         )
 
-    assert capped_needed() > pool.get_num_free_blocks()
+    assert manager.has_unmaterialized_hit(hit_blocks, hit_tokens)
+    assert capped_needed() == 9
     manager.new_step_starts()
-    assert capped_needed() <= pool.get_num_free_blocks()
+    assert not manager.has_unmaterialized_hit(hit_blocks, hit_tokens)
+    assert capped_needed() == 9
 
 
 @pytest.mark.parametrize(

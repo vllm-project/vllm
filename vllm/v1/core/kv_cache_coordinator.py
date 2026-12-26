@@ -509,7 +509,9 @@ class KVCacheCoordinator(ABC):
         the current step before its contents are materialized on device."""
         return any(
             manager.has_unmaterialized_hit(blocks, num_local_computed_tokens)
-            for manager, blocks in zip(self.single_type_managers, new_computed_blocks)
+            for manager, blocks in zip(
+                self.single_type_managers, new_computed_blocks, strict=True
+            )
         )
 
     def new_step_starts(self) -> None:
@@ -517,17 +519,6 @@ class KVCacheCoordinator(ABC):
         self.block_pool.new_step_starts()
         for manager in self.single_type_managers:
             manager.new_step_starts()
-
-    def defers_hit(
-        self, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
-    ) -> bool:
-        """Whether any group must wait a step to take this hit."""
-        return any(
-            manager.defers_hit(blocks)
-            for manager, blocks in zip(
-                self.single_type_managers, new_computed_blocks, strict=True
-            )
-        )
 
 
 class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):

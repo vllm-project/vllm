@@ -1278,6 +1278,13 @@ class KVCacheManager:
         """Notify the coordinator that a new step is starting."""
         self.coordinator.new_step_starts()
 
-    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
-        """Whether any group must wait a step to take this prefix-cache hit."""
-        return self.coordinator.defers_hit(new_computed_blocks.blocks)
+    def has_unmaterialized_hit(
+        self,
+        new_computed_blocks: KVCacheBlocks,
+        num_local_computed_tokens: int,
+    ) -> bool:
+        """Whether adopting `new_computed_blocks` would read a block cached in
+        the current step before its contents are materialized on device."""
+        return self.coordinator.has_unmaterialized_hit(
+            new_computed_blocks.blocks, num_local_computed_tokens
+        )
