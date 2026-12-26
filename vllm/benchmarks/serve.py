@@ -915,6 +915,8 @@ async def benchmark(
     ssl_context: ssl.SSLContext | bool | None = None,
     self_timed: bool = False,
     probe_request_rate: float = 0.0,
+    audio_timestamp_granularities: list[str] | None = None,
+    audio_response_format: str | None = None,
 ):
     try:
         request_func = ASYNC_REQUEST_FUNCS[endpoint_type]
@@ -975,6 +977,8 @@ async def benchmark(
         extra_headers=extra_headers,
         extra_body=test_extra_body,
         chat_messages=test_chat_messages,
+        audio_timestamp_granularities=audio_timestamp_granularities,
+        audio_response_format=audio_response_format,
     )
 
     if ready_check_timeout_sec > 0:
@@ -1217,6 +1221,8 @@ async def benchmark(
             extra_body=per_request_extra_body,
             request_id=request_id,
             chat_messages=request.chat_messages,
+            audio_timestamp_granularities=audio_timestamp_granularities,
+            audio_response_format=audio_response_format,
         )
         request_arrival_time = time.perf_counter()
         tasks.append(
@@ -2191,6 +2197,32 @@ def add_cli_args(parser: FlexibleArgumentParser):
         help="Generate a matplotlib figure with dataset statistics showing "
         "prompt tokens, output tokens, and combined token distributions.",
     )
+    parser.add_argument(
+        "--audio-timestamp-granularities",
+        type=str,
+        nargs="+",
+        choices=["word", "segment"],
+        default=None,
+        help="For --backend openai-audio only: request timestamps at these "
+        "granularities (sent as `timestamp_granularities[]`). Implies "
+        "`--audio-response-format verbose_json`, so the request is NON-streaming "
+        "(the server rejects streaming verbose_json). Use it to measure the cost "
+        "of timestamping on models that produce timestamps. TTFT/ITL are not "
+        "meaningful on the non-streaming path (use E2EL / RTFx).",
+    )
+    parser.add_argument(
+        "--audio-response-format",
+        type=str,
+        choices=["json", "verbose_json"],
+        default=None,
+        help="For --backend openai-audio only: set the transcription "
+        "`response_format`. `json` keeps the default streaming request. "
+        "`verbose_json` sends a NON-streaming request (a single JSON body "
+        "instead of SSE); without --audio-timestamp-granularities this is the "
+        "no-timestamp baseline to compare a timestamp run against. Leave unset "
+        "for the default streaming behavior. TTFT/ITL are not meaningful on the "
+        "non-streaming path (use E2EL / RTFx).",
+    )
 
 
 def main(args: argparse.Namespace) -> dict[str, Any]:
@@ -2444,6 +2476,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         ssl_context=ssl_context,
         self_timed=args.self_timed,
         probe_request_rate=args.probe_request_rate,
+        audio_timestamp_granularities=args.audio_timestamp_granularities,
+        audio_response_format=args.audio_response_format,
     )
 
     # Save config and results to json

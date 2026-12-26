@@ -85,6 +85,12 @@ class RequestFuncInput:
     # uses this list directly and skips building messages from `prompt` and
     # `multi_modal_content`.
     chat_messages: list[dict[str, Any]] | None = None
+    # openai-audio only: timestamp granularities to request (implies a
+    # non-streaming `verbose_json` request).
+    audio_timestamp_granularities: list[str] | None = None
+    # openai-audio only: transcription `response_format`; `verbose_json` is
+    # sent non-streaming.
+    audio_response_format: str | None = None
 
 
 @dataclass(slots=True)
@@ -722,17 +728,29 @@ async def async_request_openai_audio(
     api_url = request_func_input.api_url
     _validate_api_url(api_url, "OpenAI Audio API", {"transcriptions", "translations"})
 
+    # Timestamps are only returned by `verbose_json`, which the server cannot
+    # stream, so requesting them implies a non-streaming `verbose_json` request.
+    granularities = request_func_input.audio_timestamp_granularities or []
+    want_timestamps = bool(granularities)
+    response_format = request_func_input.audio_response_format
+    if want_timestamps and response_format is None:
+        response_format = "verbose_json"
+    stream = not (response_format == "verbose_json" or want_timestamps)
+
     payload = {
         "model": request_func_input.model_name
         if request_func_input.model_name
         else request_func_input.model,
         "max_completion_tokens": request_func_input.output_len,
-        "stream": True,
+        "stream": stream,
         "language": "en",
-        # Flattened due to multipart/form-data
-        "stream_include_usage": True,
-        "stream_continuous_usage_stats": True,
     }
+    if stream:
+        # Flattened due to multipart/form-data
+        payload["stream_include_usage"] = True
+        payload["stream_continuous_usage_stats"] = True
+    if response_format is not None:
+        payload["response_format"] = response_format
     _update_payload_common(payload, request_func_input)
 
     headers = _get_headers()
@@ -761,6 +779,10 @@ async def async_request_openai_audio(
         form.add_field("file", audio_file, **add_field_kwargs)
         for key, value in payload.items():
             form.add_field(key, str(value))
+        # `timestamp_granularities[]` is a repeated field; emit one entry per
+        # granularity rather than str()-ing the list into a single field.
+        for granularity in granularities:
+            form.add_field("timestamp_granularities[]", granularity)
 
         output = RequestFuncOutput()
         output.prompt_len = request_func_input.prompt_len
@@ -774,7 +796,15 @@ async def async_request_openai_audio(
             async with session.post(
                 url=api_url, data=form, headers=headers
             ) as response:
-                if response.status == 200:
+                if response.status == 200 and not stream:
+                    # A single JSON body without token usage: TTFT equals
+                    # latency, and output tokens are counted from the text.
+                    body = await response.json()
+                    output.generated_text = body.get("text", "") or ""
+                    output.latency = time.perf_counter() - st
+                    output.ttft = output.latency
+                    output.success = True
+                elif response.status == 200:
                     first_chunk_received = False
                     stream_error: str | None = None
                     handler = StreamedResponseHandler()
