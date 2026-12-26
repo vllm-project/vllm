@@ -11,7 +11,6 @@ import regex as re
 import torch
 from torch import nn
 
-from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -184,6 +183,8 @@ class MuseSparkOmniMixin:
         self.vllm_config = vllm_config
         adapter_output_dim = hf_config.projector_hidden_size
         llm_hidden_size = hf_config.text_config.hidden_size
+
+        from vllm.compilation.backends import set_model_tag
 
         with set_current_vllm_config(vllm_config, prefix=prefix):
             with self._mark_tower_model(vllm_config, {"image", "video"}):

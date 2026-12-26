@@ -10,7 +10,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.linear import (
@@ -460,6 +459,8 @@ class LiLiCorr(DFlashQwen3Model):
         super().__init__(
             vllm_config=vllm_config, start_layer_id=start_layer_id, prefix=prefix
         )
+        from vllm.compilation.backends import set_model_tag
+
         with set_model_tag("lilicorr_head"):
             self.lilicorr = LiLiCorrHead(
                 model_hidden_size=config.hidden_size,
