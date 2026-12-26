@@ -337,6 +337,22 @@ class AdaptivePrefillController:
             timings: dict[int, float] = {}
             for count, elapsed in self._decode_timings:
                 timings[count] = min(timings.get(count, elapsed), elapsed)
+            if len(timings) > 1:
+                # A one-off stall (e.g. JIT/kernel compilation during
+                # inference) on a count seen only rarely can set that
+                # bucket's min far above every other bucket's. Left in,
+                # it biases the regression toward a much higher step_ms
+                # for as long as that count stays the deque's only
+                # sample, starving prefill of budget in the meantime.
+                # Drop buckets far above the best-observed bucket; a
+                # genuine, repeated cost at that count will set its own
+                # floor again from later samples.
+                floor = min(timings.values())
+                timings = {
+                    count: elapsed
+                    for count, elapsed in timings.items()
+                    if elapsed <= 2.5 * floor
+                }
             mean_count = sum(timings) / len(timings)
             mean_ms = sum(timings.values()) / len(timings)
             variance = sum((count - mean_count) ** 2 for count in timings)
