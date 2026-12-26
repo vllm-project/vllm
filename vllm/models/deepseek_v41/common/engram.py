@@ -1190,11 +1190,9 @@ class ParallelEngramEmbedding(nn.Module):
             buffer = symm_mem.empty(num_bytes, dtype=torch.uint8, device=device)
             self._symm_handle = symm_mem.rendezvous(buffer, peers.device_group)
             pointers = self._symm_handle.buffer_ptrs
-            self.register_buffer(
-                "peer_ptrs",
-                torch.tensor(pointers, dtype=torch.int64, device=device),
-                persistent=False,
-            )
+            # Peer addresses are valid only in this process: a plain attribute,
+            # not a buffer, so tools that copy module state between engines skip it.
+            self.peer_ptrs = torch.tensor(pointers, dtype=torch.int64, device=device)
             rows = self.part_num_embeddings
             return (
                 buffer[: rows * self.row_bytes]
