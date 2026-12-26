@@ -59,7 +59,7 @@ def server(server_args):
         "--dtype",
         "bfloat16",
         "--max-model-len",
-        "8192",
+        "10100",
         "--enforce-eager",
         "--max-num-seqs",
         "128",
@@ -94,13 +94,6 @@ async def test_check_health(server: RemoteOpenAIServer):
     assert response.status_code == HTTPStatus.OK
 
 
-@pytest.mark.parametrize(
-    "server_args",
-    [
-        pytest.param(["--max-model-len", "10100"]),
-    ],
-    indirect=True,
-)
 @pytest.mark.asyncio
 async def test_request_cancellation(server: RemoteOpenAIServer):
     # clunky test: send an ungodly amount of load in with short timeouts
