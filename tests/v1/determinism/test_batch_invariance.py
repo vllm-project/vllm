@@ -25,6 +25,7 @@ from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import get_config
+from vllm.v1.engine.core_client import InprocClient
 
 
 @skip_unsupported
@@ -1395,3 +1396,102 @@ def test_pcp_batch_invariance_across_request_positions(vllm_runner):
             actual = output[position].outputs[0]
             assert actual.token_ids == baseline.token_ids, f"position={position}"
             assert actual.logprobs == baseline.logprobs, f"position={position}"
+
+
+@skip_unsupported
+@pytest.mark.timeout(1000)
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_prompt_logprobs_bitwise_batch_invariance_bs1_vs_bsN(
+    backend, monkeypatch: pytest.MonkeyPatch
+):
+    """Prompt logprobs must not depend on what else is in the batch.
+
+    `prompt_logprobs` is the teacher-forced scoring path used by
+    loglikelihood evals: every prompt position goes through the LM head in
+    the prefill forward pass. The tests above check sampled-token logprobs;
+    this one checks the prefill scoring path. A prompt scored alone must give
+    bitwise-identical prompt logprobs (top-k ids and values) to the same
+    prompt scored in one step with a batch of other prompts.
+
+    Without batch-invariant mode the short targets drift on every GPU tried
+    (alone, their GEMMs run with a small M). The long targets span several
+    KV blocks; whether they drift without the mode depends on the GPU and
+    model (they do on SM120 with Qwen3-1.7B, but did not in H100 and GB10 runs).
+    """
+    # Run the engine in-process: every request is queued before the first
+    # step, so the batch is scheduled together and the steps can be checked.
+    # With a background engine core the first request can start alone.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    random.seed(int(os.getenv("VLLM_TEST_SEED", "12345")))
+    num_fillers = int(os.getenv("VLLM_PROMPT_LOGPROBS_NUM_FILLERS", "31"))
+
+    targets = [_prompt_with_tokens(random.randint(8, 32)) for _ in range(2)]
+    targets += [_prompt_with_tokens(random.randint(256, 1024)) for _ in range(2)]
+    fillers = [_prompt_with_tokens(random.randint(16, 512)) for _ in range(num_fillers)]
+    # Drawn up front: the in-process engine also uses `random`.
+    slots = [random.randint(0, num_fillers) for _ in targets]
+
+    llm = LLM(
+        model=TEST_MODEL,
+        max_num_seqs=num_fillers + 1,
+        # Room for every filler and a target in one step on any GPU.
+        max_num_batched_tokens=512 * num_fillers + 1024,
+        max_model_len=4096,
+        dtype="auto",
+        # Recompute the target every time instead of reusing cached blocks.
+        enable_prefix_caching=False,
+        attention_config={"backend": backend},
+    )
+    client = llm.llm_engine.engine_core
+    assert isinstance(client, InprocClient)
+    scheduler = client.engine_core.scheduler
+    steps: list[dict[str, int]] = []
+    schedule = scheduler.schedule
+
+    def record_steps(*args, **kwargs):
+        output = schedule(*args, **kwargs)
+        if output.num_scheduled_tokens:
+            steps.append(dict(output.num_scheduled_tokens))
+        return output
+
+    monkeypatch.setattr(scheduler, "schedule", record_steps)
+    try:
+        sp = SamplingParams(temperature=0.0, max_tokens=1, prompt_logprobs=5)
+
+        failures = []
+        for i, (target, slot) in enumerate(zip(targets, slots)):
+            alone = llm.generate([target], sp, use_tqdm=False)[0]
+            batch = fillers[:slot] + [target] + fillers[slot:]
+            steps.clear()
+            batched = llm.generate(batch, sp, use_tqdm=False)[slot]
+
+            # The engine core may add a random suffix to the request id.
+            rid = batched.request_id
+            target_steps = [
+                s for s in steps if any(r == rid or r.startswith(f"{rid}-") for r in s)
+            ]
+            assert target_steps and all(len(s) > 1 for s in target_steps), (
+                f"target {i} (batch slot {slot}) was not batched with other "
+                f"requests: {[len(s) for s in target_steps]} requests per step"
+            )
+
+            assert alone.prompt_token_ids == batched.prompt_token_ids
+            alone_lps, batched_lps = alone.prompt_logprobs, batched.prompt_logprobs
+            assert alone_lps is not None and batched_lps is not None
+
+            for pos in range(1, len(alone.prompt_token_ids)):
+                a = {t: lp.logprob for t, lp in alone_lps[pos].items()}
+                b = {t: lp.logprob for t, lp in batched_lps[pos].items()}
+                if a != b:
+                    failures.append(
+                        f"target {i} (batch slot {slot}/{len(batch)}), "
+                        f"prompt position {pos}: alone={a} batched={b}"
+                    )
+                    break
+
+        assert not failures, (
+            "prompt_logprobs changed with batch composition:\n" + "\n".join(failures)
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
