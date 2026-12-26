@@ -60,7 +60,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import refill_handle, set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.utils.torch_utils import aux_stream
 
@@ -149,7 +149,13 @@ class ErgoMLP(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         if self.akr_weights:
-            self.akr = AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down)
+            refill_handle(
+                self,
+                "akr",
+                AkrRelu2Mlp.prepare(
+                    "dense_ffn", self.up, self.down, warmup=self.akr is None
+                ),
+            )
 
     def forward(self, x: torch.Tensor, sequence_parallel: bool = False) -> torch.Tensor:
         """With `sequence_parallel`, `x` and the output hold the current rank's

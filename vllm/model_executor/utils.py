@@ -3,6 +3,7 @@
 """Utils for model executor."""
 
 import copy
+import dataclasses
 import functools
 import mmap
 from contextlib import contextmanager
@@ -329,6 +330,61 @@ def refill_derived(
         return old.copy_(new)
     setattr(obj, name, new)
     return new
+
+
+def _tensor_leaves(obj: Any, prefix: str = "") -> dict[str, torch.Tensor]:
+    if isinstance(obj, torch.Tensor):
+        return {prefix: obj}
+    if isinstance(obj, tuple):
+        out: dict[str, torch.Tensor] = {}
+        for i, v in enumerate(obj):
+            out.update(_tensor_leaves(v, f"{prefix}[{i}]"))
+        return out
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        out = {}
+        for f in dataclasses.fields(obj):
+            v = getattr(obj, f.name, None)
+            if v is not None:
+                out.update(_tensor_leaves(v, f"{prefix}.{f.name}"))
+        return out
+    if hasattr(obj, "__dict__"):
+        out = {}
+        for k, v in vars(obj).items():
+            if v is not None:
+                out.update(_tensor_leaves(v, f"{prefix}.{k}"))
+        return out
+    return {}
+
+
+def refill_handle(owner: object, attr: str, new_handle: Any) -> Any:
+    """Bind or refill a derived weight handle in place so CUDA graphs keep addresses."""
+    old = getattr(owner, attr, None)
+    if old is None or new_handle is None or type(old) is not type(new_handle):
+        setattr(owner, attr, new_handle)
+        return new_handle
+    old_tensors = _tensor_leaves(old)
+    new_tensors = _tensor_leaves(new_handle)
+    if old_tensors.keys() != new_tensors.keys():
+        setattr(owner, attr, new_handle)
+        return new_handle
+    for name, old_t in old_tensors.items():
+        new_t = new_tensors[name]
+        if (old_t.shape, old_t.stride(), old_t.dtype, old_t.device) != (
+            new_t.shape,
+            new_t.stride(),
+            new_t.dtype,
+            new_t.device,
+        ):
+            setattr(owner, attr, new_handle)
+            return new_handle
+    for name, old_t in old_tensors.items():
+        new_t = new_tensors[name]
+        if old_t.data_ptr() != new_t.data_ptr():
+            if old_t.element_size() == 1 and old_t.is_contiguous():
+                old_t.view(torch.uint8).copy_(new_t.view(torch.uint8))
+            else:
+                old_t.copy_(new_t)
+    return old
 
 
 def move_parameter(layer: torch.nn.Module, src_name: str, dst_name: str) -> None:

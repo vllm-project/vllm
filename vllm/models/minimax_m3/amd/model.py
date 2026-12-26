@@ -563,7 +563,13 @@ class MiniMaxM3MoE(nn.Module):
     def process_weights_after_loading(self) -> None:
         # after the quant methods' passes (finalize_model_weights: children first)
         if self.use_akr_moe:
-            self._akr_weights = akr_moe.build_weights(self)
+            from vllm.model_executor.utils import refill_handle
+
+            refill_handle(
+                self,
+                "_akr_weights",
+                akr_moe.build_weights(self, warmup=self._akr_weights is None),
+            )
 
     @staticmethod
     def ebias_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:

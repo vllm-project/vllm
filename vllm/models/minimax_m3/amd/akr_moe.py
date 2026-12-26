@@ -83,7 +83,7 @@ def unsupported_reason(moe: torch.nn.Module, config) -> str | None:
     )
 
 
-def build_weights(moe: torch.nn.Module):
+def build_weights(moe: torch.nn.Module, *, warmup: bool = True):
     """The package's `MoeWeights`; the checkpoint-layout parameters are released."""
     P = _pkg(moe)
     # Inside DBO microbatches the shared expert stays on the caller's stream.
@@ -122,7 +122,8 @@ def build_weights(moe: torch.nn.Module):
     if getattr(moe.gate, "_bf16x3_weight", None) is not None:
         moe.gate._bf16x3_weight = None  # GateLinear's own router split, unused
     torch.accelerator.empty_cache()
-    P.warm_up_mxfp4_moe(w)
+    if warmup:
+        P.warm_up_mxfp4_moe(w)
     return w
 
 
