@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import pytest
 
 from vllm import SamplingParams
@@ -85,3 +87,28 @@ def test_ranks(
             assert set(range(1, NUM_TOP_LOGPROBS + 1)).issubset(
                 {logprob.rank for logprob in logprobs.values()}
             )
+
+
+def test_processed_logprobs_with_disabled_top_p(vllm_runner):
+    # Token 8 has a finite logprob even when its probability rounds to zero.
+    params = SamplingParams(
+        max_tokens=1,
+        seed=0,
+        temperature=0.1,
+        top_p=1.0,
+        logit_bias={7: 100.0, 8: -100.0},
+        logprob_token_ids=[8],
+    )
+    with vllm_runner(
+        "vllm/tiny-random-LlamaForCausalLM",
+        enforce_eager=True,
+        logprobs_mode="processed_logprobs",
+    ) as runner:
+        outputs = runner.llm.generate(
+            ["hello", "world"],
+            [params, SamplingParams(max_tokens=1, seed=0, top_p=0.8)],
+        )
+
+    logprobs = outputs[0].outputs[0].logprobs
+    assert logprobs is not None
+    assert math.isfinite(logprobs[0][8].logprob)

@@ -10,6 +10,9 @@ from tests.utils import large_gpu_mark
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.worker.cpu.topk_topp_sampler import apply_top_k_top_p_cpu
+from vllm.v1.worker.cpu.topk_topp_sampler import (
+    apply_top_k_top_p_pytorch as apply_top_k_top_p_pytorch_cpu,
+)
 from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
     apply_top_k_top_p,
     apply_top_k_top_p_pytorch,
@@ -56,6 +59,23 @@ def reset_default_device():
     original_device = torch.get_default_device()
     yield
     torch.set_default_device(original_device)
+
+
+@pytest.mark.parametrize(
+    "sampler",
+    [apply_top_k_top_p_pytorch_cpu, apply_top_k_top_p_pytorch],
+    ids=["cpu", "gpu"],
+)
+def test_disabled_top_p_preserves_underflowed_logits(sampler):
+    # The first row's second token survives top-k but has zero FP32 probability.
+    logits = torch.tensor([[0.0, -120.0, -130.0], [0.0, -1.0, -2.0]])
+    k = torch.tensor([2, 3])
+    p = torch.tensor([1.0, 0.8])
+
+    result = sampler(logits, k, p)
+
+    expected = torch.tensor([[0.0, -120.0, -torch.inf], [0.0, -1.0, -torch.inf]])
+    assert torch.equal(result, expected)
 
 
 def test_topk_impl_equivalence():

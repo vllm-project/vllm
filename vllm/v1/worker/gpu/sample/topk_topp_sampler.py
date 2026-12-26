@@ -259,7 +259,9 @@ def apply_top_k_top_p_pytorch(
         # Apply top-p.
         probs_sort = logits_sort.softmax(dim=-1)
         probs_sum = torch.cumsum(probs_sort, dim=-1, out=probs_sort)
-        top_p_mask = probs_sum <= 1 - p.unsqueeze(dim=1)
+        # With top-p disabled, keep finite logits even if softmax underflows.
+        cutoff = torch.where(p < 1, 1 - p, -1.0)
+        top_p_mask = probs_sum <= cutoff.unsqueeze(1)
         # at least one
         top_p_mask[:, -1] = False
         logits_sort.masked_fill_(top_p_mask, -float("inf"))
