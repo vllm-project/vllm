@@ -176,6 +176,14 @@ Behavior:
 - Use `--enable-eplb` with this backend to rebalance experts across ranks. vLLM moves the packed expert weights and passes physical expert IDs to the megakernel.
 - Reloading weights (`reload_weights`) remains unsupported on SM107 with this backend. The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
 
+### Optional FlashInfer MegaMoE workspace on Rubin
+
+With `--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel`, set `VLLM_FLASHINFER_MOE_EP_SMALL_CAPACITY` to a positive number of rows per rank. Use the same value on every worker. The value must be at most 1024 and smaller than the full workspace capacity. This requires FlashInfer's per-workspace variant overrides.
+
+Use fixed DP=EP greater than one and TP=PP=PCP=1, with sequence parallelism and microbatching disabled. Both workspaces share packed weights. vLLM uses the smaller workspace when it fits the largest padded row count across EP ranks. Larger batches and calls without DP counts use the full workspace. Each CUDA graph replays with the workspace selected at capture.
+
+By default, the small workspace uses GenPhase and the full workspace uses the inference variant. Set `VLLM_FLASHINFER_MOE_EP_AUTOTUNE=1` to ask FlashInfer to select the variant and tactics at startup. vLLM uses the largest configured capture size that maps to each workspace, or the workspace capacity if no capture size maps to it. FlashInfer reuses matching cached selections and tunes misses before capture. Disabling FlashInfer autotuning in vLLM overrides this setting.
+
 ## Multi-Node Deployment
 
 For multi-node deployment, use the DeepEP communication kernel with one of two modes (see [Backend Selection Guide](#backend-selection-guide) above).
