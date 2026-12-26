@@ -960,6 +960,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Distributed"
   key: distributed-tests-2xb200
+  whole_gpu: true
   automatic_shard: true
   device: b200-k8s
   optional: true
@@ -997,6 +998,7 @@ steps:
 
 - label: ":nvidia: (B200) GEMM-RS/AR"
   key: gemm-rs-ar-2xb200
+  gpu_memory_gib: 8
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
@@ -1253,6 +1255,7 @@ steps:
 
 - label: ":nvidia: (B200) Distributed Preload with Mooncake Store"
   key: preload-mooncake-store-2xb200
+  gpu_memory_gib: 32
   automatic_shard: true
   timeout_in_minutes: 30
   working_dir: "/vllm-workspace/"
