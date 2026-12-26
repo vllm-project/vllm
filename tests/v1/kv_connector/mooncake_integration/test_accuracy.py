@@ -49,6 +49,8 @@ def sleep_and_wake_up(urls: list[str]):
 
 def test_accuracy():
     """Run the end to end accuracy test."""
+    assert MODEL_NAME in EXPECTED_VALUES, f"Missing GSM8K baseline for {MODEL_NAME}"
+    minimum = EXPECTED_VALUES[MODEL_NAME] - RTOL
     run_simple_prompt()
     if SLEEP_WAKE_URLS:
         sleep_and_wake_up(SLEEP_WAKE_URLS)
@@ -65,17 +67,7 @@ def test_accuracy():
     )
 
     measured_value = results["results"][TASK][FILTER]
-    expected_value = EXPECTED_VALUES.get(MODEL_NAME)
-
     print(f"Measured accuracy value: {measured_value}\n")
-    if expected_value is None:
-        print(
-            f"Warning: No expected value found for {MODEL_NAME}. "
-            "Skipping accuracy check."
-        )
-        return
-
-    assert (
-        measured_value - RTOL < expected_value
-        and measured_value + RTOL > expected_value
-    ), f"Expected: {expected_value} | Measured: {measured_value}"
+    assert minimum < measured_value <= 1.0, (
+        f"Expected GSM8K accuracy in ({minimum}, 1], got {measured_value}"
+    )
