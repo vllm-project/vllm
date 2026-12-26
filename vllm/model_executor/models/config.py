@@ -1799,9 +1799,14 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                     f"methods on this platform: {sorted(supported_methods)}"
                 )
         if current_platform.is_cpu():
-            from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config
+            from vllm.platforms.cpu import CpuPlatform
 
-            verify_cpu_config(vllm_config)
+            # Out-of-tree platforms can report is_cpu() and run their own
+            # kernels; these requirements are only those of vLLM's CPU backend.
+            if isinstance(current_platform, CpuPlatform):
+                from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config
+
+                verify_cpu_config(vllm_config)
 
 
 class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
