@@ -64,6 +64,7 @@ impl TestLlm {
                 }),
                 supported_tasks: vec![GenerationTask::Generate.into()],
                 pooling_task: None,
+                max_embed_len: None,
             },
             health: watch::channel(true).0,
             readiness: watch::channel(true).0,

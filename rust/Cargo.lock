@@ -5647,6 +5647,7 @@ dependencies = [
  "auto_enums",
  "axum",
  "base64 0.22.1",
+ "bytemuck",
  "bytes",
  "clap",
  "criterion",
@@ -5738,9 +5739,11 @@ dependencies = [
  "itertools 0.14.0",
  "parking_lot",
  "reqwest 0.12.28",
+ "rmp-serde",
  "serde",
  "serde_json",
  "serde_with",
+ "serial_test",
  "tempfile",
  "thiserror 2.0.18",
  "thiserror-ext",
@@ -5753,6 +5756,7 @@ dependencies = [
  "vllm-llm",
  "vllm-metrics",
  "vllm-tokenizer",
+ "zeromq",
 ]
 
 [[package]]

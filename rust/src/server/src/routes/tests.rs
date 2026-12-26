@@ -50,7 +50,7 @@ use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::stats::{
     PrefillStats, QueuedWorkload, SchedulerIterationDetails, SchedulerStats,
 };
-use vllm_engine_core_client::protocol::tensor::WireNdArray;
+use vllm_engine_core_client::protocol::tensor::{WireNdArray, WireTensor};
 use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
 use vllm_engine_core_client::test_utils::{
     IpcNamespace, decode_add_request, decode_prompt_token_ids, spawn_mock_engine_task,
@@ -61,7 +61,7 @@ use vllm_engine_core_client::{
 };
 use vllm_llm::{
     BoxGenerateOutputStream, EngineCoreLlm, GenerateRequest, GenerationTask, Llm, LlmFingerprint,
-    LlmInfo,
+    LlmInfo, PoolingTask,
 };
 use vllm_metrics::METRICS;
 use vllm_mm_cache::{MmCacheConfig, MmHandouts, MmProcessorShmCache};
@@ -2970,6 +2970,360 @@ async fn static_dp_lora_requires_every_rank_at_startup() {
 
 async fn test_app_with_engine_handle() -> (axum::Router, MockEngineTask) {
     test_app_with_stream_output_specs(default_stream_output_specs()).await
+}
+
+/// Build a router for a model that supports `embed`, backed by a mock engine
+/// running `script`.
+async fn test_embedding_app<F>(script: F) -> (axum::Router, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let ready = EngineCoreReadyResponse {
+        supported_tasks: vec![PoolingTask::Embed.into()],
+        pooling_task: Some(PoolingTask::Embed),
+        ..default_ready_response()
+    };
+    let (state, engine_task) = test_admin_state_with_ready_and_engine_script(ready, script).await;
+    (build_router(state), engine_task)
+}
+
+async fn embeddings_request(
+    app: &mut axum::Router,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    app.call(
+        Request::builder()
+            .method("POST")
+            .uri("/v1/embeddings")
+            .header("content-type", "application/json")
+            .header("x-request-id", "embedding-request")
+            .body(Body::from(body.to_string()))
+            .expect("build request"),
+    )
+    .await
+    .expect("call app")
+}
+
+#[tokio::test]
+async fn embeddings_route_requires_embed_task() {
+    let (mut app, engine_task) = test_app().await;
+    let response = embeddings_request(&mut app, json!({"input": "hi"})).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    engine_task.abort_and_join().await;
+}
+
+/// Like Python, a model whose default pooling task is `token_embed` serves
+/// token embeddings on `/v1/embeddings`, which the Rust frontend does not
+/// support yet.
+#[tokio::test]
+async fn embeddings_route_rejects_token_embed_pooling_task() {
+    let ready = EngineCoreReadyResponse {
+        supported_tasks: vec![PoolingTask::Embed.into(), PoolingTask::TokenEmbed.into()],
+        pooling_task: Some(PoolingTask::TokenEmbed),
+        ..default_ready_response()
+    };
+    let (state, engine_task) = test_admin_state_with_ready_and_engine_script(ready, |_, _| {
+        boxed_test_future(std::future::pending())
+    })
+    .await;
+    let mut app = build_router(state);
+
+    let response = embeddings_request(&mut app, json!({"input": "hi"})).await;
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    expect_test::expect![[r#"{"error":{"message":"POST /v1/embeddings is not supported by the Rust frontend yet. Set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend.","type":"NotImplementedError","param":null,"code":501}}"#]].assert_eq(std::str::from_utf8(&body).unwrap());
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test]
+async fn embeddings_maps_engine_validation_error_to_bad_request() {
+    let (mut app, engine_task) = test_embedding_app(|dealer, push| {
+        boxed_test_future(async move {
+            let request = decode_add_request(&recv_engine_message(dealer).await);
+            send_outputs(
+                push,
+                RequestBatchOutputs {
+                    outputs: vec![EngineCoreOutput {
+                        request_id: request.request_id.clone(),
+                        finish_reason: Some(EngineCoreFinishReason::Error),
+                        error: Some(Box::new(RequestError {
+                            code: RequestError::VALIDATION_ERROR.to_string(),
+                            message: "Model 'test-model' does not support Matryoshka embeddings"
+                                .to_string(),
+                            retryable: false,
+                        })),
+                        ..Default::default()
+                    }],
+                    finished_requests: Some(BTreeSet::from([request.request_id])),
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .await;
+        })
+    })
+    .await;
+
+    let response = embeddings_request(&mut app, json!({"input": "hi", "dimensions": 2})).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+    assert_eq!(
+        value["error"]["message"],
+        "Model 'test-model' does not support Matryoshka embeddings"
+    );
+
+    engine_task.finish().await;
+}
+
+#[tokio::test]
+async fn embeddings_returns_openai_response_and_pooling_usage() {
+    let (mut app, engine_task) = test_embedding_app(|dealer, push| {
+        boxed_test_future(async move {
+            let request = decode_add_request(&recv_engine_message(dealer).await);
+            assert!(request.sampling_params.is_none());
+            let pooling = request.pooling_params.as_ref().expect("pooling params");
+            assert_eq!(pooling.task, PoolingTask::Embed);
+            assert_eq!(pooling.dimensions, Some(2));
+            assert_eq!(pooling.use_activation, Some(false));
+            assert_eq!(
+                decode_prompt_token_ids(&request),
+                Some(vec![FAKE_BOS_TOKEN_ID, b'h' as u32, b'i' as u32])
+            );
+            send_outputs(
+                push,
+                RequestBatchOutputs {
+                    outputs: vec![EngineCoreOutput {
+                        request_id: request.request_id.clone(),
+                        pooling_output: Some(Box::new(
+                            WireTensor::from_f32(vec![2], vec![0.25, -0.5])
+                                .expect("embedding tensor"),
+                        )),
+                        finish_reason: Some(EngineCoreFinishReason::Stop),
+                        prefill_stats: Some(Box::new(PrefillStats {
+                            num_prompt_tokens: 3,
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }],
+                    finished_requests: Some(BTreeSet::from([request.request_id])),
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .await;
+        })
+    })
+    .await;
+    let response = embeddings_request(
+        &mut app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "hi",
+            "dimensions": 2,
+            "use_activation": false,
+            "encoding_format": "float"
+        }),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let mut value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+    value["created"] = json!("<timestamp>");
+    expect_test::expect![[r#"
+        Object {
+            "id": String("embd-embedding-request"),
+            "object": String("list"),
+            "created": String("<timestamp>"),
+            "model": String("Qwen/Qwen1.5-0.5B-Chat"),
+            "data": Array [
+                Object {
+                    "object": String("embedding"),
+                    "index": Number(0),
+                    "embedding": Array [
+                        Number(0.25),
+                        Number(-0.5),
+                    ],
+                },
+            ],
+            "usage": Object {
+                "prompt_tokens": Number(3),
+                "total_tokens": Number(3),
+                "completion_tokens": Number(0),
+                "completion_tokens_details": Null,
+            },
+        }
+    "#]]
+    .assert_debug_eq(&value);
+
+    engine_task.finish().await;
+}
+
+/// Each input of a batch is its own engine request, with the input index
+/// appended to the request ID, and the response keeps the input order whatever
+/// order the engine finishes in.
+#[tokio::test]
+async fn embeddings_batch_keeps_input_order() {
+    let (mut app, engine_task) = test_embedding_app(|dealer, push| {
+        boxed_test_future(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                requests.push(decode_add_request(&recv_engine_message(dealer).await));
+            }
+            requests.sort_by(|a, b| b.external_req_id.cmp(&a.external_req_id));
+            for request in requests {
+                let external_id = request.external_req_id.as_deref();
+                let (prompt, embedding) = match external_id.expect("external request ID") {
+                    "embd-embedding-request-0" => (vec![FAKE_BOS_TOKEN_ID, b'a' as u32], 0.0),
+                    "embd-embedding-request-1" => (vec![FAKE_BOS_TOKEN_ID, b'b' as u32], 1.0),
+                    other => panic!("unexpected request {other}"),
+                };
+                assert_eq!(decode_prompt_token_ids(&request), Some(prompt));
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![EngineCoreOutput {
+                            request_id: request.request_id.clone(),
+                            pooling_output: Some(Box::new(
+                                WireTensor::from_f32(vec![1], vec![embedding])
+                                    .expect("embedding tensor"),
+                            )),
+                            finish_reason: Some(EngineCoreFinishReason::Stop),
+                            ..Default::default()
+                        }],
+                        finished_requests: Some(BTreeSet::from([request.request_id])),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            }
+        })
+    })
+    .await;
+
+    // Like Python, a null `add_special_tokens` takes the default.
+    let response = embeddings_request(
+        &mut app,
+        json!({"input": ["a", "b"], "add_special_tokens": null}),
+    )
+    .await;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+    // Checked first: an unexpected error leaves the engine waiting for requests.
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value["data"],
+        json!([
+            {"object": "embedding", "index": 0, "embedding": [0.0]},
+            {"object": "embedding", "index": 1, "embedding": [1.0]},
+        ])
+    );
+    assert_eq!(value["usage"]["prompt_tokens"], 4);
+
+    engine_task.finish().await;
+}
+
+/// Like Python, `truncate_prompt_tokens=-1` keeps the engine's `max_embed_len`
+/// tokens when it is configured.
+#[tokio::test]
+async fn embeddings_truncates_to_the_engine_max_embed_len() {
+    let ready = EngineCoreReadyResponse {
+        supported_tasks: vec![PoolingTask::Embed.into()],
+        pooling_task: Some(PoolingTask::Embed),
+        max_embed_len: Some(2),
+        ..default_ready_response()
+    };
+    let (state, engine_task) =
+        test_admin_state_with_ready_and_engine_script(ready, |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                assert_eq!(
+                    decode_prompt_token_ids(&request),
+                    Some(vec![FAKE_BOS_TOKEN_ID, b'h' as u32])
+                );
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![EngineCoreOutput {
+                            request_id: request.request_id.clone(),
+                            pooling_output: Some(Box::new(
+                                WireTensor::from_f32(vec![1], vec![0.5]).expect("embedding tensor"),
+                            )),
+                            finish_reason: Some(EngineCoreFinishReason::Stop),
+                            ..Default::default()
+                        }],
+                        finished_requests: Some(BTreeSet::from([request.request_id])),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        })
+        .await;
+    let mut app = build_router(state);
+
+    // Rejected before reaching the engine, which takes a single request.
+    let response = embeddings_request(&mut app, json!({"input": "hi"})).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = embeddings_request(
+        &mut app,
+        json!({"input": "hi", "truncate_prompt_tokens": -1}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    engine_task.finish().await;
+}
+
+/// Invalid and unimplemented requests are rejected before the engine sees any
+/// input of the batch.
+#[tokio::test]
+async fn embeddings_rejects_invalid_requests() {
+    let (mut app, engine_task) =
+        test_embedding_app(|_, _| boxed_test_future(std::future::pending())).await;
+    let mut errors = Vec::new();
+    for fields in [
+        json!({"input": vec!["a"; 1025]}),
+        json!({"input": []}),
+        json!({"input": ["a", "b"], "cache_salt": "tenant/a"}),
+        json!({"input": "a", "truncate_prompt_tokens": -2}),
+        json!({"input": "a", "embed_dtype": "float16"}),
+        json!({"input": "a", "padding": "max_length"}),
+        json!({"input": "a", "normalize": false}),
+    ] {
+        // A request that is wrongly accepted would wait for the engine.
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            embeddings_request(&mut app, fields.clone()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("submitted to the engine: {:.80}", fields.to_string()));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        errors.push(format!(
+            "{}: {}",
+            value["error"]["param"].as_str().unwrap_or("-"),
+            value["error"]["message"].as_str().expect("error message"),
+        ));
+    }
+    expect_test::expect![[r#"
+        [
+            "input: input list length 1025 exceeds the maximum allowed count of 1024. To increase this limit, set the VLLM_MAX_COMPLETION_PROMPTS environment variable.",
+            "prompt: text request `embd-embedding-request-0` must contain at least one prompt token ID",
+            "cache_salt: Parameter 'cache_salt' must be a non-empty string of at most 128 characters and must not contain '@', '/', '\\', or NUL.",
+            "truncate_prompt_tokens: invalid truncate_prompt_tokens=-2; must be >= -1",
+            "embed_dtype: The Rust frontend currently supports only embed_dtype=\"float32\".",
+            "padding: The Rust frontend currently supports only padding=\"do_not_pad\".",
+            "normalize: Parameter `normalize` was removed; use `use_activation` instead.",
+        ]
+    "#]].assert_debug_eq(&errors);
+
+    engine_task.abort_and_join().await;
 }
 
 async fn test_app_with_stream_output_specs(
@@ -15748,6 +16102,7 @@ fn test_llm_info() -> LlmInfo {
         }),
         supported_tasks: vec![GenerationTask::Generate.into()],
         pooling_task: None,
+        max_embed_len: None,
     }
 }
 

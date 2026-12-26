@@ -119,11 +119,12 @@ async fn connect_llm(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn info_reports_engine_supported_tasks() {
+async fn info_reports_engine_pooling_support() {
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let ready_response = EngineCoreReadyResponse {
         supported_tasks: vec![PoolingTask::Embed.into(), PoolingTask::TokenEmbed.into()],
+        enable_chunked_processing: true,
         ..default_ready_response()
     };
     let (shutdown_tx, engine_task) = spawn_mock_engine_task_with_ready(
@@ -141,6 +142,8 @@ async fn info_reports_engine_supported_tasks() {
             EngineTask::Pooling(PoolingTask::TokenEmbed),
         ]
     );
+    // Chunked processing without `max_embed_len` leaves inputs unlimited.
+    assert_eq!(llm.info().max_embed_len, Some(u32::MAX));
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();

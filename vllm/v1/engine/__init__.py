@@ -214,6 +214,10 @@ class EngineCoreReadyResponse:
     # Pooling task the frontend serves by default (`get_pooling_task`), which
     # selects the `/v1/embeddings` handler, for the same frontends.
     pooling_task: PoolingTask | None = None
+    # `PoolerConfig.max_embed_len` and `enable_chunked_processing`, which decide
+    # the embedding input limit, for the same frontends.
+    max_embed_len: int | None = None
+    enable_chunked_processing: bool = False
 
 
 class EngineCoreRequest(

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Shared text-generation support used by chat and future raw completions.
+//! Shared text-generation and embedding support used by northbound frontends.
 //!
 //! This crate intentionally stays below chat semantics:
 //! prompt text handling, tokenizer/model loading, incremental detokenization,
-//! and the thin generate-facing backend interface live here.
+//! embedding preparation, and the thin model-facing backend interface live
+//! here.
 
 use std::mem::take;
 use std::num::NonZeroU32;
@@ -16,6 +17,7 @@ pub use backend::{
     TextBackend,
 };
 pub use beam_search::{BeamSearchParams, PreparedBeamSearch, validate_beam_search_request};
+pub use embedding::{EmbeddingError, EmbeddingOutput, EmbeddingParams, EmbeddingRequest};
 pub use error::{Error, ErrorKind, LogprobsError, Result, SamplingParamsError, TokenIdsError};
 use futures::Stream;
 pub use lower::{
@@ -37,6 +39,7 @@ use vllm_tokenizer::DynTokenizer;
 
 pub mod backend;
 mod beam_search;
+mod embedding;
 mod error;
 mod lower;
 pub mod output;
@@ -58,6 +61,8 @@ pub struct TextRequestProcessor {
     /// Runtime context window size reported by the engine startup handshake.
     /// Render-only frontends supply the downstream engine's effective value.
     max_model_len: u32,
+    /// Embedding input limit that replaces `max_model_len` when configured.
+    max_embed_len: Option<u32>,
     /// Maximum number of top log probabilities accepted by this text facade.
     max_logprobs: i32,
     /// Backend that compiles every structured-output constraint.
@@ -70,9 +75,16 @@ impl TextRequestProcessor {
         Self {
             backend,
             max_model_len,
+            max_embed_len: None,
             max_logprobs: SamplingLimits::DEFAULT_MAX_LOGPROBS,
             structured_outputs_backend: StructuredOutputBackend::default(),
         }
+    }
+
+    /// Set the embedding input limit that replaces `max_model_len`, if any.
+    pub fn with_max_embed_len(mut self, max_embed_len: Option<u32>) -> Self {
+        self.max_embed_len = max_embed_len;
+        self
     }
 
     /// Override the maximum accepted logprobs count.
@@ -110,16 +122,27 @@ impl TextRequestProcessor {
         self.max_model_len
     }
 
-    fn prepare_prompt_tokens(
+    fn sampling_limits(&self) -> SamplingLimits {
+        SamplingLimits {
+            max_model_len: self.max_model_len,
+            max_logprobs: self.max_logprobs,
+            model_vocab_size: self.backend.model_vocab_size(),
+            tokenizer_vocab_size: self.backend.tokenizer_vocab_size(),
+        }
+    }
+
+    /// Tokenize a prompt. If it is going to be truncated, also return the mask
+    /// of the special tokens the tokenizer added, for [`PromptTruncation`].
+    fn tokenize_prompt(
         &self,
         prompt: Prompt,
         add_special_tokens: bool,
-        prompt_truncation: Option<PromptTruncation>,
-    ) -> Result<Vec<u32>> {
+        truncated: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<bool>>)> {
         let tokenizer = self.backend.tokenizer();
-        let (mut prompt_token_ids, special_tokens_mask) = match prompt {
+        Ok(match prompt {
             // Truncation keeps the special tokens the tokenizer adds.
-            Prompt::Text(text) if add_special_tokens && prompt_truncation.is_some() => {
+            Prompt::Text(text) if add_special_tokens && truncated => {
                 let encoding = tokenizer.encode_with_special_tokens_mask(&text)?;
                 (encoding.token_ids, Some(encoding.special_tokens_mask))
             }
@@ -127,7 +150,17 @@ impl TextRequestProcessor {
             // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
             // and infra workloads bypass chat rendering and tokenizer overhead entirely.
             Prompt::TokenIds(token_ids) => (token_ids, None),
-        };
+        })
+    }
+
+    fn prepare_prompt_tokens(
+        &self,
+        prompt: Prompt,
+        add_special_tokens: bool,
+        prompt_truncation: Option<PromptTruncation>,
+    ) -> Result<Vec<u32>> {
+        let (mut prompt_token_ids, special_tokens_mask) =
+            self.tokenize_prompt(prompt, add_special_tokens, prompt_truncation.is_some())?;
         if let Some(prompt_truncation) = prompt_truncation {
             prompt_truncation.apply(
                 &mut prompt_token_ids,
@@ -188,12 +221,7 @@ impl TextRequestProcessor {
         )?;
         let tokenizer = self.backend.tokenizer();
         let sampling_hints = self.backend.sampling_hints()?;
-        let sampling_limits = SamplingLimits {
-            max_model_len: self.max_model_len,
-            max_logprobs: self.max_logprobs,
-            model_vocab_size: self.backend.model_vocab_size(),
-            tokenizer_vocab_size: self.backend.tokenizer_vocab_size(),
-        };
+        let sampling_limits = self.sampling_limits();
 
         lower_text_request(
             request,
@@ -208,10 +236,10 @@ impl TextRequestProcessor {
 
 /// Raw text facade above an [`Llm`].
 ///
-/// This layer stays below chat semantics: prompt text or prompt token IDs flow
-/// in, decoded text deltas and terminal metadata flow out.
+/// This layer stays below chat semantics. Generation returns decoded text
+/// events; embedding returns one rank-1 vector per prompt.
 pub struct TextLlm {
-    /// Generate-only client owned by this text facade.
+    /// Token-level generation and pooling client owned by this text facade.
     llm: Box<dyn Llm>,
     /// Shared engine-free request preparation.
     processor: TextRequestProcessor,
@@ -233,11 +261,13 @@ impl TextLlm {
         // The engine-reported value reflects the post-profiling, auto-fitted
         // KV cache limit used at runtime.
         let max_model_len = llm.info().max_model_len;
+        let max_embed_len = llm.info().max_embed_len;
         let served_model_name = backend.model_id().to_owned();
 
         Self {
             llm,
-            processor: TextRequestProcessor::new(backend, max_model_len),
+            processor: TextRequestProcessor::new(backend, max_model_len)
+                .with_max_embed_len(max_embed_len),
             served_model_name,
             beam_searches: Default::default(),
         }

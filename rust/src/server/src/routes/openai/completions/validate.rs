@@ -107,8 +107,9 @@ fn reject_unsupported_fields(request: &CompletionRequest) -> Result<(), ApiError
 
 /// Reject a batch of more prompts than `VLLM_MAX_COMPLETION_PROMPTS` allows,
 /// like Python's `validate_prompt_list_length`. A single prompt, a flat token-ID
-/// list included, is never counted.
-pub(super) fn validate_prompt_count(
+/// list included, is never counted. `param` names the field holding the prompts.
+pub(crate) fn validate_prompt_count(
+    param: &'static str,
     prompt: Option<&CompletionPrompt>,
     max_completion_prompts: i64,
 ) -> Result<(), ApiError> {
@@ -119,8 +120,8 @@ pub(super) fn validate_prompt_count(
     };
     if i64::try_from(prompt_count).map_or(true, |count| count > max_completion_prompts) {
         bail_invalid_request!(
-            param = "prompt",
-            "prompt list length {prompt_count} exceeds the maximum allowed count of \
+            param = param,
+            "{param} list length {prompt_count} exceeds the maximum allowed count of \
              {max_completion_prompts}. To increase this limit, set the \
              VLLM_MAX_COMPLETION_PROMPTS environment variable."
         );

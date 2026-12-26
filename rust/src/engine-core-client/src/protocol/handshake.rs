@@ -192,6 +192,14 @@ pub struct EngineCoreReadyResponse {
     /// handler; `None` for generation models and engines that predate it.
     #[serde(default)]
     pub pooling_task: Option<PoolingTask>,
+    /// `PoolerConfig.max_embed_len`, the embedding input limit that replaces
+    /// `max_model_len` when set.
+    #[serde(default)]
+    pub max_embed_len: Option<u64>,
+    /// `PoolerConfig.enable_chunked_processing`, which leaves embedding inputs
+    /// unlimited unless `max_embed_len` is set.
+    #[serde(default)]
+    pub enable_chunked_processing: bool,
 }
 
 impl EngineCoreReadyResponse {
