@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -17,6 +19,7 @@ from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
+from vllm.distributed.eplb import async_worker
 from vllm.distributed.eplb.eplb_state import (
     EplbLayerState,
     EplbModelState,
@@ -31,6 +34,7 @@ from vllm.distributed.eplb.policy import (
 from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
     TransferMetadata,
+    rearrange_expert_weights_inplace,
 )
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
@@ -387,6 +391,126 @@ def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async
         assert target_state.rebalanced and draft_state.rebalanced
     else:
         assert _TopologyEncodingPolicy.calls == [(6, 4), (8, 6)]
+
+
+@pytest.mark.parametrize("remap", [False, True])
+def test_rearrange_inplace_skips_unchanged_layers_only_without_remap(remap):
+    old = torch.arange(4).repeat(3, 1)
+    new = old.clone()
+    new[1] = old[1, [1, 0, 2, 3]]
+    weights = [[row[:2].clone()] for row in old]
+    communicator = MagicMock(needs_recv_rows=False)
+    rearrange_expert_weights_inplace(
+        old,
+        new[:, [2, 3, 0, 1]] if remap else new,
+        weights,
+        [torch.empty(2, dtype=torch.long)],
+        dist.ProcessGroup(0, 2),
+        communicator,
+        rank_mapping={0: 1, 1: 0} if remap else None,
+    )
+    expected = [0, 1, 2] if remap else [1]
+    assert [
+        c.args[1] for c in communicator.set_transfer_context.call_args_list
+    ] == expected
+    assert communicator.record_buffer_consumed.call_count == len(expected)
+    assert torch.equal(torch.stack([w[0] for w in weights]), new[:, :2])
+
+
+@pytest.mark.parametrize(
+    "changed, profile, cancel, expected",
+    [
+        pytest.param([], False, False, [(2, False)], id="unchanged"),
+        pytest.param([1], False, False, [(1, True), (2, False)], id="mixed"),
+        pytest.param([0, 2], False, False, [(0, True), (2, True)], id="changed-last"),
+        pytest.param([], True, False, [(0, True), (1, True), (2, True)], id="profile"),
+        pytest.param([0], False, True, [(0, True)], id="peer-cancels"),
+    ],
+)
+def test_async_unchanged_layer_acknowledgements(
+    monkeypatch, changed, profile, cancel, expected
+):
+    """Run two worker cycles in lockstep, consuming each publication through step()."""
+    peer = threading.local()
+    barrier = threading.Barrier(2, timeout=5)
+    flags = [torch.empty(0), torch.empty(0)]
+
+    def all_reduce(tensor, group):
+        flags[group.rank()] = tensor
+        barrier.wait()
+        total = flags[0] + flags[1]
+        barrier.wait()
+        tensor.copy_(total)
+
+    class ConsumeOnWait(CpuGpuEvent):
+        def wait(self, stream=None, timeout=None):
+            result = peer.model.pending_result
+            assert result is not None and result.consumed_event is self
+            peer.results.append(
+                (result.layer_idx, result.transfer_metadata is not None)
+            )
+            peer.state.step(is_dummy=True)
+            assert peer.model.pending_result is None
+            assert peer.model.num_committed_layers == result.layer_idx + 1
+            if cancel and peer.device_group.rank() == 1:
+                peer.state.async_worker_stop.set()
+            assert super().wait(stream, timeout)
+            return True
+
+    monkeypatch.setattr(torch, "Event", torch.cpu.Event)
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(async_worker, "get_eplb_group", lambda: peer)
+    monkeypatch.setattr(async_worker, "CpuGpuEvent", ConsumeOnWait)
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: peer)
+    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
+
+    target = torch.arange(4).repeat(3, 1)
+
+    class Policy(AbstractEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            return target
+
+    def run_peer(rank):
+        peer.device_group = dist.ProcessGroup(rank, 2)
+        peer.cpu_all_reduce_ = lambda tensor: all_reduce(tensor, peer.device_group)
+        peer.results = []
+        state = peer.state = EplbState(ParallelConfig(), torch.device("cpu"))
+        state.is_async = True
+        state.policy = Policy()
+        state.expert_rearrangement_step_interval = 8
+        old = target.clone()
+        # Only one peer sees a change. Both must transfer and acknowledge it.
+        if rank == 1:
+            old[changed] = old[changed][:, [0, 1, 3, 2]]
+        model = peer.model = _make_model_state(
+            old, torch.full((3, 4, 1), -1), torch.ones_like(old)
+        )
+        model.model.num_moe_layers = 3
+        local = slice(2 * rank, 2 * rank + 2)
+        model.model.expert_weights = [[row[local].clone()] for row in old]
+        model.expert_buffer = [torch.empty_like(old[0, local])]
+        model.eplb_stats = EplbStats(torch.ones_like(old), 4, 1, 1, 2)
+        model.rebalanced = True
+        state.model_states["m"] = model
+
+        async_worker._transfer_cycle(state, None, profile, 0, peer.device_group)
+
+        assert peer.results == expected
+        assert model.pending_result is None and not model.rebalanced
+        assert model.num_committed_layers == (1 if cancel else 3)
+        assert torch.equal(model.physical_to_logical_map, target)
+        transferred = [layer for layer, moved in expected if moved]
+        assert model.communicator.execute.call_count == len(transferred)
+        for layer, (weight,) in enumerate(model.model.expert_weights):
+            assert torch.equal(weight, target[layer, local])
+            logical = model.logical_to_physical_map[layer, :, 0]
+            if layer in transferred:
+                assert torch.equal(logical, target[layer])
+            else:
+                assert (logical == -1).all()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run_peer, range(2)))
 
 
 def test_allreduce_list_reduces_single_tensor_in_place(monkeypatch):
@@ -747,6 +871,21 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state.rearrange()
 
     assert rearrange_weights.called == expect_rearrange
+
+
+def test_rearrange_preserves_rank_swap_with_unchanged_placement(monkeypatch):
+    state, _, move = _two_layer_rocm_state(monkeypatch, _PhaseRecordingPolicy())
+    group = MagicMock(spec=eplb_state_module.StatelessGroupCoordinator)
+    group.device_group = dist.ProcessGroup(1, 2)
+    group.tcp_store_group = MagicMock(world_size=2)
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(
+        eplb_state_module, "in_the_same_node_as", lambda *_: [True, True]
+    )
+
+    mapping = {0: 1, 1: 0}
+    state.rearrange(rank_mapping=mapping)
+    assert move.call_args.args[-1] == mapping
 
 
 def test_rearrange_hands_prefill_load_apart(monkeypatch):
