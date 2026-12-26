@@ -95,6 +95,7 @@ MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
     (tp, draft): _merge_widths(draft) for tp in (4, 8) for draft in (False, True)
 }
 MERGE_WIDTHS[(2, False)] = (6, 12, 18, 24)
+MERGE_WIDTHS[(2, True)] = _merge_widths(True)
 
 _runner = None
 _draft_runner = None
