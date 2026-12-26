@@ -43,7 +43,7 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
-from vllm.logprobs import Logprob, PromptLogprobs
+from vllm.logprobs import Logprob, PromptLogprobs, iter_openai_logprob_positions
 from vllm.outputs import RequestOutput
 from vllm.renderers import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
@@ -614,6 +614,12 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+                if (
+                    sampling_params.num_logprobs is not None
+                    and sampling_params.prompt_logprobs is None
+                    and not request.echo
+                ):
+                    sampling_params.flat_logprobs = True
                 if len(engine_inputs) > 1:
                     self._set_prompt_transfer_id(sampling_params, i)
 
@@ -1349,9 +1355,14 @@ class OpenAIServingCompletion(GenerateBaseServing):
         if isinstance(prompt_text_offsets, _EchoFallback):
             fallback = prompt_text_offsets
             prompt_text_offsets = None
-        for i, token_id in enumerate(token_ids):
-            step_top_logprobs = top_logprobs[i]
-            if step_top_logprobs is None:
+        limit = completion_top_logprobs_limit(
+            num_output_top_logprobs, bool(logprob_token_ids)
+        )
+
+        for i, (token_id, chosen, candidates) in enumerate(
+            iter_openai_logprob_positions(token_ids, top_logprobs, limit)
+        ):
+            if chosen is None:
                 if should_return_as_token_id:
                     token = format_token_id_placeholder(token_id)
                 else:
@@ -1369,15 +1380,15 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 out_token_logprobs.append(None)
                 out_top_logprobs.append(None)
             else:
-                step_token = step_top_logprobs[token_id]
+                step_lp, step_decoded = chosen
 
                 token = self._get_decoded_token(
-                    step_token,
+                    step_decoded,
                     token_id,
                     tokenizer,
                     return_as_token_id=should_return_as_token_id,
                 )
-                token_logprob = max(step_token.logprob, -9999.0)
+                token_logprob = max(step_lp, -9999.0)
 
                 out_tokens.append(token)
                 out_token_logprobs.append(token_logprob)
@@ -1387,21 +1398,16 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 # (cf. https://github.com/openai/openai-openapi/blob/
                 # 893ba52242dbd5387a97b96444ee1c742cfce9bd/openapi.yaml#L7153)
                 step_out_top_logprobs: dict[str, float] = {}
-                for top_token_id, top_lp in itertools.islice(
-                    step_top_logprobs.items(),
-                    completion_top_logprobs_limit(
-                        num_output_top_logprobs, bool(logprob_token_ids)
-                    ),
-                ):
+                for top_token_id, top_lp, top_dec in candidates:
                     top_token = self._get_decoded_token(
-                        top_lp,
+                        top_dec,
                         top_token_id,
                         tokenizer,
                         return_as_token_id=should_return_as_token_id,
                     )
                     # Convert float("-inf") to the
                     # JSON-serializable float that OpenAI uses
-                    top_logprob = max(top_lp.logprob, -9999.0)
+                    top_logprob = max(top_lp, -9999.0)
                     # Byte fragments all decode to "", so keep the highest
                     # logprob per string. On a tie the earlier candidate
                     # stays, and the token at this position is always first.
