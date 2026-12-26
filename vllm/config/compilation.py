@@ -33,6 +33,19 @@ else:
 
 logger = init_logger(__name__)
 
+CUDAGRAPH_TUNING_SIZES = (8192, 4096, 2048)
+
+
+def cudagraph_tuning_decode_shape(config: VllmConfig) -> tuple[int, int]:
+    """Decode requests and query length, leaving room for one fresh prompt."""
+    scheduler = config.scheduler_config
+    max_reqs = scheduler.max_num_active_seqs or scheduler.max_num_seqs
+    query_len = (
+        config.uniform_decode_query_len if config.num_scheduled_spec_tokens else 1
+    )
+    max_decode = (min(CUDAGRAPH_TUNING_SIZES) - 1) // query_len
+    return min(31, max_reqs - 1, max_decode), query_len
+
 
 def _inductor_supports_batch_invariant() -> bool:
     from torch._inductor import config as inductor_config
@@ -780,6 +793,11 @@ class CompilationConfig:
     It means the first several runs will be treated as warmup runs.
     Only after that, the execution will be recorded, and the recorded
     cudagraph will be used for subsequent runs."""
+    autotune_cudagraph_capture_sizes: bool = False
+    """Measure three mixed batches at startup to tune the maximum piecewise
+    CUDA graph size, using a candidate grid up to 8192 tokens."""
+    _cudagraph_sizes_resolved: bool = field(default=False, init=False, repr=False)
+    """A second config resolution sees generated sizes as well as user input."""
     cudagraph_capture_sizes: list[int] = None  # type: ignore[assignment]
     """Sizes to capture cudagraph.
     - None (default): capture sizes are inferred from vllm config.
@@ -997,6 +1015,8 @@ class CompilationConfig:
             "static_forward_context",
             "cudagraph_copy_inputs",
             "compile_mm_encoder",
+            "autotune_cudagraph_capture_sizes",
+            "_cudagraph_sizes_resolved",
         }
 
         if self.mode == CompilationMode.NONE:

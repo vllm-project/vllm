@@ -491,8 +491,10 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
         num_kv_tokens = batch["num_reqs"] * batch["context_len"] + batch["num_tokens"]
         timings.append(
             StepTimingSample(
-                forward_ms=dense_ms(batch["num_tokens"]) + kv_ms * num_kv_tokens,
-                drafter_ms=1.0,
+                host_forward_ms=0.0,
+                device_forward_ms=dense_ms(batch["num_tokens"]) + kv_ms * num_kv_tokens,
+                host_drafter_ms=0.0,
+                device_drafter_ms=1.0,
                 num_target_tokens=batch["num_tokens"],
                 num_reqs=batch["num_reqs"],
                 # Only the captured sizes replay a graph; the tail sizes run eager.

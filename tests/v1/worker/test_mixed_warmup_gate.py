@@ -46,6 +46,8 @@ def test_mixed_warmup_disables_watermarking():
     outputs: list[SchedulerOutput] = []
     runner = SimpleNamespace(
         is_pooling_model=False,
+        dp_rank=0,
+        dp_size=1,
         max_num_reqs=2,
         max_num_tokens=32,
         speculative_config=None,
@@ -88,6 +90,8 @@ def test_mixed_warmup_reserves_drafting_slots():
     outputs: list[SchedulerOutput] = []
     runner = SimpleNamespace(
         is_pooling_model=False,
+        dp_rank=0,
+        dp_size=1,
         max_num_reqs=2,
         max_num_tokens=32,
         speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=1),
