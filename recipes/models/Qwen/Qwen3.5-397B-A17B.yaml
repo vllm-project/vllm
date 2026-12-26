@@ -4,7 +4,7 @@ meta:
   provider: "Qwen"
   description: "Multimodal MoE model with gated delta networks architecture, 397B total / 17B active parameters, up to 262K context"
   date_added: 2026-02-16
-  date_updated: 2026-11-11
+  date_updated: 2026-12-08
   tasks:
     - multimodal
     - text
@@ -18,6 +18,13 @@ meta:
     mi325x: verified
     mi350x: verified
     mi355x: verified
+    # tpu-recipes validated the text-only TP=8 + EP deployment (the Ironwood
+    # preset); the default selection hasn't been run on TPU.
+    ironwood: supported
+  # The Cloud TPU deployments serve Qwen's FP8 checkpoint on one host; BF16
+  # needs two.
+  default_variant:
+    ironwood: qwen_fp8
 
 model:
   model_id: "Qwen/Qwen3.5-397B-A17B"
@@ -51,7 +58,7 @@ features:
     modes:
       mtp:
         description: "Native MTP head, 3 draft tokens."
-        variants: [default, nvfp4, fp8, gptq_int4, amd_mxfp4]
+        variants: [default, nvfp4, fp8, qwen_fp8, gptq_int4, amd_mxfp4]
         args:
           - "--speculative-config"
           - '{"method":"mtp","num_speculative_tokens":3}'
@@ -114,6 +121,15 @@ variants:
     extra_args:
       - "--kv-cache-dtype"
       - "fp8"
+  qwen_fp8:
+    model_id: "Qwen/Qwen3.5-397B-A17B-FP8"
+    precision: fp8
+    label: "FP8 (Qwen)"
+    # Sized from the checkpoint: ceil(406.1 GB x 1.2) = 488 GB.
+    vram_minimum_gb: 488
+    description: "Qwen official FP8 (128x128 block) checkpoint — one Ironwood host"
+    # Qualified here on Cloud TPU only (tpu-recipes and vLLM-TorchTPU CI).
+    supported_hardware: [ironwood]
   gptq_int4:
     model_id: "Qwen/Qwen3.5-397B-A17B-GPTQ-Int4"
     precision: int4
@@ -221,6 +237,97 @@ presets:
       `--max-num-seqs` if TTFT matters more than ITL for your traffic. The offload tier only helps
       workloads that revisit long prefixes; drop the `--kv-offloading-*` flags for single-turn traffic.
 
+  ironwood_torchtpu:
+    label: "InferenceX 8k/1k (TorchTPU)"
+    hardware: ironwood
+    strategy: single_node_tep
+    variants: [qwen_fp8]
+    workload: "InferenceX random 8k/1k at concurrency 64"
+    description: "The tpu-recipes vLLM-TorchTPU single-host deployment, from the InferenceX TPU v7x submission: FP8 weights and KV cache, TP=8 + EP, text-only, 10,240-token context, 64 sequences, with the submission's TorchTPU and XLA tuning."
+    source:
+      label: "tpu-recipes: Qwen3.5-397B on Ironwood, single host (vLLM-TorchTPU)"
+      href: "https://github.com/AI-Hypercomputer/tpu-recipes/tree/b0585f4212f67ad7e6a2a09c267671a21b50ee7a/inference/ironwood/vLLM/vLLM-TorchTPU/Qwen3.5-397B/single-host"
+      revision: b0585f4
+    select:
+      features: { text_only: true, encoder_parallel: false, tool_calling: false, reasoning: false, spec_decoding: false, long_context: false }
+    args:
+      - "--quantization"
+      - "fp8"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--attention-backend"
+      - "CUSTOM"
+      - "--max-model-len"
+      - "10240"
+      - "--gpu-memory-utilization"
+      - "0.92"
+      - "--max-num-seqs"
+      - "64"
+      - "--max-num-batched-tokens"
+      - "16384"
+      - "--block-size"
+      - "256"
+      - "--prefill-schedule-interval"
+      - "1"
+      - "--async-scheduling"
+      - "--no-enable-prefix-caching"
+      - "--limit-mm-per-prompt"
+      - '{"image": 0, "video": 0}'
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+      TPU_ACCELERATOR_TYPE: "tpu7x"
+      USE_MOE_SPARSE_CORE: "1"
+      ONEHOT_MOE_PERMUTE_THRESHOLD: "2048"
+      TPU_TOKEN_BUCKET_EXTRA: "4,8,48,3072"
+      TPU_ROPE_CACHE_TRUNCATE: "1"
+      TPU_MOE_SKIP_PADDED_TOKENS: "1"
+      MOE_LOCAL_EXPERT_AFFINITY_EPSILON: "0.01"
+      VLLM_XLA_CHECK_RECOMPILATION: "0"
+      TF_CPP_MIN_LOG_LEVEL: "3"
+      ATTN_BUCKETIZED_NUM_REQS: "true"
+      ATTN_CUSTOM_NUM_REQS_BUCKETS: "8,16,32,64"
+      VLLM_MOE_CHUNK_SIZE: "256"
+      DP_SCHED_BATCH_PREFILL: "1"
+      NEW_MODEL_DESIGN: "0"
+      USE_MOE_FUSED_EP_KERNEL: "0"
+      TPU_MOE_FUSED_EP_STEP_MIN_TOKENS: "33"
+      TPU_MOE_FUSED_EP_ASYNC_ROW_GATHER: "1"
+      TPU_MOE_GATHER_THEN_ROUTE_MAX_TOKENS: "0"
+      MOE_FUSED_EP_KERNEL_MIN_TOKENS: "1024"
+      TPU_TP_HIERARCHICAL_ALL_REDUCE_MIN_TOKENS: "1024"
+      TPU_ENABLE_GDN_DYNAMIC_TILING: "0"
+      TPU_MOE_ROUTER_TOPK: "rowmax"
+      RAGGED_GATED_DELTA_RULE_IMPL: "chunked_kernel_v3_pd"
+      RAGGED_GATHER_REDUCE_VERSION: "v3"
+      USE_FUSED_MOE_GMM: "1"
+      USE_BATCHED_RPA_LONGCTX: "1"
+      TPU_RPA_FOLD_KV_HEAD_DIM: "1"
+      USE_MOE_COUNTING_SORT: "1"
+      MODEL_IMPL_TYPE: "vllm"
+      TPU_PARALLEL_PRECOMPILE: "1"
+      TPU_PREMAPPED_BUFFER_SIZE: "17179869184"
+      TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES: "17179869184"
+      TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: "0"
+      LIBTPU_INIT_ARGS: "--xla_tpu_use_minor_sharding_for_major_trivial_input=true --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false --xla_tpu_ars_combiner_threshold_in_bytes=0 --xla_tpu_enable_async_collective_merger=false --xla_tpu_enable_sparse_core_hierarchical_all_reduce=true --xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=8388608 --xla_enable_async_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true --xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=262144"
+    runbook: |
+      Validated with `vllm/vllm-torchtpu:v0.29.0` on one GKE tpu7x host
+      (2x2x1: four chips, eight TensorCores), with the HF cache,
+      `VLLM_XLA_CACHE_PATH` and `VLLM_TORCH_COMPILE_CACHE_DIR` on a 600 GiB
+      Hyperdisk so warm restarts skip compilation. The settings follow the
+      InferenceX Qwen3.5-397B TorchTPU single-host submission of August 26,
+      2026; its results are on the
+      [InferenceX Qwen3.5 dashboard](https://inferencex.semianalysis.com/inference/qwen-3-5).
+
+      The recipe benchmarks the random dataset at 8K input / 1K output
+      (lengths sampled from 80–100% of nominal), 640 prompts at a concurrency
+      of 64, with the chat template applied and thinking off.
+
+      tpu-recipes also deploys this checkpoint as one TP16 + EP engine across
+      a two-host 2x2x2 slice (Ray, AgentX workload; functional, not tuned) and
+      as a 1P1D llm-d disaggregated deployment.
+
 notes:
   - title: "MTP on ROCm: use an FP8 KV cache"
     when: { hardware: [amd], features: [spec_decoding] }
@@ -299,6 +406,19 @@ guide: |
   checkpoint quantizes activations as well as weights (W4A4): on the same wikitext-2 tokens vLLM scored PPL 3.43
   with it and 3.39 with GPTQ-Int4 (W4A16), so GPTQ-Int4 is the higher-fidelity option at about two thirds of the speed.
 
+  ## Cloud TPU v7 (Ironwood)
+
+  The tpu-recipes [vLLM-TorchTPU deployments](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/vLLM-TorchTPU/Qwen3.5-397B)
+  serve the official FP8 checkpoint (the **FP8 (Qwen)** variant, the default on
+  Ironwood): on one tpu7x host (2x2x1, eight TensorCores) with TP=8 and expert
+  parallelism, as one TP16 + EP engine over a two-host slice, and as a 1P1D
+  llm-d deployment. To run the single-host InferenceX configuration, select
+  Ironwood and the **InferenceX 8k/1k (TorchTPU)** preset; the builder renders
+  its full command, including the Docker form. The default Ironwood selection
+  (TP=8 without expert parallelism, multimodal) hasn't been run on TPU. TPUs
+  run the Python frontend, and the first start compiles the TPU graphs, which
+  takes several minutes.
+
   ## Processing Ultra-Long Texts
 
   Qwen3.5-397B-A17B natively supports `262,144` tokens. To serve longer inputs, turn on the
@@ -368,3 +488,5 @@ guide: |
   - Ascend W4A4 checkpoint: https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4
   - vLLM Ascend tutorial: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.5-397B-A17B.html
   - vLLM documentation: https://docs.vllm.ai/
+  - Ironwood (TPU v7) recipes, vLLM-TorchTPU: https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/ironwood/vLLM/vLLM-TorchTPU/Qwen3.5-397B
+  - vLLM TorchTPU v7x serving recipes: https://vllm-torchtpu.readthedocs.io/en/latest/deployment/v7x_recipes/
