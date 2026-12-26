@@ -190,6 +190,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 parser, chat_params = self.online_renderer.prepare_parser(
                     single_request
                 )
+            prompt_token_ids = self._extract_prompt_components(engine_prompt).token_ids
             generators.append(
                 self.engine_client.generate(
                     engine_prompt,
@@ -204,7 +205,14 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                         single_request,
                         parser,
                         chat_params,
-                        self._extract_prompt_components(engine_prompt).token_ids,
+                        prompt_token_ids,
+                    ),
+                    content_filter_factory=self._stop_string_content_filter_factory(
+                        single_request,
+                        sampling_params,
+                        parser,
+                        chat_params,
+                        prompt_token_ids,
                     ),
                 )
             )

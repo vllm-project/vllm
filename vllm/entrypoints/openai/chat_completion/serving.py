@@ -4,7 +4,7 @@
 import asyncio
 import itertools
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from collections.abc import Sequence as GenericSequence
 from http import HTTPStatus
 from typing import Any, Final, cast
@@ -70,6 +70,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.serial_utils import numpy2base64
+from vllm.v1.engine.detokenizer import ContentFilter
 
 logger = init_logger(__name__)
 
@@ -184,6 +185,28 @@ class OpenAIServingChat(GenerateBaseServing):
         dict. The default forwards it unchanged.
         """
         return chat_template_kwargs
+
+    def _stop_string_content_filter_factory(
+        self,
+        request: ChatCompletionRequest,
+        sampling_params: SamplingParams,
+        parser: Parser | None,
+        chat_params: ChatParams | None,
+        prompt_token_ids: list[int] | None,
+    ) -> Callable[[], ContentFilter] | None:
+        if not sampling_params.stop or parser is None:
+            return None
+        may_call_tools = (
+            parser.tool_parser is not None
+            and bool(request.tools)
+            and request.tool_choice != "none"
+        )
+        if parser.reasoning_parser is None and not may_call_tools:
+            return None
+        chat_template_kwargs = self.online_renderer.parser_kwargs(chat_params)
+        return lambda: self.online_renderer.make_parser(
+            request, chat_template_kwargs
+        ).stop_string_content_filter(request, prompt_token_ids)
 
     def _engine_reasoning_kwargs(
         self,
@@ -362,6 +385,13 @@ class OpenAIServingChat(GenerateBaseServing):
                     session_id=session_id,
                     **self._engine_reasoning_kwargs(
                         request, parser, chat_params, prompt_token_ids
+                    ),
+                    content_filter_factory=self._stop_string_content_filter_factory(
+                        request,
+                        sampling_params,
+                        parser,
+                        chat_params,
+                        prompt_token_ids,
                     ),
                 )
 
