@@ -358,6 +358,7 @@ class CompletionRequest(OpenAIBaseModel):
             length_penalty=self.length_penalty,
             include_stop_str_in_output=self.include_stop_str_in_output,
             skip_special_tokens=skip_special_tokens,
+            stop_token_ids=self.stop_token_ids,
         )
 
     def extract_structured_outputs(self) -> StructuredOutputsParams | None:

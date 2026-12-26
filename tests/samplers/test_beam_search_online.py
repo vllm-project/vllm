@@ -197,8 +197,7 @@ class _OfflineServing(BeamSearchOfflineMixin):
         self,
         instances_batch: list[BeamSearchInstance],
         base_sampling_params: SamplingParams,
-        eos_token_ids: set[int],
-        ignore_eos: bool,
+        stop_token_ids: set[int],
         beam_width: int,
         length_penalty: float,
         structured_output_backend: StructuredOutputBackend | None,
@@ -213,10 +212,17 @@ class _OfflineServing(BeamSearchOfflineMixin):
 @pytest.mark.parametrize("offline", [False, True])
 @pytest.mark.parametrize("config_eos", [None, 11, [0, 11]])
 @pytest.mark.parametrize("ignore_eos", [False, True])
-async def test_beam_search_respects_generation_config_eos(
-    monkeypatch, offline: bool, config_eos: int | list[int] | None, ignore_eos: bool
+@pytest.mark.parametrize("stop_token_ids", [None, [11]])
+async def test_beam_search_respects_generation_config_eos_and_stop_token_ids(
+    monkeypatch,
+    offline: bool,
+    config_eos: int | list[int] | None,
+    ignore_eos: bool,
+    stop_token_ids: list[int] | None,
 ) -> None:
-    """Model-specific end-of-turn tokens must finish beams like tokenizer EOS."""
+    """Model-specific end-of-turn tokens must finish beams like tokenizer EOS,
+    and `stop_token_ids` must finish them even with `ignore_eos`, as in
+    sampling."""
     monkeypatch.setattr(
         _InputProcessor, "generation_config_fields", {"eos_token_id": config_eos}
     )
@@ -230,12 +236,15 @@ async def test_beam_search_respects_generation_config_eos(
         ignore_eos=ignore_eos,
         include_stop_str_in_output=True,
         watermarking=False,
+        stop_token_ids=stop_token_ids,
     )
     result = await anext(
         _EngineClient().generate(prompt, SamplingParams(watermarking=False))
     )
     result.outputs[0].logprobs = [{11: Logprob(-0.1)}]
-    should_stop = config_eos is not None and not ignore_eos
+    should_stop = stop_token_ids is not None or (
+        config_eos is not None and not ignore_eos
+    )
     expected_tokens = [11] if should_stop else [11, 11, 11]
     engine_params: list[SamplingParams] = []
 

@@ -78,7 +78,9 @@ class BeamSearchOnlineMixin(ABC):
         eos_token_ids = get_beam_search_eos_token_ids(
             self.engine_client.input_processor.generation_config_fields,
             tokenizer.eos_token_id,
+            ignore_eos,
         )
+        stop_token_ids = eos_token_ids.union(params.stop_token_ids or ())
         sort_beams_key = create_sort_beams_key_function(length_penalty)
         all_beams = [
             BeamSearchSequence(
@@ -175,7 +177,7 @@ class BeamSearchOnlineMixin(ABC):
                         candidate_logprob = (
                             current_beam.cum_logprob + logprob_obj.logprob
                         )
-                        if token_id in eos_token_ids and not ignore_eos:
+                        if token_id in stop_token_ids:
                             completed.append(
                                 BeamSearchSequence(
                                     orig_prompt=prompt,
@@ -241,7 +243,7 @@ class BeamSearchOnlineMixin(ABC):
         best_beams = sorted_completed[:beam_width]
 
         for beam in best_beams:
-            if beam.tokens[-1] in eos_token_ids and not ignore_eos:
+            if beam.tokens[-1] in eos_token_ids:
                 # Skip the eos token in the text.
                 tokens = beam.tokens[tokenized_length:-1]
             else:
