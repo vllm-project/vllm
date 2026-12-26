@@ -20,6 +20,8 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    CanonicalPageMapping,
+    CopyRun,
     DevicePointers,
     GPULoadStoreSpec,
     TransferResult,
@@ -1361,4 +1363,158 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
     finally:
         if engine.config.clear_error is not None:
             engine.config.clear_error()
+        worker.shutdown()
+
+
+@pytest.mark.parametrize("layout", ["private", "shared", "canonical"])
+@torch.inference_mode()
+def test_compact_groups_roundtrip_after_slot_reuse(default_vllm_config, layout):
+    """Aliased, unequal groups share slots without losing sparse chunk tails."""
+    set_random_seed(0)
+    packed = torch.randint(1, 100, (18, 1536), dtype=torch.int8, device=DEVICES[0])
+    original = packed.clone()
+    # The first alias exposes less of the backing page than group 1 needs.
+    pages = [packed[:, :512], packed[:, 1024:]]
+    groups = [[(0, 512), (1, 512)], [(0, 1024)], [(1, 256), (0, 256)]]
+    canonical = layout == "canonical"
+    refs = []
+    for group in groups:
+        group_refs = []
+        for index, size in group:
+            # Simulate one TP shard's two fragments in a twice-as-large page.
+            mapping = (
+                CanonicalPageMapping(
+                    size * 2,
+                    size,
+                    (CopyRun(0, size // 2, size // 2, 2, size // 2, size),),
+                    1,
+                    0,
+                    True,
+                )
+                if canonical
+                else None
+            )
+            group_refs.append(CanonicalKVCacheRef(index, size, mapping))
+        refs.append(group_refs)
+    region = None
+    if layout != "private":
+        region = SharedOffloadRegion(
+            engine_id=str(uuid.uuid4()),
+            num_chunks=2,
+            rank=None if canonical else 1,
+            kv_bytes_per_chunk=round_up(8192, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT),
+            cpu_page_size=3072,
+            unlink_owner=True,
+            registrar=get_device_runtime(),
+        )
+    caches = CanonicalKVCaches(
+        [CanonicalKVCacheTensor(page, page.shape[1]) for page in pages], refs
+    )
+    endpoint = LocalCPUEndpoint(
+        kv_caches=caches,
+        blocks_per_chunk=3,
+        num_cpu_chunks=2,
+        mmap_region=region,
+        canonical_layout=canonical,
+        group_slot_bytes=6144 if canonical else 3072,
+    )
+    worker = CPUOffloadingWorker(endpoint)
+
+    def transfer(job, gpu, cpu, store):
+        device_ptrs = resolve_device_pointers(gpu, caches)
+        if store:
+            assert worker.submit_store(job, device_ptrs, cpu)
+        else:
+            assert worker.submit_load(job, cpu, device_ptrs)
+        worker.wait({job})
+        [finished] = worker.get_finished()
+        assert finished.success and finished.job_id == job
+
+    try:
+        # Fill both slots; group 2 has only the middle sub-block of its chunk.
+        transfer(
+            1,
+            GPULoadStoreSpec([0, 1, 2, 4], [3, 0, 1], [0, 0, 1]),
+            CPULoadStoreSpec([0, 1]),
+            True,
+        )
+        packed.zero_()
+        transfer(
+            2,
+            GPULoadStoreSpec([9, 10, 11, 13], [3, 0, 1], [0, 0, 1]),
+            CPULoadStoreSpec([0, 1]),
+            False,
+        )
+        expected = torch.zeros_like(packed)
+        expected[9:12, :512] = original[:3, :512]
+        expected[9:12, 1024:] = original[:3, 1024:]
+        expected[13, :256] = original[4, :256]
+        expected[13, 1024:1280] = original[4, 1024:1280]
+        torch.testing.assert_close(packed, expected, rtol=0, atol=0)
+
+        # Evict group 0's key and reuse its slot for the differently sized group 1.
+        packed[6:9] = original[6:9]
+        transfer(
+            3,
+            GPULoadStoreSpec([6, 7, 8], [0, 3, 0], [0, 0, 0]),
+            CPULoadStoreSpec([0]),
+            True,
+        )
+        packed.zero_()
+        transfer(
+            4,
+            GPULoadStoreSpec([15, 16, 17, 13], [0, 3, 1], [0, 0, 1]),
+            CPULoadStoreSpec([0, 1]),
+            False,
+        )
+        expected.zero_()
+        expected[15:18, :1024] = original[6:9, :1024]
+        expected[13, :256] = original[4, :256]
+        expected[13, 1024:1280] = original[4, 1024:1280]
+        torch.testing.assert_close(packed, expected, rtol=0, atol=0)
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not cuda_module.HAS_TRITON,
+    reason="CUDA DMA and Triton selection",
+)
+@pytest.mark.parametrize(("page", "num_refs"), [(16 * 1024, 2), (32 * 1024, 1)])
+@torch.inference_mode()
+def test_grouped_copies_preserve_small_pages_and_gaps(
+    default_vllm_config, page, num_refs
+):
+    """Only the first group's pages are adjacent. Its merge must not shift
+    the second group's device pointers or copy the gap between its pages."""
+    packed = torch.randint(1, 100, (16, 3 * page), dtype=torch.int8, device=DEVICES[0])
+    caches = CanonicalKVCaches(
+        [CanonicalKVCacheTensor(t, page) for t in packed.split(page, dim=1)],
+        [[CanonicalKVCacheRef(i, page) for i in ids] for ids in ((0, 1), (0, 2))],
+    )
+    endpoint = LocalCPUEndpoint(
+        kv_caches=caches,
+        blocks_per_chunk=1,
+        num_cpu_chunks=8,
+        group_slot_bytes=2 * page,
+    )
+    worker = CPUOffloadingWorker(endpoint)
+    try:
+        assert [len(g) for g in endpoint.layer_refs_per_group] == [num_refs, 2]
+        before = packed.clone()
+        host = CPULoadStoreSpec(list(range(8)))
+        src = GPULoadStoreSpec(list(range(8)), [4, 4], [0, 0])
+        dst = GPULoadStoreSpec(list(range(8, 16)), [4, 4], [0, 0])
+        assert worker.submit_store(1, resolve_device_pointers(src, caches), host)
+        worker.wait({1})
+        assert worker.submit_load(2, host, resolve_device_pointers(dst, caches))
+        worker.wait({2})
+        done = worker.get_finished()
+        assert {r.job_id for r in done if r.success} == {1, 2}
+        assert all(r.transfer_size == 16 * page for r in done)
+        before[8:12, : 2 * page] = before[:4, : 2 * page]
+        before[12:, :page] = before[4:8, :page]
+        before[12:, 2 * page :] = before[4:8, 2 * page :]
+        torch.testing.assert_close(packed, before, rtol=0, atol=0)
+    finally:
         worker.shutdown()

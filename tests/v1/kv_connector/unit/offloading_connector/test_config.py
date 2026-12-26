@@ -1671,3 +1671,87 @@ def test_fs_spec_uses_selected_backend_keys(tmp_path):
     assert spec.extra_config["custom_option"] is True
     with pytest.raises(ValueError, match="FSOffloadingSpec: gds_max_io_threads"):
         _create_connector_spec(**config, gds_max_io_threads=4)
+
+
+@pytest.mark.parametrize("head_sizes", [(128,) * 8, (64, 128, 256)])
+@pytest.mark.parametrize("blocks_per_chunk", [1, 3])
+def test_cpu_capacity_reserves_one_group_per_key(head_sizes, blocks_per_chunk):
+    """Two keys per group fit when a slot holds the largest group."""
+    from vllm.v1.kv_offload.base import (
+        CompletedTransfer,
+        LookupResult,
+        ReqContext,
+        StepEndContext,
+        make_offload_key,
+    )
+
+    groups = _groups(
+        *(replace(_full_attention_spec(), head_size=size) for size in head_sizes)
+    )
+    cache = as_single_stage(KVCacheConfig(16, [], groups))
+    row_bytes = round_up(
+        max(g.page_size_bytes for g in groups) * blocks_per_chunk,
+        CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT,
+    )
+    keys = [
+        make_offload_key(i.to_bytes(8, "big"), g)
+        for g in range(len(groups))
+        for i in range(2)
+    ]
+    config = _make_vllm_config(
+        extra_config={
+            "cpu_bytes_to_use": row_bytes * len(keys),
+            "blocks_per_chunk": blocks_per_chunk,
+        }
+    )
+    offload = build_offloading_config(config, cache)
+    spec = CPUOffloadingSpec(offload)
+    assert spec.num_chunks == len(keys)
+    assert spec.kv_bytes_per_chunk == row_bytes
+    assert TieringOffloadingSpec(offload).num_chunks == len(keys)
+    manager = spec.get_manager(None)
+    ctx = ReqContext("capacity")
+    trigger = StoreTrigger.ON_COMPUTE
+    chunk_tokens = groups[0].block_size * blocks_per_chunk
+    positions = [chunk_tokens, 2 * chunk_tokens] * len(groups)
+    store = manager.prepare_store(keys, positions, ctx, trigger=trigger)
+    assert store is not None and store.keys_to_store == keys
+    assert not store.evicted_keys
+    completed = CompletedTransfer(keys, positions, ctx, trigger=trigger)
+    manager.on_step_end(StepEndContext([completed]))
+    assert all(manager.lookup(key, ctx) is LookupResult.HIT for key in keys)
+
+
+def test_cpu_group_size_agrees_across_pipeline_stages():
+    """Every stage uses the largest group on any one stage."""
+    config = _make_vllm_config(
+        extra_config={"cpu_bytes_to_use": 1 << 24}, pipeline_parallel_size=2
+    )
+    page = _full_attention_spec()
+    groups = [
+        make_kv_cache_group(["a", "b", "c"], page),
+        make_kv_cache_group(["d", "e"], page),
+    ]
+    cache = as_pipeline_stage(
+        KVCacheConfig(16, [], groups), groups, [["a", "b", "d"], ["c", "e"]]
+    )
+    for stage in (cache, *make_stage_configs(cache)):
+        spec = CPUOffloadingSpec(build_offloading_config(config, stage))
+        assert spec.cpu_page_size_per_worker == 2 * page.page_size_bytes
+
+
+def test_grouped_rows_isolate_persisted_cache():
+    """Whole-row transfers require the same layout and padding on both ends."""
+    config = _make_vllm_config(
+        extra_config={"cpu_bytes_to_use": 1 << 24, "canonical_layout": True}
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    groups = _groups(_full_attention_spec(), _full_attention_spec())
+    cache = as_single_stage(KVCacheConfig(16, [], groups))
+    offload = build_offloading_config(config, cache)
+    rows = set()
+    for size in (None, _FULL_PAGE, 2 * _FULL_PAGE):
+        spec = TieringOffloadingSpec(replace(offload, max_group_bytes_per_block=size))
+        mapper = FileMapper.from_offloading_spec("/cache", spec, parallel_agnostic=True)
+        rows.add(mapper.base_path)
+    assert len(rows) == 3

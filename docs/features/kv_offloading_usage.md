@@ -56,6 +56,15 @@ does not query any secondary tier.
 
 The unit of operation is a **chunk** — a fixed-size piece of KV data covering a group of tokens. By default, a chunk maps to a single accelerator block. A configurable `blocks_per_chunk` parameter allows larger chunks, yielding larger I/Os to the host and secondary tiers.
 
+For models with multiple offloaded KV groups, each key holds one group.
+The CPU tier shares fixed-size slots across groups, sized for the largest
+selected group on any pipeline stage, including worker copies and alignment
+padding. Smaller groups can leave part of a slot unused. This also applies
+to the CPU primary tier of tiered offloading.
+
+The group-specific layout uses a separate persistent-cache namespace.
+Existing files from the previous layout stay on disk and are not reused.
+
 ## Hybrid attention and recurrent models
 
 With prefix caching enabled, the CPU tier can

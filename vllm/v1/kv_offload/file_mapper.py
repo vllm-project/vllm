@@ -40,6 +40,7 @@ class FileMapper:
         replicated_layout: bool = False,
         canonical_format: str | None = None,
         kv_cache_layout: str | None = None,
+        grouped_row_bytes: int | None = None,
     ):
         """Initialize the file mapper. Each worker constructs its own, but
         `config.json` is shared across workers since rank lives outside the hash.
@@ -80,6 +81,9 @@ class FileMapper:
                     "format records it in the storage namespace."
                 )
             self.fields["kv_cache_layout"] = kv_cache_layout
+        if grouped_row_bytes is not None:
+            # Secondary tiers move whole rows, including alignment padding.
+            self.fields["grouped_row_bytes"] = grouped_row_bytes
         self.base_path: str = self._compute_base_path(root_dir, self.fields)
 
     @classmethod
@@ -123,6 +127,11 @@ class FileMapper:
             replicated_layout=(parallel_agnostic and config.replicated_layout),
             canonical_format=canonical_format,
             kv_cache_layout=config.kv_cache_layout,
+            grouped_row_bytes=(
+                offloading_spec.grouped_row_bytes
+                if config.max_group_bytes_per_block is not None
+                else None
+            ),
         )
 
     def get_file_name(self, key: OffloadKey) -> str:

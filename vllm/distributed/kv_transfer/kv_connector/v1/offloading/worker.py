@@ -142,10 +142,15 @@ class OffloadingConnectorWorker:
                 unpadded_page_size_bytes[layer_name] = unpadded // len(spans)
 
         # Packed layouts (e.g. DSv4) place several layers' pages in the block
-        # slots of the only segment. Offload the whole slot as one transfer region.
+        # slots of the only segment. Only copy a whole slot when the backend
+        # reserves space for every group in it.
         pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
-        if len(segments) == 1 and len(pages) > 1:
+        if (
+            len(segments) == 1
+            and len(pages) > 1
+            and self.spec.grouped_row_bytes is None
+        ):
             (segment,) = segments
             stride = segment.block_stride
             packed = memory.span_view(

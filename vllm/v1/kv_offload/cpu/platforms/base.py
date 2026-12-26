@@ -33,6 +33,12 @@ class DeviceRuntime(ABC):
 
     capabilities: ClassVar[RuntimeCapabilities] = RuntimeCapabilities()
 
+    def prefer_contiguous_loads(
+        self, host_memory_is_pinned: bool, page_sizes: Sequence[int]
+    ) -> bool:
+        """Whether combining adjacent pages benefits the selected load path."""
+        return False
+
     @abstractmethod
     def create_copy_engine(
         self,

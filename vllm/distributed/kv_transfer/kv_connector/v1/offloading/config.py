@@ -225,6 +225,19 @@ def build_offloading_config(
             parallel_config.tensor_parallel_size,
             parallel_config.decode_context_parallel_size,
         )
+    max_group_bytes_per_block = None
+    if len(groups) > 1 and worker_kv_bytes_per_block:
+        # A key holds one group. All stages must agree on the slot size even
+        # when their local layers differ or a group is empty on one stage.
+        max_group_bytes_per_block = max(
+            stage_groups[group.group_id].page_size_bytes
+            for stage_groups in (
+                kv_cache_config.stage_groups(stage.layers)
+                for stage in kv_cache_config.pipeline_stages
+            )
+            for group in groups
+        )
+
     replicated_layout = worker_kv_bytes_per_block > 0 and use_replicated_offload_layout(
         vllm_config, kv_tp_replicas
     )
@@ -348,6 +361,7 @@ def build_offloading_config(
     return OffloadingConfig(
         groups=groups,
         worker_kv_bytes_per_block=worker_kv_bytes_per_block,
+        max_group_bytes_per_block=max_group_bytes_per_block,
         enable_kv_cache_events=(
             kv_events_config is not None and kv_events_config.enable_kv_cache_events
         ),

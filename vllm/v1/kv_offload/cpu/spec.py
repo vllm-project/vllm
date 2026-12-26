@@ -251,7 +251,10 @@ class CPUOffloadingSpec(OffloadingSpec):
                 region_copies = world_size // config.parallel.local_world_size
             region_budget = int(cpu_bytes_to_use) // region_copies
             num_copies = self._num_kv_copies()
-            kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
+            worker_bytes = (
+                config.max_group_bytes_per_block or config.worker_kv_bytes_per_block
+            )
+            kv_bytes_per_block = worker_bytes * num_copies
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
 
             # calculate cpu_page_size_per_worker
@@ -289,6 +292,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             # |--- W0-C0---|---- W1-C0---| ... |---- Wn-C0---| *** maybe-pad *** |
             # or |--- C0 (single copy) ---| *** maybe-pad *** |
             self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
+            if config.max_group_bytes_per_block is not None:
+                self.grouped_row_bytes = self.kv_bytes_per_chunk
 
         self.cpu_info = CPUOffloadingInfo.from_config(
             config, self.num_chunks, self.kv_bytes_per_chunk * region_copies
@@ -342,6 +347,14 @@ class CPUOffloadingSpec(OffloadingSpec):
                 num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
             )
         return self._manager
+
+    @property
+    def _group_slot_bytes(self) -> int | None:
+        if self.grouped_row_bytes is None:
+            return None
+        if self.config.canonical_layout:
+            return self.grouped_row_bytes
+        return self.cpu_page_size_per_worker
 
     def _num_kv_copies(self) -> int:
         return 1 if self.replicated_layout else self.config.parallel.world_size
@@ -421,6 +434,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             blocks_per_chunk=self.blocks_per_chunk,
             num_cpu_chunks=self.num_chunks,
             mmap_region=mmap_region,
+            group_slot_bytes=self._group_slot_bytes,
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,

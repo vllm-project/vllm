@@ -117,6 +117,7 @@ def _make_worker(
     spec = MagicMock(spec=OffloadingSpec)
     spec.replicated_layout = replicated_layout
     spec.async_init = False
+    spec.grouped_row_bytes = None
     spec.store_triggers = store_triggers
     spec.config = MagicMock()
     spec.config.replicated_layout = replicated_layout and config_replicated_layout
@@ -1391,3 +1392,72 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+@pytest.mark.parametrize("group", [0, 1])
+@pytest.mark.parametrize("with_scratch", [False, True])
+def test_packed_groups_keep_separate_transfer_regions(dist_init, group, with_scratch):
+    """Loading one group must leave the other layer in the packed block intact."""
+    from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        OffloadingConnectorWorker,
+    )
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=DTYPE)
+    page = spec.page_size_bytes
+    layers = ["layer0", "layer1"]
+    groups = [make_kv_cache_group([name], spec) for name in layers]
+    if with_scratch:
+        groups.append(make_kv_cache_group(["scratch"], spec, CircularBufferManager))
+    cache = as_single_stage(
+        KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=8 * page,
+                    layers=layers,
+                    layer_stride=page,
+                    block_stride=2 * page,
+                )
+            ],
+            kv_cache_groups=groups,
+        )
+    )
+    config = create_vllm_config(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+    )
+    backend = CPUOffloadingSpec(build_offloading_config(config, cache))
+    worker = OffloadingConnectorWorker(backend, config, cache)
+    caches = _allocate_kv_caches(cache, [], torch.device(DEVICE_TYPE))
+    packed = torch.arange(8, dtype=torch.int8).repeat_interleave(page)
+    data = caches.memory.base_tensors[0].view(4, 2, page)
+    data.copy_(packed.view_as(data))
+    expected = data.clone()
+    expected[3, group] = expected[0, group]
+    worker.register_kv_caches(caches)
+    try:
+        sizes = [1 - group, group]
+        src = GPULoadStoreSpec([0], sizes, [0, 0])
+        dst = GPULoadStoreSpec([3], sizes, [0, 0])
+        slot = CPULoadStoreSpec([0])
+        worker.prepare_store_kv(
+            OffloadingConnectorMetadata({}, {1: TransferJob("req", src, slot)})
+        )
+        worker.start_kv_transfers(_empty_metadata())
+        assert worker.worker is not None
+        worker.worker.wait({1})
+        worker.start_kv_transfers(
+            OffloadingConnectorMetadata(
+                {2: TransferJob("req", slot, dst, sync=True)}, {}
+            )
+        )
+        torch.testing.assert_close(data, expected)
+    finally:
+        worker.shutdown()

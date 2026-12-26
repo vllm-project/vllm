@@ -160,3 +160,5 @@ class OffloadingConfig:
     canonical_kv_replicas: int = 1
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
     default_num_blocks: int | None = None
+    # Largest selected group's block on any one stage, for group-specific rows.
+    max_group_bytes_per_block: int | None = None

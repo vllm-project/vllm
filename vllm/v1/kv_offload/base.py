@@ -989,6 +989,8 @@ class OffloadingSpec(ABC):
         self.config = config
         self.extra_config = config.extra_config
         self.replicated_layout: bool = False
+        # A backend storing one group per row needs separate device spans.
+        self.grouped_row_bytes: int | None = None
         # When True, the worker finishes its setup in the background and the
         # engine serves without offloading until every worker is ready.
         self.async_init: bool = False

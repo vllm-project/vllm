@@ -660,6 +660,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             num_cpu_chunks=self.num_chunks,
             mmap_region=worker_mmap,
             canonical_layout=self.config.canonical_layout,
+            group_slot_bytes=self._group_slot_bytes,
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,
