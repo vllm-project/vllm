@@ -7,6 +7,7 @@ import math
 import os
 import struct
 import weakref
+from array import array
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import (
@@ -30,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
 )
 from vllm.v1.request import Request
+from vllm.v1.token_buffer import token_slice
 from vllm.v1.utils import tensor_data
 
 if TYPE_CHECKING:
@@ -1028,57 +1030,14 @@ def get_request_block_hasher(
     stay the hashed tokens; the extra keys become `(E, *tokens)`, where `E`
     covers the block and those tokens.
     """
-    # `Request._all_token_ids` is always a TokenBuffer (an int32 array), so
-    # unpack_from builds the tuple of a block's token ids without slicing it.
     int_width = struct.calcsize("i")
     unpack_tokens = struct.Struct(f"{hash_block_size}i").unpack_from
 
-    def _hash_uniform(request: Request) -> list[BlockHash]:
-        """Hash full blocks whose extra keys do not depend on the block index.
-
-        Equivalent to the general loop when there is no lookahead, no MM, no
-        prompt embeds and no cache salt. `NONE_HASH` is read when the parent
-        is missing so a later `init_none_hash` is observed on the next call.
-        """
-        start_token_idx = len(request.block_hashes) * hash_block_size
-        num_tokens = request.num_tokens
-        if start_token_idx + hash_block_size > num_tokens:
-            return []
-        extra_keys = (
-            tuple(_gen_lora_extra_hash_keys(request)) if request.lora_request else None
-        )
-        parent: bytes | None = (
-            request.block_hashes[-1] if request.block_hashes else None
-        )
-        tokens = request._all_token_ids
-        new_block_hashes: list[bytes] = []
-        idx = start_token_idx
-        while idx + hash_block_size <= num_tokens:
-            if not parent:
-                parent = NONE_HASH
-            parent = caching_hash_fn(
-                (parent, unpack_tokens(tokens, idx * int_width), extra_keys)
-            )
-            new_block_hashes.append(parent)
-            idx += hash_block_size
-        return cast(list[BlockHash], new_block_hashes)
-
     def request_block_hasher(request: Request) -> list[BlockHash]:
-        # Position-independent metadata: one LoRA snapshot (or None) for every
-        # block. Salted, multimodal, embed and lookahead requests use the loop.
-        if (
-            not num_hash_lookahead_tokens
-            and not request.mm_features
-            and request.prompt_embeds is None
-            and not request.cache_salt
-        ):
-            return _hash_uniform(request)
-
         start_token_idx = len(request.block_hashes) * hash_block_size
         num_tokens = request.num_tokens - num_hash_lookahead_tokens
 
         if start_token_idx + hash_block_size > num_tokens:
-            # Early stop when there no new full blocks created.
             return []
 
         curr_mm_idx = 0
@@ -1092,22 +1051,41 @@ def get_request_block_hasher(
                     start_token_idx + hash_block_size,
                 )
 
+        # Unpack TokenBuffer's native ints directly, but keep list-backed
+        # requests on the slice path.
+        tokens = request._all_token_ids
+        token_buffer = (
+            tokens if isinstance(tokens, array) and tokens.typecode == "i" else None
+        )
+
         # Without MM or prompt embeddings, unsalted blocks share the same keys.
         reuse_keys = not mm_features and request.prompt_embeds is None
         common_keys: tuple[Any, ...] | None = None
         if reuse_keys and request.lora_request:
             common_keys = tuple(_gen_lora_extra_hash_keys(request))
 
-        prev_block_hash_value = (
-            request.block_hashes[-1] if request.block_hashes else None
+        block_starts = range(
+            start_token_idx, num_tokens - hash_block_size + 1, hash_block_size
         )
+        parent = request.block_hashes[-1] if request.block_hashes else None
         new_block_hashes: list[BlockHash] = []
-        while True:
-            end_token_idx = start_token_idx + hash_block_size
-            if end_token_idx > num_tokens:
-                # We only hash full blocks
-                break
+        if (
+            token_buffer is not None
+            and reuse_keys
+            and not num_hash_lookahead_tokens
+            and not request.cache_salt
+        ):
+            # No position-dependent keys on the common text-only path.
+            for idx in block_starts:
+                block_tokens = unpack_tokens(token_buffer, idx * int_width)
+                parent = BlockHash(
+                    caching_hash_fn((parent or NONE_HASH, block_tokens, common_keys))
+                )
+                new_block_hashes.append(parent)
+            return new_block_hashes
 
+        for start_token_idx in block_starts:
+            end_token_idx = start_token_idx + hash_block_size
             hash_end_token_idx = end_token_idx + num_hash_lookahead_tokens
             if reuse_keys and (start_token_idx != 0 or not request.cache_salt):
                 extra_keys = common_keys
@@ -1133,17 +1111,15 @@ def get_request_block_hasher(
                         *request.all_token_ids[end_token_idx:hash_end_token_idx],
                     )
 
-            # Compute the hash of the current block.
-            block_tokens = unpack_tokens(
-                request._all_token_ids, start_token_idx * int_width
+            block_tokens = (
+                unpack_tokens(token_buffer, start_token_idx * int_width)
+                if token_buffer is not None
+                else token_slice(tokens, start_token_idx, end_token_idx)
             )
-            block_hash = hash_block_tokens(
-                caching_hash_fn, prev_block_hash_value, block_tokens, extra_keys
+            parent = hash_block_tokens(
+                caching_hash_fn, parent, block_tokens, extra_keys
             )
-
-            new_block_hashes.append(block_hash)
-            start_token_idx += hash_block_size
-            prev_block_hash_value = block_hash
+            new_block_hashes.append(parent)
 
         return new_block_hashes
 
