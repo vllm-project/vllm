@@ -133,6 +133,8 @@ pub async fn systemone(
         answers.insert(id.clone(), structured::answer(question, read));
         diagnostics.insert(id, read.into());
         usage.input_tokens += read.input_tokens;
+        usage.input_tokens_details.cached_tokens += read.cached_tokens;
+        usage.input_tokens_details.cache_write_tokens += read.cache_write_tokens;
         usage.output_tokens += read.output_tokens;
     }
     Ok(Json(StructuredDecisionResponse {
