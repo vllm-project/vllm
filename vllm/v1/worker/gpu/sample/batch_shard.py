@@ -16,6 +16,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.core.sched.output import GrammarOutput
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 if TYPE_CHECKING:
@@ -417,6 +418,28 @@ def all_to_all_vocab_shards(
         .permute(1, 0, 2)
         .reshape(num_local_rows, tp_size * shard_width)
     )
+
+
+def tp_greedy_argmax(local_logits: torch.Tensor, vocab_size: int) -> torch.Tensor:
+    """[num_rows] global argmax of vocab-sharded logits rows, from each rank's
+    `[num_rows, shard_width]` shard: one all-gather of (max, index) pairs
+    instead of the logits. As `greedy_argmax`, NaN counts as -inf and ties go
+    to the lowest token id (the lowest rank's shard)."""
+    tp_group = get_tp_group()
+    width = local_logits.shape[-1]
+    start = tp_group.rank_in_group * width
+    # Vocab padding is narrower than a shard, so every shard has real columns.
+    local = local_logits[:, : min(vocab_size - start, width)]
+    assert local.shape[1] > 0
+    index = greedy_argmax(local)
+    value = local.gather(1, index.unsqueeze(1)).squeeze(1).float()
+    value = value.masked_fill(value.isnan(), float("-inf"))
+    # The value's bits ride in an int64 column next to the global index.
+    packed = torch.stack([value.view(torch.int32).long(), index + start], dim=1)
+    gathered = tensor_model_parallel_all_gather(packed, dim=0)
+    gathered = gathered.view(tp_group.world_size, -1, 2)
+    best = gathered[..., 0].int().view(torch.float32).argmax(dim=0, keepdim=True)
+    return gathered[..., 1].gather(0, best).squeeze(0)
 
 
 def _shard_grammar_output(
