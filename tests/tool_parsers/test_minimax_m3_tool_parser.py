@@ -65,6 +65,21 @@ def sample_tools() -> list[ChatCompletionToolsParam]:
                             "additionalProperties": {"type": "string"},
                         },
                         "duplicate_demo": {"type": "object"},
+                        "priority": {
+                            "allOf": [{"$ref": "#/$defs/Priority"}],
+                            "description": "pydantic < 2.9 shape",
+                        },
+                        "billing": {"$ref": "#/$defs/Address"},
+                    },
+                    "$defs": {
+                        "Priority": {"type": "integer"},
+                        "Address": {
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string"},
+                                "zip": {"type": "integer"},
+                            },
+                        },
                     },
                 },
             ),
@@ -120,6 +135,28 @@ ORDER_ARGUMENTS = {
     },
     "duplicate_demo": {"tag": ["a", "b"]},
 }
+
+
+def test_non_streaming_resolves_ref_argument_schemas(parser):
+    call = (
+        f"{NS}<tool_call>\n"
+        f'{NS}<invoke name="create_order">'
+        f"{NS}<priority>2{NS}</priority>"
+        f"{NS}<billing>"
+        f"{NS}<city>Singapore{NS}</city>"
+        f"{NS}<zip>018956{NS}</zip>"
+        f"{NS}</billing>"
+        f"{NS}</invoke>\n"
+        f"{NS}</tool_call>"
+    )
+
+    result = parser.extract_tool_calls(call, request=None)
+
+    assert result.tools_called
+    assert json.loads(result.tool_calls[0].function.arguments) == {
+        "priority": 2,
+        "billing": {"city": "Singapore", "zip": 18956},
+    }
 
 
 def build_order_invocation(user_id: int) -> str:
