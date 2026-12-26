@@ -42,7 +42,6 @@ def iter_pointer_groups(
         yield DevicePointerGroupInfo(
             group_idx=group_idx,
             group_size=group_size,
-            n_data_refs=n_data_refs,
             skip=skip,
             n_chunks=n_chunks,
             dev_ptr_offset=dev_ptr_offset,

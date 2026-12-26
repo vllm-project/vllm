@@ -171,7 +171,9 @@ def kv_caches() -> CanonicalKVCaches:
     tensor = torch.zeros(4, _PAGE_SIZE, dtype=torch.int8, device="cuda")
     return CanonicalKVCaches(
         tensors=[CanonicalKVCacheTensor(tensor=tensor, page_size_bytes=_PAGE_SIZE)],
-        group_data_refs=[],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=_PAGE_SIZE)]
+        ],
     )
 
 
