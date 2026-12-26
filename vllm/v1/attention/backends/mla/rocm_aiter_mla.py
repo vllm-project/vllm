@@ -749,7 +749,9 @@ class AiterMLABackend(MLACommonBackend):
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
-        return []
+        # AITER's MLA decode kernels only read rows of 512 latent + 64 RoPE
+        # elements, as in DeepSeek. Mistral Small 4 has 256 + 64.
+        return [576]
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:

@@ -514,6 +514,23 @@ def test_int4_per_token_head_head_size_selection(head_size: int):
         assert backend.get_name() == "TRITON_ATTN"
 
 
+@pytest.mark.skipif(RocmPlatform is None, reason="ROCm-specific backends")
+@pytest.mark.parametrize(
+    "head_size,expected", [(576, "ROCM_AITER_MLA"), (320, "TRITON_MLA")]
+)
+def test_aiter_mla_head_size_selection(head_size: int, expected: str):
+    """AITER only decodes 512 + 64 MLA rows; Mistral Small 4 has 256 + 64."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    with (
+        set_current_vllm_config(VllmConfig()),
+        patch("vllm.platforms.current_platform", RocmPlatform()),
+        patch.object(rocm_aiter_ops, "is_mla_enabled", return_value=True),
+    ):
+        backend = get_attn_backend(head_size, torch.bfloat16, None, use_mla=True)
+    assert backend.get_name() == expected
+
+
 @pytest.mark.parametrize(
     "backend_name,use_non_causal,should_succeed",
     [
