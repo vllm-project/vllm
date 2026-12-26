@@ -164,8 +164,10 @@ def test_video_placeholders_follow_processor_sampling(
         num_frames = int(data["video_num_crops"].sum())
         assert isinstance(num_pooled, torch.Tensor)
         placeholder = processed["mm_placeholders"]["video"][0]
-        assert placeholder.get_num_embeds() == int(num_pooled.sum())
-        assert len(placeholder.extract_embeds_range()) == num_frames
+        # <frame_start> and <frame_end> are vision tokens too. Timestamp text
+        # splits the rest into one run per frame, plus <frame_start> alone.
+        assert placeholder.get_num_embeds() == int(num_pooled.sum()) + 2
+        assert len(placeholder.extract_embeds_range()) == num_frames + 1
 
 
 @pytest.mark.parametrize(

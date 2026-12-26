@@ -101,14 +101,19 @@ def _resize_and_normalize(
     image_std: float | list[float] | None,
 ) -> torch.Tensor:
     if do_resize:
-        if not tensor.dtype.is_floating_point:
-            tensor = tensor.float()
-        tensor = backend.resize(
-            tensor,
+        # Resize in float, then round back to the input's integer dtype, as
+        # Transformers does. This keeps raw uint8 pixels when rescale and
+        # normalize are off (mm_device_do_normalize).
+        is_integer_input = not tensor.dtype.is_floating_point
+        resized = backend.resize(
+            tensor.float() if is_integer_input else tensor,
             size=SizeDict(height=height, width=width),
             resample=resample,
             antialias=False,
         )
+        if is_integer_input:
+            resized = resized.round().clamp(0, 255).to(tensor.dtype)
+        tensor = resized
     return backend.rescale_and_normalize(
         tensor,
         do_rescale,

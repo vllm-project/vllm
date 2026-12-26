@@ -22,12 +22,17 @@ from vllm.distributed import (
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalHashes
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    IdentityInputNorm,
+    build_mm_input_norm,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     ReplicatedLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import BaseMultiModalProcessorCache
@@ -67,6 +72,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.molmo3 import Molmo3AdapterConfig, Molmo3Config
 from vllm.transformers_utils.processors.molmo3 import Molmo3Processor, _sample_times
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -228,10 +234,12 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
         adapter_config: Molmo3AdapterConfig,
         patch_pos_embed_size: int = 512,
         quant_config: QuantizationConfig | None = None,
+        input_norm: nn.Module | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
         self.adapter_config = adapter_config
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         self.sinusoid_dim = patch_pos_embed_size
         self.vit_layers = [
             layer if layer >= 0 else layer + vit_config.num_hidden_layers
@@ -276,7 +284,10 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
         patch_pos_ids: torch.Tensor,
     ) -> torch.Tensor:
         ref = self.image_vit.patch_embedding.weight
-        hidden_states = self.image_vit(images.to(device=ref.device, dtype=ref.dtype))
+        # Patches are channel-last RGB, so normalize per pixel.
+        images = images.to(device=ref.device)
+        images = self.input_norm(images.reshape(-1, 3), ref.dtype).view(images.shape)
+        hidden_states = self.image_vit(images)
         feats = torch.cat([hidden_states[i] for i in self.vit_layers], dim=-1)
         if n_pre := self.image_vit.num_prefix_tokens:
             feats = feats[:, n_pre:]
@@ -662,7 +673,8 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
         out_mm_kwargs: MultiModalKwargsItems,
     ) -> Sequence[PromptUpdate]:
         cfg = self.info.get_hf_config()
-        emb_ids = [cfg.image_patch_id, cfg.image_low_res_id]
+        # Transformers lets each run of these tokens attend to itself bidirectionally.
+        emb_ids = cfg.vision_token_ids
         tok = self.info.get_tokenizer()
         vocab = tok.get_vocab()
 
@@ -783,6 +795,8 @@ class Molmo3ModelState(DefaultModelState):
 class Molmo3ForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsQuant
 ):
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         weights_transforms=[_merge_wte_embeddings, _split_ff_proj],
         orig_to_new_prefix={
@@ -858,6 +872,7 @@ class Molmo3ForConditionalGeneration(
                 config.adapter_config,
                 config.patch_position_embedding_size,
                 quant_config=vllm_config.quant_config,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
                 prefix=maybe_prefix(prefix, "vision_backbone"),
             )
         with self._mark_language_model(vllm_config):
@@ -871,6 +886,22 @@ class Molmo3ForConditionalGeneration(
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
+
+        # `--mm-encoder-only` leaves the language model unloaded, but
+        # `embed_multimodal` embeds the vision layout tokens.
+        self.marker_embed_tokens = None
+        if vllm_config.model_config.get_multimodal_config().mm_encoder_only:
+            self.marker_embed_tokens = VocabParallelEmbedding(
+                config.text_config.vocab_size,
+                config.text_config.hidden_size,
+                quant_config=vllm_config.quant_config,
+                prefix=maybe_prefix(prefix, "language_model.model.embed_tokens"),
+            )
+            mapper = self.hf_to_vllm_mapper
+            assert mapper is not None
+            self.hf_to_vllm_mapper = mapper | WeightsMapper(
+                orig_to_new_prefix={"model.transformer.wte.": "marker_embed_tokens."}
+            )
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings | None:
         embeds: list[torch.Tensor] = []
@@ -888,6 +919,7 @@ class Molmo3ForConditionalGeneration(
                     g[:, :2].prod(1) + g[:, 2:].prod(1),
                     inp["pixel_values"],
                 )
+                item_tokens = [_build_image_tokens(x, self.config) for x in g.tolist()]
             elif key == "pixel_values_videos" and (pv := kwargs.get(key)) is not None:
                 inp = Molmo3VideoInputs(
                     pixel_values_videos=pv,
@@ -897,6 +929,13 @@ class Molmo3ForConditionalGeneration(
                     num_crops=kwargs.get("video_num_crops"),
                 )
                 n_pooled, pv_t = inp["num_pooled_patches"], inp["pixel_values_videos"]
+                # Timestamps between frames are text, not vision tokens.
+                item_tokens = [
+                    [self.config.frame_start_token_id]
+                    + [self.config.image_patch_id] * n
+                    + [self.config.frame_end_token_id]
+                    for n in n_pooled.tolist()
+                ]
             else:
                 continue
             n_patches = inp["num_crops"] * pv_t.shape[1]
@@ -904,8 +943,30 @@ class Molmo3ForConditionalGeneration(
             tp = inp["token_pooling"]
             tp = torch.where(tp >= 0, tp + offsets[:, None].to(tp.device), tp)
             feats = self.vision_backbone(pv_t, tp, inp["patch_pos_ids"])
-            embeds.extend(feats.split(n_pooled.tolist(), dim=0))
+            for item_feats, token_ids in zip(
+                feats.split(n_pooled.tolist(), dim=0), item_tokens
+            ):
+                embeds.append(self._embed_vision_tokens(token_ids, item_feats))
         return tuple(embeds) if embeds else None
+
+    def _embed_vision_tokens(
+        self, token_ids: list[int], features: torch.Tensor
+    ) -> torch.Tensor:
+        """Embed an item's vision tokens, replacing its patch tokens with features."""
+        feature_ids = (self.config.image_patch_id, self.config.image_low_res_id)
+        feature_pos = [i for i, t in enumerate(token_ids) if t in feature_ids]
+        device = features.device
+        embed_tokens = (
+            self.marker_embed_tokens
+            if self.marker_embed_tokens is not None
+            else self.language_model.embed_input_ids
+        )
+        embeds = embed_tokens(async_tensor_h2d(token_ids, device, torch.long))
+        return embeds.index_copy_(
+            0,
+            async_tensor_h2d(feature_pos, device, torch.long),
+            features.to(embeds.dtype),
+        )
 
     def embed_input_ids(
         self,
