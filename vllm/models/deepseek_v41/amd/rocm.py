@@ -4,10 +4,12 @@
 import copy
 import functools
 from dataclasses import dataclass
+from types import ModuleType
 from typing import Any, ClassVar, cast
 
 import torch
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
@@ -28,6 +30,7 @@ from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
     RocmSparseAttnIndexer,
     RocmSparseMQAIndexer,
 )
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v4.amd.model import mxfp8_input
 from vllm.models.deepseek_v4.amd.rocm import (
     _plain_fp8_sparse_mla,
@@ -52,7 +55,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV41SparseSWAMetadataBuilder,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import _ON_GFX950, on_gfx1250
+from vllm.platforms.rocm import _ON_GFX950, on_gfx1250, on_mi300x
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.v1.attention.backend import (
@@ -75,6 +78,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_inverse_rope_mxfp8_rows,
     rocm_inverse_rope_rows_,
     rocm_mxfp8_wo_a_bmm,
+    rocm_pack_small_m_wo_a,
     rocm_sparse_attn_decode,
     rocm_sparse_attn_prefill,
 )
@@ -100,6 +104,24 @@ def _trust_dsv4_extra_cache_nan_free(
         and not has_foreign_kv_writer
         and has_extra_cache
     )
+
+
+@functools.cache
+def _mla_query_small_m_op() -> ModuleType | None:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if envs.VLLM_BATCH_INVARIANT or not (
+        rocm_aiter_ops.is_linear_enabled()
+        and rocm_aiter_ops.is_mla_enabled()
+        and on_mi300x()
+    ):
+        return None
+    try:
+        from aiter.ops.asm import mla_query_bf16_small_m
+    except ImportError:
+        return None
+    logger.info_once("Using AITER for q and the KV insert in one launch on gfx942")
+    return mla_query_bf16_small_m
 
 
 def _indexer_shardq_enabled(vllm_config: VllmConfig) -> bool:
@@ -796,6 +818,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         # Block scale for the preshuffled weight; None = not preshuffled.
         self._wqa_wkv_scale: torch.Tensor | None = None
         self._wo_b_scale: torch.Tensor | None = None
+        self._small_m_wqa_wkv: torch.Tensor | None = None
+        self._small_m_scratch: torch.Tensor | None = None
         self._fused_compressor_weight: torch.Tensor | None
         self.register_buffer("_fused_compressor_weight", None, persistent=False)
         self._fused_compressor_split_sizes: tuple[int, int] | None = None
@@ -842,6 +866,22 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
     def _uses_fp8_ds_mla_layout(self) -> bool:
         return get_current_vllm_config().cache_config.cache_dtype != "fp8_e4m3"
+
+    def process_weights_after_loading(self) -> None:
+        rocm_pack_small_m_wo_a(self.wo_a, self.n_local_groups)
+        packed, scratch, op = None, None, _mla_query_small_m_op()
+        # The kernel reads wq_b's copy too.
+        usable = vars(self.wq_b).get("_small_m_weight") is not None and not (
+            self.akr or self.use_pcp or self.kv_mxfp8
+        )
+        if op and usable:
+            weight, heads = self.fused_wqa_wkv.weight.data, self.n_local_heads
+            if op.mla_query_bf16_small_m_supports(1, weight.shape[1], heads):
+                packed = op.mla_query_bf16_small_m_pack(weight)
+            if packed is not None:
+                scratch = op.mla_query_bf16_small_m_scratch(packed.device)
+        refill_derived(self, "_small_m_wqa_wkv", packed)
+        refill_derived(self, "_small_m_scratch", scratch)
 
     def prepare_attn_preshuffle(self) -> None:
         from vllm._aiter_ops import rocm_aiter_ops
@@ -967,6 +1007,16 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             aux_streams = self.aux_stream_list
             self.aux_stream_list = None
             try:
+                one = None
+                if self.indexer is None and self.compressor is None:
+                    one = self._small_m_query(positions, hidden_states)
+                if one is not None:
+                    q = one[0]
+                    attn_out = self._alloc_attn_out(q.shape[0], hidden_states)
+                    self._sparse_indexer_and_attn(
+                        hidden_states, None, None, None, q, q, positions, attn_out
+                    )
+                    return self._o_proj(attn_out, positions)
                 return super().forward(positions, hidden_states, llama_4_scaling)
             finally:
                 self.aux_stream_list = aux_streams
@@ -991,6 +1041,53 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             attn_out,
         )
         return self._o_proj(attn_out, positions)
+
+    def _small_m_query(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """Insert this step's KV and return `q` in one AITER launch, None without.
+
+        An indexer also gets the normalized low-rank q that its own wq_b reads."""
+        packed_wqa_wkv, rows = self._small_m_wqa_wkv, hidden_states.shape[0]
+        if packed_wqa_wkv is None or not 0 < rows <= 16:
+            return None
+        op = _mla_query_small_m_op()
+        packed_wq_b = vars(self.wq_b).get("_small_m_weight")
+        attn_metadata = get_forward_context().attn_metadata
+        cache = self.swa_cache_layer.kv_cache
+        if (
+            op is None
+            or packed_wq_b is None
+            or not isinstance(attn_metadata, dict)
+            or cache.dtype != torch.uint8
+            or hidden_states.dtype != torch.bfloat16
+            or not op.mla_query_bf16_small_m_supports(
+                rows, hidden_states.shape[1], self.n_local_heads
+            )
+        ):
+            return None
+        swa_metadata = cast(
+            DeepseekSparseSWAMetadata, attn_metadata[self.swa_cache_layer.prefix]
+        )
+        qr = None
+        if self.indexer is not None:
+            qr = hidden_states.new_empty(rows, self.q_lora_rank)
+        q = op.mla_query_bf16_small_m(
+            hidden_states.contiguous(),
+            packed_wqa_wkv,
+            packed_wq_b,
+            self.q_norm.weight.data,
+            self.kv_norm.weight.data,
+            self.eps,
+            self.rotary_emb.cos_sin_cache,
+            positions,
+            swa_metadata.slot_mapping,
+            cache.view(cache.shape[0], -1),
+            swa_metadata.block_size,
+            self._small_m_scratch,
+            qr,
+        )
+        return q, qr
 
     def _forward_csa2_full(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
@@ -1018,6 +1115,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         assert aux_streams is not None and len(aux_streams) >= 2
 
         def default_chain():
+            one = self._small_m_query(positions, hidden_states)
+            if one is not None:
+                return one[0], one[1], None, one[0]
             qr_kv = self._fused_wqa_wkv_gemm(hidden_states)
             qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
             q = self._wq_b_proj(qr, qr_scale).view(
@@ -1100,6 +1200,18 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         indexer = self.indexer
         assert indexer is not None
         attn_metadata = get_forward_context().attn_metadata
+        one = self._small_m_query(positions, hidden_states)
+        if one is not None:
+            q, qr = one
+            index = indexer.forward_q(
+                qr,
+                None,
+                None,
+                positions,
+                self.indexer_rotary_emb,
+                hidden_states,
+            )
+            return q, q, *index
         if indexer.projects_weights(hidden_states):
             qr_kv, indexer_weights = self._fused_wqa_wkv_gemm(hidden_states), None
         else:
