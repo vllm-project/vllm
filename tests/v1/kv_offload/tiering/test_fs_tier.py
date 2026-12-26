@@ -755,6 +755,27 @@ def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
         tier.shutdown()
 
 
+@pytest.mark.parametrize("offsets", [[0], [0, 4, 8]])
+@pytest.mark.parametrize("load", [True, False])
+def test_batch_rejects_mismatched_lengths_before_io(tmp_path, offsets, load):
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    paths = [tmp_path / "a", tmp_path / "b"]
+    buf = memoryview(bytearray(12))
+    if load:
+        for path in paths:
+            path.write_bytes(b"data")
+
+    transfer = io_mod.batch_load_block if load else io_mod.batch_store_block
+    with pytest.raises(ValueError, match="same length"):
+        transfer([str(p) for p in paths], buf, offsets, 4, use_o_direct=False)
+
+    if load:
+        assert buf == bytes(12)
+    else:
+        assert not any(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("use_c_ext", [True, False])
 def test_store_short_write_names_likely_cause(tmp_path, monkeypatch, use_c_ext):
     """A store that runs out of space partway through a block raises an error
