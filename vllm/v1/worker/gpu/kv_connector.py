@@ -152,6 +152,9 @@ class ActiveKVConnector(KVConnector):
         )
 
         self._pending_load_kwargs: dict[str, Any] | None = None
+        self._start_load_kv_before_forward = (
+            self.kv_connector.start_load_kv_before_forward
+        )
         self._output_copy_stream = output_copy_stream
         self._kv_checksums: KVChecksumCopy | None = None
         self._disabled = False
@@ -231,8 +234,9 @@ class ActiveKVConnector(KVConnector):
             # Leave the loads' failures, or checksums that must follow this
             # step's GPU work, to this step's post_forward().
             self._polls_paused = True
-        if self._has_sync_loads:
-            # Sync loads need to run before this step's forward.
+        if self._has_sync_loads or self._start_load_kv_before_forward:
+            # Sync loads must run before forward; connectors that opt in only
+            # enqueue async work and overlap it with this step's forward.
             self._start_load_kv()
         # Otherwise start the async load after forward to keep submission
         # off the critical path.

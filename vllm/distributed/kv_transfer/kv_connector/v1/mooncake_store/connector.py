@@ -135,6 +135,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_transfer_polling(self) -> bool:
         return True
 
+    @property
+    def start_load_kv_before_forward(self) -> bool:
+        return True
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         extra_config = kv_transfer_config.kv_connector_extra_config
