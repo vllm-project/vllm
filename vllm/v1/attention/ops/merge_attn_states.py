@@ -111,36 +111,77 @@ def merge_attn_states(
             When provided, output must be FP8 dtype.
 
     """
-    # Both the CUDA and Triton kernels derive the suffix head stride from
-    # prefix_output, so suffix_output must share the same head stride.
-    assert prefix_output.stride(1) == suffix_output.stride(1), (
-        "merge_attn_states requires prefix_output and suffix_output to have "
-        f"matching head strides, got {prefix_output.stride(1)} and "
-        f"{suffix_output.stride(1)}"
-    )
+    if output.ndim != 3 or prefix_output.ndim != 3 or suffix_output.ndim != 3:
+        raise ValueError(
+            "output, prefix_output, and suffix_output must be 3D tensors, "
+            f"got shapes {tuple(output.shape)}, {tuple(prefix_output.shape)}, "
+            f"and {tuple(suffix_output.shape)}"
+        )
+    if prefix_output.shape != output.shape or suffix_output.shape != output.shape:
+        raise ValueError(
+            "output, prefix_output, and suffix_output must have matching shapes, "
+            f"got {tuple(output.shape)}, {tuple(prefix_output.shape)}, "
+            f"and {tuple(suffix_output.shape)}"
+        )
+    if suffix_output.dtype != prefix_output.dtype:
+        raise ValueError(
+            f"suffix_output dtype ({suffix_output.dtype}) must match "
+            f"prefix_output dtype ({prefix_output.dtype})"
+        )
 
     # NOTE(DefTruth): Currently, custom merge_attn_states CUDA kernel
     # does not support FP8 dtype for inputs, fallback to use Triton kernel.
     # However, when output_scale is provided, the inputs are still BF16/FP16
     # and the output is FP8 — both CUDA and Triton support this.
     # FP8 output requires output_scale to be set.
-    if output.dtype not in (torch.float32, torch.half, torch.bfloat16):
-        assert output_scale is not None, (
-            f"output_scale is required when output is {output.dtype}"
+    if output_scale is None:
+        if output.dtype not in (torch.float32, torch.half, torch.bfloat16):
+            raise ValueError(f"output_scale is required when output is {output.dtype}")
+        if output.dtype != prefix_output.dtype:
+            raise ValueError(
+                f"output dtype ({output.dtype}) must match prefix_output dtype "
+                f"({prefix_output.dtype}) when output_scale is not set"
+            )
+    elif output.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+        raise ValueError(
+            f"output must be FP8 when output_scale is provided, got {output.dtype}"
         )
 
-    def supported_dtypes(prefix: torch.Tensor) -> bool:
-        return prefix.dtype in [torch.float32, torch.half, torch.bfloat16]
+    def supported_dtypes(
+        out: torch.Tensor, prefix: torch.Tensor, suffix: torch.Tensor
+    ) -> bool:
+        if prefix.dtype not in (torch.float32, torch.half, torch.bfloat16):
+            return False
+        if suffix.dtype != prefix.dtype:
+            return False
+        if output_scale is not None:
+            return out.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        return out.dtype == prefix.dtype
 
     # NOTE(DefTruth): Currently, custom merge_attn_states CUDA
     # kernel load/store 128b(16 bytes) per memory issue within
-    # thread. Namely, the headsize(headdim) must be multiple of
-    # pack_size based on input dtype (float32 -> 4, half/bfloat16 -> 8).
-    def supported_headdim(prefix: torch.Tensor) -> bool:
-        headdim = prefix.shape[2]  # [NUM_TOKENS, NUM_HEADS, HEAD_SIZE]
-        if prefix.dtype == torch.float32:
-            return headdim % 4 == 0
-        return headdim % 8 == 0
+    # thread. Namely, the headsize(headdim), base pointers, and
+    # token/head strides must satisfy pack_size alignment based on
+    # input dtype (float32 -> 4, half/bfloat16 -> 8).
+    def supported_headdim_and_strides(
+        out: torch.Tensor, prefix: torch.Tensor, suffix: torch.Tensor
+    ) -> bool:
+        pack_size = 4 if prefix.dtype == torch.float32 else 8
+        if prefix.shape[2] % pack_size != 0:
+            return False
+        if out.stride(2) != 1 or prefix.stride(2) != 1 or suffix.stride(2) != 1:
+            return False
+        out_align = pack_size * out.element_size()
+        if (
+            prefix.data_ptr() % 16 != 0
+            or suffix.data_ptr() % 16 != 0
+            or out.data_ptr() % out_align != 0
+        ):
+            return False
+        for t in (out, prefix, suffix):
+            if t.stride(0) % pack_size != 0 or t.stride(1) % pack_size != 0:
+                return False
+        return True
 
     # CDNA3 and newer (gfx942, gfx950, gfx1250). gfx90a is CDNA2 and
     # stays on the Triton merge.
@@ -155,8 +196,8 @@ def merge_attn_states(
 
     if (
         supported_platform()
-        and supported_dtypes(prefix_output)
-        and supported_headdim(prefix_output)
+        and supported_dtypes(output, prefix_output, suffix_output)
+        and supported_headdim_and_strides(output, prefix_output, suffix_output)
     ):
         from vllm._custom_ops import merge_attn_states
 
