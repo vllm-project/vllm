@@ -1354,6 +1354,8 @@ def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None
 def fastsafetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
+    *,
+    is_unused_weight: Callable[[str], bool] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files
     using fastsafetensor library.
@@ -1361,6 +1363,10 @@ def fastsafetensors_weights_iterator(
     Uses ParallelLoader for pipelined loading: the producer thread
     prepares metadata for the next shard while the consumer yields
     tensors from the current shard.
+
+    In the shards fastsafetensors loads, tensors that `is_unused_weight`
+    accepts are not read, unless ranks share a loader group: they broadcast
+    what they read, so all read every tensor.
     """
     from fastsafetensors.parallel_loader import ParallelLoader
 
@@ -1391,6 +1397,7 @@ def fastsafetensors_weights_iterator(
     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
 
     def _make_loader(nogds: bool) -> "ParallelLoader":
+        filter_tensors = is_unused_weight is not None and isinstance(pg, SingleGroup)
         return ParallelLoader(
             pg=pg,
             hf_weights_files=gpu_files,
@@ -1399,6 +1406,9 @@ def fastsafetensors_weights_iterator(
             device=str(device),
             nogds=nogds,
             max_batch_bytes=_FASTSAFETENSORS_CHUNK_BYTES,
+            tensor_filter=(
+                (lambda name: not is_unused_weight(name)) if filter_tensors else None
+            ),
         )
 
     # GDS can fail either at construction or lazily inside the producer
