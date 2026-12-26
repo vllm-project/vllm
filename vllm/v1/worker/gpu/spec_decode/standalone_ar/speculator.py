@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 from typing import Any
 
 import torch
@@ -122,6 +123,10 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         draft_vllm_config.parallel_config.data_parallel_index = (
             self.vllm_config.parallel_config.data_parallel_index
         )
+        if spec.replicate_draft:
+            # Use the loader's TP=1 config with the worker's own compile cache rank.
+            self.vllm_config = copy.copy(self.vllm_config)
+            self.vllm_config.parallel_config = draft_vllm_config.parallel_config
         self._draft_vllm_config = draft_vllm_config
         with set_model_tag("draft_model"):
             return get_model(

@@ -1732,6 +1732,19 @@ def single_pp_stage() -> Generator[None]:
         _PP = pp_group
 
 
+@contextmanager
+def single_tp_rank() -> Generator[None]:
+    """Reuse the rank-local group provided by single_pp_stage() for draft TP."""
+    global _TP
+    local_group = get_pp_group()
+    assert local_group.world_size == 1
+    target_tp, _TP = _TP, local_group
+    try:
+        yield
+    finally:
+        _TP = target_tp
+
+
 def in_single_pp_stage() -> bool:
     """Whether `single_pp_stage()` is active on a PP group of more than one
     rank, i.e. the other pipeline stages do not run the current model."""
