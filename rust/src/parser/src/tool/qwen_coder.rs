@@ -117,6 +117,8 @@ enum QwenCoderEvent {
         name: String,
         raw_params: Vec<(String, String)>,
     },
+    /// A tool-call block with only whitespace inside: no call.
+    EmptyToolCall,
 }
 
 /// Tool parser for Qwen Coder XML-style tool calls.
@@ -212,6 +214,9 @@ impl Qwen3CoderToolParser {
                     arguments,
                 });
                 self.emitted_tool_count += 1;
+            }
+            QwenCoderEvent::EmptyToolCall => {
+                self.mode = QwenCoderMode::Text;
             }
         }
         Ok(())
@@ -385,11 +390,14 @@ fn parameter(input: &mut &str, trim_newlines: bool) -> ModalResult<(String, Stri
 /// Parse a Qwen Coder tool-call body.
 fn parse_tool_call_body(body: &str, trim_parameter_newlines: bool) -> ModalResult<QwenCoderEvent> {
     let mut input = body;
-    delimited(
-        ws0,
-        |input: &mut &str| function_event(input, trim_parameter_newlines),
-        (ws0, eof),
-    )
+    alt((
+        (ws0, eof).value(QwenCoderEvent::EmptyToolCall),
+        delimited(
+            ws0,
+            |input: &mut &str| function_event(input, trim_parameter_newlines),
+            (ws0, eof),
+        ),
+    ))
     .parse_next(&mut input)
 }
 
@@ -877,6 +885,90 @@ mod tests {
         assert_eq!(output.calls().len(), 2);
         assert_eq!(output.calls()[0].name.as_deref(), Some("get_weather"));
         assert_eq!(output.calls()[1].name.as_deref(), Some("get_weather"));
+        assert_eq!(output.calls()[0].tool_index, 0);
+        assert_eq!(output.calls()[1].tool_index, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "location": "SF" })
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[1].arguments).unwrap(),
+            json!({ "location": "NYC" })
+        );
+    }
+
+    /// A call followed by an empty tool-call block.
+    fn call_then_empty_block() -> String {
+        format!(
+            "{}\n<tool_call>\n</tool_call>",
+            build_tool_call("get_weather", &[("location", "SF")])
+        )
+    }
+
+    #[test]
+    fn qwen_coder_parse_complete_drops_empty_tool_call_block() {
+        let mut parser = parser();
+        let output = parser.parse_complete(&call_then_empty_block()).unwrap();
+
+        assert!(output.normal_text().is_empty());
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "location": "SF" })
+        );
+    }
+
+    #[test]
+    fn qwen_coder_streaming_drops_empty_tool_call_block() {
+        let text = call_then_empty_block();
+        let mut parser = parser();
+        let output = collect_stream(&mut parser, &split_by_chars(&text, 3));
+
+        assert!(output.normal_text().is_empty());
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "location": "SF" })
+        );
+    }
+
+    /// A call, an empty tool-call block, text, then a second call.
+    fn empty_block_between_calls() -> String {
+        format!(
+            "{}\n<tool_call>\n</tool_call>Between calls.{}",
+            build_tool_call("get_weather", &[("location", "SF")]),
+            build_tool_call("get_weather", &[("location", "NYC")])
+        )
+    }
+
+    #[test]
+    fn qwen_coder_parse_complete_resumes_after_empty_tool_call_block() {
+        let mut parser = parser();
+        let output = parser.parse_complete(&empty_block_between_calls()).unwrap();
+
+        assert_eq!(output.normal_text(), "Between calls.");
+        assert_eq!(output.calls().len(), 2);
+        assert_eq!(output.calls()[0].tool_index, 0);
+        assert_eq!(output.calls()[1].tool_index, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "location": "SF" })
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[1].arguments).unwrap(),
+            json!({ "location": "NYC" })
+        );
+    }
+
+    #[test]
+    fn qwen_coder_streaming_resumes_after_empty_tool_call_block() {
+        let text = empty_block_between_calls();
+        let mut parser = parser();
+        // 3-character chunks split every wrapper, the empty block's included.
+        let output = collect_stream(&mut parser, &split_by_chars(&text, 3));
+
+        assert_eq!(output.normal_text(), "Between calls.");
+        assert_eq!(output.calls().len(), 2);
         assert_eq!(output.calls()[0].tool_index, 0);
         assert_eq!(output.calls()[1].tool_index, 1);
         assert_eq!(
