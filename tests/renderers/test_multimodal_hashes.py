@@ -46,7 +46,6 @@ def _get_message_hash(
             media_io_kwargs=media_io_kwargs,
             mm_processor_kwargs=mm_processor_kwargs,
         ),
-        prompt_extras={"mm_processor_kwargs": mm_processor_kwargs},
     )
 
     return inputs[0]["mm_hashes"]["video"][0]

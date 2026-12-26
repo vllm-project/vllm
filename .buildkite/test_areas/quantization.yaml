@@ -11,6 +11,7 @@ steps:
   timeout_in_minutes: 120
   source_file_dependencies:
   - csrc/
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/quantization
   - vllm/model_executor/models/qwen3_dflash.py
   - vllm/model_executor/models/utils.py
@@ -18,7 +19,9 @@ steps:
   - vllm/models/deepseek_v41/quant_config.py
   - vllm/utils/humming.py
   - vllm/v1/attention/ops/int4_per_token_head.py
+  - vllm/v1/attention/ops/turboquant_soa/triton_turboquant_store.py
   - tests/quantization
+  - tests/config_utils.py
   - tests/single_rank_group.py
   - requirements/test/quantization_deps_cuda.txt
   working_dir: "/vllm-workspace/"
@@ -46,7 +49,9 @@ steps:
       - vllm/model_executor/models/qwen3_dflash.py
       - vllm/model_executor/models/utils.py
       - vllm/v1/attention/ops/int4_per_token_head.py
+      - vllm/v1/attention/ops/turboquant_soa/triton_turboquant_store.py
       - tests/quantization
+      - tests/config_utils.py
       - tests/single_rank_group.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
@@ -214,6 +219,7 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/model_executor/layers/quantization
+      - vllm/model_executor/warmup/triton_moe_warmup.py
       - tests/models/quantization
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py

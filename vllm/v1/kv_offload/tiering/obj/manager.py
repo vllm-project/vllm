@@ -4,7 +4,7 @@
 
 import ctypes
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import numpy as np
@@ -17,7 +17,6 @@ from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
     Medium,
-    OffloadingEvent,
     OffloadKey,
     ReqContext,
 )
@@ -155,7 +154,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         prefix: str = "",
         io_threads: int = 4,
         enable_kv_events: bool = False,
-        locality: str | None = None,
+        locality: Locality | str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         client: str = "nixl-obj",
@@ -168,8 +167,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         prefix: Key prefix prepended to all object keys.
         io_threads: Number of NIXL I/O threads.
         enable_kv_events: Emit BlockStored KV events for blocks
-            successfully stored to this tier. Effective only when KV
-            cache events are enabled globally (kv_events_config).
+            successfully stored to this tier.
         locality: Whether this tier's storage is LOCAL or REMOTE relative
             to the publishing vLLM instance.
         backpressure_detector: Optional backpressure detector.
@@ -186,8 +184,9 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             tier_type,
             backpressure_detector,
             access_mode=access_mode,
+            enable_kv_events=enable_kv_events,
+            locality=locality,
         )
-        self.locality = Locality(locality) if locality is not None else None
         if client not in _CLIENTS:
             raise ValueError(
                 f"Unsupported object store client {client!r}; "
@@ -197,17 +196,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._backend = config_cls.nixl_backend
         self._connectivity_hint = config_cls.connectivity_hint
 
-        self.events: list[OffloadingEvent] | None = None
-        if enable_kv_events:
-            if offloading_spec.kv_events_config.enable_kv_cache_events:
-                self.events = []
-            else:
-                logger.warning(
-                    "enable_kv_events is set on secondary tier '%s' but KV "
-                    "cache events are disabled globally; the tier will not "
-                    "emit events.",
-                    tier_type,
-                )
         # Track in-flight store jobs for lookup invalidation and KV events.
         self._store_jobs: dict[JobId, TransferJob] = {}
         # Keys of in-flight load (promotion) jobs, so a failed download can
@@ -311,39 +299,45 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         ]
         self._next_obj_dev_id += len(nixl_files)
 
-        files_desc = self._agent.register_memory(nixl_files, "OBJ")
-        if files_desc is None:
-            logger.warning("register_memory (OBJ) failed for job %d", job_id)
-            self._pending_results.append(JobResult(job_id=job_id, success=False))
-            return
+        files_desc = None
+        obj_handle = None
+        xfer_handle = None
+        try:
+            files_desc = self._agent.register_memory(nixl_files, "OBJ")
+            if files_desc is None:
+                raise RuntimeError("register_memory (OBJ) returned no descriptors")
 
-        obj_handle = self._agent.prep_xfer_dlist("ObjAgent", files_desc.trim())
-        if not obj_handle:
-            logger.warning("prep_xfer_dlist (OBJ) failed for job %d", job_id)
-            self._agent.deregister_memory(files_desc)
-            self._pending_results.append(JobResult(job_id=job_id, success=False))
-            return
+            obj_handle = self._agent.prep_xfer_dlist("ObjAgent", files_desc.trim())
+            if not obj_handle:
+                raise RuntimeError("prep_xfer_dlist (OBJ) returned no handle")
 
-        xfer_handle = self._agent.make_prepped_xfer(
-            op,
-            self._dram_prepped_handle,
-            block_ids,
-            obj_handle,
-            np.arange(len(nixl_files), dtype=np.int32),
-        )
-        if not xfer_handle:
-            logger.warning("make_prepped_xfer failed for job %d", job_id)
-            self._agent.release_dlist_handle(obj_handle)
-            self._agent.deregister_memory(files_desc)
-            self._pending_results.append(JobResult(job_id=job_id, success=False))
-            return
+            xfer_handle = self._agent.make_prepped_xfer(
+                op,
+                self._dram_prepped_handle,
+                block_ids,
+                obj_handle,
+                np.arange(len(nixl_files), dtype=np.int32),
+            )
+            if not xfer_handle:
+                raise RuntimeError("make_prepped_xfer returned no handle")
 
-        state = self._agent.transfer(xfer_handle)
-        if state == "ERR":
-            logger.warning("agent.transfer failed for job %d", job_id)
-            self._agent.release_dlist_handle(obj_handle)
-            self._agent.deregister_memory(files_desc)
-            self._agent.release_xfer_handle(xfer_handle)
+            state = self._agent.transfer(xfer_handle)
+            if state == "ERR":
+                raise RuntimeError("transfer returned ERR")
+        except Exception as exc:
+            logger.warning("NIXL %s submission failed for job %d: %s", op, job_id, exc)
+            for method, handle in (
+                ("release_xfer_handle", xfer_handle),
+                ("release_dlist_handle", obj_handle),
+                ("deregister_memory", files_desc),
+            ):
+                if handle:
+                    try:
+                        getattr(self._agent, method)(handle)
+                    except Exception as cleanup_exc:
+                        logger.warning(
+                            "%s failed for job %d: %s", method, job_id, cleanup_exc
+                        )
             self._pending_results.append(JobResult(job_id=job_id, success=False))
             return
 
@@ -353,13 +347,22 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             obj_handle=obj_handle,
         )
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
         if not self._request_is_ready(req_context):
-            return LookupResult.MISS
-        result = self._lookup_manager.lookup(key, req_context)
-        if result is None:
-            return LookupResult.RETRY
-        return LookupResult.HIT if result else LookupResult.MISS
+            return [LookupResult.MISS] * len(keys)
+        results: list[LookupResult] = []
+        for result in self._lookup_manager.lookup(keys, req_context):
+            if result is None:
+                results.append(LookupResult.RETRY)
+            elif result:
+                results.append(LookupResult.HIT)
+            else:
+                results.append(LookupResult.MISS)
+        return results
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         if not self._request_is_ready(job_metadata.req_context):
@@ -473,21 +476,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             job = self._store_jobs.pop(result.job_id, None)
             if result.success and job is not None:
                 self._lookup_manager.mark_present(job.keys)
-                if self.events is not None and job.keys:
-                    keys = list(job.keys)
-                    self.events.append(
-                        OffloadingEvent(
-                            keys=keys,
-                            medium=self.medium,
-                            removed=False,
-                            locality=self.locality,
-                            req_id=job.req_context.req_id,
-                            positions=[
-                                job.req_context.get_offload_key_position(k)
-                                for k in keys
-                            ],
-                        )
-                    )
+                self._add_stored_event(job.keys, job.positions, job.req_context)
             # Mark only the keys that did not load as a miss; the request
             # recomputes them. The miss is per-request (cleared when the request
             # finishes), so other requests still HIT the blocks that loaded
@@ -500,11 +489,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                 failed = [k for k in load_keys if k not in successful]
                 self._lookup_manager.mark_miss(failed)
         return results
-
-    def take_events(self) -> Iterable[OffloadingEvent]:
-        if self.events is not None:
-            yield from self.events
-            self.events.clear()
 
     def drain_jobs(self) -> None:
         """Block until every submitted transfer has completed or failed.

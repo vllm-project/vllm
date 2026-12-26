@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -186,6 +187,22 @@ class ECTieringManager:
         self.release_prefetch(request_id)
         self._secondary.release_request(request_id)
 
+    def reset(self) -> None:
+        """Stop promoting encodings from before a weight update.
+
+        New lookups and stores use a fresh per-engine digest. The shared
+        directory and its capacity accounting stay intact.
+
+        Drop queued save descriptors and release prefetch holds before the
+        CPU cache resets. Do not clear or rekey `_pending_reads` or
+        `_pending_writes`. `poll()` needs the pre-reset keys to match late
+        completions and release the CPU blocks held by those transfers.
+        """
+        self._namespace_digest = secrets.token_hex(32)
+        self._descriptors.clear()
+        for request_id in tuple(self._prefetch_requests):
+            self.request_finished(request_id)
+
     def _forget_prefetch(self, identifier: str) -> None:
         for request_id in tuple(self._prefetch_waiters.get(identifier, ())):
             self.release_prefetch(request_id, identifier)
@@ -341,7 +358,9 @@ class ECTieringManager:
             self._pending_read_identifiers.remove(identifier)
             if completion.success:
                 self._primary.mark_ready(identifier)
-                if self._prefetch_waiters.get(identifier):
+                if self._prefetch_waiters.get(identifier) and (
+                    self._primary.get(identifier) is not None
+                ):
                     self._primary.pin(identifier)
                     self._prefetch_holds.add(identifier)
             else:
