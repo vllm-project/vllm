@@ -37,6 +37,7 @@ from vllm.distributed.utils import StatelessProcessGroup, sched_yield
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.cpu_resource_utils import check_cgroup_memory_available
+from vllm.utils.gc_utils import collect_due_at_wait
 from vllm.utils.network_utils import (
     get_ip,
     get_open_zmq_inproc_path,
@@ -216,6 +217,7 @@ class SpinCondition:
         `timeout_ms` milliseconds, or indefinitely if timeout_ms is None.
         """
         assert self.is_reader, "Only readers can wait"
+        collect_due_at_wait()
 
         current_time = time.monotonic()
         if current_time <= self.last_read + self.busy_loop_s:

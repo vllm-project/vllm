@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import threading
 from array import array
 from dataclasses import dataclass
 from typing import Any
@@ -9,6 +10,8 @@ from vllm.utils.gc_utils import (
     GCDebugConfig,
     _compute_detailed_type,
     _compute_top_gc_collected_objects,
+    collect_due_at_wait,
+    enable_gc_at_waits,
     gc_untrack,
     untracked_list,
 )
@@ -101,3 +104,45 @@ def test_untracked_list_stays_untracked():
 def test_gc_untrack_ignores_untracked_objects():
     ids = array("i", range(4))
     assert gc_untrack(ids) is ids and gc_untrack(None) is None
+
+
+def test_collect_due_at_wait(monkeypatch):
+    import vllm.utils.gc_utils as gc_utils
+
+    calls: list[int] = []
+    monkeypatch.setattr(gc_utils.gc, "collect", lambda g: calls.append(g) or 0)
+    monkeypatch.setattr(gc_utils.gc, "get_threshold", lambda: (700, 10, 10))
+    monkeypatch.setattr(gc_utils.gc, "isenabled", lambda: True)
+
+    try:
+        enable_gc_at_waits(False)
+        monkeypatch.setattr(gc_utils.gc, "get_count", lambda: (500, 9, 0))
+        collect_due_at_wait()
+        assert calls == []
+
+        enable_gc_at_waits(True)
+        monkeypatch.setattr(gc_utils.gc, "get_count", lambda: (349, 0, 0))
+        collect_due_at_wait()
+        assert calls == []
+
+        monkeypatch.setattr(gc_utils.gc, "get_count", lambda: (350, 8, 0))
+        collect_due_at_wait()
+        assert calls == [0]
+
+        monkeypatch.setattr(gc_utils.gc, "get_count", lambda: (350, 9, 0))
+        collect_due_at_wait()
+        assert calls == [0, 1]
+
+        # Respects gc.disable()
+        monkeypatch.setattr(gc_utils.gc, "isenabled", lambda: False)
+        collect_due_at_wait()
+        assert calls == [0, 1]
+
+        # Non-main threads never collect
+        monkeypatch.setattr(gc_utils.gc, "isenabled", lambda: True)
+        t = threading.Thread(target=collect_due_at_wait)
+        t.start()
+        t.join()
+        assert calls == [0, 1]
+    finally:
+        enable_gc_at_waits(False)
