@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tests.utils import multi_gpu_only, single_gpu_only
-from vllm import SamplingParams
+from vllm import SamplingParams, TokensPrompt
 from vllm.config import CompilationConfig, VllmConfig, replace
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms import current_platform
@@ -157,6 +157,56 @@ def _acceptance_estimator_state(worker) -> dict[str, list]:
     }
     state["confidence"] = speculator.draft_token_confidence_probs.cpu().tolist()
     return state
+
+
+@single_gpu_only
+def test_prefix_hit_does_not_grade_previous_requests_draft(vllm_runner, monkeypatch):
+    """The first step after a prefix hit has no draft to grade."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    model = "Qwen/Qwen3-0.6B"
+    prompt = TokensPrompt(prompt_token_ids=list(range(1000, 1065)))
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+    with vllm_runner(
+        model,
+        attention_config={"backend": "TRITON_ATTN"},
+        async_scheduling=False,
+        block_size=16,
+        disable_log_stats=False,
+        gpu_memory_utilization=0.5,
+        max_model_len=256,
+        max_num_batched_tokens=256,
+        max_num_seqs=1,
+        enable_prefix_caching=True,
+        speculative_config={
+            "method": "draft_model",
+            "model": model,
+            "num_speculative_tokens": 2,
+            "enable_adaptive_verification": True,
+        },
+    ) as runner:
+        llm = runner.get_llm()
+        # generate sets FINAL_ONLY, but we need the next request's first step.
+        llm.generate(prompt, params.clone())
+        assert compute_acceptance_rate(llm.get_metrics()) > 0
+        (before,) = runner.collective_rpc(_acceptance_estimator_state)
+        assert before["counts"][0] > 0
+
+        # One uncached token gets padded with placeholder drafts in the same slot.
+        engine = llm.llm_engine
+        (rendered,) = llm.renderer.render_cmpl([prompt])
+        engine.add_request("hit", rendered, params)
+        (out,) = engine.step()
+        assert out.num_cached_tokens == 64
+        assert len(out.outputs[0].token_ids) == 1
+        (after,) = runner.collective_rpc(_acceptance_estimator_state)
+        for name in ("counts", "info", "grad"):
+            assert after[name] == before[name], name
+
+        # Real drafts from the new request should still be graded.
+        while engine.has_unfinished_requests():
+            engine.step()
+        (final,) = runner.collective_rpc(_acceptance_estimator_state)
+        assert final["counts"][0] > before["counts"][0]
 
 
 @single_gpu_only

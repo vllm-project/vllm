@@ -688,6 +688,11 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.temperature,
             )
 
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if self.acceptance_estimator is not None:
+            # A padded first step can report rejections before this request drafts.
+            self.acceptance_estimator.valid[req_index].zero_()
+
     def observe_verification(
         self,
         idx_mapping: torch.Tensor,
