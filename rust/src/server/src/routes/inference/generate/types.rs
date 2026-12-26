@@ -10,7 +10,7 @@ use serde_with::DefaultOnNull;
 use vllm_engine_core_client::protocol::output::{AuxObject, StopReason};
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_llm::WeightVersionSpan;
-use vllm_text::SamplingParams;
+use vllm_text::{DecodedLogprobs, SamplingParams};
 
 use super::features::MultiModalFeatures;
 use crate::routes::openai::utils::metrics::{
@@ -128,7 +128,9 @@ pub(super) struct GenerateResponseChoice {
     /// `token_ids` keeps every generated token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    pub logprobs: Option<GenerateChoiceLogProbs>,
+    /// Rendered by [`super::body::json_response`], which takes them out first.
+    /// Serialized here, they would not have the JSON of [`GenerateChoiceLogProbs`].
+    pub logprobs: Option<DecodedLogprobs>,
     pub finish_reason: Option<String>,
     pub stop_reason: Option<StopReason>,
     pub token_ids: Vec<u32>,

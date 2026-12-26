@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+mod body;
 mod convert;
 mod features;
 mod types;
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use asynk_strim_attr::{TryYielder, try_stream};
 use axum::extract::State;
 use axum::http::HeaderMap;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, error, info};
@@ -25,6 +26,7 @@ use vllm_text::{
     SampledDelta, TextOutputStream, TextOutputStreamExt as _,
 };
 
+use self::body::json_response;
 use self::convert::{ResponseOptions, prepare_generate_request};
 pub(crate) use self::features::{MmPayload, MultiModalFeatures};
 use self::types::{
@@ -35,17 +37,17 @@ use self::types::{
 pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
 pub(crate) use self::validate::validate_request;
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, engine_error, server_error, text_request_error};
+use crate::error::{ApiError, bail_server_error, engine_error, server_error, text_request_error};
 use crate::routes::openai::utils::choices::{
     ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
 };
 use crate::routes::openai::utils::logprobs::{
-    clamp_logprob, decoded_logprobs_to_openai_chat, prompt_logprobs_to_maps,
+    clamp_logprob, position_to_chat_logprobs_content, prompt_logprobs_to_maps,
 };
 use crate::routes::openai::utils::metrics::{
     SpeculativeDecodingMetrics, StreamingSpeculativeDecodingMetrics,
 };
-use crate::routes::openai::utils::types::{ChatLogProbs, Usage};
+use crate::routes::openai::utils::types::{ChatLogProbs, ChatLogProbsContent, Usage};
 use crate::routes::openai::utils::usage::ContinuousUsage;
 use crate::routes::openai::utils::validate_n_limit;
 use crate::routes::output_log::LoggedOutput;
@@ -192,7 +194,12 @@ pub async fn generate(
             })
             .collect::<Result<Vec<_>, _>>()
     })?;
-    Ok(Json(merge_choice_responses(responses)).into_response())
+    json_response(
+        merge_choice_responses(responses),
+        api_server_options.default_return_tokens_as_token_ids,
+        request_span,
+    )
+    .await
 }
 
 impl ChoiceResponse for GenerateResponse {
@@ -424,7 +431,6 @@ fn collect_generate(
         enable_log_requests,
         enable_prompt_tokens_details,
         log_outputs,
-        default_return_tokens_as_token_ids,
         ..
     }: ApiServerOptions,
     ResponseOptions {
@@ -450,22 +456,17 @@ fn collect_generate(
     if let FinishReason::Error(error) = &collected.finish_reason {
         return Err(engine_error(error.as_deref()));
     }
-    let logprobs = if include_logprobs {
+    let logprobs = match collected.logprobs {
+        _ if !include_logprobs => None,
         // A request that generated nothing, such as one aborted during
         // prefill, has no positions to report.
-        let no_positions = DecodedLogprobs {
+        None if collected.token_ids.is_empty() => Some(DecodedLogprobs {
             positions: Vec::new(),
-        };
-        Some(choice_logprobs(
-            collected
-                .logprobs
-                .as_ref()
-                .or(collected.token_ids.is_empty().then_some(&no_positions)),
-            output_mode,
-            default_return_tokens_as_token_ids,
-        )?)
-    } else {
-        None
+        }),
+        None => bail_server_error!(
+            "raw generate response requested logprobs but generation returned none"
+        ),
+        logprobs => logprobs,
     };
     let prompt_logprobs = include_prompt_logprobs.then(|| {
         // Like Python's list, each row before `prompt_logprob_start` is `None`.
@@ -584,22 +585,35 @@ fn choice_logprobs(
     })
 }
 
-/// Like Python's generate `text` level: every candidate the engine returned,
-/// with no cut, and no `bytes` for `token_id:N` placeholders.
 fn text_logprobs(
     logprobs: &DecodedLogprobs,
     return_tokens_as_token_ids: bool,
 ) -> Result<ChatLogProbs, ApiError> {
-    let mut logprobs = decoded_logprobs_to_openai_chat(logprobs, -1, return_tokens_as_token_ids)?;
+    let content = logprobs
+        .positions
+        .iter()
+        .map(|position| position_to_text_logprobs_content(position, return_tokens_as_token_ids))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ChatLogProbs {
+        content: Some(content),
+    })
+}
+
+/// Like Python's generate `text` level: every candidate the engine returned,
+/// with no cut, and no `bytes` for `token_id:N` placeholders.
+fn position_to_text_logprobs_content(
+    position: &DecodedPositionLogprobs,
+    return_tokens_as_token_ids: bool,
+) -> Result<ChatLogProbsContent, ApiError> {
+    let mut content = position_to_chat_logprobs_content(position, -1, return_tokens_as_token_ids)?;
     if return_tokens_as_token_ids {
-        for content in logprobs.content.iter_mut().flatten() {
-            content.bytes = None;
-            for top in &mut content.top_logprobs {
-                top.bytes = None;
-            }
+        content.bytes = None;
+        for top in &mut content.top_logprobs {
+            top.bytes = None;
         }
     }
-    Ok(logprobs)
+    Ok(content)
 }
 
 fn raw_logprobs_to_generate(logprobs: &DecodedLogprobs) -> Result<GenerateLogProbs, ApiError> {
@@ -658,6 +672,9 @@ fn wire_rank(rank: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    use axum::body::{HttpBody as _, to_bytes};
+    use tracing::Span;
 
     use super::types::{MultiModalHashes, MultiModalPlaceholders};
     use futures::{TryStreamExt as _, stream};
@@ -941,6 +958,98 @@ mod tests {
         .try_collect()
         .await
         .expect("collect chunks")
+    }
+
+    /// Whatever the chunks, the body is the JSON of the response with the
+    /// logprobs of each choice in place, and only a long one is streamed.
+    #[tokio::test]
+    async fn response_body_holds_the_logprobs_of_each_choice() {
+        let row = position(&[(7, -0.1, 2), (5, 0.0, 1), (7, -0.1, 2), (9, f32::NAN, 0)]);
+        for (positions, streamed) in [
+            (vec![0], false),
+            (vec![10], false),
+            (vec![3000, 0, 2000], true),
+        ] {
+            for (output_mode, as_token_ids) in [
+                (GenerateOutputMode::Tokens, false),
+                (GenerateOutputMode::Text, false),
+                (GenerateOutputMode::Text, true),
+            ] {
+                let choices = positions.iter().map(|&count| {
+                    let mut output = collected(&[1], vec![7; count], FinishReason::Length);
+                    // Text that looks like the place of the logprobs.
+                    output.text = r#""logprobs":null"#.to_string();
+                    output.logprobs = Some(DecodedLogprobs {
+                        positions: vec![row.clone(); count],
+                    });
+                    output
+                });
+                let mut expected = Vec::new();
+                let responses = choices.map(|output| {
+                    let logprobs =
+                        choice_logprobs(output.logprobs.as_ref(), output_mode, as_token_ids);
+                    expected.push(serde_json::to_value(logprobs.unwrap()).unwrap());
+                    collect_generate(
+                        output,
+                        "raw-collect".to_string(),
+                        "Qwen/Qwen1.5-0.5B-Chat".to_string(),
+                        123,
+                        ApiServerOptions::default(),
+                        ResponseOptions {
+                            include_logprobs: true,
+                            output_mode,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap()
+                });
+                let response = merge_choice_responses(responses.collect());
+                let mut json = serde_json::to_value(&response).unwrap();
+                for (choice, logprobs) in expected.into_iter().enumerate() {
+                    json["choices"][choice]["logprobs"] = logprobs;
+                }
+
+                let body = json_response(response, as_token_ids, Span::none()).await.unwrap();
+
+                let body = body.into_body();
+                assert_eq!(body.size_hint().exact().is_none(), streamed);
+                let body = to_bytes(body, usize::MAX).await.unwrap();
+                assert!(body == json.to_string(), "{output_mode:?} {positions:?}");
+            }
+        }
+    }
+
+    /// A position that cannot be rendered fails the request, or cuts the body
+    /// short once it is being sent.
+    #[tokio::test]
+    async fn response_body_reports_an_invalid_position() {
+        for (invalid, sent) in [(0, false), (4999, true)] {
+            let mut output = collected(&[1], vec![7; 5000], FinishReason::Length);
+            let mut positions = vec![position(&[(7, -0.1, 1); 8]); 5000];
+            positions[invalid] = position(&[]);
+            output.logprobs = Some(DecodedLogprobs { positions });
+            let response = collect_generate(
+                output,
+                "raw-collect".to_string(),
+                "Qwen/Qwen1.5-0.5B-Chat".to_string(),
+                123,
+                ApiServerOptions::default(),
+                ResponseOptions {
+                    include_logprobs: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+
+            let response = json_response(response, false, Span::none()).await;
+
+            assert_eq!(response.is_ok(), sent);
+            if let Ok(response) = response {
+                assert!(to_bytes(response.into_body(), usize::MAX).await.is_err());
+            }
+        }
     }
 
     #[tokio::test]

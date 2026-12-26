@@ -714,14 +714,14 @@ fn response_logprob(row: &DecodedPositionLogprobs, options: OutputTextLogprobs) 
         |entry: &DecodedTokenLogprob| format_token(entry, options.return_tokens_as_token_ids);
     ResponseLogprob {
         token: token(sampled),
-        bytes: sampled.bytes.clone(),
+        bytes: sampled.bytes().to_vec(),
         logprob: clamp_logprob(sampled.logprob),
         top_logprobs: candidates
             .iter()
             .take(options.top_logprobs)
             .map(|candidate| ResponseTopLogprob {
                 token: token(candidate),
-                bytes: candidate.bytes.clone(),
+                bytes: candidate.bytes().to_vec(),
                 logprob: clamp_logprob(candidate.logprob),
             })
             .collect(),

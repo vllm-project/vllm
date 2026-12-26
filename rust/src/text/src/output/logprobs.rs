@@ -14,20 +14,37 @@ use crate::error::Error;
 pub struct DecodedTokenLogprob {
     /// Original vocabulary token ID for this candidate.
     pub token_id: u32,
-    /// Best-effort decoded token string for this candidate; empty when the
-    /// request outputs no text.
+    /// Log probability of this token candidate.
+    pub logprob: f32,
+    /// Vocabulary rank of this token candidate.
+    pub rank: u32,
+    /// The candidate's text; `None` when the request outputs no text. Boxed to
+    /// keep such candidates small.
+    pub text: Option<Box<DecodedTokenText>>,
+}
+
+/// The decoded text of one token candidate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodedTokenText {
+    /// Best-effort decoded token string.
     pub token: String,
     /// Raw bytes this candidate contributes to decoded text, so tokens that
     /// split a multi-byte character join back into it. Backends without
     /// per-token bytes give the UTF-8 of `token`.
     pub bytes: Vec<u8>,
-    /// Log probability of this token candidate.
-    pub logprob: f32,
-    /// Vocabulary rank of this token candidate.
-    pub rank: u32,
 }
 
 impl DecodedTokenLogprob {
+    /// The decoded token string; empty when the request outputs no text.
+    pub fn token(&self) -> &str {
+        self.text.as_ref().map_or("", |text| &text.token)
+    }
+
+    /// The raw token bytes; empty when the request outputs no text.
+    pub fn bytes(&self) -> &[u8] {
+        self.text.as_ref().map_or(&[], |text| &text.bytes)
+    }
+
     /// A test candidate whose bytes are the UTF-8 of `token`, as from a backend
     /// without per-token bytes.
     #[cfg(any(test, feature = "test-util"))]
@@ -35,10 +52,12 @@ impl DecodedTokenLogprob {
         let token = token.into();
         Self {
             token_id,
-            bytes: token.clone().into_bytes(),
-            token,
             logprob,
             rank,
+            text: Some(Box::new(DecodedTokenText {
+                bytes: token.clone().into_bytes(),
+                token,
+            })),
         }
     }
 }
@@ -87,7 +106,7 @@ pub struct DecodedPromptLogprobs {
 /// of the pushed tokens concatenate to the decoded text, except for an
 /// incomplete character the output ends with. Special tokens the output skips
 /// keep their spelling. Without a tokenizer the request outputs no text, so the
-/// token strings stay empty.
+/// candidates carry none.
 ///
 /// Each candidate's bytes are its own raw bytes from `tokenizer`, whatever the
 /// history, or the UTF-8 of its string where the backend has none.
@@ -96,25 +115,27 @@ pub(super) fn decode_position_logprobs<T: Tokenizer + ?Sized>(
     decoder: &mut dyn IncrementalDecoder,
     position: &PositionLogprobs,
 ) -> Result<DecodedPositionLogprobs, Error> {
-    Ok(DecodedPositionLogprobs {
-        entries: position
-            .entries
-            .iter()
-            .map(|entry| {
+    // Sized exactly: rows are held until the request finishes.
+    let mut entries = Vec::with_capacity(position.entries.len());
+    for entry in &position.entries {
+        let text = match tokenizer {
+            Some(tokenizer) => {
                 let token = decoder.preview_token(entry.token_id)?;
                 let bytes = tokenizer
-                    .and_then(|tokenizer| tokenizer.token_bytes(entry.token_id))
+                    .token_bytes(entry.token_id)
                     .unwrap_or_else(|| token.clone().into_bytes());
-                Ok::<_, Error>(DecodedTokenLogprob {
-                    token_id: entry.token_id,
-                    token,
-                    bytes,
-                    logprob: entry.logprob,
-                    rank: entry.rank,
-                })
-            })
-            .try_collect()?,
-    })
+                Some(Box::new(DecodedTokenText { token, bytes }))
+            }
+            None => None,
+        };
+        entries.push(DecodedTokenLogprob {
+            token_id: entry.token_id,
+            logprob: entry.logprob,
+            rank: entry.rank,
+            text,
+        });
+    }
+    Ok(DecodedPositionLogprobs { entries })
 }
 
 /// Decode prompt logprobs from the raw `llm` token-ID shape into the text-layer
@@ -232,7 +253,7 @@ mod tests {
             decoded
                 .entries
                 .iter()
-                .map(|entry| format!("{:?} {:x?}", entry.token, entry.bytes))
+                .map(|entry| format!("{:?} {:x?}", entry.token(), entry.bytes()))
                 .join("\n")
         };
 
@@ -314,7 +335,11 @@ mod tests {
                 .collect(),
         };
         let tokens = |position: &DecodedPositionLogprobs| {
-            position.entries.iter().map(|entry| entry.token.clone()).collect::<Vec<_>>()
+            position
+                .entries
+                .iter()
+                .map(|entry| entry.token().to_owned())
+                .collect::<Vec<_>>()
         };
 
         for sequenced in [false, true] {
@@ -341,7 +366,9 @@ mod tests {
                     "sequenced={sequenced}"
                 );
                 // Metaspace has no per-token bytes: they are the token string's.
-                assert!(decoded.entries.iter().all(|entry| entry.bytes == entry.token.as_bytes()));
+                assert!(
+                    decoded.entries.iter().all(|entry| entry.bytes() == entry.token().as_bytes())
+                );
             }
         }
     }
@@ -373,7 +400,7 @@ mod tests {
             let scored = decoded
                 .scored_positions
                 .iter()
-                .map(|position| position.entries[0].token.clone())
+                .map(|position| position.entries[0].token().to_owned())
                 .collect::<Vec<_>>();
             results.push((decoded.first_token, scored));
         }
@@ -396,7 +423,7 @@ mod tests {
 
         let decoded = decode_prompt_logprobs(Some(&tokenizer), &[1, 1], &logprobs).unwrap();
         assert_eq!(decoded.first_token, "the");
-        assert_eq!(decoded.scored_positions[0].entries[0].token, " the");
+        assert_eq!(decoded.scored_positions[0].entries[0].token(), " the");
     }
 
     #[test]
