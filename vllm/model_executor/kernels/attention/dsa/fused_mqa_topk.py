@@ -8,6 +8,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.model_executor.layers.indexer_topk import RAGGED_TOPK_BACKENDS
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -60,6 +61,7 @@ def use_fused_mqa_topk(
     topk: int,
     fp4_cache: bool,
     full_context: bool,
+    topk_backend: str,
     candidate_selection: bool = False,
 ) -> bool:
     """Whether an indexer may use the fused_mqa_topk kernel: the single
@@ -71,6 +73,8 @@ def use_fused_mqa_topk(
     fp4_cache: the MXFP4 indexer cache (and its FP4 queries) stays dense;
     full_context: every rank ranks its rows over the whole context (no DCP, or
     PCP after the KV all-gather); pure DCP needs the per-shard top-k merge;
+    topk_backend: the configured sparse indexer top-k backend; those that run
+    prefill themselves (RAGGED_TOPK_BACKENDS) keep the dense path;
     candidate_selection: v4.1 two-level selection needs the logits.
     VLLM_BATCH_INVARIANT keeps the dense path: the fused gate depends on the
     chunk's total keys, and ties at the k-th score are taken in atomic order.
@@ -80,6 +84,7 @@ def use_fused_mqa_topk(
         and not envs.VLLM_BATCH_INVARIANT
         and not fp4_cache
         and full_context
+        and topk_backend not in RAGGED_TOPK_BACKENDS
         and not candidate_selection
         and tuple(query_shape) == (FUSED_MQA_TOPK_HEADS, FUSED_MQA_TOPK_HEAD_DIM)
         and topk in FUSED_MQA_TOPK_TOPKS

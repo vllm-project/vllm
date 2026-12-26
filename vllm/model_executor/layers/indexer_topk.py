@@ -29,6 +29,9 @@ GVR2_PREFILL_MIN_ROWS = 1024
 # validated against the same bound.
 AUTO_COOPERATIVE_MAX_ROWS = 64
 
+# Backends that take per-row starts and lengths, so they also run prefill.
+RAGGED_TOPK_BACKENDS = ("flashinfer", "flashinfer_deterministic", "torch")
+
 # ---------------------------------------------------------------------------
 # DeepSelect (vllm._deepselect_C)
 # ---------------------------------------------------------------------------
@@ -151,6 +154,13 @@ def deep_select_topk(
 
 
 @functools.cache
+def _can_implement_filtered_topk() -> bool:
+    from flashinfer.topk import can_implement_filtered_topk
+
+    return can_implement_filtered_topk()
+
+
+@functools.cache
 def get_indexer_topk(backend: str) -> "SparseIndexerTopk":
     return SparseIndexerTopk(backend)
 
@@ -255,7 +265,7 @@ class SparseIndexerTopk(torch.nn.Module):
                 failures.append(
                     f"topk_tokens must be in (512, 1024, 2048, 4096), got {topk_tokens}"
                 )
-        elif self._backend == "flashinfer":
+        elif self._backend in ("flashinfer", "flashinfer_deterministic"):
             if not self._is_cuda:
                 failures.append("requires a CUDA platform")
             if not self._has_flashinfer_topk:
@@ -266,6 +276,20 @@ class SparseIndexerTopk(torch.nn.Module):
                 failures.append(
                     f"requires fp32 logits with stride(1) == 1, got "
                     f"dtype={logits.dtype}, stride={logits.stride()}"
+                )
+            if self._backend == "flashinfer_deterministic" and (
+                topk_tokens > 2048
+                or (
+                    self._is_cuda
+                    and self._has_flashinfer_topk
+                    and not _can_implement_filtered_topk()
+                )
+            ):
+                # Deterministic mode cannot use CUB, so CUDA graphs need
+                # FlashInfer's FilteredTopK.
+                failures.append(
+                    "requires topk_tokens <= 2048 and 128 KiB of shared memory "
+                    f"(FlashInfer FilteredTopK), got topk_tokens={topk_tokens}"
                 )
         elif self._backend == "flashinfer_gvr2":
             if not self._is_cuda:
@@ -326,7 +350,8 @@ class SparseIndexerTopk(torch.nn.Module):
         self, logits: torch.Tensor, topk_tokens: int, num_rows: int
     ) -> str:
         """The priority chain: cooperative -> persistent -> per_row.
-        aiter/deep_select/flashinfer/flashinfer_gvr2/torch are opt-in only.
+        aiter/deep_select/flashinfer/flashinfer_deterministic/flashinfer_gvr2/
+        torch are opt-in only.
 
         cooperative_topk is preferred whenever it is applicable, i.e. within
         its AUTO_COOPERATIVE_MAX_ROWS row limit; larger batches go to
@@ -413,7 +438,8 @@ class SparseIndexerTopk(torch.nn.Module):
     ) -> str:
         """flashinfer_gvr2 for chunks of at least GVR2_PREFILL_MIN_ROWS
         row-relative rows (row_starts is None) when it was requested
-        explicitly, otherwise per_row (top_k_per_row_prefill).
+        explicitly; the configured backend when it is torch, flashinfer or
+        flashinfer_deterministic; otherwise per_row (top_k_per_row_prefill).
 
         gvr_2 reads every row from column 0. Unmet gvr_2 constraints fall
         back instead of raising, since the same backend setting also drives
@@ -427,6 +453,8 @@ class SparseIndexerTopk(torch.nn.Module):
             and not self._gvr2_constraints(logits, topk_tokens)
         ):
             return "flashinfer_gvr2"
+        if self._backend in RAGGED_TOPK_BACKENDS:
+            return self.resolve_backend(logits, topk_tokens, logits.shape[0])
         return "per_row"
 
     def forward_prefill(
@@ -443,8 +471,13 @@ class SparseIndexerTopk(torch.nn.Module):
         shorter than topk_tokens)."""
         num_rows = logits.shape[0]
         backend = self.resolve_prefill_backend(logits, topk_tokens, row_starts)
+        logger.info_once("Sparse indexer prefill top-k backend: %s", backend)
+        if backend in RAGGED_TOPK_BACKENDS:
+            self._ragged_topk(
+                backend, logits, row_starts, row_ends, topk_indices, topk_tokens
+            )
+            return
         if backend == "flashinfer_gvr2":
-            logger.info_once("Sparse indexer prefill top-k backend: flashinfer_gvr2")
             from flashinfer.topk_varlen.kernels.gvr2_topk_host import run_varlen
 
             direct = topk_indices.is_contiguous() and topk_indices.data_ptr() % 16 == 0
@@ -502,6 +535,61 @@ class SparseIndexerTopk(torch.nn.Module):
                 "requires SM90+ and is not supported on the SM11x/SM12x families"
             )
         return failures
+
+    @staticmethod
+    def _ragged_topk(
+        backend: str,
+        logits: torch.Tensor,
+        row_starts: torch.Tensor | None,
+        row_ends: torch.Tensor,
+        topk_indices: torch.Tensor,
+        topk_tokens: int,
+    ) -> None:
+        """Top-k of logits[r, row_starts[r]:row_ends[r]], relative to its start."""
+        num_rows = logits.shape[0]
+        if num_rows == 0:
+            # FlashInfer fails on an empty launch; DCP prefill passes them.
+            return
+        lengths = row_ends if row_starts is None else row_ends - row_starts
+        lengths = lengths.clamp_min(0)
+        if backend == "torch":
+            starts = torch.zeros_like(row_ends) if row_starts is None else row_starts
+            cols = torch.arange(logits.shape[1], device=logits.device)
+            outside = (cols < starts[:, None]) | (cols >= row_ends[:, None])
+            k = min(topk_tokens, logits.shape[1])
+            indices = logits.masked_fill(outside, float("-inf")).topk(k)[1]
+            in_range = torch.arange(k, device=logits.device) < lengths[:, None]
+            topk_indices[:, :k] = torch.where(in_range, indices - starts[:, None], -1)
+            topk_indices[:, k:] = -1
+            return
+        # Deferred: importing flashinfer initializes CUDA at import time.
+        from flashinfer.topk import TopKTieBreak, top_k_ragged_transform
+
+        if num_rows > 1 and not logits.is_contiguous():
+            pitch = logits.stride(0)
+            end = logits.storage_offset() + num_rows * pitch
+            if (
+                pitch >= logits.shape[1]
+                and end * logits.element_size() <= logits.untyped_storage().nbytes()
+            ):
+                # FlashInfer requires contiguous rows; lengths bound the reads,
+                # so widen padded views.
+                logits = logits.as_strided((num_rows, pitch), logits.stride())
+            else:
+                logits = logits.contiguous()
+        deterministic = backend == "flashinfer_deterministic"
+        # Zero offsets keep the indices relative to row_starts.
+        indices = top_k_ragged_transform(
+            logits,
+            torch.zeros_like(lengths),
+            lengths,
+            topk_tokens,
+            deterministic=deterministic,
+            tie_break=TopKTieBreak.SMALL if deterministic else TopKTieBreak.NONE,
+            dsa_graph_safe=deterministic and torch.cuda.is_current_stream_capturing(),
+            row_starts=row_starts,
+        )
+        topk_indices.copy_(indices)
 
     @staticmethod
     def _row_ends(seq_lens: torch.Tensor, next_n: int, num_rows: int) -> torch.Tensor:
@@ -572,18 +660,11 @@ class SparseIndexerTopk(torch.nn.Module):
                 topk_tokens,
                 max_seq_len,
             )
-        elif backend == "flashinfer":
-            # Deferred: importing flashinfer initializes CUDA at import time.
-            from flashinfer.topk import top_k_ragged_transform
-
+        elif backend in RAGGED_TOPK_BACKENDS:
             row_ends = self._row_ends(seq_lens, next_n, logits.shape[0])
-            offsets = torch.zeros(
-                logits.shape[0], dtype=torch.int32, device=logits.device
+            self._ragged_topk(
+                backend, logits, None, row_ends, topk_indices, topk_tokens
             )
-            # top_k_ragged_transform selects within [0, row_ends[i]) per
-            # row and -1-fills past the row length.
-            indices = top_k_ragged_transform(logits, offsets, row_ends, topk_tokens)
-            topk_indices.copy_(indices)
         elif backend == "flashinfer_gvr2":
             # The production varlen entry point; the public top_k_varlen
             # wrapper adds ~50us of host-side validation per call, which the
@@ -615,19 +696,6 @@ class SparseIndexerTopk(torch.nn.Module):
             )
             if not direct:
                 topk_indices.copy_(out)
-        elif backend == "torch":
-            # Debug reference: mask everything past each row's end, then topk.
-            row_ends = self._row_ends(seq_lens, next_n, logits.shape[0])
-            cols = torch.arange(logits.shape[1], device=logits.device)
-            masked = logits.masked_fill(
-                cols.unsqueeze(0) >= row_ends.unsqueeze(1), float("-inf")
-            )
-            indices = masked.topk(topk_tokens, dim=-1).indices
-            in_range = torch.arange(topk_tokens, device=logits.device).unsqueeze(
-                0
-            ) < row_ends.unsqueeze(1)
-            indices = torch.where(in_range, indices, -1)
-            topk_indices.copy_(indices)
         elif backend == "aiter":
             from vllm._aiter_ops import rocm_aiter_ops
 
