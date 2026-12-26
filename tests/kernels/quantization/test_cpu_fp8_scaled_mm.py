@@ -675,6 +675,22 @@ def test_cpu_fp8_w8a8_per_group(M: int, N: int, K: int, use_bias: bool):
     torch.testing.assert_close(kernel_out, ref_out, rtol=0.05, atol=0.05)
 
 
+@pytest.mark.parametrize(
+    "K,G,match",
+    [
+        (0, 1, "positive number of columns"),
+        (128, 0, "positive number of groups"),
+        (64, 128, "should not exceed weight columns"),
+    ],
+)
+def test_cpu_fp8_prepack_rejects_invalid_shapes(K: int, G: int, match: str):
+    """float8_linear_prepack_cpu must raise instead of dividing by zero."""
+    w_fp8 = torch.zeros(32, K, dtype=torch.float8_e4m3fn)
+    w_scale = torch.ones(32, G, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match=match):
+        torch.ops._C.float8_linear_prepack_cpu(w_fp8, w_scale)
+
+
 # ---------------------------------------------------------------------------
 # MXFP4 W4A16 tests: mxfp4_scaled_mm_cpu
 # ---------------------------------------------------------------------------
