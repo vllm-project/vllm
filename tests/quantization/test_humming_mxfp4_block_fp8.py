@@ -187,6 +187,37 @@ def test_humming_activation_key_preserves_explicit_overrides(
     assert schema.input_scale_group_size == expected_group_size
 
 
+def _convert_mxfp4_moe_layer(method, moe_config, scales=None):
+    """An MXFP4 expert layer, converted to the Humming kernel format."""
+    from vllm.model_executor.layers.fused_moe.oracle import mxfp4
+
+    num_experts = moe_config.num_experts
+    hidden, inter = moe_config.hidden_dim, moe_config.intermediate_size_per_partition
+    layer = torch.nn.Module()
+    layer.layer_name = "experts"
+    layer.params_dtype = torch.bfloat16
+    layer.moe_config = moe_config
+    for name, n, k in (("w13", 2 * inter, hidden), ("w2", hidden, inter)):
+        for suffix, shape in (("weight", k // 2), ("weight_scale", k // 32)):
+            tensor = torch.full((num_experts, n, shape), 127, dtype=torch.uint8)
+            if scales is not None and suffix == "weight_scale":
+                tensor = scales[name]
+            param = torch.nn.Parameter(tensor.cuda(), requires_grad=False)
+            layer.register_parameter(f"{name}_{suffix}", param)
+
+    mxfp4.convert_weight_to_mxfp4_moe_kernel_format(
+        method.mxfp4_backend,
+        method.experts_cls,
+        layer,
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale,
+        layer.w2_weight_scale,
+        activation_quant_key=method.activation_key,
+    )
+    return layer
+
+
 @pytest.mark.skipif(
     not has_humming() or not current_platform.is_device_capability_family(90),
     reason="needs humming on Hopper",
@@ -214,30 +245,7 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
     )
     method = Mxfp4MoEMethod(moe_config)
     assert method.mxfp4_backend == mxfp4.Mxfp4MoeBackend.HUMMING
-
-    layer = torch.nn.Module()
-    layer.layer_name = "experts"
-    layer.params_dtype = torch.bfloat16
-    layer.moe_config = moe_config
-    weights = {}
-    for name, n, k in (("w13", 2 * inter, hidden), ("w2", hidden, inter)):
-        for suffix, shape in (("weight", k // 2), ("weight_scale", k // 32)):
-            t = torch.full((num_experts, n, shape), 127, dtype=torch.uint8)
-            weights[f"{name}_{suffix}"] = torch.nn.Parameter(
-                t.cuda(), requires_grad=False
-            )
-            layer.register_parameter(f"{name}_{suffix}", weights[f"{name}_{suffix}"])
-
-    mxfp4.convert_weight_to_mxfp4_moe_kernel_format(
-        method.mxfp4_backend,
-        method.experts_cls,
-        layer,
-        weights["w13_weight"],
-        weights["w2_weight"],
-        weights["w13_weight_scale"],
-        weights["w2_weight_scale"],
-        activation_quant_key=method.activation_key,
-    )
+    layer = _convert_mxfp4_moe_layer(method, moe_config)
 
     for schema in layer.input_schemas.values():
         if expected_group_size is None:
@@ -371,3 +379,38 @@ def test_input_schema_honors_sm_activation_gates(
         assert resolved.a_dtype is None or resolved.a_dtype.num_bits == 16
     else:
         assert resolved.a_dtype is None or resolved.a_dtype.num_bits != 4
+
+
+@pytest.mark.skipif(
+    not has_humming() or not current_platform.is_device_capability_family(90),
+    reason="needs humming on Hopper",
+)
+def test_humming_mxfp4_moe_compressed_scales(default_vllm_config):
+    """The kernel config flag makes Humming compress the MoE scales, frees the
+    dense storage, and expanding them restores an uncompressed layer's scales."""
+    from humming.ops.compressed_scale import expand_weight_scale
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    num_experts, hidden, inter = 8, 512, 256
+    moe_config = make_dummy_moe_config(
+        num_experts=num_experts, hidden_dim=hidden, intermediate_size=inter
+    )
+    method = Mxfp4MoEMethod(moe_config)
+    scales = {}
+    for name, n, k in (("w13", 2 * inter, hidden), ("w2", hidden, inter)):
+        scales[name] = torch.randint(118, 124, (num_experts, n, k // 32))
+        scales[name] = scales[name].to(torch.uint8)
+    dense = _convert_mxfp4_moe_layer(method, moe_config, scales)
+    default_vllm_config.kernel_config.humming_moe_compressed_scales = True
+    layer = _convert_mxfp4_moe_layer(method, moe_config, scales)
+
+    for name in ("w13", "w2"):
+        config = layer.humming_configs[name]
+        scale = getattr(layer, f"{name}_weight_scale")
+        assert config.weight_scale_code_bits > 0
+        assert scale.untyped_storage().nbytes() == scale.nbytes
+        expanded = expand_weight_scale(config, scale)
+        dense_scale = getattr(dense, f"{name}_weight_scale")
+        torch.testing.assert_close(expanded, dense_scale, rtol=0, atol=0)

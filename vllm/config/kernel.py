@@ -687,6 +687,13 @@ class KernelConfig:
     b12x_moe_uncompressed_scales: bool = False
     """Deprecated: use `enable_compressed_scales=False` instead."""
 
+    humming_moe_compressed_scales: bool = False
+    """Keep the byte group scales of Humming MoE experts (such as MXFP4 E8M0)
+    losslessly compressed, at 1 to 4 bits per scale, and expand the routed
+    experts' scales into a buffer shared by all layers on each call. This saves
+    about 2 GiB per GPU on DeepSeek-V4.1-Flash and GLM-5.3 at TP8, at some
+    latency. Ignored with EPLB, and in-place weight reload is not supported."""
+
     @field_validator("moe_backend", mode="before")
     @classmethod
     def _normalize_moe_backend(cls, value: Any) -> Any:
