@@ -396,6 +396,7 @@ class DelegatingParser(Parser):
         content: str | None,
         request: ChatCompletionRequest | ResponsesRequest,
         enable_auto_tools: bool = False,
+        content_token_ids: Sequence[int] = (),
     ) -> tuple[list[FunctionCall] | None, str | None]:
         tool_parser = self._tool_parser
         if tool_parser is None:
@@ -458,6 +459,7 @@ class DelegatingParser(Parser):
             tool_call_info = self.extract_tool_calls(
                 content if content is not None else "",
                 request=request,
+                content_token_ids=content_token_ids,
             )
             if tool_call_info is not None and tool_call_info.tools_called:
                 tool_calls.extend(
@@ -634,6 +636,7 @@ class DelegatingParser(Parser):
         self,
         model_output: str,
         request: ChatCompletionRequest | ResponsesRequest,
+        content_token_ids: Sequence[int] = (),
     ) -> ExtractedToolCallInformation:
         if self._tool_parser is None:
             return ExtractedToolCallInformation(
@@ -642,10 +645,19 @@ class DelegatingParser(Parser):
         result = None
         is_tool_called: bool | Exception = False
         try:
-            result = self._tool_parser.extract_tool_calls(
-                model_output,
-                request=request,  # type: ignore[arg-type]
-            )
+            if content_token_ids and getattr(
+                self._tool_parser, "engine_based_streaming", False
+            ):
+                result = self._tool_parser.extract_tool_calls(
+                    model_output,
+                    request=request,  # type: ignore[arg-type]
+                    model_output_token_ids=content_token_ids,
+                )
+            else:
+                result = self._tool_parser.extract_tool_calls(
+                    model_output,
+                    request=request,  # type: ignore[arg-type]
+                )
             is_tool_called = bool(result.tools_called)
         except Exception as e:
             is_tool_called = e
@@ -850,10 +862,18 @@ class DelegatingParser(Parser):
     ) -> tuple[str | None, str | None, list[FunctionCall] | None]:
         self._initialize_history_tool_call_cnt(request)
         reasoning, content = self.extract_reasoning(model_output, request)
+        content_token_ids: Sequence[int] = model_output_token_ids
+        find_end = getattr(self._reasoning_parser, "find_reasoning_end", None)
+        if find_end is not None and model_output_token_ids:
+            end = find_end(model_output_token_ids)
+            if end is not None and end.offset < len(model_output_token_ids):
+                start = end.offset if end.implicit else end.offset + 1
+                content_token_ids = model_output_token_ids[start:]
         tool_calls, content = self._extract_tool_calls(
             content=content,
             request=request,
             enable_auto_tools=enable_auto_tools,
+            content_token_ids=content_token_ids,
         )
         return reasoning, content, tool_calls
 

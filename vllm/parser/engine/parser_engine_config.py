@@ -146,6 +146,21 @@ class ParserEngineConfig:
     # Reject tool calls whose names are absent from the request tools.
     validate_tool_names: bool = False
 
+    # Token spelling that must appear as a genuine token ID inside a matched
+    # orphan structural terminal before ``absorb_reasoning_terminals`` or
+    # ``orphan_tool_error_terminals`` applies. Keeps plain-text prose quoting
+    # the same markup untouched.
+    orphan_guard_token: str | None = None
+
+    # Genuine-token structural closers silently absorbed when encountered
+    # without a transition in REASONING while tool parsing is active.
+    absorb_reasoning_terminals: frozenset[str] = field(default_factory=frozenset)
+
+    # Genuine-token structural tool terminals that signify unrecoverable
+    # headless/malformed tool markup when encountered without a transition
+    # in CONTENT, TOOL_PREAMBLE, or TOOL_BETWEEN while tool parsing is active.
+    orphan_tool_error_terminals: frozenset[str] = field(default_factory=frozenset)
+
     def __post_init__(self) -> None:
         if self.arg_value_extender is not None and (
             self.arg_converter is None or not self.stream_arg_deltas

@@ -221,9 +221,10 @@ class ParserEngineToolAdapter(ToolParser):
         self,
         model_output: str,
         request: ChatCompletionRequest,
+        model_output_token_ids: Sequence[int] = (),
     ) -> ExtractedToolCallInformation:
         return self._parser_engine.extract_tool_calls_from_content(
-            model_output, request
+            model_output, request, content_token_ids=model_output_token_ids
         )
 
     def extract_tool_calls_streaming(
