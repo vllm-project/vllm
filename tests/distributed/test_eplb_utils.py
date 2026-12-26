@@ -25,9 +25,11 @@ from vllm.distributed.eplb.eplb_state import (
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.eplb.policy import (
     AbstractEplbPolicy,
+    CovarianceEplbPolicy,
     EplbStats,
     PhasedEplbStats,
 )
+from vllm.distributed.eplb.policy.abstract import WindowContext
 from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
     TransferMetadata,
@@ -289,6 +291,7 @@ _EPLB_TEST_MODEL_CONFIGS = (
     _EplbTestModelConfig("target"),
     _EplbTestModelConfig("draft"),
 )
+_PLANNED_MODEL_CONFIG = _EplbTestModelConfig("planned")
 
 
 class _TopologyEncodingPolicy(AbstractEplbPolicy):
@@ -703,7 +706,9 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
     monkeypatch.setattr(
         eplb_state_module,
         "create_eplb_communicator",
-        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+        lambda *args, **kwargs: SimpleNamespace(
+            owned_expert_buffer=None, single_nvlink_domain=False
+        ),
     )
     rearrange_weights = MagicMock()
     monkeypatch.setattr(
@@ -772,6 +777,28 @@ def test_rearrange_hands_prefill_load_apart(monkeypatch):
     assert not rearrange_weights.called
 
 
+def test_covariance_short_draft_switches_path_after_elastic_resize(monkeypatch):
+    state, target, _ = _two_layer_rocm_state(monkeypatch, CovarianceEplbPolicy())
+    config = _EPLB_TEST_MODEL_CONFIGS[1]
+    draft = _EplbTestModel(num_experts=4, num_redundant=0)
+    state.parallel_config.eplb_config.use_async = True
+    state.parallel_config.enable_elastic_ep = True
+    state.parallel_config.elastic_ep_max_dp_size = 2
+    eplb_state_module.get_ep_group().world_size = 2
+    state.add_model(draft, config)
+    ms = state.model_states[hash_config_cached(config)]
+    state.rearrange()
+    assert isinstance(ms.eplb_stats, WindowContext)
+
+    for slots in (8, 4):
+        state.reconfigure_physical_expert_slots(config, slots)
+        draft.num_physical_experts = slots
+        assert ms.window_snapshot.shape == ms.host_window.shape == (4, 1, slots)
+        state.rearrange()
+        assert isinstance(target.eplb_stats, WindowContext)
+        assert isinstance(ms.eplb_stats, WindowContext if slots == 4 else EplbStats)
+
+
 class _PlannedEplbTestModel(_EplbTestModel):
     """Two MoE layers whose weights were loaded in a per-layer placement."""
 
@@ -826,11 +853,19 @@ def _add_planned_model(
     monkeypatch.setattr(eplb_state_module, "create_eplb_communicator", create)
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
     state = EplbState(parallel_config, torch.device("cpu"))
-    model_config = _EplbTestModelConfig("planned")
+    model_config = _PLANNED_MODEL_CONFIG
     state.add_model(_PlannedEplbTestModel(initial), model_config)
     model_state = state.model_states[hash_config_cached(model_config)]
     assert (model_state.communicator is not None) == rebalance == bool(created)
     return state, model_state
+
+
+def test_default_policy_preserves_history_on_resize(monkeypatch):
+    state, ms = _add_planned_model(monkeypatch, None)
+    ms.expert_load_window.fill_(7)
+    state.reconfigure_physical_expert_slots(_PLANNED_MODEL_CONFIG, 4)
+    assert ms.expert_load_window.shape == (4, 2, 4)
+    assert ms.expert_load_window.eq(7).all()
 
 
 def test_add_model_uses_model_initial_placement(monkeypatch):

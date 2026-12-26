@@ -21,6 +21,7 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExpert
 from vllm.utils.deep_gemm import (
     is_deep_gemm_e8m0_used,
 )
+from vllm.utils.import_utils import has_deep_gemm
 
 if TYPE_CHECKING:
     pass
@@ -36,6 +37,20 @@ class TritonOrDeepGemmExperts(FallbackExperts):
             experts=DeepGemmExperts(moe_config, quant_config),
             fallback_experts=TritonExperts(moe_config, quant_config),
         )
+
+    @property
+    def eplb_tile_m_hint(self) -> int | None:
+        # Registration provides the preferred tile; runtime _valid_deep_gemm
+        # still checks M, w2.shape, FP8 dtypes, and contiguity per forward.
+        if is_deep_gemm_e8m0_used():
+            return self.experts.eplb_tile_m_hint
+        if has_deep_gemm():
+            align = self.experts.eplb_tile_m_hint
+            n = self.moe_config.intermediate_size_per_partition
+            k = self.moe_config.hidden_dim
+            if align is not None and n > 512 and _valid_deep_gemm_shape(align, n, k):
+                return align
+        return self.fallback_experts.eplb_tile_m_hint
 
     @staticmethod
     def get_clses() -> tuple[
