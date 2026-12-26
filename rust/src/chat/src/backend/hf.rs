@@ -703,6 +703,18 @@ mod tests {
             prepare(true, Some("top-level"), serde_json::json!(42)).await.unwrap(),
             "top-level"
         );
+        // An empty template falls back to the next one, but still needs trust.
+        for (chat_template, kwarg, expected) in [
+            (None, serde_json::json!(""), "model"),
+            (Some(""), serde_json::Value::Null, "model"),
+            (Some(""), kwarg(), "from kwargs"),
+        ] {
+            assert!(matches!(
+                prepare(false, chat_template, kwarg.clone()).await,
+                Err(crate::Error::UntrustedRequestChatTemplate)
+            ));
+            assert_eq!(prepare(true, chat_template, kwarg).await.unwrap(), expected);
+        }
         // `null` leaves it unset, so the model's template renders untrusted.
         assert_eq!(
             prepare(false, None, serde_json::Value::Null).await.unwrap(),
