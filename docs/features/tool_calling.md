@@ -189,8 +189,12 @@ delimiters, its token constraints must match the configured parser. See
 If generation stops inside a tool call, the Python parsers for Qwen3 Coder,
 Step 3.5, GLM-4.7, HY V3, Hermes and LongCat omit the unfinished call from
 non-streaming responses in automatic mode. They keep the text before the
-call and any earlier complete calls. Hermes and LongCat accept a complete
-JSON object even if the closing tag is missing.
+call and any earlier complete calls.
+
+Qwen3 Coder and Step 3.5 accept `</tool_call>` after the arguments even
+if the model omits `</function>`. Hermes and LongCat accept a complete
+JSON object without a closing tag. In non-streaming mode they also keep
+an opening tag followed by ordinary prose, such as `Use a <tool_call> tag.`
 
 When the token limit cuts a response short, `finish_reason` is `"length"`
 even if the response contains a complete call. Streaming clients may already

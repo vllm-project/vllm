@@ -69,8 +69,13 @@ class Hermes2ProToolParser(ToolParser):
         model_output: str,
         request: ChatCompletionRequest,
     ) -> ExtractedToolCallInformation:
-        # sanity check; avoid unnecessary processing
-        if self.tool_call_start_token not in model_output:
+        content, marker, body = model_output.partition(self.tool_call_start_token)
+        body = body.lstrip()
+        # A bare opener or a partial JSON/XML call can be a cut. Keep prose
+        # that mentions the tag literally.
+        if not marker or not (
+            body.startswith(("{", "<function=")) or "<function=".startswith(body)
+        ):
             return ExtractedToolCallInformation(
                 tools_called=False, tool_calls=[], content=model_output
             )
@@ -96,7 +101,6 @@ class Hermes2ProToolParser(ToolParser):
                     for function_call in raw_function_calls
                 ]
 
-                content = model_output[: model_output.find(self.tool_call_start_token)]
                 return ExtractedToolCallInformation(
                     tools_called=bool(tool_calls),
                     tool_calls=tool_calls,

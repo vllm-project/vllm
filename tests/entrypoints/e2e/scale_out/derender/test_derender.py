@@ -3,6 +3,8 @@
 
 """Tests for the /derender endpoints (postprocessing counterpart to /render)."""
 
+import json
+
 import httpx
 import pytest
 import pytest_asyncio
@@ -1545,6 +1547,28 @@ async def test_e2e_parsed_tool_call(parser_client, parser_tokenizer):
 
 
 @pytest.mark.asyncio
+async def test_hermes_tool_tag_in_prose(parser_client, parser_tokenizer):
+    text = "Wrap each call in a <tool_call> tag, then close it."
+    ids = _encode(parser_tokenizer, "</think>" + text)
+    resp = await parser_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "model": PARSER_MODEL,
+            "generate_response": _e2e_generate_response(ids),
+            "chat_request": {
+                "model": PARSER_MODEL,
+                "messages": [{"role": "user", "content": "Explain the format."}],
+                "tools": _E2E_TOOLS,
+            },
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    message = resp.json()["choices"][0]["message"]
+    assert message["content"] == text
+    assert not message.get("tool_calls")
+
+
+@pytest.mark.asyncio
 async def test_e2e_parsed_reasoning_and_tool_call(parser_client, parser_tokenizer):
     """Reasoning + tool call in the same output."""
     messages = [{"role": "user", "content": "Weather in Paris?"}]
@@ -1669,15 +1693,19 @@ async def test_e2e_parser_uses_caller_prompt_token_ids(qwen3_client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_qwen3_truncated_tool_name(qwen3_client, stream):
-    """A name cut before '>' is incomplete even if it matches a declared tool."""
+@pytest.mark.parametrize(
+    "ending",
+    ["</function>\n</tool_call><tool_call>\n<function=get", "</tool_call>"],
+    ids=["truncated-name", "missing-function-end"],
+)
+async def test_qwen3_tool_call_boundaries(qwen3_client, stream, ending):
+    """Keep the closed call even if the next name is cut or </function> is absent."""
     messages = [{"role": "user", "content": "Weather in Paris?"}]
     tools = [*_E2E_TOOLS, {"type": "function", "function": {"name": "get"}}]
     prompt = await _e2e_render_chat(qwen3_client, QWEN3_MODEL, messages, tools=tools)
     output = (
         "</think><tool_call>\n<function=get_weather>\n"
-        "<parameter=city>Paris</parameter>\n</function>\n</tool_call>"
-        "<tool_call>\n<function=get"
+        "<parameter=city>Paris</parameter>\n" + ending
     )
     ids = _encode(get_tokenizer(QWEN3_MODEL), output)
     generated = _make_generate_response(ids, finish_reason="length")
@@ -1699,7 +1727,12 @@ async def test_qwen3_truncated_tool_name(qwen3_client, stream):
     data = resp.json()
     choice = (data["chunk"] if stream else data)["choices"][0]
     calls = choice["delta" if stream else "message"]["tool_calls"]
-    assert [call["function"]["name"] for call in calls] == ["get_weather"]
+    if stream:
+        assert {call["index"] for call in calls} == {0}
+    functions = [call["function"] for call in calls]
+    assert [f["name"] for f in functions if f.get("name")] == ["get_weather"]
+    arguments = "".join(f.get("arguments") or "" for f in functions)
+    assert json.loads(arguments) == {"city": "Paris"}
     assert choice["finish_reason"] == "length"
 
 
