@@ -25,6 +25,9 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
 
 
 class _FakeSpecConfig(SpeculativeConfig):
+    dspark_tree_num_drafts = None
+    dspark_tree_beam_widths = None
+
     @property
     def speculator_config(self):
         return DSparkSpeculatorConfig(self)
@@ -420,6 +423,8 @@ def test_dspark_draft_logits_stay_replicated_under_pcp(monkeypatch, pcp_size: in
     speculative_config = SimpleNamespace(
         draft_decode_context_parallel_size=1,
         enable_adaptive_verification=False,
+        dspark_tree_num_drafts=None,
+        dspark_tree_beam_widths=None,
     )
     speculative_config.speculator_config = DSparkSpeculatorConfig(speculative_config)
     target_config = SimpleNamespace(

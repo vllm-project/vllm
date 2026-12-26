@@ -379,7 +379,11 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
         vllm_config=config,
         randomize_dummy_inputs=True,
         cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_cache_memory_bytes),
-        model_runner=SimpleNamespace(profile_run=profile_run, model_memory_usage=0),
+        model_runner=SimpleNamespace(
+            profile_run=profile_run,
+            model_memory_usage=0,
+            get_tree_scratch_memory_bytes=lambda: 0,
+        ),
         init_snapshot=SimpleNamespace(free_memory=2),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
     )
@@ -450,6 +454,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
             profile_run=lambda **kwargs: calls.append("profile_run"),
             model_memory_usage=0,
             profile_cudagraph_memory=profile_cudagraph_memory,
+            get_tree_scratch_memory_bytes=lambda: 0,
         ),
         init_snapshot=SimpleNamespace(
             free_memory=80 * GiB_bytes, total_memory=80 * GiB_bytes
@@ -1403,3 +1408,226 @@ def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
         "init_runtime",
         "exit:runtime",
     ]
+
+
+def _make_jit_order_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    enable_ext: bool,
+    enable_jit_warmup: bool,
+    has_av: bool,
+    log: list[str],
+    jit_calls: list[dict],
+    profile_av_fn=None,
+) -> gpu_worker.Worker:
+    """Build a real `Worker` instance with isolated startup dependencies."""
+    from vllm.utils import jit_monitor
+
+    monkeypatch.setattr(
+        gpu_worker, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
+    )
+    monkeypatch.setattr(gpu_worker, "PeakTracker", lambda device: Mock())
+    monkeypatch.setattr(gpu_worker, "kernel_warmup", lambda worker: None)
+    monkeypatch.setattr(
+        gpu_worker,
+        "warmup_kernels",
+        lambda runner, ex, samp: log.append("warmup_kernels"),
+    )
+    monkeypatch.setattr(
+        gpu_worker, "preserve_serving_state", lambda runner: nullcontext()
+    )
+    monkeypatch.setattr(
+        gpu_worker,
+        "run_kv_cache_sizing_warmup",
+        lambda runner, ex, samp: log.append("sizing_warmup"),
+    )
+    monkeypatch.setattr(gpu_worker, "freeze_gc_heap", lambda: None)
+    monkeypatch.setattr(gpu_worker, "maybe_attach_gc_debug_callback", lambda: None)
+    monkeypatch.setattr(gpu_worker, "set_random_seed", lambda *args: None)
+    monkeypatch.setattr(
+        gpu_worker, "enable_gpu_sync_check", lambda: log.append("sync_check")
+    )
+    monkeypatch.setattr(
+        gpu_worker,
+        "measure_kv_cache_blocks",
+        lambda *args, **kwargs: (log.append("measure"), 16)[1],
+    )
+    monkeypatch.setattr(gpu_worker, "_min_across_ranks", lambda x: x)
+    monkeypatch.setattr(
+        gpu_worker,
+        "extend_kv_cache",
+        lambda *args, **kwargs: log.append("extend"),
+    )
+    monkeypatch.setattr(
+        jit_monitor,
+        "activate",
+        lambda **kw: (log.append("jit_monitor"), jit_calls.append(kw)),
+    )
+
+    compilation_config = SimpleNamespace(
+        mode=gpu_worker.CompilationMode.NONE,
+        compilation_time=0.0,
+        encoder_compilation_time=0.0,
+    )
+    ext_kv = Mock(min_committed_blocks=1) if enable_ext else None
+    worker = object.__new__(gpu_worker.Worker)
+
+    def _default_profile_av() -> None:
+        assert worker.cache_config.num_gpu_blocks == 16
+        log.append("profile_av")
+
+    worker.vllm_config = SimpleNamespace(
+        compilation_config=compilation_config,
+        kernel_config=SimpleNamespace(enable_jit_warmup=enable_jit_warmup),
+    )
+    worker.observability_config = SimpleNamespace(
+        jit_monitor_mode="error", jit_monitor_verbose=True
+    )
+    worker.cache_config = SimpleNamespace(
+        enable_extensible_kv_cache=enable_ext,
+        kv_cache_memory_bytes=None,
+        num_gpu_blocks=0,
+    )
+    worker.model_config = SimpleNamespace(enforce_eager=True, seed=0)
+    worker.parallel_config = SimpleNamespace(data_parallel_index=0)
+    worker.scheduler_config = SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64)
+    worker.compilation_config = compilation_config
+    worker.device = torch.device("cpu")
+    worker.init_free_memory = 1 << 30
+    worker.requested_memory = 1 << 28
+    worker._kv_cache_config = Mock()
+    worker.model_share_engine = None
+    worker.model_runner = SimpleNamespace(
+        model=None,
+        is_pooling_model=False,
+        maybe_remove_all_loras=lambda lora_config: None,
+        lora_config=None,
+        _dummy_run=lambda num_tokens, skip_eplb: (
+            log.append("warmup"),
+            (None, torch.zeros(num_tokens)),
+        )[1],
+        _dummy_sampler_run=lambda hidden_states: None,
+        extensible_kv_cache=ext_kv,
+        adaptive_verification=object() if has_av else None,
+        profile_adaptive_verification=(
+            profile_av_fn if profile_av_fn is not None else _default_profile_av
+        ),
+    )
+    return worker
+
+
+@pytest.mark.parametrize("has_av", [True, False])
+def test_jit_monitor_deferred_until_after_extensible_kv_extend(
+    monkeypatch: pytest.MonkeyPatch, has_av: bool
+):
+    """Under extensible KV cache, JIT monitor activates only after
+    `extend_kv_cache()` (and any deferred AV profiling) succeeds."""
+    log: list[str] = []
+    jit_calls: list[dict] = []
+    worker = _make_jit_order_worker(
+        monkeypatch,
+        enable_ext=True,
+        enable_jit_warmup=True,
+        has_av=has_av,
+        log=log,
+        jit_calls=jit_calls,
+    )
+
+    times = worker._compile_or_warm_up_model()
+    assert times.num_kv_blocks == 16
+    assert "jit_monitor" not in log
+    assert jit_calls == []
+
+    worker.extend_kv_cache(16)
+    expected = (
+        [
+            "warmup_kernels",
+            "sizing_warmup",
+            "warmup",
+            "sync_check",
+            "measure",
+            "extend",
+            "profile_av",
+            "jit_monitor",
+        ]
+        if has_av
+        else [
+            "warmup_kernels",
+            "sizing_warmup",
+            "warmup",
+            "sync_check",
+            "measure",
+            "extend",
+            "jit_monitor",
+        ]
+    )
+    assert log == expected
+    assert jit_calls == [{"mode": "error", "verbose": True}]
+
+
+def test_jit_monitor_not_activated_when_extend_av_profiling_fails(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """If deferred AV profiling in `extend_kv_cache` raises, JIT monitor must
+    not activate in an error path."""
+    log: list[str] = []
+    jit_calls: list[dict] = []
+
+    def _boom() -> None:
+        raise RuntimeError("probe boom")
+
+    worker = _make_jit_order_worker(
+        monkeypatch,
+        enable_ext=True,
+        enable_jit_warmup=True,
+        has_av=True,
+        log=log,
+        jit_calls=jit_calls,
+        profile_av_fn=_boom,
+    )
+    with pytest.raises(RuntimeError, match="probe boom"):
+        worker.extend_kv_cache(16)
+    assert jit_calls == []
+    assert "jit_monitor" not in log
+
+
+def test_jit_monitor_non_extensible_activates_once_and_respects_warmup_off(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Non-extensible activates once during warmup; enable_jit_warmup=False
+    never activates even across extensible warmup and extend_kv_cache."""
+    log_non_ext: list[str] = []
+    calls_non_ext: list[dict] = []
+    w_non_ext = _make_jit_order_worker(
+        monkeypatch,
+        enable_ext=False,
+        enable_jit_warmup=True,
+        has_av=False,
+        log=log_non_ext,
+        jit_calls=calls_non_ext,
+    )
+    w_non_ext._compile_or_warm_up_model()
+    assert log_non_ext == ["warmup_kernels", "warmup", "jit_monitor", "sync_check"]
+    assert calls_non_ext == [{"mode": "error", "verbose": True}]
+
+    log_off: list[str] = []
+    calls_off: list[dict] = []
+    w_off = _make_jit_order_worker(
+        monkeypatch,
+        enable_ext=True,
+        enable_jit_warmup=False,
+        has_av=False,
+        log=log_off,
+        jit_calls=calls_off,
+    )
+    w_off._compile_or_warm_up_model()
+    w_off.extend_kv_cache(8)
+    assert log_off == [
+        "warmup_kernels",
+        "sizing_warmup",
+        "warmup",
+        "sync_check",
+        "measure",
+        "extend",
+    ]
+    assert calls_off == []

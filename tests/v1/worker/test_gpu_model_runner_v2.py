@@ -64,9 +64,16 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
         encoder_cache=None,
         pcp_manager=None,
         is_encoder_decoder=False,
+        adaptive_verification=None,
+        spec_tree_inputs=None,
     )
     runner.gather_batch_req_state.return_value = (
-        SimpleNamespace(num_tokens=8, has_prefill=True, decode_graph_eligible=eligible),
+        SimpleNamespace(
+            num_tokens=8,
+            has_prefill=True,
+            decode_graph_eligible=eligible,
+            num_draft_tokens_np=None,
+        ),
         None,
     )
     scheduler_output = SchedulerOutput.make_empty()
@@ -92,6 +99,10 @@ def _build_dummy_batch(
         lora_config=None,
         is_encoder_decoder=False,
         pcp_manager=None,
+        adaptive_verification=None,
+        spec_tree_inputs=None,
+        _dummy_opts=None,
+        _probe_mamba_plan=None,
         max_model_len=max_model_len,
         max_num_reqs=max_num_reqs,
         input_buffers=InputBuffers(
@@ -347,6 +358,7 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner.cp_interleave = 1
     runner.cache_config = SimpleNamespace(enable_prefix_caching=True)
     parallel_config = SimpleNamespace(
+        data_parallel_size=1,
         decode_context_parallel_size=1,
         cp_kv_cache_interleave_size=1,
     )
@@ -555,13 +567,15 @@ def _make_capture_runner(
     runner.lora_config = None
     monkeypatch.setattr(runner, "maybe_setup_dummy_loras", _no_dummy_loras)
     runner.speculator = None
+    runner.spec_tree_inputs = None
     runner.adaptive_verification = None
+    runner.extensible_kv_cache = None
     runner.model = None
     runner.input_buffers = object()
     runner.pcp_manager = None
     runner.intermediate_tensors = None
     runner.pp_handler = None
-    runner.block_tables = object()
+    runner.block_tables = SimpleNamespace(block_sizes=[16])
     runner.attn_groups = object()
     runner.kv_cache_config = object()
     runner.use_aux_hidden_state_outputs = False
@@ -646,14 +660,25 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
     from the KV cache. The memory-profiling pass skips them entirely: it runs
     on a throwaway KV cache and the real capture recalibrates."""
     runner = _make_capture_runner(monkeypatch, captured=True)
+    runner.kv_cache_config = SimpleNamespace(num_blocks=16, kv_cache_groups=())
+    runner.max_model_len = 2048
+    runner.max_num_reqs = 8
+    runner.parallel_config = SimpleNamespace(data_parallel_size=1)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.speculative_config = None
     monkeypatch.setattr(
         runner.cudagraph_manager, "captured_token_counts", lambda: [1, 2], raising=False
     )
     runner.step_timing = SimpleNamespace(collect=lambda: contextlib.nullcontext([]))
     curves: list[list] = []
     runner.adaptive_verification = SimpleNamespace(
-        batches_to_profile=lambda sizes: [{"num_tokens": n} for n in sizes],
-        set_initial_cost_curves=curves.append,
+        num_speculative_steps=0,
+        num_bonus_tokens=1,
+        supports_skip_drafts=False,
+        batches_to_profile=lambda sizes, **kwargs: [
+            {"num_tokens": n, "num_reqs": n, "context_len": 0} for n in sizes
+        ],
+        set_initial_cost_curves=lambda timings, **kwargs: curves.append(timings),
     )
     total, cached = 16 << 30, [0]
 

@@ -1089,9 +1089,8 @@ def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
 def test_adaptive_verification_profiles_against_the_final_cache(
     vmm, vllm_runner, monkeypatch
 ):
-    """Capture releases warmup's KV blocks, so the step costs profiled there
-    read a block or two from L2; the cost curves kept for serving are profiled
-    again once the cache has its final size."""
+    """Capture skips the throwaway 1-block profile while the extensible KV cache
+    is shrunk to its minimum, so AV profiles once against the final cache."""
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -1117,7 +1116,7 @@ def test_adaptive_verification_profiles_against_the_final_cache(
         },
     ) as runner:
         num_blocks = runner.llm.llm_engine.vllm_config.cache_config.num_gpu_blocks
-    assert committed_when_profiled == [1, num_blocks]
+    assert committed_when_profiled == [num_blocks]
 
 
 @requires_vmm_device

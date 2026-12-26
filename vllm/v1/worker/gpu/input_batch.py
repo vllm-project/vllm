@@ -136,6 +136,15 @@ class InputBatch:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
+    # Set only for synthetic batches created by `make_dummy`.
+    is_dummy: bool = False
+
+    # Speculative tree verification state (staged by SpecTreeInputs / verifier).
+    spec_tree_parents: torch.Tensor | None = None
+    spec_tree_ancestor_masks: torch.Tensor | None = None
+    spec_tree_path: torch.Tensor | None = None
+    spec_tree_path_len: torch.Tensor | None = None
+
     @classmethod
     def make_dummy(
         cls,
@@ -147,11 +156,24 @@ class InputBatch:
         uniform_token_count: int | None = None,
         is_prefill: bool = False,
         num_reqs_after_padding: int | None = None,
+        num_active_reqs: int | None = None,
+        num_active_tokens: int | None = None,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
         num_reqs_after_padding = max(num_reqs, num_reqs_after_padding or 0)
         num_tokens_after_padding = num_tokens
+        if num_active_tokens is not None:
+            num_tokens = min(num_active_tokens, num_tokens_after_padding)
+        if num_active_reqs is not None:
+            num_reqs = min(num_active_reqs, num_reqs_after_padding, num_tokens)
+            if max_query_len is not None and max_query_len > 0:
+                num_reqs = min(
+                    max(num_reqs, cdiv(num_tokens, max_query_len)),
+                    num_reqs_after_padding,
+                )
+            assert num_reqs > 0
+        assert num_reqs <= num_tokens
         if uniform_token_count is not None:
             # Keep the uniform rows; any remaining graph capacity is padding.
             num_reqs = min(num_reqs, num_tokens // uniform_token_count)
@@ -200,7 +222,8 @@ class InputBatch:
         input_ids = input_buffers.input_ids[:num_tokens_after_padding].zero_()
         positions = input_buffers.positions[:num_tokens_after_padding].zero_()
 
-        input_buffers.is_padding[:num_tokens_after_padding].fill_(is_padding)
+        input_buffers.is_padding[:num_tokens].fill_(is_padding)
+        input_buffers.is_padding[num_tokens:num_tokens_after_padding].fill_(True)
         is_padding = input_buffers.is_padding[:num_tokens_after_padding]
 
         logits_indices = query_start_loc[1 : num_reqs + 1] - 1
@@ -262,6 +285,7 @@ class InputBatch:
             has_structured_output_reqs=False,
             prompt_lens=None,
             max_query_len=max_query_len,
+            is_dummy=True,
         )
 
 
