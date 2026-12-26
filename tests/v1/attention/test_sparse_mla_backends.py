@@ -6582,6 +6582,33 @@ def test_bf16_dcp_filters_topk_and_neutralizes_empty_rows(monkeypatch):
     assert out.is_contiguous()
 
 
+@requires_hisparse_ops
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA checkpoints")
+def test_hisparse_checkpoint_warmup_graph_reads_real_rows_after_restore():
+    """Synthetic requests use the null block, but replay must use the real KV."""
+    runtime = _make_hisparse_runtime(block_size=4, max_num_reqs=1)
+    device_table = torch.zeros((1, 1), dtype=torch.int32, device=DEVICE_TYPE)
+    state_indices = torch.full((1,), -1, dtype=torch.int32, device=DEVICE_TYPE)
+    host = torch.zeros((2, 4, 8), pin_memory=True)
+    host[1].fill_(1)
+    runtime.bind_host_cache(host)
+    blocks = torch.ones((1, 1), dtype=torch.int32, device=DEVICE_TYPE)
+    lengths = torch.full((1,), 4, dtype=torch.int32, device=DEVICE_TYPE)
+
+    def stage():
+        plan = build_hisparse_prefill_staging_plan(blocks, lengths, 4, 1, 0)
+        plan.ensure_gpu_sources(device_table, state_indices, 4, warming_up=True)
+        return runtime.gather_prefill_cache(host, plan)
+
+    assert not stage()[1].any()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        staged = stage()
+    state_indices.zero_()
+    graph.replay()
+    torch.testing.assert_close(staged[1].cpu(), host[1])
+
+
 def test_hisparse_prefill_reuses_builder_staging_plan():
     """Every layer must reuse the batch plan instead of synchronizing to dedupe."""
     plan = SimpleNamespace(
@@ -6601,6 +6628,7 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     cache = _StubHiSparseCacheHandle(
         runtime=SimpleNamespace(
             gather_prefill_cache=gather,
+            host_pool=None,
             request_state_indices=torch.tensor([0], dtype=torch.int32),
         ),
         view=SimpleNamespace(cache=device_cache, block_size=1),
@@ -6766,6 +6794,7 @@ def test_hisparse_fp8_prefill_gather_uses_dedicated_stream(monkeypatch):
         view=SimpleNamespace(cache=device_cache, block_size=4),
         block_table=torch.tensor([[2, 3]], dtype=torch.int32),
         runtime=SimpleNamespace(
+            host_pool=None,
             request_state_indices=torch.tensor([0, 1, 2], dtype=torch.int32),
         ),
     )

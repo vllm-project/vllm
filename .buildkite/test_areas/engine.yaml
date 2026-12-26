@@ -154,6 +154,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 65
   source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/hisparse/
     - vllm/v1/
     - tests/v1/e2e/general/
   working_dir: "/vllm-workspace/"
@@ -545,6 +546,20 @@ steps:
       timeout_in_minutes: 35
       depends_on:
       - image-build-amd
+
+- label: ":nvidia: (H100) HiSparse shared pool checkpoint"
+  key: hisparse-checkpoint-tp2
+  device: h100
+  num_devices: 2
+  timeout_in_minutes: 20
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/hisparse/
+    - vllm/v1/hisparse/runtime.py
+    - vllm/v1/engine/checkpoint_resources.py
+    - tests/v1/e2e/general/test_hisparse.py
+  commands:
+    - pytest -v -s tests/v1/e2e/general/test_hisparse.py::test_hisparse_process_checkpoint -m distributed
 
 # HiSparse on ROCm needs gfx950; the MI250 E2E Core mirror skips these tests.
 - label: ":amd: (MI355) HiSparse E2E"
