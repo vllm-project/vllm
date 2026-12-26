@@ -222,3 +222,186 @@ def test_dflash_first_prefill_query_window_fits_allocated_blocks():
     query_positions = range(BLOCK_SIZE, BLOCK_SIZE + scheduler.num_lookahead_tokens)
 
     assert all(pos // BLOCK_SIZE < len(block_ids) for pos in query_positions)
+
+
+def test_oow_ctx_skip_prefix_off_chunked_prefill():
+    """With retention_interval=0 (prefix caching off), only tokens in the
+    trailing `sliding_window + block_size` window are kept."""
+    import numpy as np
+
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
+        _compute_needed_ctx_slices,
+    )
+
+    win = 2048 + 64  # tail_start for 7000-token prompt is 4888
+    # Chunk 1: [0, 1280) -> strictly out of window -> []
+    assert (
+        _compute_needed_ctx_slices(
+            query_start_loc=np.array([0, 1280], dtype=np.int32),
+            num_computed_tokens=np.array([0], dtype=np.int32),
+            prefill_len=np.array([7000], dtype=np.int32),
+            is_prefilling=np.array([True]),
+            num_reqs=1,
+            eager_start=0,
+            eager_end=1280,
+            window=win,
+            retention_interval=0,
+        )
+        == []
+    )
+    # Boundary chunk: [3840, 5120) -> keeps [4888, 5120) -> local [1048, 1280)
+    assert _compute_needed_ctx_slices(
+        query_start_loc=np.array([0, 1280], dtype=np.int32),
+        num_computed_tokens=np.array([3840], dtype=np.int32),
+        prefill_len=np.array([7000], dtype=np.int32),
+        is_prefilling=np.array([True]),
+        num_reqs=1,
+        eager_start=0,
+        eager_end=1280,
+        window=win,
+        retention_interval=0,
+    ) == [(1048, 1280)]
+    # Final chunk: [5120, 7000) -> all inside window -> None (no skip)
+    assert (
+        _compute_needed_ctx_slices(
+            query_start_loc=np.array([0, 1880], dtype=np.int32),
+            num_computed_tokens=np.array([5120], dtype=np.int32),
+            prefill_len=np.array([7000], dtype=np.int32),
+            is_prefilling=np.array([True]),
+            num_reqs=1,
+            eager_start=0,
+            eager_end=1880,
+            window=win,
+            retention_interval=0,
+        )
+        is None
+    )
+
+
+def test_oow_ctx_skip_retention_interval_and_window_guards():
+    """Sparse retention keeps segment tails `[k*ri + ri - win, (k+1)*ri)`;
+    when `window >= retention_interval`, every block is retained (returns None)."""
+    import numpy as np
+
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
+        _compute_needed_ctx_slices,
+    )
+
+    win = 2048 + 64  # 2112; segment 0 tail for ri=4096 is [1984, 4096)
+    # Chunk [0, 1280) is strictly before 1984 -> []
+    assert (
+        _compute_needed_ctx_slices(
+            query_start_loc=np.array([0, 1280], dtype=np.int32),
+            num_computed_tokens=np.array([0], dtype=np.int32),
+            prefill_len=np.array([7000], dtype=np.int32),
+            is_prefilling=np.array([True]),
+            num_reqs=1,
+            eager_start=0,
+            eager_end=1280,
+            window=win,
+            retention_interval=4096,
+        )
+        == []
+    )
+    # Chunk [1280, 2560) intersects [1984, 4096) at [1984, 2560) -> local [704, 1280)
+    assert _compute_needed_ctx_slices(
+        query_start_loc=np.array([0, 1280], dtype=np.int32),
+        num_computed_tokens=np.array([1280], dtype=np.int32),
+        prefill_len=np.array([7000], dtype=np.int32),
+        is_prefilling=np.array([True]),
+        num_reqs=1,
+        eager_start=0,
+        eager_end=1280,
+        window=win,
+        retention_interval=4096,
+    ) == [(704, 1280)]
+    # window >= retention_interval -> every token retained -> None
+    assert (
+        _compute_needed_ctx_slices(
+            query_start_loc=np.array([0, 1280], dtype=np.int32),
+            num_computed_tokens=np.array([0], dtype=np.int32),
+            prefill_len=np.array([7000], dtype=np.int32),
+            is_prefilling=np.array([True]),
+            num_reqs=1,
+            eager_start=0,
+            eager_end=1280,
+            window=win,
+            retention_interval=2048,
+        )
+        is None
+    )
+
+
+def test_oow_ctx_skip_mixed_batch_and_graph_overflow_offset():
+    """Keep 100% of decode rows and accurately offset mid-request eager slices
+    when FULL CUDA graph replay covers `[0, eager_start)`."""
+    import numpy as np
+
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
+        _compute_needed_ctx_slices,
+    )
+
+    win = 2048 + 64
+    # Req 0: decode [0, 8); Req 1: prefill [8, 1288) at pos 0 of 7000;
+    # Req 2: decode [1288, 1296).
+    assert _compute_needed_ctx_slices(
+        query_start_loc=np.array([0, 8, 1288, 1296], dtype=np.int32),
+        num_computed_tokens=np.array([500, 0, 900], dtype=np.int32),
+        prefill_len=np.array([500, 7000, 900], dtype=np.int32),
+        is_prefilling=np.array([False, True, False]),
+        num_reqs=3,
+        eager_start=0,
+        eager_end=1296,
+        window=win,
+        retention_interval=0,
+    ) == [(0, 8), (1288, 1296)]
+
+    # FULL graph handles [0, 24); eager overflow [24, 1296) straddles Req 1.
+    assert _compute_needed_ctx_slices(
+        query_start_loc=np.array([0, 8, 1288, 1296], dtype=np.int32),
+        num_computed_tokens=np.array([500, 0, 900], dtype=np.int32),
+        prefill_len=np.array([500, 7000, 900], dtype=np.int32),
+        is_prefilling=np.array([False, True, False]),
+        num_reqs=3,
+        eager_start=24,
+        eager_end=1296,
+        window=win,
+        retention_interval=0,
+    ) == [(1288, 1296)]
+
+
+def test_run_eager_context_slices_gathers_disjoint_slices_identically():
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+
+    spec = object.__new__(DFlashSpeculator)
+    spec.device = torch.device("cpu")
+    spec.dtype = torch.float32
+    spec._layer_group_idx = None
+
+    num_tok, dim = 12, 4
+    last_hs = torch.arange(num_tok * dim, dtype=torch.float32).reshape(num_tok, dim)
+    aux_a = last_hs * 2.0
+    aux_b = last_hs + 1.0
+    spec.hidden_states = torch.zeros((num_tok, dim), dtype=torch.float32)
+    spec.context_positions = torch.arange(100, 100 + num_tok, dtype=torch.int64)
+    spec._context_slot_mappings = torch.arange(
+        200, 200 + num_tok, dtype=torch.int64
+    ).unsqueeze(0)
+
+    recorded: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
+    spec.model = SimpleNamespace(
+        combine_hidden_states=lambda x: x[:, :dim] + x[:, dim:],
+        precompute_and_store_context_kv=lambda hs, pos, slots: recorded.append(
+            (hs.clone(), pos.clone(), slots.clone() if slots is not None else None)
+        ),
+    )
+
+    spec._run_eager_context_slices([(1, 3), (7, 10)], last_hs, [aux_a, aux_b], False)
+    assert len(recorded) == 1
+    hs, pos, slots = recorded[0]
+    expected_idx = torch.tensor([1, 2, 7, 8, 9], dtype=torch.int64)
+    torch.testing.assert_close(hs, aux_a[expected_idx] + aux_b[expected_idx])
+    torch.testing.assert_close(pos, spec.context_positions[expected_idx])
+    torch.testing.assert_close(slots, spec._context_slot_mappings[0][expected_idx])
