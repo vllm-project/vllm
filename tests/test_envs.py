@@ -107,6 +107,19 @@ def test_p2p_resource_limit_defaults_and_override(
     assert envs.VLLM_P2P_IDLE_TIMEOUT_S == 60
 
 
+def test_sparse_head_settings(monkeypatch):
+    for suffix, default, override, parsed in (
+        ("", False, "1", True),
+        ("_MAX_CANDIDATES", 32, "16", 16),
+    ):
+        name = "VLLM_GRAMMAR_SPARSE_HEAD" + suffix
+        parser = environment_variables[name]
+        monkeypatch.delenv(name, raising=False)
+        assert parser() == default
+        monkeypatch.setenv(name, override)
+        assert parser() == parsed
+
+
 def test_getattr_with_cache(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_HOST_IP", "1.1.1.1")
     monkeypatch.setenv("VLLM_PORT", "1234")
