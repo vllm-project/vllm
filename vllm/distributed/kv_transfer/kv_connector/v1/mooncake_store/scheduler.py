@@ -115,6 +115,8 @@ def _partial_tail_non_mamba_puts(
 class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
 
+    lookup_from_local_hit: bool = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -125,6 +127,9 @@ class MooncakeStoreScheduler:
         kvc_extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self.load_async = kvc_extra_config.get("load_async", True)
         self.lookup_async = kvc_extra_config.get("lookup_async", False)
+        self.lookup_from_local_hit = bool(
+            kvc_extra_config.get("lookup_from_local_hit", False)
+        )
         # Skips lookup CPU cost on instances that never load KV from the store.
         self.enable_lookup = kvc_extra_config.get("enable_lookup", True)
         self.save_decode_cache = kvc_extra_config.get("save_decode_cache", False)
@@ -213,6 +218,7 @@ class MooncakeStoreScheduler:
         if (
             not self.enable_lookup
             or not self.lookup_async
+            or self.lookup_from_local_hit
             or request.skip_reading_external_kv
             or request.num_tokens < self._lookup_align()
             or not request.block_hashes
@@ -239,15 +245,32 @@ class MooncakeStoreScheduler:
         ):
             return 0, False
 
-        if request.num_tokens < self._lookup_align():
+        align = self._lookup_align()
+        if request.num_tokens < align:
             return 0, False
 
-        lookup_result = self.client.lookup(
-            request.request_id,
-            request.num_tokens,
-            request.block_hashes,
-            non_block=self.lookup_async,
-        )
+        min_hit_tokens = 0
+        if self.lookup_from_local_hit:
+            max_usable = ((request.num_tokens - 1) // align) * align
+            if num_computed_tokens >= max_usable:
+                return 0, False
+            min_hit_tokens = num_computed_tokens
+
+        if min_hit_tokens > 0:
+            lookup_result = self.client.lookup(
+                request.request_id,
+                request.num_tokens,
+                request.block_hashes,
+                non_block=self.lookup_async,
+                min_hit_tokens=min_hit_tokens,
+            )
+        else:
+            lookup_result = self.client.lookup(
+                request.request_id,
+                request.num_tokens,
+                request.block_hashes,
+                non_block=self.lookup_async,
+            )
         if lookup_result is None:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
