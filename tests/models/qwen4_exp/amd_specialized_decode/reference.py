@@ -3,6 +3,8 @@
 """Pure-torch float64 references of the wide decode's stages, at
 Qwen3.8-Flash-Next's TP2 shapes."""
 
+from typing import Protocol
+
 import torch
 import torch.nn.functional as F
 
@@ -169,11 +171,19 @@ def gated_delta_net(
     return out, z, conv_state, ssm, core, bf(core @ wo.double().T)
 
 
+class Experts(Protocol):
+    """Expert weights read an expert at a time: `w[e]` is expert `e`'s
+    float64 `[N, K]`, from a tensor `[E, N, K]` or from a view that
+    dequantizes the expert at each read."""
+
+    def __getitem__(self, e: int) -> torch.Tensor: ...
+
+
 def moe(
     x: torch.Tensor,
     w_gate: torch.Tensor,
-    w13d: torch.Tensor,
-    w2d: torch.Tensor,
+    w13d: Experts,
+    w2d: Experts,
     experts: int,
     topk: int,
     ri: int,
@@ -211,8 +221,8 @@ def moe(
 def exact_moe(
     x: torch.Tensor,
     w_gate: torch.Tensor,
-    w13d: torch.Tensor,
-    w2d: torch.Tensor,
+    w13d: Experts,
+    w2d: Experts,
     experts: int,
     topk: int,
     ri: int,

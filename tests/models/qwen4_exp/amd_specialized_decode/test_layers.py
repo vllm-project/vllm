@@ -512,69 +512,56 @@ def _dequant_linear(linear) -> torch.Tensor:
         mxfp4_shuffled,
     )
 
-    n = w.shape[0]
-    k = w.shape[1] * 2
     if mxfp4_shuffled(linear):
-        # Unshuffle (16, 16) data and e8m0_shuffle scales via AITER inverse
-        # or dequantize on CPU from the unshuffled layout.
-        w_cpu = w.cpu().view(torch.uint8)
-        kb = k // 2
-        w_unshuf = (
-            w_cpu.view(n // 16, kb // 16, 16, 16)
-            .permute(0, 2, 1, 3)
-            .contiguous()
-            .view(n, kb)
-        )
-        cols = k // 32
-        pad = (cols + 7) // 8 * 8
-        ws_cpu = ws.cpu().view(torch.uint8)
-        ws_unshuf = (
-            ws_cpu.view(n // 32, pad // 8, 4, 16, 2, 2)
-            .permute(0, 5, 3, 1, 4, 2)
-            .contiguous()
-            .view(n, pad)[:, :cols]
-        )
-        return ref.dequant_mx(w_unshuf, ws_unshuf)
+        return _dequant_shuffled(w, ws)
     return ref.dequant_mx(w.cpu(), ws.T.contiguous().cpu())
 
 
-def _dequant_moe_weights(ex) -> tuple[torch.Tensor, torch.Tensor]:
-    """Dequantize shuffled routed+shared MoE weights `[E, N, K]` to float64."""
-    w13 = ex.w13_weight.data.cpu().view(torch.uint8)
-    w13s = ex.w13_weight_scale.data.cpu().view(torch.uint8)
-    w2 = ex.w2_weight.data.cpu().view(torch.uint8)
-    w2s = ex.w2_weight_scale.data.cpu().view(torch.uint8)
-    e_all, n13, kb13 = w13.shape
-    w13_u = (
-        w13.view(e_all, n13 // 16, kb13 // 16, 16, 16)
-        .permute(0, 1, 3, 2, 4)
-        .contiguous()
-        .view(e_all, n13, kb13)
-    )
-    cols13 = kb13 // 16
-    pad13 = (cols13 + 7) // 8 * 8
-    w13s_u = (
-        w13s.view(e_all * n13 // 32, pad13 // 8, 4, 16, 2, 2)
+def _dequant_shuffled(w: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
+    """Float64 `[N, K]` of MXFP4 codes `w` `[N, K / 2]` and E8M0 scales `ws`
+    (`N` rows of `K / 32` padded to 8) in AITER's shuffled layouts
+    (`shuffle_weight` with layout (16, 16), `e8m0_shuffle`), unshuffled on
+    the host."""
+    w = w.cpu().view(torch.uint8)
+    n, kb = w.shape
+    cols = kb // 16
+    pad = (cols + 7) // 8 * 8
+    w_u = w.view(n // 16, kb // 16, 16, 16).permute(0, 2, 1, 3).contiguous().view(n, kb)
+    ws_u = (
+        ws.cpu()
+        .view(torch.uint8)
+        .view(n // 32, pad // 8, 4, 16, 2, 2)
         .permute(0, 5, 3, 1, 4, 2)
         .contiguous()
-        .view(e_all, n13, pad13)[:, :, :cols13]
+        .view(n, pad)[:, :cols]
     )
-    _, n2, kb2 = w2.shape
-    w2_u = (
-        w2.view(e_all, n2 // 16, kb2 // 16, 16, 16)
-        .permute(0, 1, 3, 2, 4)
-        .contiguous()
-        .view(e_all, n2, kb2)
+    return ref.dequant_mx(w_u, ws_u)
+
+
+class _DequantExperts:
+    """Shuffled MXFP4 experts `[E, N, K / 2]` as the MoE references read
+    them: `self[e]` is expert `e` dequantized to float64 `[N, K]` at each
+    read, from one host copy of the layer's codes and scales. Every expert at
+    once would hold 11.3 GiB a layer of TP2 shards, or 18.8 GiB of whole
+    experts, on each rank, and about twice that while `dequant_mx` runs."""
+
+    def __init__(self, w: torch.Tensor, ws: torch.Tensor):
+        self.w = w.data.cpu().view(torch.uint8)
+        e_all, n, kb = self.w.shape
+        pad = (kb // 16 + 7) // 8 * 8
+        self.ws = ws.data.cpu().view(torch.uint8).view(e_all, n, pad)
+
+    def __getitem__(self, e: int) -> torch.Tensor:
+        return _dequant_shuffled(self.w[e], self.ws[e])
+
+
+def _dequant_moe_weights(ex) -> tuple[_DequantExperts, _DequantExperts]:
+    """Shuffled routed+shared MoE weights `[E, N, K]`, dequantized to float64
+    an expert at a time (`_DequantExperts`)."""
+    return (
+        _DequantExperts(ex.w13_weight, ex.w13_weight_scale),
+        _DequantExperts(ex.w2_weight, ex.w2_weight_scale),
     )
-    cols2 = kb2 // 16
-    pad2 = (cols2 + 7) // 8 * 8
-    w2s_u = (
-        w2s.view(e_all * n2 // 32, pad2 // 8, 4, 16, 2, 2)
-        .permute(0, 5, 3, 1, 4, 2)
-        .contiguous()
-        .view(e_all, n2, pad2)[:, :, :cols2]
-    )
-    return ref.dequant_mx(w13_u, w13s_u), ref.dequant_mx(w2_u, w2s_u)
 
 
 def _ref_model_f64(
@@ -730,6 +717,7 @@ def _ref_model_f64(
         y_mlp_loc, _, _ = moe_fn(
             mixed_m, w_gate, w13d, w2d, L.EXPERTS, L.TOPK, rip if whole else L.RI, rip
         )
+        del w13d, w2d  # the next layer's host copy then replaces this one
         ym_d = y_mlp_loc.to(dev)
         if not whole:
             dist.all_reduce(ym_d, group=tp_group)
