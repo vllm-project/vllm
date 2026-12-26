@@ -1340,7 +1340,10 @@ class EngineCore:
             prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
-            request, self.request_block_hasher, frontend_hashes
+            request,
+            self.request_block_hasher,
+            frontend_hashes,
+            self.scheduler.get_kv_connector(),
         )
         if req.kv_transfer_params:
             validate_transferred_mrope_position_delta(self.vllm_config, req)
