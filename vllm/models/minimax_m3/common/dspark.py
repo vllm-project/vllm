@@ -420,6 +420,7 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.supports_scheduled_width = not vllm_config.kernel_config.monokernel
         extra = vllm_config.additional_config
         if (
             current_platform.is_cuda()

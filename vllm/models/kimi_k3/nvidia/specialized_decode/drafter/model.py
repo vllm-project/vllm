@@ -86,6 +86,8 @@ class SpecializedK3DSparkForCausalLM(K3DSparkForCausalLM):
     """The stock DSpark drafter with the changes listed above, built in place of
     `K3DSparkForCausalLM` (`register`). Same weights, same checkpoint names."""
 
+    supports_scheduled_width = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         backbone = self.model

@@ -389,12 +389,14 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
         # With --monokernel on ROCm, a Markov round of the speculator's
         # sequential sampling is one launch. Batch-sharded sampling keeps its
         # own sharded loop.
+        self.supports_scheduled_width = not vllm_config.kernel_config.monokernel
         if (
             vllm_config.kernel_config.monokernel
             and not vllm_config.parallel_config.enable_batch_sharded_sampling
         ):
             self.sample_sequential = fused_markov.sample_sequential  # type: ignore[assignment]
         if use_fused_markov_sampling(vllm_config):
+            self.supports_scheduled_width = False
             fused = MuseSparkFusedMarkov(self)
             self.sample_sequential = fused.sample  # type: ignore[assignment]
 

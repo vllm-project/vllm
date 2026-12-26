@@ -85,17 +85,19 @@ class DFlashCudaGraphManager(CudaGraphManager):
         kv_cache_config: KVCacheConfig,
         max_model_len: int,
         causal: bool | Mapping[int, bool],
-        prepare_forward: Callable[[int, dict[str, Any] | None], None],
+        sample_from_anchor: bool,
+        prepare_forward: Callable[[int, int, dict[str, Any] | None], None],
         progress_bar_desc: str = "Capturing CUDA graphs",
     ) -> None:
-        """`prepare_forward(num_reqs, attn_metadata)` is captured ahead of the
-        query forward."""
+        """Capture context preparation ahead of the query forward."""
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
         ) -> Callable[[CUDAGraphMode], None]:
             num_tokens = desc.num_tokens
             num_reqs = desc.dummy_num_reqs(self.max_num_reqs)
+            assert desc.uniform_token_count is not None
+            num_draft_steps = desc.uniform_token_count - int(not sample_from_anchor)
             num_tokens_across_dp = (
                 torch.full((self.dp_size,), num_tokens, dtype=torch.int32, device="cpu")
                 if self.dp_size > 1
@@ -115,7 +117,7 @@ class DFlashCudaGraphManager(CudaGraphManager):
             attn_metadata, slot_mappings = attn_state
 
             def forward(cg_mode: CUDAGraphMode) -> None:
-                prepare_forward(num_reqs, attn_metadata)
+                prepare_forward(num_reqs, num_draft_steps, attn_metadata)
                 forward_fn(
                     num_reqs,
                     num_tokens,
@@ -123,6 +125,7 @@ class DFlashCudaGraphManager(CudaGraphManager):
                     slot_mappings,
                     num_tokens_across_dp,
                     cg_mode,
+                    num_draft_steps=num_draft_steps,
                 )
 
             return forward
