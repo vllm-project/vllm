@@ -4610,6 +4610,99 @@ def test_aiter_w4a16_experts_selected_only_for_non_gated_relu2(
 
 
 @pytest.mark.skipif(
+    not (ROCM_GFX942 and is_aiter_found_and_supported() and has_quark()),
+    reason="Requires MI300 with aiter and amd-quark",
+)
+@pytest.mark.usefixtures("enable_rocm_aiter")
+@pytest.mark.parametrize(
+    (
+        "loader",
+        "moe_backend",
+        "routing",
+        "variable",
+        "hidden_dim",
+        "num_experts",
+        "w4a16",
+    ),
+    [
+        ("quark", "auto", "Renormalize", None, 5120, 512, True),
+        ("quark", "auto", "DeepSeekV3", None, 5120, 512, True),
+        ("quark", "auto", "TopK", None, 5120, 512, False),
+        ("quark", "auto", "Renormalize", "VLLM_STRICT_QUANT_SCHEME", 5120, 512, False),
+        ("quark", "auto", "Renormalize", "VLLM_BATCH_INVARIANT", 5120, 512, False),
+        (
+            "quark",
+            "auto",
+            "Renormalize",
+            "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS",
+            5120,
+            512,
+            False,
+        ),
+        ("quark", "aiter", "Renormalize", None, 5120, 512, True),
+        ("quark", "auto", "Renormalize", None, 5120, 256, False),
+        ("quark", "aiter", "Renormalize", None, 5120, 256, True),
+        # AITER has no config for 5248.
+        ("quark", "auto", "Renormalize", None, 5248, 512, False),
+        ("quark", "aiter", "Renormalize", None, 5248, 512, True),
+        ("packed", "auto", "Renormalize", None, 5120, 512, True),
+        ("packed", "auto", "Renormalize", "VLLM_STRICT_QUANT_SCHEME", 5120, 512, False),
+        ("online", "auto", "Renormalize", None, 5120, 512, False),
+    ],
+)
+def test_quark_mxfp4_silu_experts_prefer_aiter_w4a16_on_gfx942(
+    loader: str,
+    moe_backend: str,
+    routing: str,
+    variable: str | None,
+    hidden_dim: int,
+    num_experts: int,
+    w4a16: bool,
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Quark checkpoints select the W4A16 kernel, as packed ones do."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
+    from vllm.model_executor.layers.quantization.online.mxfp4 import (
+        Mxfp4OnlineMoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.quark.quark_moe import (
+        QuarkOCP_MX_MoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+        kMxfp4Static,
+    )
+
+    if variable is not None:
+        monkeypatch.setenv(variable, "1")
+        rocm_aiter_ops.refresh_env_variables()
+    default_vllm_config.model_config = types.SimpleNamespace(
+        hf_config=None, quantization_config=None
+    )
+    config = replace(
+        make_dummy_moe_config(
+            num_experts=num_experts, hidden_dim=hidden_dim, intermediate_size=512
+        ),
+        activation=MoEActivation.SILU,
+        routing_method=RoutingMethodType[routing],
+        moe_backend=moe_backend,
+    )
+    if loader == "quark":
+        method = QuarkOCP_MX_MoEMethod(config, kMxfp4Static, kMxfp4Dynamic)
+    elif loader == "packed":
+        method = PackedMxfp4MoEMethod(config, kMxfp4Dynamic)
+    else:
+        method = Mxfp4OnlineMoEMethod(moe=config)
+    assert method.mxfp4_backend is (
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16 if w4a16 else Mxfp4MoeBackend.EMULATION
+    )
+
+
+@pytest.mark.skipif(
     not (ROCM_GFX942 and is_aiter_found_and_supported()),
     reason="aiter W4A16 experts need gfx942 with aiter",
 )
@@ -5189,6 +5282,49 @@ def test_rocm_mxfp4_round_up_hidden_and_intermediate(
         f"hidden {hidden_in}->{hidden} (expected {hidden_out}), "
         f"intermediate {inter_in}->{intermediate} (expected {inter_out})"
     )
+
+
+@pytest.mark.skipif(
+    not (ROCM_GFX942 and is_aiter_found_and_supported() and has_quark()),
+    reason="Requires MI300 with aiter and amd-quark",
+)
+@pytest.mark.usefixtures("enable_rocm_aiter")
+@pytest.mark.parametrize("loader", ["quark", "packed"])
+@pytest.mark.parametrize("tuned_width,expected", [(128, 128), (256, 256), (None, 256)])
+def test_triton_w4a16_pads_to_128_only_if_tuned(
+    loader, tuned_width, expected, default_vllm_config, monkeypatch
+):
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+    from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
+    from vllm.model_executor.layers.quantization.quark.quark_moe import (
+        QuarkOCP_MX_MoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+        kMxfp4Static,
+    )
+
+    default_vllm_config.model_config = types.SimpleNamespace(
+        hf_config=None, quantization_config=None
+    )
+    config = replace(
+        make_dummy_moe_config(hidden_dim=4096, intermediate_size=128),
+        activation=MoEActivation.SILU,
+        routing_method=RoutingMethodType.Renormalize,
+        moe_backend="aiter",
+    )
+    if loader == "quark":
+        method = QuarkOCP_MX_MoEMethod(config, kMxfp4Static, kMxfp4Dynamic)
+    else:
+        method = PackedMxfp4MoEMethod(config, kMxfp4Dynamic)
+    monkeypatch.setattr(
+        "vllm._aiter_ops.is_triton_w4a16_tuned",
+        lambda gate_up, down: gate_up[0] == 2 * down[1] and down[1] == tuned_width,
+    )
+    assert method.maybe_roundup_sizes(
+        4096, 128, torch.bfloat16, config.moe_parallel_config
+    ) == (4096, expected)
 
 
 def _random_mxfp4_moe_layer(

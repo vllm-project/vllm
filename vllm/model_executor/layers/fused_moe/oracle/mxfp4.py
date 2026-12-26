@@ -1116,6 +1116,18 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         triton_uses_128 = (
             backend == Mxfp4MoeBackend.TRITON_UNFUSED and get_cdna_version() != 4
         )
+        if (
+            backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+            and is_situ_or_silu
+            and get_cdna_version() == 3
+        ):
+            from vllm._aiter_ops import is_triton_w4a16_tuned
+
+            # At 128 without a tuned AITER config, other models can be slower.
+            width = round_up(intermediate_size, 128)
+            triton_uses_128 = is_triton_w4a16_tuned(
+                (2 * width, hidden_size), (hidden_size, width)
+            )
         aiter_w4a4 = backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
 
         intermediate_alignment = (
