@@ -887,7 +887,11 @@ class AnthropicServingMessages(OpenAIServingChat):
     ) -> None:
         """Convert Anthropic tools to OpenAI format."""
         anthropic_tools = cls._resolve_tools(anthropic_request)
-        if anthropic_tools is None:
+        if not anthropic_tools:
+            # Same as ChatCompletionRequest.check_tool_usage: auto with no
+            # tools degrades to none.
+            if req.tool_choice == "auto":
+                req.tool_choice = "none"
             return
 
         tools = []
