@@ -19,12 +19,14 @@ Currently monitors:
   (via `knobs.runtime.jit_post_compile_hook`)
 - TileLang `@tilelang.jit` first-time compilations
 - FlyDSL `MlirCompiler.compile` calls
+- AITER `build_module` and `compile_lib` module builds
 """
 
 import contextlib
 import functools
 import importlib
 import os
+import sys
 from collections.abc import Generator, Mapping
 from contextlib import suppress
 from typing import Any, Literal, cast
@@ -41,6 +43,7 @@ _mode: JitMonitorMode = "warn"
 _verbose: bool = False
 _cutedsl_hook_installed: bool = False
 _flydsl_hook_installed: bool = False
+_aiter_hook_installed: bool = False
 _tilelang_hook_installed: bool = False
 _tilelang_jitimpl_compile_depth: int = 0
 
@@ -77,6 +80,7 @@ def activate(*, mode: JitMonitorMode = "warn", verbose: bool = False) -> None:
     _setup_triton_jit_hook()
     _setup_cutedsl_jit_hook()
     _setup_flydsl_jit_hook()
+    _setup_aiter_jit_hook()
 
     # Refer to #51159. tilelang ships broken symbols
     # on rocm.
@@ -390,6 +394,47 @@ def _setup_flydsl_jit_hook() -> None:
 
     compiler_cls.compile = classmethod(_compile_with_monitor)
     _flydsl_hook_installed = True
+
+
+# ------------------------------------------------------------------
+# AITER JIT build hook
+# ------------------------------------------------------------------
+
+
+def _monitored_aiter_build(build, name_index: int, name_kwarg: str):
+    @functools.wraps(build)
+    def _build_with_monitor(*args, **kwargs):
+        name = args[name_index] if len(args) > name_index else kwargs.get(name_kwarg)
+        _handle_jit_event(backend="AITER", event="JIT compilation", fn_name=str(name))
+        return build(*args, **kwargs)
+
+    return _build_with_monitor
+
+
+def _setup_aiter_jit_hook() -> None:
+    """Wrap AITER's module builders to warn on compilation."""
+    global _aiter_hook_installed
+    if _aiter_hook_installed:
+        return
+
+    # Importing AITER initializes HIP, so hook it only if already loaded. The
+    # builders run only for modules that are not built yet.
+    for module_name, builder, name_index, name_kwarg in (
+        ("aiter.jit.core", "build_module", 0, "md_name"),
+        ("csrc.cpp_itfs.utils", "compile_lib", 1, "folder"),
+    ):
+        module = sys.modules.get(module_name)
+        build = getattr(module, builder, None)
+        if build is not None:
+            monitored = _monitored_aiter_build(build, name_index, name_kwarg)
+            setattr(module, builder, monitored)
+            _aiter_hook_installed = True
+        elif module is not None:
+            logger.warning(
+                "AITER JIT monitoring of %s.%s is disabled; its JIT internals moved.",
+                module_name,
+                builder,
+            )
 
 
 # ------------------------------------------------------------------

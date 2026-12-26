@@ -20,6 +20,7 @@ def _reset_monitor():
         jit_monitor._verbose = False
         jit_monitor._cutedsl_hook_installed = False
         jit_monitor._flydsl_hook_installed = False
+        jit_monitor._aiter_hook_installed = False
         jit_monitor._tilelang_hook_installed = False
         jit_monitor._tilelang_jitimpl_compile_depth = 0
 
