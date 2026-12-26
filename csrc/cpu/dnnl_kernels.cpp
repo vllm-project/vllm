@@ -1,6 +1,11 @@
 #include "cpu_types.hpp"
 #include "dnnl_helper.h"
 
+#ifdef ARM_BF16_SUPPORT
+  #include <array>
+  #include "cpu/micro_gemm/cpu_micro_gemm_bf16_small_m.hpp"
+#endif
+
 namespace {
 template <typename scalar_t>
 struct KernelVecType {
@@ -527,6 +532,41 @@ int64_t create_onednn_mm_handler(const torch::Tensor& b,
   return reinterpret_cast<int64_t>(new MatMulPrimitiveHandler(args));
 }
 
+#ifdef ARM_BF16_SUPPORT
+bool MatMulPrimitiveHandler::try_bf16_small_m(const at::Tensor& a,
+                                              const at::Tensor* bias,
+                                              at::Tensor& c) const {
+  const auto m = a.size(0);
+  const auto n = b_n_size_;
+  const auto k = b_k_size_;
+  using dt = dnnl::memory::data_type;
+  if (m < 1 || m > 4 || n < 8 || n % 8 || k < 4 || k % 4 ||
+      b_type_ != dt::bf16 || c_type_ != dt::bf16 ||
+      a.scalar_type() != at::kBFloat16 || c.scalar_type() != at::kBFloat16 ||
+      a.size(1) != k || !c.is_contiguous() || c.numel() != m * n ||
+      (bias && (bias->scalar_type() != at::kBFloat16 || bias->dim() != 1 ||
+                bias->numel() != n || !bias->is_contiguous()))) {
+    return false;
+  }
+  if (b_target_mem_desc_ !=
+      dnnl::memory::desc({k, n}, dt::bf16, dnnl::memory::format_tag::BA4b4a)) {
+    return false;
+  }
+
+  const auto* packed = static_cast<const uint16_t*>(
+      memory_cache_.at(DNNL_ARG_WEIGHTS).get_data_handle());
+  const auto* input = static_cast<const uint16_t*>(a.const_data_ptr());
+  const auto* add =
+      bias ? static_cast<const uint16_t*>(bias->const_data_ptr()) : nullptr;
+  auto* dst = static_cast<uint16_t*>(c.mutable_data_ptr());
+  static constexpr auto kernels = std::array{
+      cpu_micro_gemm::bf16_small_m<1>, cpu_micro_gemm::bf16_small_m<2>,
+      cpu_micro_gemm::bf16_small_m<3>, cpu_micro_gemm::bf16_small_m<4>};
+  kernels[m - 1](input, packed, add, dst, n, k, a.stride(0));
+  return true;
+}
+#endif
+
 void onednn_mm(torch::Tensor& c,        // [M, OC], row-major
                const torch::Tensor& a,  // [M, IC], row-major
                const std::optional<torch::Tensor>& bias,
@@ -537,6 +577,12 @@ void onednn_mm(torch::Tensor& c,        // [M, OC], row-major
   TORCH_CHECK(c.stride(-1) == 1);
   MatMulPrimitiveHandler* ptr =
       reinterpret_cast<MatMulPrimitiveHandler*>(handler_tensor.item<int64_t>());
+
+#ifdef ARM_BF16_SUPPORT
+  if (ptr->try_bf16_small_m(a, bias ? &*bias : nullptr, c)) {
+    return;
+  }
+#endif
 
   torch::Tensor dnnl_output = c;
   // AArch64 specific case where we do a bf16 x bf16 -> fp32 matmul
