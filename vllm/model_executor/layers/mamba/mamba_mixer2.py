@@ -3,7 +3,7 @@
 
 
 import itertools
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from functools import cache
 from typing import Self
 
@@ -1347,6 +1347,27 @@ class MambaMixer2(MambaBase, PluggableLayer):
     def mamba_type(self) -> MambaAttentionBackendEnum:
         return MambaAttentionBackendEnum.MAMBA2
 
+    @classmethod
+    def bind_replayssm_layers(cls, layers: Sequence[tuple[Self, bool]]) -> None:
+        previous = None
+        participants: list[Self] = []
+        for layer, active in layers:
+            binding = layer._replayssm_seeds
+            if binding is not None and binding.refresh_buffer is not None:
+                previous = binding.refresh_buffer
+            layer._replayssm_seeds = None
+            if active and layer.use_replayssm_trackers:
+                participants.append(layer)
+        if not participants:
+            return
+
+        bindings = get_mamba_ssu_backend().create_replayssm_seeds(
+            len(participants), participants[0].kv_cache[1].device, previous
+        )
+        if bindings is not None:
+            for layer, binding in zip(participants, bindings, strict=True):
+                layer._replayssm_seeds = binding
+
     def make_replayssm_materializer(
         self, layers: Sequence[Self], plan: ReplaySSMPlan
     ) -> Callable[[int], None]:
@@ -1447,35 +1468,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
         assert isinstance(attn_metadata, Mamba2AttentionMetadata)
         # Decodes run first; every later row rewrote its canonical state.
         return torch.arange(num_reqs, device="cpu") >= attn_metadata.num_decodes
-
-
-def bind_mamba2_replay_layers(
-    forward_context: Mapping[str, object], active: set[str]
-) -> None:
-    """Bind one seed slot per participating layer in global execution order."""
-    from vllm.model_executor.models.utils import extract_layer_index
-
-    previous = None
-    layers: dict[str, MambaMixer2] = {}
-    for name, layer in forward_context.items():
-        if not isinstance(layer, MambaMixer2):
-            continue
-        binding = layer._replayssm_seeds
-        if binding is not None and binding.refresh_buffer is not None:
-            previous = binding.refresh_buffer
-        layer._replayssm_seeds = None
-        if name in active and layer.use_replayssm_trackers:
-            layers[name] = layer
-    if not layers:
-        return
-
-    ordered = [layers[name] for name in sorted(layers, key=extract_layer_index)]
-    bindings = get_mamba_ssu_backend().create_replayssm_seeds(
-        len(ordered), ordered[0].kv_cache[1].device, previous
-    )
-    if bindings is not None:
-        for layer, binding in zip(ordered, bindings, strict=True):
-            layer._replayssm_seeds = binding
 
 
 @cache

@@ -77,6 +77,14 @@ class MambaBase(AttentionLayerBase):
             self._replayssm_ring_start, self._replayssm_prev_num_accepted
         )
 
+    @classmethod
+    def bind_replayssm_layers(cls, layers: Sequence[tuple[Self, bool]]) -> None:
+        """Bind resources across cache groups for this layer type.
+
+        Each pair is (layer, active). Active layers are in execution order.
+        Inactive layers are included to release or reuse previous bindings.
+        """
+
     # Layers that support ReplaySSM trackers implement the two hooks below;
     # the runner's tracker code stays independent of the layer type.
     def make_replayssm_materializer(

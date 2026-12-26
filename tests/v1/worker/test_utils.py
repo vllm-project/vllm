@@ -1657,6 +1657,36 @@ def test_bind_and_copy_replayssm_cache_by_group(monkeypatch, layout):
         assert not mixer.kv_cache
 
 
+def test_replayssm_binds_layers_by_type_across_cache_groups():
+    class Mixer(_TestReplaySSMMixer):
+        slot: int | None = None
+
+        @classmethod
+        def bind_replayssm_layers(cls, layers):
+            for i, (layer, active) in enumerate(layers):
+                layer.slot = i if active else None
+
+    class OtherMixer(Mixer):
+        pass
+
+    first, other, last = Mixer(), OtherMixer(), Mixer()
+    ctx = {"layers.10": last, "layers.3": other, "layers.2": first}
+    spec = MambaSpec(
+        block_size=16, shapes=first.get_state_shape(), dtypes=first.get_state_dtype()
+    )
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group([name], spec) for name in ctx],
+    )
+    assign_replayssm_decode_planners(config, ctx)
+    assert (first.slot, other.slot, last.slot) == (0, 0, 1)
+
+    config.kv_cache_groups = []
+    assign_replayssm_decode_planners(config, ctx)
+    assert first.slot is other.slot is last.slot is None
+
+
 def test_triton_replayssm_plans_in_first_layer_of_each_group():
     mixers = [_TestReplaySSMMixer(MambaBackendEnum.TRITON) for _ in range(3)]
     names = [f"layers.{i}.mixer" for i in range(3)]
