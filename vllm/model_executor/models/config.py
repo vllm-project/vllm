@@ -995,6 +995,19 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
                 vllm_config
             )
         _set_deepseek_indexer_logits_dtype(vllm_config)
+        # V4.1 on SM80 writes only the MXFP4 index cache; record it in the
+        # configuration, which the KV identity digests.
+        if (
+            attention_config.indexer_kv_dtype == "auto"
+            and vllm_config.model_config.hf_config.model_type == "deepseek_v41"
+            and current_platform.is_cuda()
+        ):
+            from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
+                is_ampere,
+            )
+
+            if is_ampere():
+                attention_config.indexer_kv_dtype = "mxfp4"
 
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1359,6 +1372,19 @@ class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
 
         assert model_config.pooler_config is not None
         model_config.pooler_config.seq_pooling_type = pooling_type
+
+
+class Llama4ForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # The NoPE layers tune the attention temperature as the generation config
+        # says, by default only past 32K.
+        model_config = vllm_config.model_config
+        gen_config = model_config.try_get_generation_config()
+        gen_config.update(model_config.override_generation_config)
+        model_config.hf_text_config.attn_temperature_tuning = gen_config.get(
+            "attn_temperature_tuning", model_config.max_model_len > 32768
+        )
 
 
 class LlamaNemotronVLConfig(VerifyAndUpdateConfig):
@@ -2362,6 +2388,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "KimiK3MTPModel": KimiK3ForConditionalGenerationConfig,
     "KimiK31ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
     "Lfm3VlForConditionalGeneration": Lfm3VlForConditionalGenerationConfig,
+    "Llama4ForCausalLM": Llama4ForCausalLMConfig,
+    "Llama4ForConditionalGeneration": Llama4ForCausalLMConfig,
     "LlamaBidirectionalForSequenceClassification": LlamaBidirectionalConfig,
     "LlamaBidirectionalModel": LlamaBidirectionalConfig,
     "LlamaNemotronVLForSequenceClassification": LlamaNemotronVLConfig,

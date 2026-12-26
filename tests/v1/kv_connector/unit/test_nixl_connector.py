@@ -5007,6 +5007,19 @@ def test_transfer_mode_changes_compatibility_hash():
 
 
 @pytest.mark.skip_global_cleanup
+def test_kv_identity_in_compatibility_hash():
+    """Engines whose KV identities differ fail the handshake."""
+
+    def compat_hash(kv_identity: str) -> str:
+        config = create_vllm_config()
+        config.cache_config.kv_identity = kv_identity
+        return compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    assert compat_hash("a") != compat_hash("b")
+    assert compat_hash("a") == compat_hash("a")
+
+
+@pytest.mark.skip_global_cleanup
 def test_kv_cache_dtype_recipe_changes_compatibility_hash():
     # `nvfp4_swa_fp8` and `nvfp4` share `cache_dtype="nvfp4"` but store
     # sliding-window layers in different dtypes.

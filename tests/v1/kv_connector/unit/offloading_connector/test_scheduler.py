@@ -2893,6 +2893,7 @@ def test_plan_readable_after_a_failed_store_reports_only_stored_chunks(tmp_path)
             rank=0,
             dtype="float16",
             kv_cache_layout="LBNHC",
+            kv_identity="test",
         )
     )
     scheduler, request, _, keys = _make_connector_over(manager)

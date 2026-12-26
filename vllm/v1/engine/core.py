@@ -123,6 +123,7 @@ from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
+from vllm.v1.kv_identity import compute_kv_identity, kv_config_digest
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -173,6 +174,7 @@ class EngineCore:
         # Opaque weight version supplied by the caller.
         self._weight_version = "default"
 
+        self._kv_config_digest = kv_config_digest(vllm_config)
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
         self._pooler_config_logged = False
@@ -296,6 +298,15 @@ class EngineCore:
         # environment variable overrides after this point)
         enable_envs_cache()
 
+    def _set_kv_identity(self, vllm_config: VllmConfig) -> None:
+        identity = compute_kv_identity(vllm_config, self._kv_config_digest)
+        vllm_config.cache_config.kv_identity = identity.digest
+        vllm_config.cache_config.kv_identity_components = identity.components
+        self.collective_rpc(
+            "set_kv_identity", args=(identity.digest, identity.components)
+        )
+        logger.info("KV identity: %s %s", identity.digest, identity.components)
+
     @instrument(span_name="Prepare model")
     def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
         start = time.time()
@@ -400,6 +411,8 @@ class EngineCore:
             config.hash_block_size = hash_block_size
             config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
 
+        # Before the KV connectors start, which check it.
+        self._set_kv_identity(vllm_config)
         self.model_executor.initialize_from_config(worker_configs)
         compilation_times = []
         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
@@ -2297,6 +2310,8 @@ class EngineCoreProc(EngineCore):
             ),
             prefix_hash_config=self.prefix_hash_config,
             cache_config_info=self.vllm_config.cache_config.metrics_info(),
+            kv_identity=self.vllm_config.cache_config.kv_identity,
+            kv_identity_components=self.vllm_config.cache_config.kv_identity_components,
             config_hash=self._config_hash(),
             enable_expert_parallel=parallel_config.enable_expert_parallel,
             supports_prompt_logprobs=(
