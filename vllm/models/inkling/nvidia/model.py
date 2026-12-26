@@ -24,6 +24,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
     MultiModalEmbeddings,
     SupportsLoRA,
     SupportsMultiModal,
@@ -367,7 +368,7 @@ class InklingModel(nn.Module):
         return self.norm(hidden_states)
 
 
-class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
+class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts):
     """Shared text-backbone causal-LM scaffolding for both entry classes."""
 
     hf_to_vllm_mapper = WeightsMapper(
@@ -449,6 +450,77 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.model.make_empty_intermediate_tensors
         )
+
+        model = self.model
+        mlps = [
+            layer.mlp
+            for layer in model.layers[model.start_layer : model.end_layer]
+            if isinstance(layer.mlp, InklingMoE)
+        ]
+        self._init_moe(vllm_config, mlps)
+
+    def _init_moe(self, vllm_config: VllmConfig, mlps: list[InklingMoE]) -> None:
+        parallel = vllm_config.parallel_config
+        self.moe_layers = [
+            mlp.experts
+            for mlp in mlps
+            if not parallel.enable_eplb or mlp.experts.eplb_state is not None
+        ]
+        if parallel.enable_elastic_ep and len(self.moe_layers) != len(mlps):
+            raise ValueError(
+                "Inkling Elastic EP requires every routed MoE layer in EPLB"
+            )
+        # Weight transfer engines can start direct reload before model.load_weights.
+        if parallel.enable_eplb and vllm_config.weight_transfer_config is not None:
+            raise ValueError("Inkling EPLB does not support weight transfer")
+
+        self.expert_weights = []
+        self.num_moe_layers = len(self.moe_layers)
+        self.num_expert_groups = 1
+        self.num_logical_experts = self.config.n_routed_experts
+        self.num_routed_experts = self.num_logical_experts
+        self.num_shared_experts = self.config.n_shared_experts
+        manager = mlps[0].experts.routed_experts.expert_map_manager if mlps else None
+        self.num_physical_experts = manager.global_num_experts if manager else 0
+        self.num_local_physical_experts = manager.local_num_experts if manager else 0
+        self.num_redundant_experts = (
+            self.num_physical_experts - self.num_logical_experts
+            if parallel.enable_eplb and self.moe_layers
+            else 0
+        )
+
+    def set_eplb_state(
+        self,
+        expert_load_view: torch.Tensor,
+        logical_to_physical_map: torch.Tensor,
+        logical_replica_count: torch.Tensor,
+    ) -> None:
+        # All layers reuse the first layer's transfer buffer. Check the runtime
+        # weights and scales before registration reinterprets byte dtypes.
+        layout = None
+        for layer in self.moe_layers:
+            tensors = [(w.shape, w.dtype) for w in layer.get_expert_weights()]
+            current = (type(layer.routed_experts.quant_method), tensors)
+            if not tensors or (layout is not None and current != layout):
+                raise ValueError(
+                    f"Incompatible Inkling EPLB layout at {layer.layer_name}: "
+                    f"expected {layout}, got {current}"
+                )
+            layout = current
+        super().set_eplb_state(
+            expert_load_view, logical_to_physical_map, logical_replica_count
+        )
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
+        for layer in self.moe_layers:
+            layer.update_expert_map()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -649,6 +721,8 @@ def _load_inkling_weights(
     moe_modules = {
         name: mod for name, mod in module.named_modules() if isinstance(mod, InklingMoE)
     }
+    for moe in moe_modules.values():
+        moe.validate_weight_reload()
     loaded: set[str] = set()
     tp_size = get_tensor_model_parallel_world_size()
     tp_rank = get_tensor_model_parallel_rank()
