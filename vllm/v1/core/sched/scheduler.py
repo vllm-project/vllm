@@ -8,6 +8,7 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
+from vllm import envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.config.speculative import build_dynamic_sd_schedule_lookup
@@ -390,7 +391,13 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
-        self.kv_cache_manager = KVCacheManager(
+        if envs.VLLM_USE_RUST_KV_CACHE_MANAGER is False:
+            kv_cache_manager_factory = KVCacheManager
+        else:
+            from vllm.v1.core.rust_kv_cache_manager import create_kv_cache_manager
+
+            kv_cache_manager_factory = create_kv_cache_manager
+        self.kv_cache_manager = kv_cache_manager_factory(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.v1.core.test_prefix_caching import make_kv_cache_manager
+from tests.v1.core.kv_cache_test_utils import make_python_manager
 from tests.v1.core.utils import create_requests, new_kv_cache_group
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
@@ -453,7 +453,7 @@ def test_reserved_block_count_matches_real_kv_cache_manager():
 
     kv_cache_config = _hybrid_kv_cache_config(num_blocks=256)
     groups = kv_cache_config.kv_cache_groups
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config,
         max_model_len=MAX_MODEL_LEN,
         hash_block_size=BLOCK_SIZE,
@@ -513,7 +513,7 @@ def test_reserved_block_count_scales_dcp_sharded_blocks():
         num_blocks=256, kv_cache_tensors=[], kv_cache_groups=[_attention_group()]
     )
     (group,) = kv_cache_config.kv_cache_groups
-    manager = make_kv_cache_manager(
+    manager = make_python_manager(
         kv_cache_config,
         max_model_len=MAX_MODEL_LEN,
         hash_block_size=BLOCK_SIZE,

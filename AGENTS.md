@@ -56,6 +56,7 @@ Use `uv` and `.venv/bin/python`; never system `python3` or bare `pip`. For perfo
 Read the relevant guide before changing code in its area. If it conflicts with the requested change, stop and explain why.
 
 - **Tests (`tests/`)**: [`tests/AGENTS.md`](tests/AGENTS.md)
+- **KV cache management**: For allocation, prefix caching, eviction, block lifecycle, or per-policy changes in either backend, use the [`rust-kv-cache-manager`](.agents/skills/rust-kv-cache-manager/SKILL.md) skill.
 - **Rust frontend (`rust/`)**: [`rust/AGENTS.md`](rust/AGENTS.md); Rust benchmark client: [`rust/src/bench/AGENTS.md`](rust/src/bench/AGENTS.md)
 - **C++/CUDA kernels (`csrc/`)**: [`csrc/AGENTS.md`](csrc/AGENTS.md)
 - **CUDA architecture selection** — Before changing architecture selection, kernel targets or `-gencode`
