@@ -931,7 +931,7 @@ def test_hisparse_tail_restore_preserves_imported_rows(
 def test_hisparse_dma_round_trip(
     request, monkeypatch, hisparse_dma_pool, hisparse_dma_step, remap
 ):
-    """Verify both sides of a page transfer even on systems with identical pointers."""
+    """Check row mirrors and page transfers even on systems with identical pointers."""
     host, pinned = hisparse_dma_pool
     host.fill_(-1)
     mapped = host
@@ -954,6 +954,19 @@ def test_hisparse_dma_round_trip(
         expected_device = torch.arange(128, dtype=host.dtype).view(2, 4, 4, 4)
         for cache, data in zip(worker.device_caches, expected_device):
             cache.copy_(data)
+
+        # Mirror only the middle two rows of host page 1, leaving both edges intact.
+        mirror = HiSparseRowMirror((1, 9), destination_start=5, num_rows=2)
+        worker._set_row_mirrors((mirror,))
+        worker._enqueue_row_dma(range(2))
+        worker.host_write_event.synchronize()
+        expected_host = torch.full_like(host, -1)
+        expected_host[0, 5:7] = expected_device[0, 0, 1:3]
+        expected_host[1, 5:7] = expected_device[1, 2, 1:3]
+        assert torch.equal(mapped, expected_host)
+        if remap:
+            assert torch.all(host == -1)
+
         write = HiSparsePageTransfer(7, 2, (1, 3))
         restore = HiSparsePageTransfer(8, 2, (2, 0), is_restore=True)
         # The next step submits the preceding write before restoring the page.
@@ -963,7 +976,6 @@ def test_hisparse_dma_round_trip(
         actual = torch.stack(worker.device_caches).cpu()
         assert worker.take_transfer_updates() == ([7, 8], [7, 8])
 
-    expected_host = torch.full_like(host, -1)
     for i, (src, dst) in enumerate(
         zip(write.device_block_ids, restore.device_block_ids)
     ):
