@@ -762,6 +762,12 @@ class SingleTypeKVCacheManager(ABC):
         """Cache blocks retained until the request stops computing."""
         return None
 
+    def has_evicted_prefix_blocks(self, request_id: str, num_tokens: int) -> bool:
+        """Whether any block in `[0, num_tokens)` was evicted to `null_block`
+        and would become visible again if `num_prompt_tokens` grows to cover
+        `num_tokens` (e.g., R-SWA gap blocks on a resumable session)."""
+        return False
+
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache blocks that are only retained once the request is freed."""
         return None
@@ -1095,6 +1101,13 @@ class RSWAManager(FullAttentionManager):
         )
         last_gap_block = window_start // bs  # exclusive upper bound
         self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
+
+    def has_evicted_prefix_blocks(self, request_id: str, num_tokens: int) -> bool:
+        blocks = self.req_to_blocks.get(request_id)
+        if not blocks:
+            return False
+        num_blocks = min(cdiv(num_tokens, self.block_size), len(blocks))
+        return any(block.is_null for block in blocks[:num_blocks])
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):

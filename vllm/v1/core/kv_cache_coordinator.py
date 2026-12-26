@@ -466,6 +466,14 @@ class KVCacheCoordinator(ABC):
                 request_id, processed_computed_tokens, num_prompt_tokens
             )
 
+    def has_evicted_prefix_blocks(self, request_id: str, num_tokens: int) -> bool:
+        """Whether any group evicted blocks in `[0, num_tokens)` to `null_block`
+        that would become visible again if `num_prompt_tokens` grows."""
+        return any(
+            manager.has_evicted_prefix_blocks(request_id, num_tokens)
+            for manager in self.single_type_managers
+        )
+
     def get_blocks(self, request_id: str) -> tuple[list[KVCacheBlock], ...]:
         """Get the blocks for the request."""
         return tuple(
