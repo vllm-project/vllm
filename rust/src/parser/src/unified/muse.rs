@@ -700,8 +700,21 @@ fn atem_attr_value(input: &mut MuseInput<'_>) -> ModalResult<String> {
         delimited(literal("'"), take_till(0.., '\''), literal("'")),
         take_while(1.., is_recipient_char),
     ))
-    .map(str::to_string)
+    .map(unescape_attr_value)
     .parse_next(input)
+}
+
+/// Undo the template's esc_attr once. Decode ampersands last so &amp;lt; stays &lt;.
+fn unescape_attr_value(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_owned();
+    }
+    value
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 /// Decode one ATEM parameter value: JSON when it parses, raw string otherwise.
@@ -1105,6 +1118,24 @@ mod tests {
                     batch.merged_events()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn muse_unescapes_attributes_once_before_schema_lookup() {
+        let mut tool = shell_tool();
+        tool.parameters = json!({"properties": {"a&<": {"type": "string"}}});
+        let text = format!(
+            " to=shell{MESSAGE}{}{EOT}",
+            atem(&[("shell", &[("a&amp;&lt;", "  true "), ("&amp;lt;", "1")])])
+        );
+        let mut parser = MuseUnifiedParser::new(&[tool], Arc::new(tokenizer())).unwrap();
+        for (left, right) in two_way_splits(&text) {
+            let output = collect_stream(&mut parser, &[&left, &right]);
+            assert_eq!(
+                output.calls()[0].arguments,
+                r#"{"a&<": "  true ", "&lt;": 1}"#
+            );
         }
     }
 
