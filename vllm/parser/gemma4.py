@@ -585,7 +585,42 @@ class Gemma4Parser(ParserEngine):
         events: list[SemanticEvent],
         finished: bool = False,
     ) -> DeltaMessage | None:
+        # A reopened thought channel carries its own `thought\n` prefix.
+        head: str | None = None
+        if self._prefix_stripped or self._reasoning_text:
+            starts = [
+                i
+                for i, event in enumerate(events)
+                if event.type is EventType.REASONING_START
+            ]
+            if starts:
+                head = "".join(
+                    event.value
+                    for event in events[: starts[-1]]
+                    if event.type is EventType.REASONING_CHUNK
+                )
+                self._prefix_stripped = False
+                self._reasoning_text = ""
+
         delta = super()._events_to_delta(events, finished=finished)
+        if delta is None or delta.reasoning is None or not head:
+            return self._strip_thought_prefix(delta, finished)
+
+        tail = delta.reasoning[len(head) :]
+        if not tail:
+            return delta
+        delta.reasoning = tail
+        stripped = self._strip_thought_prefix(delta, finished)
+        if stripped is None:
+            return DeltaMessage(reasoning=head)
+        stripped.reasoning = head + (stripped.reasoning or "")
+        return stripped
+
+    def _strip_thought_prefix(
+        self,
+        delta: DeltaMessage | None,
+        finished: bool,
+    ) -> DeltaMessage | None:
         if delta is None or delta.reasoning is None:
             return delta
 
