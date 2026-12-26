@@ -113,6 +113,7 @@ from vllm.transformers_utils.processor import _merge_mm_kwargs
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.transformers_utils.utils import convert_model_repo_to_path
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 logger = init_logger(__name__)
 
@@ -1242,7 +1243,9 @@ class LlavaOnevision2VisionTower(nn.Module):
         x = self.layernorm_pre(x)
 
         rotary_pos_emb = self.rotary_pos_emb.forward_from_positions(
-            patch_positions.to(self.device)
+            async_tensor_h2d(patch_positions, self.device)
+            if patch_positions.is_cpu and self.device.type == "cuda"
+            else patch_positions.to(self.device)
         )
 
         # Build window cu_seqlens, then derive backend-specific attention
@@ -2019,6 +2022,7 @@ class LlavaOnevision2ForConditionalGeneration(
 
     supports_mm_device_do_normalize = True
 
+    language_model_architectures = ["Qwen3ForCausalLM"]
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.": "language_model.model.",
@@ -2059,16 +2063,13 @@ class LlavaOnevision2ForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "visual"),
             )
 
-        # OV2 LLM is plain Qwen3 -- 1-D positions, no M-RoPE. The wrapper
-        # LlavaOnevision2Config keeps text/vision configs nested (unlike OV1.5
-        # which promoted text fields), so explicitly hand text_config to the
-        # Qwen3 init path or qwen3.py will hit AttributeError on vocab_size.
-        self.language_model = init_vllm_registered_model(
-            vllm_config=vllm_config,
-            hf_config=config.text_config,
-            prefix=maybe_prefix(prefix, "language_model"),
-            architectures=["Qwen3ForCausalLM"],
-        )
+        with self._mark_language_model(vllm_config):
+            self.language_model = init_vllm_registered_model(
+                vllm_config=vllm_config,
+                hf_config=config.text_config,
+                prefix=maybe_prefix(prefix, "language_model"),
+                architectures=self.language_model_architectures,
+            )
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
