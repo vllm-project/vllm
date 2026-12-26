@@ -1937,10 +1937,15 @@ async def test_responses_streaming_metrics_only_on_completed_event():
     )
 
 
-async def _stream_truncated_by_length(serving: OpenAIServingResponses):
-    request = ResponsesRequest(input="hi", tools=[], stream=True, store=False)
+async def _stream_partial_output(
+    serving: OpenAIServingResponses,
+    finish_reason: str | None = "length",
+    request: ResponsesRequest | None = None,
+):
+    if request is None:
+        request = ResponsesRequest(input="hi", tools=[], stream=True, store=False)
     context = _make_simple_context_with_output(
-        "cut mid sen", [10, 20], finish_reason="length"
+        "cut mid sen", [10, 20], finish_reason=finish_reason
     )
 
     async def one_context():
@@ -1965,7 +1970,7 @@ async def test_responses_stream_truncated_by_length_reports_incomplete():
     """A max_output_tokens cut must end the stream with `response.incomplete`
     and mark the cut item `incomplete` in both `output_item.done` and the
     final response (#57998)."""
-    events = await _stream_truncated_by_length(_make_serving_instance())
+    events = await _stream_partial_output(_make_serving_instance())
 
     item_done = [e for e in events if e.type == "response.output_item.done"]
     assert [e.item.status for e in item_done] == ["incomplete"]
@@ -1978,11 +1983,49 @@ async def test_responses_stream_truncated_by_length_reports_incomplete():
 
 
 @pytest.mark.asyncio
+async def test_aborted_compaction_discards_partial_summary():
+    request = ResponsesRequest.model_validate(
+        {"input": [{"role": "user", "content": "Hi"}, {"type": "compaction_trigger"}]}
+    )
+    context = _make_simple_context_with_output(
+        "cut mid sen", [10, 20], finish_reason="abort"
+    )
+    response = await _run_full_generator(
+        _make_serving_instance(), request, context, _Qwen3FakeTokenizer()
+    )
+    assert isinstance(response, ResponsesResponse)
+    assert response.status == "cancelled"
+    assert response.output == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["abort", "repetition", None])
+async def test_compaction_stream_requires_stop(finish_reason):
+    request = ResponsesRequest.model_validate(
+        {
+            "input": [
+                {"role": "user", "content": "Hi"},
+                {"type": "compaction_trigger"},
+            ],
+            "stream": True,
+        }
+    )
+    events = await _stream_partial_output(
+        _make_serving_instance(), finish_reason, request
+    )
+    assert [event.type for event in events] == [
+        "response.created",
+        "response.in_progress",
+        "error",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_background_stream_replay_stops_on_response_incomplete():
     """Replaying a stored background stream must end at `response.incomplete`
     as it does at `response.completed`, instead of waiting for more events."""
     serving = _make_serving_instance()
-    events = await _stream_truncated_by_length(serving)
+    events = await _stream_partial_output(serving)
     assert isinstance(events[-1], ResponseIncompleteEvent)
     serving.event_store["resp_bg"] = (deque(events), asyncio.Event())
 
