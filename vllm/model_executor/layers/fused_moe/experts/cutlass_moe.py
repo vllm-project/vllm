@@ -6,6 +6,8 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
+from vllm import envs
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -51,6 +53,8 @@ from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 
+logger = init_logger(__name__)
+
 
 def run_cutlass_moe_fp8(
     output: torch.Tensor,
@@ -80,6 +84,7 @@ def run_cutlass_moe_fp8(
     permute_scratch: MoEPermuteScratch | None,
     *,
     activation_config: ApplyMoEActivationConfig | None = None,
+    packed_w2: torch.Tensor | None = None,
 ):
     a1q = hidden_states
 
@@ -166,6 +171,7 @@ def run_cutlass_moe_fp8(
         )
         mm2_out = _resize_cache(workspace2, (M * topk, K))
 
+    use_pairs = False
     if use_batched_format:
         assert expert_num_tokens is not None
 
@@ -192,9 +198,6 @@ def run_cutlass_moe_fp8(
         # during offset calculations
         expert_offsets = expert_offsets.to(torch.int64)
     else:
-        problem_sizes1 = torch.empty((local_E, 3), dtype=torch.int32, device=device)
-        problem_sizes2 = torch.empty((local_E, 3), dtype=torch.int32, device=device)
-
         num_expert = global_num_experts if expert_map is None else expert_map.size(0)
         # permuted a1q reuses workspace2
         a1q, a1q_scale, expert_first_token_offset, inv_perm, _ = moe_permute(
@@ -207,11 +210,42 @@ def run_cutlass_moe_fp8(
             permuted_hidden_states=a1q_perm,
             scratch=permute_scratch,
         )
-        # swap_ab is a CUTLASS grouped-GEMM optimization (M <= 64 reduces padding).
-        swap_ab = a1q.size(0) <= 64
-        ops.get_cutlass_moe_mm_problem_sizes_from_expert_offsets(
-            expert_first_token_offset, problem_sizes1, problem_sizes2, N, K, swap_ab
-        )
+        if (
+            packed_w2 is not None
+            and expert_map is None
+            and per_act_token
+            and per_out_ch
+            and a2_scale is None
+            and topk == 8
+        ):
+            from . import sm90_fp8
+
+            # Dynamic MM2 scales have the same FP32 per-row layout as MM1.
+            use_pairs = sm90_fp8.supports(
+                mm1_out,
+                a1q,
+                w1,
+                a1q_scale,
+                w1_scale,
+                expert_first_token_offset,
+                down=False,
+            ) and sm90_fp8.supports(
+                mm2_out,
+                quant_out,
+                packed_w2,
+                a1q_scale,
+                w2_scale,
+                expert_first_token_offset,
+                down=True,
+            )
+        if not use_pairs:
+            problem_sizes1 = torch.empty((local_E, 3), dtype=torch.int32, device=device)
+            problem_sizes2 = torch.empty_like(problem_sizes1)
+            # Swapping A/B reduces padding for small groups.
+            swap_ab = a1q.size(0) <= 64
+            ops.get_cutlass_moe_mm_problem_sizes_from_expert_offsets(
+                expert_first_token_offset, problem_sizes1, problem_sizes2, N, K, swap_ab
+            )
         expert_offsets = expert_first_token_offset[:-1]
 
     if not per_act_token:
@@ -222,20 +256,31 @@ def run_cutlass_moe_fp8(
         # rows. The dynamic per-tensor scale of act_out reduces over every row.
         mm1_out.fill_(0)
 
-    ops.cutlass_moe_mm(
-        mm1_out,
-        a1q,
-        w1,
-        a1q_scale,
-        w1_scale,
-        expert_offsets,
-        problem_sizes1,
-        ab_strides1,
-        ab_strides1,
-        c_strides1,
-        per_act_token,
-        per_out_ch,
-    )
+    if use_pairs:
+        sm90_fp8.run(
+            mm1_out,
+            a1q,
+            w1,
+            a1q_scale,
+            w1_scale,
+            expert_first_token_offset,
+            down=False,
+        )
+    else:
+        ops.cutlass_moe_mm(
+            mm1_out,
+            a1q,
+            w1,
+            a1q_scale,
+            w1_scale,
+            expert_offsets,
+            problem_sizes1,
+            ab_strides1,
+            ab_strides1,
+            c_strides1,
+            per_act_token,
+            per_out_ch,
+        )
 
     apply_moe_activation(
         activation,
@@ -248,20 +293,33 @@ def run_cutlass_moe_fp8(
         act_out, a2_scale, use_per_token_if_dynamic=per_act_token, output=quant_out
     )
 
-    ops.cutlass_moe_mm(
-        mm2_out,
-        a2q,
-        w2,
-        a2q_scale,
-        w2_scale,
-        expert_offsets,
-        problem_sizes2,
-        ab_strides2,
-        ab_strides2,
-        c_strides2,
-        per_act_token,
-        per_out_ch,
-    )
+    if use_pairs:
+        sm90_fp8.run(
+            mm2_out,
+            a2q,
+            packed_w2,
+            a2q_scale,
+            w2_scale,
+            expert_first_token_offset,
+            down=True,
+        )
+        if torch.cuda.is_current_stream_capturing():
+            logger.info_once("Capturing SM90 FP8 paired expert GEMMs")
+    else:
+        ops.cutlass_moe_mm(
+            mm2_out,
+            a2q,
+            w2,
+            a2q_scale,
+            w2_scale,
+            expert_offsets,
+            problem_sizes2,
+            ab_strides2,
+            ab_strides2,
+            c_strides2,
+            per_act_token,
+            per_out_ch,
+        )
 
     if use_batched_format:
         output.copy_(mm2_out.reshape(local_E, padded_M, K), non_blocking=True)
@@ -278,6 +336,7 @@ def run_cutlass_moe_fp8(
 
 
 class CutlassExpertsFp8Base(mk.FusedMoEExpertsModular):
+    packed_w2: torch.Tensor | None = None
     kept_constants: tuple[str, ...] = (
         "ab_strides1",
         "ab_strides2",
@@ -406,11 +465,32 @@ class CutlassExpertsFp8Base(mk.FusedMoEExpertsModular):
             topk_weights,
             self._get_permute_scratch(),
             activation_config=self.activation_config,
+            packed_w2=self.packed_w2,
         )
 
 
 class CutlassExpertsFp8(CutlassExpertsFp8Base):
     """CUTLASS FP8 fused MoE expert implementation."""
+
+    kept_constants = (*CutlassExpertsFp8Base.kept_constants, "packed_w2")
+
+    def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
+        cfg = self.moe_config
+        if (
+            envs.VLLM_SM90_FP8_EXPERT_PAIRS
+            and cfg.tp_size == cfg.ep_size == 1
+            and not cfg.moe_parallel_config.enable_eplb
+            and not cfg.is_lora_enabled
+            and cfg.experts_per_token == 8
+            and self.per_act_token_quant
+            and self.per_out_ch_quant
+            and self.out_dtype == torch.bfloat16
+            and layer.w13_weight.shape == (128, 1408, 2816)
+        ):
+            from . import sm90_fp8
+
+            self.packed_w2 = sm90_fp8.prepare(layer.w2_weight)
+        super().keep_constants(layer, prefix)
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
