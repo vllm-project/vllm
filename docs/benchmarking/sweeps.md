@@ -100,7 +100,9 @@ to be reaped. Workers that detach into a separate process group are outside this
 cleanup scope.
 
 !!! important
-    If both `--serve-params` and `--bench-params` are passed, the script will iterate over the Cartesian product between them.
+    By default, the script iterates over the Cartesian product of `--serve-params` and `--bench-params`.
+    Use `--link-vars max_num_seqs=max_concurrency` to run only pairs where both parameters are present and equal.
+    Linked names treat hyphens and underscores as equivalent before the first dot, so `max-num-seqs` also matches `max_num_seqs`.
     You can use `--dry-run` to preview the commands to be run.
 
     We only start the server once for each `--serve-params`, and keep it running for multiple `--bench-params`.
