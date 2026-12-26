@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -46,7 +47,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler impor
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -93,6 +94,9 @@ def _make_bare_scheduler(
     scheduler._store_group_ids = (0,)
     scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1}
     scheduler.load_specs = {}
+    scheduler._shared_load_wait = 0
+    scheduler._loads = {}
+    scheduler._load_keys = {}
     scheduler._unfinished_request_ids = {"req-0"}
     scheduler._unfinished_requests = {}
     scheduler._load_failed_req_ids = set()
@@ -2080,14 +2084,17 @@ def test_worker_metadata_aggregates_completions_across_ranks():
 
 
 @pytest.fixture
-def store_scheduler() -> MooncakeStoreScheduler:
+def store_scheduler(request: pytest.FixtureRequest) -> MooncakeStoreScheduler:
     config = VllmConfig(
         device_config=DeviceConfig("cpu"),
         cache_config=CacheConfig(block_size=16, prefix_match_unit=4),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MooncakeStoreConnector",
             kv_role="kv_both",
-            kv_connector_extra_config={"save_decode_cache": True},
+            kv_connector_extra_config={
+                "save_decode_cache": True,
+                "shared_load_wait_ms": getattr(request, "param", 0),
+            },
         ),
     )
     cache = _make_mamba_hybrid_kv_cache_config()
@@ -2129,6 +2136,133 @@ def _make_offload_policy_request(
         pooling_params=None,
         block_hasher=get_request_block_hasher(4, sha256),
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("store_scheduler", "outcome"),
+    [
+        (250, "cached"),
+        (250, "failed"),
+        (250, "aborted"),
+        (250, "other_salt"),
+        (250, "longer"),
+        (0, "disabled"),
+        (1e-9, "expired"),
+    ],
+    indirect=["store_scheduler"],
+)
+def test_inflight_store_load_retries_the_local_prefix(
+    store_scheduler: MooncakeStoreScheduler, outcome: str
+) -> None:
+    """Wait only for a matching load and never assume it populated the cache."""
+    scheduler = store_scheduler
+    cache = _make_mamba_hybrid_kv_cache_config()
+    cache.cache_hit_alignment_tokens = 4
+    cache.prefix_cache_retention_interval = 0
+    manager = KVCacheManager(
+        cache, max_model_len=64, scheduler_block_size=16, hash_block_size=4
+    )
+    scheduler.bind_kv_cache_manager(manager)
+    first = _make_offload_policy_request(None, num_tokens=48)
+    sibling = Request(
+        "sibling",
+        list(range(16)) + [42] * 32,
+        SamplingParams(max_tokens=1),
+        None,
+        cache_salt="other" if outcome == "other_salt" else None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    assert scheduler.get_num_new_matched_tokens(first, 0) == (16, True)
+    blocks = manager.allocate_slots(
+        first, 0, num_external_computed_tokens=16, delay_cache_blocks=True
+    )
+    assert blocks is not None
+    scheduler.update_state_after_alloc(first, manager.get_blocks(first.request_id), 16)
+    first.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    first.num_computed_tokens = 16
+    if outcome == "longer":
+        # The same first block must not stall an independent, deeper hit.
+        with patch.object(
+            scheduler.client, "lookup", return_value=MooncakeLookupResult(32)
+        ):
+            assert scheduler.get_num_new_matched_tokens(sibling, 0) == (32, True)
+        return
+    if outcome in ("other_salt", "expired", "disabled"):
+        assert scheduler.get_num_new_matched_tokens(sibling, 0) == (16, True)
+        return
+
+    assert scheduler.get_num_new_matched_tokens(sibling, 0) == (None, False)
+    if outcome == "aborted":
+        first.status = RequestStatus.FINISHED_ABORTED
+        output = SchedulerOutput.make_empty()
+        output.finished_req_ids = {first.request_id}
+        scheduler.build_connector_meta(output)
+    else:
+        scheduler.update_connector_output(
+            KVConnectorOutput(
+                finished_recving={first.request_id},
+                failed_recving={first.request_id} if outcome == "failed" else set(),
+            )
+        )
+        if outcome == "cached":
+            manager.cache_blocks(first, first.num_computed_tokens)
+
+    local = manager.get_num_cached_tokens(sibling)
+    assert local == (16 if outcome == "cached" else 0)
+    expected = (0, False) if local else (16, True)
+    assert scheduler.get_num_new_matched_tokens(sibling, local) == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("store_scheduler", [250], indirect=True)
+def test_partial_hash_local_hit_does_not_wait_for_peer_load(
+    store_scheduler: MooncakeStoreScheduler,
+) -> None:
+    """A ready sub-block local hit covers the peer endpoint; keep it."""
+    scheduler = store_scheduler
+    init_none_hash(sha256)
+    cache = replace(_make_mamba_hybrid_kv_cache_config(), num_blocks=64)
+    cache.cache_hit_alignment_tokens = 4
+    cache.prefix_cache_retention_interval = 0
+    manager = KVCacheManager(
+        cache, max_model_len=64, scheduler_block_size=16, hash_block_size=4
+    )
+    scheduler.bind_kv_cache_manager(manager)
+    first = Request(
+        "first",
+        list(range(48)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    sibling = Request(
+        "sibling",
+        list(range(44)) + [999, 998, 997, 996],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    with patch.object(
+        scheduler.client, "lookup", return_value=MooncakeLookupResult(44)
+    ):
+        assert scheduler.get_num_new_matched_tokens(first, 0) == (44, True)
+        blocks = manager.allocate_slots(
+            first, 0, num_external_computed_tokens=44, delay_cache_blocks=True
+        )
+        assert blocks is not None
+        scheduler.update_state_after_alloc(
+            first, manager.get_blocks(first.request_id), 44
+        )
+        first.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        first.num_computed_tokens = 44
+        assert len(scheduler._loads) == 1
+
+        # Core presents the block-aligned local hit (32) to the connector.
+        assert scheduler.get_num_new_matched_tokens(sibling, 32) == (None, False)
+        manager.cache_blocks(first, 44)
+        assert manager.get_num_cached_tokens(sibling) == 44
+        assert scheduler.get_num_new_matched_tokens(sibling, 32) == (12, True)
 
 
 @pytest.mark.cpu_test
