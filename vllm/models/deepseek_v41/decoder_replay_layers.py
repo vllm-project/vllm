@@ -13,7 +13,7 @@ break out to the replay batch, which may run in a graph of its own
 (decoder_replay_cudagraph.py).
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import torch
@@ -27,15 +27,27 @@ from vllm.forward_context import (
 )
 from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
 
+# A call yields a replay batch's parts in order: the rows [lo, hi) of the batch
+# that a part holds and the forward context it runs under.
+ReplayParts = Callable[[], Iterable[tuple[int, int, ForwardContext]]]
+
+
+def aligned(t: torch.Tensor) -> torch.Tensor:
+    """`t`, or a copy of it when it is a view off a 16-byte boundary: kernels are
+    warmed up for aligned pointers."""
+    return t.clone() if t.data_ptr() % 16 else t
+
 
 @dataclass(slots=True)
 class ReplayBatch:
-    """One forward's replay batch; `run_graph` is set when it runs in a graph."""
+    """One forward's replay batch; `run_graph` is set when it runs in a graph,
+    `parts` when it runs a part at a time."""
 
     rows: torch.Tensor
     forward_context: ForwardContext
     run_graph: Callable[..., tuple[torch.Tensor, ...]] | None = None
     num_padded: int | None = None
+    parts: ReplayParts | None = None
 
 
 class DecoderReplayLayers:
@@ -135,7 +147,10 @@ class DecoderReplayLayers:
                         else torch.cat((t, t.new_zeros((padding, *t.shape[1:]))))
                         for t in row_inputs
                     ]
-                row_outputs = self.run_layers(*row_inputs)
+                if replay_batch.parts is not None:
+                    row_outputs = self.run_parts(replay_batch.parts(), row_inputs)
+                else:
+                    row_outputs = self.run_layers(*row_inputs)
         # The trimmed rows' outputs stay zero; nothing reads them.
         num_tokens = hidden_states.shape[0]
         return tuple(
@@ -144,3 +159,28 @@ class DecoderReplayLayers:
             )
             for out in row_outputs
         )
+
+    def run_parts(
+        self,
+        parts: Iterable[tuple[int, int, ForwardContext]],
+        row_inputs: Iterable[torch.Tensor | None],
+    ) -> tuple[torch.Tensor, ...]:
+        """Run the layers on `row_inputs`, the replay batch's layer inputs, a
+        part at a time: each part runs through every layer before the next one,
+        which reads the window KV it wrote."""
+        row_inputs = list(row_inputs)
+        outputs: tuple[torch.Tensor, ...] | None = None
+        for lo, hi, forward_context in parts:
+            with override_forward_context(forward_context):
+                part_outputs = self.run_layers(
+                    *(None if t is None else aligned(t[lo:hi]) for t in row_inputs)
+                )
+            if outputs is None:
+                num_rows = next(t for t in row_inputs if t is not None).shape[0]
+                outputs = tuple(
+                    out.new_zeros((num_rows, *out.shape[1:])) for out in part_outputs
+                )
+            for buf, out in zip(outputs, part_outputs):
+                buf[lo:hi] = out
+        assert outputs is not None
+        return outputs

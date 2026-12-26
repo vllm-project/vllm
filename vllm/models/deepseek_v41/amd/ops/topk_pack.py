@@ -22,15 +22,26 @@ of up to MAX_ROWS rows use it. tests/kernels/models/amd/test_dsv41_gfx942_decode
 compares it with _compute_global_topk_ragged_indices_and_indptr_old.
 """
 
+from dataclasses import dataclass
+from typing import Any
+
 import torch
 
+from vllm.model_executor.warmup.jit_warmup import WarmupIntRange, kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    LaunchSpec,
+    TritonWarmupTensor,
+    VllmTritonJitKernel,
+)
 from vllm.models.deepseek_v41.amd.ops import enabled
 from vllm.triton_utils import tl, triton
 
 MAX_ROWS = 16
 
 
-@triton.jit(do_not_specialize=["num_tokens", "topk_stride", "block_table_stride"])
+@triton.jit(
+    do_not_specialize=["num_tokens", "topk_stride", "block_table_stride", "block_size"]
+)
 def _topk_pack_kernel(
     ragged_ptr,
     indptr_ptr,
@@ -86,6 +97,64 @@ def _topk_pack_kernel(
     )
 
 
+class TopkPackKernel(VllmTritonJitKernel["TopkPackKernel.CompileKey"]):
+    @dataclass(frozen=True, slots=True)
+    class CompileKey:
+        rows: int
+        topk: int
+
+    kernel = staticmethod(_topk_pack_kernel)
+
+    def dispatch(self, *, num_tokens: int, topk: int) -> CompileKey:
+        return self.CompileKey(rows=triton.next_power_of_2(num_tokens), topk=topk)
+
+    def get_warmup_keys(self, *, topk: int) -> list[CompileKey]:
+        """The row blocks of the batches of 1 to MAX_ROWS rows."""
+        return self._trace_dispatch(self.dispatch)(
+            num_tokens=WarmupIntRange(1, MAX_ROWS + 1), topk=topk
+        )
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        rows, topk = compile_key.rows, compile_key.topk
+        i32 = torch.int32
+        return dict(
+            ragged=TritonWarmupTensor(i32, shape=(rows * topk,)),
+            indptr=TritonWarmupTensor(i32, shape=(rows + 1,)),
+            lens=TritonWarmupTensor(i32, shape=(rows,)),
+            topk_ptr=TritonWarmupTensor(i32, shape=(rows, topk)),
+            is_valid=TritonWarmupTensor(torch.bool, shape=(rows,)),
+            token_to_req=TritonWarmupTensor(i32, shape=(rows,)),
+            block_table=TritonWarmupTensor(i32, shape=(1, 1)),
+            block_size=1,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        ragged,
+        indptr,
+        lens,
+        topk_ptr,  # the kernel's `topk` is the row width
+        is_valid,
+        token_to_req,
+        block_table,
+        block_size,
+    ) -> LaunchSpec:
+        num_tokens, topk = topk_ptr.shape
+        return (num_tokens,), dict(
+            topk_stride=topk_ptr.stride(0),
+            block_table_stride=block_table.stride(0),
+            num_tokens=num_tokens,
+            topk=topk,
+            ROWS=triton.next_power_of_2(num_tokens),
+            BLOCK=triton.next_power_of_2(topk),
+            num_warps=4,
+        )
+
+
+TOPK_PACK_KERNEL = TopkPackKernel()
+
+
 def launch(
     topk_indices,
     token_to_req_indices,
@@ -107,22 +176,15 @@ def launch(
     if poison:
         for t in (lens, indptr, ragged):
             t.fill_(-7)
-    _topk_pack_kernel[(num_tokens,)](
+    TOPK_PACK_KERNEL(
         ragged,
         indptr,
         lens,
         topk_indices,
-        topk_indices.stride(0),
         is_valid_token,
         token_to_req_indices,
         block_table,
-        block_table.stride(0),
         block_size,
-        num_tokens,
-        topk,
-        ROWS=triton.next_power_of_2(num_tokens),
-        BLOCK=triton.next_power_of_2(topk),
-        num_warps=4,
     )
     return ragged, indptr, lens
 

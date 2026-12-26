@@ -1900,6 +1900,63 @@ def test_mhc_post_collapse_rms_norm_warmup_covers_runtime(num_tokens):
     assert len(kernel_cache) == 1
 
 
+@pytest.mark.skipif(
+    not (current_platform.is_rocm() and HAS_AITER_MHC),
+    reason="AITER mHC required",
+)
+def test_mhc_pre_mix_warmup_covers_runtime(default_vllm_config):
+    """Warmup compiles every variant of the pre-mix kernel a delayed pre launches.
+
+    AITER picks the split-k count from the token count, and Triton specializes
+    on the token count's value class, so one token count runs for each pair of
+    them this GPU reaches, without a post and with one where the op folds it in.
+    """
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.kernels.mhc.triton import _mhc_pre_mix_kernel
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+        triton_scalar_specialization_rep,
+    )
+    from vllm.model_executor.warmup.rocm_mhc_pre_mix_warmup import MHC_PRE_MIX_KERNEL
+
+    hc_mult, hidden_size, max_num_tokens = 4, 5120, 8192
+    kernel_cache = _mhc_pre_mix_kernel.device_caches[
+        torch.accelerator.current_device_index()
+    ][0]
+    kernel_cache.clear()
+    MHC_PRE_MIX_KERNEL.warmup(
+        hc_mult=hc_mult, hidden_size=hidden_size, max_num_tokens=max_num_tokens
+    )
+    num_warmed = len(kernel_cache)
+    assert num_warmed
+    op = MHCPreDelayedOp()
+    seams: dict[tuple[int, int, bool], int] = {}
+    for num_tokens in range(1, max_num_tokens + 1):
+        for fuse_post in (False, True):
+            if fuse_post and (
+                rocm_aiter_ops.mhc_fused_post_pre_delayed_prefers_unfused(num_tokens)
+            ):
+                continue
+            splitk = rocm_aiter_ops.mhc_pre_delayed_config(
+                num_tokens, hc_mult, hidden_size, fuse_post
+            )[0]
+            value_class = triton_scalar_specialization_rep(num_tokens)
+            seams.setdefault((splitk, value_class, fuse_post), num_tokens)
+    for (_, _, fuse_post), num_tokens in seams.items():
+        residual, fn, hc_scale, hc_base, _ = _rocm_mhc_inputs(
+            num_tokens=num_tokens, hidden_size=hidden_size, hc_mult=hc_mult
+        )
+        post: dict[str, torch.Tensor] = {}
+        if fuse_post:
+            post = dict(
+                sublayer_out=torch.randn_like(residual[:, 0]),
+                post_layer_mix=torch.rand(num_tokens, hc_mult, 1, device=DEVICE),
+                comb_res_mix=torch.rand(num_tokens, hc_mult, hc_mult, device=DEVICE),
+            )
+        mix_args = (fn, hc_scale, hc_base, 1e-6, 1e-6, 1e-6, 1.0, 20)
+        op.forward_hip(residual, *mix_args, **post)
+    assert len(kernel_cache) == num_warmed
+
+
 @requires_rocm_mhc_overlap
 @pytest.mark.parametrize("num_tokens", [1, 2, 7, 16, 64, 128])
 @pytest.mark.parametrize("seam", ["post", "no_post"])
