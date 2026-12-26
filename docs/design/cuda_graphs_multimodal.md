@@ -20,6 +20,7 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `Ernie4_5_VLMoeForConditionalGeneration` | `ERNIE-4.5-VL` | ✅︎ | ❌︎ | ❌︎ |
 | `Gemma3ForConditionalGeneration` | `Gemma3` | ✅︎ | ❌︎ | ❌︎ |
 | `Glm4vForConditionalGeneration` | `GLM-4.1V, GLM-4.6V-Flash` | ✅︎ | ✅︎ | ❌︎ |
+| `Glm5NextForConditionalGeneration` | `GLM-5.3-Flash` | ✅︎ | ✅︎ | ❌︎ |
 | `Gemma4ForConditionalGeneration` | `Gemma-4` | ✅︎ | ✅︎ | ❌︎ |
 | `Granite4VisionForConditionalGeneration` | `Granite 4 Vision` | ✅︎ | ❌︎ | ❌︎ |
 | `InternS1ForConditionalGeneration` | `Intern-S1`, `Intern-S1-mini` | ✅︎ | ✅︎ | ❌︎ |
