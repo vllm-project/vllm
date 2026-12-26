@@ -832,6 +832,43 @@ async fn h2_unresponsive_peer_closed_within(addr: &str, wait: Duration) -> bool 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn untrusted_remote_cache_accounting_returns_invalid_argument() {
+    let (mut client, server_task, engine_task) =
+        grpc_test_server(b"engine-untrusted-cache", default_stream_output_specs()).await;
+    for cached in [999999, 5] {
+        let kv_transfer_params = serde_json::json!({
+            "do_remote_prefill": true,
+            "remote_prefill_cached_tokens": cached,
+        });
+        for stream in [false, true] {
+            let request = pb::GenerateRequest {
+                model: "test-model".to_string(),
+                prompt: Some(pb::generate_request::Prompt::Text("hello".to_string())),
+                kv: Some(pb::KvCacheParameters {
+                    kv_transfer_params_encoding: Some(
+                        pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(
+                            kv_transfer_params.to_string(),
+                        ),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let status = if stream {
+                client.generate_stream(request).await.unwrap_err()
+            } else {
+                client.generate(request).await.unwrap_err()
+            };
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(status.message().contains("trusted P/D backend"));
+        }
+    }
+    server_task.abort();
+    drop(engine_task);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn unary_generate_returns_collected_text() {
     let (mut client, server_task, engine_task) =
         grpc_test_server(b"engine-grpc-unary", default_stream_output_specs()).await;
