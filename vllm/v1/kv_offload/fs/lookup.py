@@ -26,25 +26,24 @@ class FsAsyncLookupManager(AsyncLookupManager):
         super().__init__(tier_type=tier_type)
         self._file_mapper = file_mapper
         # Direct FS: each worker reads its own file, so a hit needs all of them.
-        self._all_ranks = all_ranks
+        self._ranks = tuple(file_mapper.ranks) if all_ranks else (file_mapper.rank,)
 
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool]:
         fm = self._file_mapper
-        if not self._all_ranks:
-            paths = [fm.get_file_name(k) for k in keys]
+        if len(self._ranks) == 1:
+            paths = fm.get_file_names(keys, self._ranks[0])
             if _HAS_BATCH_LOOKUP_C:
                 return batch_lookup_C(paths)
             return [os.path.exists(p) for p in paths]
-        key_paths = [fm.get_all_rank_file_names(k) for k in keys]
         found = [True] * len(keys)
         # One rank at a time, probing only keys whose files all exist so far.
-        for rank_paths in zip(*key_paths):
+        for rank in self._ranks:
             alive = [i for i, hit in enumerate(found) if hit]
             if not alive:
                 break
-            paths = [rank_paths[i] for i in alive]
+            paths = fm.get_file_names((keys[i] for i in alive), rank)
             if _HAS_BATCH_LOOKUP_C:
                 # C extension: GIL released for the entire faccessat() batch.
                 hits = batch_lookup_C(paths)

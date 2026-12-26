@@ -2797,3 +2797,299 @@ class TestNemotronParseEncoderCudaGraphReplay:
         for out, ref in zip(result, expected):
             torch.testing.assert_close(out, ref, rtol=0, atol=0)
             assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
+
+
+# ---------------------------------------------------------------------------
+# PaddleOCR-VL vision encoder
+# ---------------------------------------------------------------------------
+
+_PADDLEOCR_DEVICE = torch.device("cuda")
+_PADDLEOCR_DTYPE = torch.float32
+_PADDLEOCR_PATCH_SIZE = 14
+_PADDLEOCR_MAX_BATCH_SIZE = 4
+
+_PADDLEOCR_BATCH_SMALL = [(1, 2, 2), (1, 4, 2)]
+_PADDLEOCR_BATCH_MIXED = [(1, 4, 6), (1, 8, 4), (1, 2, 2)]
+_PADDLEOCR_BATCH_FULL = [(1, 10, 8), (1, 4, 4), (1, 2, 6), (1, 2, 2)]
+
+
+def _make_paddleocr_vl_model(attn_backend=None):
+    from transformers.models.paddleocr_vl.configuration_paddleocr_vl import (
+        PaddleOCRVLConfig,
+    )
+
+    from vllm.config import MultiModalConfig, get_current_vllm_config
+    from vllm.model_executor.models.paddleocr_vl import (
+        PaddleOCRVLForConditionalGeneration,
+        Projector,
+        SiglipVisionModel,
+    )
+
+    config = PaddleOCRVLConfig(
+        vision_config={
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "image_size": 56,
+            "patch_size": _PADDLEOCR_PATCH_SIZE,
+        },
+        text_config={"hidden_size": 32},
+    )
+    vllm_config = get_current_vllm_config()
+    old_model_config = vllm_config.model_config
+    if attn_backend is not None:
+        vllm_config.model_config = cast(
+            Any,
+            SimpleNamespace(
+                multimodal_config=MultiModalConfig(mm_encoder_attn_backend=attn_backend)
+            ),
+        )
+    old_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(_PADDLEOCR_DTYPE)
+    try:
+        with torch.device(_PADDLEOCR_DEVICE):
+            model = object.__new__(PaddleOCRVLForConditionalGeneration)
+            torch.nn.Module.__init__(model)
+            model.config = config
+            model.visual = SiglipVisionModel(config.vision_config)
+            model.mlp_AR = Projector(config.text_config, config.vision_config)
+    finally:
+        torch.set_default_dtype(old_dtype)
+        vllm_config.model_config = old_model_config
+
+    if attn_backend is not None:
+        assert model.visual.vision_model.encoder.attn_backend == attn_backend
+
+    torch.manual_seed(0)
+    for param in model.parameters():
+        torch.nn.init.normal_(param, std=0.05)
+    return model.eval()
+
+
+def _make_paddleocr_mm_kwargs(
+    grids: list[tuple[int, int, int]],
+) -> dict[str, torch.Tensor]:
+    num_patches = sum(t * h * w for t, h, w in grids)
+    return {
+        "pixel_values": torch.randn(
+            num_patches,
+            3,
+            _PADDLEOCR_PATCH_SIZE,
+            _PADDLEOCR_PATCH_SIZE,
+            device=_PADDLEOCR_DEVICE,
+            dtype=_PADDLEOCR_DTYPE,
+        ),
+        "image_grid_thw": torch.tensor(grids, dtype=torch.long),
+    }
+
+
+def _copy_paddleocr_replay_buffers(
+    buffers: dict[str, torch.Tensor], replay: dict[str, torch.Tensor | None]
+) -> None:
+    for key, buf in buffers.items():
+        src = replay.get(key)
+        if src is None:
+            continue
+        if src.ndim == 0:
+            buf.copy_(src)
+        else:
+            EncoderCudaGraphManager._copy_padded_buffer(buf, src)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Vision rotary embeddings and CUDA graphs require CUDA or ROCm.",
+)
+class TestPaddleOCRVLEncoderCudaGraph:
+    """Encoder CUDA graph parity, guard, and budget tests for PaddleOCR-VL."""
+
+    @pytest.mark.parametrize(
+        "grids",
+        [_PADDLEOCR_BATCH_SMALL, _PADDLEOCR_BATCH_MIXED, _PADDLEOCR_BATCH_FULL],
+    )
+    @torch.inference_mode()
+    def test_cudagraph_forward_matches_eager(self, dist_init, grids):
+        """Graph forward matches eager forward and direct visual + projector calls."""
+        model = _make_paddleocr_vl_model()
+        torch.manual_seed(1)
+        mm_kwargs = _make_paddleocr_mm_kwargs(grids)
+
+        eager = model.encoder_eager_forward(mm_kwargs)
+        # Direct visual() with encoder_metadata=None shares prepare_encoder_metadata().
+        direct_vis = model.visual(
+            mm_kwargs["pixel_values"], image_grid_thw=mm_kwargs["image_grid_thw"]
+        )
+        per_image = direct_vis.split([t * h * w for t, h, w in grids])
+        direct_proj = torch.cat(
+            model.mlp_AR(per_image, mm_kwargs["image_grid_thw"]), dim=0
+        )
+
+        replay = model.prepare_encoder_cudagraph_replay_buffers(
+            mm_kwargs, _PADDLEOCR_MAX_BATCH_SIZE, _PADDLEOCR_MAX_BATCH_SIZE
+        ).values
+        graph = model.encoder_cudagraph_forward(dict(replay))
+
+        num_tokens = sum(t * (h // 2) * (w // 2) for t, h, w in grids)
+        assert eager.shape == (
+            num_tokens,
+            model.config.get_text_config().hidden_size,
+        )
+        torch.testing.assert_close(direct_proj, eager, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(graph, eager, atol=1e-4, rtol=1e-4)
+
+    @torch.inference_mode()
+    def test_padded_capture_replay_matches_eager(self, dist_init):
+        """Captured graph padded to a larger budget replays smaller batches cleanly."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        model = _make_paddleocr_vl_model(AttentionBackendEnum.TRITON_ATTN)
+        token_budget = 64
+        capture = model.prepare_encoder_cudagraph_capture_inputs(
+            token_budget,
+            _PADDLEOCR_MAX_BATCH_SIZE,
+            _PADDLEOCR_MAX_BATCH_SIZE,
+            _PADDLEOCR_DEVICE,
+            _PADDLEOCR_DTYPE,
+        ).values
+        buffers = dict(capture)
+
+        model.encoder_cudagraph_forward(dict(buffers))
+        torch.accelerator.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = model.encoder_cudagraph_forward(dict(buffers))
+        assert output.shape[0] == token_budget
+
+        torch.manual_seed(1)
+        for grids in (_PADDLEOCR_BATCH_MIXED, _PADDLEOCR_BATCH_FULL):
+            mm_kwargs = _make_paddleocr_mm_kwargs(grids)
+            eager = model.encoder_eager_forward(mm_kwargs)
+            replay = model.prepare_encoder_cudagraph_replay_buffers(
+                mm_kwargs, _PADDLEOCR_MAX_BATCH_SIZE, _PADDLEOCR_MAX_BATCH_SIZE
+            ).values
+            _copy_paddleocr_replay_buffers(buffers, replay)
+            graph.replay()
+            torch.testing.assert_close(
+                output[: eager.shape[0]], eager, atol=1e-4, rtol=1e-4
+            )
+
+    def test_unsupported_attn_backend_raises(self, dist_init):
+        """Non-capturable ViT attention backends raise a clear ValueError."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        model = _make_paddleocr_vl_model(AttentionBackendEnum.TORCH_SDPA)
+        with pytest.raises(ValueError, match="cudagraph_mm_encoder is not supported"):
+            model.get_encoder_cudagraph_config()
+
+    def test_dynamic_fp8_attn_raises(self, dist_init, monkeypatch):
+        """Dynamic FP8 ViT attention mutates host amax state and must be rejected."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        model = _make_paddleocr_vl_model(AttentionBackendEnum.TRITON_ATTN)
+        # Default / static FP8 (_fp8_dynamic_scale=False) is allowed.
+        cfg = model.get_encoder_cudagraph_config()
+        assert cfg.modalities == ["image"]
+
+        monkeypatch.setattr(
+            model.visual.vision_model.encoder.layers[0].self_attn.attn,
+            "_fp8_dynamic_scale",
+            True,
+        )
+        with pytest.raises(ValueError, match="dynamic FP8"):
+            model.get_encoder_cudagraph_config()
+
+    def test_budget_range_uses_min_pixels(self, dist_init):
+        """Default min_pixels=147384 sets min_budget=188 and skips tiny buckets."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        model = _make_paddleocr_vl_model(AttentionBackendEnum.TRITON_ATTN)
+
+        def _make_cfg(mm_processor_kwargs: dict[str, Any]):
+            return SimpleNamespace(
+                compilation_config=SimpleNamespace(
+                    encoder_cudagraph_token_budgets=[],
+                    encoder_cudagraph_max_vision_items_per_batch=0,
+                    encoder_cudagraph_max_frames_per_batch=None,
+                    encoder_cudagraph_max_token_budget=5120,
+                ),
+                scheduler_config=SimpleNamespace(max_num_batched_tokens=5120),
+                model_config=SimpleNamespace(
+                    model=None,
+                    max_model_len=131072,
+                    trust_remote_code=False,
+                    multimodal_config=SimpleNamespace(
+                        mm_processor_kwargs=mm_processor_kwargs,
+                        mm_encoder_tp_mode="replicate",
+                        get_limit_per_prompt=lambda _mod: 0,
+                    ),
+                ),
+                parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            )
+
+        default_cfg = _make_cfg({})
+        assert model.get_encoder_cudagraph_budget_range(cast(Any, default_cfg)) == (
+            188,
+            5120,
+        )
+        mgr = EncoderCudaGraphManager(
+            cast(Any, default_cfg), _PADDLEOCR_DEVICE, _PADDLEOCR_DTYPE, model
+        )
+        assert mgr.token_budgets[0] == 188
+        assert mgr.max_batch_size == 27
+
+        # Explicit mm_processor_kwargs overrides min_pixels cleanly.
+        assert model.get_encoder_cudagraph_budget_range(
+            cast(Any, _make_cfg({"min_pixels": 50176}))
+        ) == (64, 5120)
+        assert model.get_encoder_cudagraph_budget_range(
+            cast(Any, _make_cfg({"size": {"shortest_edge": 50176}}))
+        ) == (64, 5120)
+
+    @torch.inference_mode()
+    def test_budget_overflow_fallback_and_continuous_replay(self, dist_init):
+        """Manager hits graph on continuous small replays and falls back on overflow."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        model = _make_paddleocr_vl_model(AttentionBackendEnum.TRITON_ATTN)
+        mock_cfg = SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                encoder_cudagraph_token_budgets=[16],
+                encoder_cudagraph_max_vision_items_per_batch=_PADDLEOCR_MAX_BATCH_SIZE,
+                encoder_cudagraph_max_frames_per_batch=None,
+                encoder_cudagraph_max_token_budget=16,
+            ),
+            model_config=SimpleNamespace(
+                multimodal_config=SimpleNamespace(
+                    mm_encoder_tp_mode="replicate",
+                    get_limit_per_prompt=lambda _mod: 0,
+                )
+            ),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        )
+        mgr = EncoderCudaGraphManager(
+            cast(Any, mock_cfg), _PADDLEOCR_DEVICE, _PADDLEOCR_DTYPE, model
+        )
+        capture_stream = torch.cuda.Stream()
+        with torch.cuda.stream(capture_stream):
+            mgr.capture(current_platform.graph_pool_handle())
+        capture_stream.synchronize()
+        assert mgr.is_captured()
+
+        # Continuous replays within budget [16] must hit the captured graph.
+        for seed in (10, 11):
+            torch.manual_seed(seed)
+            mm_small = _make_paddleocr_mm_kwargs(_PADDLEOCR_BATCH_SMALL)
+            eager = model.encoder_eager_forward(mm_small)
+            out = torch.cat(mgr.execute(mm_small), dim=0)
+            torch.testing.assert_close(out, eager, atol=1e-4, rtol=1e-4)
+        assert mgr.graph_hits == 2 * len(_PADDLEOCR_BATCH_SMALL)
+        assert mgr.graph_misses == 0
+
+        # Batch exceeding max budget [16] (30 tokens) must fall back cleanly to eager.
+        torch.manual_seed(12)
+        mm_big = _make_paddleocr_mm_kwargs(_PADDLEOCR_BATCH_FULL)
+        eager_big = model.encoder_eager_forward(mm_big)
+        out_big = torch.cat(mgr.execute(mm_big), dim=0)
+        torch.testing.assert_close(out_big, eager_big, atol=1e-4, rtol=1e-4)
+        assert mgr.graph_misses == len(_PADDLEOCR_BATCH_FULL)

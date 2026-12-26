@@ -77,9 +77,11 @@ pub(super) fn prepare_generate_request(
     let output_mode = request.output_mode.unwrap_or_default();
     let stop_strings = request.sampling_params.stop.map(StringOrArray::into_vec);
     // The `tokens` level returns no text, so its output is decoded just to
-    // match stop strings. Python decodes it regardless, with the same response.
+    // match stop strings or to report prompt logprobs with their token strings.
+    // Python decodes it regardless, with the same response.
     let detokenize = request.sampling_params.detokenize.unwrap_or(true)
         && (output_mode == GenerateOutputMode::Text
+            || include_prompt_logprobs
             || stop_strings.as_ref().is_some_and(|stops| !stops.is_empty()));
     let decode_options = TextDecodeOptions {
         skip_special_tokens: request.sampling_params.skip_special_tokens,
@@ -253,6 +255,11 @@ mod tests {
                 stop_strings: Some(vec!["\n".to_string()]),
                 ..TextDecodeOptions::default()
             }
+        );
+        // Prompt logprobs carry their decoded tokens at either level.
+        assert_eq!(
+            decode_options(json!(null), json!({"prompt_logprobs": 1})),
+            TextDecodeOptions::default()
         );
         // `detokenize: false` is kept, so the stop strings fail validation.
         assert_eq!(

@@ -72,7 +72,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 
 E4M3 = torch.float8_e4m3fn
@@ -126,6 +126,14 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
         key_bytes = sum(INDEXER_FORMATS[sdsa_config.indexer_dtype][1:])
         super().__init__(key_bytes, torch.uint8, prefix, cache_config)
         self.sdsa_config = sdsa_config
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        # The MTP cache config can predate the worker's hybrid block alignment.
+        layer_config = super().get_kv_cache_config(vllm_config)
+        spec = layer_config.spec.copy_with_new_block_size(
+            vllm_config.cache_config.block_size
+        )
+        return dataclasses.replace(layer_config, spec=spec)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return SdsaIndexerBackend

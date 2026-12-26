@@ -4,6 +4,7 @@
 
 import os
 import tempfile
+from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -65,6 +66,17 @@ def _flashinfer_identity() -> object:
     return _collect_metadata()
 
 
+def linear_kernels(
+    model: "torch.nn.Module",
+) -> Iterator[tuple["torch.nn.Module", object]]:
+    """Yield each layer with the linear kernel of its quant method or scheme."""
+    for module in model.modules():
+        for holder_name in ("quant_method", "scheme"):
+            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
+            if kernel is not None:
+                yield module, kernel
+
+
 def _flashinfer_autotune_skip_ops(
     vllm_config: VllmConfig, model: "torch.nn.Module"
 ) -> set[str] | None:
@@ -83,14 +95,12 @@ def _flashinfer_autotune_skip_ops(
         # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
         # an extensible KV cache has not committed yet.
         skip_ops.add("trtllm_batch_decode_mla")
-    for module in model.modules():
-        for holder_name in ("quant_method", "scheme"):
-            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
-            # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
-            # fallback is already the heuristic; all mm_fp4 backends share
-            # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
-            if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
-                skip_ops.add("fp4_gemm")
+    for _, kernel in linear_kernels(model):
+        # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
+        # fallback is already the heuristic; all mm_fp4 backends share
+        # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
+        if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
+            skip_ops.add("fp4_gemm")
     return skip_ops or None
 
 

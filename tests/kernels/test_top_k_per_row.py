@@ -672,7 +672,7 @@ def test_top_k_per_row_decode_gfx950_k512_masked_graph_replay() -> None:
     _assert_exact_topk(logits, indices, lengths)
 
 
-@pytest.mark.parametrize("top_k", [512, 1024, 2048])
+@pytest.mark.parametrize("top_k", [512, 1024, 2048, 4096])
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
 )

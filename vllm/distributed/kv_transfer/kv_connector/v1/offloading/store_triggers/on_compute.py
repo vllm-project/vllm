@@ -106,6 +106,25 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._forget_drain(req_id)
 
     @override
+    def on_load_failed(self, req_status: RequestOffloadState) -> None:
+        # Core has already truncated computed tokens to the surviving prefix.
+        # Lower the cursor so the recomputed suffix can be offered again.
+        # Request-level policy still offers every chunk, including hits.
+        if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
+            return
+        req_id = req_status.req.request_id
+        floor = [
+            req_status.req.num_computed_tokens // group_config.tokens_per_chunk
+            for group_config in self._config.kv_group_configs
+        ]
+        next_idxs = self._next_stored_chunk_idxs.get(req_id)
+        if next_idxs is None:
+            self._next_stored_chunk_idxs[req_id] = floor
+            return
+        for config_group_idx, chunk_floor in enumerate(floor):
+            next_idxs[config_group_idx] = min(next_idxs[config_group_idx], chunk_floor)
+
+    @override
     def reset(self) -> None:
         # Active requests store again from chunk 0.
         for next_idxs in self._next_stored_chunk_idxs.values():
@@ -336,7 +355,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
             next_idxs[config_group_idx] = max(next_idxs[config_group_idx], num_chunks)
 
-        # Non-sliding-window blocks are watched only once the request finishes.
+        # Blocks that a running request cannot free are watched only once it
+        # finishes.
         add_store_job(
             self._config,
             self._events_tracker,
@@ -355,12 +375,15 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         start_chunk_idxs: Sequence[int],
         candidates: StoreCandidates,
     ) -> frozenset[tuple[int, int]]:
-        """The dense-group chunks past the stored progress that hold a 0.
+        """The chunks past the stored progress that hold a 0.
 
-        A dense group's storable chunks are fully allocated, so a 0 there can
-        only come from the drain zeroing a chunk whose source block was
-        reused. Reading the block table rather than the offered keys keeps
-        this independent of how the candidates are filtered.
+        Groups that free running blocks are skipped: a 0 there can be a
+        reused gap block rather than a dropped store.
+        Any other group's storable chunks are fully allocated, so a 0 there
+        can only come from the drain zeroing a chunk whose source block was
+        reused.
+        Reading the block table rather than the offered keys keeps this
+        independent of how the candidates are filtered.
 
         Args:
             req_status: the request of the pass.
@@ -378,10 +401,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 candidates.group_ranges,
             )
         ):
-            if (
-                group_config.sliding_window_size_in_chunks is not None
-                or group_config.requires_cow_source
-            ):
+            if group_config.frees_running_blocks or group_config.requires_cow_source:
                 continue
             block_ids = group_state.block_ids
             for chunk_idx in range(start_chunk_idxs[config_group_idx], num_chunks):

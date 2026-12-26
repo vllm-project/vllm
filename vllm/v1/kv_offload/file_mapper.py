@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+from collections.abc import Iterable
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
@@ -134,24 +135,25 @@ class FileMapper:
             f"/{hash_hex[:3]}/{hash_hex[3:5]}_g{group_idx}/{hash_hex}.bin"
         )
 
-    def get_all_rank_file_names(self, key: OffloadKey) -> list[str]:
-        """File names of `key` for every rank of this engine."""
+    @property
+    def ranks(self) -> range:
+        """Every rank of this engine."""
         f = self.fields
         # DCP splits KV across the TP ranks, so it adds no ranks of its own.
         num_ranks = f["tp_size"] * f["pp_size"] * f["pcp_size"]
         # Ranks are laid out replica-major (e.g. DP with external_launcher), so
         # this engine's ranks start at the first multiple of num_ranks.
         first = self.rank - self.rank % num_ranks
-        return [self._get_file_name(key, r) for r in range(first, first + num_ranks)]
+        return range(first, first + num_ranks)
 
-    def _get_file_name(self, key: OffloadKey, rank: int) -> str:
-        hash_hex = get_offload_block_hash(key).hex()
-        group_idx = get_offload_group_idx(key)
-        subfolder1, subfolder2 = hash_hex[:3], hash_hex[3:5]
-        return (
-            f"{self.base_path}_r{rank}"
-            f"/{subfolder1}/{subfolder2}_g{group_idx}/{hash_hex}.bin"
-        )
+    def get_file_names(self, keys: Iterable[OffloadKey], rank: int) -> list[str]:
+        """File names of `keys` for one rank."""
+        prefix = self._rank_prefix if rank == self.rank else f"{self.base_path}_r{rank}"
+        return [
+            f"{prefix}/{(hash_hex := get_offload_block_hash(key).hex())[:3]}"
+            f"/{hash_hex[3:5]}_g{get_offload_group_idx(key)}/{hash_hex}.bin"
+            for key in keys
+        ]
 
     def get_run_config(self) -> dict:
         return dict(self.fields)
