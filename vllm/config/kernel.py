@@ -404,6 +404,15 @@ class AmdKernelsConfig:
     `amd_kernels` `fp8kv_prefill` (default 4096; raising to 8192 covers
     8K-token chunked-prefill extends over long FP8 global KV prefixes)."""
 
+    ergo_relu2_row_skip: bool = False
+    """Ergo `moe_experts` route: re-lay each routed expert's down projection
+    in place at load (no extra memory) so that a decode step reads only the
+    intermediate rows whose ReLU² activation is nonzero for some token of an
+    expert's row block, and so does `--monokernel`; `ergo_fused_ep_prefill`
+    reads the same layout. The route must serve every other MoE call: it needs
+    expert parallelism, and EPLB and weight transfer are refused. Off: AITER's
+    layout."""
+
     @field_validator("disabled_routes", mode="before")
     @classmethod
     def _split_disabled_routes(cls, value: Any) -> Any:
@@ -504,6 +513,18 @@ class KernelConfig:
     tokens. This evens out the ranks' expert work, at the cost of a second,
     sliced copy of the routed experts on every rank, taken from the KV cache:
     their size divided by the TP size, about 67 GiB a GPU for Ergo at TP8."""
+
+    ring_expert_copies: int = Field(default=0, ge=0)
+    """Ergo on ROCm with expert parallelism (TP8): every rank also holds copies
+    of up to this many routed experts of the previous rank's block (H), and each
+    step runs a picked expert with a copy on whichever holder evens out the
+    ranks' expert work (a ring placement; the paths that support it, at
+    present `monokernel` and the amd_kernels `moe_experts` route). Below the
+    block size (32) the copied experts follow the traffic (re-chosen every
+    1000 steps); at 32 they are the whole block.
+    Memory against speed: the copies take H + 1 slots (32 at H >= 31), each
+    one expert of every MoE layer, from the KV cache. Not with
+    `amd_kernels.ergo_fused_ep_prefill`. 0: off."""
 
     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see

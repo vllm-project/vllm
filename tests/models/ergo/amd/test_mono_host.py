@@ -80,7 +80,11 @@ def test_only_full_graph_captures_run_mono(step, mode):
 
 def _config(**over):
     """The recipe's configuration (TP8 + EP8, FULL decode graphs)."""
-    shapes = dict(zip(L.SHAPE_NAMES, L.SHAPES))
+    shapes = dict(zip(L.SHAPE_NAMES, L.SHAPES), num_hidden_layers=64)
+    kernel = dict(
+        monokernel=True, monokernel_tp_experts=False, ring_expert_copies=0,
+        ergo_fused_ep_prefill=False,
+    )  # fmt: skip
     par = dict(
         tensor_parallel_size=8, enable_expert_parallel=True, pipeline_parallel_size=1,
         data_parallel_size=1, enable_eplb=False, use_sequence_parallel_moe=False,
@@ -91,22 +95,28 @@ def _config(**over):
             par[k] = over.pop(k)
         elif k in shapes:
             shapes[k] = over.pop(k)
+        elif k in kernel:
+            kernel[k] = over.pop(k)
+    akr = SimpleNamespace(
+        enabled=True, ergo_fused_ep_prefill=kernel.pop("ergo_fused_ep_prefill")
+    )
     mode = over.pop("cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE)
     timeout = over.pop("watchdog_timeout", 600.0)
     transfer = over.pop("weight_transfer_config", None)
+    sleep = over.pop("enable_sleep_mode", False)
     assert not over, over
     return SimpleNamespace(
         parallel_config=SimpleNamespace(**par),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(**shapes),
-            enable_sleep_mode=False,
+            enable_sleep_mode=sleep,
             quantization_config=None,
         ),
         aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
         watchdog_config=SimpleNamespace(timeout=timeout),
         weight_transfer_config=transfer,
-        kernel_config=SimpleNamespace(monokernel_tp_experts=False),
+        kernel_config=SimpleNamespace(**kernel, amd_kernels=akr),
     )
 
 
@@ -123,6 +133,8 @@ def refusals(monkeypatch):
         {},
         {"tensor_parallel_size": 4},
         {"cudagraph_mode": CUDAGraphMode.FULL_DECODE_ONLY},
+        {"ring_expert_copies": 8},
+        {"ring_expert_copies": 32},
     ],
 )
 def test_the_recipe_is_served(refusals, over):
@@ -142,10 +154,45 @@ def test_the_recipe_is_served(refusals, over):
         ({"cudagraph_mode": CUDAGraphMode.FULL}, "single graph routine"),
         # RL weight updates would leave the launch's derived weights stale
         ({"weight_transfer_config": object()}, "no weight transfer"),
+        # the ring places copies of the previous rank's 32 experts at TP8
+        ({"ring_expert_copies": 8, "tensor_parallel_size": 4}, "needs TP8"),
+        ({"ring_expert_copies": 33}, "at most 32 copies"),
+        (
+            {"ring_expert_copies": 8, "monokernel_tp_experts": True},
+            "exclude each other",
+        ),
+        ({"ring_expert_copies": 8, "num_hidden_layers": 80}, "at most 64 layers"),
+        # the fused-EP route's weight views would pin the pre-ring storage
+        ({"ring_expert_copies": 8, "ergo_fused_ep_prefill": True}, "ergo_fused_ep"),
+        # the ring's causes the monokernel refuses itself are named once
+        ({"ring_expert_copies": 8, "enable_expert_parallel": False}, "needs TP in"),
+        ({"ring_expert_copies": 8, "weight_transfer_config": object()}, "no weight"),
+        ({"ring_expert_copies": 8, "enable_sleep_mode": True}, "no sleep mode"),
     ],
 )
 def test_unservable_deployments_are_refused(refusals, over, reason):
     got = refusals(**over)
+    assert len(got) == 1 and reason in got[0], got
+
+
+@pytest.mark.parametrize(
+    "over, reason",
+    [
+        ({"enable_expert_parallel": False}, "needs TP8 with expert parallelism"),
+        ({"weight_transfer_config": object()}, "no weight transfer"),
+        ({"enable_sleep_mode": True}, "no sleep mode"),
+        ({"ergo_fused_ep_prefill": True}, "ergo_fused_ep_prefill"),
+    ],
+)
+def test_the_route_alone_refuses_the_ring(over, reason):
+    """The moe_experts route runs the ring without --monokernel, where the
+    monokernel's refusals do not apply; monokernel_tp_experts is a
+    --monokernel switch."""
+    from vllm.models.ergo.amd.ring_policy import ring_refusals
+
+    route = dict(ring_expert_copies=8, monokernel=False)
+    assert ring_refusals(_config(**route, monokernel_tp_experts=True)) == []
+    got = ring_refusals(_config(**route, **over))
     assert len(got) == 1 and reason in got[0], got
 
 
@@ -256,20 +303,22 @@ def test_the_launch_writes_kv_of_moe_layers_after_a_moe_layer():
 
 def test_weight_reload_is_refused():
     """The launch keeps weights derived once after loading (the MXFP8 shared
-    expert, TP-sharded experts), which a reload would leave stale."""
+    expert, TP-sharded experts), and the ring keeps copies of the previous
+    rank's experts, which a reload would leave stale."""
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
     from vllm.models.ergo.amd.model import ErgoForCausalLM, ErgoModel
 
     backbone = ErgoModel.__new__(ErgoModel)
     torch.nn.Module.__init__(backbone)
-    backbone.mono = None
+    backbone.mono = backbone.ring = None
     backbone.validate_weight_reload()  # before the launches are built
-    backbone.mono = object()
-    with pytest.raises(NotImplementedError, match="reloading or updating"):
-        # refused before the reload resets any layer
-        reload_weights(None, backbone, iter(()), None, True)
-    with pytest.raises(NotImplementedError, match="reloading or updating"):
-        ErgoForCausalLM.load_weights(SimpleNamespace(model=backbone), iter([]))
+    for mono, ring in ((object(), None), (None, object())):
+        backbone.mono, backbone.ring = mono, ring
+        with pytest.raises(NotImplementedError, match="reloading or updating"):
+            # refused before the reload resets any layer
+            reload_weights(None, backbone, iter(()), None, True)
+        with pytest.raises(NotImplementedError, match="reloading or updating"):
+            ErgoForCausalLM.load_weights(SimpleNamespace(model=backbone), iter([]))
 
 
 # ---------------------------------------------------------------- weights
@@ -317,11 +366,11 @@ def _weights(rank=0, tp=8, **over):
 
 @pytest.fixture
 def weight_refusals(monkeypatch):
-    def run(rank=0, tp=8, mx=(False, False), **over):
+    def run(rank=0, tp=8, mx=(False, False), w2_rows=False, **over):
         monkeypatch.setattr(
             runtime, "get_tp_group", lambda: SimpleNamespace(rank_in_group=rank)
         )
-        return runtime._weight_refusals(_weights(rank, tp, **over), tp, mx)
+        return runtime._weight_refusals(_weights(rank, tp, **over), tp, mx, w2_rows)
 
     return run
 
@@ -356,6 +405,8 @@ def test_mxfp8_shared_expert_weights_are_taken(weight_refusals):
             {"w_o": torch.empty(1, dtype=torch.float8_e4m3fn, device="meta")},
             "wo and the shared expert must be bf16",
         ),
+        # `ergo_relu2_row_skip` without the experts route that re-lays w2
+        ({"w2_rows": True}, "whose w2 the experts route re-laid"),
     ],
 )
 def test_weights_the_launch_cannot_read_are_refused(weight_refusals, over, reason):
@@ -407,7 +458,9 @@ def test_scratch_and_peer_regions_do_not_overlap(tp):
     )
 
     for lay, start in [
-        (scratch_layout(s, tp), 0) for s in range(1, runtime.MAX_ROWS + 1)
+        (scratch_layout(s, tp, w2_rows), 0)
+        for s in range(1, runtime.MAX_ROWS + 1)
+        for w2_rows in (False, True)
     ] + [(peer_layout(tp), guard.FLAG_BYTES)]:
         spans = sorted(lay.values())
         assert spans[0][0] >= start
@@ -425,6 +478,8 @@ def test_scratch_and_peer_regions_do_not_overlap(tp):
         ({"tokens": L.MAX_TOKENS + 1}, "rows"),
         ({"tp": 2}, "tp 2"),
         ({"tokens": 16, "tpx": True}, "TPX takes"),
+        ({"w2_rows": True, "tpx": True}, "w2_rows: EP builds"),
+        ({"w2_rows": True, "tokens": L.TILE_M + 1}, "w2_rows: EP builds"),
     ],
 )
 def test_unbuildable_launches_are_refused(over, what):
@@ -433,6 +488,17 @@ def test_unbuildable_launches_are_refused(over, what):
 
     with pytest.raises(ValueError, match=what):
         build_layer(LayerBuild(**{"tokens": 7, **over}))
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+def test_every_served_width_builds_with_the_row_skip(tp):
+    """`max_rows` stops where the row down's ring no longer fits in LDS: a
+    width past it would fail at startup instead of running the regular layers."""
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.layer import LayerBuild, build_layer
+
+    for s in range(1, runtime.max_rows(tp, True) + 1):
+        build_layer(LayerBuild(tokens=s, tp=tp, w2_rows=True))
 
 
 @pytest.mark.parametrize(
@@ -447,6 +513,8 @@ def test_unbuildable_launches_are_refused(over, what):
         dict(tokens=7, shared_up_mxfp8=True, shared_down_mxfp8=True),
         dict(tokens=7, wo_packed=True, wqkv_packed=True),
         dict(tokens=7, tp=4),
+        dict(tokens=16, w2_rows=True),
+        dict(tokens=7, ring=9, w2_rows=True),
     ],
 )
 def test_launch_compiles(key, monkeypatch):

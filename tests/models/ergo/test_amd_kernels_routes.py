@@ -256,3 +256,96 @@ def test_routed_experts_follow_the_moe_activation(
             rows,
             err,
         )
+
+
+def _relu2_row_skip_ready() -> bool:
+    from tests.models.ergo.amd import mono_reference as M
+
+    return _relu2_norm_experts_ready() and M.w2_rows_ready()
+
+
+@pytest.mark.skipif(
+    not _relu2_row_skip_ready(), reason="needs gfx950, aiter, amd_kernels with w2 rows"
+)
+@override_parallel_groups(SingleRankGroup())
+def test_relu2_row_skip_keeps_the_routed_output(
+    default_vllm_config, monkeypatch, tmp_path
+):
+    """`AmdKernelsConfig.ergo_relu2_row_skip` re-lays w2 at load and skips the
+    zero ReLU² rows at decode; one rank's 32 routed experts give the same output
+    with and without it at 16, 56 and 600 rows."""
+    from tests.models.ergo.amd import mono_reference as M
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.ergo.amd.moe import ErgoMoE
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    device = torch.device("cuda")
+    init_workspace_manager(device)
+    (tmp_path / "config.json").write_text(json.dumps(M.CONFIG | {"num_experts": 32}))
+    vc = default_vllm_config
+    vc.model_config = ModelConfig(
+        str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+    )
+    vc.quant_config = Mxfp4Config()
+    vc.kernel_config.moe_backend = "aiter"
+    # the shared expert's activation in its native form (both layers alike)
+    vc.compilation_config.custom_ops = ["none"]
+    config = vc.model_config.hf_config
+    layers = {}
+    for i, skip in enumerate((False, True)):
+        vc.kernel_config.amd_kernels.ergo_relu2_row_skip = skip
+        with set_default_torch_dtype(torch.bfloat16), device:
+            moe = ErgoMoE(vc, config, prefix=f"model.layers.{i + 1}.feed_forward")
+        for name, p in moe.named_parameters():
+            M._fill(name, p.data, 0)
+        process_weights_after_loading(moe, vc.model_config, device)
+        layers[skip] = moe
+    w2 = {
+        k: m.experts.routed_experts.w2_weight.view(torch.uint8)
+        for k, m in layers.items()
+    }
+    assert not torch.equal(w2[False], w2[True])  # the codes moved
+    assert layers[True].akr_experts.weights.w2_rows
+    gen = torch.Generator().manual_seed(0)
+    for rows in (16, 56, 600):
+        x = torch.randn(rows, config.hidden_size, generator=gen).bfloat16().cuda()
+        with set_forward_context(None, vc):
+            out = {k: m(x)[0].float() for k, m in layers.items()}
+        assert torch.equal(out[False], out[True]), (
+            rows,
+            (out[False] - out[True]).abs().max(),
+        )
+
+
+@pytest.mark.skipif(
+    not _relu2_row_skip_ready(), reason="needs gfx950, aiter, amd_kernels with w2 rows"
+)
+@pytest.mark.parametrize(
+    "monokernel, tp_experts, expert_parallel, reason",
+    [
+        (True, False, True, None),
+        (True, True, True, "monokernel_tp_experts"),
+        (False, False, False, "parallelism"),
+    ],
+)
+def test_relu2_row_skip_refuses_other_readers_of_w2(
+    default_vllm_config, monokernel, tp_experts, expert_parallel, reason
+):
+    """The option starts beside the fused-EP prefill and the expert-parallel
+    monokernel, which read the re-laid w2 too, and is refused where another path
+    would read it."""
+    vc = default_vllm_config
+    vc.kernel_config.amd_kernels.ergo_relu2_row_skip = True
+    vc.kernel_config.amd_kernels.ergo_fused_ep_prefill = True
+    vc.kernel_config.monokernel = monokernel
+    vc.kernel_config.monokernel_tp_experts = tp_experts
+    vc.parallel_config.enable_expert_parallel = expert_parallel
+    got = ops_moe.relu2_row_skip_refusals(vc)
+    assert not got if reason is None else len(got) == 1 and reason in got[0], got

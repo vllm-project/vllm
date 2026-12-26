@@ -23,6 +23,7 @@ from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.models.ergo.amd.ring_policy import pool_slots, ring_refusals
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 logger = init_logger(__name__)
@@ -32,6 +33,8 @@ MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
 # the widest step the launch takes (the launch builds up to `layout.MAX_TOKENS`)
 MAX_ROWS = 16
+# the routed-expert tensors the ring copies (`RingPool`)
+RING_TENSORS = ("w13", "w13s", "w2", "w2s", "enorm")
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
@@ -152,6 +155,7 @@ def config_refusals(vllm_config) -> list[str]:
             "is not tested with a single graph routine (cudagraph_mode=FULL); "
             "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
         )
+    reasons += ring_refusals(vllm_config)
     if vllm_config.kernel_config.monokernel_tp_experts and pc.tensor_parallel_size < 8:
         # the copy is the routed experts' size over the TP size, as large as the
         # expert-parallel weights themselves
@@ -199,9 +203,16 @@ def expert_refusals(model) -> list[str]:
     return []
 
 
+def max_rows(tp_size: int, w2_rows: bool) -> int:
+    """The widest step the launch takes: `MAX_ROWS`, one less at TP4 with
+    `ergo_relu2_row_skip` (`w2_rows`), where wo's 16 rows leave the row down's
+    ring (`stages.rows_down`) no LDS."""
+    return MAX_ROWS - 1 if w2_rows and tp_size == 4 else MAX_ROWS
+
+
 def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
     """The token counts of the FULL decode graphs vLLM captures, as the GPU
-    model runner's `CudaGraphManager` picks them, up to `MAX_ROWS`. The launch
+    model runner's `CudaGraphManager` picks them, up to `max_rows`. The launch
     serves graph captures only, so a width no graph takes is not built."""
     from vllm.config.compilation import (
         decode_cudagraph_capture_max_tokens,
@@ -221,14 +232,16 @@ def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
             decode_cudagraph_capture_max_tokens(cc),
         )
         sizes = [n * q for n, q in shapes]
-    return tuple(sorted({s for s in sizes if 1 <= s <= MAX_ROWS}))
+    widest = max_rows(
+        vllm_config.parallel_config.tensor_parallel_size,
+        vllm_config.kernel_config.amd_kernels.ergo_relu2_row_skip,
+    )
+    return tuple(sorted({s for s in sizes if 1 <= s <= widest}))
 
 
 def _layer_tensors(layer, next_norm) -> dict:
     """The launch's weights of decoder layer `layer` (vLLM's, in place)."""
     moe = layer.feed_forward
-    routed = moe.experts.routed_experts
-    experts = routed.quant_method.moe_kernel.fused_experts
     return {
         "w_o": layer.attention.wo.weight,
         "post_attn_w": layer.post_attention_norm.weight,
@@ -239,11 +252,7 @@ def _layer_tensors(layer, next_norm) -> dict:
         "router_bias": moe.router_bias,
         "w_su": moe.shared_up_proj.weight,
         "w_sd": moe.shared_down_proj.weight,
-        "w13": routed.w13_weight,
-        "w13s": experts.quant_config.w1_scale,
-        "w2": routed.w2_weight,
-        "w2s": experts.quant_config.w2_scale,
-        "enorm": routed.expert_output_norm_scale,
+        **moe.routed_expert_tensors(),
         "shared_scale": moe.shared_expert_output_norm.scale,
         "post_ffn_w": layer.post_ffn_norm.weight,
         "ffn_bc": layer.post_ffn_residual.branch_coefficient,
@@ -306,7 +315,12 @@ def _bf16_weight(linear) -> torch.Tensor:
     return linear.quant_method.apply(linear, eye).t().contiguous()
 
 
-def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
+def _weight_refusals(
+    model, tp_size: int, mx: tuple[bool, bool], w2_rows: bool = False
+) -> list[str]:
+    """Why the layers' weights cannot be read as they are. `w2_rows`
+    (`ergo_relu2_row_skip`): the experts route re-laid every layer's w2 in place
+    (`stages.rows_down` reads it)."""
     from ..moe import ErgoAiterMxfp4Experts, ErgoMoE
     from . import layout as L
 
@@ -323,6 +337,12 @@ def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
             [-1] * first + list(range(local)) + [-1] * (len(slots) - first - local)
         ):
             reasons.append(f"layer {i}: experts not contiguous by rank")
+        akr = getattr(moe, "akr_experts", None)
+        if w2_rows and (akr is None or not akr.w2_rows):
+            reasons.append(
+                f"layer {i}: ergo_relu2_row_skip needs expert-parallel experts "
+                "whose w2 the experts route re-laid"
+            )
         try:
             t = _layer_tensors(layer, model.norm)
         except AttributeError as err:
@@ -400,13 +420,16 @@ class ErgoMono:
             scratch_bytes,
             scratch_layout,
         )
+        from .stages import row_owners
 
         tp = get_tp_group()
         self.tp_size = tp.world_size
         self.kvh = L.kvh(self.tp_size)
         mx = _shared_mxfp8(model, vllm_config)
         self.mx = next(iter(mx), (False, False))
-        reasons = _weight_refusals(model, self.tp_size, self.mx)
+        # w2 re-laid to rows at load (`ergo_relu2_row_skip`): the row down
+        self.w2_rows = vllm_config.kernel_config.amd_kernels.ergo_relu2_row_skip
+        reasons = _weight_refusals(model, self.tp_size, self.mx, self.w2_rows)
         if len(mx) > 1:
             reasons.append("the shared expert's online quantization differs by layer")
         moe = [
@@ -451,7 +474,7 @@ class ErgoMono:
             logger.warning(
                 "Ergo monokernel: vLLM captures no FULL decode graph of at most "
                 "%d tokens; every step runs the regular layers",
-                MAX_ROWS,
+                max_rows(self.tp_size, self.w2_rows),
             )
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
@@ -462,6 +485,9 @@ class ErgoMono:
             if vllm_config.kernel_config.monokernel_tp_experts
             else set()
         )
+        # the ring placement (`ergo.amd.ring_policy`) at every width
+        hot = vllm_config.kernel_config.ring_expert_copies
+        ring = pool_slots(hot, L.local(self.tp_size)) if hot else 0
         self.keys = {
             s: LayerBuild(
                 tokens=s,
@@ -473,12 +499,15 @@ class ErgoMono:
                 shared_down_mxfp8=self.mx[1],
                 wo_packed=self.packed[0],
                 wqkv_packed=self.packed[1],
+                ring=ring,
+                w2_rows=self.w2_rows,
+                row_owners=row_owners.applies(s, self.tp_size, s in tpx),
             )
             for s in self.widths
         }
         self.scratch = {
             s: torch.zeros(
-                scratch_bytes(scratch_layout(s, self.tp_size)),
+                scratch_bytes(scratch_layout(s, self.tp_size, self.w2_rows)),
                 dtype=torch.uint8,
                 device=device,
             )
@@ -503,10 +532,26 @@ class ErgoMono:
                 for m, name, lin in zip(self.mx, ("w_su", "w_sd"), linears):
                     if m:
                         t[name] = pack_mxfp8(_bf16_weight(lin))
+        # the next MoE layer's wo, which a launch with a next layer touches
+        for i, t in self.tensors.items():
+            if i + 1 in self.tensors:
+                t["w_o_next"] = self.tensors[i + 1]["w_o"]
         self.tpx_tensors = {
             i: _tpx_tensors(t, self.tp_size) if tpx else {}
             for i, t in self.tensors.items()
         }
+        # the model's ring pool (`ErgoModel.ring`), which sets each step's half
+        self.ring = model.ring if ring else None
+        if self.ring is not None:
+            for i, t in self.tensors.items():
+                t |= self.ring.ext[i] | {"ring_tables": self.ring.tables}
+            logger.info(
+                "Ergo monokernel: ring, %d copies a block of rank r - 1's routed "
+                "experts (%d slots), %.1f GiB",
+                hot, ring,
+                sum(v.nbytes * ring // (ring + L.local(self.tp_size))
+                    for d in self.ring.ext.values() for v in d.values()) / 2**30,
+            )  # fmt: skip
         if tpx:
             logger.info(
                 "Ergo monokernel: TP-sharded experts at widths %s, %.1f GiB",
@@ -539,11 +584,14 @@ class ErgoMono:
         self.stash = None
         for i in self.tensors:
             model.layers[i].mono = self
+        own = [s for s, key in self.keys.items() if key.row_owners]
         logger.info_once(
-            "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s",
+            "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s%s%s",
             len(self.tensors),
             ", ".join(map(str, self.widths)),
             *self.packed,
+            ", w2 rows (ReLU² down-row skip)" if self.w2_rows else "",
+            f", row owners at widths {own}" if own else "",
         )
 
     def serves(self, num_tokens: int) -> bool:
@@ -633,10 +681,13 @@ class ErgoMono:
              "res_out": res_out},
             scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
             epoch=self.epoch, layer=i, front=front is not None, rope=rope, kv=kv,
+            aux=i + 1 in self.model.aux_hidden_state_layers,
         )  # fmt: skip
         return res_out, out
 
     def close(self) -> None:
+        if self.ring is not None:
+            self.ring.close()
         self.peer.close()
 
 

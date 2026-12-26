@@ -29,16 +29,18 @@ Every route serves the rows its entry accepts; anything else runs the stock
 path. `amd_kernels` imports are lazy.
 """
 
+import functools
 import importlib
+import inspect
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.logger import init_logger
-from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
+from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, available, covered
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -58,6 +60,44 @@ ROUTES = AmdKernelsRoutes(
     ),
     needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
 )
+
+
+def relu2_row_skip_refusals(vllm_config) -> list[str]:
+    """Why `AmdKernelsConfig.ergo_relu2_row_skip` cannot run in this deployment
+    (every reason; none when it is off). Only the `moe_experts` route, the
+    fused-EP prefill and the expert-parallel monokernel read the re-laid w2, so
+    every other MoE call must take the route."""
+    kc = vllm_config.kernel_config
+    akr = kc.amd_kernels
+    if not akr.ergo_relu2_row_skip:
+        return []
+    reasons = []
+    if "moe_experts" not in ROUTES.resolve(
+        akr.enabled, akr.disabled_routes, available()
+    ):
+        reasons.append(
+            "ergo_relu2_row_skip needs the amd_kernels moe_experts route (ROCm gfx950)"
+        )
+    pc = vllm_config.parallel_config
+    if not pc.enable_expert_parallel:
+        reasons.append("ergo_relu2_row_skip needs expert parallelism")
+    if kc.monokernel and kc.monokernel_tp_experts:
+        reasons.append(
+            "ergo_relu2_row_skip and monokernel_tp_experts exclude each other: the "
+            "TP-sharded copy is sliced from the routed w2 in AITER's layout"
+        )
+    if pc.enable_eplb:
+        reasons.append(
+            "ergo_relu2_row_skip and EPLB exclude each other: the route's fixed "
+            "slot map would miss the rebalancing"
+        )
+    if vllm_config.weight_transfer_config is not None:
+        reasons.append(
+            "ergo_relu2_row_skip and weight transfer exclude each other: "
+            "transferred weights arrive in AITER's layout"
+        )
+    return reasons
+
 
 # Smallest step the MoE routes serve.
 MIN_ROWS = 1
@@ -350,10 +390,22 @@ def contiguous_expert_offset(
     return first if len(local) == num_local else None
 
 
+@functools.cache
+def _full_ring_tables(pool) -> torch.Tensor:
+    """The full ring's tables (no host tables): every expert of block r - 1
+    copied, at its own index, in both halves."""
+    from .. import ring_policy as RP
+
+    t = torch.zeros(RP.T_WORDS, dtype=torch.int32, device=pool.device)
+    t[RP.T_MASK : RP.T_SLOT] = -1
+    t[RP.T_SLOT : RP.T_COUNT] = torch.arange(pool.block).repeat(2 * RP.LAYERS)
+    return t
+
+
 class AkrExperts:
     """Routes `moe_experts` and `moe_router` of one Ergo MoE layer."""
 
-    _warmed = False
+    _warmed: ClassVar[set[bool]] = set()  # w2 layouts (`w2_rows`) warmed up
 
     def __init__(
         self,
@@ -367,6 +419,67 @@ class AkrExperts:
         self.offset, self.routing = offset, routing
         self._serves: dict[tuple, bool] = {}
         self._routes: dict[int, bool] = {}
+        # the ring placement (`attach_ring`)
+        self.ring: Any = None
+        self.ring_layer = 0
+        self.ring_weights: Any = None
+        self.ring_norm: torch.Tensor | None = None
+        self.ring_tables: torch.Tensor | None = None
+
+    def ring_supported(self) -> bool:
+        """Whether the experts kernel runs the ring placement (`ring_tables`) on
+        `ring_policy`'s table layout."""
+        import importlib
+        import inspect
+        import sys
+
+        from .. import ring_policy as RP
+
+        host = sys.modules[type(self.weights).__module__]
+        if "ring_tables" not in inspect.signature(host.mxfp4_experts).parameters:
+            return False
+        kernel = importlib.import_module(f"{host.__package__}.kernel")
+        layout = ("T_PHASE", "T_MASK", "T_SLOT", "T_COUNT", "T_WORDS")
+        return getattr(kernel, "RING_LAYERS", None) == RP.LAYERS and all(
+            getattr(kernel, n, None) == getattr(RP, n) for n in layout
+        )
+
+    def _wrap(self, tensors: dict[str, torch.Tensor]) -> Any:
+        """The route's weights on `tensors` (`ErgoMoE.routed_expert_tensors`),
+        which hold copies of their bytes: w2 stays in the layout it has."""
+        from amd_kernels.moe import relu2_norm_expert_weights
+
+        w = self.weights
+        layout = {"w2_rows": True} if getattr(w, "w2_rows", False) else {}
+        return relu2_norm_expert_weights(
+            tensors["w13"].view(torch.uint8).view(-1, *w.w1.shape[1:]),
+            tensors["w13s"],
+            tensors["w2"].view(torch.uint8).view(-1, *w.w2.shape[1:]),
+            tensors["w2s"],
+            self.top_k,
+            shuffled=True,
+            **layout,
+        )
+
+    def storage_moved(self, tensors: dict[str, torch.Tensor]) -> None:
+        """The rank's experts moved to `tensors`."""
+        self.weights, self.norm_scale = self._wrap(tensors), tensors["enorm"]
+
+    def attach_ring(self, pool: Any, layer: int) -> None:
+        """Run MoE layer `layer`'s experts on the ring placement of `pool`
+        (`mono.ring.RingPool`), whose allocation backs the routed-expert
+        tensors: the rank's experts, then its copy slots."""
+        assert self.offset == pool.rank * pool.block, (self.offset, pool.rank)
+        ext = pool.ext[layer]
+        self.ring_weights = self._wrap(ext)
+        self.ring_norm = ext["enorm"].view(pool.block + pool.slots, -1)
+        self.ring, self.ring_layer = pool, layer
+        self.ring_tables = _full_ring_tables(pool) if pool.static else pool.tables
+
+    @property
+    def w2_rows(self) -> bool:
+        """w2 in the row layout (`AmdKernelsConfig.ergo_relu2_row_skip`)."""
+        return getattr(self.weights, "w2_rows", False)
 
     @classmethod
     def prepare(cls, moe, experts, reason: str | None) -> "AkrExperts | None":
@@ -383,6 +496,13 @@ class AkrExperts:
             )
             if offset is None:
                 reason = "this rank's experts are not one contiguous block"
+        skip: dict[str, Any] = {}
+        if moe.relu2_row_skip:
+            # w2 is re-laid in place for the route's calls
+            skip = {"tokens": moe.max_step_rows, "w2_rows": True}
+            accepted = inspect.signature(prepare_relu2_norm_expert_weights).parameters
+            if reason is None and not skip.keys() <= accepted.keys():
+                reason = "the installed amd_kernels has no w2_rows"
         if reason is None:
             qc = experts.quant_config
             weights = prepare_relu2_norm_expert_weights(
@@ -392,6 +512,7 @@ class AkrExperts:
                 qc.w2_scale,
                 moe.top_k,
                 shuffled=True,
+                **skip,
             )
             if isinstance(weights, str):
                 reason = weights
@@ -418,9 +539,9 @@ class AkrExperts:
         """Compile every variant and allocate the kernels' per-device counters
         and workspaces before graph capture: one bf16-row decode and prefill
         call, and the same on the router's MXFP8 rows."""
-        if AkrExperts._warmed:
+        if self.w2_rows in AkrExperts._warmed:
             return
-        AkrExperts._warmed = True
+        AkrExperts._warmed.add(self.w2_rows)
         dev = self.norm_scale.device
         for n in (MIN_ROWS, 2048):
             x = torch.zeros(
@@ -490,6 +611,20 @@ class AkrExperts:
         out = torch.empty(
             x.shape[0], self.norm_scale.shape[1], dtype=torch.bfloat16, device=x.device
         )
+        if self.ring is not None:
+            return relu2_norm_experts(
+                x,
+                x_scales,
+                self.ring_weights,
+                topk_weights,
+                topk_ids,
+                self.ring_norm,
+                eps,
+                out=out,
+                expert_offset=self.offset,
+                ring_tables=self.ring_tables,
+                ring_layer=self.ring_layer,
+            )
         return relu2_norm_experts(
             x,
             x_scales,
@@ -569,8 +704,11 @@ class AkrFusedEp:
             _fused_ep_runtimes[key] = rt
         mod = importlib.import_module(type(rt).__module__)
         qc = experts.quant_config
+        # w2 in the layout the experts route left it in
+        rows = moe.akr_experts is not None and moe.akr_experts.w2_rows
+        layout = {"w2_rows": True} if rows else {}
         weights = mod.ExpertWeights.from_shuffled(
-            routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale
+            routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale, **layout
         )
         max_tokens = int(getattr(mod, "MAX_TOKENS", 1024))
         norm_scale = ep.all_gather(

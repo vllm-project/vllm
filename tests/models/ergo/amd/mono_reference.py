@@ -17,6 +17,7 @@
   order and its bf16 roundings separate the two.
 """
 
+import inspect
 import json
 import tempfile
 import zlib
@@ -95,6 +96,16 @@ def on_gfx950() -> bool:
     from vllm.platforms.rocm import on_gfx950
 
     return on_gfx950()
+
+
+def w2_rows_ready() -> bool:
+    """Whether the installed amd_kernels lays w2 out in rows
+    (`ergo_relu2_row_skip`)."""
+    try:
+        from amd_kernels.moe import prepare_relu2_norm_expert_weights
+    except ImportError:
+        return False
+    return "w2_rows" in inspect.signature(prepare_relu2_norm_expert_weights).parameters
 
 
 # ---------------------------------------------------------------- the model
@@ -287,12 +298,16 @@ def step_inputs(s: int, tp: int, rank: int, device, seed: int = 0) -> dict:
 
 
 def launch(
-    mono, i: int, s: int, core, residual, positions, kv=None, new_step=True
-) -> dict:
+    mono, i: int, s: int, core, residual, positions, kv=None, new_step=True, aux=True,
+    res_out=None,
+) -> dict:  # fmt: skip
     """Layer `i`'s launch at `s` rows as `ErgoMono._layer` makes it,
     on a new step epoch unless not `new_step` (the launches of one step share
     an epoch, told apart by their layer). `kv`: (mode 1 bf16 / 2 fp8, cache,
     slots, k scale, v scale) for the next layer's insert, None for none.
+    `aux`: as before one of the drafter's auxiliary layers, with every row of
+    `res_out` also on row owners; else the rows of other ranks stay as they were
+    in `res_out` (zeros by default).
     -> its outputs (`out`, `res_out` and, with the front, `q`, `k`, `v`)."""
     from vllm.models.ergo.amd.mono.layer import run_layer
     from vllm.models.ergo.amd.mono.runtime import FRONT_ABI
@@ -300,7 +315,7 @@ def launch(
     layer = mono.model.layers[i]
     dev = residual.device
     out = torch.empty(s, residual.shape[1], dtype=mono.dtype, device=dev)
-    res_out = torch.empty_like(residual)
+    res_out = torch.zeros_like(residual) if res_out is None else res_out
     front, rope = mono.front.get(i, (None, False))
     outs = {"out": out, "res_out": res_out}
     mode = 0
@@ -341,14 +356,30 @@ def launch(
         front=front is not None,
         rope=rope,
         kv=mode,
+        aux=aux,
     )
     return outs
 
 
+def owned_rows(mono, s: int, t: torch.Tensor) -> torch.Tensor:
+    """fp32 `t` `[s, H]` at `s` rows, each row from the rank that computes it
+    (`LayerBuild.row_owners`: rank row % TP), whatever the others hold there;
+    `t` itself on a build where every rank computes every row."""
+    from vllm.distributed import get_tp_group
+
+    if not mono.keys[s].row_owners:
+        return t
+    mine = torch.arange(s, device=t.device)[:, None] % mono.tp_size == mono.rank
+    rows = torch.where(mine, t, 0.0)
+    torch.distributed.all_reduce(rows, group=get_tp_group().device_group)
+    return rows
+
+
 def scratch_views(mono, s: int) -> dict:
     """The launch's own intermediates at `s` rows, from its scratch: `res1`
-    (the residual after attention, fp32), `x` (the MoE input, bf16), `xq` /
-    `xqs` (x in MXFP8: e4m3 codes and e8m0 bytes)."""
+    (the residual after attention, fp32, the rank's own rows of it with row
+    owners: `owned_rows`), `x` (the MoE input, bf16), `xq` / `xqs` (x in MXFP8:
+    e4m3 codes and e8m0 bytes)."""
     from vllm.models.ergo.amd.mono import layout as L
     from vllm.models.ergo.amd.mono.layer import scratch_layout
 

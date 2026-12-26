@@ -14,6 +14,9 @@ recipe's dtypes (`_kv_target` is pointed at them) and are checked byte for
 byte against vLLM's insert of the k / v the launch computed, and, with the
 routed experts off, against the stock path's k / v.
 
+The drafter's auxiliary states are taken before two of the MoE layers: they
+read the residual a launch left, every row of it.
+
 Both with the routed experts expert-parallel and TP-sharded
 (`monokernel_tp_experts`, the widths of at most 15 rows).
 
@@ -31,6 +34,7 @@ from tests.utils import multi_process_parallel
 
 TP = 8
 ROWS = (1, 7, 14, 16)
+AUX_LAYERS = (1, 3)  # the dense layer's residual, a launch's
 
 
 def _step(tp: int, rank: int, device, tpx: bool) -> None:
@@ -51,11 +55,14 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
     with set_current_vllm_config(vc):
         mono = M.make_mono(vc, model, ROWS)
     assert [k.tpx for k in mono.keys.values()] == [tpx and s <= 15 for s in ROWS]
+    row_owners = [k.row_owners for k in mono.keys.values()]
+    assert row_owners == [s > 4 and not k.tpx for s, k in mono.keys.items()]
     tpx_norm_scales = [mono.tpx_tensors[i]["enorm"] for i in M.MOE_LAYERS if tpx]
     tpx_saved = [t.clone() for t in tpx_norm_scales]
     assert all(model.layers[i].mono is mono for i in M.MOE_LAYERS)
     serving = False
     mono.serves = lambda rows: serving and rows in mono.keys
+    model._set_aux_hidden_state_layers(AUX_LAYERS)
     caches = {}
     stock_kv = {}
     names = {i: model.layers[i].attention.attn.layer_name for i in (2, 3)}
@@ -78,6 +85,7 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
     run_layer = mono_layer.run_layer
 
     def record_launch(key, t, **kw):
+        t["res_out"].fill_(torch.nan)  # a row left unwritten shows
         run_layer(key, t, **kw)
         if kw["front"]:
             mono_kv[names[kw["layer"] + 1]] = (t["k_out"], t["v_out"])
@@ -123,7 +131,7 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
             with set_current_vllm_config(vc), set_forward_context(None, vc):
                 stock_kv.clear()
                 serving = False
-                want = model(inp["input_ids"], inp["positions"])
+                want, want_aux = model(inp["input_ids"], inp["positions"])
                 ref_kv = dict(stock_kv)
                 stock_kv.clear()
                 mono_kv.clear()
@@ -131,7 +139,7 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
                 runtime._kv_target, mono_layer.run_layer = kv_target, record_launch
                 serving = True
                 try:
-                    got = model(inp["input_ids"], inp["positions"])
+                    got, got_aux = model(inp["input_ids"], inp["positions"])
                 finally:
                     runtime._kv_target, mono_layer.run_layer = orig
                     serving = False
@@ -142,6 +150,11 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
                 assert set(stock_kv) == set(ref_kv) - fronted, (tag, sorted(stock_kv))
                 assert fronted <= set(ref_kv), (tag, sorted(ref_kv))
             assert M.same_on_every_rank(got), tag
+            for a, b in zip(got_aux, want_aux, strict=True):
+                assert a.isfinite().all() and M.same_on_every_rank(a), tag
+                if not routed:
+                    for j in range(a.shape[0]):
+                        assert M.rel(a[j], b[j]) < 1.5e-2, (tag, j)
             if routed:
                 # The launch's W4A8 experts move each MoE layer's output; the
                 # next layers' routers see that, and a row whose 8th and 9th
