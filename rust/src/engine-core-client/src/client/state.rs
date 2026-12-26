@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,9 +38,26 @@ pub trait RequestObserver: Send + std::fmt::Debug {
 struct TrackedRequest {
     sender: OutputSender,
     engine_id: EngineId,
+    external_req_id: Option<String>,
+    abort_on_add: Option<oneshot::Sender<AbortCompletion>>,
     lora: Option<LoraRequestState>,
     admission_stats_generation: Option<u64>,
     observer: Option<Box<dyn RequestObserver>>,
+}
+
+/// The Add task reports the result of a deferred Abort to its caller.
+pub(super) type AbortCompletion = oneshot::Sender<Result<()>>;
+
+#[derive(Debug)]
+pub(super) enum AbortIds<'a> {
+    Internal(&'a [String]),
+    External(&'a [String]),
+}
+
+#[derive(Default)]
+pub(super) struct AbortBatch {
+    pub by_engine: BTreeMap<EngineId, Vec<String>>,
+    pub pending: Vec<oneshot::Receiver<Result<()>>>,
 }
 
 /// Frontend-side view of one LoRA request's scheduling phase.
@@ -204,6 +221,8 @@ impl RequestRegistry {
             TrackedRequest {
                 sender: tx,
                 engine_id: engine_id.clone(),
+                external_req_id: None,
+                abort_on_add: None,
                 lora,
                 admission_stats_generation,
                 observer: None,
@@ -213,11 +232,19 @@ impl RequestRegistry {
         Ok((engine_id, rx))
     }
 
-    /// Attach an observer to a request just registered. It sees the request's
-    /// outputs and is dropped when the request leaves the registry.
-    pub fn observe(&mut self, request_id: &str, observer: Box<dyn RequestObserver>) {
-        let tracked = (self.requests.get_mut(request_id)).expect("the request was just registered");
-        tracked.observer = Some(observer);
+    /// Attach the external id and observer under the same lock as registration.
+    pub fn start_add(
+        &mut self,
+        request_id: &str,
+        external_req_id: Option<String>,
+        observer: Option<Box<dyn RequestObserver>>,
+    ) -> oneshot::Receiver<AbortCompletion> {
+        let tracked = self.requests.get_mut(request_id).expect("the request was just registered");
+        let (tx, rx) = oneshot::channel();
+        tracked.external_req_id = external_req_id;
+        tracked.abort_on_add = Some(tx);
+        tracked.observer = observer;
+        rx
     }
 
     fn choose_engine_for_request(&mut self, data_parallel_rank: Option<u32>) -> Result<EngineId> {
@@ -243,20 +270,20 @@ impl RequestRegistry {
             .expect("request registry must contain at least one engine"))
     }
 
-    /// Filter the given request IDs to the subset that are still tracked as
-    /// active and can be aborted, grouped by engine.
-    pub fn abortable_request_ids(&self, request_ids: &[String]) -> BTreeMap<EngineId, Vec<String>> {
-        let mut by_engine = BTreeMap::new();
-        for request_id in request_ids {
-            let Some(tracked) = self.requests.get(request_id.as_str()) else {
-                continue;
-            };
-            by_engine
-                .entry(tracked.engine_id.clone())
-                .or_insert_with(Vec::new)
-                .push(request_id.clone());
-        }
-        by_engine
+    /// One external id can name several active requests. An empty list selects
+    /// every request with an external id.
+    pub fn resolve_external_ids(&self, ids: &[String]) -> Vec<String> {
+        let ids: HashSet<_> = ids.iter().collect();
+        self.requests
+            .iter()
+            .filter(|(_, tracked)| {
+                tracked
+                    .external_req_id
+                    .as_ref()
+                    .is_some_and(|id| ids.is_empty() || ids.contains(id))
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Send one output to its request stream. If it indicates the request is
@@ -376,19 +403,19 @@ impl RequestRegistry {
 
     /// Finalize client-initiated aborts: remove each request and push a
     /// terminal output with `finish_reason = Abort` down its stream before the
-    /// sender drops. Returns the request ids that were still active.
+    /// sender drops. A pending Add takes responsibility for its own Abort.
     pub fn abort_many<'a>(
         &mut self,
         request_ids: impl IntoIterator<Item = &'a String>,
         timestamp: f64,
-    ) -> Vec<String> {
-        let mut aborted = Vec::new();
+    ) -> AbortBatch {
+        let mut batch = AbortBatch::default();
         for request_id in request_ids {
-            let Some((mut sender, engine_id)) = self.remove(request_id) else {
+            let Some(mut tracked) = self.remove_tracked(request_id) else {
                 continue;
             };
             let output = EngineCoreStreamOutput {
-                engine_index: engine_id.engine_index().unwrap_or(0),
+                engine_index: tracked.engine_id.engine_index().unwrap_or(0),
                 timestamp,
                 weight_version: None,
                 output: EngineCoreOutput {
@@ -397,16 +424,31 @@ impl RequestRegistry {
                     ..EngineCoreOutput::default()
                 },
             };
-            sender.send(output);
-            aborted.push(request_id.clone());
+            tracked.sender.send(output);
+
+            if let Some(tx) = tracked.abort_on_add
+                && !tx.is_closed()
+            {
+                let (done, rx) = oneshot::channel();
+                if tx.send(done).is_ok() {
+                    batch.pending.push(rx);
+                    continue;
+                }
+            }
+            batch.by_engine.entry(tracked.engine_id).or_default().push(request_id.clone());
         }
-        aborted
+        batch
     }
 
     /// Remove one request from the local registry. Returns the tracked entry if
     /// it exists.
     #[must_use]
     pub fn remove(&mut self, request_id: &str) -> Option<(OutputSender, EngineId)> {
+        self.remove_tracked(request_id)
+            .map(|tracked| (tracked.sender, tracked.engine_id))
+    }
+
+    fn remove_tracked(&mut self, request_id: &str) -> Option<TrackedRequest> {
         let tracked = self.requests.remove(request_id)?;
         if tracked.lora.is_some() {
             self.active_lora_requests -= 1;
@@ -415,7 +457,7 @@ impl RequestRegistry {
             .get_mut(&tracked.engine_id)
             .expect("request registry must track all known engines")
             .record_removal(tracked.admission_stats_generation);
-        Some((tracked.sender, tracked.engine_id))
+        Some(tracked)
     }
 
     fn apply_scheduler_counts(&mut self, engine_index: u32, next: EngineLoadSnapshot) -> bool {
@@ -637,7 +679,7 @@ mod tests {
         for request_id in ["finished", "aborted", "open"] {
             registry.register(request_id.to_string(), None, None, NonZeroU32::MIN).unwrap();
             let observer = RecordingObserver(std::sync::Arc::clone(&events));
-            registry.observe(request_id, Box::new(observer));
+            registry.start_add(request_id, None, Some(Box::new(observer)));
         }
         let take = || std::mem::take(&mut *events.lock()).join(", ");
 
@@ -941,16 +983,37 @@ mod tests {
         assert_eq!(chosen_1, engine_1);
         assert_eq!(chosen_0_again, engine_0);
 
-        let grouped = registry.abortable_request_ids(&[
-            "req-1".to_string(),
-            "req-2".to_string(),
-            "req-3".to_string(),
-        ]);
-        assert_eq!(
-            grouped.get(&engine_0).unwrap(),
-            &vec!["req-1".to_string(), "req-3".to_string()]
+        let batch = registry.abort_many(
+            &[
+                "req-1".to_string(),
+                "req-2".to_string(),
+                "req-3".to_string(),
+            ],
+            0.0,
         );
-        assert_eq!(grouped.get(&engine_1).unwrap(), &vec!["req-2".to_string()]);
+        assert_eq!(batch.by_engine[&engine_0], vec!["req-1", "req-3"]);
+        assert_eq!(batch.by_engine[&engine_1], vec!["req-2"]);
+    }
+
+    #[test]
+    fn external_ids_resolve_only_live_requests_with_matching_external_ids() {
+        let mut registry = RequestRegistry::new(&[connected_engine(EngineId::from(b"engine-0"))]);
+        for (internal, external) in [("a", Some("x")), ("b", Some("x")), ("x", None)] {
+            registry.register(internal.to_string(), None, None, NonZeroU32::MIN).unwrap();
+            registry.start_add(internal, external.map(str::to_string), None);
+        }
+
+        let ids = ["x".to_string(), "x".to_string(), "unknown".to_string()];
+        let mut resolved = registry.resolve_external_ids(&ids);
+        resolved.sort();
+        assert_eq!(resolved, ["a", "b"]);
+        drop(registry.remove("a"));
+        registry.register("a".to_string(), None, None, NonZeroU32::MIN).unwrap();
+        registry.start_add("a", Some("new".to_string()), None);
+        assert_eq!(registry.resolve_external_ids(&ids), ["b"]);
+        drop(registry.remove("b"));
+        assert!(registry.resolve_external_ids(&ids).is_empty());
+        assert_eq!(registry.resolve_external_ids(&[]), ["a"]);
     }
 
     #[test]

@@ -24,7 +24,6 @@ mod aux_output;
 mod encode;
 mod error;
 mod fingerprint;
-mod inflight;
 mod log_stats;
 mod output;
 mod request;
@@ -49,7 +48,6 @@ pub use weight_versions::{WeightVersionSpan, WeightVersions};
 
 use crate::admission::{Admission, AdmissionGuard};
 use crate::encode::EncodeCollector;
-use crate::inflight::{InflightRequests, RequestGuard};
 use crate::log_stats::StatsLogger;
 use crate::request_metrics::{
     ParallelSamplingStats, RequestMetricHandles, RequestMetricsTracker,
@@ -162,9 +160,7 @@ pub trait Llm: Any + Send + Sync {
 ///
 /// This mirrors the narrow public shape of Python `AsyncLLM.generate()` and
 /// `abort()`, but keeps the boundary close to raw engine-core requests and
-/// outputs. It tracks an in-flight external→internal request-id index (see
-/// [`InflightRequests`]) so that aborts issued against external (user-supplied)
-/// ids can be resolved to the internal engine ids that engine-core understands.
+/// outputs. The client resolves external request ids for aborts.
 pub struct EngineCoreLlm {
     client: EngineCoreClient,
     /// Facts from the engine-core startup handshake.
@@ -172,7 +168,6 @@ pub struct EngineCoreLlm {
     randomize_request_id: bool,
     stream_interval: NonZeroU32,
     stats_logger: Option<StatsLogger>,
-    inflight: InflightRequests,
     admission: Admission,
     /// The shm cache whose handles the engine's workers read.
     mm_handouts: Option<Arc<dyn MmHandouts>>,
@@ -221,7 +216,6 @@ impl EngineCoreLlm {
             randomize_request_id: true,
             stream_interval: NonZeroU32::MIN,
             stats_logger: None,
-            inflight: InflightRequests::new(),
             admission,
             mm_handouts: None,
             request_metric_handles,
@@ -403,7 +397,7 @@ impl EngineCoreLlm {
         Ok(streams)
     }
 
-    /// Submit one prepared engine request and track it until its stream drops.
+    /// Submit one prepared engine request and wrap its output stream.
     async fn submit(
         &self,
         engine_request: EngineCoreRequest,
@@ -418,7 +412,7 @@ impl EngineCoreLlm {
         let watermark_requested =
             (engine_request.sampling_params.as_ref()).is_some_and(|p| p.watermarking);
 
-        let (stream, guard) = self.call_tracked(engine_request, admission).await?;
+        let stream = self.call_engine(engine_request, admission).await?;
 
         let request_metrics = RequestMetricsTracker::new(
             self.request_metric_handles(stream.engine_index()),
@@ -434,7 +428,6 @@ impl EngineCoreLlm {
             remote_prefill_cached_tokens,
             stream,
             request_metrics,
-            guard,
         ))
     }
 
@@ -451,7 +444,7 @@ impl EngineCoreLlm {
         let admission = (self.admission).admit(1, prompt_len.into())?.pop();
         let admission = admission.expect("one admission per request");
 
-        let (stream, _guard) = self.call_tracked(engine_request, admission).await?;
+        let stream = self.call_engine(engine_request, admission).await?;
 
         let request_metrics = RequestMetricsTracker::new(
             self.request_metric_handles(stream.engine_index()),
@@ -466,22 +459,13 @@ impl EngineCoreLlm {
             .await
     }
 
-    /// Send one prepared engine request, tracking it for aborts by external ID
-    /// until the returned guard drops. The admission slot is held until the
-    /// engine request finishes.
-    async fn call_tracked(
+    /// Hold the admission slot until the engine request finishes.
+    async fn call_engine(
         &self,
         engine_request: EngineCoreRequest,
         admission: AdmissionGuard,
-    ) -> Result<(EngineCoreOutputStream, RequestGuard)> {
-        let external_request_id = engine_request
-            .external_req_id
-            .clone()
-            .expect("prepare always sets external_req_id");
-        let internal_request_id = engine_request.request_id.clone();
-
-        // Record internal engine-core request ID in the current tracing span.
-        Span::current().record("engine_request_id", &internal_request_id);
+    ) -> Result<EngineCoreOutputStream> {
+        Span::current().record("engine_request_id", &engine_request.request_id);
 
         // A send that fails after this leaves the handles counted but unread,
         // so their items are kept rather than reclaimed before a read.
@@ -490,9 +474,7 @@ impl EngineCoreLlm {
                 message: error.to_string(),
             })?;
         }
-        let stream = self.client.call_observed(engine_request, Box::new(admission)).await?;
-        let guard = self.inflight.track(external_request_id, internal_request_id);
-        Ok((stream, guard))
+        Ok(self.client.call_observed(engine_request, Box::new(admission)).await?)
     }
 
     fn request_metric_handles(&self, engine_index: u32) -> Arc<RequestMetricHandles> {
@@ -503,22 +485,10 @@ impl EngineCoreLlm {
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
     ///
-    /// External ids are resolved to the internal engine ids actually known to
-    /// engine-core (one external id may map to several internal ids). Unknown
-    /// or already-finished ids resolve to nothing and are a safe no-op. The
-    /// tracking entries themselves are removed when the corresponding output
-    /// streams are dropped, not here.
+    /// An empty slice aborts every in-flight request. Returns the number of
+    /// engine requests aborted, where each of a request's `n` samples is one.
     pub async fn abort(&self, external_ids: &[String]) -> Result<usize> {
-        // Empty `external_ids` means abort every in-flight request.
-        let internal_ids = if external_ids.is_empty() {
-            self.inflight.all_internal_ids()
-        } else {
-            self.inflight.resolve(external_ids)
-        };
-        if internal_ids.is_empty() {
-            return Ok(0);
-        }
-        Ok(self.client.abort(&internal_ids).await?)
+        Ok(self.client.abort_by_external_ids(external_ids).await?)
     }
 
     /// Shut down the underlying engine-core client and its background tasks.

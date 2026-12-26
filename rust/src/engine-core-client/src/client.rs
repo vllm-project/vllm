@@ -16,6 +16,7 @@ use tracing::{debug, info, trace};
 
 use crate::client::imp::{ClientInner, run_abort_loop, run_output_dispatcher_loop};
 use crate::client::readiness::{RecheckGuard, run_readiness_loop};
+use crate::client::state::AbortIds;
 use crate::coordinator::CoordinatorHandle;
 use crate::error::{Error, Result, bail_invalid_client_config};
 use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
@@ -838,20 +839,13 @@ impl EngineCoreClient {
         );
 
         let request_id = req.request_id.clone();
-        let lora_name = req.lora_request.as_ref().map(|lora| lora.lora_name.clone());
-        let data_parallel_rank = req.data_parallel_rank;
         let stream_interval = (req.sampling_params.as_ref())
             .and_then(|params| params.stream_interval)
             .unwrap_or(NonZeroU32::MIN);
         let sample_logprobs_width =
             (req.sampling_params.as_ref()).and_then(|params| params.sample_logprobs_width());
-        let (engine_id, rx) = self.inner.register_request(
-            request_id.clone(),
-            lora_name,
-            data_parallel_rank,
-            stream_interval,
-            observer,
-        )?;
+        let (engine_id, rx, abort_on_add) =
+            self.inner.register_request(&req, stream_interval, observer)?;
 
         // Construct the output stream first before actually sending the request to the engine.
         // This ensures that cancelling the future will properly clean up the request registration
@@ -875,7 +869,7 @@ impl EngineCoreClient {
             "registered request to engine"
         );
 
-        let result = self.inner.send_request_to_engine(&engine_id, req, stream).await;
+        let result = self.inner.send_request_to_engine(&engine_id, req, stream, abort_on_add).await;
 
         // Failed to send the request to the engine, roll back the registration.
         if result.is_err() {
@@ -885,25 +879,17 @@ impl EngineCoreClient {
         result
     }
 
-    /// Abort currently in-flight requests by request ID. Returns how many were
-    /// still in flight.
+    /// Abort in-flight requests by internal engine request ID. Returns how many
+    /// were still in flight.
     pub async fn abort(&self, ids: &[String]) -> Result<usize> {
-        let abortable = self.inner.abortable_request_ids(ids)?;
+        self.inner.abort_requests(AbortIds::Internal(ids)).await
+    }
 
-        trace!(request_ids = ?ids, abortable_request_ids = ?abortable, "sending abort request ids");
-
-        if abortable.is_empty() {
-            return Ok(0);
-        }
-
-        // Finalize the consumer streams first, before the engine round-trip.
-        let all_request_ids: Vec<String> = abortable.values().flatten().cloned().collect();
-        let aborted = self.inner.abort_requests_locally(&all_request_ids).len();
-
-        for (engine_id, request_ids) in abortable {
-            self.inner.do_abort_requests(&engine_id, &request_ids).await?;
-        }
-        Ok(aborted)
+    /// Abort all active requests matching the given external IDs. An empty
+    /// slice selects every request with an external ID. Returns the number
+    /// of engine requests aborted.
+    pub async fn abort_by_external_ids(&self, ids: &[String]) -> Result<usize> {
+        self.inner.abort_requests(AbortIds::External(ids)).await
     }
 
     /// Call a typed utility method on all connected engines, returning one
