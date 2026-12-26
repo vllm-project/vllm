@@ -113,6 +113,13 @@ def initialize_layerwise_reload(
 
     With defer_processing=True, only finalize_layerwise_reload triggers processing.
     """
+    # Shard-tracking weight loaders record the shards they write. Drop what cold
+    # start or a previous load recorded, so this reload is checked on its own.
+    for layer in model.modules():
+        pop_missing_shards = getattr(layer, "pop_missing_shards", None)
+        if pop_missing_shards is not None:
+            pop_missing_shards()
+
     for layer in model.modules():
         if getattr(layer, "_skip_layerwise_reload", False):
             continue
@@ -257,6 +264,7 @@ def finalize_layerwise_processing(model: torch.nn.Module, model_config: ModelCon
         model_config: config needed for applying processing to attention layers
 
     """
+    _check_stacked_shards_loaded(model)
     deferred_attn: list[tuple[torch.nn.Module, LayerReloadingInfo]] = []
 
     for layer in model.modules():
@@ -301,6 +309,27 @@ def finalize_layerwise_processing(model: torch.nn.Module, model_config: ModelCon
         info.reset()
 
     LOADING_LAYERS.clear()
+
+
+def _check_stacked_shards_loaded(model: torch.nn.Module) -> None:
+    """Raise if a weighted layer received only some of its checkpoint shards.
+
+    Shard-tracking weight loaders record the shards they receive. A reload that
+    misses one would otherwise materialize the parameter as zeros and process a
+    partially filled layer.
+    """
+    missing: list[str] = []
+    for name, layer in model.named_modules():
+        pop_missing_shards = getattr(layer, "pop_missing_shards", None)
+        if pop_missing_shards is None:
+            continue
+        missing.extend(
+            f"{name}.{shard}" if name else shard for shard in pop_missing_shards()
+        )
+    if missing:
+        raise ValueError(
+            f"Following weights were not loaded from checkpoint: {sorted(missing)}"
+        )
 
 
 def _check_requantization_source_fully_loaded(
