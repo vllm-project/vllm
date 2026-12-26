@@ -60,6 +60,7 @@ from vllm.platforms import CpuArchEnum, current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.sampling_params import BeamSearchParams
 from vllm.transformers_utils.config import (
+    _PATCH_HF_NESTED_ROPE_VALIDATION,
     InvalidSentenceTransformersModulePath,
     _patch_hf_transformers_nested_rope_validation,
     get_pooling_config,
@@ -110,7 +111,7 @@ def test_nested_rope_validation_patch_preserves_flat_rope_parameters(monkeypatch
         "original_max_position_embeddings": 32768,
     }
     PreTrainedConfig.validate_rope(
-        SimpleNamespace(rope_parameters=nested_rope_parameters)
+        SimpleNamespace(model_type="laguna", rope_parameters=nested_rope_parameters)
     )
     assert nested_rope_parameters == {"full_attention": {"rope_type": "default"}}
 
@@ -120,7 +121,7 @@ def test_nested_rope_validation_patch_preserves_flat_rope_parameters(monkeypatch
         "rope_theta": 500000.0,
     }
     PreTrainedConfig.validate_rope(
-        SimpleNamespace(rope_parameters=flat_rope_parameters)
+        SimpleNamespace(model_type="laguna", rope_parameters=flat_rope_parameters)
     )
     assert flat_rope_parameters == {
         "rope_type": "linear",
@@ -128,6 +129,101 @@ def test_nested_rope_validation_patch_preserves_flat_rope_parameters(monkeypatch
         "rope_theta": 500000.0,
     }
     assert len(calls) == 2
+
+
+def test_nested_rope_validation_patch_scoped_to_allowlisted_model_types(monkeypatch):
+    def strict_validate_rope(config, *args, **kwargs):
+        for val in config.rope_parameters.values():
+            val.get("rope_type")
+
+    from transformers import PreTrainedConfig
+
+    monkeypatch.setattr(PreTrainedConfig, "validate_rope", strict_validate_rope)
+    _patch_hf_transformers_nested_rope_validation()
+
+    for model_type in sorted(_PATCH_HF_NESTED_ROPE_VALIDATION):
+        rope = {"full_attention": {"rope_type": "default"}, "rope_theta": 1000000.0}
+        PreTrainedConfig.validate_rope(
+            SimpleNamespace(model_type=model_type, rope_parameters=rope)
+        )
+        assert rope == {"full_attention": {"rope_type": "default"}}
+
+    base_rope = {"full_attention": {"rope_type": "default"}, "rope_theta": 1000000.0}
+    for cfg in (
+        SimpleNamespace(model_type="gemma3_text", rope_parameters=dict(base_rope)),
+        SimpleNamespace(model_type=None, rope_parameters=dict(base_rope)),
+        SimpleNamespace(rope_parameters=dict(base_rope)),
+    ):
+        with pytest.raises(AttributeError):
+            PreTrainedConfig.validate_rope(cfg)
+        assert "rope_theta" in cfg.rope_parameters
+
+
+def test_nested_rope_validation_patch_does_not_mutate_unrelated_hf_config(tmp_path):
+    rope = {
+        "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+        "full_attention": {"rope_type": "default", "rope_theta": 1000000.0},
+        "rope_theta": 1000000.0,
+    }
+    for model_type, architecture in (
+        ("gemma3_text", "Gemma3ForCausalLM"),
+        ("gemma4_text", "Gemma4DSparkModel"),
+    ):
+        model_dir = tmp_path / model_type
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": model_type,
+                    "architectures": [architecture],
+                    "num_hidden_layers": 2,
+                    "layer_types": ["sliding_attention", "full_attention"],
+                    "rope_parameters": rope,
+                }
+            )
+        )
+
+    # Use a fresh process because loading an allowlisted model installs a
+    # Transformers validator for the lifetime of that process.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent("""
+                import sys
+                from pathlib import Path
+
+                from transformers import Gemma4TextConfig
+
+                from vllm.transformers_utils.config import get_config
+
+                root = Path(sys.argv[1])
+
+                def load_gemma3():
+                    try:
+                        config = get_config(
+                            root / "gemma3_text", trust_remote_code=False
+                        )
+                    except AttributeError as exc:
+                        # Older Transformers rejects shared scalar entries.
+                        assert "has no attribute 'get'" in str(exc)
+                        return None
+                    assert config.rope_parameters["rope_theta"] == 1000000.0
+                    return config.rope_parameters
+
+                before = load_gemma3()
+                gemma4 = get_config(root / "gemma4_text", trust_remote_code=False)
+                assert "rope_theta" not in gemma4.rope_parameters
+                # The loader also strips shared entries before construction.
+                # A subsequent direct load checks that it installed the validator.
+                direct = Gemma4TextConfig.from_pretrained(root / "gemma4_text")
+                assert "rope_theta" not in direct.rope_parameters
+                assert load_gemma3() == before
+            """),
+            str(tmp_path),
+        ],
+        check=True,
+    )
 
 
 def test_dspark_adaptive_verification_separates_graph_cache():
