@@ -127,7 +127,7 @@ struct alignas(16) TokenSmem {
   __nv_bfloat16 out[kDimV];
   float decay;
   float beta;
-  float sum_square;
+  float sum_square[2];  // SplitV=2 stores two warp partials in BI mode.
 };
 
 __device__ __forceinline__ float sigmoid_fast(float x) {
@@ -179,7 +179,7 @@ __device__ __forceinline__ Sum2 warp_reduce_sum_pair(float x, float y) {
 // SplitV CTAs along blockIdx.z, so small batches fill more SMs. The gated
 // RMSNorm over V then needs the partial sums of the other CTAs (via DSMEM).
 template <typename StateT, int ValueHeadsPerKeyHead, bool SigmoidGate,
-          int SplitV>
+          int SplitV, bool BatchInvariant>
 __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
     const __nv_bfloat16* __restrict__ mixed_qkv,
     const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
@@ -423,13 +423,25 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
     for (int i = 0; i < kValuesPerLane; ++i) {
       const float value =
           __bfloat162float(tokens[t].out[slice_begin + lane + i * 32]);
-      sum_square += value * value;
+      if constexpr (BatchInvariant) {
+        // Match SplitV=4: reduce each 32-value group before adding groups.
+        const float partial = warp_reduce_sum(value * value);
+        if constexpr (SplitV == 1) {
+          sum_square = __fadd_rn(sum_square, partial);
+        } else if (lane == 0) {
+          tokens[t].sum_square[i] = partial;
+        }
+      } else {
+        sum_square += value * value;
+      }
     }
-    sum_square = warp_reduce_sum(sum_square);
+    if constexpr (!BatchInvariant) {
+      sum_square = warp_reduce_sum(sum_square);
+    }
     if constexpr (SplitV == 1) {
       write_token(t, sum_square);
-    } else if (lane == 0) {
-      tokens[t].sum_square = sum_square;
+    } else if (!BatchInvariant && lane == 0) {
+      tokens[t].sum_square[0] = sum_square;
     }
   }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -441,7 +453,12 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
       float sum_square = 0.0f;
   #pragma unroll
       for (int rank = 0; rank < SplitV; ++rank) {
-        sum_square += *cluster.map_shared_rank(&tokens[t].sum_square, rank);
+        const float* partials =
+            cluster.map_shared_rank(tokens[t].sum_square, rank);
+  #pragma unroll
+        for (int i = 0; i < (BatchInvariant ? kValuesPerLane : 1); ++i) {
+          sum_square += partials[i];
+        }
       }
       write_token(t, sum_square);
     }
@@ -471,12 +488,12 @@ int choose_split_v(int num_blocks, int cta_smem_bytes, int major, int num_sms,
 }
 
 template <typename StateT, int ValueHeadsPerKeyHead, bool SigmoidGate,
-          int SplitV, typename... Args>
+          int SplitV, bool BatchInvariant, typename... Args>
 cudaError_t launch_split(dim3 grid, cudaStream_t stream, int token_smem_bytes,
                          bool launch_pdl, Args... args) {
   const auto kernel =
       gdn_decode_post_conv_mtp_kernel<StateT, ValueHeadsPerKeyHead, SigmoidGate,
-                                      SplitV>;
+                                      SplitV, BatchInvariant>;
   // With the state chunks, a full window exceeds the default 48 KB per CTA.
   const cudaError_t error =
       cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
@@ -518,7 +535,8 @@ void launch_gdn_decode_post_conv_mtp(
     torch::stable::Tensor& state, torch::stable::Tensor const& norm_weight,
     torch::stable::Tensor& out, const __nv_bfloat16* a, const __nv_bfloat16* b,
     const __nv_bfloat16* output_gate, int num_key_heads, int num_value_heads,
-    double scale, double norm_eps, GdnDecodeStrides strides, bool enable_pdl) {
+    double scale, double norm_eps, GdnDecodeStrides strides, bool enable_pdl,
+    bool batch_invariant) {
   using torch::headeronly::ScalarType;
 
   const auto dt_bias_scalar_type = dt_bias.scalar_type();
@@ -546,7 +564,7 @@ void launch_gdn_decode_post_conv_mtp(
   const bool launch_pdl = enable_pdl && major >= 9;
   // Without a V split, 16-bit state runs fused_gdn_decode_16bit_kernel.cu.
   if constexpr (!std::is_same_v<StateT, float>) {
-    if (split_v == 1) {
+    if (split_v == 1 && !batch_invariant) {
       const cudaError_t error =
           launch_gdn_decode_post_conv_mtp_16bit<StateT, ValueHeadsPerKeyHead,
                                                 SigmoidGate>(
@@ -569,8 +587,9 @@ void launch_gdn_decode_post_conv_mtp(
       return;
     }
   }
-  const auto launch = [&]<int SplitV>() {
-    return launch_split<StateT, ValueHeadsPerKeyHead, SigmoidGate, SplitV>(
+  const auto launch = [&]<int SplitV, bool BatchInvariant = false>() {
+    return launch_split<StateT, ValueHeadsPerKeyHead, SigmoidGate, SplitV,
+                        BatchInvariant>(
         dim3(num_requests, num_value_heads, SplitV), stream, token_smem_bytes,
         launch_pdl, static_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr()), a,
         b, static_cast<const float*>(a_log.data_ptr()), dt_bias.data_ptr(),
@@ -583,9 +602,12 @@ void launch_gdn_decode_post_conv_mtp(
         dt_bias_type, norm_weight.scalar_type() == ScalarType::BFloat16,
         static_cast<float>(scale), static_cast<float>(norm_eps), strides);
   };
-  const cudaError_t error = split_v == 4   ? launch.template operator()<4>()
-                            : split_v == 2 ? launch.template operator()<2>()
-                                           : launch.template operator()<1>();
+  const cudaError_t error =
+      split_v == 4      ? launch.template operator()<4>()
+      : batch_invariant ? (split_v == 2 ? launch.template operator()<2, true>()
+                                        : launch.template operator()<1, true>())
+      : split_v == 2    ? launch.template operator()<2>()
+                        : launch.template operator()<1>();
   STD_TORCH_CHECK(error == cudaSuccess,
                   "GDN decode MTP post-conv kernel launch failed: ",
                   cudaGetErrorString(error));
@@ -603,7 +625,7 @@ void fused_gdn_decode_post_conv_mtp(
     torch::stable::Tensor& state, torch::stable::Tensor const& output_gate,
     torch::stable::Tensor const& norm_weight, torch::stable::Tensor& out,
     double scale, double norm_eps, const std::string& output_gate_activation,
-    bool enable_pdl) {
+    bool enable_pdl, bool batch_invariant) {
   using torch::headeronly::ScalarType;
 
   STD_TORCH_CHECK(
@@ -735,7 +757,7 @@ void fused_gdn_decode_post_conv_mtp(
         mixed_qkv, a_log, dt_bias, state_indices, cu_seqlens,
         num_accepted_tokens, state, norm_weight, out, a_ptr, b_ptr,
         output_gate_ptr, num_key_heads, num_value_heads, scale, norm_eps,
-        strides, enable_pdl);
+        strides, enable_pdl, batch_invariant);
   };
   const auto dispatch_state_type = [&]<int ValueHeadsPerKeyHead>() {
     if (state_scalar_type == ScalarType::Float) {

@@ -21,10 +21,11 @@ from utils import (
 
 import vllm.envs as envs
 from tests.utils import multi_gpu_test
-from vllm import LLM, SamplingParams
+from vllm import LLM, RequestOutput, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import get_config
+from vllm.v1.metrics.reader import Counter
 
 
 @skip_unsupported
@@ -455,9 +456,130 @@ def test_logprobs_bitwise_batch_invariance_ragged_chunked_prefill(backend):
 
 
 @skip_unsupported
+@pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN MTP")
+@pytest.mark.parametrize(
+    "num_speculative_tokens,cache", [(3, False), (8, False), (3, True)]
+)
+def test_gdn_mtp_batch_invariance(num_speculative_tokens, cache, monkeypatch):
+    """Verify A while a late, chunked prompt prefills, then check both outputs."""
+    # Keep step statistics synchronous with the requests submitted below.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    llm = LLM(
+        model=TEST_MODEL,
+        max_num_seqs=16,
+        max_model_len=2048,
+        max_num_batched_tokens=512,
+        enable_prefix_caching=cache,
+        async_scheduling=False,
+        disable_log_stats=False,
+        gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")),
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": num_speculative_tokens,
+        },
+    )
+    sp = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True, logprobs=5)
+    prompt = "Continue the sequence: 1, 2, 3, 4, 5, 6,"
+    filler = TokensPrompt(prompt_token_ids=list(range(1000, 2536)))
+
+    def accepted():
+        return sum(
+            m.value
+            for m in llm.get_metrics()
+            if isinstance(m, Counter)
+            and m.name == "vllm:spec_decode_num_accepted_tokens"
+        )
+
+    engine = llm.llm_engine
+    try:
+        (alone,) = llm.generate([prompt], sp.clone(), use_tqdm=False)
+        (long_alone,) = llm.generate([filler], sp.clone(), use_tqdm=False)
+        if cache:
+            llm.reset_prefix_cache()
+        engine.add_request("a", prompt, sp.clone())
+        while engine.has_unfinished_requests():
+            if any(
+                isinstance(o, RequestOutput) and len(o.outputs[0].token_ids) >= 2
+                for o in engine.step()
+            ):
+                break
+        engine.add_request("filler", filler, sp.clone())
+        before = accepted()
+        results = {}
+        step = 0
+        while engine.has_unfinished_requests():
+            for output in engine.step():
+                if output.finished:
+                    results[output.request_id] = output
+            step += 1
+            # Only A can verify drafts during the first three filler chunks.
+            if step == 3:
+                assert accepted() > before
+        pairs = [(alone, results["a"]), (long_alone, results["filler"])]
+        if cache:
+            before = accepted()
+            (hit,) = llm.generate([filler], sp, use_tqdm=False)
+            assert hit.num_cached_tokens and accepted() > before
+            pairs.append((long_alone, hit))
+        elif num_speculative_tokens == 3:
+            # Cross the CUDA V-split threshold even on small GDN models.
+            batch = llm.generate([prompt] * 16, sp, use_tqdm=False)
+            pairs.append((alone, batch[0]))
+        for reference, result in pairs:
+            expected, tokens = _extract_step_logprobs(reference)
+            actual, mixed_tokens = _extract_step_logprobs(result)
+            assert tokens == mixed_tokens
+            assert torch.equal(expected, actual)
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+
+
+@skip_unsupported
+@pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN MTP")
+@pytest.mark.xfail(
+    reason="MTP late join (#74388): https://github.com/vllm-project/vllm/issues/74388",
+    raises=AssertionError,
+    strict=False,
+)
+def test_gdn_mtp_one_token_late_join():
+    """Compare a fresh one-token prompt alone and during MTP verification."""
+    llm = LLM_with_max_seqs(
+        model=TEST_MODEL,
+        max_num_seqs=4,
+        gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")),
+        max_model_len=2048,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+    )
+    sp = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True, logprobs=5)
+    short = TokensPrompt(prompt_token_ids=[1010])
+    try:
+        (alone,) = llm.generate([short], sp.clone(), use_tqdm=False)
+        llm.enqueue(
+            ["Continue the sequence: 1, 2, 3, 4, 5, 6,"], sp.clone(), use_tqdm=False
+        )
+        engine = llm.llm_engine
+        # Prefill the first request and run two MTP verification steps.
+        for _ in range(3):
+            engine.step()
+        if not engine.has_unfinished_requests():
+            pytest.fail("MTP request finished before the late join")
+        llm.enqueue([short], sp.clone(), use_tqdm=False)
+        _, joined = llm.wait_for_completion(use_tqdm=False)
+        if joined.prompt_token_ids != short["prompt_token_ids"]:
+            pytest.fail("Expected the one-token prompt as the second result")
+        expected, tokens = _extract_step_logprobs(alone)
+        actual, joined_tokens = _extract_step_logprobs(joined)
+        assert tokens == joined_tokens
+        assert torch.equal(expected, actual)
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+
+
+@skip_unsupported
 @pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN prefill chunks and state hits")
 @pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["split", "hit"])
-def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
+@pytest.mark.parametrize("mtp", [False, True], ids=["no_mtp", "mtp3"])
+def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching, mtp):
     """A prompt split one token before its end, or resumed from a cache hit."""
     budget = 512
     llm = LLM_with_max_seqs(
@@ -466,6 +588,9 @@ def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
         gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")),
         max_model_len=8192,
         max_num_batched_tokens=budget,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3}
+        if mtp
+        else None,
         enable_prefix_caching=enable_prefix_caching,
     )
     sp = SamplingParams(temperature=0.0, max_tokens=8, ignore_eos=True, logprobs=5)
@@ -1344,6 +1469,7 @@ def LLM_with_max_seqs(
     kernel_config: dict | None = None,
     max_num_batched_tokens: int | None = None,
     enable_prefix_caching: bool = False,
+    speculative_config: dict | None = None,
 ) -> LLM:
     """Helper to construct an LLM with a specific max_num_seqs (batch-size limit)
     using the high-level v1 LLM API, while constraining memory usage.
@@ -1362,6 +1488,7 @@ def LLM_with_max_seqs(
         tensor_parallel_size=int(os.getenv("VLLM_TP_SIZE", "1")),
         enable_prefix_caching=enable_prefix_caching,
         attention_config=attention_config,
+        speculative_config=speculative_config,
         # Enable for MOE models
         # enable_expert_parallel=True,
         **extra_kwargs,
