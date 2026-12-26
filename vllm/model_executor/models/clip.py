@@ -20,8 +20,10 @@ from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict, MultiModalInput
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
-from vllm.model_executor.layers.conv import Conv2dLayer
-from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    PatchProjection,
+    build_mm_input_norm,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -314,7 +316,7 @@ class CLIPTextEmbeddings(nn.Module):
 
 
 class CLIPVisionEmbeddings(nn.Module):
-    def __init__(self, config: CLIPVisionConfig):
+    def __init__(self, config: CLIPVisionConfig, input_norm: nn.Module | None = None):
         super().__init__()
         self.config = config
         self.embed_dim = config.hidden_size
@@ -324,13 +326,8 @@ class CLIPVisionEmbeddings(nn.Module):
 
         self.class_embedding = nn.Parameter(torch.randn(self.embed_dim))
 
-        self.patch_embedding = Conv2dLayer(
-            in_channels=config.num_channels,
-            out_channels=self.embed_dim,
-            kernel_size=self.patch_size,
-            stride=self.patch_size,
-            bias=False,
-        )
+        self.input_norm = input_norm
+        self.patch_embedding = PatchProjection(config, bias=False)
 
         self.num_patches = (self.image_size // self.patch_size) ** 2
         self.num_positions = self.num_patches + 1
@@ -343,10 +340,7 @@ class CLIPVisionEmbeddings(nn.Module):
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         batch_size = pixel_values.shape[0]
-        target_dtype = self.patch_embedding.weight.dtype
-        patch_embeds = self.patch_embedding(
-            pixel_values.to(dtype=target_dtype)
-        )  # shape = [*, width, grid, grid]
+        patch_embeds = self.patch_embedding(pixel_values, input_norm=self.input_norm)
         patch_embeds = patch_embeds.flatten(2).transpose(1, 2)
 
         class_embeds = self.class_embedding.expand(batch_size, 1, -1)
@@ -638,13 +632,14 @@ class CLIPVisionTransformer(nn.Module):
         num_hidden_layers_override: int | None = None,
         require_post_norm: bool | None = None,
         prefix: str = "",
+        input_norm: nn.Module | None = None,
     ) -> None:
         super().__init__()
 
         self.config = config
         embed_dim = config.hidden_size
 
-        self.embeddings = CLIPVisionEmbeddings(config)
+        self.embeddings = CLIPVisionEmbeddings(config, input_norm=input_norm)
 
         # NOTE: This typo of "layrnorm" is not fixed on purpose to match
         # the original transformers code and name of the model weights.
@@ -737,12 +732,14 @@ class CLIPVisionModel(nn.Module):
         num_hidden_layers_override: int | None = None,
         require_post_norm: bool | None = None,
         prefix: str = "",
+        input_norm: nn.Module | None = None,
     ) -> None:
         super().__init__()
 
         self.vision_model = CLIPVisionTransformer(
             config=config,
             quant_config=quant_config,
+            input_norm=input_norm,
             num_hidden_layers_override=num_hidden_layers_override,
             require_post_norm=require_post_norm,
             prefix=maybe_prefix(prefix, "vision_model"),
@@ -820,13 +817,11 @@ class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
             )
 
         with self._mark_tower_model(vllm_config, "image"):
-            self.input_norm = build_mm_input_norm(
-                vllm_config.model_config, layout="bchw"
-            )
             self.vision_model = CLIPVisionTransformer(
                 vision_config,
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "vision_model"),
+                input_norm=build_mm_input_norm(vllm_config.model_config),
             )
             self.visual_projection = nn.Linear(
                 self.vision_embed_dim,
@@ -865,6 +860,11 @@ class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
         pixel_values: torch.Tensor,
         feature_select_strategy: VisionFeatureSelectStrategy | None = None,
     ) -> torch.Tensor:
+        """Encode BCHW pixels from the image processor.
+
+        Pass raw uint8 pixels when `mm_device_do_normalize` is enabled and
+        processor-normalized pixels otherwise.
+        """
         if feature_select_strategy is None:
             assert self.pooler_config.seq_pooling_type is not None
             feature_select_strategy = _get_vision_feature_select_strategy(
@@ -896,7 +896,7 @@ class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
         )
 
     def _process_image_inputs(self, inputs: CLIPImagePixelInputs) -> torch.Tensor:
-        pixel_values = self.input_norm(inputs["data"], self.vision_model.dtype)
+        pixel_values = inputs["data"]
 
         return self.get_image_features(pixel_values)
 

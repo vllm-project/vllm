@@ -246,7 +246,6 @@ class Eagle2_5_VLForConditionalGeneration(
                     image_mean=list(SIGLIP_MEAN),
                     image_std=list(SIGLIP_STD),
                     rescale_factor=1 / 255,
-                    layout="bchw",
                 )
                 if self.multimodal_config.mm_device_do_normalize
                 else None

@@ -501,9 +501,7 @@ class Granite4VisionForConditionalGeneration(
 
         # ----- Vision tower + projectors (marked as tower) -----
         with self._mark_tower_model(vllm_config, "image"):
-            self.input_norm = build_mm_input_norm(
-                vllm_config.model_config, layout="bchw"
-            )
+            self.input_norm = build_mm_input_norm(vllm_config.model_config)
             # Do NOT use init_vision_tower_for_llava here — it truncates the
             # encoder to vision_feature_layer depth. Deepstack needs ALL hidden
             # states (deepstack_layer_map uses negative indices into the full
@@ -607,7 +605,7 @@ class Granite4VisionForConditionalGeneration(
         vt = self.vision_tower
         vm = vt.vision_model if hasattr(vt, "vision_model") else vt
 
-        hidden_states = vm.embeddings(self.input_norm(pixel_values, vt.dtype))
+        hidden_states = vm.embeddings(pixel_values, input_norm=self.input_norm)
         all_hidden_states = vm.encoder(
             inputs_embeds=hidden_states,
             return_all_hidden_states=True,

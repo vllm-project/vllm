@@ -21,10 +21,14 @@ import math
 from typing import Literal, NamedTuple, get_args
 
 import torch
+import torch.nn.functional as F
 from torch import nn
+from transformers import CLIPVisionConfig, SiglipVisionConfig
 
 from vllm.config import ModelConfig
 from vllm.model_executor.custom_op import CustomOp
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.transformers_utils.processor import get_processor_config
 from vllm.triton_utils import tl, triton
 
@@ -420,3 +424,41 @@ def build_mm_input_norm(
         channel=len(params.image_mean),
         layout=layout,
     )
+
+
+class PatchProjection(nn.Conv2d):
+    """Project non-overlapping patches of a BCHW image with a linear layer.
+
+    The output shape is (batch, embed_dim, grid_h, grid_w).
+    """
+
+    def __init__(self, config: CLIPVisionConfig | SiglipVisionConfig, *, bias: bool):
+        super().__init__(
+            config.num_channels,
+            config.hidden_size,
+            config.patch_size,
+            stride=config.patch_size,
+            bias=bias,
+        )
+        set_weight_attrs(self.weight, {"weight_loader": self.weight_loader})
+
+    @staticmethod
+    def weight_loader(param: torch.Tensor, weight: torch.Tensor) -> None:
+        if weight.ndim == 2:
+            weight = weight.unflatten(1, param.shape[1:])
+        default_weight_loader(param, weight)
+
+    def forward(
+        self, pixel_values: torch.Tensor, *, input_norm: nn.Module | None = None
+    ) -> torch.Tensor:
+        batch, channels, height, width = pixel_values.shape
+        p = self.kernel_size[0]
+        # Like a stride-p Conv2d without padding, unfold drops partial edge patches.
+        patches = pixel_values.unfold(2, p, p).unfold(3, p, p)
+        # One row per patch keeps L = p**2 for every image resolution.
+        patches = patches.permute(0, 2, 3, 1, 4, 5).reshape(-1, channels * p**2)
+        if input_norm is not None:
+            patches = input_norm(patches, self.weight.dtype)
+        out = F.linear(patches.to(self.weight), self.weight.flatten(1), self.bias)
+        grid = out.view(batch, height // p, width // p, self.out_channels)
+        return grid.movedim(-1, 1)
