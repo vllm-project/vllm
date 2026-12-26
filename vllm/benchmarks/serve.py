@@ -76,6 +76,9 @@ _SENSITIVE_ARG_FIELDS = ("header",)
 SERVER_CHAT_TEMPLATE_KWARGS_BACKENDS = (
     "openai-chat",
     "openai-responses",
+    "openai-embeddings-chat",
+    "openai-embeddings-clip",
+    "openai-embeddings-vlm2vec",
     "vllm-systemone",
 )
 
@@ -2142,9 +2145,9 @@ def add_cli_args(parser: FlexibleArgumentParser):
         help="A JSON string of kwargs for the chat template. With a completion "
         "backend they are forwarded to the tokenizer's apply_chat_template when a "
         "dataset renders prompts client-side (e.g. custom / speed_bench). With "
-        "--backend openai-chat, openai-responses or vllm-systemone, the server "
-        "renders the template, so they are sent as `chat_template_kwargs` in "
-        "each request. "
+        "openai-chat, openai-responses, vllm-systemone and the chat-based "
+        "OpenAI embeddings backends, the server renders the template, so they "
+        "are sent as `chat_template_kwargs` in each request. "
         "Example: '{\"thinking\": true}' to enable reasoning models.",
     )
     parser.add_argument(
