@@ -12,6 +12,7 @@ from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.mamba.abstract import (
+    MambaBase,
     get_kv_cache_checkpoint_alignment,
     get_mamba_num_speculative_blocks,
 )
@@ -260,10 +261,14 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         _, self.gdn_prefill_backend = _resolve_gdn_prefill_backend(vllm_config)
         self._check_chunk_metadata_override(type(self), self.gdn_prefill_backend)
         checkpoint_alignment = self.checkpoint_alignment
-        additional_config = vllm_config.additional_config
+        forward_context = vllm_config.compilation_config.static_forward_context
+        has_flashinfer_kda_layers = any(
+            isinstance(layer := forward_context.get(name), MambaBase)
+            and layer.uses_flashinfer_kda_checkpoints
+            for name in layer_names
+        )
         self.plan_flashinfer_kda_checkpoints = (
-            isinstance(additional_config, dict)
-            and additional_config.get("kda_prefill_backend") == "flashinfer"
+            has_flashinfer_kda_layers
             and checkpoint_alignment is not None
             and checkpoint_alignment % FLASHINFER_KDA_CHECKPOINT_ALIGNMENT == 0
         )
