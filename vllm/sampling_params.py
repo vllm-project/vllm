@@ -1537,6 +1537,14 @@ class BeamSearchParams(
     def configure_logprobs(
         self, sampling_params: SamplingParams, config: "VllmConfig"
     ) -> None:
+        mode = config.model_config.logprobs_mode
+        if mode in ("raw_logits", "processed_logits"):
+            raise VLLMValidationError(
+                "Beam search requires logprobs_mode='raw_logprobs' or "
+                "'processed_logprobs' to compare sequence probabilities.",
+                parameter="logprobs_mode",
+                value=mode,
+            )
         ids = self.allowed_token_ids
         if ids is None:
             return
