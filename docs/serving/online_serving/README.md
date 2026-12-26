@@ -195,6 +195,8 @@ For further details on derenderer APIs, please refer to [this page](derenderer.m
 
 ## Elastic Expert Parallelism (EEP)
 
+With asynchronous EPLB, workers start the CPU policy process during scale-up preparation and reuse it during commit. Expert migration starts after the new communication groups are active. Scheduling can still pause during commit.
+
 - `/scale_elastic_ep` - Trigger scaling operations
 - `/is_scaling_elastic_ep` - Check if scaling is in progress
 

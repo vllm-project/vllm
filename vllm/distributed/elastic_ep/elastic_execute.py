@@ -636,9 +636,6 @@ class ElasticEPScalingExecutor:
         eplb_state.expert_rearrangement_step = 0
         eplb_state.is_async = is_async_enabled
         # Start the async worker thread if it doesn't exist yet (idempotent).
-        # This is needed for new workers after scale-up: they create EplbState
-        # in setup_eplb_from_mapping() but don't start the thread there because
-        # groups aren't ready yet.
         eplb_state.start_async_loop()
         if get_ep_group().rank == 0:
             logger.info(
@@ -750,6 +747,7 @@ class ElasticEPScalingExecutor:
             kernel_warmup(self.worker, process_local_only=True)
         if self._can_reuse_fused_moe_kernel():
             self.warm_and_capture()
+        self.worker.model_runner.eplb_state.prepare_policy_process()
 
     def warm_and_capture(self) -> None:
         # Not at module level: the frontend imports this module too.
