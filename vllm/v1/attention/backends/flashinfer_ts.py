@@ -426,13 +426,15 @@ class FlashInferTSImpl(AttentionImpl[FlashInferTSMetadata]):
         kernel_dtype = _ts_output_dtype(q.dtype, out.dtype)
         needs_cast = kernel_dtype is not out.dtype
         kernel_out = torch.empty_like(out, dtype=kernel_dtype) if needs_cast else out
+        # Only an FP8 query was quantized with the layer's q scale.
+        q_scale = layer._q_scale_float if q.dtype is torch.float8_e4m3fn else 1.0
 
         attn_metadata.wrapper.run(
             q=q,
             paged_kv_cache=(k_cache, v_cache),
             seq_lens_kv=attn_metadata.seq_lens,
             block_tables=attn_metadata.block_table,
-            softmax_scale=self.scale * layer._q_scale_float * layer._k_scale_float,
+            softmax_scale=self.scale * q_scale * layer._k_scale_float,
             output_scale=layer._v_scale_float,
             out=kernel_out,
             validate=False,
