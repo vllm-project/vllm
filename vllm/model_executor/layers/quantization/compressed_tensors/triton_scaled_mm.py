@@ -37,6 +37,8 @@ def scaled_mm_kernel(
     stride_bn,
     stride_cm,
     stride_cn,
+    stride_scale_a,
+    stride_scale_b,
     ACCUMULATOR_DTYPE: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -75,13 +77,13 @@ def scaled_mm_kernel(
     # appropriate offsets and masks for each case. Same goes for
     # BLOCK_SIZE_SCALE_B.
     offsets_scale_am = (
-        tl.arange(0, BLOCK_SIZE_SCALE_A)
+        tl.arange(0, BLOCK_SIZE_SCALE_A).to(tl.int64)
         + (BLOCK_SIZE_SCALE_A > 1) * pid_m * BLOCK_SIZE_M
     )
     masks_scale_am = offsets_scale_am < M
 
     offsets_scale_bn = (
-        tl.arange(0, BLOCK_SIZE_SCALE_B)
+        tl.arange(0, BLOCK_SIZE_SCALE_B).to(tl.int64)
         + (BLOCK_SIZE_SCALE_B > 1) * pid_n * BLOCK_SIZE_N
     )
     masks_scale_bn = offsets_scale_bn < N
@@ -89,8 +91,8 @@ def scaled_mm_kernel(
     a_ptrs = a_ptr + offsets_a
     b_ptrs = b_ptr + offsets_b
 
-    scale_a_ptrs = scale_a_ptr + offsets_scale_am
-    scale_b_ptrs = scale_b_ptr + offsets_scale_bn
+    scale_a_ptrs = scale_a_ptr + offsets_scale_am * stride_scale_a
+    scale_b_ptrs = scale_b_ptr + offsets_scale_bn * stride_scale_b
 
     if USE_TD:
         a_desc = tl.make_tensor_descriptor(
@@ -292,6 +294,8 @@ def triton_scaled_mm(
         weight.stride(1),
         result.stride(0),
         result.stride(1),
+        scale_a.stride(0),
+        scale_b.stride(0),
         accumulator_dtype,
         BLOCK_SIZE_M=block_size_m,
         BLOCK_SIZE_N=block_size_n,
