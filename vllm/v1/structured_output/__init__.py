@@ -141,6 +141,9 @@ class StructuredOutputManager:
                 vocab_size=vocab_size,
             )
         elif backend_name == "guidance":
+            # A frontend that does not hold the tokenizer cannot check this
+            # before the request reaches the engine.
+            GuidanceBackend.validate_tokenizer(self.tokenizer)
             backend = GuidanceBackend(
                 self.vllm_config,
                 tokenizer=self.tokenizer,
