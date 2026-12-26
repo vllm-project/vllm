@@ -474,6 +474,10 @@ def split_audio(
         raise ValueError(
             f"split_audio expects mono audio, got shape {audio_data.shape}"
         )
+    if overlap_duration_s < 0:
+        raise ValueError(
+            f"overlap_duration_s must be non-negative, got {overlap_duration_s}"
+        )
 
     chunk_size = int(sample_rate * max_clip_duration_s)
     overlap_size = int(sample_rate * overlap_duration_s)

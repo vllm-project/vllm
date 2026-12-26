@@ -913,6 +913,20 @@ class TestAudioChunking:
         # from start_idx, so the quietest scanned window starts at 19200.
         assert split_idx == 19200
 
+    @pytest.mark.cpu_test
+    def test_split_audio_rejects_negative_overlap(self):
+        """Negative overlap must fail before it produces invalid chunk bounds."""
+        audio = np.arange(30, dtype=np.float32)
+
+        with pytest.raises(ValueError, match="overlap_duration_s must be non-negative"):
+            split_audio(
+                audio_data=audio,
+                sample_rate=10,
+                max_clip_duration_s=1.0,
+                overlap_duration_s=-1.0,
+                min_energy_window_size=1,
+            )
+
     def test_split_audio_rejects_multi_channel(self):
         """Chunking is mono-only; stereo must fail loudly rather than silently.
 
