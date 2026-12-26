@@ -240,6 +240,10 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_worker is not None:
             self.connector_worker.checkpoint_restore()
 
+    def unregister_kv_caches(self) -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.unregister_kv_caches()
+
     def restore_kv_caches(self) -> None:
         # The GPU cache only becomes resident after checkpoint_restore.
         assert self.connector_worker is not None

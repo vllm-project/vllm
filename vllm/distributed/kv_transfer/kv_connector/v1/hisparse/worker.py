@@ -1050,12 +1050,14 @@ class HiSparseConnectorWorker:
         self.host_write_event = self.host_write_events[1]
         self._next_host_write_event = 0
 
-    def checkpoint_prepare(self) -> None:
-        # The engine has drained transfers and synchronized all workers. Never
-        # enqueue a deferred draft mirror against the discarded GPU cache.
+    def unregister_kv_caches(self) -> None:
+        # Deferred work must not outlive the discarded GPU cache.
         self._draft_mirror_pending = False
         self._pending_invalid_block_ids.clear()
+        self._metrics_pending = False
         self._release_completed_dma_descriptors()
+
+    def checkpoint_prepare(self) -> None:
         del self.host_write_event, self.host_write_events
         self.host_pool.checkpoint_prepare()
 
