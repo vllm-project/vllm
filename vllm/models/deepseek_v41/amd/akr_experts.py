@@ -21,11 +21,11 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import dp_max_tokens
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v41.amd.akr_routes import (
     MAX_ROWS,
     ROUTES,
     decode_rows,
-    refill_handle,
 )
 
 logger = init_logger(__name__)
@@ -144,7 +144,7 @@ def post_load(model, draft: bool) -> None:
         if experts.akr is None:
             experts.akr = FusedEp8(ctx, weights)
         else:
-            refill_handle(experts.akr, "weights", weights)
+            refill_derived(experts.akr, "weights", weights)
     if not is_reload:
         ctx.warm_up(first.akr.weights)
     logger.info("amd_kernels fused_ep8 on %d layers", len(layers))

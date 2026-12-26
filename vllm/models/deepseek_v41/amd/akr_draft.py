@@ -12,13 +12,13 @@ main_proj: the draft's MXFP8 input projection of the concatenated target
 import torch
 
 from vllm.model_executor.amd_kernels_routes import covered
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
     decode_rows,
     linear_call,
     mxfp8_linear,
     prepared,
-    refill_handle,
 )
 
 
@@ -57,7 +57,7 @@ def post_load(model, draft: bool) -> None:
     if draft:
         if ROUTES.on("main_proj"):
             inner = model.model
-            refill_handle(
+            refill_derived(
                 inner,
                 "akr_main_proj",
                 prepared("main_proj", mxfp8_linear(inner.main_proj)),
@@ -71,7 +71,7 @@ def post_load(model, draft: bool) -> None:
     w = getattr(head, "base_layer", head).weight
     is_reload = getattr(model, "_akr_post_load_done", False)
     if w.dtype == torch.bfloat16 and w.is_cuda and head.tp_size == 1:
-        refill_handle(
+        refill_derived(
             head,
             "akr_lm_head",
             prepared(

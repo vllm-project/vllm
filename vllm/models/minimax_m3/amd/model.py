@@ -563,9 +563,9 @@ class MiniMaxM3MoE(nn.Module):
     def process_weights_after_loading(self) -> None:
         # after the quant methods' passes (finalize_model_weights: children first)
         if self.use_akr_moe:
-            from vllm.model_executor.utils import refill_handle
+            from vllm.model_executor.utils import refill_derived
 
-            refill_handle(
+            refill_derived(
                 self,
                 "_akr_weights",
                 akr_moe.build_weights(self),

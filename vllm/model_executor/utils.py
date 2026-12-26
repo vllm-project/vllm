@@ -314,20 +314,49 @@ def refill_derived(obj: object, name: str, new: None) -> None: ...
 def refill_derived(obj: object, name: str, new: torch.Tensor) -> torch.Tensor: ...
 
 
-def refill_derived(
-    obj: object, name: str, new: torch.Tensor | None
-) -> torch.Tensor | None:
+@overload
+def refill_derived(obj: object, name: str, new: Any) -> Any: ...
+
+
+def refill_derived(obj: object, name: str, new: Any) -> Any:
     """Set `obj.name` (a plain attribute, never a parameter or buffer) to a
-    tensor derived from the weights. A held tensor of the same shape, dtype and
-    device is refilled in place, so captured CUDA graphs keep its address; it
-    must own its storage. Returns the tensor now held under `name`."""
+    tensor or handle derived from the weights. A held tensor of the same shape,
+    dtype and device (or a same-typed handle whose leaf tensors match) is
+    refilled in place, so captured CUDA graphs keep its address; it must own
+    its storage. Returns the value now held under `name`."""
     old = getattr(obj, name, None)
     if (
         isinstance(old, torch.Tensor)
-        and new is not None
+        and isinstance(new, torch.Tensor)
         and (old.shape, old.dtype, old.device) == (new.shape, new.dtype, new.device)
     ):
         return old.copy_(new)
+    if (
+        old is not None
+        and new is not None
+        and not isinstance(old, torch.Tensor)
+        and type(old) is type(new)
+    ):
+        old_tensors = _tensor_leaves(old)
+        new_tensors = _tensor_leaves(new)
+        if old_tensors and old_tensors.keys() == new_tensors.keys() and all(
+            (old_t.shape, old_t.stride(), old_t.dtype, old_t.device)
+            == (
+                new_tensors[k].shape,
+                new_tensors[k].stride(),
+                new_tensors[k].dtype,
+                new_tensors[k].device,
+            )
+            for k, old_t in old_tensors.items()
+        ):
+            for k, old_t in old_tensors.items():
+                new_t = new_tensors[k]
+                if old_t.data_ptr() != new_t.data_ptr():
+                    if old_t.element_size() == 1 and old_t.is_contiguous():
+                        old_t.view(torch.uint8).copy_(new_t.view(torch.uint8))
+                    else:
+                        old_t.copy_(new_t)
+            return old
     setattr(obj, name, new)
     return new
 
@@ -354,37 +383,6 @@ def _tensor_leaves(obj: Any, prefix: str = "") -> dict[str, torch.Tensor]:
                 out.update(_tensor_leaves(v, f"{prefix}.{k}"))
         return out
     return {}
-
-
-def refill_handle(owner: object, attr: str, new_handle: Any) -> Any:
-    """Bind or refill a derived weight handle in place so CUDA graphs keep addresses."""
-    old = getattr(owner, attr, None)
-    if old is None or new_handle is None or type(old) is not type(new_handle):
-        setattr(owner, attr, new_handle)
-        return new_handle
-    old_tensors = _tensor_leaves(old)
-    new_tensors = _tensor_leaves(new_handle)
-    if old_tensors.keys() != new_tensors.keys():
-        setattr(owner, attr, new_handle)
-        return new_handle
-    for name, old_t in old_tensors.items():
-        new_t = new_tensors[name]
-        if (old_t.shape, old_t.stride(), old_t.dtype, old_t.device) != (
-            new_t.shape,
-            new_t.stride(),
-            new_t.dtype,
-            new_t.device,
-        ):
-            setattr(owner, attr, new_handle)
-            return new_handle
-    for name, old_t in old_tensors.items():
-        new_t = new_tensors[name]
-        if old_t.data_ptr() != new_t.data_ptr():
-            if old_t.element_size() == 1 and old_t.is_contiguous():
-                old_t.view(torch.uint8).copy_(new_t.view(torch.uint8))
-            else:
-                old_t.copy_(new_t)
-    return old
 
 
 def move_parameter(layer: torch.nn.Module, src_name: str, dst_name: str) -> None:

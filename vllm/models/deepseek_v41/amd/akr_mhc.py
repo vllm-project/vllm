@@ -41,7 +41,6 @@ from vllm.models.deepseek_v41.amd.akr_routes import (
     decode_rows,
     prepared,
     quant_activation,
-    refill_handle,
     stock_mxfp8,
 )
 
@@ -172,7 +171,7 @@ class AkrMhc:
 
         layer = self.layer
         if ROUTES.on("mhc_wo_b") and hasattr(layer.attn, "forward_codes"):
-            refill_handle(
+            refill_derived(
                 self, "wo_b", prepared("mhc_wo_b", _postmix(layer.attn.wo_b, False))
             )
         if self.wo_b is not None:
@@ -186,7 +185,7 @@ class AkrMhc:
             )
         shared = layer.ffn.shared_experts
         if ROUTES.on("mhc_ffn") and shared is not None and shared.akr is not None:
-            refill_handle(
+            refill_derived(
                 self,
                 "shared_down",
                 prepared("mhc_ffn", _postmix(shared.down_proj, True)),

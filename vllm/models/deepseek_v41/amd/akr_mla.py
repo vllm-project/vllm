@@ -22,13 +22,13 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
     decode_rows,
     mxfp8_linear,
     prepared,
     quant_activation,
-    refill_handle,
 )
 
 logger = init_logger(__name__)
@@ -174,7 +174,7 @@ def post_load(model, draft: bool) -> None:
         w = getattr(layer.wo_a, "weight_preshuffled", None)
         scale = getattr(layer.wo_a, "weight_scale", None)
         if ROUTES.on("wo_a") and w is not None and scale is not None:
-            refill_handle(
+            refill_derived(
                 st,
                 "wo_a",
                 prepared(
@@ -187,9 +187,9 @@ def post_load(model, draft: bool) -> None:
             and st.wo_a is not None
             and getattr(layer.wo_b, "tp_size", 1) == 1
         ):
-            refill_handle(st, "wo_b", prepared("wo_b", mxfp8_linear(layer.wo_b)))
+            refill_derived(st, "wo_b", prepared("wo_b", mxfp8_linear(layer.wo_b)))
             if st.wo_b is not None:
-                refill_handle(
+                refill_derived(
                     st,
                     "wo_a_bf16",
                     prepare_mxfp8_grouped_gemm(

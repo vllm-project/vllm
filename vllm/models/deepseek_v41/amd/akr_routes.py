@@ -18,7 +18,6 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.model_executor.utils import refill_handle as refill_handle
 
 logger = init_logger(__name__)
 

@@ -36,7 +36,6 @@ from vllm.models.deepseek_v41.amd.akr_routes import (
     mxfp8_linear,
     prepared,
     quant_activation,
-    refill_handle,
 )
 
 # the routes this module binds; `create` also serves akr_indexer's and akr_mla's
@@ -339,15 +338,15 @@ def post_load(model, draft: bool) -> None:
     for layer in layers:
         st, ind, comp = layer.akr, layer.indexer, layer.compressor
         if ROUTES.on("wq_b"):
-            refill_handle(st, "wq_b", prepared("wq_b", mxfp8_linear(layer.wq_b)))
+            refill_derived(st, "wq_b", prepared("wq_b", mxfp8_linear(layer.wq_b)))
         if ROUTES.on("dense_gemm"):
-            refill_handle(
+            refill_derived(
                 st,
                 "dense_gemm",
                 prepared("dense_gemm", mxfp8_linear(layer.fused_wqa_wkv)),
             )
             if ind is not None:
-                refill_handle(
+                refill_derived(
                     ind,
                     "akr_dense_gemm",
                     prepared("dense_gemm", mxfp8_linear(ind.wq_b)),
