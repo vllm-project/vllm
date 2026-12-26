@@ -761,10 +761,11 @@ class BlockPool:
     ) -> None:
         """Release references to blocks that stay readable until reused.
 
-        The blocks become last-resort eviction candidates regardless of prefix
-        caching: they join the tail of the free queue and count as free.
-        `on_reuse` fires when `get_new_blocks` hands a block out (or the
-        cache is reset), so the caller can stop reading it.
+        The blocks count as free and are placed ahead of cached prefix blocks
+        (after uncached and deprioritized blocks), so running requests' copies
+        are reclaimed before cached prefixes are evicted. `on_reuse` fires when
+        `get_new_blocks` hands a block out (or the cache is reset), so the
+        caller can stop reading it.
         """
         released: list[KVCacheBlock] = []
         for block in blocks:
@@ -773,12 +774,12 @@ class BlockPool:
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
                 released.append(block)
-        self.free_block_queue.append_n(released)
+        self.free_block_queue.insert_unpinned(released)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Deprioritize free blocks belonging to this pool so they are evicted
-        after uncached blocks but before normal LRU-cached blocks, in FIFO
-        order.
+        after uncached blocks and before unpinned and normal LRU-cached blocks,
+        in FIFO order.
 
         Blocks still referenced (`ref_cnt > 0`) or not in the free queue are
         left unchanged.
@@ -949,10 +950,11 @@ class BlockPool:
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that
-        `get_new_blocks` hands out before any cached prefix block."""
+        `get_new_blocks` hands out before any unpinned or cached prefix block."""
+        unpinned_head = self.free_block_queue.unpinned_head
         count = 0
         for block in self.free_block_queue.iter_blocks_after(None):
-            if count >= limit or block.block_hash is not None:
+            if count >= limit or block.block_hash is not None or block is unpinned_head:
                 break
             count += 1
         return count
