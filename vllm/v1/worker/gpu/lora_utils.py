@@ -13,6 +13,8 @@ from vllm.lora.utils import get_captured_lora_counts
 if TYPE_CHECKING:
     from vllm.config.compilation import CompilationConfig
     from vllm.config.lora import LoRAConfig
+    from vllm.lora.worker_manager import WorkerLoRAManager
+    from vllm.v1.worker.gpu.input_batch import InputBatch
 
 NO_LORA_ID = 0
 
@@ -114,6 +116,22 @@ class LoraState:
         token_lora_mapping = tuple(lora_ids.repeat(num_scheduled_tokens))
         active_lora_requests: set[LoRARequest] = self.get_activate_loras(req_ids)
         return prompt_lora_mapping, token_lora_mapping, active_lora_requests
+
+    def set_active_loras_on_device(
+        self, lora_manager: "WorkerLoRAManager", input_batch: "InputBatch"
+    ) -> None:
+        """Activate the batch's adapters and map its rows to them, within the
+        request boundaries that adaptive verification sets on the device."""
+        lora_manager.set_active_adapters(
+            self.get_activate_loras(input_batch.req_ids), None
+        )
+        lora_manager.set_adapter_mapping_from_requests(
+            self.lora_ids[input_batch.idx_mapping_np],
+            input_batch.query_start_loc,
+            input_batch.num_tokens,
+            input_batch.cu_num_logits,
+            input_batch.logits_indices.shape[0],
+        )
 
     def get_activate_loras(self, req_ids: list[str]) -> set[LoRARequest]:
         active_lora_requests: set[LoRARequest] = set()
