@@ -135,7 +135,9 @@ def test_quark_w4a8_rdna4_activation_override(monkeypatch, mode):
     monkeypatch.setitem(
         sys.modules,
         "vllm.platforms.rocm",
-        MagicMock(on_rdna4=lambda: True, get_cdna_version=lambda: 0),
+        MagicMock(
+            on_rdna4=lambda: True, on_gfx1151=lambda: False, get_cdna_version=lambda: 0
+        ),
     )
     with (
         patch.object(
