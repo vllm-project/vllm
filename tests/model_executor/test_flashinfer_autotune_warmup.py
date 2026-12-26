@@ -1183,3 +1183,146 @@ def test_text_only_kv_consumer_reuses_multimodal_table(tmp_path, model_family):
     assert multimodal.compile_factors() != text_only.compile_factors()
 
     assert _autotune_cache_hash(multimodal) == _autotune_cache_hash(text_only)
+
+
+def _make_flashinfer_gemm_model(kernel_cls):
+    layer = torch.nn.Module()
+    layer.quant_method = SimpleNamespace(kernel=object.__new__(kernel_cls))
+    return SimpleNamespace(modules=lambda: [layer])
+
+
+def _make_flashinfer_moe_model(experts_cls):
+    from vllm.model_executor.layers.fused_moe import MoERunner
+
+    moe = object.__new__(MoERunner)
+    object.__setattr__(
+        moe,
+        "routed_experts",
+        SimpleNamespace(
+            quant_method=SimpleNamespace(
+                moe_kernel=SimpleNamespace(
+                    impl=SimpleNamespace(fused_experts=object.__new__(experts_cls))
+                )
+            )
+        ),
+    )
+    return SimpleNamespace(modules=lambda: [moe])
+
+
+@pytest.mark.parametrize("capability,skips", [(80, False), (90, False), (100, True)])
+def test_flashinfer_skip_ops_guards_cutedsl_fp4_gemm_to_sm100(
+    monkeypatch, capability, skips
+):
+    from vllm.model_executor.kernels.linear import FlashInferCuteDslNvFp4LinearKernel
+    from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(cache.envs, "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS", None)
+    monkeypatch.setattr(
+        current_platform,
+        "has_device_capability",
+        lambda cap: capability >= cap,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=None,
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=False),
+    )
+    model = _make_flashinfer_gemm_model(FlashInferCuteDslNvFp4LinearKernel)
+    expected = {"fp4_gemm"} if skips else None
+    assert cache._flashinfer_autotune_skip_ops(vllm_config, model) == expected
+
+
+def test_below_sm90_autotune_detection_and_enabled(monkeypatch):
+    from vllm.model_executor.kernels.linear import FlashInferCutlassNvFp4LinearKernel
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (  # noqa: E501
+        FlashInferCuteDSLMxfp4Experts,
+    )
+    from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr("vllm.utils.flashinfer.has_flashinfer", lambda: True)
+    plain = SimpleNamespace(modules=lambda: [torch.nn.Linear(4, 4)])
+    gemm_model = _make_flashinfer_gemm_model(FlashInferCutlassNvFp4LinearKernel)
+    moe_model = _make_flashinfer_moe_model(FlashInferCuteDSLMxfp4Experts)
+    vllm_config = SimpleNamespace(
+        kernel_config=SimpleNamespace(enable_flashinfer_autotune=True)
+    )
+
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap <= 90
+    )
+    assert cache.is_flashinfer_autotune_enabled(vllm_config)
+    assert cache.is_flashinfer_autotune_enabled(vllm_config, plain)
+
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap <= 80
+    )
+    assert not cache.is_flashinfer_autotune_enabled(vllm_config)
+    assert not cache.is_flashinfer_autotune_enabled(vllm_config, plain)
+    assert cache.is_flashinfer_autotune_enabled(vllm_config, gemm_model)
+    assert cache.is_flashinfer_autotune_enabled(vllm_config, moe_model)
+    assert cache.runs_flashinfer_autotune(
+        SimpleNamespace(get_model=lambda: plain, get_draft_model=lambda: gemm_model)
+    )
+    assert not cache.runs_flashinfer_autotune(
+        SimpleNamespace(get_model=lambda: plain, get_draft_model=lambda: None)
+    )
+
+
+@pytest.mark.parametrize("any_stage_runs", [False, True])
+def test_below_sm90_pp_sync_propagates_autotune(monkeypatch, any_stage_runs):
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr("vllm.utils.flashinfer.has_flashinfer", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap <= 80
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_pp_group", lambda: SimpleNamespace(world_size=2)
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_world_group",
+        lambda: SimpleNamespace(world_size=2, cpu_group="cpu"),
+    )
+
+    def fake_all_gather(out, obj, group):
+        assert group == "cpu"
+        out[0] = obj
+        out[1] = any_stage_runs
+
+    monkeypatch.setattr("torch.distributed.all_gather_object", fake_all_gather)
+    plain = SimpleNamespace(modules=lambda: [])
+    vllm_config = SimpleNamespace(
+        kernel_config=SimpleNamespace(enable_flashinfer_autotune=True)
+    )
+    runner = SimpleNamespace(get_model=lambda: plain, get_draft_model=lambda: None)
+    assert cache.joins_flashinfer_autotune(runner) is any_stage_runs
+    assert (
+        cache.is_flashinfer_autotune_enabled(vllm_config, plain, sync_pp=True)
+        is any_stage_runs
+    )
+
+
+def test_warmup_cache_below_sm90_checks_model(monkeypatch):
+    from vllm.model_executor.kernels.linear import FlashInferCutlassNvFp4LinearKernel
+    from vllm.platforms import current_platform
+    from vllm.preload.warmup_cache import flashinfer_autotune as warmup_cache
+
+    monkeypatch.setattr("vllm.utils.flashinfer.has_flashinfer", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap <= 80
+    )
+    monkeypatch.setattr(
+        warmup_cache, "is_flashinfer_autotune_v2_enabled", lambda _cfg: False
+    )
+    vllm_config = SimpleNamespace(
+        kernel_config=SimpleNamespace(enable_flashinfer_autotune=True)
+    )
+    kind = warmup_cache.FlashInferWarmupCache(vllm_config=vllm_config)
+    plain = SimpleNamespace(modules=lambda: [])
+    gemm_model = _make_flashinfer_gemm_model(FlashInferCutlassNvFp4LinearKernel)
+    assert not kind._is_enabled(plain)
+    assert kind._is_enabled(gemm_model)

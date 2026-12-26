@@ -66,11 +66,11 @@ class FlashInferWarmupCache(WarmupCache):
                 self._store_sources.append(STORE_BACKENDS[name]())
         return self._store_sources
 
-    def _is_enabled(self) -> bool:
+    def _is_enabled(self, model: "torch.nn.Module") -> bool:
         return (
             not self._is_draft
             and self._vllm_config is not None
-            and is_flashinfer_autotune_enabled(self._vllm_config)
+            and is_flashinfer_autotune_enabled(self._vllm_config, model)
             # TODO(Isotr0py, liusy58): Support FlashInfer managed autotune v2
             # cache seeding.
             and not is_flashinfer_autotune_v2_enabled(self._vllm_config)
@@ -79,7 +79,7 @@ class FlashInferWarmupCache(WarmupCache):
     def pull_before_warmup(
         self, transport: "SeedTransport | None", model: "torch.nn.Module"
     ) -> None:
-        if not self._is_enabled():
+        if not self._is_enabled(model):
             return
         key, filename = self._table_key(model)
         self._key = key

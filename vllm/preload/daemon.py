@@ -248,7 +248,9 @@ class WeightCacheDaemon:
         assert self.model is not None
         vllm_config = self.vllm_config
         allow_warmup = not is_draft_model_cacheable(vllm_config.speculative_config)
-        run_flashinfer = allow_warmup and is_flashinfer_autotune_enabled(vllm_config)
+        run_flashinfer = allow_warmup and is_flashinfer_autotune_enabled(
+            vllm_config, self.model, sync_pp=True
+        )
         run_aiter = (
             allow_warmup
             and bool(self._warmup_cache_stores)
