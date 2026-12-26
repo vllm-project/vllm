@@ -9,10 +9,12 @@
 - `attn_verify_fp8kv`: speculative verify attention of the global (FP8 KV)
   layers (`attention.verify_fp8kv`).
 - `attn_swa_verify`: verify attention of the sliding-window (BF16 KV) layers
-  (`attention.swa_decode_bf16kv`).
+  (`attention.swa_decode_bf16kv`). Both run at the row counts of
+  `planned_decode_rows`.
 - `attn_prefill_fp8kv`: global-layer prefill / extend attention
-  (`attention.fp8kv_prefill`) of steps with at most 4096 new tokens per
-  sequence.
+  (`attention.fp8kv_prefill`) of steps with at most
+  `ergo_prefill_fp8kv_max_query_len` new tokens per sequence, or
+  `PREFILL_BATCH_MAX_QUERY_LEN` when the call extends several sequences.
 
 The routes serve every step size their entries accept, including the parts
 of a `--monokernel` step that run in vLLM (the attention, the first layer's
@@ -30,6 +32,7 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
 from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.v1.attention.backend import max_decode_query_len
 
 if TYPE_CHECKING:
     from .attention import ErgoAttention
@@ -54,6 +57,12 @@ WO_MAX_ROWS = 288
 # preshuffled-weight GEMM above (the faster of the two on the packed weight).
 WO_PACKED_MAX_ROWS = 768
 PREFILL_MAX_QUERY_LEN = 4096
+# Same limit for a call that extends several sequences, on an entry that takes
+# their host lengths.
+PREFILL_BATCH_MAX_QUERY_LEN = 16384
+# Most rows a request that `swa_decode_bf16kv` and `verify_fp8kv` take.
+SWA_VERIFY_MAX_ROWS = 9
+VERIFY_MAX_ROWS = 10
 
 _scratch: dict[tuple, torch.Tensor] = {}
 
@@ -67,6 +76,56 @@ def _unpacked(wp: torch.Tensor) -> torch.Tensor:
     if out is None:
         out = _scratch[key] = torch.empty_like(wp)
     return unpack_weight(wp, out)
+
+
+def key_norm_limit(weight: torch.Tensor) -> float:
+    """A limit on the L2 norm of every key of one head, new or cached: an
+    RMS-normed row has |K| <= sqrt(head_dim) max|weight|, RoPE keeps it, and
+    e4m3 adds at most 1 / 16 to it."""
+    return 1.08 * weight.numel() ** 0.5 * weight.abs().max().item()
+
+
+def planned_decode_rows(cfg) -> set[int]:
+    """The rows a request has in the decode steps the server plans: the sampled
+    token and its draft tokens, for every draft length of a dynamic schedule.
+    And the most tokens of a prompt that run as a decode, which can be more: a
+    prefill instance does not verify drafts."""
+    if cfg is None:
+        return {1}
+    return {
+        1 + cfg.num_scheduled_spec_tokens,
+        *cfg.get_decode_cudagraph_query_lens(cfg.uniform_decode_query_len),
+        max_decode_query_len(cfg),
+    }
+
+
+def padded_rows(
+    query_ends: torch.Tensor, seq_lens: torch.Tensor, num_rows: int, ql: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The place of each of a decode batch's `num_rows` rows once every request
+    has `ql` rows, and the sequence lengths of that batch. `query_ends`: the
+    first row after each request.
+
+    A request's rows stay the last of its sequence, with the padding before
+    them. A sequence shorter than `ql` counts as `ql` tokens long and has the
+    rest of its padding at the end: no row sees a key past its own position."""
+    lens = seq_lens.clamp(min=ql)
+    ends = torch.arange(1, len(lens) + 1, device=lens.device) * ql
+    shift = ends - query_ends - (lens - seq_lens)
+    rows = torch.arange(num_rows, dtype=query_ends.dtype, device=lens.device)
+    return rows + shift[torch.searchsorted(query_ends, rows, right=True)], lens
+
+
+def clear_unwritten(
+    kv_cache: torch.Tensor, blocks: torch.Tensor, seq_lens: torch.Tensor, ql: int
+) -> None:
+    """Zero the cache slots from the end of each sequence up to `ql` tokens, in
+    `blocks`, its first block. They are the request's own and not written yet."""
+    data = kv_cache.view(torch.uint8)
+    pos = torch.arange(ql, device=blocks.device)
+    unwritten = (pos >= seq_lens[:, None])[:, :, None, None]
+    slots = (blocks[:, None], slice(None), pos)
+    data[slots] = data[slots].masked_fill_(unwritten, 0)
 
 
 def _stock_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -90,9 +149,14 @@ class ErgoAttentionKernels:
         self.wo = ROUTES.on("attn_wo_skinny")
         self.verify = ROUTES.on("attn_swa_verify" if is_local else "attn_verify_fp8kv")
         self.prefill = not is_local and ROUTES.on("attn_prefill_fp8kv")
+        self.prefill_host_lens = False
+        self.prefill_kw: dict[str, float] = {}
         # Packed weights: the parameters themselves unless `dual`.
         self.wqkv_packed: torch.Tensor | None = None
         self.wo_packed: torch.Tensor | None = None
+        self.max_num_reqs = 1 if cfg is None else cfg.scheduler_config.max_num_seqs
+        max_rows = SWA_VERIFY_MAX_ROWS if is_local else VERIFY_MAX_ROWS
+        self.verify_rows = {r for r in planned_decode_rows(cfg) if r <= max_rows}
         self._verify_warm: set[tuple[int, int]] = set()
 
     # Load time.
@@ -139,6 +203,12 @@ class ErgoAttentionKernels:
                 )
                 self.prefill = False
             else:
+                # host lengths let the kernel plan its launches per sequence
+                self.prefill_host_lens = (
+                    "seq_lens_host" in inspect.signature(fp8kv_prefill).parameters
+                )
+                if "k_norm" in inspect.signature(fp8kv_prefill).parameters:
+                    self.prefill_kw["k_norm"] = key_norm_limit(layer.k_norm.weight)
                 fp8kv_prefill_warm_up(layer.wqkv.weight.device)
                 impl.akr_prefill = self.prefill_attention
 
@@ -259,9 +329,16 @@ class ErgoAttentionKernels:
         """Verify attention of the step's decode rows; False: not served."""
         rows = attn_metadata.num_decode_tokens
         n = attn_metadata.num_decodes
-        ql = attn_metadata.decode_metadata.max_query_len
+        decode_md = attn_metadata.decode_metadata
+        ql = decode_md.max_query_len
         if not attn_metadata.causal:
             return False
+        # Both kernels are compiled per row count. A prompt's last few tokens can
+        # come in any number, alone or beside verify rows: such a batch runs at a
+        # planned count, which `swa_decode_bf16kv` takes as an upper bound and
+        # `verify_fp8kv` as every request's count, so its batch is padded. With more
+        # draft tokens than the kernel takes, it runs at its own count.
+        ql = min((r for r in self.verify_rows if r >= ql), default=ql)
         q, out = query[:rows], output[:rows]
         block_table = attn_metadata.block_table[:n]
         seq_lens = attn_metadata.seq_lens[:n]
@@ -290,7 +367,25 @@ class ErgoAttentionKernels:
 
         from amd_kernels.attention import verify_fp8kv, verify_fp8kv_blocker
 
-        if not q.is_contiguous():
+        for planned in self.verify_rows | {ql}:
+            if not self._warm_verify(impl, layer, q, kv_cache, planned):
+                return False
+        index = None
+        if rows != n * ql:
+            if torch.cuda.is_current_stream_capturing():
+                return False  # the index and `min_seq_len` are this step's
+            if decode_md.min_seq_len < ql:
+                # The kernel reads up to `ql` tokens. It gives the ones after the
+                # sequence no weight, but zero times a stale NaN is NaN. Such a
+                # sequence is all prompt, so the host knows its length exactly.
+                clear_unwritten(kv_cache, block_table[:, 0], seq_lens, ql)
+            if decode_md.padded_rows is None:
+                ends = attn_metadata.query_start_loc[1 : n + 1]
+                decode_md.padded_rows = padded_rows(ends, seq_lens, rows, ql)
+            index, seq_lens = decode_md.padded_rows
+            q = q.new_zeros(n * ql, *q.shape[1:]).index_copy_(0, index, q)
+            out = torch.empty_like(q)
+        elif not q.is_contiguous():
             q = q.contiguous()
         args = (
             q,
@@ -305,14 +400,15 @@ class ErgoAttentionKernels:
         )
         if not covered("verify_fp8kv", verify_fp8kv_blocker(*args)):
             return False
-        if not self._warm_verify(impl, layer, q, kv_cache, ql):
-            return False
         verify_fp8kv(*args)
+        if index is not None:
+            torch.index_select(out, 0, index, out=output[:rows])
         return True
 
     def _warm_verify(self, impl, layer, q, kv_cache, ql: int) -> bool:
         """Compile the verify kernel and its combine variants (by request
-        count) and allocate its scratch, outside CUDA graph capture."""
+        count) and allocate its scratch, outside CUDA graph capture. The kernel
+        changes only where the request count passes a power of two."""
         key = (ql, kv_cache.shape[2])
         if key in self._verify_warm:
             return True
@@ -323,23 +419,25 @@ class ErgoAttentionKernels:
                 ql,
             )
             return False
-        from amd_kernels.attention import verify_fp8kv
+        from amd_kernels.attention import verify_fp8kv, verify_fp8kv_blocker
 
-        for n in (1, 5, 17):
+        # up to the first power of two that covers the largest batch
+        for n in (1 << i for i in range((self.max_num_reqs - 1).bit_length() + 1)):
             qw = q.new_zeros((n * ql, *q.shape[1:]))
-            seq_lens = torch.zeros(n, dtype=torch.int32, device=q.device)
-            table = torch.zeros((n, 1), dtype=torch.int32, device=q.device)
-            verify_fp8kv(
+            args = (
                 qw,
                 kv_cache,
-                table,
-                seq_lens,
+                torch.zeros((n, 1), dtype=torch.int32, device=q.device),
+                torch.zeros(n, dtype=torch.int32, device=q.device),
                 ql,
                 impl.scale,
                 layer._k_scale,
                 layer._v_scale,
                 torch.empty_like(qw),
             )
+            if verify_fp8kv_blocker(*args) is not None:
+                break  # more requests than the kernel takes
+            verify_fp8kv(*args)
         self._verify_warm.add(key)
         return True
 
@@ -357,10 +455,28 @@ class ErgoAttentionKernels:
         max_seqlen_q: int,
         max_seqlen_k: int,
         output,
+        seq_lens_host: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
+        new_prompts: bool = False,
     ) -> bool:
         """Causal attention of new tokens over the paged FP8 cache (prefix)
-        and their own BF16 K/V; False: not served."""
-        if max_seqlen_q > self.prefill_max_query_len or key is None:
+        and their own BF16 K/V; False: not served. `seq_lens_host`: host copies
+        of the rows' (query lengths, sequence lengths). `new_prompts`: rows
+        without a cached prefix. With the OPUS prefill flag, these are served
+        up to at least PREFILL_MAX_QUERY_LEN (a lower limit routes extends
+        only)."""
+        limit = self.prefill_max_query_len
+        if impl.use_opus_prefill:
+            if new_prompts:
+                limit = max(limit, PREFILL_MAX_QUERY_LEN)
+        elif (
+            not new_prompts
+            and block_table.shape[0] > 1
+            and seq_lens_host is not None
+            and self.prefill_host_lens
+        ):
+            # with host lengths the entry may plan one launch per sequence
+            limit = max(limit, PREFILL_BATCH_MAX_QUERY_LEN)
+        if max_seqlen_q > limit or key is None:
             return False
         from amd_kernels.attention import fp8kv_prefill, fp8kv_prefill_blocker
 
@@ -383,7 +499,9 @@ class ErgoAttentionKernels:
         kw = dict(k_new=key, v_new=value)
         if not covered("fp8kv_prefill", fp8kv_prefill_blocker(*args, **kw)):
             return False
-        fp8kv_prefill(*args, **kw)
+        if seq_lens_host is not None and self.prefill_host_lens:
+            kw["seq_lens_host"] = seq_lens_host
+        fp8kv_prefill(*args, **kw, **self.prefill_kw)
         return True
 
 

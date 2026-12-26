@@ -402,6 +402,7 @@ def test_extend_warmup_skips_sliding_window_layers():
         sliding_window=(1023, 0),
         has_alibi=False,
         has_sinks=False,
+        opus=False,
     )
     assert keys == []
 
@@ -427,6 +428,7 @@ def test_extend_warmup_compiles_the_varlen_function(monkeypatch):
         sliding_window=(-1, -1),
         has_alibi=True,
         has_sinks=True,
+        opus=False,
     )
     kernel.compile_many(keys)
 
@@ -935,9 +937,31 @@ def test_aiter_fa_shared_kv_matches_reference(
 
 
 @pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
-@pytest.mark.parametrize("use_sinks", [True, False])
-def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_sinks):
-    """Extends whose cached context spans several chunks count each sink once."""
+@pytest.mark.parametrize(
+    "layer_kind, opus",
+    [
+        ("sinks", False),
+        ("full_attention", False),
+        *(
+            pytest.param(
+                kind,
+                True,
+                marks=pytest.mark.skipif(
+                    get_cdna_version() != 4, reason="OPUS needs gfx950"
+                ),
+            )
+            for kind in ("full_attention", "sliding_window")
+        ),
+    ],
+)
+def test_aiter_fa_chunked_extend_matches_reference(monkeypatch, layer_kind, opus):
+    """Extends whose cached context spans several chunks, next to a new prompt,
+    match the reference: sinks count once, and with `rocm_aiter_fa_opus_prefill`
+    full-attention and sliding-window layers stay correct."""
+    from unittest.mock import MagicMock
+
+    from aiter.ops import mha
+
     from tests.v1.attention.utils import (
         BatchSpec,
         create_common_attn_metadata,
@@ -960,21 +984,27 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
     # 4 chunks, with empty chunks 1-3 for the second request and 3 for the third.
     monkeypatch.setattr(rocm_aiter_fa, "_CP_TOKENS_PER_ITER_ROCM", 96)
     set_random_seed(42)
-    batch_spec = BatchSpec(seq_lens=[160, 48, 77], query_lens=[32, 16, 8])
+    batch_spec = BatchSpec(seq_lens=[160, 48, 77, 40], query_lens=[32, 16, 8, 40])
     num_blocks = 64
     # head_dim 64, as in gpt-oss: at 128, aiter < 0.1.28 routes bf16 varlen calls
-    # to its v3 kernel, which ignores sinks (ROCm/aiter#6906).
+    # to its v3 kernel, which ignores sinks (ROCm/aiter#6906). OPUS serves 128.
     config = create_vllm_config(
-        model_name="Qwen/Qwen2.5-0.5B-Instruct",
+        model_name="Qwen/Qwen3-0.6B" if opus else "Qwen/Qwen2.5-0.5B-Instruct",
         dtype="bfloat16",
         max_num_batched_tokens=1024,
     )
+    config.attention_config.rocm_aiter_fa_opus_prefill = opus
     num_heads = config.model_config.get_num_attention_heads(config.parallel_config)
     num_kv_heads = config.model_config.get_num_kv_heads(config.parallel_config)
     head_size = config.model_config.get_head_size()
     scale = head_size**-0.5
+    sliding_window = 32 if layer_kind == "sliding_window" else None
     # Sinks comparable to the softmax mass of the real keys.
-    sinks = torch.randn(num_heads, dtype=torch.float32) + 4.0 if use_sinks else None
+    sinks = (
+        torch.randn(num_heads, dtype=torch.float32) + 4.0
+        if layer_kind == "sinks"
+        else None
+    )
     with set_current_vllm_config(config):
         layer = Attention(
             num_heads,
@@ -982,6 +1012,7 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
             scale,
             num_kv_heads,
             cache_config=config.cache_config,
+            per_layer_sliding_window=sliding_window,
             prefix="layer",
             attn_backend=AiterFlashAttentionBackend,
             sinks=sinks,
@@ -998,9 +1029,10 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
         with torch.device("cpu"):
             metadata = builder.build(0, common)
     assert isinstance(layer.impl, AiterFlashAttentionImpl)
-    assert metadata.num_extends == 3
+    assert (metadata.num_extends, metadata.num_prefills) == (3, 1)
     assert metadata.extend_metadata is not None
-    assert metadata.extend_metadata.chunk_context_metadata.num_chunks == 4
+    if sliding_window is None:
+        assert metadata.extend_metadata.chunk_context_metadata.num_chunks == 4
 
     kv_cache = torch.empty(
         num_blocks, num_kv_heads, BLOCK_SIZE, 2 * head_size, dtype=torch.bfloat16
@@ -1023,9 +1055,15 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
         batch_spec.compute_num_tokens(), num_heads, head_size, dtype=torch.bfloat16
     )
     output = torch.empty_like(query)
+    # Non-vacuity guard for the flag: OPUS must run on full-attention layers.
+    if opus:
+        opus_calls = MagicMock(wraps=mha.fmha_fwd_bf16_opus_varlen_fwd)
+        monkeypatch.setattr(mha, "fmha_fwd_bf16_opus_varlen_fwd", opus_calls)
     layer.impl.forward(
         layer, query, torch.cat(keys), torch.cat(values), kv_cache, metadata, output
     )
+    if opus and sliding_window is None:
+        assert opus_calls.called
     expected = ref_paged_attn(
         query,
         key_cache,
@@ -1034,9 +1072,211 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
         batch_spec.seq_lens,
         common.block_table_tensor,
         scale,
+        sliding_window=sliding_window,
         sinks=sinks,
     )
     torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
+
+
+def _ergo_attention(
+    page: int,
+    max_num_seqs: int = 256,
+    num_draft_tokens: int = 0,
+    window: int | None = None,
+):
+    """One of Ergo's attention layers (one rank at TP8), its amd_kernels routes
+    and its metadata builder: a full-attention layer with an FP8 KV cache, or a
+    sliding-window layer with a BF16 one."""
+    from dataclasses import replace
+
+    from tests.v1.attention.utils import (
+        create_standard_kv_cache_spec,
+        create_vllm_config,
+    )
+    from vllm.config import SpeculativeConfig, set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.models.ergo.amd import akr_attention
+    from vllm.v1.attention.backends.rocm_aiter_fa import (
+        AiterFlashAttentionBackend,
+        AiterFlashAttentionMetadataBuilder,
+    )
+
+    heads, dim = 8, 128
+    config = create_vllm_config(
+        dtype="bfloat16", block_size=page, max_num_seqs=max_num_seqs
+    )
+    model_config = config.model_config
+    model_config.model_arch_config = replace(
+        model_config.model_arch_config, total_num_kv_heads=1
+    )
+    if window is None:
+        config.cache_config.cache_dtype = "fp8"
+    if num_draft_tokens > 0:
+        # ngram needs no draft model
+        config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_draft_tokens
+        )
+    with set_current_vllm_config(config):
+        layer = Attention(
+            heads,
+            dim,
+            dim**-0.5,
+            1,
+            cache_config=config.cache_config,
+            per_layer_sliding_window=window,
+            prefix="layer",
+            attn_backend=AiterFlashAttentionBackend,
+        )
+        spec = create_standard_kv_cache_spec(config)
+        builder = AiterFlashAttentionMetadataBuilder(
+            spec, ["layer"], config, torch.device("cuda")
+        )
+        kernels = akr_attention.ErgoAttentionKernels(layer, is_local=window is not None)
+    return layer, builder, kernels
+
+
+@pytest.mark.parametrize(
+    "context_lens, on_entry",
+    [((1024, 4000), True), ((1024,), False), ((0, 0), False)],
+    ids=["extends", "one_extend", "new_prompts"],
+)
+def test_ergo_long_prefill_chunk_matches_reference(monkeypatch, context_lens, on_entry):
+    """A chunk above Ergo's single-sequence limit matches the reference: beside
+    another extend on the amd_kernels entry, else on the stock path."""
+    import inspect
+    from unittest.mock import MagicMock
+
+    from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+    from vllm.models.ergo.amd import akr_attention
+
+    akr = pytest.importorskip("amd_kernels.attention")
+    if (
+        get_cdna_version() != 4
+        or "seq_lens_host" not in inspect.signature(akr.fp8kv_prefill).parameters
+    ):
+        pytest.skip("needs gfx950 and an amd_kernels that takes host lengths")
+    _assert_aiter_supported()
+    set_random_seed(0)
+    heads, dim, page = 8, 128, 32
+    query_lens = [akr_attention.PREFILL_MAX_QUERY_LEN + 808, 512][: len(context_lens)]
+    batch = BatchSpec([q + c for q, c in zip(query_lens, context_lens)], query_lens)
+    layer, builder, kernels = _ergo_attention(page)
+    common = create_common_attn_metadata(
+        batch, page, torch.device("cuda"), arange_block_indices=True
+    )
+    with torch.device("cpu"):
+        metadata = builder.build(0, common)
+    kernels.prefill_host_lens = True
+    layer.impl.akr_prefill = kernels.prefill_attention
+
+    num_blocks = int(common.block_table_tensor.max()) + 1
+    kv_cache = torch.randn(num_blocks, 1, page, 2 * dim)
+    kv_cache = kv_cache.to(current_platform.fp8_dtype())
+    key, value = kv_cache.transpose(1, 2).float().split(dim, dim=-1)
+    query = torch.randn(sum(query_lens), heads, dim, dtype=torch.bfloat16)
+    # The new tokens' K/V must match what the cache holds at their positions.
+    pos = [torch.arange(c, n) for c, n in zip(context_lens, batch.seq_lens)]
+    blocks = [common.block_table_tensor[i, p // page] for i, p in enumerate(pos)]
+    at = torch.cat(blocks).long(), torch.cat(pos) % page
+    output = torch.empty_like(query)
+    # Both paths give the same output, so check which one ran.
+    entry = MagicMock(wraps=akr.fp8kv_prefill)
+    monkeypatch.setattr(akr, "fp8kv_prefill", entry)
+    layer.impl.forward(
+        layer,
+        query,
+        key[at].bfloat16(),
+        value[at].bfloat16(),
+        kv_cache,
+        metadata,
+        output,
+    )
+    assert entry.called == on_entry
+    expected = ref_paged_attn(
+        query.float(),
+        key,
+        value,
+        query_lens,
+        batch.seq_lens,
+        common.block_table_tensor,
+        dim**-0.5,
+    )
+    for out, ref in zip(output.split(query_lens), expected.split(query_lens)):
+        assert (out.float() - ref).norm() < 3e-2 * ref.norm()
+
+
+@pytest.mark.parametrize("window", [None, 512], ids=["full", "sliding_window"])
+def test_ergo_decode_batches_match_reference_without_compiling(monkeypatch, window):
+    """After the first decode step, no decode batch of an Ergo attention layer
+    compiles a kernel, and each matches the reference: verify rows alone, a
+    prompt's last few tokens beside them, and such tokens alone, also in
+    sequences shorter than the verify rows with NaNs in the slots after them."""
+    from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+    from vllm.utils import jit_monitor
+
+    warm_up = pytest.importorskip("amd_kernels.warm_up")
+    if get_cdna_version() != 4:
+        pytest.skip("needs gfx950")
+    _assert_aiter_supported()
+    set_random_seed(0)
+    heads, dim, page, rows, max_reqs, max_len = 8, 128, 32, 9, 96, 40_000
+    layer, builder, kernels = _ergo_attention(page, max_reqs, rows - 1, window)
+    layer.impl.akr_decode = kernels.decode
+    num_blocks = 4096
+    kv_cache = torch.randn(num_blocks, 1, page, 2 * dim, dtype=torch.bfloat16)
+    if window is None:
+        kv_cache = kv_cache.to(current_platform.fp8_dtype())
+    key, value = kv_cache.transpose(1, 2).float().split(dim, dim=-1)
+    table = torch.randint(
+        max_reqs, num_blocks, (max_reqs, max_len // page + 1), dtype=torch.int32
+    )
+    # every request's first block is its own
+    table[:, 0] = torch.arange(max_reqs)
+    first_blocks = kv_cache[:max_reqs].clone()
+
+    def check(query_lens: list[int], longest: int) -> None:
+        num_reqs = len(query_lens)
+        seq_lens = [
+            max(query_len, longest * (i + 1) // num_reqs)
+            for i, query_len in enumerate(query_lens)
+        ]
+        kv_cache[:max_reqs] = first_blocks
+        for i, seq_len in enumerate(seq_lens):
+            if seq_len < page:
+                kv_cache[i, :, seq_len:] = float("nan")
+        common = create_common_attn_metadata(
+            BatchSpec(seq_lens, query_lens), page, torch.device("cuda")
+        )
+        common.block_table_tensor = table[:num_reqs]
+        with torch.device("cpu"):
+            metadata = builder.build(0, common)
+        assert metadata.num_decodes == num_reqs
+        query = torch.randn(sum(query_lens), heads, dim, dtype=torch.bfloat16)
+        output = torch.empty_like(query)
+        layer.impl.forward(layer, query, None, None, kv_cache, metadata, output)
+        expected = ref_paged_attn(
+            query.float(), key, value, query_lens, seq_lens, table, dim**-0.5, window
+        )
+        for out, ref in zip(output.split(query_lens), expected.split(query_lens)):
+            assert (out.float() - ref).norm() < 1e-2 * ref.norm(), (query_lens, longest)
+
+    check([rows], 64)
+    # The monitor does not see kernels that amd_kernels compiles in its worker
+    # processes, `warmed` lists them.
+    warmed = warm_up.warmed()
+    for name in ("_active", "_mode"):
+        monkeypatch.setattr(jit_monitor, name, getattr(jit_monitor, name))
+    jit_monitor.activate(mode="error")
+    for longest in (rows - 1, 300, 2_000, max_len):
+        for n in (1, 2, 16, 17, 32, 48, 65, 95, 96):
+            check([rows] * n, longest)
+            if n > 1:
+                check([rows] * (n - 1) + [1], longest)
+                check([rows] + [2] * (n - 1), longest)
+        for few in range(1, rows):
+            for n in (1, 3, 16):
+                check([few] * n, longest)
+    assert warm_up.warmed() == warmed
 
 
 # Layers the flag must leave correct: every head shape for full attention, one
@@ -1786,6 +2026,8 @@ def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_t
     assert metadata.prefill_metadata is not None
     assert metadata.extend_metadata.max_seq_len == 80
     assert metadata.prefill_metadata.max_seq_len == 24
+    assert metadata.extend_metadata.seq_lens_host == ((32,), (80,))
+    assert metadata.prefill_metadata.seq_lens_host == ((24,), (24,))
     # The extend row gathers its 80 - 32 cached tokens; through the sliding
     # window it fetches its 32 new tokens and the 16 - 1 before them, plus one.
     chunks = metadata.extend_metadata.chunk_context_metadata

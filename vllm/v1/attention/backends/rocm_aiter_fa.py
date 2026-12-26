@@ -361,12 +361,16 @@ if current_platform.is_rocm():
 @dataclass(slots=True)
 class AiterFlashAttentionDecodeMetadata:
     max_query_len: int
+    # Tokens of the shortest sequence, from `seq_lens_cpu_upper_bound` (0: unknown)
+    min_seq_len: int = 0
     # Sliding-window decode: window-trimmed block table and rebased seq lens.
     swa_block_table: torch.Tensor | None = None
     swa_seq_lens: torch.Tensor | None = None
     swa_max_seq_len: int = 0
     # Speculative-decode verify: the full-attention layers' work map for this step.
     verify_map: tuple[torch.Tensor, torch.Tensor] | None = None
+    # `padded_rows` of the Ergo amd_kernels route, for all layers of the step
+    padded_rows: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 @dataclass(slots=True)
@@ -374,6 +378,8 @@ class AiterFlashAttentionPrefillMetadata:
     max_query_len: int
     max_seq_len: int
     query_start_loc: torch.Tensor
+    # Host copies of the rows' (query lengths, sequence lengths).
+    seq_lens_host: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
 
 @dataclass(slots=True)
@@ -404,6 +410,8 @@ class AiterFlashAttentionChunkPrefillMetadata:
     max_seq_len: int
     query_start_loc: torch.Tensor
     chunk_context_metadata: AiterChunkContextMetadata
+    # Host copies of the rows' (query lengths, sequence lengths).
+    seq_lens_host: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
 
 @dataclass(slots=True)
@@ -516,6 +524,7 @@ class AiterFlashAttentionExtendKernel(
         causal: bool
         has_alibi: bool
         has_sinks: bool
+        opus: bool
 
     def get_warmup_keys(  # type: ignore[override]
         self,
@@ -527,6 +536,7 @@ class AiterFlashAttentionExtendKernel(
         sliding_window: tuple[int, int],
         has_alibi: bool,
         has_sinks: bool,
+        opus: bool,
     ) -> list[CompileKey]:
         if sliding_window[0] != -1:
             return []
@@ -539,6 +549,7 @@ class AiterFlashAttentionExtendKernel(
                 causal=causal,
                 has_alibi=has_alibi,
                 has_sinks=has_sinks,
+                opus=opus,
             )
 
         # `extend_forward` passes the sinks to the causal call only, so each
@@ -594,6 +605,7 @@ class AiterFlashAttentionExtendKernel(
                 if compile_key.has_sinks
                 else None
             ),
+            use_opus=compile_key.opus,
         )
         torch.accelerator.synchronize()
         self._compiled_cache[compile_key] = True
@@ -662,6 +674,7 @@ class AiterFlashAttentionMetadataBuilder(
                     sliding_window=layer.impl.sliding_window,
                     has_alibi=layer.impl.alibi_slopes is not None,
                     has_sinks=layer.impl.sinks is not None,
+                    opus=layer.impl.use_opus_prefill,
                 )
             if layer.impl._fast_verify and layer.impl.sliding_window[0] == -1:
                 self._verify_kv_heads = layer.impl.num_kv_heads
@@ -919,8 +932,14 @@ class AiterFlashAttentionMetadataBuilder(
                     self._verify_kv_heads,
                     self._verify_map_buffers,
                 )
+            decode_seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
             decode_metadata = AiterFlashAttentionDecodeMetadata(
                 max_query_len=decode_max_query_len,
+                min_seq_len=(
+                    0
+                    if decode_seq_lens is None
+                    else decode_seq_lens[:num_decodes].min().item()
+                ),
                 swa_block_table=swa_block_table,
                 swa_seq_lens=swa_seq_lens,
                 swa_max_seq_len=swa_max_seq_len,
@@ -931,13 +950,18 @@ class AiterFlashAttentionMetadataBuilder(
         if num_prefills > 0:
             assert seq_lens is not None
             query_lens_for_prefill = query_lens_cpu[num_decodes + num_extends :]
+            seq_lens_for_prefill = seq_lens[num_decodes + num_extends :]
             query_start_loc_device = common_attn_metadata.query_start_loc[
                 num_decodes + num_extends :
             ]
             prefill_metadata = AiterFlashAttentionPrefillMetadata(
                 max_query_len=query_lens_for_prefill.max().item(),
-                max_seq_len=seq_lens[num_decodes + num_extends :].max().item(),
+                max_seq_len=seq_lens_for_prefill.max().item(),
                 query_start_loc=query_start_loc_device - query_start_loc_device[0],
+                seq_lens_host=(
+                    tuple(query_lens_for_prefill.tolist()),
+                    tuple(seq_lens_for_prefill.tolist()),
+                ),
             )
 
         extend_metadata = None
@@ -1061,6 +1085,10 @@ class AiterFlashAttentionMetadataBuilder(
                 max_seq_len=seq_lens[num_extends_slice].max().item(),
                 query_start_loc=query_start_loc_device - query_start_loc_device[0],
                 chunk_context_metadata=chunk_context_metadata,
+                seq_lens_host=(
+                    tuple(query_lens_for_extend.tolist()),
+                    tuple(seq_lens_for_extend.tolist()),
+                ),
             )
 
         attn_metadata = AiterFlashAttentionMetadata(
@@ -1294,6 +1322,29 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 "layers with a sliding window, ALiBi, sinks or soft cap; it "
                 "needs gfx942 or gfx950 and an FP8 KV cache in the default layout."
             )
+        # Decided per layer, so that the parts of a merged extend share a kernel.
+        self.use_opus_prefill = (
+            vllm_config is not None
+            and vllm_config.attention_config.rocm_aiter_fa_opus_prefill
+            and self.sliding_window[0] == -1
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and head_size == 128
+            and alibi_slopes is None
+            and sinks is None
+            and get_cdna_version() == 4
+            and rocm_aiter_ops.is_opus_varlen_available()
+        )
+        if (
+            not self.use_opus_prefill
+            and vllm_config is not None
+            and vllm_config.attention_config.rocm_aiter_fa_opus_prefill
+        ):
+            logger.info_once(
+                "AITER FA: rocm_aiter_fa_opus_prefill is not used for "
+                "sliding-window layers or layers with ALiBi, sinks or a head "
+                "size other than 128; it needs gfx950, a BF16 model and an "
+                "AITER with the OPUS varlen kernel."
+            )
 
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError(
@@ -1460,6 +1511,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
             alibi_slopes=self.alibi_slopes,
             return_lse=True,
             sink_ptr=self.sinks,
+            use_opus=self.use_opus_prefill,
         )
         assert attn_metadata.extend_metadata is not None
         chunk_context_metadata = attn_metadata.extend_metadata.chunk_context_metadata
@@ -1511,6 +1563,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 # The causal call above already adds the sink to each query's
                 # LSE; adding it per context chunk would overcount it on merge.
                 sink_ptr=None,
+                use_opus=self.use_opus_prefill,
             )
             if chunked_output is None:
                 chunked_output = suf_out
@@ -1661,6 +1714,8 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     attn_metadata.prefill_metadata.max_query_len,
                     attn_metadata.prefill_metadata.max_seq_len,
                     output_actual_tokens[num_decode_tokens + num_extend_tokens :],
+                    seq_lens_host=attn_metadata.prefill_metadata.seq_lens_host,
+                    new_prompts=True,
                 )
             ):
                 rocm_aiter_ops.flash_attn_varlen_func(
@@ -1709,6 +1764,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     attn_metadata.extend_metadata.max_query_len,
                     attn_metadata.extend_metadata.max_seq_len,
                     extend_outputs,
+                    seq_lens_host=attn_metadata.extend_metadata.seq_lens_host,
                 )
             ):
                 self.extend_forward(
