@@ -89,6 +89,7 @@ def hf_model(hf_runner) -> Generator[HfRunner, None, None]:
 def _model_config(vocab_size: int = 10, max_logprobs: int = 20):
     return SimpleNamespace(
         max_logprobs=max_logprobs,
+        max_prompt_logprobs=None,
         max_model_len=16,
         logits_processors=None,
         is_diffusion=False,
@@ -404,20 +405,31 @@ def test_get_logprobs_and_prompt_logprobs(
 
 
 def test_max_logprobs():
-    """VLLM v1 engine should fail a request with `logprobs > max_logprobs`
-    Should also fail for `prompt_logprobs > max_logprobs`
-    APC should not matter as this test checks basic request validation.
-    """
+    """Disabling prompt scoring preserves the sampled-token cap and scores."""
     with VllmRunner(
         "facebook/opt-125m",
         max_logprobs=1,
+        max_prompt_logprobs=0,
+        dtype="float32" if current_platform.is_cpu() else "auto",
+        enforce_eager=True,
+        max_num_seqs=4,
         enable_prefix_caching=False,
         gpu_memory_utilization=0.15,
         max_model_len=256,
     ) as runner:
-        vllm_sampling_params = SamplingParams(logprobs=1)
-        # should pass
-        runner.generate(["Hello world"], sampling_params=vllm_sampling_params)
+        for params in (
+            SamplingParams(prompt_logprobs=0),
+            SamplingParams(prompt_logprobs=-1),
+            SamplingParams(prompt_logprob_token_ids=[[1]]),
+        ):
+            with pytest.raises(VLLMValidationError):
+                runner.llm.generate(["Hello world"], sampling_params=params)
+
+        output = runner.llm.generate(
+            ["Hello world"], SamplingParams(logprobs=1, max_tokens=1, temperature=0)
+        )[0]
+        assert output.prompt_logprobs is None
+        assert output.outputs[0].logprobs[0][output.outputs[0].token_ids[0]].rank == 1
 
         bad_sampling_params = SamplingParams(logprobs=2)
         with pytest.raises(VLLMValidationError):
@@ -443,6 +455,44 @@ def test_logprob_token_ids_validate_vocab_bounds_invalid(token_ids: list[int]):
             structured_outputs_config=None,
             tokenizer=None,
         )
+
+
+@pytest.mark.parametrize(
+    ("sample_cap", "prompt_cap", "requested", "accepted"),
+    [
+        (0, None, 0, True),
+        (3, 0, 0, False),
+        (1, 2, 2, True),
+        (3, 1, 2, False),
+        (1, -1, -1, True),
+        (-1, 2, -1, False),
+        (1, 20, 11, False),
+    ],
+)
+def test_independent_prompt_logprobs_limit(
+    tmp_path, sample_cap, prompt_cap, requested, accepted
+):
+    from transformers import LlamaConfig
+
+    from vllm.config import ModelConfig
+
+    LlamaConfig(architectures=["LlamaForCausalLM"], vocab_size=10).save_pretrained(
+        tmp_path
+    )
+    model = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_logprobs=sample_cap,
+        max_prompt_logprobs=prompt_cap,
+    )
+    params = SamplingParams(prompt_logprobs=requested)
+    if accepted:
+        params.verify(model, None, None, None)
+        assert params.prompt_logprobs == requested
+    else:
+        with pytest.raises(VLLMValidationError) as exc:
+            params.verify(model, None, None, None)
+        assert exc.value.parameter == "prompt_logprobs"
 
 
 def test_prompt_logprob_token_ids_validation():
@@ -485,8 +535,8 @@ def test_prompt_logprob_token_ids_validation():
             verify(prompt_logprob_token_ids=bad_ids)
     with pytest.raises(VLLMValidationError, match="out-of-vocab"):
         verify(prompt_logprob_token_ids=np.array([[2**64 - 1]], dtype=np.uint64))
-    # The error names the value to raise max_logprobs to.
-    with pytest.raises(VLLMValidationError, match=r"max_logprobs.*at least 5"):
+    # The error names the prompt cap and the required width.
+    with pytest.raises(VLLMValidationError, match=r"max-prompt-logprobs.*at least 5"):
         verify(prompt_logprob_token_ids=[[1], [1, 2, 3, 4, 5]])
     with pytest.raises(VLLMValidationError, match="out-of-vocab"):
         verify(prompt_logprob_token_ids=[[1], [100]])

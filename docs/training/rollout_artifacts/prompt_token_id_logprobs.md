@@ -51,7 +51,11 @@ lists of Python ints are much slower to copy and serialize. With a logits
 
 ## Requirements
 
-- The longest row at most `--max-logprobs` candidates.
+- The longest row may contain up to `--max-prompt-logprobs` candidates.
+  This limit inherits `--max-logprobs` by default. Set it to `-1` for the full
+  vocabulary or `0` to disable both forms of prompt scoring. Disabling prompt
+  scoring skips its extensible KV cache warmup and still allows generated-token
+  log probabilities.
 - No `--kv-sharing-fast-prefill`.
 
 `prompt_logprob_start` also applies to `prompt_logprobs` (top-K prompt
