@@ -78,7 +78,7 @@ __global__ void act_and_mul_quant_kernel(
   const int4* __restrict__ y_128bit_ptr = reinterpret_cast<const int4*>(y_ptr);
   int2* __restrict__ out_128bit_ptr = reinterpret_cast<int2*>(out_ptr);
 
-  float inverted_scale = 1 / *scale;
+  float inverted_scale = fp8_reciprocal_scale(*scale);
 #pragma unroll
   for (int32_t vec_idx = vec_start_idx + threadIdx.x; vec_idx < vec_end_idx;
        vec_idx += blockDim.x) {
