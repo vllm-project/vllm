@@ -25,14 +25,18 @@ TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
 
 
 def _drop_racy_wgmma_configs(configs: list[triton.Config]) -> list[triton.Config]:
-    """Drop the configs that Triton miscompiles on sm90.
+    """Filter incompatible/wasteful autotune configs by platform.
 
-    With whole warpgroups (num_warps % 4 == 0) and BLOCK_SIZE_M % 64 == 0,
-    `tl.dot(cb, x)` lowers to wgmma with `cb` in registers. With
-    num_stages > 1, Triton leaves that wgmma running across the loop
-    back-edge while the next iteration overwrites the registers of `cb`,
-    which writes NaN/Inf into whole output rows.
+    On ROCm, num_stages > 2 exceeds LDS/register limits or spills VGPRs and
+    adds large Triton JIT startup overhead without beating num_stages <= 2.
+    On NVIDIA sm90, with whole warpgroups (num_warps % 4 == 0) and
+    BLOCK_SIZE_M % 64 == 0, `tl.dot(cb, x)` lowers to wgmma with `cb` in
+    registers. With num_stages > 1, Triton leaves that wgmma running across
+    the loop back-edge while the next iteration overwrites the registers of
+    `cb`, which writes NaN/Inf into whole output rows.
     """
+    if current_platform.is_rocm():
+        return [c for c in configs if c.num_stages <= 2]
     if not (current_platform.is_cuda() and current_platform.is_device_capability(90)):
         return configs
     return [
