@@ -3,13 +3,11 @@
 
 import os
 from copy import deepcopy
-from functools import partial
 from types import SimpleNamespace
-from typing import Any, cast
 
 import pytest
 
-from vllm.config import ParallelConfig
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.config.utils import hash_config
 from vllm.platforms import current_platform
 from vllm.utils import numa_utils
@@ -42,59 +40,38 @@ def _disable_pct_by_default(monkeypatch):
     numa_utils._pct_sku_config.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _restore_v1_multiprocessing_env(monkeypatch):
+    """external_launcher configs set VLLM_ENABLE_V1_MULTIPROCESSING=0."""
+    name = "VLLM_ENABLE_V1_MULTIPROCESSING"
+    monkeypatch.setenv(name, os.environ.get(name, "1"))
+
+
+def _make_parallel_config(**parallel_kwargs):
+    parallel_kwargs.setdefault("distributed_executor_backend", "mp")
+    return ParallelConfig(**parallel_kwargs)
+
+
 def _make_config(**parallel_kwargs):
-    parallel_defaults: dict[str, Any] = dict(
-        numa_bind=False,
-        _numa_bind_auto=False,
-        numa_bind_nodes=None,
-        numa_bind_cpus=None,
-        assigned_physical_gpu_ids=None,
-        distributed_executor_backend="mp",
-        data_parallel_backend="mp",
-        nnodes_within_dp=1,
-        data_parallel_rank_local=0,
-        data_parallel_index=0,
-        data_parallel_size_local=1,
-        pipeline_parallel_size=1,
-        tensor_parallel_size=1,
-        prefill_context_parallel_size=1,
-    )
-    parallel_defaults.update(parallel_kwargs)
-    parallel_defaults.setdefault(
-        "local_world_size",
-        parallel_defaults["pipeline_parallel_size"]
-        * parallel_defaults["tensor_parallel_size"]
-        * parallel_defaults["prefill_context_parallel_size"]
-        // parallel_defaults["nnodes_within_dp"],
-    )
-    parallel_config = SimpleNamespace(**parallel_defaults)
-    parallel_config.world_size = (
-        parallel_config.tensor_parallel_size
-        * parallel_config.prefill_context_parallel_size
-        * parallel_config.pipeline_parallel_size
-    )
-    parallel_config.get_local_gpu_index = partial(
-        ParallelConfig.get_local_gpu_index, cast(ParallelConfig, parallel_config)
-    )
-    return SimpleNamespace(parallel_config=parallel_config)
+    return VllmConfig(parallel_config=_make_parallel_config(**parallel_kwargs))
 
 
 def test_get_numactl_args_with_node_binding():
-    vllm_config = _make_config(numa_bind=True, numa_bind_nodes=[0, 1])
+    parallel_config = _make_parallel_config(numa_bind=True, numa_bind_nodes=[0, 1])
     assert (
-        numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
+        numa_utils._get_numactl_worker_args(parallel_config, local_rank=1)
         == "--cpunodebind=1 --membind=1"
     )
 
 
 def test_get_numactl_args_with_cpu_binding():
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         numa_bind_nodes=[0, 1],
         numa_bind_cpus=["0-3", "4-7"],
     )
     assert (
-        numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
+        numa_utils._get_numactl_worker_args(parallel_config, local_rank=1)
         == "--physcpubind=4-7 --membind=1"
     )
 
@@ -233,38 +210,34 @@ def test_get_numactl_args_uses_pct_when_user_did_not_specify_cpus(
     monkeypatch, automatic
 ):
     _patch_pct_gates(monkeypatch, model_match=True, highest_perf=46)
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True, _numa_bind_auto=automatic, numa_bind_nodes=[0, 1]
     )
     memory_policy = "preferred" if automatic else "membind"
     assert (
-        numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
+        numa_utils._get_numactl_worker_args(parallel_config, local_rank=1)
         == f"--physcpubind=0,1,16,17,64,65,80,81 --{memory_policy}=1"
     )
 
 
 def test_get_numactl_args_engine_core_baseline_single_node_shard():
     """Baseline (no PCT): single-NUMA shard -> single-node bind."""
-    vllm_config = _make_config(numa_bind=True, numa_bind_nodes=[0, 1])
+    parallel_config = _make_parallel_config(numa_bind=True, numa_bind_nodes=[0, 1])
     assert (
-        numa_utils._get_numactl_enginecore_args(
-            vllm_config.parallel_config, local_rank=0
-        )
+        numa_utils._get_numactl_enginecore_args(parallel_config, local_rank=0)
         == "--cpunodebind=0 --membind=0"
     )
 
 
 def test_get_numactl_args_engine_core_baseline_spans_shard_numa_nodes():
     """Baseline (no PCT): a TP=4 shard spanning both NUMA nodes -> bind to both."""
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         numa_bind_nodes=[0, 0, 1, 1],
         tensor_parallel_size=4,
     )
     assert (
-        numa_utils._get_numactl_enginecore_args(
-            vllm_config.parallel_config, local_rank=0
-        )
+        numa_utils._get_numactl_enginecore_args(parallel_config, local_rank=0)
         == "--cpunodebind=0,1 --membind=0,1"
     )
 
@@ -282,16 +255,14 @@ def test_get_numactl_args_engine_core_pct_spans_shard_numa_nodes(
         highest_perf=46,
         cpulist_by_node={0: "0-31,128-159", 1: "64-95,192-223"},
     )
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         _numa_bind_auto=automatic,
         numa_bind_nodes=[0, 0, 1, 1],
         tensor_parallel_size=4,
     )
     memory_policy = "preferred-many" if automatic else "membind"
-    assert numa_utils._get_numactl_enginecore_args(
-        vllm_config.parallel_config, local_rank=0
-    ) == (
+    assert numa_utils._get_numactl_enginecore_args(parallel_config, local_rank=0) == (
         "--physcpubind="
         "0,1,16,17,64,65,80,81,128,129,144,145,192,193,208,209"
         f" --{memory_policy}=0,1"
@@ -306,17 +277,17 @@ def test_get_numactl_args_engine_core_pct_dp_shard_picks_local_nodes(monkeypatch
         highest_perf=46,
         cpulist_by_node={0: "0-31,128-159", 1: "64-95,192-223"},
     )
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         numa_bind_nodes=[0, 0, 1, 1],
         tensor_parallel_size=2,
+        data_parallel_size=2,
+        data_parallel_rank=1,
         data_parallel_rank_local=1,
     )
     # Shard 1 owns gpu_indices 2 and 3 -> nodes [1, 1] -> {1}.
     assert (
-        numa_utils._get_numactl_enginecore_args(
-            vllm_config.parallel_config, local_rank=0
-        )
+        numa_utils._get_numactl_enginecore_args(parallel_config, local_rank=0)
         == "--physcpubind=64,65,80,81,192,193,208,209 --membind=1"
     )
 
@@ -334,15 +305,13 @@ def test_get_numactl_args_engine_core_pct_external_launcher_spans_local_nodes(
         highest_perf=46,
         cpulist_by_node={0: "0-31,128-159", 1: "64-95,192-223"},
     )
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         numa_bind_nodes=[0, 0, 0, 0, 1, 1, 1, 1],
         distributed_executor_backend="external_launcher",
         tensor_parallel_size=8,
     )
-    assert numa_utils._get_numactl_enginecore_args(
-        vllm_config.parallel_config, local_rank=0
-    ) == (
+    assert numa_utils._get_numactl_enginecore_args(parallel_config, local_rank=0) == (
         "--physcpubind="
         "0,1,16,17,64,65,80,81,128,129,144,145,192,193,208,209"
         " --membind=0,1"
@@ -352,16 +321,14 @@ def test_get_numactl_args_engine_core_pct_external_launcher_spans_local_nodes(
 def test_get_numactl_args_engine_core_baseline_multi_node_within_dp_spans_locals():
     """Multi-node-within-DP fallback: bind EngineCore to all local NUMA
     nodes that the visible `numa_bind_nodes` reference."""
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         numa_bind_nodes=[0, 0, 0, 0, 1, 1, 1, 1],
-        nnodes_within_dp=2,
+        nnodes=2,
         tensor_parallel_size=8,
     )
     assert (
-        numa_utils._get_numactl_enginecore_args(
-            vllm_config.parallel_config, local_rank=0
-        )
+        numa_utils._get_numactl_enginecore_args(parallel_config, local_rank=0)
         == "--cpunodebind=0,1 --membind=0,1"
     )
 
@@ -376,29 +343,27 @@ def test_get_numactl_args_engine_core_skips_user_cpu_list(monkeypatch):
     the user is explicit (its priority-core union may not be a superset
     of the user's per-worker cores)."""
     _patch_pct_gates(monkeypatch, model_match=True, highest_perf=46)
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         numa_bind_nodes=[0, 0, 1, 1],
         numa_bind_cpus=["0-3", "4-7", "64-67", "68-71"],
         tensor_parallel_size=4,
     )
     assert (
-        numa_utils._get_numactl_enginecore_args(
-            vllm_config.parallel_config, local_rank=0
-        )
+        numa_utils._get_numactl_enginecore_args(parallel_config, local_rank=0)
         == "--cpunodebind=0,1 --membind=0,1"
     )
 
 
 def test_get_numactl_args_user_cpus_override_pct(monkeypatch):
     _patch_pct_gates(monkeypatch, model_match=True, highest_perf=46)
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         numa_bind_nodes=[0, 1],
         numa_bind_cpus=["0-3", "4-7"],
     )
     assert (
-        numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
+        numa_utils._get_numactl_worker_args(parallel_config, local_rank=1)
         == "--physcpubind=4-7 --membind=1"
     )
 
@@ -406,16 +371,18 @@ def test_get_numactl_args_user_cpus_override_pct(monkeypatch):
 @pytest.mark.parametrize("pcp,pp", [(1, 1), (2, 1), (2, 2)])
 def test_get_numactl_args_uses_dp_offset(pcp, pp):
     workers_per_dp = 2 * pcp * pp
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         numa_bind_nodes=[0] * workers_per_dp + [1] * workers_per_dp,
+        data_parallel_size=2,
+        data_parallel_rank=1,
         data_parallel_rank_local=1,
         pipeline_parallel_size=pp,
         tensor_parallel_size=2,
         prefill_context_parallel_size=pcp,
     )
     assert (
-        numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
+        numa_utils._get_numactl_worker_args(parallel_config, local_rank=1)
         == "--cpunodebind=1 --membind=1"
     )
 
@@ -429,18 +396,19 @@ def test_pcp_worker_cpu_binding_uses_dp_gpu_index(
     local_dp_rank, global_dp_rank, launch_dp_rank
 ):
     """CPU overrides use the same PCP-aware GPU index as device selection."""
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         numa_bind_nodes=[0] * 4 + [1] * 4,
         numa_bind_cpus=[f"{4 * i}-{4 * i + 3}" for i in range(8)],
         tensor_parallel_size=2,
         prefill_context_parallel_size=2,
+        data_parallel_size=4,
+        data_parallel_rank=global_dp_rank,
         data_parallel_rank_local=local_dp_rank,
-        data_parallel_index=global_dp_rank,
     )
     assert (
         numa_utils._get_numactl_worker_args(
-            vllm_config.parallel_config, local_rank=1, dp_local_rank=launch_dp_rank
+            parallel_config, local_rank=1, dp_local_rank=launch_dp_rank
         )
         == "--physcpubind=20-23 --membind=1"
     )
@@ -449,17 +417,17 @@ def test_pcp_worker_cpu_binding_uses_dp_gpu_index(
 @pytest.mark.parametrize("dp_rank,expected_nodes", [(0, "0,1"), (1, "2,3")])
 def test_pcp_engine_core_covers_all_shard_workers(dp_rank, expected_nodes):
     """EngineCore includes every PCP worker's NUMA node in its DP shard."""
-    vllm_config = _make_config(
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         numa_bind_nodes=[0, 0, 1, 1, 2, 2, 3, 3],
         tensor_parallel_size=2,
         prefill_context_parallel_size=2,
+        data_parallel_size=2,
+        data_parallel_rank=dp_rank,
         data_parallel_rank_local=dp_rank,
     )
     assert (
-        numa_utils._get_numactl_enginecore_args(
-            vllm_config.parallel_config, local_rank=0
-        )
+        numa_utils._get_numactl_enginecore_args(parallel_config, local_rank=0)
         == f"--cpunodebind={expected_nodes} --membind={expected_nodes}"
     )
 
@@ -470,31 +438,36 @@ def test_pcp_engine_core_covers_all_shard_workers(dp_rank, expected_nodes):
         {"distributed_executor_backend": "ray"},
         {"distributed_executor_backend": "external_launcher"},
         {"data_parallel_backend": "ray"},
-        {"nnodes_within_dp": 2},
+        {"nnodes": 2, "data_parallel_size_local": 2},
     ],
     ids=["ray-executor", "external-launcher", "ray-dp", "multi-node-dp"],
 )
-def test_pcp_worker_keeps_local_gpu_index_without_dp_offset(parallel_kwargs):
+def test_pcp_worker_keeps_local_gpu_index_without_dp_offset(
+    monkeypatch, parallel_kwargs
+):
     """Node-local launcher ranks do not acquire a colocated DP offset."""
-    vllm_config = _make_config(
+    monkeypatch.setenv("RANK", "4")  # external_launcher derives DP rank 1 from it
+    parallel_config = _make_parallel_config(
         numa_bind=True,
         numa_bind_nodes=[0, 1],
         tensor_parallel_size=2,
         prefill_context_parallel_size=2,
+        data_parallel_size=2,
+        data_parallel_rank=1,
         data_parallel_rank_local=1,
         **parallel_kwargs,
     )
     assert (
-        numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
+        numa_utils._get_numactl_worker_args(parallel_config, local_rank=1)
         == "--cpunodebind=1 --membind=1"
     )
 
 
 def test_get_numactl_args_requires_detectable_nodes(monkeypatch):
-    vllm_config = _make_config(numa_bind=True)
+    parallel_config = _make_parallel_config(numa_bind=True)
     monkeypatch.setattr(numa_utils, "get_auto_numa_nodes", lambda: None)
     with pytest.raises(RuntimeError):
-        numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=0)
+        numa_utils._get_numactl_worker_args(parallel_config, local_rank=0)
 
 
 def test_configure_subprocess_rejects_unknown_process_kind():
@@ -659,7 +632,6 @@ def _patch_auto_numa(
 def test_direct_launch_leaves_automatic_binding_to_manager(monkeypatch, tmp_path):
     from transformers import GPT2Config
 
-    from vllm.config import VllmConfig
     from vllm.entrypoints.cli import serve
     from vllm.entrypoints.common.cli_args import make_arg_parser
     from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -927,7 +899,10 @@ def test_auto_numa_rejects_incomplete_or_invalid_topology(monkeypatch, nodes):
 def test_auto_numa_checks_all_local_dp_workers_before_first_engine(monkeypatch):
     _patch_auto_numa(monkeypatch, "spawn", lambda: [0, 1], visible_gpus=2)
     vllm_config = _make_config(
-        numa_bind=None, tensor_parallel_size=2, data_parallel_size_local=2
+        numa_bind=None,
+        tensor_parallel_size=2,
+        data_parallel_size=2,
+        data_parallel_size_local=2,
     )
     with numa_utils.configure_subprocess(
         vllm_config, local_rank=0, dp_local_rank=0, process_kind="EngineCore"
@@ -939,9 +914,7 @@ def test_auto_numa_checks_all_local_dp_workers_before_first_engine(monkeypatch):
 def test_auto_numa_multi_node_topology_is_local(monkeypatch):
     _patch_auto_numa(monkeypatch, "spawn", lambda: [2, 3], visible_gpus=2)
     monkeypatch.setattr(numa_utils.subprocess, "run", _fake_numactl_run([]))
-    vllm_config = _make_config(
-        numa_bind=None, tensor_parallel_size=4, nnodes_within_dp=2
-    )
+    vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4, nnodes=2)
     with numa_utils.configure_subprocess(
         vllm_config, local_rank=0, process_kind="EngineCore"
     ):
@@ -1057,7 +1030,9 @@ def test_explicit_numa_requires_detectable_topology(monkeypatch):
 @pytest.mark.parametrize("numa_bind", [False, True])
 def test_explicit_numa_handles_missing_numactl(monkeypatch, numa_bind):
     monkeypatch.setattr("shutil.which", lambda name: None)
-    vllm_config = _make_config(numa_bind=numa_bind, numa_bind_nodes=[0])
+    vllm_config = _make_config(
+        numa_bind=numa_bind, numa_bind_nodes=[0] if numa_bind else None
+    )
     if numa_bind:
         with (
             pytest.raises(RuntimeError, match="numactl is required"),
@@ -1097,6 +1072,8 @@ def _worker_start_mode(monkeypatch, vllm_config):
     """Run MultiprocExecutor._init_executor up to its choice of worker start
     mode and return (concurrent, numa_bind seen by that choice).
 
+    vllm_config must be a headless (node_rank_within_dp > 0) node, which
+    creates no broadcast queue.
     It stops at the start-mode branch by raising _StopBeforeWorkerStart. If
     _init_executor starts using an executor attribute this helper does not set
     before that branch, the test fails loudly with an AttributeError instead."""
@@ -1104,8 +1081,6 @@ def _worker_start_mode(monkeypatch, vllm_config):
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
     parallel_config = vllm_config.parallel_config
-    parallel_config.world_size = parallel_config.local_world_size
-    parallel_config.node_rank_within_dp = 1  # headless: no broadcast queue
     monkeypatch.setattr(
         multiproc_executor, "set_multiprocessing_worker_envs", lambda n: None
     )
@@ -1133,7 +1108,9 @@ def test_auto_numa_bind_disables_concurrent_worker_start(monkeypatch):
     (#67851)."""
     _patch_auto_numa(monkeypatch, "spawn", lambda: [0, 0, 1, 1], visible_gpus=4)
     monkeypatch.setattr("vllm.platforms.current_platform.is_cpu", lambda: False)
-    vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4)
+    vllm_config = _make_config(
+        numa_bind=None, tensor_parallel_size=8, nnodes=2, node_rank=1
+    )
 
     concurrent, numa_bind = _worker_start_mode(monkeypatch, vllm_config)
 
@@ -1146,7 +1123,9 @@ def test_unavailable_auto_numa_keeps_concurrent_worker_start(monkeypatch):
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setattr("shutil.which", lambda name: None)  # no numactl
     monkeypatch.setattr("vllm.platforms.current_platform.is_cpu", lambda: False)
-    vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4)
+    vllm_config = _make_config(
+        numa_bind=None, tensor_parallel_size=8, nnodes=2, node_rank=1
+    )
 
     concurrent, numa_bind = _worker_start_mode(monkeypatch, vllm_config)
 
