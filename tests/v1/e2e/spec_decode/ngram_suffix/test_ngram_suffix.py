@@ -6,7 +6,7 @@ import math
 import pytest
 
 from tests.utils import single_gpu_only
-from vllm import SamplingParams
+from vllm import SamplingParams, TextPrompt
 from vllm.config import CompilationConfig
 from vllm.platforms import current_platform
 
@@ -129,6 +129,48 @@ def test_suffix_cross_request_acceptance(
     summary = f"accepted per draft: first={first:.2f}, second={second:.2f}"
     # Without the corpus, the repeated pass stays close to the first.
     assert second > 2 * first, summary
+
+
+@single_gpu_only
+def test_suffix_corpus_is_scoped_by_cache_salt(
+    sampling_config: SamplingParams,
+    model_name: str,
+    vllm_runner,
+):
+    """A repeated prompt drafts the earlier response from the corpus only when
+    it carries the same `cache_salt`, as for the prefix cache."""
+    texts = [m[0]["content"] for m in get_test_prompts(mm_enabled=False)]
+    with vllm_runner(
+        model_name,
+        block_size=None,
+        speculative_config={"method": "suffix", "num_speculative_tokens": 8},
+        max_model_len=1024,
+        disable_log_stats=False,
+        enable_chunked_prefill=None,
+        compilation_config=CompilationConfig(),
+    ) as spec_runner:
+        totals = [(0.0, 0.0)]
+        for salt in ["tenant-a", "tenant-b", "tenant-a"]:
+            prompts = [TextPrompt(prompt=t, cache_salt=salt) for t in texts]
+            spec_runner.llm.generate(prompts, sampling_config)
+            metrics = spec_runner.llm.get_metrics()
+            totals.append(
+                (
+                    get_spec_decode_metric_value(
+                        metrics, "vllm:spec_decode_num_accepted_tokens"
+                    ),
+                    get_spec_decode_metric_value(
+                        metrics, "vllm:spec_decode_num_drafts"
+                    ),
+                )
+            )
+
+    # Accepted tokens per draft in each pass (the stats are cumulative).
+    per_pass = [(a1 - a0) / (d1 - d0) for (a0, d0), (a1, d1) in zip(totals, totals[1:])]
+    first, other_salt, same_salt = per_pass
+    summary = f"accepted per draft: {per_pass}"
+    assert other_salt < 1.5 * first, summary
+    assert same_salt > 2 * first, summary
 
 
 @single_gpu_only
