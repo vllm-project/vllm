@@ -4,7 +4,7 @@
 //! A frontend over `GrpcLlm` (`--remote-generation-url`) generating on this
 //! gRPC server, with the mock engine behind the worker.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
 use axum::body::{Body, to_bytes};
@@ -14,6 +14,7 @@ use itertools::Itertools as _;
 use serde_json::json;
 use tower::Service as _;
 use vllm_chat::ChatMessage;
+use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
 };
@@ -877,6 +878,21 @@ async fn remote_llm_request_and_finish_reason_parity_matches_local() {
     text_request.priority = 7;
     text_request.cache_salt = Some("salt-42".to_string());
     text_request.session_id = Some("sess-1".to_string());
+    text_request.kv_hints = Some(KvHintsEnvelope {
+        protocol_version: "0.1".to_string(),
+        message_id: "turn-3".to_string(),
+        actions: vec![KvHintAction {
+            action_id: "retain-1".to_string(),
+            action_type: "cpu.retain".to_string(),
+            action_version: "1.0".to_string(),
+            payload: BTreeMap::from([
+                ("lease_id".to_string(), json!("sess-1")),
+                ("ttl_s".to_string(), json!(600)),
+                // Beyond 2^53, where a `Struct` payload would round it.
+                ("block_hashes".to_string(), json!([u64::MAX])),
+            ]),
+        }],
+    });
     text_request.reasoning_ended = Some(false);
     text_request.reasoning_parser_kwargs = ReasoningParserKwargs {
         chat_template_kwargs: HashMap::from([("enable_thinking".to_string(), json!(true))]),
