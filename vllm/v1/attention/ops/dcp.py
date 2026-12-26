@@ -39,6 +39,7 @@ from vllm.v1.attention.ops.cp_common import (
     DirectCPWorkspace,
     direct_cp_enabled,
     direct_cp_multicast_enabled,
+    resolve_cp_device,
 )
 from vllm.v1.attention.ops.flashinfer_dcp import (
     FlashInferDCPWorkspace,
@@ -1690,7 +1691,7 @@ class MLADCPManager:
     ) -> None:
         parallel_config = vllm_config.parallel_config
         self.group = get_dcp_group()
-        self.device = torch.device(device)
+        self.device = resolve_cp_device(device)
         self.num_ubatches = max(parallel_config.num_ubatches, 1)
         self.max_num_tokens = get_dcp_workspace_max_num_tokens(vllm_config)
         comm_backend = parallel_config.dcp_comm_backend

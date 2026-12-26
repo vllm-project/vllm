@@ -197,3 +197,16 @@ def test_multinode_without_nvlink_disables_direct_cp(
 
     assert not cp_common.direct_cp_enabled(group, torch.bfloat16, use_direct)
     symmetric_memory.empty.assert_not_called()
+
+
+def test_resolve_cp_device_replaces_meta_with_current_device(monkeypatch) -> None:
+    # Online quantization leaves linear weights on meta until loading, so a
+    # parameter device must not reach symmetric-memory allocation (#73929).
+    monkeypatch.setattr(cp_common.current_platform, "device_type", "cuda")
+    monkeypatch.setattr(cp_common.torch.accelerator, "current_device_index", lambda: 3)
+
+    assert cp_common.resolve_cp_device(torch.device("meta")) == torch.device("cuda", 3)
+    assert cp_common.resolve_cp_device(torch.device("cuda", 1)) == torch.device(
+        "cuda", 1
+    )
+    assert cp_common.resolve_cp_device(torch.device("cpu")) == torch.device("cpu")
