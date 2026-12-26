@@ -121,6 +121,11 @@ class KVTransferConfig:
     'recompute': reschedule the request to recompute failed blocks
     'fail': immediately fail the request with an error finish reason (default)"""
 
+    enable_kv_checksum: bool = False
+    """Checksum transferred KV blocks on the producer and verify them on the
+    consumer once loaded. Must be set on both sides; applies to requests with
+    do_remote_decode (producer) or do_remote_prefill (consumer) set."""
+
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
 
@@ -131,6 +136,9 @@ class KVTransferConfig:
         return {}
 
     def __post_init__(self) -> None:
+        # Measured after worker startup, outside the serialized connector config.
+        self.mrope_position_limit: int | None = None
+
         if self.engine_id is None:
             self.engine_id = str(uuid.uuid4())
 

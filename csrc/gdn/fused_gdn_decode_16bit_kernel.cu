@@ -119,8 +119,11 @@ __device__ __forceinline__ void store_state8(StateT* state,
       memcpy(&words[i], &pair, 4);
     }
   }
-  *reinterpret_cast<uint4*>(state) =
-      make_uint4(words[0], words[1], words[2], words[3]);
+  // Evict-first store: every verified token writes a full state slot that is
+  // rarely reused immediately, so default writes evict prefetched source
+  // states.
+  __stcs(reinterpret_cast<uint4*>(state),
+         make_uint4(words[0], words[1], words[2], words[3]));
 }
 
 // Packed FP32 math (FFMA2/FMUL2) exists on SM10x only; SM11x/SM12x accept it

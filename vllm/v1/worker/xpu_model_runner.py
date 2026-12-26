@@ -34,6 +34,15 @@ class XPUMMEncoderModelRunner(MMEncoderModelRunner):
             super().__init__(vllm_config, device)
 
 
+class _XpuEvent(torch.xpu.Event):
+    """A class (not a function) so `torch.cuda.Event | None` annotations work.
+    torch.xpu.Event does not accept the `blocking` or `external` kwargs that
+    torch.cuda.Event supports, so drop them."""
+
+    def __new__(cls, *args, blocking=None, external=None, **kwargs):
+        return super().__new__(cls, *args, **kwargs)
+
+
 @contextmanager
 def _torch_cuda_wrapper():
     # Replace cuda APIs with xpu APIs. Each callable gets its own functools.partial
@@ -45,12 +54,7 @@ def _torch_cuda_wrapper():
     torch.cuda.stream = partial(torch.xpu.stream)
     torch.cuda.set_stream = partial(torch.xpu.set_stream)
 
-    # torch.xpu.Event does not accept the ``blocking`` or ``external`` kwargs
-    # that torch.cuda.Event supports, so drop them here.
-    def _xpu_event(*args, blocking=None, external=None, **kwargs):
-        return torch.xpu.Event(*args, **kwargs)
-
-    torch.cuda.Event = _xpu_event
+    torch.cuda.Event = _XpuEvent
     torch.cuda.graph = partial(torch.xpu.graph)
     torch.cuda.CUDAGraph = torch.xpu.XPUGraph
     torch.cuda.graph_pool_handle = partial(torch.xpu.graph_pool_handle)

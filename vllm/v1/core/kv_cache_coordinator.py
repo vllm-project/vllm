@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from itertools import chain
+from operator import itemgetter
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -9,13 +11,16 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
+    null_head_len,
     partial_hash_hits_enabled,
+    trim_null_head,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
     create_single_type_manager,
 )
 from vllm.v1.kv_cache_interface import (
@@ -164,6 +169,7 @@ class KVCacheCoordinator(ABC):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
+        reachable_boundaries: Sequence[int] = (),
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -189,6 +195,8 @@ class KVCacheCoordinator(ABC):
                 same value the scheduler splits chunks against.
             num_prompt_tokens: Prompt token count of the request, used by Mamba
                 to select reusable prefill checkpoints.
+            reachable_boundaries: Token positions a sparse sliding-window
+                manager's cached prefix can be hit at.
 
         Returns:
             The number of blocks to allocate.
@@ -222,13 +230,6 @@ class KVCacheCoordinator(ABC):
                     retention_interval=self.retention_interval,
                 )
             else:
-                if apply_admission_cap:
-                    reservation = manager.get_num_blocks_to_reserve(
-                        request_id, num_tokens
-                    )
-                    if reservation is not None:
-                        num_blocks_to_allocate += reservation
-                        continue
                 num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
@@ -238,6 +239,11 @@ class KVCacheCoordinator(ABC):
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
+                    **(
+                        {"reachable_boundaries": reachable_boundaries}
+                        if isinstance(manager, SparseSlidingWindowManager)
+                        else {}
+                    ),
                 )
         return num_blocks_to_allocate
 
@@ -300,6 +306,7 @@ class KVCacheCoordinator(ABC):
         num_tokens: int,
         num_tokens_main_model: int,
         num_encoder_tokens: int = 0,
+        reachable_boundaries: Sequence[int] = (),
     ) -> tuple[list[KVCacheBlock], ...]:
         """Allocate new blocks for the request to give it at least `num_tokens`
         token slots.
@@ -313,6 +320,8 @@ class KVCacheCoordinator(ABC):
                 with spec decode, it is num_tokens - num_lookahead_tokens.
             num_encoder_tokens: The number of encoder tokens for allocating
                 blocks for cross-attention.
+            reachable_boundaries: Token positions a sparse sliding-window
+                manager's cached prefix can be hit at.
 
         Returns:
             The new allocated blocks.
@@ -325,6 +334,11 @@ class KVCacheCoordinator(ABC):
                 if isinstance(manager, CrossAttentionManager)
                 else num_tokens,
                 num_tokens_main_model,
+                **(
+                    {"reachable_boundaries": reachable_boundaries}
+                    if isinstance(manager, SparseSlidingWindowManager)
+                    else {}
+                ),
             )
             for manager in self.single_type_managers
         )
@@ -400,6 +414,28 @@ class KVCacheCoordinator(ABC):
         for pool in pools:
             pool.evict_blocks(set(range(len(pool.blocks))))
 
+    def evict_uncomputed_blocks(
+        self, request_id: str, num_computed_tokens: int
+    ) -> None:
+        """Evict cached blocks whose hashed prefix extends past
+        `num_computed_tokens` (e.g. a request scheduled and then preempted in
+        the same step before execution)."""
+        for manager in self.single_type_managers:
+            pool = manager.block_pool
+            pool.evict_blocks(
+                {
+                    block.block_id
+                    for block in manager.req_to_blocks.get(request_id, ())
+                    if pool.is_block_unmaterialized(block)
+                    and (block.block_hash_num_tokens or 0) > num_computed_tokens
+                }
+            )
+
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Publish retained checkpoint keys without releasing blocks."""
+        for manager in self.single_type_managers:
+            manager.cache_retained_blocks(request)
+
     def free(self, request: Request) -> None:
         """Free the blocks for the request.
 
@@ -407,29 +443,23 @@ class KVCacheCoordinator(ABC):
             request: The request.
 
         """
-        for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
-            manager.free(request.request_id)
+        self.block_pool.free_blocks(self.pop_blocks_for_free(request))
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        """Pop the request's bookkeeping from all single-type managers and
-        return its blocks without returning them to the block pool. The
-        caller must eventually pass the returned blocks to
-        `block_pool.free_blocks`, freeing them in reverse order (so that
-        tail blocks are evicted first).
+        """Detach the request's blocks without releasing their references.
 
-        Args:
-            request: The request.
-
-        Returns:
-            The request's blocks in allocation order.
-
+        Pass the result to `block_pool.free_blocks` in the returned order.
         """
-        blocks: list[KVCacheBlock] = []
+        tables = []
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
-            blocks.extend(manager.pop_blocks_for_free(request.request_id))
-        return blocks
+            tables.append(manager.pop_blocks_for_free(request.request_id))
+        return self._order_blocks_for_free(tables)
+
+    def _order_blocks_for_free(
+        self, tables: list[list[KVCacheBlock]]
+    ) -> list[KVCacheBlock]:
+        return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))
 
     def remove_skipped_blocks(
         self,
@@ -479,10 +509,43 @@ class KVCacheCoordinator(ABC):
         """
         pass
 
+    def num_recyclable_hit_blocks(
+        self, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> int:
+        """Hit blocks other requests will recycle, summed over groups."""
+        return sum(
+            manager.num_recyclable_hit_blocks(blocks)
+            for manager, blocks in zip(self.single_type_managers, new_computed_blocks)
+        )
+
+    def has_unmaterialized_hit(
+        self,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_local_computed_tokens: int,
+    ) -> bool:
+        """Whether adopting `new_computed_blocks` would read a block cached in
+        the current step before its contents are materialized on device."""
+        return any(
+            manager.has_unmaterialized_hit(blocks, num_local_computed_tokens)
+            for manager, blocks in zip(self.single_type_managers, new_computed_blocks)
+        )
+
     def new_step_starts(self) -> None:
-        """Notify each manager that a new step is starting."""
+        """Notify each pool and manager that a new step is starting."""
+        self.block_pool.new_step_starts()
         for manager in self.single_type_managers:
             manager.new_step_starts()
+
+    def defers_hit(
+        self, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> bool:
+        """Whether any group must wait a step to take this hit."""
+        return any(
+            manager.defers_hit(blocks)
+            for manager, blocks in zip(
+                self.single_type_managers, new_computed_blocks, strict=True
+            )
+        )
 
 
 class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
@@ -725,6 +788,41 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             return num_computed_tokens
         return round_down(num_computed_tokens, self.scheduler_block_size)
 
+    def _order_blocks_for_free(
+        self, tables: list[list[KVCacheBlock]]
+    ) -> list[KVCacheBlock]:
+        """Evict later token positions first across all groups.
+
+        A hybrid hit needs every group. Evicting one entire group first can
+        lose the whole prefix while other groups still cache its tail.
+        """
+        # Merge into the longest table in slices so we only sort the others.
+        # Keep original indices: a sliding window can have a long null prefix.
+        starts = [null_head_len(table) for table in tables]
+        base = max(range(len(tables)), key=lambda i: len(tables[i]) - starts[i])
+        base_table, base_start = tables[base], starts[base]
+        base_size = self.group_block_sizes[base]
+        inserts = [
+            ((i + 1) * self.group_block_sizes[group], table[i])
+            for group, table in enumerate(tables)
+            if group != base
+            for i in range(starts[group], len(table))
+            if not table[i].is_null
+        ]
+        inserts.sort(key=itemgetter(0), reverse=True)
+
+        ordered: list[KVCacheBlock] = []
+        hi = len(base_table)
+        for end, block in inserts:
+            # Emit base blocks ending strictly after this block.
+            lo = max(base_start, end // base_size)
+            if lo < hi:
+                ordered.extend(reversed(base_table[lo:hi]))
+                hi = lo
+            ordered.append(block)
+        ordered.extend(reversed(base_table[base_start:hi]))
+        return ordered
+
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
@@ -815,9 +913,28 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 continue
             group_block_size = manager.block_size
             num_blocks = cdiv(hit_length, group_block_size)
+            partial_hash = (
+                block_hashes[hit_length // self.hash_block_size - 1]
+                if hit_length % group_block_size != 0
+                else None
+            )
+            block_pool = manager.block_pool
             for group_id in group.group_ids:
                 if (blks := hit_blocks_by_group[group_id]) is not None:
                     del blks[num_blocks:]
+                    if (
+                        partial_hash is not None
+                        and blks
+                        and block_pool.is_block_unmaterialized(blks[-1])
+                    ):
+                        # Full attention is downward-closed only for
+                        # materialized blocks: an unmaterialized block from
+                        # this step cannot back a pre-forward CoW. Fall back to
+                        # an already-materialized partial block at `hit_length`
+                        # if one is cached.
+                        cached = block_pool.get_cached_block(partial_hash, [group_id])
+                        if cached and not block_pool.is_block_unmaterialized(cached[0]):
+                            blks[-1] = cached[0]
 
         # Uncached shared prefix detection: if any attn. group cached a longer
         # prefix than the reconciled hit, it is an uncached common prefix across
