@@ -160,6 +160,51 @@ def test_hunyuan_a13b_tool_parser_extract(
                 reason="stream parsing not support nested json yet."
             ),
         ),
+        pytest.param(
+            list(
+                '<tool_calls>[{"name": "a", "arguments": {}}, '
+                '{"name": "b", "arguments": {"x": 42}}]</tool_calls>'
+            ),
+            [make_tool_call("a", {}), make_tool_call("b", {"x": 42})],
+            id="empty_then_non_empty",
+        ),
+        pytest.param(
+            [
+                '<tool_calls>[{"name": "a", ',
+                '"arguments": {}}, {"name": "b", ',
+                '"arguments": {"x": 42}',
+                "}]",
+                "</tool_calls>",
+            ],
+            [make_tool_call("a", {}), make_tool_call("b", {"x": 42})],
+            id="empty_then_non_empty_boundary_in_one_delta",
+        ),
+        pytest.param(
+            [
+                '<tool_calls>[{"name": "a", ',
+                '"arguments": {"x": 42}},{"name": "b", "arguments": {}',
+                "}]",
+                "</",
+                "tool_calls>",
+            ],
+            [make_tool_call("a", {"x": 42}), make_tool_call("b", {})],
+            id="non_empty_then_empty_compact",
+        ),
+        pytest.param(
+            list(
+                '<tool_calls>[{"name": "a", "arguments": { }}, '
+                '{"name": "a", "arguments": {"x": 1}}, '
+                '{"name": "b", "arguments": {}}, '
+                '{"name": "c", "arguments": {"y": 2}}]</tool_calls>'
+            ),
+            [
+                make_tool_call("a", {}),
+                make_tool_call("a", {"x": 1}),
+                make_tool_call("b", {}),
+                make_tool_call("c", {"y": 2}),
+            ],
+            id="interleaved_and_duplicate_names_with_whitespace_empty",
+        ),
     ],
 )
 def test_hunyuan_a13b_tool_parser_streaming(model_deltas, expected_tool_calls):
