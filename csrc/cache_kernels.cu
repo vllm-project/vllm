@@ -410,22 +410,125 @@ __global__ void reshape_and_cache_flash_kernel(
   }
 }
 
+template <typename OutT, typename InT, Fp8KVCacheDataType kv_dt,
+          bool skip_scale = false>
+struct MlaCopyScalarOp {
+  float inv_scale;
+
+  __device__ __forceinline__ void operator()(OutT& dst, const InT src) const {
+    if constexpr (kv_dt == Fp8KVCacheDataType::kAuto) {
+      dst = static_cast<OutT>(src);
+    } else {
+      const float val = skip_scale ? to_float(src) : to_float(src) * inv_scale;
+      dst = fp8::scaled_convert<OutT, float, kv_dt>(val, 1.0f);
+    }
+  }
+};
+
+template <int VEC_SIZE, typename OutT, typename InT, Fp8KVCacheDataType kv_dt,
+          bool skip_scale = false>
+struct MlaCopyVecOp {
+  float inv_scale;
+
+  __device__ __forceinline__ void operator()(
+      vec_n_t<OutT, VEC_SIZE>& dst, const vec_n_t<InT, VEC_SIZE>& src) const {
+    if constexpr (kv_dt == Fp8KVCacheDataType::kAuto) {
+      static_assert(std::is_same_v<OutT, InT>);
+      dst = src;
+    } else {
+      static_assert(VEC_SIZE % 2 == 0);
+      auto* out_x2 = reinterpret_cast<uint16_t*>(&dst);
+#pragma unroll
+      for (int i = 0; i < VEC_SIZE; i += 2) {
+        const float2 x =
+            skip_scale
+                ? make_float2(to_float(src.val[i]), to_float(src.val[i + 1]))
+                : make_float2(to_float(src.val[i]) * inv_scale,
+                              to_float(src.val[i + 1]) * inv_scale);
+        out_x2[i / 2] = fp8::scaled_convert<uint16_t, float2, kv_dt>(x, 1.0f);
+      }
+    }
+  }
+};
+
+template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt,
+          bool skip_scale = false>
+__device__ __forceinline__ void mla_copy_row(
+    const scalar_t* __restrict__ kv_c_src,
+    const scalar_t* __restrict__ k_pe_src, cache_t* __restrict__ dst_row,
+    const int kv_lora_rank, const int pe_dim, const float scale_arg) {
+  constexpr int VEC_SIZE = (sizeof(scalar_t) == 2) ? 8 : 4;
+  constexpr int IN_WIDTH = VEC_SIZE * sizeof(scalar_t);
+  constexpr int OUT_WIDTH = VEC_SIZE * sizeof(cache_t);
+
+  float inv_scale = 1.0f;
+  if constexpr (kv_dt != Fp8KVCacheDataType::kAuto && !skip_scale) {
+    inv_scale = fp8_reciprocal_scale(scale_arg);
+  }
+
+  MlaCopyVecOp<VEC_SIZE, cache_t, scalar_t, kv_dt, skip_scale> vec_op{
+      inv_scale};
+  MlaCopyScalarOp<cache_t, scalar_t, kv_dt, skip_scale> scalar_op{inv_scale};
+
+  const bool can_vec_unified =
+      ((reinterpret_cast<uintptr_t>(kv_c_src) & (IN_WIDTH - 1)) == 0) &&
+      (pe_dim == 0 ||
+       ((reinterpret_cast<uintptr_t>(k_pe_src) & (IN_WIDTH - 1)) == 0)) &&
+      ((reinterpret_cast<uintptr_t>(dst_row) & (OUT_WIDTH - 1)) == 0) &&
+      ((kv_lora_rank & (VEC_SIZE - 1)) == 0) &&
+      ((pe_dim & (VEC_SIZE - 1)) == 0);
+
+  if (can_vec_unified) {
+    const int kv_vecs = kv_lora_rank / VEC_SIZE;
+    const int total_vecs = kv_vecs + pe_dim / VEC_SIZE;
+    using vin_t = vec_n_t<scalar_t, VEC_SIZE>;
+    using vout_t = vec_n_t<cache_t, VEC_SIZE>;
+    const auto* __restrict__ v_kv_c = reinterpret_cast<const vin_t*>(kv_c_src);
+    const auto* __restrict__ v_k_pe = reinterpret_cast<const vin_t*>(k_pe_src);
+    auto* __restrict__ v_dst = reinterpret_cast<vout_t*>(dst_row);
+
+    for (int i = threadIdx.x; i < total_vecs; i += blockDim.x) {
+      const vin_t src = (i < kv_vecs) ? v_kv_c[i] : v_k_pe[i - kv_vecs];
+      vout_t out;
+      vec_op(out, src);
+      v_dst[i] = out;
+    }
+    return;
+  }
+
+  vectorize_with_alignment<VEC_SIZE>(kv_c_src, dst_row, kv_lora_rank,
+                                     threadIdx.x, blockDim.x, vec_op,
+                                     scalar_op);
+  vectorize_with_alignment<VEC_SIZE>(k_pe_src, dst_row + kv_lora_rank, pe_dim,
+                                     threadIdx.x, blockDim.x, vec_op,
+                                     scalar_op);
+}
+
+inline int mla_cache_block_size(int kv_lora_rank, int pe_dim,
+                                int element_size) {
+  const int vec_size = (element_size == 2) ? 8 : 4;
+  const int total_vecs = (kv_lora_rank + vec_size - 1) / vec_size +
+                         (pe_dim + vec_size - 1) / vec_size;
+  const int rounded = ((total_vecs + 31) / 32) * 32;
+  return std::min(256, std::max(32, rounded));
+}
+
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt,
           bool skip_scale>
-__global__ void concat_and_cache_mla_kernel(
+__global__ __launch_bounds__(256) void concat_and_cache_mla_kernel(
     const scalar_t* __restrict__ kv_c,  // [num_tokens, kv_lora_rank]
     const scalar_t* __restrict__ k_pe,  // [num_tokens, pe_dim]
     cache_t* __restrict__ kv_cache,  // [num_blocks, block_size, (kv_lora_rank
                                      // + pe_dim)]
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
-    const int block_stride,                    //
-    const int entry_stride,                    //
-    const int kv_c_stride,                     //
-    const int k_pe_stride,                     //
+    const int64_t block_stride,                //
+    const int64_t entry_stride,                //
+    const int64_t kv_c_stride,                 //
+    const int64_t k_pe_stride,                 //
     const int kv_lora_rank,                    //
     const int pe_dim,                          //
     const int block_size,                      //
-    const float* scale                         //
+    const float* __restrict__ scale            //
 ) {
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
@@ -436,26 +539,17 @@ __global__ void concat_and_cache_mla_kernel(
   const int64_t block_idx = slot_idx / block_size;
   const int64_t block_offset = slot_idx % block_size;
 
-  auto copy = [&](const scalar_t* __restrict__ src, cache_t* __restrict__ dst,
-                  int src_stride, int dst_stride, int size, int offset) {
-    for (int i = threadIdx.x; i < size; i += blockDim.x) {
-      const int64_t src_idx = token_idx * src_stride + i;
-      const int64_t dst_idx =
-          block_idx * block_stride + block_offset * entry_stride + i + offset;
-      if constexpr (kv_dt == Fp8KVCacheDataType::kAuto) {
-        dst[dst_idx] = src[src_idx];
-      } else if constexpr (skip_scale) {
-        dst[dst_idx] =
-            fp8::scaled_convert<cache_t, scalar_t, kv_dt>(src[src_idx], 1.0f);
-      } else {
-        dst[dst_idx] =
-            fp8::scaled_convert<cache_t, scalar_t, kv_dt>(src[src_idx], *scale);
-      }
-    }
-  };
+  const scalar_t* __restrict__ kv_c_src = kv_c + token_idx * kv_c_stride;
+  const scalar_t* __restrict__ k_pe_src = k_pe + token_idx * k_pe_stride;
+  cache_t* __restrict__ dst_row =
+      kv_cache + block_idx * block_stride + block_offset * entry_stride;
 
-  copy(kv_c, kv_cache, kv_c_stride, block_stride, kv_lora_rank, 0);
-  copy(k_pe, kv_cache, k_pe_stride, block_stride, pe_dim, kv_lora_rank);
+  float scale_val = 0.0f;
+  if constexpr (kv_dt != Fp8KVCacheDataType::kAuto && !skip_scale) {
+    scale_val = *scale;
+  }
+  mla_copy_row<scalar_t, cache_t, kv_dt, skip_scale>(
+      kv_c_src, k_pe_src, dst_row, kv_lora_rank, pe_dim, scale_val);
 }
 
 // Grouped variant of concat_and_cache_mla: inserts the context K/V for every
@@ -463,7 +557,7 @@ __global__ void concat_and_cache_mla_kernel(
 // reads its own cache base pointer from kv_cache_ptrs (same pointer-array
 // pattern as copy_blocks_kernel).
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
-__global__ void concat_and_cache_mla_grouped_kernel(
+__global__ __launch_bounds__(256) void concat_and_cache_mla_grouped_kernel(
     const scalar_t* __restrict__ kv_c,  // [num_layers, num_tokens,
                                         // kv_lora_rank]
     const scalar_t* __restrict__ k_pe,  // [num_layers, num_tokens, pe_dim]
@@ -488,32 +582,19 @@ __global__ void concat_and_cache_mla_grouped_kernel(
 
   cache_t* __restrict__ kv_cache =
       reinterpret_cast<cache_t*>(kv_cache_ptrs[layer_idx]);
-  const scalar_t* __restrict__ kv_c_layer =
-      kv_c + layer_idx * kv_c_layer_stride;
-  const scalar_t* __restrict__ k_pe_layer =
-      k_pe + layer_idx * k_pe_layer_stride;
+  const scalar_t* __restrict__ kv_c_src =
+      kv_c + layer_idx * kv_c_layer_stride + token_idx * kv_c_token_stride;
+  const scalar_t* __restrict__ k_pe_src =
+      k_pe + layer_idx * k_pe_layer_stride + token_idx * k_pe_token_stride;
+  cache_t* __restrict__ dst_row =
+      kv_cache + block_idx * block_stride + block_offset * entry_stride;
+
   float scale = 0.0f;
   if constexpr (kv_dt != Fp8KVCacheDataType::kAuto) {
     scale = kv_scales[layer_idx];
   }
-
-  auto copy = [&](const scalar_t* __restrict__ src, int64_t src_token_stride,
-                  int size, int offset) {
-    for (int i = threadIdx.x; i < size; i += blockDim.x) {
-      const int64_t src_idx = token_idx * src_token_stride + i;
-      const int64_t dst_idx =
-          block_idx * block_stride + block_offset * entry_stride + i + offset;
-      if constexpr (kv_dt == Fp8KVCacheDataType::kAuto) {
-        kv_cache[dst_idx] = src[src_idx];
-      } else {
-        kv_cache[dst_idx] =
-            fp8::scaled_convert<cache_t, scalar_t, kv_dt>(src[src_idx], scale);
-      }
-    }
-  };
-
-  copy(kv_c_layer, kv_c_token_stride, kv_lora_rank, 0);
-  copy(k_pe_layer, k_pe_token_stride, pe_dim, kv_lora_rank);
+  mla_copy_row<scalar_t, cache_t, kv_dt, false>(kv_c_src, k_pe_src, dst_row,
+                                                kv_lora_rank, pe_dim, scale);
 }
 
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
@@ -1029,10 +1110,14 @@ void concat_and_cache_mla(
     STD_TORCH_CHECK(kv_cache.size(2) == kv_lora_rank + pe_dim);
   }
 
-  int kv_c_stride = kv_c.stride(0);
-  int k_pe_stride = k_pe.stride(0);
-  int block_stride = kv_cache.stride(0);
-  int entry_stride = kv_cache.stride(1);
+  if (num_tokens == 0) {
+    return;
+  }
+
+  int64_t kv_c_stride = kv_c.stride(0);
+  int64_t k_pe_stride = k_pe.stride(0);
+  int64_t block_stride = kv_cache.stride(0);
+  int64_t entry_stride = kv_cache.stride(1);
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       kv_c.get_device_index());
@@ -1069,7 +1154,8 @@ void concat_and_cache_mla(
 #endif
   } else {
     dim3 grid(num_tokens);
-    dim3 block(std::min(kv_lora_rank, 512));
+    dim3 block(
+        vllm::mla_cache_block_size(kv_lora_rank, pe_dim, kv_c.element_size()));
     DISPATCH_BY_KV_CACHE_DTYPE(kv_c.scalar_type(), kv_cache_dtype,
                                CALL_CONCAT_AND_CACHE_MLA);
   }
@@ -1148,7 +1234,8 @@ void concat_and_cache_mla_grouped(
   const cudaStream_t stream = get_current_cuda_stream();
 
   const dim3 grid(num_tokens, num_layers);
-  const dim3 block(std::min(kv_lora_rank, 512));
+  const dim3 block(
+      vllm::mla_cache_block_size(kv_lora_rank, pe_dim, kv_c.element_size()));
 
   if (!use_fp8) {
     vllm::concat_and_cache_mla_grouped_kernel<uint16_t, uint16_t,
