@@ -1679,7 +1679,8 @@ def rocm_aiter_sparse_attn_indexer(
     pcp_partitioned = layer_attn_metadata.pcp_partitioned
     # The in-tree decode top-k writes every entry of its rows, -1 past the end.
     decode_only = (
-        has_decode
+        rocm_aiter_ops.is_mla_enabled()
+        and has_decode
         and not has_prefill
         and num_decode_tokens == hidden_states.shape[0]
         and topk_tokens == topk_indices_buffer.shape[1]

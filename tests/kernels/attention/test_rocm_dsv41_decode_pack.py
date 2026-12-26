@@ -60,14 +60,10 @@ def _metadata(lens, tables, **decode):
     )
 
 
-@pytest.mark.parametrize("candidates", [False, True])
-@pytest.mark.parametrize("ratio", [1, 2])
-@torch.inference_mode()
-def test_decode_step_ranks_and_packs(monkeypatch, ratio, candidates):
+def _ranker(monkeypatch, ratio):
     from aiter import dtypes
 
     from vllm.config import CUDAGraphMode
-    from vllm.models.deepseek_v41.amd import rocm
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
 
     torch.manual_seed(ratio)
@@ -81,18 +77,16 @@ def test_decode_step_ranks_and_packs(monkeypatch, ratio, candidates):
         128,
         "ue8m0",
     )
-    metadata = _metadata(ROWS, tables)
     context = SimpleNamespace(
-        attn_metadata={PREFIX: metadata}, cudagraph_runtime_mode=CUDAGraphMode.NONE
+        attn_metadata={PREFIX: _metadata(ROWS, tables)},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
     monkeypatch.setattr(rocm_aiter_mla_sparse, "get_forward_context", lambda: context)
     topk = torch.randint(0, 999, (n, TOPK), dtype=torch.int32, device="cuda")
     q = (torch.randn(n, HEADS, DIM, device="cuda") * 0.5).to(dtypes.fp8)
     weights = torch.randn(n, HEADS, device="cuda")
-    blocks = None
-    if candidates:
-        blocks = torch.full((n, 128), -1, dtype=torch.int32, device="cuda")
-    for write in [True, False] if candidates else [False]:
+
+    def rank(blocks=None, write=False):
         rocm_aiter_mla_sparse.rocm_aiter_sparse_attn_indexer(
             torch.empty(n, 1, device="cuda"),
             PREFIX,
@@ -110,9 +104,25 @@ def test_decode_step_ranks_and_packs(monkeypatch, ratio, candidates):
             skip_k_cache_insert=True,
             compress_ratio=ratio,
             candidate_blocks=blocks,
-            candidate_block_size=8 if candidates else 0,
+            candidate_block_size=0 if blocks is None else 8,
             candidate_write=write,
         )
+
+    return context.attn_metadata, tables, topk, rank
+
+
+@pytest.mark.parametrize("candidates", [False, True])
+@pytest.mark.parametrize("ratio", [1, 2])
+@torch.inference_mode()
+def test_decode_step_ranks_and_packs(monkeypatch, ratio, candidates):
+    from vllm.models.deepseek_v41.amd import rocm
+
+    attn_metadata, tables, topk, rank = _ranker(monkeypatch, ratio)
+    n, blocks = len(ROWS), None
+    if candidates:
+        blocks = torch.full((n, 128), -1, dtype=torch.int32, device="cuda")
+    for write in [True, False] if candidates else [False]:
+        rank(blocks, write)
     for keys, row in zip(ROWS, topk.tolist()):
         filled = min(TOPK, keys)
         assert len(set(row[:filled])) == filled
@@ -130,13 +140,49 @@ def test_decode_step_ranks_and_packs(monkeypatch, ratio, candidates):
         torch.tensor([keys > 0 for keys in ROWS], device="cuda"),
     )
     want = rocm._compute_global_topk_ragged_indices_and_indptr_old(*case)
-    row_lens = rocm._decode_row_lens(context.attn_metadata, PREFIX)
+    row_lens = rocm._decode_row_lens(attn_metadata, PREFIX)
     got = rocm._pack_topk_ragged_from_lens(topk, row_lens, *case[1:])
     nnz = int(want[1][-1])
     assert nnz == sum(min(TOPK, keys) for keys in ROWS)
     assert torch.equal(got[2], want[2])
     assert torch.equal(got[1], want[1])
     assert torch.equal(got[0][:nnz], want[0][:nnz])
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@torch.inference_mode()
+def test_mla_switch_keeps_the_separate_launches(monkeypatch, enabled):
+    from torch.profiler import ProfilerActivity, profile
+
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.models.deepseek_v41.amd import rocm
+
+    monkeypatch.setattr(rocm_aiter_ops, "_MLA_ENABLED", enabled)
+    attn_metadata, tables, topk, rank = _ranker(monkeypatch, 1)
+    rows = torch.arange(len(ROWS), dtype=torch.int32, device="cuda")
+
+    def step():
+        rank()
+        rocm.compute_global_topk_ragged_indices_and_indptr(
+            topk,
+            rows,
+            tables,
+            PAGE,
+            rows >= 0,
+            row_lens=rocm._decode_row_lens(attn_metadata, PREFIX),
+        )
+
+    step()
+    torch.accelerator.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        step()
+    events = sorted(prof.events(), key=lambda e: e.time_range.start)
+    launches = [e.name for e in events if ".kd" in e.name]
+    fills_first = "FillFunctor<int>" in launches[0]
+    packs = [name for name in launches if name.startswith("_pack_")]
+    kernel = "from_lens" if enabled else "global_topk"
+    assert fills_first != enabled, launches
+    assert len(packs) == 1 and kernel in packs[0], launches
 
 
 @pytest.mark.parametrize("why", ["padding", "dcp", "no decode", "no indexer"])

@@ -340,7 +340,12 @@ def _decode_row_lens(
     metadata = attn_metadata.get(indexer_prefix)
     if isinstance(metadata, RocmMxfp4IndexerMetadata):
         return metadata.decode_step_row_lens
-    if not isinstance(metadata, DeepseekV32IndexerMetadata):
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if (
+        not isinstance(metadata, DeepseekV32IndexerMetadata)
+        or not rocm_aiter_ops.is_mla_enabled()
+    ):
         return None
     decode = metadata.decode
     # Under DCP, seq_lens counts only this rank's keys.
