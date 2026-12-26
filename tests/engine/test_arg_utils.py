@@ -55,6 +55,13 @@ def test_optional_type():
     assert optional_type_func("42") == 42
 
 
+def test_scheduling_policy_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    assert parser.parse_args([]).scheduling_policy == "fcfs"
+    args = parser.parse_args(["--model", ".", "--scheduling-policy", "sjf"])
+    assert EngineArgs.from_cli_args(args).scheduling_policy == "sjf"
+
+
 def test_watermark_config_cli():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args(

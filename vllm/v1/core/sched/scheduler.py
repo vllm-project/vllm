@@ -63,6 +63,7 @@ from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
+    SJFRequestQueue,
     create_request_queue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
@@ -3310,6 +3311,8 @@ class Scheduler(SchedulerInterface):
             return self.waiting
         if not self.waiting:
             return async_kv
+        if self.policy == SchedulingPolicy.SJF:
+            return SJFRequestQueue.first(self.waiting, async_kv)
         async_head, head = async_kv.peek_request(), self.waiting.peek_request()
         if self.policy == SchedulingPolicy.PRIORITY:
             return async_kv if async_head < head else self.waiting

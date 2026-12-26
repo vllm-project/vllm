@@ -416,7 +416,7 @@ def test_iteration_workload_of_decodes_and_waiting_requests():
     )
 
 
-@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+@pytest.mark.parametrize("policy", ["fcfs", "priority", "sjf"])
 def test_queued_workload_covers_every_waiting_queue(policy):
     scheduler = create_scheduler(
         scheduling_policy=policy, enable_logging_iteration_details=True
@@ -5303,6 +5303,86 @@ def create_requests_with_priority(
         )
         requests.append(request)
     return requests
+
+
+def test_sjf_snapshots_size_and_breaks_ties_by_arrival_then_enqueue_order():
+    scheduler = create_scheduler(scheduling_policy="sjf")
+    (long,) = create_requests(1, num_tokens=16, req_ids=["long"])
+    last, first, second = create_requests(3, num_tokens=8, req_ids=["a", "z", "b"])
+    last.arrival_time = 2.0
+    first.arrival_time = second.arrival_time = 1.0
+    for req in (long, last, first, second):
+        scheduler.add_request(req)
+
+    first.append_output_token_ids([1] * 10)
+    assert list(scheduler.waiting) == [first, second, last, long]
+    scheduler.finish_requests(["a", "b"], RequestStatus.FINISHED_ABORTED)
+    assert scheduler.waiting.pop_request() is first
+    assert scheduler.waiting.peek_request() is long
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_sjf_keeps_running_order_and_spends_remaining_budget(chunked):
+    scheduler = create_scheduler(
+        scheduling_policy="sjf",
+        enable_chunked_prefill=chunked,
+        max_num_batched_tokens=32,
+    )
+    (long,) = create_requests(1, num_tokens=24, req_ids=["long"])
+    scheduler.add_request(long)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=["long"], sampled_token_ids=[[1]]),
+    )
+    (medium,) = create_requests(1, num_tokens=30, req_ids=["medium"])
+    (tiny,) = create_requests(1, num_tokens=2, req_ids=["tiny"])
+    scheduler.add_request(medium)
+    scheduler.add_request(tiny)
+
+    out = scheduler.schedule()
+    assert list(out.num_scheduled_tokens.items())[:2] == [("long", 1), ("tiny", 2)]
+    assert scheduler.running[:2] == [long, tiny]
+    if chunked:
+        assert out.num_scheduled_tokens["medium"] == 29
+    else:
+        assert list(scheduler.waiting) == [medium]
+
+
+def test_sjf_requeues_skipped_lora_request_by_size():
+    scheduler = create_scheduler(
+        scheduling_policy="sjf", max_num_seqs=2, lora_config=LoRAConfig(max_loras=1)
+    )
+    a, peer, tail = [
+        create_requests(1, num_tokens=n, req_ids=[str(n)])[0] for n in (2, 8, 16)
+    ]
+    first, second = create_requests(2, num_tokens=4, req_ids=["z", "b"])
+    first.arrival_time = second.arrival_time = 1.0
+    a.lora_request = peer.lora_request = LoRARequest("a", 1, "/path/a")
+    first.lora_request = second.lora_request = LoRARequest("b", 2, "/path/b")
+    for req in (tail, peer, first, second, a):
+        scheduler.add_request(req)
+    scheduler.schedule()
+    assert scheduler.running == [a, peer]
+    assert list(scheduler.waiting) == [first, second, tail]
+
+
+def test_sjf_recomputes_size_after_kv_preemption():
+    # One null block and two full prompts leave no space for the next token.
+    scheduler = create_scheduler(scheduling_policy="sjf", num_blocks=3, block_size=16)
+    head, tail, fresh = create_requests(3, num_tokens=16)
+    head.arrival_time, tail.arrival_time, fresh.arrival_time = 1.0, 2.0, 3.0
+    scheduler.add_request(head)
+    scheduler.add_request(tail)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=["0", "1"], sampled_token_ids=[[1], [1]]),
+    )
+    scheduler.add_request(fresh)
+    scheduler.schedule()
+    assert scheduler.running == [head]
+    assert tail.status == RequestStatus.PREEMPTED
+    assert tail.num_tokens == 17
+    assert list(scheduler.waiting) == [fresh, tail]
 
 
 def test_priority_scheduling_basic_ordering():
