@@ -1456,21 +1456,19 @@ _TUNED_MATMUL_CONFIGS_FOR_DEVICE: dict[tuple[int, int], _MatmulShapeConfig] | No
 _TUNED_MATMUL_ARCH_FAMILY: str | None = None
 _TUNED_MATMUL_CONFIGS_RESOLVED = False
 
-_HOPPER_GENERIC_MATMUL_CONFIG = _MatmulShapeConfig(
-    block_k=128,
-    m_buckets=(
-        (1, _MatmulMConfig(16, 64, 4, 5)),
-        (4, _MatmulMConfig(16, 64, 4, 5)),
-        (8, _MatmulMConfig(16, 32, 4, 5)),
-        (16, _MatmulMConfig(16, 32, 4, 5)),
-        (32, _MatmulMConfig(32, 32, 4, 5)),
-        (64, _MatmulMConfig(64, 32, 4, 5)),
-        (256, _MatmulMConfig(64, 128, 4, 4)),
-        (512, _MatmulMConfig(64, 128, 4, 4)),
-        (1024, _MatmulMConfig(128, 128, 4, 3)),
-        (2048, _MatmulMConfig(128, 128, 4, 3)),
-    ),
-)
+# When VLLM_BATCH_INVARIANT=1, kernel config selection is pinned to this bound
+# instead of the runtime M.  Async scheduling can include zombie requests that
+# inflate M by ±1, crossing m_bucket thresholds and changing Triton kernel
+# parameters (num_warps, BLOCK_SIZE_N, etc.), which alters the float32
+# accumulation order for every row and breaks bitwise reproducibility.
+# Pinning to max_num_seqs (a fixed config value) makes the selected config
+# independent of runtime batch size, eliminating the source of non-determinism.
+_config_max_num_seqs: int = 0
+
+
+def set_config_max_num_seqs(max_num_seqs: int) -> None:
+    global _config_max_num_seqs
+    _config_max_num_seqs = max_num_seqs
 
 
 class _MoEConfig(NamedTuple):
@@ -1570,15 +1568,16 @@ def _get_matmul_config(
         return default
     shape_config = device_configs.get((N, K))
     if shape_config is None:
-        if _TUNED_MATMUL_ARCH_FAMILY == "hopper":
-            shape_config = _HOPPER_GENERIC_MATMUL_CONFIG
-        else:
-            return default
+        return default
+    # When VLLM_BATCH_INVARIANT is active, use max_num_seqs as the lookup key
+    # instead of the runtime M so that async-scheduling zombie requests cannot
+    # change the selected config and alter float32 accumulation order.
     # Values above the tuned range reuse the largest bucket;
     # shape-wide BLOCK_K keeps this batch-invariant.
+    lookup_m = _config_max_num_seqs if _config_max_num_seqs > 0 else M
     m_config = shape_config.m_buckets[-1][1]
     for max_m, bucket_config in shape_config.m_buckets:
-        if max_m >= M:
+        if max_m >= lookup_m:
             m_config = bucket_config
             break
     return {
