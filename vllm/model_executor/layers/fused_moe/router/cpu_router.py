@@ -144,8 +144,8 @@ def _softmax_topk(
     if renormalize:
         topk_vals = torch.softmax(topk_logit_vals, dim=-1)
     else:
-        logZ = torch.logsumexp(router_logits, dim=-1, keepdim=True)
-        topk_vals = (topk_logit_vals - logZ).exp()
+        scores = torch.softmax(router_logits, dim=-1, dtype=torch.float32)
+        topk_vals = scores.gather(-1, topk_idx)
     return topk_vals.to(torch.float32), topk_idx.to(torch.int32)
 
 
