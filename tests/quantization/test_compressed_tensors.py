@@ -65,7 +65,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.model_loader.utils import _register_processed_tensors
 from vllm.model_executor.models.utils import WeightsMapper
+from vllm.model_executor.utils import weights_already_processed
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 from vllm.utils.import_utils import has_humming
@@ -493,6 +495,41 @@ def test_compressed_tensors_kv_cache_fp8_per_attn_head(vllm_runner):
         assert output
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+def test_compressed_tensors_kv_cache_fp8_per_attn_head_weight_cache(
+    vllm_runner, tmp_path, monkeypatch
+):
+    """Weight cache cold start and warm restarts of a per-head (attn_head) KV
+    cache checkpoint serve the same outputs as a disk load."""
+    from tests.model_executor.model_loader.test_weight_cache import (
+        ModelCase,
+        run_cold_start_and_warm_restart,
+    )
+
+    try:
+        fa_version = get_flash_attn_version()
+    except Exception:
+        pytest.skip("This test requires FlashAttention backend.")
+    if fa_version is None or fa_version < 3:
+        pytest.skip("This test requires FlashAttention version >= 3.")
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    case = ModelCase(
+        model="nm-testing/TinyLlama-1.1B-Chat-v1.0-kvcache-fp8-attn_head",
+        prompts=["The capital of France is", "Hello, my name is"],
+        llm_kwargs=dict(
+            gpu_memory_utilization=0.3,
+            enforce_eager=True,
+            max_model_len=512,
+            attention_config={"backend": "FLASH_ATTN"},
+        ),
+        daemon_args=["--attention-backend", "FLASH_ATTN"],
+    )
+    run_cold_start_and_warm_restart(vllm_runner, case, tmp_path)
+
+
 @pytest.mark.parametrize(
     ("is_fnuz", "has_scheme", "has_q_scale", "kv_expected", "q_expected"),
     [
@@ -540,6 +577,47 @@ def test_compressed_tensors_kv_scales_fnuz_doubling(
     assert [layer._k_scale.data_ptr(), layer._q_scale.data_ptr()] == ptrs
     assert layer._k_scale_float == pytest.approx(kv_expected)
     assert layer._q_scale_float == pytest.approx(q_expected)
+
+
+@pytest.mark.parametrize("strategy", ["tensor", "attn_head"])
+def test_compressed_tensors_kv_scales_weight_cache_reload(strategy):
+    """After a weight cache reload, `_k_scale_float`, `_v_scale_float` and
+    `_q_scale_float` equal a normal load's, also for per-head (attn_head) scales."""
+    scheme = {"type": "float", "num_bits": 8, "strategy": strategy, "symmetric": True}
+    method = CompressedTensorsKVCacheMethod(
+        CompressedTensorsConfig(
+            target_scheme_map={},
+            ignore=[],
+            quant_format="float-quantized",
+            kv_cache_scheme=scheme,
+        )
+    )
+
+    def make_layer() -> torch.nn.Module:
+        layer = torch.nn.Module()
+        set_default_quant_scales(layer, register_buffer=True)
+        layer.kv_cache_dtype = "fp8"
+        layer.num_kv_heads = 4
+        method.create_weights(layer)
+        return layer
+
+    src = make_layer()
+    n = src.k_scale.numel()
+    src.k_scale.data.copy_(torch.tensor([0.1, 0.4, 0.2, 0.3][:n]))
+    src.v_scale.data.copy_(torch.tensor([0.5, 0.2, 0.7, 0.1][:n]))
+    src.q_scale.data.copy_(torch.tensor([0.3, 0.6, 0.1, 0.2][:n]))
+    method.process_weights_after_loading(src)
+
+    params = dict(src.named_parameters())
+    tensors = {name: t.clone() for name, t in src.state_dict().items()}
+    manifest = {"tensors": {name: {"is_param": name in params} for name in tensors}}
+    dst = make_layer()
+    _register_processed_tensors(dst, tensors, manifest, aliases={})
+    with weights_already_processed():
+        method.process_weights_after_loading(dst)
+
+    for name in ("_k_scale_float", "_v_scale_float", "_q_scale_float"):
+        assert getattr(dst, name) == getattr(src, name)
 
 
 @pytest.mark.parametrize(
