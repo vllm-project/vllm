@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     clip_ssm_state_blocks,
     get_current_attn_backends,
+    reject_mixed_dcp_sizes,
     sliding_window_transfer_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -362,6 +363,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         assert vllm_config.kv_transfer_config is not None, (
             "kv_transfer_config must be set for MoRIIOConnector"
         )
+        reject_mixed_dcp_sizes(vllm_config)
 
         self.kv_transfer_config = vllm_config.kv_transfer_config
         self._set_port_defaults(vllm_config)

@@ -116,6 +116,8 @@ from vllm.config.parallel import (
     DCPCommBackend,
     DistributedExecutorBackend,
     ExpertPlacementStrategy,
+    ParallelGroup,
+    ParallelGroupSizes,
 )
 from vllm.config.scheduler import SchedulerPolicy
 from vllm.config.utils import get_field, is_runtime_default, replace
@@ -171,6 +173,21 @@ def parse_type(return_type: Callable[[str], T]) -> Callable[[str], T]:
             ) from e
 
     return _parse_type
+
+
+class _SizeOrGroupSizes(argparse.Action):
+    """Stores `--x-size N` as usual, and adds `--x-size.<group> N`, which reaches
+    argparse as `--x-size '{"<group>": N}'`, to the dict `x_group_sizes`."""
+
+    @staticmethod
+    def parse(value: str) -> int | dict[str, int]:
+        return json.loads(value) if value.lstrip().startswith("{") else int(value)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if not isinstance(values, dict):
+            return setattr(namespace, self.dest, values)
+        group_dest = self.dest.removesuffix("_size") + "_group_sizes"
+        setattr(namespace, group_dest, getattr(namespace, group_dest) | values)
 
 
 def optional_type(return_type: Callable[[str], T]) -> Callable[[str], T | None]:
@@ -527,8 +544,17 @@ class EngineArgs:
     numa_bind_cpus: list[str] | None = ParallelConfig.numa_bind_cpus
     device_ids: list[int | str] | None = None
     tensor_parallel_size: int = ParallelConfig.tensor_parallel_size
+    tensor_parallel_group_sizes: ParallelGroupSizes = get_field(
+        ParallelConfig, "tensor_parallel_group_sizes"
+    )
     prefill_context_parallel_size: int = ParallelConfig.prefill_context_parallel_size
+    prefill_context_parallel_group_sizes: ParallelGroupSizes = get_field(
+        ParallelConfig, "prefill_context_parallel_group_sizes"
+    )
     decode_context_parallel_size: int = ParallelConfig.decode_context_parallel_size
+    decode_context_parallel_group_sizes: ParallelGroupSizes = get_field(
+        ParallelConfig, "decode_context_parallel_group_sizes"
+    )
     dcp_comm_backend: DCPCommBackend | None = ParallelConfig.dcp_comm_backend
     dcp_q_replicate: bool | None = ParallelConfig.dcp_q_replicate
     dcp_kv_cache_interleave_size: int = ParallelConfig.dcp_kv_cache_interleave_size
@@ -1251,14 +1277,20 @@ class EngineArgs:
             "Note: has no effect with Ray executors; use Ray "
             "placement groups for GPU selection instead.",
         )
-        parallel_group.add_argument(
-            "--tensor-parallel-size", "-tp", **parallel_kwargs["tensor_parallel_size"]
+        group_sizes_kwargs = dict(
+            action=_SizeOrGroupSizes, type=_SizeOrGroupSizes.parse
         )
-        parallel_group.add_argument(
-            "--decode-context-parallel-size",
-            "-dcp",
-            **parallel_kwargs["decode_context_parallel_size"],
-        )
+        for name, alias in (
+            ("tensor_parallel", "-tp"),
+            ("decode_context_parallel", "-dcp"),
+            ("prefill_context_parallel", "-pcp"),
+        ):
+            parser.set_defaults(**{f"{name}_group_sizes": {}})
+            parallel_group.add_argument(
+                f"--{name.replace('_', '-')}-size",
+                alias,
+                **(parallel_kwargs[f"{name}_size"] | group_sizes_kwargs),
+            )
         parallel_group.add_argument(
             "--dcp-comm-backend",
             **parallel_kwargs["dcp_comm_backend"],
@@ -1277,11 +1309,6 @@ class EngineArgs:
                 **parallel_kwargs["cp_kv_cache_interleave_size"],
                 "default": None,
             },
-        )
-        parallel_group.add_argument(
-            "--prefill-context-parallel-size",
-            "-pcp",
-            **parallel_kwargs["prefill_context_parallel_size"],
         )
         parallel_group.add_argument(
             "--data-parallel-size", "-dp", **parallel_kwargs["data_parallel_size"]
@@ -2732,7 +2759,11 @@ class EngineArgs:
         parallel_config = ParallelConfig(
             pipeline_parallel_size=self.pipeline_parallel_size,
             tensor_parallel_size=self.tensor_parallel_size,
+            tensor_parallel_group_sizes=self.tensor_parallel_group_sizes,
             prefill_context_parallel_size=self.prefill_context_parallel_size,
+            prefill_context_parallel_group_sizes=(
+                self.prefill_context_parallel_group_sizes
+            ),
             data_parallel_size=self.data_parallel_size,
             data_parallel_rank=self.data_parallel_rank or 0,
             data_parallel_external_lb=data_parallel_external_lb,
@@ -2779,6 +2810,9 @@ class EngineArgs:
             worker_cls=self.worker_cls,
             worker_extension_cls=self.worker_extension_cls,
             decode_context_parallel_size=self.decode_context_parallel_size,
+            decode_context_parallel_group_sizes=(
+                self.decode_context_parallel_group_sizes
+            ),
             dcp_comm_backend=self.dcp_comm_backend,
             dcp_q_replicate=self.dcp_q_replicate,
             dcp_kv_cache_interleave_size=self.dcp_kv_cache_interleave_size,
@@ -3107,6 +3141,15 @@ class EngineArgs:
             watchdog_config=self.watchdog_config,
             shutdown_timeout=self.shutdown_timeout,
         )
+        if (
+            self.tensor_parallel_group_sizes
+            or self.prefill_context_parallel_group_sizes
+            or self.decode_context_parallel_group_sizes
+        ):
+            logger.info(
+                "Parallelism groups: %s",
+                {str(g): parallel_config.for_group(g) for g in ParallelGroup},
+            )
 
         return config
 

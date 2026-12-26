@@ -38,6 +38,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     expand_block_ids,
     get_current_attn_backends,
     pair_shards,
+    reject_mixed_dcp_sizes,
     serialize_layer_meta_tensors,
     sliding_window_transfer_blocks,
 )
@@ -470,7 +471,7 @@ def _validate_layerwise_config(
     if kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Layerwise does not support HiSparse")
     parallel = vllm_config.parallel_config
-    if parallel.decode_context_parallel_size != 1:
+    if parallel.max_dcp_size != 1:
         raise ValueError("Layerwise does not support DCP now.")
 
 
@@ -867,12 +868,13 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         kv_cache_config: "KVCacheConfig",
     ):
         assert vllm_config.kv_transfer_config is not None
+        reject_mixed_dcp_sizes(vllm_config)
         self.connector_config = resolve_connector_config(vllm_config.kv_transfer_config)
         if self.connector_config.layerwise:
             _validate_layerwise_config(vllm_config, role, kv_cache_config)
         parallel = vllm_config.parallel_config
         if parallel.prefill_context_parallel_size > 1:
-            if parallel.decode_context_parallel_size != 1:
+            if parallel.max_dcp_size != 1:
                 raise ValueError("Mooncake PCP requires complete KV replicas (DCP=1).")
             if role == KVConnectorRole.WORKER:
                 transfer = vllm_config.kv_transfer_config

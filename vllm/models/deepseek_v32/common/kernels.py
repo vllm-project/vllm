@@ -241,19 +241,13 @@ def _fused_norm_rope_kernel(
         tl.store(q_c_out_ptr + tok_idx * q_c_out_stride + q_block, q_c, mask=q_mask)
         return
 
-    if slot_mapping_ptr is None:
-        if kv_out_ptr is None and kpe_out_ptr is None and index_k_out_ptr is None:
-            return
-    elif tl.load(slot_mapping_ptr + tok_idx) < 0 and (
-        pid != 1 or (kv_out_ptr is None and kpe_out_ptr is None)
-    ):
-        # Padding, or (under DCP) a token whose KV slot another rank owns.
-        # Dense prefill still consumes the materialized normalized/rotated K
-        # rows on every rank, so pid 1 must produce them even when this rank
-        # must not write the owner-local cache slot.
-        return
-
     if pid == 1:
+        slot_idx = (
+            tl.load(slot_mapping_ptr + tok_idx) if slot_mapping_ptr is not None else -1
+        )
+        # Dense prefill needs K on every rank, even for remote cache slots.
+        if kv_out_ptr is None and kpe_out_ptr is None and slot_idx < 0:
+            return
         # KV RMS Norm + KV RoPE + MLA concat_and_cache.
         # Merged so the normed kv_c and RoPE'd k_pe can be written
         # to the MLA KV cache directly without a separate kernel.
@@ -299,7 +293,6 @@ def _fused_norm_rope_kernel(
             if mla_cache_entry_stride == 0:
                 return
 
-            slot_idx = tl.load(slot_mapping_ptr + tok_idx)
             if slot_idx < 0:
                 return
             mla_block_size = MLA_CACHE_BLOCK_SIZE
@@ -414,6 +407,12 @@ def _fused_norm_rope_kernel(
         if not HAS_INDEXER:
             # Shared layer: no indexer K to process.
             return
+        if indexer_cache_ptr is not None:
+            slot_idx = tl.load(indexer_slot_mapping_ptr + tok_idx)
+            if slot_idx < 0:
+                return
+        elif index_k_out_ptr is None:
+            return
         # Fused: Index K LayerNorm + RoPE + FP8 quant + cache write.
         # Eliminates the separate indexer_k_quant_and_cache kernel launch.
 
@@ -498,8 +497,7 @@ def _fused_norm_rope_kernel(
             )
 
         # PCP inserts index K after gathering; other paths write it directly.
-        if indexer_cache_ptr is not None and indexer_slot_mapping_ptr is not None:
-            slot_idx = tl.load(indexer_slot_mapping_ptr + tok_idx)
+        if indexer_cache_ptr is not None:
             _fp8_quant_and_cache_write(
                 result,
                 index_k_mask,
@@ -723,7 +721,7 @@ def fused_norm_rope(
         _INDEXER_CACHE_BLOCK_TILE,
         idx_cache_head_tile,
         idx_cache_mx_scale,
-        # MLA KV cache (uses same slot_mapping)
+        # MLA KV cache
         mla_kv_cache,
         mla_block_stride,
         mla_entry_stride,

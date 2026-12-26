@@ -101,7 +101,7 @@ def use_replicated_offload_layout(
         # The offloaded KV must be replicated across the entire TP group.
         and parallel_config.pipeline_parallel_size == 1
         and parallel_config.prefill_context_parallel_size == 1
-        and parallel_config.decode_context_parallel_size == 1
+        and parallel_config.max_dcp_size == 1
         and parallel_config.world_size == parallel_config.tensor_parallel_size
         and parallel_config.distributed_executor_backend == "mp"
         and parallel_config.local_world_size > 1
@@ -120,6 +120,7 @@ def build_offloading_config(
     engine_id = kv_transfer_config.engine_id
 
     parallel_config = vllm_config.parallel_config
+    dcp_size = parallel_config.max_dcp_size
     if (
         parallel_config.distributed_executor_backend == "external_launcher"
         and parallel_config.data_parallel_size > 1
@@ -136,8 +137,7 @@ def build_offloading_config(
         raise ValueError("KV offloading found no eligible cache groups.")
 
     group_tokens_per_block = tuple(
-        resolve_dcp_kv_block_size(group, parallel_config.decode_context_parallel_size)
-        for _, group in selected_groups
+        resolve_dcp_kv_block_size(group, dcp_size) for _, group in selected_groups
     )
     _, tokens_per_hash = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
     for tokens_per_block in group_tokens_per_block:
@@ -223,7 +223,7 @@ def build_offloading_config(
         kv_tp_replicas = kv_cache_groups_tp_replicas(
             [group for _, group in selected_groups],
             parallel_config.tensor_parallel_size,
-            parallel_config.decode_context_parallel_size,
+            dcp_size,
         )
     replicated_layout = worker_kv_bytes_per_block > 0 and use_replicated_offload_layout(
         vllm_config, kv_tp_replicas
@@ -273,7 +273,7 @@ def build_offloading_config(
         is_parallelism_agnostic = (
             len(layer_specs) > 0
             and all(spec_certifiable(group, spec) for group, spec in layer_specs)
-            and parallel_config.decode_context_parallel_size == 1
+            and dcp_size == 1
             and parallel_config.prefill_context_parallel_size == 1
             and parallel_config.world_size == tp_size
         )
@@ -369,7 +369,7 @@ def build_offloading_config(
             tp_size=parallel_config.tensor_parallel_size,
             pp_size=parallel_config.pipeline_parallel_size,
             pcp_size=parallel_config.prefill_context_parallel_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
+            dcp_size=dcp_size,
             data_parallel_index=parallel_config.data_parallel_index,
             data_parallel_size=parallel_config.data_parallel_size,
             data_parallel_rank_local=parallel_config.data_parallel_rank_local,

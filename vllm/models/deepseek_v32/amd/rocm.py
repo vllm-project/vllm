@@ -22,7 +22,6 @@ from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
 )
 from vllm.v1.attention.ops.pcp import sync_replicated_decode_rows
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 
 class DeepseekV32ROCmIndexerCache(DeepseekV32IndexerCache):
@@ -73,8 +72,8 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 topk_indices_buffer,
                 skip_k_cache_insert=not self.use_pcp,
             )
-        self._fp8_kv = is_quantized_kv_cache(self.kv_cache_dtype)
-        self._fp8_kv_needs_view = self._fp8_kv and self.kv_cache_dtype != "fp8_ds_mla"
+        # AITER consumes BF16 queries for the block-scaled fp8_ds_mla cache.
+        self._fp8_query = self._fp8_kv_needs_view
 
     def forward(  # type: ignore[override]
         self,
@@ -133,47 +132,6 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
         """Run the ROCm sparse indexer (forward_hip) if this layer has an indexer."""
         if self.indexer_op is not None:
             self.indexer_op.forward_hip(q_c, index_q_fp8, index_k, index_weights_out)
-
-    def _build_q_for_attn(
-        self,
-        ql_nope: torch.Tensor,
-        mqa_q: torch.Tensor,
-        num_actual: int,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if self._fp8_kv:
-            # fp8 KV: mqa_q is the full [ql_nope; q_pe] packed as fp8.
-            return mqa_q[:num_actual]
-
-        return (ql_nope[:num_actual], mqa_q[:num_actual])
-
-    def _compute_uv_out(
-        self,
-        attn_out: torch.Tensor,
-        output: torch.Tensor,
-        num_actual: int,
-    ) -> None:
-        x = attn_out.view(
-            num_actual, self.num_local_heads, self.kv_lora_rank
-        ).transpose(0, 1)  # (N, tokens, L)
-        out_view = output[:num_actual].view(
-            num_actual, self.num_local_heads, self.v_head_dim
-        )
-
-        if self.is_aiter_triton_fp4_bmm_enabled:
-            rocm_aiter_ops.batched_gemm_a16wfp4(
-                x, self.W_V, self.W_V_scale, out_view, transpose_bm=True, prequant=True
-            )
-        elif self.is_aiter_triton_fp8_bmm_enabled:
-            rocm_aiter_ops.triton_fp8_bmm(
-                x,
-                self.W_V,
-                self.W_V_scale,
-                group_size=128,
-                transpose_bm=True,
-                YQ=out_view,
-            )
-        else:
-            torch.bmm(x, self.W_UV, out=out_view.transpose(0, 1))
 
     @eager_break_during_capture
     def _fused_attention(
@@ -340,7 +298,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             indexer_n_head_scale,
             has_indexer=index_q is not None,
             index_rope_interleave=self._index_rope_interleave,
-            quantize_mqa=self._fp8_kv and not use_mha,
+            quantize_mqa=self._fp8_query and not use_mha,
         )
 
         if index_q is not None:
@@ -385,9 +343,12 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
         if self._fp8_kv_needs_view:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
-        q_for_attn = self._build_q_for_attn(ql_nope, mqa_q, num_actual)
-        attn_out = self._forward_sparse_mqa(q_for_attn, kv_cache, attn_metadata)
-
-        self._compute_uv_out(attn_out, output, num_actual)
+        q = mqa_q[:num_actual]
+        self._forward_mqa(
+            q if self._fp8_query else (ql_nope[:num_actual], q),
+            kv_cache,
+            attn_metadata,
+            output[:num_actual],
+        )
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()

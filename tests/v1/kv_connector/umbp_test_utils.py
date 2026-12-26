@@ -413,6 +413,7 @@ def _vllm_config(
         "world_size": 1,
     }
     parallel.update(parallel_overrides)
+    parallel.setdefault("max_dcp_size", parallel["decode_context_parallel_size"])
     return SimpleNamespace(
         kv_transfer_config=SimpleNamespace(
             kv_connector="UMBPStoreConnector",

@@ -50,7 +50,7 @@ def _check_ihc_rows(worker, sequence_parallel):
             args[0].shape[0],
         )
         worker.ihc_token_rows.append(
-            (current_rows, expected, layer_metadata.shardq is not None)
+            (current_rows, expected, layer_metadata.prefill_batch is not None)
         )
 
     model.register_forward_pre_hook(begin_step, with_kwargs=True)
@@ -127,10 +127,10 @@ def test_ihc_shards_rows_and_preserves_generation(
             kv_cache_dtype="fp8_ds_mla",
             attention_config={
                 "backend": backend,
-                "sparse_mla_shard_q": use_shardq,
                 "sparse_mla_shard_q_min_tokens": 64,
                 "sparse_mla_shard_q_min_avg_context": 1,
             },
+            prefill_context_parallel_group_sizes={"attention": 2 if use_shardq else 1},
             gpu_memory_utilization=0.1,
             # A fixed KV cache keeps the test's memory the same on any GPU size.
             kv_cache_memory_bytes=1 << 30,

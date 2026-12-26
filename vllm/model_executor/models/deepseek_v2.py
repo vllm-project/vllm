@@ -33,15 +33,21 @@ from torch import nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
 import vllm._custom_ops as ops
-import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    ParallelConfig,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
@@ -65,7 +71,6 @@ from vllm.model_executor.layers.fused_moe.utils import (
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
-    DCPGroupColumnParallelLinear,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -729,6 +734,7 @@ class Indexer(nn.Module):
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
         )
+        self.k_cache.parallel_group = ParallelGroup.INDEXER
         self.max_model_len = vllm_config.model_config.max_model_len
         self.prefix = prefix
         from vllm.v1.attention.backends.mla.indexer import get_max_prefill_buffer_size
@@ -936,25 +942,6 @@ class DeepSeekV2FusedQkvAProjLinear(MergedColumnParallelLinear):
             return super().forward(input_)
 
 
-def get_mla_q_proj_cls(
-    parallel_config: ParallelConfig, *, cuda_only: bool = False
-) -> type[ColumnParallelLinear]:
-    # The env var predates the config field and still wins if set explicitly.
-    qrep = (
-        envs.VLLM_DCP_Q_REPLICATE
-        if envs.is_set("VLLM_DCP_Q_REPLICATE")
-        else parallel_config.dcp_q_replicate
-    )
-    if (
-        qrep
-        and parallel_config.decode_context_parallel_size > 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and (not cuda_only or current_platform.is_cuda())
-    ):
-        return DCPGroupColumnParallelLinear
-    return ColumnParallelLinear
-
-
 class DeepseekV2MLAAttention(nn.Module):
     """Main reference: DeepseekV2 paper, and FlashInfer Implementation
     (https://arxiv.org/abs/2405.04434 and https://github.com/flashinfer-ai/flashinfer/pull/551).
@@ -1022,24 +1009,23 @@ class DeepseekV2MLAAttention(nn.Module):
                 prefix=f"{prefix}.kv_a_proj_with_mqa",
             )
 
-        q_proj_cls = get_mla_q_proj_cls(vllm_config.parallel_config)
+        q_name = "q_b_proj" if self.q_lora_rank is not None else "q_proj"
+        q_group = get_tp_group(ParallelGroup.Q_PROJ)
+        query_proj = ColumnParallelLinear(
+            self.q_lora_rank if self.q_lora_rank is not None else proj_input_size,
+            self.num_heads * self.qk_head_dim,
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.{q_name}",
+            tp_rank=q_group.rank_in_group,
+            tp_size=q_group.world_size,
+        )
         if self.q_lora_rank is not None:
             self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-            self.q_b_proj = q_proj_cls(
-                self.q_lora_rank,
-                self.num_heads * self.qk_head_dim,
-                bias=False,
-                quant_config=quant_config,
-                prefix=f"{prefix}.q_b_proj",
-            )
+            self.q_b_proj = query_proj
         else:
-            self.q_proj = q_proj_cls(
-                proj_input_size,
-                self.num_heads * self.qk_head_dim,
-                bias=False,
-                quant_config=quant_config,
-                prefix=f"{prefix}.q_proj",
-            )
+            self.q_proj = query_proj
+
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,

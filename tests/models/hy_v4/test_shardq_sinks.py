@@ -143,8 +143,11 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
             model=model_path, dtype="bfloat16", skip_tokenizer_init=True
         ),
         cache_config=CacheConfig(cache_dtype="fp8_ds_mla"),
-        attention_config=AttentionConfig(sparse_mla_shard_q=True),
-        parallel_config=ParallelConfig(tensor_parallel_size=world),
+        attention_config=AttentionConfig(),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=world,
+            prefill_context_parallel_group_sizes={"attention": world},
+        ),
         scheduler_config=SchedulerConfig(
             max_model_len=8192,
             is_encoder_decoder=False,
@@ -182,7 +185,7 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
         impl = layer.mla_attn.impl
         # ROCm turns ShardQ off when local heads fill AITER's 16-head tile.
         gated = current_platform.is_rocm() and world > 1 and heads >= 16
-        assert layer.mla_attn.use_shardq == (world > 1 and not gated)
+        assert (layer.mla_attn.parallel_group is not None) == (world > 1 and not gated)
         rocm_check = None
         if current_platform.is_rocm() and not gated:
             with torch.device(device):

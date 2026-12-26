@@ -25,6 +25,7 @@ from vllm.distributed.kv_events import (
     BlockStored,
     KVCacheEvent,
 )
+from vllm.distributed.kv_transfer.kv_connector.utils import reject_mixed_dcp_sizes
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -2333,4 +2334,12 @@ def _resolve_lmcache_mp_connector() -> type[KVConnectorBase_V1]:
         return LMCacheMPConnectorUpstream
 
 
-LMCacheMPConnector = _resolve_lmcache_mp_connector()
+class LMCacheMPConnector(_resolve_lmcache_mp_connector()):  # ty: ignore[unsupported-base]
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        role: KVConnectorRole,
+        kv_cache_config: "KVCacheConfig",
+    ) -> None:
+        reject_mixed_dcp_sizes(vllm_config)
+        super().__init__(vllm_config, role, kv_cache_config)

@@ -7,7 +7,7 @@ from functools import partial
 import torch
 
 from vllm import envs
-from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
+from vllm.config import CompilationMode, CUDAGraphMode, ParallelGroup, VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
@@ -78,8 +78,8 @@ def use_glm53_specialized_decode(vllm_config: VllmConfig) -> bool:
             parallel.tensor_parallel_size in (4, 8)
             and parallel.pipeline_parallel_size
             == parallel.data_parallel_size
-            == parallel.decode_context_parallel_size
-            == parallel.prefill_context_parallel_size
+            == parallel.max_dcp_size
+            == parallel.for_group(ParallelGroup.Q_PROJ).prefill_context_parallel_size
             == 1
             and not parallel.enable_expert_parallel
             and not parallel.use_sequence_parallel_moe

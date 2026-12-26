@@ -21,7 +21,8 @@ from vllm.config import (
     get_current_vllm_config_or_none,
 )
 from vllm.distributed import (
-    get_dcp_group,
+    get_dcp_world_size_and_rank,
+    get_max_dcp_group,
     get_pcp_group,
 )
 from vllm.forward_context import get_forward_context
@@ -138,7 +139,7 @@ def _get_direct_dcp_topk_workspace(
 
     # Follows the direct A2A combine it is paired with.
     return get_direct_dcp_topk_workspace(
-        get_dcp_group(),
+        get_max_dcp_group(),
         device,
         max_rows,
         topk_tokens,
@@ -189,7 +190,7 @@ def _merge_dcp_topk_global(
         packed = pack_dcp_candidates(
             logits, topk_indices, dcp_rank, dcp_world_size, cp_interleave, row_starts
         )
-        gathered = get_dcp_group().all_gather(packed, dim=1)
+        gathered = get_max_dcp_group().all_gather(packed, dim=1)
         select_dcp_candidates(gathered, topk_indices)
         return
 
@@ -233,7 +234,7 @@ def _merge_dcp_topk_global(
     # Gather along dim 0 and let the selector read the rank-major
     # [world_size, rows, topk, 2] result: a dim-1 gather would reorder it into
     # [rows, world_size * topk, 2] with a full extra copy.
-    gathered = get_dcp_group().all_gather(packed, dim=0)
+    gathered = get_max_dcp_group().all_gather(packed, dim=0)
     stable_topk_from_gathered_candidates_cutedsl(
         gathered.view(dcp_world_size, *packed.shape),
         topk_tokens,
@@ -250,9 +251,10 @@ def dcp_gather_kv_rows(
     out_buf: torch.Tensor,
 ) -> torch.Tensor:
     """All-gather this rank's KV shard and return it in global token order."""
-    gathered = gathered_buf[: get_dcp_group().world_size * local_padded.shape[0]]
+    group = get_max_dcp_group()
+    gathered = gathered_buf[: group.world_size * local_padded.shape[0]]
     dist.all_gather_into_tensor(
-        gathered, local_padded.contiguous(), group=get_dcp_group().device_group
+        gathered, local_padded.contiguous(), group=group.device_group
     )
     return torch.index_select(
         gathered, 0, deinterleave_idx, out=out_buf[: deinterleave_idx.shape[0]]
@@ -1544,8 +1546,9 @@ class SparseAttnIndexer(CustomOp):
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
         ]
         self._parallel_config = parallel_config
-        self.dcp_world_size = parallel_config.decode_context_parallel_size
-        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
+        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
+            parallel_config.max_dcp_size > 1, getattr(k_cache, "parallel_group", None)
+        )
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
         self.dcp_direct_topk_max_rows = 0

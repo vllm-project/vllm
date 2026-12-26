@@ -20,7 +20,13 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
     make_stage_configs,
 )
-from vllm.config import AuxOutputConfig, KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config import (
+    AuxOutputConfig,
+    KVTransferConfig,
+    ParallelConfig,
+    ParallelGroup,
+    VllmConfig,
+)
 from vllm.distributed.aux_output_connector.connector import retained_objects
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
@@ -525,37 +531,6 @@ def test_sync_load_budget_must_not_be_negative():
         )
 
 
-def test_hisparse_offloads_only_indexer_group():
-    host = make_kv_cache_group(
-        ["source"],
-        _full_attention_spec(),
-        host_resident=True,
-    )
-    indexer = make_kv_cache_group(
-        ["indexer"],
-        _full_attention_spec(),
-        role=KVCacheGroupRole.HISPARSE_INDEXER,
-    )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[host, indexer],
-        hisparse_host_num_blocks=4,
-    )
-    config = _make_vllm_config()
-
-    kv_cache_config = as_single_stage(kv_cache_config)
-    offloading_config = build_offloading_config(config, kv_cache_config)
-    scheduler_config = SchedulerOffloadConfig.from_spec(
-        MockOffloadingSpec(offloading_config), config, kv_cache_config
-    )
-
-    assert [
-        (group.group_id, group.layer_names) for group in offloading_config.groups
-    ] == [(1, ("indexer",))]
-    assert [group.group_idx for group in scheduler_config.kv_group_configs] == [1]
-
-
 @pytest.mark.parametrize("auto_total_host_mem_gib,expected", [(64, 10), (None, None)])
 def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
     auto_total_host_mem_gib, expected
@@ -585,10 +560,16 @@ def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
     assert offloading_config.default_num_blocks == expected
 
 
-def test_hisparse_indexer_tier_is_single_copy_under_tp():
-    """The device groups' raw pages carry no TP metadata; they must not
-    force a copy of the replicated indexer per rank."""
-    host = make_kv_cache_group(["source"], _mla_spec(), host_resident=True)
+@pytest.mark.parametrize("indexer_dcp", [1, 2])
+def test_hisparse_offloads_only_indexer_group(indexer_dcp):
+    config = _make_vllm_config(tensor_parallel_size=2, use_mla=True)
+    config.parallel_config.distributed_executor_backend = "mp"
+    config.parallel_config.decode_context_parallel_group_sizes = {
+        ParallelGroup.INDEXER: indexer_dcp
+    }
+    host = make_kv_cache_group(
+        ["source"], replace(_mla_spec(), dcp_sharded=False), host_resident=True
+    )
     indexer = make_kv_cache_group(
         ["indexer"], _mla_spec(head_size=128), role=KVCacheGroupRole.HISPARSE_INDEXER
     )
@@ -604,7 +585,21 @@ def test_hisparse_indexer_tier_is_single_copy_under_tp():
         hisparse_host_num_blocks=4,
     )
 
-    assert _replicated_layout(kv_cache_config)
+    scheduler_kv = as_single_stage(kv_cache_config)
+    (worker_kv,) = make_stage_configs(scheduler_kv)
+    worker = build_offloading_config(config, worker_kv)
+    spec = build_offloading_config(config, scheduler_kv)
+    scheduler = SchedulerOffloadConfig.from_spec(
+        MockOffloadingSpec(spec), config, scheduler_kv
+    )
+
+    (group,) = worker.groups
+    assert (group.group_id, group.layer_names) == (1, ("indexer",))
+    assert group.tokens_per_block == indexer.block_size * indexer_dcp
+    assert worker.replicated_layout == spec.replicated_layout == (indexer_dcp == 1)
+    assert worker.worker_kv_bytes_per_block == spec.worker_kv_bytes_per_block
+    assert worker.parallel.dcp_size == scheduler.dcp_world_size == indexer_dcp
+    assert [g.group_idx for g in scheduler.kv_group_configs] == [1]
 
 
 def test_hisparse_partial_group_size_survives_scheduler_flattening():

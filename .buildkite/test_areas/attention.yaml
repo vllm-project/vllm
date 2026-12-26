@@ -97,7 +97,7 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
-    - pytest -v -s tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_runs_dcp_prefill_as_shardq -k trtllm
+    - pytest -v -s tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_runs_dcp_prefill_as_shardq
   mirror:
     amd:
       label: ":amd: (MI355) ShardQ Metadata"

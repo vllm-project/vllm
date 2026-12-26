@@ -20,6 +20,7 @@ import pytest
 import torch
 from huggingface_hub import ResolvedRevision, constants
 from pydantic import ValidationError
+from transformers import DeepseekV3Config, Gemma2Config
 
 import vllm.config.vllm as vllm_config_module
 from tests.v1.spec_decode.utils import fake_speculative_config
@@ -39,6 +40,7 @@ from vllm.config import (
     ModelConfig,
     ObservabilityConfig,
     ParallelConfig,
+    ParallelGroup,
     PoolerConfig,
     SchedulerConfig,
     SpeculativeConfig,
@@ -51,6 +53,7 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode, PassConfig
 from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
+from vllm.config.parallel import GroupParallelConfig
 from vllm.config.profiler import ProfilerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
@@ -1023,6 +1026,7 @@ def test_kv_offloading_does_not_skip_dcp_interleave_validation():
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=2,
+            max_dcp_size=2,
             cp_kv_cache_interleave_size=3,
         ),
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
@@ -2250,6 +2254,143 @@ def _parallel_config(**kwargs) -> ParallelConfig:
     not reach the platform probe that picks one for us."""
     kwargs.setdefault("distributed_executor_backend", "mp")
     return ParallelConfig(**kwargs)
+
+
+def _group_config(*, tp=None, pcp=None, dcp=None, model_pcp=1, model_dcp=1):
+    return _parallel_config(
+        tensor_parallel_size=4,
+        prefill_context_parallel_size=model_pcp,
+        decode_context_parallel_size=model_dcp,
+        tensor_parallel_group_sizes=tp or {},
+        prefill_context_parallel_group_sizes=pcp or {},
+        decode_context_parallel_group_sizes=dcp or {},
+    )
+
+
+def test_deprecated_dcp_q_replicate(monkeypatch, tmp_path):
+    """The environment wins, and models that never replicated queries ignore it."""
+
+    def q_sizes(hf_config, replicate=None):
+        path = tmp_path / hf_config.model_type
+        hf_config.save_pretrained(path)
+        config = VllmConfig(
+            model_config=ModelConfig(str(path), skip_tokenizer_init=True),
+            parallel_config=_parallel_config(
+                tensor_parallel_size=4,
+                decode_context_parallel_size=2,
+                dcp_q_replicate=replicate,
+            ),
+        )
+        return config.parallel_config.tensor_parallel_group_sizes
+
+    deepseek = DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"])
+    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    assert q_sizes(deepseek, True) == {"q_proj": 2}
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "0")
+    assert q_sizes(deepseek, True) == {"q_proj": 4}
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "1")
+    gemma = Gemma2Config(architectures=["Gemma2ForCausalLM"], num_key_value_heads=1)
+    assert q_sizes(gemma) == {}
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize(
+    "enabled, mode, groups, lora, expected",
+    [
+        (None, None, {}, False, {"attention": 4}),
+        (None, None, {"q_proj": 4}, False, {"attention": 4, "q_proj": 4}),
+        (None, "fuse_sp", {}, False, {"attention": 4, "q_proj": 4}),
+        (None, "fuse_sp", {}, True, {"attention": 4}),
+        (False, "fuse_sp", {}, False, {}),
+        (True, "fuse_sp", {"attention": 2}, False, {"attention": 2}),
+    ],
+)
+def test_deprecated_shard_q_settings(enabled, mode, groups, lora, expected):
+    config = VllmConfig(
+        model_config=ModelConfig(
+            hf_overrides={
+                "architectures": ["DeepseekV32ForCausalLM"],
+                "index_topk": 2048,
+                "num_experts": 8,
+            }
+        ),
+        parallel_config=_parallel_config(
+            tensor_parallel_size=4,
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+            prefill_context_parallel_group_sizes=groups,
+        ),
+        attention_config=AttentionConfig(
+            sparse_mla_shard_q=enabled,
+            sparse_mla_shard_q_mode=mode,
+        ),
+        lora_config=LoRAConfig() if lora else None,
+    )
+    assert config.parallel_config.prefill_context_parallel_group_sizes == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
+@pytest.mark.parametrize(
+    "architecture, dcp, freq, expected",
+    [
+        ("DeepseekV32ForCausalLM", 1, 2, {"attention": 4}),
+        ("DeepseekV32ForCausalLM", 4, 1, {"attention": 4}),
+        ("DeepseekV32ForCausalLM", 4, 2, {}),
+        ("DeepseekV4ForCausalLM", 1, 1, {}),
+        ("HYV4FlashForCausalLM", 1, 1, {}),
+    ],
+)
+def test_shardq_default_requires_model_support(architecture, dcp, freq, expected):
+    """A group that no layer uses is an error, so only these models default to it."""
+    config = VllmConfig(
+        model_config=ModelConfig(
+            hf_overrides={
+                "architectures": [architecture],
+                "num_key_value_heads": 1,
+                "index_topk": 2048,
+                "index_topk_freq": freq,
+            }
+        ),
+        parallel_config=_group_config(model_dcp=dcp),
+    )
+    assert config.parallel_config.prefill_context_parallel_group_sizes == expected
+
+
+@pytest.mark.parametrize(
+    "sizes, group, expected",
+    [
+        ({"model_dcp": 4}, "attention", (1, 1, 4)),
+        ({"tp": {"q_proj": 2}, "model_dcp": 2}, "q_proj", (2, 1, 2)),
+        ({"tp": {"q_proj": 2}, "model_dcp": 2}, "indexer", (2, 1, 2)),
+        ({"dcp": {"indexer": 4}}, "indexer", (4, 1, 4)),
+        ({"dcp": {"attention": 4, "attention.indexer": 1}}, "indexer", (1, 1, 1)),
+        ({"pcp": {"attention": 4}}, "attention", (1, 4, 1)),
+        ({"pcp": {"attention": 4}}, "indexer", (1, 1, 1)),
+    ],
+)
+def test_parallel_group_sizes_override_model_wide_sizes(sizes, group, expected):
+    config = _group_config(**sizes)
+    assert config.for_group(ParallelGroup(group)) == GroupParallelConfig(*expected)
+    assert config.world_size == 4
+
+
+@pytest.mark.parametrize(
+    ("sizes", "error"),
+    [
+        ({"tp": {"q_proj": 3}}, "tp.q_proj=3"),
+        ({"tp": {"attention": 3}}, "tp.attention=3 must divide tp=4"),
+        ({"tp": {"q_proj": 2}, "model_pcp": 2, "model_dcp": 2}, "tp.q_proj=2"),
+        ({"tp": {"q_proj": 2}, "model_dcp": 8}, "divisible by dcp_size=8"),
+        ({"dcp": {"indexer": 4}, "model_dcp": 2}, "same DCP size"),
+        ({"dcp": {"indexer": 3}}, "divisible"),
+        ({"pcp": {"attention": 3}}, "pcp.attention=3 must divide tp=4"),
+        ({"pcp": {"attention": 4}, "model_pcp": 2}, "require pcp=1"),
+    ],
+)
+def test_parallel_group_sizes_validation(sizes, error):
+    with pytest.raises(ValueError, match=error):
+        _group_config(**sizes)
 
 
 @pytest.fixture
@@ -5294,6 +5435,7 @@ def test_validate_mamba_align_subblock_prefill():
         model_config=SimpleNamespace(is_hybrid=True),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
         ),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=8192,

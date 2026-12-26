@@ -345,7 +345,7 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
 
     group = MagicMock(world_size=2)
     monkeypatch.setattr(dcp_manager, "get_dcp_group", lambda: group)
-    direct_a2a = MagicMock(max_num_tokens=16)
+    direct_a2a = MagicMock(max_num_tokens=16, cutedsl_counters=None)
     direct_query = MagicMock(max_num_tokens=16)
     direct_kv = MagicMock()
     monkeypatch.setattr(
@@ -524,18 +524,12 @@ def test_dcp_chunk_workspace_alignment_covers_interleave():
     assert align_mla_chunked_context_workspace_size(config, 8) == 64
 
 
-def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
+@pytest.mark.parametrize("sharded", [True, False])
+def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch, sharded):
     import vllm.model_executor.layers.attention.sparse_mla_attention as sparse_mla
 
     monkeypatch.setattr(
-        sparse_mla.AttentionMetadataBuilder,
-        "__init__",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        sparse_mla,
-        "get_dcp_group",
-        lambda: MagicMock(world_size=2),
+        "vllm.distributed.parallel_state._DCP", MagicMock(world_size=2, rank_in_group=0)
     )
     monkeypatch.setattr(
         sparse_mla,
@@ -559,14 +553,17 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     config.parallel_config.cp_kv_cache_interleave_size = 1
     config.compilation_config.static_forward_context = {"layer": layer}
 
-    builder: sparse_mla.SparseMLACommonMetadataBuilder
     builder = sparse_mla.SparseMLACommonMetadataBuilder(
-        MagicMock(),
+        MagicMock(dcp_sharded=sharded),
         ["layer"],
         config,
         torch.device("cpu"),
     )
 
+    if not sharded:
+        assert builder.dcp_manager is None
+        init_kv_gather.assert_not_called()
+        return
     assert builder.dcp_manager is manager
     init_kv_gather.assert_called_once_with(
         builder.chunked_prefill_workspace,

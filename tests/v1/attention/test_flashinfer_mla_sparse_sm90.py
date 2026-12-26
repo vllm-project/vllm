@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import vllm.utils.gpu_sync_debug as gsd
+from vllm.config import ParallelGroup
 
 # isort: off
 import vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90 as sm90_mod
@@ -775,7 +776,9 @@ def test_shardq_impl_eligibility(
     """Only eligible NoPE layers can opt into the shared ShardQ path."""
     config = default_vllm_config
     config.parallel_config.tensor_parallel_size = 8
-    config.attention_config.sparse_mla_shard_q = enabled
+    config.parallel_config.prefill_context_parallel_group_sizes = (
+        {ParallelGroup.ATTENTION: 8} if enabled else {}
+    )
     monkeypatch.setattr(
         "vllm.model_executor.layers.attention.sparse_mla_attention."
         "get_tensor_model_parallel_world_size",
@@ -827,48 +830,44 @@ def test_shardq_reads_rank_local_topk_after_decodes(monkeypatch):
 
 
 @pytest.mark.parametrize("num_decode", [0, 1])
-def test_shardq_plans_rank_local_rows_and_preserves_decode(monkeypatch, num_decode):
-    """Rank-local host bounds and device row IDs refer to the same original queries."""
+def test_attention_pcp_plans_prefill_separately(monkeypatch, num_decode):
+    """The all-heads plan bounds this rank's tokens at their batch positions;
+    the main plan keeps only the decode prefix."""
     builder = object.__new__(FlashInferMLASparseSM90Builder)
-    decode_state = FakeState(TOPK)
-    builder.state = decode_state
+    builder.state = state = FakeState(TOPK)
     builder.prefill_state = None
     builder._adaptive_verification = False
-    plan_calls = []
-    builder.shardq_state = SimpleNamespace(plan=lambda *args: plan_calls.append(args))
+    builder.shardq_state = shardq_state = FakeState(TOPK)
     meta_cls = sm90_mod.FlashInferMLASparseSM90Metadata
-    meta = object.__new__(meta_cls)
-    local = object.__new__(meta_cls)
-    rows = torch.tensor([0, 2, 5], dtype=torch.int64)
-    meta.shardq = SimpleNamespace(
-        num_decode_tokens=num_decode,
-        local_token_ids=rows,
-        local_token_ids_cpu=rows.numpy(),
-        attn_metadata=local,
-    )
+    meta, local = object.__new__(meta_cls), object.__new__(meta_cls)
     meta.prefill = None
-    meta.req_id_per_token = torch.tensor(
-        ([0] if num_decode else []) + [num_decode] * 3 + [num_decode + 1] * 3
+    meta.num_decode_tokens = num_decode
+    meta.req_id_per_token = torch.zeros(6 + num_decode)
+    rows = torch.tensor([0, 2, 5])
+    meta.prefill_batch = SimpleNamespace(
+        num_decode_tokens=num_decode,
+        attn_metadata=local,
+        exchange=SimpleNamespace(
+            local_token_ids=rows, local_token_ids_cpu=rows.numpy()
+        ),
     )
     monkeypatch.setattr(
         sm90_mod.FlashInferMLASparseMetadataBuilder, "build", lambda *_: meta
     )
-    cam = SimpleNamespace(
+    step = SimpleNamespace(
         num_reqs=2 + num_decode,
         query_start_loc_cpu=torch.tensor([0, 1, 4, 7] if num_decode else [0, 3, 6]),
         seq_lens_cpu_upper_bound=torch.tensor(([1] if num_decode else []) + [10, 20]),
     )
-    result = builder.build(0, cam)
-    ((n, lens, original, reqs, positions),) = plan_calls
-    assert result.shardq is not None
-    assert result.shardq.attn_metadata is local
-    assert local.state is builder.shardq_state
+    assert builder.build(0, step) is meta
+    assert local.state is shardq_state
+    ((n, lens),) = shardq_state.plan_calls
     assert n == 3 and lens.tolist() == [8, 10, 20]
-    assert original is cam and reqs is meta.req_id_per_token
-    assert torch.equal(positions, rows + num_decode)
-    assert len(decode_state.plan_calls) == num_decode
+    assert torch.equal(shardq_state.row_ids, rows + num_decode)
+    assert len(state.plan_calls) == num_decode
     if num_decode:
-        assert decode_state.plan_calls[0][1].tolist() == [1]
+        assert meta.state is state
+        assert state.plan_calls[0][1].tolist() == [1]
 
 
 @pytest.mark.skipif(

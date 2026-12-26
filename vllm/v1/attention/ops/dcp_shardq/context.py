@@ -40,7 +40,6 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.ops.cp_common import symm_mem
 from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
-from vllm.v1.attention.ops.shardq import ShardQSplit
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 if TYPE_CHECKING:
@@ -53,7 +52,7 @@ logger = init_logger(__name__)
 INDEX_SCALE_BYTES = 4
 
 DcpShardQPlanner = Callable[
-    [CommonAttentionMetadata, ShardQSplit], "DcpShardQContext | None"
+    [CommonAttentionMetadata, int, np.ndarray], "DcpShardQContext | None"
 ]
 
 
@@ -270,7 +269,8 @@ class DcpShardQContext:
 
 def build_dcp_shardq_context(
     common_attn_metadata: CommonAttentionMetadata,
-    split: ShardQSplit,
+    num_decode_tokens: int,
+    local_token_ids: np.ndarray,
     *,
     mla_token_bytes: int,
     index_token_bytes: int,
@@ -281,13 +281,12 @@ def build_dcp_shardq_context(
     rank: int,
     device: torch.device,
 ) -> DcpShardQContext | None:
-    """The context plan of `split`'s step on DCP rank `rank` of `world`, or
+    """The context plan of this step on DCP rank `rank` of `world`, or
     None when its prefill requests do not fit `max_pages` workspace pages.
     Every rank derives the same plan."""
     num_reqs = common_attn_metadata.num_reqs
     query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
     all_qsl = query_start_loc_cpu.numpy().astype(np.int64)
-    num_decode_tokens = split.num_decode_tokens
     num_decodes = int(np.searchsorted(all_qsl, num_decode_tokens))
     if all_qsl[num_decodes] != num_decode_tokens:
         return None
@@ -318,10 +317,6 @@ def build_dcp_shardq_context(
     # The indexer scores every decode token in place, then this rank's tokens
     # compactly, each at its position; the query ranges are renumbered over
     # those tokens.
-    local_start = int(split.num_tokens_per_rank[:rank].sum())
-    local_token_ids = split.token_ids[
-        local_start : local_start + int(split.num_tokens_per_rank[rank])
-    ]
     gather_indices = np.concatenate(
         (np.arange(num_decode_tokens), local_token_ids + num_decode_tokens)
     )

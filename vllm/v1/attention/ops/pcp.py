@@ -1,11 +1,103 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import NamedTuple
+
+import numpy as np
 import torch
 
 from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_tp_group,
 )
+
+
+class QuerySegment(NamedTuple):
+    """`length` tokens of a request's query, starting at its token `offset`."""
+
+    request_index: int
+    offset: int
+    length: int
+
+
+def query_segments(
+    starts: np.ndarray, ends: np.ndarray, request_order: np.ndarray | None = None
+) -> list[QuerySegment]:
+    """Non-empty slices `starts[request, i]:ends[request, i]` of each query."""
+    requests = range(len(starts)) if request_order is None else request_order.tolist()
+    starts, ends = starts.tolist(), ends.tolist()
+    return [
+        QuerySegment(request, start, end - start)
+        for request in requests
+        for start, end in zip(starts[request], ends[request])
+        if start < end
+    ]
+
+
+def segment_token_ids(
+    segments: list[QuerySegment], query_start_loc: np.ndarray
+) -> np.ndarray:
+    """Batch token ids of `segments`, concatenated."""
+    requests, offsets, lengths = np.array(segments, dtype=np.int64).reshape(-1, 3).T
+    local_starts = np.cumsum(lengths) - lengths
+    token_ids = np.repeat(query_start_loc[requests] + offsets - local_starts, lengths)
+    token_ids += np.arange(len(token_ids))
+    return token_ids
+
+
+def contiguous_partition(
+    query_lens: np.ndarray, world: int
+) -> list[list[QuerySegment]]:
+    """Intersect each request with the padded token shards produced by sp_shard.
+
+    Returns segments indexed by `[rank][segment]`.
+    """
+    query_ends = np.cumsum(query_lens)
+    query_starts = query_ends - query_lens
+    shard_bounds = np.arange(world + 1)[:, None] * -(-query_ends[-1] // world)
+    bounds = np.clip(shard_bounds - query_starts, 0, query_lens)[:, :, None]
+    return [query_segments(bounds[rank], bounds[rank + 1]) for rank in range(world)]
+
+
+def zigzag_partition(
+    query_lens: np.ndarray,
+    world: int,
+    distribute_evenly: bool = True,
+    replicated_mask: np.ndarray | bool = False,
+    request_order: np.ndarray | None = None,
+) -> list[list[QuerySegment]]:
+    """Pair early and late chunks of each query to balance causal attention work.
+
+    With four ranks, rank r gets chunks r and 7 - r::
+
+        query: | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+        rank 0:  0                           7
+        rank 1:      1                   6
+        rank 2:          2           5
+        rank 3:              3   4
+
+    With `distribute_evenly`, chunk lengths differ by at most one token. Without
+    it, chunks are full-sized until the query runs out, so only the last ones
+    are short or empty.
+
+    Requests in `replicated_mask` are not split: every rank gets the full query.
+
+    Returns segments indexed by `[rank][segment]`, with each rank's requests in
+    `request_order`, or in batch order by default.
+    """
+    query_lens = query_lens[:, None]
+    num_chunks = np.where(replicated_mask, 1, 2 * world)[..., None]
+    padded_lens = query_lens
+    if not distribute_evenly:
+        padded_lens = -(-query_lens // num_chunks) * num_chunks
+
+    segments_by_rank = []
+    for rank in range(world):
+        # A replicated query is not cut: chunk 0 is all of it and chunk 1 is empty.
+        chunks = np.where(num_chunks == 1, [0, 1], [rank, 2 * world - 1 - rank])
+        starts = np.minimum(chunks * padded_lens // num_chunks, query_lens)
+        ends = np.minimum((chunks + 1) * padded_lens // num_chunks, query_lens)
+        segments_by_rank.append(query_segments(starts, ends, request_order))
+    return segments_by_rank
 
 
 def _gather_prefill_cache_inputs(

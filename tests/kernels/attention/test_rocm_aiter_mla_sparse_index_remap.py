@@ -24,6 +24,7 @@ if not is_aiter_found_and_supported():
         allow_module_level=True,
     )
 
+from vllm.config import ParallelConfig
 from vllm.model_executor.layers.attention import sparse_mla_attention as sparse_mla_mod
 from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as sparse_mod
 
@@ -390,15 +391,9 @@ def _patch_init_deps(monkeypatch, *, speculative: bool = False):
         ),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         speculative_config=SimpleNamespace() if speculative else None,
-        attention_config=SimpleNamespace(hisparse_config=None, sparse_mla_shard_q=True),
+        attention_config=SimpleNamespace(hisparse_config=None),
         # One rank, so the layer takes neither the ShardQ nor the DCP path.
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-            cp_kv_cache_interleave_size=1,
-            use_ubatching=False,
-        ),
+        parallel_config=ParallelConfig(),
         compilation_config=SimpleNamespace(cudagraph_mode=None),
         kv_transfer_config=None,
     )

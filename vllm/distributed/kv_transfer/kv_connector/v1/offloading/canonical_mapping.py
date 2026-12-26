@@ -419,7 +419,7 @@ def derive_canonical_mappings(
     def ctx(rank: int) -> _RankContext:
         return _RankContext(
             tp_size=tp_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
+            dcp_size=parallel_config.max_dcp_size,
             pcp_size=pcp_size,
             interleave=parallel_config.cp_kv_cache_interleave_size,
             total_kv_heads=vllm_config.model_config.get_total_num_kv_heads(),

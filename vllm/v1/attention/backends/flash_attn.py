@@ -824,7 +824,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             batch_size=batch_size,
             max_seqlen_q=max_query_len,
             max_seqlen_k=max_seq_len,
-            num_heads_q=self.num_heads_q * self.dcp_world_size,
+            num_heads_q=self.dcp_num_heads_q,
             num_heads_kv=self.num_heads_kv,
             headdim=self.headdim,
             cache_seqlens=seqlens,
@@ -916,6 +916,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
             kv_cache_spec.dcp_sharded
         )
+        # DCP combines one output shard per rank, even when Q is replicated.
+        output_heads = {layer.num_output_heads for layer in layers.values()}
+        assert len(output_heads) <= 1
+        self.dcp_num_heads_q = (
+            output_heads.pop() if output_heads else self.num_heads_q
+        ) * self.dcp_world_size
 
         # Fused draft decode reuses the captured metadata object across draft
         # steps. For DCP, build-time host-side decisions such as
@@ -1682,12 +1688,33 @@ class FlashAttentionImpl(AttentionImpl):
         block_table = attn_metadata.block_table
 
         query = query.contiguous()
-        if attn_metadata.max_dcp_context_kv_len == 0:
+        n = query.shape[0]
+        # A query that already holds the DCP group's heads needs no gathering;
+        # its local attention covers them all and keeps this rank's.
+        num_heads = output.shape[1]
+        group_query = query.shape[1] != num_heads
+        heads = slice(self.dcp_rank * num_heads, (self.dcp_rank + 1) * num_heads)
+        has_context = attn_metadata.max_dcp_context_kv_len != 0
+        dcp_out_workspaces = []
+        if has_context or group_query:
+            dcp_out_spec = (
+                (
+                    max(n, self._dcp_max_num_tokens),
+                    num_heads * self.dcp_world_size,
+                    output.shape[-1],
+                ),
+                self._dcp_dtype,
+            )
+            dcp_out_workspaces = current_workspace_manager().get_simultaneous(
+                *[dcp_out_spec] * (has_context + group_query)
+            )
+        local_out = dcp_out_workspaces[-1][:n] if group_query else output
+        if not has_context:
             flash_attn_varlen_func(
                 q=query,
                 k=key,
                 v=value,
-                out=output,
+                out=local_out,
                 cu_seqlens_q=cu_seqlens_q,
                 max_seqlen_q=max_seqlen_q,
                 cu_seqlens_k=cu_seqlens_q,
@@ -1707,13 +1734,16 @@ class FlashAttentionImpl(AttentionImpl):
                 num_splits=attn_metadata.max_num_splits,
                 s_aux=self.sinks,
             )
+            if group_query:
+                output.copy_(local_out[:, heads])
             return output
 
-        query_across_dcp = get_dcp_group().all_gather(query, dim=1)
+        query_across_dcp = (
+            query if group_query else get_dcp_group().all_gather(query, dim=1)
+        )
         sliding_window_size = (
             list(self.sliding_window) if self.sliding_window is not None else None
         )
-        n = query_across_dcp.shape[0]
         num_reqs = cu_seqlens_q.shape[0] - 1
         num_decodes = attn_metadata.num_decode_reqs
         num_context_prefills = attn_metadata.num_prefill_reqs
@@ -1726,19 +1756,7 @@ class FlashAttentionImpl(AttentionImpl):
             num_decodes,
             num_context_prefills,
         )
-        dcp_context_out_tokens = max(n, self._dcp_max_num_tokens)
-        dcp_context_out_spec = (
-            (
-                dcp_context_out_tokens,
-                self.num_heads * self.dcp_world_size,
-                output.shape[-1],
-            ),
-            self._dcp_dtype,
-        )
-        (dcp_context_out_workspace,) = current_workspace_manager().get_simultaneous(
-            dcp_context_out_spec,
-        )
-        dcp_context_out = dcp_context_out_workspace[:n]
+        dcp_context_out = dcp_out_workspaces[0][:n]
 
         if split_dcp_context:
             # TODO: Remove this DCP + FA2 mixed decode/prefill workaround once
@@ -1766,7 +1784,7 @@ class FlashAttentionImpl(AttentionImpl):
                 k_descale,
                 v_descale,
                 attn_metadata.max_num_splits,
-                self.num_heads,
+                num_heads,
                 self.dcp_world_size,
                 num_decodes,
                 num_context_prefills,
@@ -1804,6 +1822,11 @@ class FlashAttentionImpl(AttentionImpl):
             get_dcp_group(),
             return_lse=True,
         )
+        # Reduce-scatter can leave a noncanonical head stride on a single head.
+        if num_heads == 1:
+            context_attn_out_cor = canonicalize_singleton_dim_strides(
+                context_attn_out_cor
+            )
         context_lse_cor = context_lse_cor.transpose(0, 1).contiguous()
 
         # Include sinks only in the new-token partition so the merged
@@ -1812,7 +1835,7 @@ class FlashAttentionImpl(AttentionImpl):
             q=query,
             k=key,
             v=value,
-            out=output,
+            out=local_out,
             cu_seqlens_q=cu_seqlens_q,
             max_seqlen_q=max_seqlen_q,
             cu_seqlens_k=cu_seqlens_q,
@@ -1830,6 +1853,9 @@ class FlashAttentionImpl(AttentionImpl):
             num_splits=attn_metadata.max_num_splits,
             s_aux=self.sinks,
         )
+        if group_query:
+            query_attn_out = query_attn_out[:, heads].contiguous()
+            query_lse = query_lse[heads].contiguous()
         assert context_attn_out_cor.shape == query_attn_out.shape
         assert context_lse_cor.shape == query_lse.shape
         merge_attn_states(

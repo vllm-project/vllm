@@ -22,7 +22,7 @@ from transformers import DeepseekV2Config, DeepseekV3Config, PreTrainedConfig
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config import CacheConfig, ParallelGroup, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
@@ -48,7 +48,6 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
 )
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
-from vllm.model_executor.models.utils import compute_skip_topk_layers
 from vllm.models.hy_v4.common.mrope import (
     apply_mrope,
     fused_mrope_norm,
@@ -60,21 +59,16 @@ from vllm.models.hy_v4.nvidia.indexer_fusion import (
     fused_indexer_q_rope_quant,
 )
 from vllm.platforms import current_platform
+from vllm.transformers_utils.config import (
+    compute_skip_topk_layers,
+    sparse_layer_ids,
+)
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
 from vllm.v1.attention.selector import get_attn_backend
 
 logger = init_logger(__name__)
 
-_SPARSE_LAYER_TYPES = ("sparse_attention", "sparse", "indexed_attention")
 _WEIGHT_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
-
-
-def sparse_layer_ids(config: PreTrainedConfig) -> set[int]:
-    """Layers that run sparse attention, MTP layers included."""
-    if not hasattr(config, "index_topk"):
-        return set()
-    layer_types = getattr(config, "layer_types", None) or ()
-    return {i for i, t in enumerate(layer_types) if t in _SPARSE_LAYER_TYPES}
 
 
 def is_skip_topk_indexer_weight(weight_name: str, skip_topk_layers: set[int]) -> bool:
@@ -145,6 +139,7 @@ class Indexer(nn.Module):
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
         )
+        self.k_cache.parallel_group = ParallelGroup.INDEXER
         self.max_model_len = vllm_config.model_config.max_model_len
         self.prefix = prefix
 

@@ -215,7 +215,7 @@ class PackDCPTopkCandidatesKernel(
         )
 
     def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_world_size = vllm_config.parallel_config.max_dcp_size
         if dcp_world_size <= 1:
             return []
         topk, cp_interleave = _dcp_merge_topk_and_interleave(vllm_config)
@@ -223,9 +223,9 @@ class PackDCPTopkCandidatesKernel(
             return []
 
         try:
-            from vllm.distributed.parallel_state import get_dcp_group
+            from vllm.distributed.parallel_state import get_max_dcp_group
 
-            dcp_rank = get_dcp_group().rank_in_group
+            dcp_rank = get_max_dcp_group().rank_in_group
         except Exception:
             dcp_rank = 0
 
@@ -612,7 +612,7 @@ class StableTopKFromGatheredCandidatesKernel(
         return self.CompileKey(**compile_key_fields)
 
     def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_world_size = vllm_config.parallel_config.max_dcp_size
         if dcp_world_size <= 1:
             return []
         topk, _ = _dcp_merge_topk_and_interleave(vllm_config)

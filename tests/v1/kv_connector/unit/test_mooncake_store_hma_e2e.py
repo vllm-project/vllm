@@ -101,6 +101,7 @@ def _minimal_vllm_config(cache_block_size=16):
     cfg.cache_config.enable_prefix_caching = True
     cfg.parallel_config.prefill_context_parallel_size = 1
     cfg.parallel_config.decode_context_parallel_size = 1
+    cfg.parallel_config.max_dcp_size = 1
     cfg.parallel_config.pipeline_parallel_size = 1
     cfg.parallel_config.world_size = 1
     cfg.parallel_config.rank = 0
@@ -165,7 +166,7 @@ def _build_worker_with_dict_store(vllm_config, kv_cache_config, store):
             ) as mock_pcp,
             patch(
                 "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store"
-                ".worker.get_dcp_group"
+                ".worker.get_max_dcp_group"
             ) as mock_dcp,
             patch(
                 "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store"

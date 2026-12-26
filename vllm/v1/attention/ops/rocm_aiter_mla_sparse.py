@@ -13,8 +13,7 @@ import torch.nn.functional as F
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, get_current_vllm_config
-from vllm.distributed import get_tp_group
+from vllm.config import CUDAGraphMode, ParallelGroup, get_current_vllm_config
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -23,7 +22,6 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import (
     LayerNameType,
-    async_tensor_h2d,
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
@@ -1497,14 +1495,11 @@ def exchange_shardq_topk(
     if split is None or not _gathers_shardq_topk(k_cache_prefix):
         return
     start = split.num_decode_tokens
-    sizes = split.num_tokens_per_rank.tolist()
-    group = get_tp_group()
+    sizes = split.num_tokens_per_rank
+    group = get_pcp_group(ParallelGroup.ATTENTION)
     local = topk_buffer[start : start + sizes[group.rank_in_group], :width]
     gathered = group.all_gatherv(local.contiguous(), dim=0, sizes=sizes)
-    if (rows := prefill_metadata.shardq_rows) is None:
-        rows = async_tensor_h2d(split.token_ids + start, device=topk_buffer.device)
-        prefill_metadata.shardq_rows = rows
-    topk_buffer[:, :width].index_copy_(0, rows, gathered)
+    topk_buffer[start:, :width].index_copy_(0, split.token_ids, gathered)
 
 
 def rocm_aiter_sparse_attn_indexer_fake(

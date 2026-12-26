@@ -39,8 +39,9 @@ from typing import Any, ClassVar
 
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import ParallelGroup, VllmConfig
 from vllm.config.cache import CacheDType
+from vllm.distributed.parallel_state import get_pcp_group
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
 )
@@ -580,7 +581,7 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         )
         self.shardq_state: _SM90State | None = None
         if impl.use_shardq:
-            world = vllm_config.parallel_config.tensor_parallel_size
+            world = get_pcp_group(ParallelGroup.ATTENTION).world_size
             scheduler = vllm_config.scheduler_config
             # Each rank owns at most two rounded chunks per request.
             rank_rows = min(
@@ -673,24 +674,21 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         ):
             num_rows = metadata.num_decode_tokens
             kv_lens = kv_lens[:num_rows]
-        if (split := metadata.shardq) is not None:
-            assert (
-                self.shardq_state is not None and split.local_token_ids_cpu is not None
-            )
-            decode_rows = split.num_decode_tokens
-            local = split.attn_metadata
-            assert isinstance(local, FlashInferMLASparseSM90Metadata)
+        if (prefill_batch := metadata.prefill_batch) is not None:
+            assert self.shardq_state is not None
+            num_rows = prefill_batch.num_decode_tokens
+            batch = prefill_batch.exchange
+            local = prefill_batch.attn_metadata
             local.state = local.prefill_state = self.shardq_state
-            cpu_rows = torch.from_numpy(split.local_token_ids_cpu)
-            local_lens = kv_lens[decode_rows:][cpu_rows]
-            self.shardq_state.plan(
-                len(cpu_rows),
-                local_lens,
-                None if exact else common_attn_metadata,
-                None if exact else metadata.req_id_per_token,
-                None if exact else split.local_token_ids + decode_rows,
+            self._plan(
+                self.shardq_state,
+                kv_lens[num_rows:][torch.from_numpy(batch.local_token_ids_cpu)],
+                batch.local_token_ids + num_rows,
+                exact,
+                common_attn_metadata,
+                metadata,
             )
-            num_rows = decode_rows
+            # Only the decode prefix uses the main plan.
             kv_lens = kv_lens[:num_rows]
             if num_rows == 0:
                 return metadata

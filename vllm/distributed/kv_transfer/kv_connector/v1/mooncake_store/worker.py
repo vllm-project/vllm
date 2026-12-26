@@ -32,7 +32,7 @@ import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.utils import hash_config, hash_factors
 from vllm.distributed import (
-    get_dcp_group,
+    get_max_dcp_group,
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -1729,8 +1729,8 @@ class MooncakeStoreWorker:
         self.pp_rank = (
             parallel_config.rank // (self.tp_size * self.pcp_size)
         ) % self.pp_size
-        self.dcp_size = get_dcp_group().world_size
-        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
+        self.dcp_size = get_max_dcp_group().world_size
+        self.dcp_rank = get_max_dcp_group().rank_in_group if self.dcp_size > 1 else 0
         # Writer copies follow TP x PCP chunk order, not DCP rank order.
         self._tp_pcp_rank = self.tp_rank * self.pcp_size + self.pcp_rank
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size

@@ -21,6 +21,7 @@ import lm_eval
 import numpy as np
 import pytest
 import torch
+from transformers import Gemma2Config
 
 import vllm.envs as envs
 from tests.models.utils import TokensTextLogprobs, check_logprobs_close
@@ -29,6 +30,7 @@ from tests.utils import (
     create_new_process_for_each_test,
     large_gpu_mark,
     multi_gpu_marks,
+    multi_gpu_only,
     multi_gpu_test,
 )
 from vllm import SamplingParams, TextPrompt, TokensPrompt
@@ -586,47 +588,73 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
     ),
     reason="This test uses FA3 on SM90 or FA4 on SM100-family GPUs",
 )
+@pytest.mark.parametrize("case", ["diffkv", "helix", "helix_mha", "fa2", "draft"])
 @multi_gpu_test(num_gpus=2)
-def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path):
-    """DCP matches TP for unequal Q/K and V dimensions in prefill and decode."""
-    from transformers import MiMoV2FlashConfig, MiMoV2FlashForCausalLM
+def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
+    """DCP matches TP whether the model uses a separate Q projection group or not."""
+    from transformers import AutoModelForCausalLM, MiMoV2FlashConfig, Qwen3Config
 
-    config = MiMoV2FlashConfig(
+    common = dict(
         vocab_size=256,
         hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=1,
-        num_attention_heads=4,
-        num_key_value_heads=1,
-        head_dim=192,
-        v_head_dim=128,
+        num_attention_heads=2 if case in ("helix_mha", "fa2") else 4,
         max_position_embeddings=128,
-        layer_types=["full_attention"],
-        mlp_layer_types=["dense"],
-        hybrid_layer_pattern=[0],
-        moe_layer_freq=[0],
-        layernorm_epsilon=1e-5,
     )
+    backend = "FLASH_ATTN"
+    speculative_config = None
+    if case in ("helix", "helix_mha", "fa2"):
+        config = Qwen3Config(**common, num_key_value_heads=2, head_dim=64)
+    elif case == "draft":
+        config = Qwen3Config(**common, num_key_value_heads=1, head_dim=64)
+        speculative_config = {
+            "method": "draft_model",
+            "model": str(tmp_path),
+            "num_speculative_tokens": 2,
+            "draft_decode_context_parallel_size": 1,
+        }
+    else:
+        config = MiMoV2FlashConfig(
+            **common,
+            num_key_value_heads=1,
+            head_dim=192,
+            v_head_dim=128,
+            layer_types=["full_attention"],
+            mlp_layer_types=["dense"],
+            hybrid_layer_pattern=[0],
+            moe_layer_freq=[0],
+            layernorm_epsilon=1e-5,
+        )
+        backend = "FLASH_ATTN_DIFFKV"
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
-        MiMoV2FlashForCausalLM(config).save_pretrained(tmp_path)
+        AutoModelForCausalLM.from_config(config).save_pretrained(tmp_path)
 
+    # The short prompts start while another request is decoding.
     prompts = [
-        TokensPrompt(prompt_token_ids=list(range(3, 3 + length))) for length in (8, 80)
+        TokensPrompt(prompt_token_ids=list(range(3, 3 + length)))
+        for length in (8, 80, *[4] * 8)
     ]
     sampling_params = SamplingParams(
         temperature=0, max_tokens=4, ignore_eos=True, logprobs=5
     )
     results = []
     for dcp_size in (1, 2):
+        tp_groups = {"q_proj": 1} if case != "diffkv" and dcp_size == 2 else {}
         with vllm_runner(
             str(tmp_path),
             skip_tokenizer_init=True,
             dtype="bfloat16",
             tensor_parallel_size=2,
+            tensor_parallel_group_sizes=tp_groups,
             decode_context_parallel_size=dcp_size,
+            speculative_config=speculative_config,
             distributed_executor_backend="mp",
-            attention_config={"backend": "FLASH_ATTN_DIFFKV"},
+            attention_config={
+                "backend": backend,
+                "flash_attn_version": 2 if case == "fa2" else None,
+            },
             max_model_len=128,
             max_num_seqs=2,
             max_num_batched_tokens=32,
@@ -660,6 +688,48 @@ def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path):
         name_0="TP",
         name_1="TP+DCP",
     )
+    for (tokens, _, tp_logprobs), (_, _, dcp_logprobs) in zip(*results):
+        expected = tp_logprobs[0][tokens[0]].logprob
+        assert dcp_logprobs[0][tokens[0]].logprob == pytest.approx(expected, abs=0.02)
+
+
+@pytest.mark.parametrize(
+    "option, sizes",
+    [
+        ("-tp.q_proj 1", {"tensor_parallel_group_sizes": {"q_proj": 1}}),
+        ("-dcp.indexer 1", {"decode_context_parallel_group_sizes": {"indexer": 1}}),
+    ],
+)
+@multi_gpu_only(num_gpus=2)
+def test_unused_parallel_group_fails(vllm_runner, tmp_path, capfd, option, sizes):
+    """A model without layers in a group rejects a size for it."""
+    Gemma2Config(
+        architectures=["Gemma2ForCausalLM"],
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        layer_types=["full_attention"],
+        max_position_embeddings=128,
+    ).save_pretrained(tmp_path)
+    with (
+        pytest.raises(RuntimeError, match="initialization failed"),
+        vllm_runner(
+            str(tmp_path),
+            skip_tokenizer_init=True,
+            load_format="dummy",
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            distributed_executor_backend="mp",
+            max_model_len=128,
+            **sizes,
+        ),
+    ):
+        pass
+    assert f"No layer uses {option}." in "".join(capfd.readouterr())
 
 
 def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.ndarray:
