@@ -11,7 +11,7 @@ import zmq
 from tqdm import tqdm
 from transformers import Qwen3MoeConfig
 
-from vllm import LLM, SamplingParams, TokensPrompt
+from vllm import LLM, RequestOutput, SamplingParams, TokensPrompt
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -744,7 +744,8 @@ def test_sleep_keeps_offloaded_blocks_unless_reset(
     monkeypatch: pytest.MonkeyPatch, multiprocessing: bool
 ) -> None:
     """A sleep that keeps the connector's cache serves the prompt from CPU
-    after the wake-up; a sleep that resets it does not."""
+    after the wake-up, also if it interrupts that load; a sleep that resets it
+    does not."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", str(int(multiprocessing)))
     kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
@@ -774,7 +775,12 @@ def test_sleep_keeps_offloaded_blocks_unless_reset(
         for reset_connector, num_cached in ((False, len(prefix)), (True, 0)):
             llm.sleep(level=1, reset_connector=reset_connector)
             llm.wake_up()
-            output = llm.generate(prompt, sampling_params, use_tqdm=False)[0]
+            llm.enqueue(prompt, sampling_params, use_tqdm=False)
+            if not multiprocessing and not reset_connector:
+                llm.llm_engine.step()  # Starts the KV load.
+                llm.sleep(level=1, mode="keep", reset_connector=False)
+                llm.wake_up()
+            (output,) = llm.wait_for_completion(RequestOutput, use_tqdm=False)
             assert output.num_cached_tokens == num_cached
             assert output.outputs[0].token_ids == expected.outputs[0].token_ids
     finally:

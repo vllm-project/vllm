@@ -4320,13 +4320,12 @@ def _runner_output(
     )
 
 
-@pytest.mark.parametrize(
-    "load_done_before_pause", [False, True], ids=["load-in-flight", "load-done"]
-)
-def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
-    """A PAUSED_NEW (pause mode="wait") drain must finish requests that hold KV
-    blocks for an async load, keep blockless queued requests queued, and leave
-    no blocks behind, so the post-drain cache reset succeeds."""
+@pytest.mark.parametrize("pause_state", [PauseState.PAUSED_NEW, PauseState.PAUSED_ALL])
+@pytest.mark.parametrize("load", ["in-flight", "done", "promoted"])
+def test_clearing_pause_drains_async_kv_loads(load: str, pause_state: PauseState):
+    """The drain of a pause that clears the KV cache must finish async loads and,
+    under PAUSED_NEW (mode="wait"), their requests; keep blockless queued requests
+    queued; and leave no blocks behind, so the post-drain cache reset succeeds."""
     block_size = 16
     scheduler = create_scheduler(
         enable_prefix_caching=True,
@@ -4344,13 +4343,20 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
     output = scheduler.schedule()
     assert loading.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     pending_recv = {"loading"}
-    if load_done_before_pause:
+    if load == "in-flight":
+        scheduler.update_from_output(output, _runner_output([]))
+    else:
         scheduler.update_from_output(output, _runner_output([], pending_recv))
         pending_recv = None
-    else:
-        scheduler.update_from_output(output, _runner_output([]))
+    if load == "promoted":
+        assert scheduler._handle_blocked_waiting_request(loading)
 
-    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+    keep = pause_state == PauseState.PAUSED_ALL
+    if keep:
+        # A keep pause that does not clear the KV cache does not wait.
+        scheduler.set_pause_state(pause_state)
+        assert not scheduler.has_requests()
+    scheduler.set_pause_state(pause_state, drain_kv_loads=True)
     scheduler.add_request(queued)
 
     num_steps = 0
@@ -4358,7 +4364,7 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
         num_steps += 1
         assert num_steps <= 4, "pause drain did not finish"
         output = scheduler.schedule()
-        assert set(output.num_scheduled_tokens) <= {"loading"}
+        assert set(output.num_scheduled_tokens) <= (set() if keep else {"loading"})
         scheduler.update_from_output(
             output, _runner_output(list(output.num_scheduled_tokens), pending_recv)
         )
@@ -4366,14 +4372,21 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
 
     # What pause runs once drained; it raises if the load still holds blocks.
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
-    assert loading.status == RequestStatus.FINISHED_LENGTH_CAPPED
-    assert loading.request_id not in scheduler.requests
-    assert list(scheduler.waiting) == [queued]
+    if keep:
+        assert loading.status == RequestStatus.PREEMPTED
+    else:
+        assert loading.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        assert loading.request_id not in scheduler.requests
+    kept = [loading, queued] if keep else [queued]
+    assert list(scheduler.waiting) == kept
     assert queued.status == RequestStatus.WAITING
+    assert not scheduler.deferred_waiting
+    assert not scheduler._parked_reserved_blocks
 
+    # The kept requests look their KV up again.
     scheduler.set_pause_state(PauseState.UNPAUSED)
     scheduler.schedule()
-    assert queued.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert all(r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in kept)
 
 
 def test_pause_new_ignores_streaming_session_waiting_for_input():

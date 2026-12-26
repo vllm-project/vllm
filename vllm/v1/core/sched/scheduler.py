@@ -530,6 +530,7 @@ class Scheduler(SchedulerInterface):
         self.return_sampling_mask = vllm_config.model_config.return_sampling_mask
 
         self._pause_state: PauseState = PauseState.UNPAUSED
+        self._drain_kv_loads = False
 
         # Remaining-block reservations of in-flight prefills gate async loads.
         # Parked async KV loads can number thousands, so theirs are cached until
@@ -2111,6 +2112,8 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
+        self._unreserve_parked(request)
+        self._set_kv_fetch_stage(request, None)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
@@ -3698,9 +3701,12 @@ class Scheduler(SchedulerInterface):
     def pause_state(self) -> PauseState:
         return self._pause_state
 
-    def set_pause_state(self, pause_state: PauseState) -> None:
+    def set_pause_state(
+        self, pause_state: PauseState, drain_kv_loads: bool = False
+    ) -> None:
         logger.info("setting pause state to %s", pause_state.name)
         self._pause_state = pause_state
+        self._drain_kv_loads = drain_kv_loads
 
     def _request_blocks_can_be_freed(self, request: Request) -> bool:
         # We must defer freeing blocks if an async kv connector may
@@ -3774,7 +3780,7 @@ class Scheduler(SchedulerInterface):
 
     def get_num_unfinished_requests(self) -> int:
         if self._pause_state == PauseState.PAUSED_ALL:
-            return 0
+            return len(self._kv_transfer_req_ids) if self._drain_kv_loads else 0
         num_running, num_waiting = self.get_request_counts()
         if self._pause_state == PauseState.PAUSED_NEW:
             # Requests holding KV blocks still drain; queued ones stay queued.
@@ -3850,6 +3856,13 @@ class Scheduler(SchedulerInterface):
                 )
             # For logging.
             timestamp = time.monotonic()
+            # Admit the waiting requests whose KV loads are done, to preempt them too.
+            for request in list(self.kv_holding_waiting):
+                if self._handle_blocked_waiting_request(request):
+                    self.kv_holding_waiting.remove_request(request)
+                    self.deferred_waiting.discard(request)
+                    request.status = RequestStatus.RUNNING
+                    self.running.append(request)
             # Invalidate all the current running requests KV's by pushing them to
             # the waiting queue. In this case, we can reduce the ref count of all
             # the kv blocks to 0 and thus we can make sure the reset is successful.

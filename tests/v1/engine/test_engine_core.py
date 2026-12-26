@@ -1171,7 +1171,7 @@ def test_checkpoint_prepare_release_weights_then_restore_run_in_order():
     core._reset_caches = MagicMock(  # type: ignore[method-assign]
         side_effect=lambda **_: events.append("reset_caches")
     )
-    scheduler.set_pause_state.side_effect = lambda st: events.append(("pause", st))
+    scheduler.set_pause_state.side_effect = lambda st, **_: events.append(("pause", st))
 
     assert core.checkpoint_prepare("wait", release_weights=True) is None
     assert core.checkpoint_prepare("wait", release_weights=True) is None
