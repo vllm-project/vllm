@@ -239,6 +239,7 @@ def test_replayssm_tracker_state_indices_are_stable_for_full_cudagraph(
         assert batch is not None and batch.plan is None
         indices = batch.state_batch_indices
         assert indices.is_contiguous() and indices.tolist() == slots
+        assert meta.state_indices_tensor_d is not None
         assert torch.equal(indices, meta.state_indices_tensor_d[:, 0])
         pointers.append(indices.data_ptr())
         if mamba_backend == MambaBackendEnum.FLASHINFER:
