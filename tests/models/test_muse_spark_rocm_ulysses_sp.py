@@ -28,7 +28,7 @@ from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
 from ..utils import multi_gpu_test
-from .test_muse_spark_rocm_mono import TINY_TEXT, _checkpoint_config
+from .test_muse_spark_rocm_mono import CHECKPOINT_TEXT, TINY_TEXT, _checkpoint_config
 
 if TYPE_CHECKING:
     from vllm import LLM
@@ -36,6 +36,9 @@ if TYPE_CHECKING:
 ON = {"ulysses_prefill": "full"}
 OUTPUT_ONLY = {"ulysses_prefill": "output_only"}
 MODES = [pytest.param(ON, id="qkv-o"), pytest.param(OUTPUT_ONLY, id="output-only")]
+# TP sizes with a token count that is not a multiple of them (padded shards).
+WORLDS = [(2, 8), (3, 11), (4, 13)]
+HEAD_LAYOUTS = [(64, 3), (128, 2)]
 
 
 def _config(additional_config: dict, max_num_batched_tokens: int = 8192) -> VllmConfig:
@@ -142,7 +145,7 @@ def _layout_worker(rank: int, world_size: int, port: int, num_tokens: int) -> No
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("world_size, num_tokens", [(2, 8), (3, 11), (4, 13)])
+@pytest.mark.parametrize("world_size, num_tokens", WORLDS)
 def test_token_shard_layouts_match_the_tp_layout(
     world_size: int, num_tokens: int
 ) -> None:
@@ -174,8 +177,8 @@ def _within_fp8_step(got: torch.Tensor, ref: torch.Tensor, head_dim: int) -> Non
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton FP8 kernels")
-@pytest.mark.parametrize("world_size, num_tokens", [(2, 8), (3, 11), (4, 13)])
-@pytest.mark.parametrize("head_dim, heads_per_rank", [(64, 3), (128, 2)])
+@pytest.mark.parametrize("world_size, num_tokens", WORLDS)
+@pytest.mark.parametrize("head_dim, heads_per_rank", HEAD_LAYOUTS)
 def test_fp8_all_to_all_payloads_match_the_bf16_layouts(
     world_size: int, num_tokens: int, head_dim: int, heads_per_rank: int
 ) -> None:
@@ -227,6 +230,62 @@ def test_fp8_all_to_all_payloads_match_the_bf16_layouts(
             recv.view(world_size, rows, -1), rows, cols, head_dim, torch.bfloat16
         )
         _within_fp8_step(got, ref[r * rows : (r + 1) * rows], head_dim)
+
+
+def _o_gate_layouts() -> list:
+    """`WORLDS` x `HEAD_LAYOUTS`, plus the checkpoint's attention at TEP4 and TEP8."""
+    small = [(*w, *h) for w in WORLDS for h in HEAD_LAYOUTS]
+    heads, head_dim = (CHECKPOINT_TEXT[k] for k in ("num_attention_heads", "head_dim"))
+    full = [
+        pytest.param(world, 37, head_dim, heads // world, id=f"checkpoint-tp{world}")
+        for world in (4, 8)
+    ]
+    return small + full
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton FP8 kernels")
+@pytest.mark.parametrize(
+    "world_size, num_tokens, head_dim, heads_per_rank", _o_gate_layouts()
+)
+def test_fused_o_gate_matches_the_float_reference(
+    world_size: int, num_tokens: int, head_dim: int, heads_per_rank: int
+) -> None:
+    """The fused heads->tokens unpack, O-norm, sigmoid O-gate and per-token FP8
+    quantization (`fp8_a2a.dequant_norm_gate_quant`) lands within half an E4M3 step
+    of the float32 chain on the received payload, and its scale is the row's
+    absolute max over the FP8 max."""
+    from vllm.models.muse_spark.amd.ops import fp8_a2a
+
+    dev = "cuda"
+    cols = heads_per_rank * head_dim
+    rows = -(-num_tokens // world_size)
+    width = world_size * cols
+    num_heads = width // head_dim
+    eps = 1e-5
+    gen = torch.Generator(device=dev).manual_seed(0)
+    heads = [
+        torch.randn((num_tokens, cols), device=dev, generator=gen).to(torch.bfloat16)
+        * (1 + r)
+        for r in range(world_size)
+    ]
+    sends = [fp8_a2a.quant_pack(h, 1, rows * world_size, head_dim) for h in heads]
+    chunks = [s.view(world_size, -1, s.shape[-1]) for s in sends]
+    for r in range(world_size):
+        packed = torch.cat([c[r] for c in chunks]).view(world_size, rows, -1)
+        gate = (torch.randn((rows, width), device=dev, generator=gen) * 2).to(
+            torch.bfloat16
+        )
+        assert fp8_a2a.supports_dequant_norm_gate_quant(num_heads, head_dim)
+        q, s = fp8_a2a.dequant_norm_gate_quant(packed, rows, cols, head_dim, gate, eps)
+
+        x = fp8_a2a.dequant_unpack(packed, rows, cols, head_dim, torch.float32)
+        x = x.view(rows, num_heads, head_dim)
+        ref = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+        ref = (ref * torch.sigmoid(gate.float().view_as(ref))).view(rows, width)
+        fp8_max = torch.finfo(q.dtype).max
+        amax = ref.abs().amax(-1).clamp_min(1e-12)
+        torch.testing.assert_close(s.view(-1), amax / fp8_max, rtol=1e-5, atol=0)
+        _within_fp8_step(q.float() * s, ref, width)
 
 
 def _random_weights(model: torch.nn.Module) -> int:
@@ -373,15 +432,16 @@ def test_ulysses_prefill_matches_the_token_sharded_stream(
 
 
 def _count_ulysses_exchanges(model: torch.nn.Module) -> None:
-    """Count this worker's head-to-token all-to-all calls from here on."""
-    exchange = usp.a2a_heads_to_tokens
+    """Count this worker's head-to-token all-to-all calls with FP8 payloads (those
+    of every Ulysses mode) from here on."""
+    exchange = usp.a2a_heads_to_tokens_packed
     model.ulysses_exchanges = 0
 
     def counted(*args, **kwargs):
         model.ulysses_exchanges += 1
         return exchange(*args, **kwargs)
 
-    usp.a2a_heads_to_tokens = counted
+    usp.a2a_heads_to_tokens_packed = counted
 
 
 def _ulysses_exchanges(model: torch.nn.Module) -> int:

@@ -160,3 +160,101 @@ def dequant_unpack(
         num_warps=_NUM_WARPS,
     )
     return y
+
+
+@triton.jit
+def _dequant_norm_gate_quant_kernel(
+    q_ptr,
+    s_ptr,
+    g_ptr,
+    g_stride,
+    xq_ptr,
+    xs_ptr,
+    rows_per_group,
+    cols,
+    row_bytes,
+    total_heads,
+    eps,
+    HEAD: tl.constexpr,
+    BLOCK_HEADS: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    """One token row: dequantize its packed heads, RMS-normalize each head, gate it
+    with sigmoid(g) and quantize the row to FP8 with one scale."""
+    row = tl.program_id(0)
+    heads = tl.arange(0, BLOCK_HEADS)
+    hmask = heads < total_heads
+    dims = tl.arange(0, HEAD)
+    heads_per_group = cols // HEAD
+    group = heads // heads_per_group
+    local = heads % heads_per_group
+    base = (group.to(tl.int64) * rows_per_group + row) * row_bytes
+    x = tl.load(
+        q_ptr + base[:, None] + local[:, None] * HEAD + dims[None, :],
+        mask=hmask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    x = x * tl.load(s_ptr + (base + cols) // 4 + local, mask=hmask, other=0.0)[:, None]
+    rstd = tl.rsqrt(tl.sum(x * x, axis=1) / HEAD + eps)
+    offs = heads[:, None] * HEAD + dims[None, :]
+    g = tl.load(
+        g_ptr + row.to(tl.int64) * g_stride + offs, mask=hmask[:, None], other=0.0
+    ).to(tl.float32)
+    y = x * rstd[:, None] * tl.sigmoid(g)
+    scale = tl.maximum(tl.max(tl.max(tl.abs(y), axis=1), axis=0), 1e-12) / FP8_MAX
+    q = tl.clamp(y / scale, -FP8_MAX, FP8_MAX).to(xq_ptr.dtype.element_ty)
+    tl.store(
+        xq_ptr + row.to(tl.int64) * (total_heads * HEAD) + offs, q, mask=hmask[:, None]
+    )
+    tl.store(xs_ptr + row, scale)
+
+
+def supports_dequant_norm_gate_quant(total_heads: int, head_dim: int) -> bool:
+    """Whether one program can hold a token's `total_heads` heads."""
+    return (
+        head_dim & (head_dim - 1) == 0
+        and head_dim % 4 == 0
+        and triton.next_power_of_2(total_heads) * head_dim <= 16384
+    )
+
+
+def dequant_norm_gate_quant(
+    packed: torch.Tensor,
+    num_rows: int,
+    cols: int,
+    head_dim: int,
+    gate: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`dequant_unpack`, per-head RMSNorm (no weight) gated by sigmoid(`gate`) and
+    per-token FP8 quantization in one pass, with no intermediate rounding: the FP8
+    rows `[num_rows, groups * cols]` and their `[num_rows, 1]` float32 scales."""
+    groups, rows_per_group, nbytes = packed.shape
+    assert nbytes == row_bytes(cols, head_dim) and num_rows <= rows_per_group
+    width = groups * cols
+    total_heads = width // head_dim
+    assert supports_dequant_norm_gate_quant(total_heads, head_dim)
+    assert gate.shape == (num_rows, width) and gate.stride(-1) == 1
+    fp8 = current_platform.fp8_dtype()
+    xq = torch.empty((num_rows, width), dtype=fp8, device=packed.device)
+    xs = torch.empty((num_rows, 1), dtype=torch.float32, device=packed.device)
+    if num_rows == 0:
+        return xq, xs
+    _dequant_norm_gate_quant_kernel[(num_rows,)](
+        packed.view(fp8),
+        packed.view(torch.float32),
+        gate,
+        gate.stride(0),
+        xq,
+        xs,
+        rows_per_group,
+        cols,
+        nbytes,
+        total_heads,
+        eps,
+        HEAD=head_dim,
+        BLOCK_HEADS=triton.next_power_of_2(total_heads),
+        FP8_MAX=torch.finfo(fp8).max,
+        num_warps=8,
+    )
+    return xq, xs
