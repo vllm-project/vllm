@@ -179,6 +179,7 @@ enum DsmlEvent {
     ToolCallsStart,
     InvokeStart {
         name: String,
+        self_closing: bool,
     },
     /// A parameter opens. `is_string` tells whether its `string` attribute is
     /// `"true"`, or is `None` when the attribute is missing.
@@ -240,14 +241,18 @@ impl DeepSeekDsmlToolParser {
                 output.push_text_prefix(&self.buffer, consumed_len);
             }
             DsmlEvent::ToolCallsStart => self.mode = DsmlMode::ToolBlock,
-            DsmlEvent::InvokeStart { name } => {
+            DsmlEvent::InvokeStart { name, self_closing } => {
                 // The template renders JSON values with Python separators.
                 let call = OpenToolCall::new(name, self.emitted_invoke_count, JsonStyle::Spaced);
                 self.emitted_invoke_count += 1;
-                self.mode = DsmlMode::Invoke {
-                    call,
-                    body: InvokeBody::Parameters,
-                };
+                if self_closing {
+                    output.push_call(call.finish());
+                } else {
+                    self.mode = DsmlMode::Invoke {
+                        call,
+                        body: InvokeBody::Parameters,
+                    };
+                }
             }
             DsmlEvent::ParameterStart { name, is_string } => {
                 let (call, body) = self.mode.invoke_mut()?;
@@ -428,16 +433,18 @@ fn safe_text_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
 /// Parse a DSML invoke start tag.
 fn invoke_start_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
     let markers = input.markers();
-    let (name,) = seq!(
+    let (name, slash) = seq!(
         _: &markers.invoke_start,
         _: ws1,
         name_attr,
         _: ws0,
+        opt("/"),
         _: ">",
     )
     .parse_next(input)?;
     Ok(DsmlEvent::InvokeStart {
         name: name.to_string(),
+        self_closing: slash.is_some(),
     })
 }
 

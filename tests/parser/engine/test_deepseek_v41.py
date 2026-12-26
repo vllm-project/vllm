@@ -82,6 +82,21 @@ def test_registered_adapters_parse_parallel_calls_across_chunks(
     ]
 
 
+def test_self_closing_invoke():
+    text = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="stub" />\n</｜DSML｜ calls>'
+    tokenizer, tokens = tokenizer_for(text, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    _, _, calls = parser.parse(
+        text,
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    (call,) = calls
+    assert call.name == "stub"
+    assert json.loads(call.arguments) == {}
+
+
 @pytest.mark.parametrize("thinking", [False, True])
 def test_registered_adapters_parse_complete_output(thinking):
     text = ("Plan.</think>" if thinking else "") + CALLS
