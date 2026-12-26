@@ -83,6 +83,26 @@ def test_qwen3_vl_marker_embed_weights_mapper(module, cls_name, embed_key, layer
     ]
 
 
+def _load_qwen35_vision_bias(model):
+    bias = model.visual.patch_embed.proj.bias
+    expected = torch.ones_like(bias)
+    key = "model.language_model.visual.patch_embed.proj.bias"
+    loaded = model.load_weights([(key, expected)])
+    assert "visual.patch_embed.proj.bias" in loaded
+    assert torch.equal(bias, expected)
+
+
+def test_qwen35_nested_vision_weights(vllm_runner, enable_pickle):
+    """Some Qwen3.5 exports save the vision tower under the language model."""
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        enforce_eager=True,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+    ) as runner:
+        runner.apply_model(_load_qwen35_vision_bias)
+
+
 def test_cosmos3_new_checkpoint_weights_mapper():
     from vllm.model_executor.models.cosmos3 import Cosmos3ForConditionalGeneration
 
