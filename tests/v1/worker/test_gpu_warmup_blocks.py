@@ -250,6 +250,21 @@ def test_warmup_kernels_reserves_drafting_slots(monkeypatch):
     assert prefill_output.total_num_scheduled_tokens + num_reqs <= runner.max_num_tokens
 
 
+def test_warmup_kernels_restores_kv_connector_on_failure(monkeypatch):
+    runner = _make_runner([_attention_group()], num_lookahead_tokens=0, num_spec_steps=0)
+    disabled_states: list[bool] = []
+    runner.kv_connector = SimpleNamespace(set_disabled=disabled_states.append)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    def fail(scheduler_output) -> None:
+        raise RuntimeError("warmup failed")
+
+    with pytest.raises(RuntimeError, match="warmup failed"):
+        warmup.warmup_kernels(runner, fail, lambda grammar_output: None)
+
+    assert disabled_states == [True, False]
+
+
 class _StubExtensibleCache:
     def __init__(self, warmup_committable_blocks: int) -> None:
         self.warmup_committable_blocks = warmup_committable_blocks
