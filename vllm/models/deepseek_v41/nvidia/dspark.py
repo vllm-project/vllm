@@ -52,6 +52,9 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm.models.deepseek_v4.common.eplb_util import collect_moe_layers
+from vllm.models.deepseek_v4.common.shared_expert_loader import (
+    load_padded_shared_expert_weight,
+)
 from vllm.models.deepseek_v4.common.spec_decode import (
     context_wkv_quant_config,
     duplicate_context_wkv_weights,
@@ -61,7 +64,6 @@ from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 from .model import (
     DeepseekV4DecoderLayer,
     DeepseekV4MixtureOfExperts,
-    DeepseekV4Model,
     DeepseekV4MoE,
     DeepseekV41LLMForCausalLM,
     _linear_scale_param_name,
@@ -589,10 +591,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                     continue
             if ".shared_experts.w2" in name:
                 name = name.replace(".shared_experts.w2", ".shared_experts.down_proj")
-            if self.pad_shared_expert and ".shared_experts." in name:
-                loaded_weight = DeepseekV4Model._pad_shared_expert_weight(
-                    self.quant_config, name, loaded_weight
-                )
+            is_padded_shared = self.pad_shared_expert and ".shared_experts." in name
 
             if name.startswith("model.context_wkv_proj."):
                 param = params_dict[name]
@@ -635,7 +634,13 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                     continue
                 name = name.replace(weight_name, param_name)
                 param = params_dict[name]
-                param.weight_loader(param, loaded_weight, stacked_shard_id)
+                if not (
+                    is_padded_shared
+                    and load_padded_shared_expert_weight(
+                        self.quant_config, name, param, loaded_weight, stacked_shard_id
+                    )
+                ):
+                    param.weight_loader(param, loaded_weight, stacked_shard_id)
                 loaded_params.add(name)
                 break
             else:
@@ -644,8 +649,16 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                         ".ffn.gate.bias", ".ffn.gate.e_score_correction_bias"
                     )
                 param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
+                if not (
+                    is_padded_shared
+                    and load_padded_shared_expert_weight(
+                        self.quant_config, name, param, loaded_weight
+                    )
+                ):
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, loaded_weight)
                 loaded_params.add(name)
 
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
