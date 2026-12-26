@@ -1334,7 +1334,7 @@ def test_verify_rejects_unproposed_drafts():
     sampling_states.apply_staged_writes()
     rejection_sampler = object.__new__(RejectionSampler)
     rejection_sampler.sampler = SimpleNamespace(
-        apply_sampling_params=lambda logits, *args: logits,
+        apply_sampling_params=lambda logits, *args, **kwargs: logits,
         sampling_states=sampling_states,
         use_fp64_gumbel=False,
         trace_replay_state=None,
@@ -1422,7 +1422,9 @@ def test_greedy_drafts_are_verified_against_the_watermarked_sample(monkeypatch):
     sampler.use_fp64_gumbel = False
     sampler.trace_replay_state = None
     sampler.may_mask_logits = np.zeros(num_reqs, dtype=bool)
-    monkeypatch.setattr(sampler, "apply_sampling_params", lambda logits, *args: logits)
+    monkeypatch.setattr(
+        sampler, "apply_sampling_params", lambda logits, *args, **kwargs: logits
+    )
     sampler.watermarking = SimpleNamespace(
         np=np.ones(num_reqs, dtype=bool),
         gpu=torch.ones(num_reqs, dtype=torch.bool, device=device),
