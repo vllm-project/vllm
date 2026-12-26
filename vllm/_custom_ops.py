@@ -2379,6 +2379,7 @@ def ihc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
         and hidden_size % 64 == 0
         and hidden_size <= 8192
         and hasattr(torch.ops._C, "ihc_boundary")
+        and current_platform.has_device_capability(90)
     )
 
 
