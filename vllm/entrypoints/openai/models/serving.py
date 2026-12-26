@@ -191,6 +191,7 @@ class OpenAIServingModels:
                 lora_path=lora_path,
                 load_inplace=request.load_inplace,
                 is_3d_lora_weight=request.is_3d_lora_weight,
+                lora_version=request.lora_version,
             )
             if base_model_name is not None and self.is_base_model(base_model_name):
                 lora_request.base_model_name = base_model_name
@@ -218,12 +219,16 @@ class OpenAIServingModels:
                 )
 
             previous = self.lora_requests.get(lora_name)
-            if previous is not None and previous.lora_path == lora_path:
+            if (
+                previous is not None
+                and previous.lora_path == lora_path
+                and previous.lora_version == request.lora_version
+            ):
                 logger.warning(
                     "Reloaded LoRA adapter '%s' in place from the same path '%s'. "
                     "Prefix-cache blocks computed with its previous weights are "
-                    "not invalidated; load changed weights from a new path to "
-                    "avoid reusing them.",
+                    "not invalidated; load changed weights with a new "
+                    "lora_version or from a new path to avoid reusing them.",
                     lora_name,
                     lora_path,
                 )
