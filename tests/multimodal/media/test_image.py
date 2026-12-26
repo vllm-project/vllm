@@ -10,7 +10,7 @@ import numpy as np
 import pybase64 as base64
 import pytest
 import torch
-from PIL import Image, TiffImagePlugin, features
+from PIL import Image, PngImagePlugin, TiffImagePlugin, features
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
@@ -18,6 +18,7 @@ from vllm.multimodal import image as image_utils
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.image import ALLOWED_IMAGE_FORMATS, open_image
 from vllm.multimodal.media import ImageMediaIO, MediaConnector, MediaDecodedBudget
+from vllm.multimodal.media.image import decode_image, is_undecoded_image
 from vllm.multimodal.media.video import VideoMediaIO
 from vllm.utils.import_utils import has_torchcodec_image_decoding
 from vllm.utils.mem_constants import MiB_bytes
@@ -791,3 +792,114 @@ def test_torchcodec_backend_jpeg_frame_list_video():
     actual = load(ImageMediaIO(image_backend="torchcodec"))
     assert actual.shape == (2, 32, 48, 3)
     np.testing.assert_array_equal(actual, expected)
+
+
+def _insert_png_chunk(png: bytes, position: int, kind: bytes, data: bytes) -> bytes:
+    crc = struct.pack(">I", zlib.crc32(kind + data))
+    chunk = struct.pack(">I", len(data)) + kind + data + crc
+    return png[:position] + chunk + png[position:]
+
+
+def _png_with_trailing_exif() -> bytes:
+    exif = Image.Exif()
+    exif[Image.ExifTags.Base.Orientation] = 6
+    png = _encode(_noisy_rgb_image(), "PNG")
+    png = _insert_png_chunk(png, len(png) - 12, b"eXIf", exif.tobytes()[6:])
+    # The payload of this chunk looks like an empty IDAT chunk.
+    return _insert_png_chunk(png, len(png) - 12, b"prIv", b"\0\0\0\0IDAT")
+
+
+def _png_with_raw_exif_profile() -> bytes:
+    exif = Image.Exif()
+    exif[Image.ExifTags.Base.Orientation] = 6
+    data = exif.tobytes()
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Raw profile type exif", f"\nexif\n{len(data):8}\n{data.hex()}\n")
+    return _encode(_noisy_rgb_image(), "PNG", pnginfo=info)
+
+
+_ROTATED_XMP = b'<x:xmpmeta tiff:Orientation="6"></x:xmpmeta>'
+
+
+def _with_exif(fmt: str, tag: int, value: object) -> bytes:
+    exif = Image.Exif()
+    exif[tag] = value
+    return _encode(_noisy_rgb_image(), fmt, exif=exif)
+
+
+@pytest.mark.parametrize("image_mode", ["RGB", None])
+@pytest.mark.parametrize(
+    ("data", "deferred"),
+    [
+        (_encode(_noisy_rgb_image(), "JPEG"), True),
+        (_encode(_noisy_rgb_image(), "PNG"), True),
+        (_with_exif("JPEG", Image.ExifTags.Base.Orientation, 6), False),
+        (_with_exif("PNG", Image.ExifTags.Base.Orientation, 6), False),
+        (_encode(_noisy_rgb_image(), "JPEG", xmp=_ROTATED_XMP), False),
+        (_png_with_raw_exif_profile(), False),
+        (_png_with_trailing_exif(), False),
+        (_encode(_noisy_rgb_image(), "WEBP"), False),
+    ],
+    ids=[
+        "jpeg",
+        "png",
+        "jpeg-rotated",
+        "png-rotated",
+        "jpeg-rotated-xmp",
+        "png-raw-exif-profile",
+        "png-trailing-exif",
+        "webp",
+    ],
+)
+def test_deferred_decode_matches_eager(data, deferred, image_mode):
+    """Deferring keeps the cache key and pixels, and hashing does not decode."""
+    eager = ImageMediaIO(image_mode=image_mode).load_bytes(data)
+    image = ImageMediaIO(image_mode=image_mode, defer_decode=True).load_bytes(data)
+
+    def hash_image(item):
+        return MultiModalHasher.hash_kwargs("blake3", image=item)
+
+    assert hash_image(image) == hash_image(eager)
+    assert is_undecoded_image(image) is deferred
+
+    decode_image(image.media)
+    assert not is_undecoded_image(image)
+    assert hash_image(image) == hash_image(eager)
+    assert image.media.mode == eager.media.mode
+    np.testing.assert_array_equal(np.asarray(image.media), np.asarray(eager.media))
+
+
+@pytest.mark.parametrize(
+    ("mode", "save_kwargs"), [("L", {}), ("RGB", {"transparency": (0, 0, 0)})]
+)
+def test_deferred_decode_skips_images_that_need_conversion(mode, save_kwargs):
+    image = _noisy_rgb_image().convert(mode)
+    data = _encode(image, "PNG", **save_kwargs)
+    assert not is_undecoded_image(ImageMediaIO(defer_decode=True).load_bytes(data))
+
+
+def _flip_middle_bit(data: bytes) -> bytes:
+    middle = len(data) // 2
+    return data[:middle] + bytes([data[middle] ^ 1]) + data[middle + 1 :]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        _flip_middle_bit(_encode(_noisy_rgb_image(), "PNG")),
+        _encode(_noisy_rgb_image(), "JPEG")[:-400],
+        _encode(_noisy_rgb_image(), "JPEG").partition(b"\xff\xda")[0],
+    ],
+    ids=["png-bit-flip", "jpeg-truncated", "jpeg-header-only"],
+)
+def test_deferred_decode_of_damaged_image_matches_eager(data):
+    def load(defer_decode: bool):
+        try:
+            image = ImageMediaIO(defer_decode=defer_decode).load_bytes(data)
+            if is_undecoded_image(image):
+                decode_image(image.media)
+        except ValueError as e:
+            return str(e)
+        return np.asarray(image.media).tolist()
+
+    assert load(defer_decode=True) == load(defer_decode=False)

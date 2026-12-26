@@ -22,6 +22,7 @@ from vllm.inputs import (
     EncoderDecoderInput,
     EngineInput,
     MultiModalDataDict,
+    MultiModalHashes,
     MultiModalInput,
     MultiModalUUIDDict,
     SingletonInput,
@@ -40,7 +41,8 @@ from vllm.multimodal.cache import (
     processor_only_cache_from_config,
 )
 from vllm.multimodal.gpu_ipc_memory import maybe_init_mm_gpu_ipc_pool
-from vllm.multimodal.media.connector import merge_media_io_kwargs
+from vllm.multimodal.media.connector import global_thread_pool, merge_media_io_kwargs
+from vllm.multimodal.media.image import decode_image, is_undecoded_image
 from vllm.multimodal.parse import (
     MultiModalDataItems,
     MultiModalUUIDItems,
@@ -1151,6 +1153,7 @@ class BaseRenderer(ABC, Generic[_T]):
         media_io_kwargs: Mapping[str, Mapping[str, object]] | None = None,
         *,
         skip_mm_cache: bool = False,
+        mm_hashes: MultiModalHashes | None = None,
     ) -> "MultiModalInput":
         self._drain_mm_cache_invalidations()
         mm_processor = self.get_mm_processor()
@@ -1175,6 +1178,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 if skip_mm_cache
                 else self._mm_processor_cache
             ),
+            mm_hashes_override=mm_hashes,
         )
         mm_timing_ctx = self._mm_timing_registry.get(mm_req_id)
 
@@ -1187,6 +1191,52 @@ class BaseRenderer(ABC, Generic[_T]):
         self.update_mm_cache_stats()
 
         return mm_inputs
+
+    def _get_mm_hashes(self, prompt: TokensPrompt) -> MultiModalHashes:
+        mm_processor = self.get_mm_processor()
+        inputs = MMProcessorInputs(
+            prompt["prompt_token_ids"],
+            mm_processor.info.parse_mm_data(prompt["multi_modal_data"]),
+            parse_mm_uuids(prompt.get("multi_modal_uuids")),
+            hf_processor_mm_kwargs=prompt.get("mm_processor_kwargs") or {},
+            media_io_kwargs=prompt.get("media_io_kwargs") or {},
+        )
+        return mm_processor._get_mm_hashes(inputs)
+
+    async def _decode_uncached_images(
+        self, prompt: TokensPrompt, *, skip_mm_cache: bool
+    ) -> MultiModalHashes | None:
+        """Decode images in parallel before `_mm_executor`, except for cache hits.
+
+        Returns the hashes of the request if the processor can reuse them.
+        """
+        mm_data = prompt.get("multi_modal_data") or {}
+        images = mm_data.get("image")
+        if not isinstance(images, list) or not any(map(is_undecoded_image, images)):
+            return None
+
+        loop = asyncio.get_running_loop()
+        mm_hashes = None
+        cache = (
+            self._mm_processor_only_cache if skip_mm_cache else self._mm_processor_cache
+        )
+        # Data of another modality may make the processor skip the cache.
+        if cache is not None and len(mm_data) == 1:
+            mm_hashes = await loop.run_in_executor(
+                global_thread_pool, self._get_mm_hashes, prompt
+            )
+            is_cached = cache.is_cached(mm_hashes["image"])
+            images = [image for image, hit in zip(images, is_cached) if not hit]
+
+        await asyncio.gather(
+            *(
+                loop.run_in_executor(global_thread_pool, decode_image, image.media)
+                for image in images
+                if is_undecoded_image(image)
+            )
+        )
+        # Some processors drop kwargs before hashing, which would change the keys.
+        return None if prompt.get("mm_processor_kwargs") else mm_hashes
 
     @staticmethod
     def _attach_prompt_metadata(
@@ -1276,6 +1326,9 @@ class BaseRenderer(ABC, Generic[_T]):
 
         engine_input: TokensInput | MultiModalInput
         if multi_modal_data := prompt.get("multi_modal_data"):
+            mm_hashes = await self._decode_uncached_images(
+                prompt, skip_mm_cache=skip_mm_cache
+            )
             engine_input = await self._process_multimodal_async(
                 prompt_token_ids,
                 multi_modal_data,
@@ -1283,6 +1336,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 mm_uuids=prompt.get("multi_modal_uuids"),
                 media_io_kwargs=prompt.get("media_io_kwargs"),
                 skip_mm_cache=skip_mm_cache,
+                mm_hashes=mm_hashes,
             )
         else:
             engine_input = tokens_input(prompt_token_ids)
