@@ -861,6 +861,67 @@ def test_nixl_connector_aliases(nixl_kv_transfer_config, connector_name):
     )
 
 
+@pytest.mark.parametrize(
+    "config",
+    [
+        KVTransferConfig(kv_connector="NixlPushConnector", kv_role="kv_both"),
+        KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"transfer_mode": "push"},
+        ),
+        KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "NixlConnector",
+                        "kv_role": "kv_both",
+                        "kv_connector_extra_config": {"transfer_mode": "push"},
+                    },
+                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+                ]
+            },
+        ),
+        KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "NixlPushConnector", "kv_role": "kv_both"},
+                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+                ]
+            },
+        ),
+    ],
+)
+def test_nixl_push_connector_aliases(config):
+    assert config.has_connector("NixlPushConnector") is True
+    assert config.has_connector("NixlPullConnector") is False
+    assert config.has_connector("NixlConnector") is False
+
+
+def test_nixl_connector_explicit_pull_and_invalid_transfer_mode():
+    pull_cfg = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"transfer_mode": "pull"},
+    )
+    assert pull_cfg.has_connector("NixlPullConnector") is True
+    assert pull_cfg.has_connector("NixlConnector") is True
+    assert pull_cfg.has_connector("NixlPushConnector") is False
+
+    invalid_cfg = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"transfer_mode": "invalid"},
+    )
+    assert invalid_cfg.has_connector("NixlPullConnector") is False
+    assert invalid_cfg.has_connector("NixlPushConnector") is False
+    assert invalid_cfg.has_connector("NixlConnector") is False
+
+
 def test_connector_names():
     assert KVTransferConfig().connector_names() == []
     assert KVTransferConfig(
