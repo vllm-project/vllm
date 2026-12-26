@@ -96,7 +96,7 @@ class OffloadingConnectorWorker:
         self._block_error_recovery = _supports_block_error_recovery(kv_cache_config)
         self._failed_recving: set[ReqId] = set()
         # Loads rejected at submit time, reported on the next get_finished().
-        self._rejected_loads: set[ReqId] = set()
+        self._rejected_loads: dict[ReqId, _LoadJob] = {}
         self._unsubmitted_store_jobs: list[_StoreJob] = []
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
@@ -266,8 +266,9 @@ class OffloadingConnectorWorker:
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
         device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
-        if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
-            with self._load_submit_lock:
+        with self._load_submit_lock:
+            submitted = self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec)
+            if not submitted:
                 self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
     def submit_deferred_stores(self) -> None:
@@ -332,23 +333,27 @@ class OffloadingConnectorWorker:
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             load = _LoadJob(None if entry.sync else entry.req_id, entry.dst_spec)
-            self._load_jobs[job_id] = load
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
-            if entry.sync:
-                sync_job_ids.add(job_id)
-                success = self.worker.submit_load(
-                    job_id, entry.src_spec, device_ptrs, expedited=True
-                )
-            else:
-                success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
-            if success:
-                continue
             with self._load_submit_lock:
+                self._load_jobs[job_id] = load
+                if entry.sync:
+                    sync_job_ids.add(job_id)
+                    success = self.worker.submit_load(
+                        job_id, entry.src_spec, device_ptrs, expedited=True
+                    )
+                else:
+                    success = self.worker.submit_load(
+                        job_id, entry.src_spec, device_ptrs
+                    )
+                if success:
+                    continue
                 self._load_jobs.pop(job_id, None)
                 self._connector_worker_meta.mark_completed(job_id, success=False)
-                self._rejected_loads.add(self._finish_failed_load(job_id, load))
+                req_id = self._finish_failed_load(job_id, load)
+                self._rejected_loads[req_id] = load
         if sync_job_ids:
-            self.worker.wait(sync_job_ids)
+            with self._load_submit_lock:
+                self.worker.wait(sync_job_ids)
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():
@@ -379,12 +384,19 @@ class OffloadingConnectorWorker:
         assert self.worker is not None
         self._reap_load_submit()
         with self._load_submit_lock:
-            finished_recving: set[str] = set(self._rejected_loads)
+            finished_recving: set[str] = set()
+            for req_id, load in self._rejected_loads.items():
+                # take_failed_recving() may already have drained this rejection.
+                if self._block_error_recovery:
+                    self._load_error_block_ids.update(
+                        int(b) for b in load.dst_spec.block_ids
+                    )
+                else:
+                    self._failed_recving.add(req_id)
+                finished_recving.add(req_id)
             self._rejected_loads.clear()
-            submit_running = self._load_submit_thread is not None
-        if submit_running:
-            return set(), finished_recving
-        for transfer_result in self.worker.get_finished():
+            transfer_results = self.worker.get_finished()
+        for transfer_result in transfer_results:
             job_id = transfer_result.job_id
             with self._load_submit_lock:
                 is_load = job_id in self._load_jobs
@@ -438,7 +450,8 @@ class OffloadingConnectorWorker:
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Drain the destination blocks that failed to load."""
-        block_ids, self._load_error_block_ids = self._load_error_block_ids, set()
+        with self._load_submit_lock:
+            block_ids, self._load_error_block_ids = self._load_error_block_ids, set()
         return block_ids
 
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
