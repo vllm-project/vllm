@@ -208,4 +208,5 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
         # Request-local boundary state cannot be restored from a prefix hit.
         cache.enable_prefix_caching = False
         vllm_config.scheduler_config.async_scheduling = False
-        vllm_config.model_config.enforce_eager = True
+        # Only the drafter reads request-local state outside the target graph.
+        spec.enforce_eager = True

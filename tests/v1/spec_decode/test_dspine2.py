@@ -272,6 +272,41 @@ def test_dspine_lm_head_must_allow_direct_weight_reads():
         check_dspine_lm_head(SimpleNamespace(quant_method=object()))
 
 
+@pytest.mark.parametrize("target_eager", [False, True])
+def test_dspine2_preserves_target_execution_mode(target_eager):
+    from vllm.config.compilation import CUDAGraphMode
+
+    spec = SimpleNamespace(
+        draft_tensor_parallel_size=2,
+        enable_adaptive_verification=False,
+        draft_early_exit=False,
+        uses_dynamic_speculative_decoding=lambda: False,
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            tensor_parallel_size=2,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        kv_transfer_config=None,
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
+        scheduler_config=SimpleNamespace(),
+        model_config=SimpleNamespace(enforce_eager=target_eager),
+        lora_config=None,
+    )
+    DSpine2SpeculatorConfig(spec).verify_and_update_config(config)
+    assert config.model_config.enforce_eager is target_eager
+    assert spec.enforce_eager
+    mode = CUDAGraphMode.NONE if target_eager else CUDAGraphMode.FULL_DECODE_ONLY
+    worker = object.__new__(DSpine2Speculator)
+    worker.init_cudagraph_manager(mode)
+    worker.capture()
+
+
 @pytest.mark.parametrize(
     "pp, dp, reason",
     [
