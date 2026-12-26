@@ -188,10 +188,12 @@ def test_prefill_context_kv_only_config():
         prefill_context_kv_only=True,
         enable_adaptive_verification=True,
         num_speculative_tokens_per_batch_size=[(1, 16, 1)],
+        num_speculative_tokens_per_prefill_tokens=[(0, 511, 1)],
     )
     # Nothing is drafted, so the options for verifying drafts are turned off.
     assert not config.enable_adaptive_verification
     assert config.num_speculative_tokens_per_batch_size is None
+    assert config.num_speculative_tokens_per_prefill_tokens is None
     assert config.num_speculative_tokens == NUM_SPECULATIVE_TOKENS
 
     # Only an instance that sends KV has a decode instance to read it.

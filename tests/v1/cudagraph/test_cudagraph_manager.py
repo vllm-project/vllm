@@ -690,7 +690,9 @@ def _create_decode_vllm_config(
     capture_sizes: list[int],
     num_speculative_tokens: int = 0,
     dynamic_spec_schedule: list[tuple[int, int, int]] | None = None,
+    dynamic_prefill_schedule: list[tuple[int, int, int]] | None = None,
     max_num_seqs: int = 8,
+    max_num_batched_tokens: int | None = None,
     use_kda_recoverssm: bool = False,
     decode_sizes: list[int] | None = None,
     max_decode_tokens: int | None = None,
@@ -714,19 +716,23 @@ def _create_decode_vllm_config(
     vllm_config = MagicMock(spec=VllmConfig)
     vllm_config.compilation_config = compilation_config
     vllm_config.model_config.max_model_len = max_model_len
-    vllm_config.scheduler_config = SchedulerConfig.default_factory(
-        max_num_seqs=max_num_seqs
-    )
+    scheduler_kwargs: dict[str, object] = {"max_num_seqs": max_num_seqs}
+    if max_num_batched_tokens is not None:
+        scheduler_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
+    vllm_config.scheduler_config = SchedulerConfig.default_factory(**scheduler_kwargs)
     vllm_config.parallel_config = ParallelConfig()
     vllm_config.cache_config = SimpleNamespace(use_kda_recoverssm=use_kda_recoverssm)
     vllm_config.num_speculative_tokens = num_speculative_tokens
     vllm_config.num_spec_tokens_for_verification = num_speculative_tokens
-    if dynamic_spec_schedule is None:
+    if dynamic_spec_schedule is None and dynamic_prefill_schedule is None:
         vllm_config.speculative_config = None
     else:
         speculative_config = MagicMock()
         speculative_config.uses_dynamic_speculative_decoding.return_value = True
         speculative_config.num_speculative_tokens_per_batch_size = dynamic_spec_schedule
+        speculative_config.num_speculative_tokens_per_prefill_tokens = (
+            dynamic_prefill_schedule
+        )
         speculative_config.enable_adaptive_verification = False
         vllm_config.speculative_config = speculative_config
     _split_capture_sizes(vllm_config, legacy_sizes=decode_sizes is None)
@@ -1472,6 +1478,153 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
             assert replayed_widths[-1] == captured_k
         else:
             assert desc.cg_mode == CUDAGraphMode.NONE
+
+
+def test_speculator_cudagraph_specialize_with_prefill_schedule(monkeypatch):
+    """SpeculatorCudaGraphManager captures all reachable K > 1 from prefill
+    DSD schedules, both standalone and combined with batch-size DSD."""
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform, "get_global_graph_pool", lambda: object()
+    )
+    monkeypatch.setattr(gpu_cudagraph_utils, "get_offloader", MagicMock)
+    monkeypatch.setattr(
+        spec_cudagraph_utils, "prepare_inputs_to_capture", lambda *a, **kw: ({}, {})
+    )
+    forward = MagicMock()
+
+    def capture(manager, create_forward_fn, progress_bar_desc):
+        for desc in manager._capture_descs[CUDAGraphMode.FULL]:
+            create_forward_fn(desc)(CUDAGraphMode.FULL)
+            manager.graphs[desc] = MagicMock()
+        manager._graphs_captured = True
+
+    monkeypatch.setattr(gpu_cudagraph_utils.CudaGraphManager, "capture", capture)
+
+    # Prefill schedule alone: K in {4, 2, 0} -> captures K=4 and K=2 for all
+    # decode sizes (K=0 does not run multi-step draft decode).
+    manager = spec_cudagraph_utils.SpeculatorCudaGraphManager(
+        _create_decode_vllm_config(
+            capture_sizes=[8],
+            num_speculative_tokens=4,
+            dynamic_prefill_schedule=[(0, 511, 4), (512, 2047, 2), (2048, 8192, 0)],
+            decode_sizes=[1, 4],
+        ),
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens={1: 4},
+    )
+    manager.capture(
+        forward,
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        [],
+        MagicMock(),
+        specialize_spec_tokens=True,
+    )
+    captured = [
+        (c.args[0], c.kwargs["num_speculative_steps"]) for c in forward.call_args_list
+    ]
+    assert captured == [(4, 4), (4, 2), (1, 4), (1, 2)]
+
+    # Combined batch + prefill: batch 1..2 -> K=4, batch 3..4 -> K=2;
+    # prefill caps {4, 3, 0} -> min gives {4, 3} for size 1 and {4, 3, 2} for
+    # size 4 (batches 2..4 pad to 4).
+    forward.reset_mock()
+    manager_both = spec_cudagraph_utils.SpeculatorCudaGraphManager(
+        _create_decode_vllm_config(
+            capture_sizes=[8],
+            num_speculative_tokens=4,
+            dynamic_spec_schedule=[(1, 2, 4), (3, 4, 2)],
+            dynamic_prefill_schedule=[(0, 511, 4), (512, 2047, 3), (2048, 8192, 0)],
+            decode_sizes=[1, 4],
+        ),
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens={1: 4},
+    )
+    manager_both.capture(
+        forward,
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        [],
+        MagicMock(),
+        specialize_spec_tokens=True,
+    )
+    captured_both = [
+        (c.args[0], c.kwargs["num_speculative_steps"]) for c in forward.call_args_list
+    ]
+    assert captured_both == [(4, 4), (4, 3), (4, 2), (1, 4), (1, 3)]
+
+    # Unreachable prefill tiers starting above max_num_batched_tokens are
+    # skipped in both target query_lens and speculator capture plans.
+    forward.reset_mock()
+    budget_cfg = _create_decode_vllm_config(
+        capture_sizes=[8],
+        num_speculative_tokens=3,
+        dynamic_prefill_schedule=[(0, 2047, 3), (2048, 8192, 2)],
+        max_num_seqs=4,
+        max_num_batched_tokens=1024,
+        decode_sizes=[1, 4],
+    )
+    assert budget_cfg.get_decode_cudagraph_query_lens(4) == {4: 4}
+    manager_budget = spec_cudagraph_utils.SpeculatorCudaGraphManager(
+        budget_cfg,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens={1: 4},
+    )
+    manager_budget.capture(
+        forward,
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        [],
+        MagicMock(),
+        specialize_spec_tokens=True,
+    )
+    captured_budget = [
+        (c.args[0], c.kwargs["num_speculative_steps"]) for c in forward.call_args_list
+    ]
+    assert captured_budget == [(4, 3), (1, 3)]
+
+    # When max_num_batched_tokens reaches the second tier's start (2048),
+    # K=2 becomes reachable in both target and speculator graph plans.
+    forward.reset_mock()
+    boundary_cfg = _create_decode_vllm_config(
+        capture_sizes=[8],
+        num_speculative_tokens=3,
+        dynamic_prefill_schedule=[(0, 2047, 3), (2048, 8192, 2)],
+        max_num_seqs=4,
+        max_num_batched_tokens=2048,
+        decode_sizes=[1, 4],
+    )
+    assert boundary_cfg.get_decode_cudagraph_query_lens(4) == {4: 4, 3: 4}
+    manager_boundary = spec_cudagraph_utils.SpeculatorCudaGraphManager(
+        boundary_cfg,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens={1: 4},
+    )
+    manager_boundary.capture(
+        forward,
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        [],
+        MagicMock(),
+        specialize_spec_tokens=True,
+    )
+    captured_boundary = [
+        (c.args[0], c.kwargs["num_speculative_steps"]) for c in forward.call_args_list
+    ]
+    assert captured_boundary == [(4, 3), (4, 2), (1, 3), (1, 2)]
 
 
 @pytest.mark.parametrize(
