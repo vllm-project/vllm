@@ -6,6 +6,7 @@ import contextlib
 from collections.abc import Generator, Sequence
 from typing import Any
 
+import regex as re
 import zmq
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import TransferId
@@ -78,6 +79,11 @@ def _is_ssm_spec(spec_type: type[KVCacheSpec]) -> bool:
     return issubclass(spec_type, MambaSpec)
 
 
+# Trailing 8-hex randomization suffix appended by
+# ``input_processor.assign_request_id`` as ``-{random_uuid():.8}``.
+_RANDOM_SUFFIX_RE = re.compile(r"-[0-9a-f]{8}$", re.IGNORECASE)
+
+
 def kv_lease_extension(kv_lease_duration: int) -> int:
     """Seconds a heartbeat extends a KV lease by (P's renewal and D's model)."""
     return kv_lease_duration * 2 // 3
@@ -89,3 +95,8 @@ def get_transfer_id(kv_transfer_params: dict[str, Any]) -> TransferId | None:
     if isinstance(transfer_id, str) and transfer_id:
         return transfer_id
     return None
+
+
+def get_base_request_id(request_id: str) -> str:
+    """Strip the per-request `-<8 hex>` randomization suffix, if present."""
+    return _RANDOM_SUFFIX_RE.sub("", request_id)

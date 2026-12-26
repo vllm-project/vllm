@@ -6,7 +6,7 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -1002,52 +1002,64 @@ class TransferTopology:
         """Whether the local engine's KV cache is replicated."""
         return self.is_mla or self.tp_size > self.total_num_kv_heads
 
+    def dcp_source_ranks(
+        self,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+        local_dcp_rank: int | None = None,
+    ) -> list[int]:
+        """Remote ranks whose DCP slice overlaps mine (MLA, `remote_dcp_size > 1`).
+
+        Shared by `handshake_target_ranks` (who to query metadata from) and
+        `compute_tp_mapping` (who to actually read from) — for MLA the two
+        questions have the identical answer, since DCP sharding is the only
+        thing keeping a remote rank from being interchangeable with any other.
+        `local_dcp_rank` overrides this rank's DCP rank (to evaluate the
+        mapping of another local rank).
+        """
+        local_dcp_size = self.dcp_size
+        if local_dcp_rank is None:
+            local_dcp_rank = self.dcp_rank
+        if local_dcp_size <= remote_dcp_size:
+            # Keep every remote rank whose slice sits inside mine. When
+            # local_dcp_size == 1 (replicated locally), local_dcp_rank == 0 reduces to
+            # every remote rank, since no single one holds the whole sequence.
+            return [
+                r for r in range(remote_tp_size) if r % local_dcp_size == local_dcp_rank
+            ]
+        # Local finer-grained: exactly one remote rank covers my whole slice
+        return [local_dcp_rank % remote_dcp_size]
+
     def handshake_target_ranks(
         self, remote_tp_size: int, remote_dcp_size: int = 1
     ) -> list[int]:
-        """The remote TP ranks this rank handshakes with: those holding some
-        of what it holds. Pure math on the TP and DCP sizes of the two
-        sides; the remote engine need not be registered yet.
+        """Pre-registration: compute which remote TP ranks to handshake with.
 
-        DCP: a DCP rank holds every `dcp_size`-th block of a request from
-        its `dcp_rank`-th, so two ranks hold blocks in common when their
-        DCP ranks agree modulo `shared`, the greatest common divisor of the
-        DCP sizes.
+        Pure math based on local/remote TP (and DCP, when the remote shards
+        its KV cache) sizes — does not require the remote engine to be
+        registered yet.
 
-        TP: the ranks of a DCP group hold the same shards of a layer, so
-        along what TP shards the remote counts as its DCP groups (as its
-        ranks, without DCP). Our ranks holding blocks in common with a
-        remote rank are every `shared`-th of ours, and each talks to the
-        groups at its place among those, so that every remote rank hears
-        from one. With two such ranks and four remote groups:
-
-            every `shared`-th of ours  | 0                 | 1                 |
-            remote DCP groups          | group 0 | group 1 | group 2 | group 3 |
+        DCP support is scoped to `dcp_size in (1, tp_size)` on each side
+        and DCP sizes that divide one another: neither side ever has a
+        partially-duplicated, partially-sharded KV cache. When the
+        remote is not sharded (`remote_dcp_size == 1`) this reduces
+        exactly to the DTP>=PTP case, since a sharded local side
+        already has `tp_size == dcp_size`.
         """
-        if remote_tp_size % remote_dcp_size:
-            raise NotImplementedError(
-                f"A remote of tensor parallel size {remote_tp_size} cannot have "
-                f"DCP size {remote_dcp_size}."
-            )
-        num_dcp_groups = remote_tp_size // remote_dcp_size
-        shared = math.gcd(self.dcp_size, remote_dcp_size)
-        place, num_places = self.tp_rank // shared, self.tp_size // shared
-        assert num_places % num_dcp_groups == 0 or num_dcp_groups % num_places == 0, (
-            f"Local tensor parallel size {self.tp_size} and remote tensor "
-            f"parallel size {remote_tp_size} are not divisible by one another."
-        )
-        dcp_groups = range(
-            place * num_dcp_groups // num_places,
-            cdiv((place + 1) * num_dcp_groups, num_places),
-        )
-        return [
-            rank
-            for dcp_group in dcp_groups
-            for rank in range(
-                dcp_group * remote_dcp_size, (dcp_group + 1) * remote_dcp_size
-            )
-            if self.shares_blocks(rank, remote_dcp_size)
-        ]
+        if remote_dcp_size > 1:
+            ranks = self.dcp_source_ranks(remote_tp_size, remote_dcp_size)
+            if self.is_mamba:
+                # Mamba/SSM state is head-sharded over TP whatever the DCP
+                # sharding of the attention KV, so with different DCP sizes its
+                # source rank(s) can differ from the attention ones.
+                ranks = sorted(set(ranks) | set(self.ssm_source_ranks(remote_tp_size)))
+            return ranks
+
+        tp_ratio = self.tp_ratio(remote_tp_size)
+        if tp_ratio > 0:
+            return [self.tp_rank // tp_ratio]
+        abs_ratio = -tp_ratio
+        return [self.tp_rank * abs_ratio + i for i in range(abs_ratio)]
 
     def shares_blocks(self, remote_rank: int, remote_dcp_size: int) -> bool:
         """Whether a remote rank holds blocks of a request that this rank
@@ -1055,20 +1067,41 @@ class TransferTopology:
         shared = math.gcd(self.dcp_size, remote_dcp_size)
         return (remote_rank % remote_dcp_size - self.dcp_rank) % shared == 0
 
+    def ssm_source_ranks(
+        self, remote_tp_size: int, tp_rank: int | None = None
+    ) -> list[int]:
+        """Remote TP ranks holding this rank's Mamba/SSM heads.
+
+        SSM state (temporal and conv) is always sharded by heads over TP and is
+        never DCP-sharded: D_TP >= P_TP reads one remote rank, D_TP < P_TP reads
+        `P_TP // D_TP` consecutive ones. `tp_rank` overrides this rank (to
+        evaluate the mapping of another local rank).
+        """
+        if tp_rank is None:
+            tp_rank = self.tp_rank
+        if self.tp_size < remote_tp_size:
+            abs_tp = remote_tp_size // self.tp_size
+            return list(range(tp_rank * abs_tp, (tp_rank + 1) * abs_tp))
+        return [tp_rank * remote_tp_size // self.tp_size]
+
     def dcp_consumer_count(self, remote_tp_size: int, remote_dcp_size: int) -> int:
         """How many local ranks (in aggregate) read from a given remote rank.
 
         Used by the producer side to know how many reader notifications to
-        wait for before freeing a request's blocks.
+        wait for before freeing a request's blocks. Reuses `tp_ratio`
+        whenever the remote isn't sharded — a sharded local side already
+        has `tp_size == dcp_size`, so the existing TP-ratio formula is
+        already correct there unmodified.
         """
-        remote_rank = self.handshake_target_ranks(remote_tp_size, remote_dcp_size)[0]
-        return sum(
-            remote_rank
-            in replace(self, tp_rank=tp_rank).handshake_target_ranks(
-                remote_tp_size, remote_dcp_size
-            )
-            for tp_rank in range(self.tp_size)
-        )
+        if remote_dcp_size > 1:
+            if self.dcp_size == 1:
+                # Replicated locally: every local rank reads every shard.
+                return self.tp_size
+            # Both sharded, different degrees.
+            return max(1, self.dcp_size // remote_dcp_size)
+        # Remote replicated: `tp_ratio` local ranks share each remote rank
+        # when local_tp >= remote_tp, else each remote rank has one reader.
+        return max(1, self.tp_ratio(remote_tp_size))
 
     def target_remote_ranks(
         self, remote_engine_id: EngineId, remote_pp_rank: int = 0

@@ -122,21 +122,31 @@ holds only some of the layers, so KV moves layer by layer: with the pull
 push `NixlPushConnector`, each P stage writes its layers to D. See
 [NIXL push-mode KV transfer](../design/nixl_kv_push_connector.md).
 
-For both connectors, `PP>1` requires `kv_role="kv_producer"` and
-`bidirectional_kv_xfer=false`. Decode-side PP, including `kv_both`, is unsupported: completion notifications count consumer TP ranks, not PP stages. Bidirectional transfer would also make the PP producer receive KV on later turns. Every stage of a hybrid SSM/Mamba model must hold an attention layer.
+With `NixlPushConnector`, D can also use PP when P runs the same PP size and
+splits the layers alike (e.g. the same `VLLM_PP_LAYER_PARTITION`): each P stage
+then writes its layers to the D stage of the same rank only.
+
+`PP>1` requires `bidirectional_kv_xfer=false` and `kv_role="kv_producer"`, or
+`kv_role="kv_consumer"` with `NixlPushConnector`. Pull decode-side PP and
+`kv_both` are unsupported: pull completion notifications count consumer TP
+ranks, not PP stages. Bidirectional transfer would also make the PP producer
+receive KV on later turns. Under PP, a hybrid SSM/Mamba model needs
+`NixlPushConnector`, and every stage must hold an attention layer.
 
 Current pull PP limitations:
 
 - Only P can use PP; D must run with `PP=1`.
 - DCP and mixed-memory KV caches are not supported.
-- Hybrid cache groups of attention layers, alone or with SSM/Mamba layers, are supported. MLA and CSA-linear combinations that require HMA are currently rejected; other MLA/CSA combinations have not been validated for pull PP. The HMA setting alone does not determine the physical cache layout or whether hybrid allocation is required.
+- Hybrid cache groups of attention layers are supported; SSM/Mamba hybrids need `NixlPushConnector`. MLA and CSA-linear combinations that require HMA are currently rejected; other MLA/CSA combinations have not been validated for pull PP. The HMA setting alone does not determine the physical cache layout or whether hybrid allocation is required.
 - Block-outermost packed layouts (`BLHNC` / `BHLNC`) on either endpoint are unsupported, whether HMA is enabled or disabled. A packed PP producer is rejected at initialization; a PP1 consumer can only reject a packed PP peer once its metadata is known. Use a non-packed layout supported by the attention backend, or check the separate push restrictions below. Sharing an allocation between HMA cache groups does not by itself make a layout packed.
 - P and D must put each layer in the same KV cache group.
 
 Current push PP + HMA limitations:
 
-- Only the prefiller (producer) may be PP-sharded; decode-side PP is not supported.
+- A PP decode (consumer) needs a prefiller with the same PP size and layer
+  split; a PP=1 decode takes KV from a prefiller of any PP size.
 - DCP requires the same DCP size on P and D.
+- Every stage of a hybrid SSM/Mamba model must hold an attention layer.
 - HMA requires the same block size on P and D.
 - Non-MLA attention under HMA requires decode TP to be no greater than prefill TP.
 - Packed layouts under PP require MLA caches. Local and remote packed block strides may differ; layer pages must have equal sizes. MLA supports decode TP greater than prefill TP because its KV is replicated.
@@ -148,3 +158,24 @@ Current push PP + HMA limitations:
 - **Static quantization** (scales loaded from checkpoint): ✅ Supported. Scales are loaded independently by each instance from the model checkpoint.
 - **Dynamic quantization** (scales computed at runtime): ❌ Not supported. Per-block scales are not transferred alongside KV cache data.
 - **Packed-layout scales** (scales stored inline with weights): ✅ Supported. Scales are transferred together with the KV cache blocks.
+
+## Kimi K3.1 DCP8 pair exchange on GB300
+
+A decode with `dcp_pair_exchange` may pull from a prefill with
+`pipeline_parallel_size` > 1. Set `"producer_pipeline_parallel": true` in the
+decode's NIXL `kv_connector_extra_config` in that case, so that it groups the
+draft's KV cache layers the way the prefill stages do. Otherwise requests fail
+with a KV cache group count mismatch.
+
+With `dcp_pair_exchange` enabled and `dcp_pair_exchange_transport` omitted,
+the decode workers can gather rows directly from peers across two four-GPU
+hosts. This requires CUDA IMEX, four units per chunk, and a packed layout
+with 24 index and 24 latent pages. The 1,280-row and 1,408-row layouts need
+about 166 MiB and 183 MiB of scratch space per GPU, respectively. Each GPU
+also needs 1 GiB of free headroom.
+
+All eight ranks verify the mappings at registration. Look for
+`DCP FABRIC gather ready` in the worker logs. Unsupported groups use NCCL,
+as do mixed transfers and transfers from prefill groups with DCP greater
+than one. Set `dcp_pair_exchange_transport` to `nccl` to pin the existing
+path. Explicit transport settings take precedence.

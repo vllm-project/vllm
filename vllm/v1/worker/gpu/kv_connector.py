@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.kv_transfer.kv_checksum.worker import create_kv_checksum_worker
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
+from vllm.distributed.kv_transfer.kv_connector.v1 import k31_push_f1, step_fence
 from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
@@ -80,6 +81,9 @@ class KVConnector:
     # Whether the connector may access a step's blocks without further GPU sync
     # once the scheduler has that step's output.
     requires_step_completion: bool = False
+
+    def finalize_loaded_kv(self, scheduler_output: "SchedulerOutput") -> None:
+        pass
 
     def pre_forward(
         self,
@@ -205,6 +209,11 @@ class ActiveKVConnector(KVConnector):
         assert kv_connector_metadata is not None
         self.kv_connector.handle_preemptions(kv_connector_metadata)
 
+    def finalize_loaded_kv(self, scheduler_output: "SchedulerOutput") -> None:
+        if self._disabled or scheduler_output.kv_connector_metadata is None:
+            return
+        self.kv_connector.finalize_loaded_kv(scheduler_output.kv_connector_metadata)
+
     def pre_forward(
         self,
         scheduler_output: "SchedulerOutput",
@@ -219,6 +228,12 @@ class ActiveKVConnector(KVConnector):
         self._last_step_time = time.monotonic()
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
+        step_fence.record_pre_forward()
+        if k31_push_f1.ENABLED:
+            # VLLM_K31_PUSH_F1: this step's pre-forward event and the requests
+            # it schedules, so a finished request's push fences on the step
+            # after its own last step instead of on every batch in flight.
+            k31_push_f1.note_step(scheduler_output.num_scheduled_tokens)
         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
         self._pending_load_kwargs = self._build_load_kwargs(
             scheduler_output, input_batch, attn_metadata

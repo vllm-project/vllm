@@ -31,7 +31,6 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     contiguous_byte_ranges,
     pair_shards,
-    serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -65,7 +64,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    ComponentSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -75,7 +73,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheViews,
     MambaSpec,
     ManagerConfig,
-    MultiComponentSpec,
     group_kernel_blocks,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -86,6 +83,7 @@ from vllm.v1.worker.utils import allocate_kv_cache
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        _RegionPairs,
         _RemoteStage,
     )
     from vllm.forward_context import ForwardContext
@@ -95,6 +93,7 @@ EOS_TOKEN_ID = 50256
 
 def create_mock_connector() -> Mock:
     connector = Mock()
+    connector.take_deferred_recving.return_value = set()
     connector.get_loaded_kv_cache_group_ids.return_value = (0,)
     connector.get_loaded_kv_cache_group_ids_for_prefix.side_effect = (
         lambda request, end_token: connector.get_loaded_kv_cache_group_ids(request)
@@ -919,6 +918,7 @@ def make_nixl_push_scheduler(
     push_registration_timeout: float | None = None,
     is_bidirectional_kv_xfer_enabled: bool = False,
     has_mamba: bool = False,
+    early_announce: bool = False,
 ):
     """Create a NixlPushConnectorScheduler via __new__ (skipping __init__).
 
@@ -978,6 +978,12 @@ def make_nixl_push_scheduler(
     sched._push_registration_deadlines = {}
     sched._finished_request_blocks = {}
     sched._newly_finished_push_blocks = {}
+    sched._newly_finished_transfer_ids = {}
+    sched._early_announce = early_announce
+    sched._early_candidates = {}
+    sched._early_pending = {}
+    sched._early_announced = {}
+    sched._early_revoked = set()
     sched._push_registration_timeout = (
         push_registration_timeout
         if push_registration_timeout is not None
@@ -1073,48 +1079,55 @@ def expand_strided_descs(strided_descs: np.ndarray) -> np.ndarray:
     return out
 
 
-def pair_remotes(pairs: Sequence[tuple[int, int, int]]) -> list[int]:
-    """The remote region of each `(remote, local, group)` pair."""
-    return [remote for remote, _, _ in pairs]
-
-
-def pair_locals(pairs: Sequence[tuple[int, int, int]]) -> list[int]:
-    """The local region of each `(remote, local, group)` pair."""
-    return [local for _, local, _ in pairs]
-
-
-def pair_groups(pairs: Sequence[tuple[int, int, int]]) -> list[int]:
-    """The cache group of each `(remote, local, group)` pair."""
-    return [group for _, _, group in pairs]
-
-
 def region_pairs_by_index(
-    num_regions: int, groups: Sequence[int] | None = None
-) -> list[tuple[int, int, int]]:
-    """NIXL region pairs `(remote, local, group)` where peer region `i` pairs
-    with local region `i`."""
-    groups = list(groups) if groups is not None else [0] * num_regions
-    return [(i, i, groups[i]) for i in range(num_regions)]
+    num_regions: int,
+    groups: Sequence[int] | None = None,
+    groups_match: bool = True,
+) -> "_RegionPairs":
+    """NIXL region pairs where peer region `i` pairs with local region `i`."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        _RegionPairs,
+    )
+
+    regions = list(range(num_regions))
+    return _RegionPairs(
+        remote=regions,
+        local=regions,
+        group=list(groups) if groups is not None else [0] * num_regions,
+        remote_regions=regions,
+        partner=regions,
+        groups_match=groups_match,
+    )
 
 
-def remote_stage(worker: Any, engine_id: str, pp_rank: int = 0) -> "_RemoteStage":
-    """The stage of a remote engine in `worker`, added empty if missing, for
-    fixtures to fill in what a handshake would."""
+def remote_stage(
+    pairs: "_RegionPairs",
+    region_num_blocks: Sequence[int],
+    region_group_ids: Sequence[int] | None = None,
+    xfer_side_handles: dict[int, int] | None = None,
+) -> dict[int, "_RemoteStage"]:
+    """The stages of a PP=1 remote engine: one stage 0 pairing `pairs`.
+
+    `region_num_blocks` and `region_group_ids` describe the paired remote
+    regions; groups default to 0. `xfer_side_handles` maps remote TP rank to
+    its prepped dst handle."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
         _RemoteStage,
     )
 
-    if not isinstance(getattr(worker, "_remote_stages", None), dict):
-        worker._remote_stages = {}
-    return worker._remote_stages.setdefault(engine_id, {}).setdefault(
-        pp_rank,
-        _RemoteStage(
-            pp_rank=pp_rank,
-            pairs=[],
+    num_regions = len(pairs.remote_regions)
+    return {
+        0: _RemoteStage(
+            pp_rank=0,
+            pairs=pairs,
             layers=[],
-            region_num_blocks=[],
-        ),
-    )
+            region_num_blocks=list(region_num_blocks),
+            region_group_ids=list(region_group_ids)
+            if region_group_ids is not None
+            else [0] * num_regions,
+            xfer_side_handles=dict(xfer_side_handles or {}),
+        )
+    }
 
 
 def transfer_kv(
@@ -1267,65 +1280,3 @@ def mamba_rank_pages(
     if temporal_shape is not None:
         states.append(shard((*temporal_shape, spec.dtypes[-1].itemsize)))
     return spec, torch.cat([state.flatten(1) for state in states], dim=1)
-
-
-def remote_layer_spec(
-    spec: KVCacheSpec,
-    tp_size: int,
-    remote_tp_size: int,
-    remote_num_kv_heads: int | None = None,
-) -> KVCacheSpec:
-    """`spec` of a rank at `tp_size`, as a rank at `remote_tp_size` of the
-    same model holds it, with `remote_num_kv_heads` KV heads if given."""
-    if isinstance(spec, AttentionSpec):
-        heads = remote_num_kv_heads or spec.num_kv_heads
-        slots = spec.num_head_slots and spec.num_head_slots * heads // spec.num_kv_heads
-        return replace(spec, num_kv_heads=heads, num_head_slots=slots)
-    if isinstance(spec, mamba_utils.ConvComponentSpec):
-        parts = ((name, size * tp_size // remote_tp_size) for name, size in spec.parts)
-        return replace(spec, parts=tuple(parts))
-    if isinstance(spec, MultiComponentSpec) and spec.component_specs:
-        components = tuple(
-            (name, remote_layer_spec(component, tp_size, remote_tp_size))
-            for name, component in spec.component_specs
-        )
-        return replace(spec, component_specs=components, page_size_padded=None)
-    if isinstance(spec, ComponentSpec):
-        return replace(spec, num_heads=spec.num_heads * tp_size // remote_tp_size)
-    return spec
-
-
-def fake_remote_layer_meta_tensors(worker, meta, regions, remote_tp_size: int) -> None:
-    """Give `meta` the views a remote would advertise, where it has none:
-    those of the same model at `remote_tp_size` in blocks of the remote's
-    size, with `worker._fake_remote_kv_heads` KV heads if set. A worker that
-    registered no caches gets its own views too."""
-    from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
-        _is_ssm_spec,
-    )
-    from vllm.v1.kv_cache_interface import KVCacheLayout
-
-    tp_size = worker.transfer_tp_size
-    layout = KVCacheLayout[meta.kv_cache_layout].layer_view_order
-    # Remote blocks per block of ours.
-    ratio = 1
-    if isinstance(worker.transfer_topo, TransferTopology):
-        ratio = worker.transfer_topo.block_size_ratio(meta.block_size)
-    heads = getattr(worker, "_fake_remote_kv_heads", {}).get(meta.engine_id, {})
-    for local, group in regions:
-        name = worker.region_members[local][0]
-        own_spec = worker._layer_specs[name]
-        block_len = worker.block_len_per_layer[local]
-        if name not in worker._layer_views:
-            own = KVCacheLayout[worker.kv_cache_layout].layer_view_order
-            block = worker._transfer_block(own_spec, group, block_len, own)
-            worker._layer_views[name] = (own_spec.slice_for_tp_transfer(block), True)
-        spec = remote_layer_spec(own_spec, tp_size, remote_tp_size, heads.get(name))
-        if not _is_ssm_spec(worker._group_spec_types[group]):
-            spec = replace(spec, block_size=spec.block_size // ratio)
-            block_len //= ratio
-        block = worker._transfer_block(spec, group, block_len, layout)
-        meta.layer_meta_tensors.setdefault(
-            name, serialize_layer_meta_tensors(spec.slice_for_tp_transfer(block))
-        )

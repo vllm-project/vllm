@@ -613,6 +613,9 @@ class _HMAMockConnector(Mock, SupportsHMA):
     def request_finished_all_groups(self, request, block_ids):
         return False, None
 
+    def take_deferred_recving(self):
+        return set()
+
 
 def _multi_group_sync_load_scheduler(policy: str, *requests: Request) -> Scheduler:
     """Two KV cache groups (full + sliding window); the first request loads
@@ -1063,3 +1066,77 @@ def test_recompute_after_failed_sync_load_matches_cold_run(
 
         assert (tmp_path / "load_failed").exists(), "no load was attempted"
         assert recovered[0].outputs[0].token_ids == computed[0].outputs[0].token_ids
+
+
+def _per_leg_scheduler(recompute_ids: set[str]):
+    scheduler = create_scheduler(create_vllm_config(kv_load_failure_policy="fail"))
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.recompute_load_failure.side_effect = (
+        lambda req_id: req_id in recompute_ids
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+    return scheduler
+
+
+def test_mock_connector_without_policy_keeps_top_level_fail():
+    """A connector whose recompute_load_failure is not a real True (here an
+    unconfigured Mock) never upgrades the top-level 'fail' policy."""
+    scheduler = create_scheduler(create_vllm_config(kv_load_failure_policy="fail"))
+    scheduler.connector = create_mock_connector()
+    assert scheduler._recompute_load_failure("any") is False
+
+
+@pytest.mark.parametrize("leg_recompute", [False, True])
+def test_failed_recving_per_leg_policy(leg_recompute: bool):
+    request = create_request(num_tokens=3 * 16)
+    scheduler = _per_leg_scheduler({request.request_id} if leg_recompute else set())
+    scheduler.add_request(request)
+    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = (0,)
+    scheduler.connector.get_num_new_matched_tokens.side_effect = [
+        (2 * scheduler.block_size, True),
+        (0, False),
+    ]
+    scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    output = create_model_runner_output([], finished_recving={request.request_id})
+    assert output.kv_connector_output is not None
+    output.kv_connector_output.failed_recving = {request.request_id}
+    scheduler.update_from_output(scheduler_output, output)
+    if leg_recompute:
+        assert request.status != RequestStatus.FINISHED_ERROR
+        assert request.num_computed_tokens == 0
+        assert request.request_id in scheduler.schedule().num_scheduled_tokens
+    else:
+        assert request.status == RequestStatus.FINISHED_ERROR
+
+
+def test_sync_load_failure_mixed_per_leg_policy():
+    """Two requests lose blocks in one step: the one whose loading leg says
+    'recompute' is preempted and restarts; the other fails under top-level 'fail'."""
+    n_blocks, n_ext = 10, 9
+    req_rec = create_request(num_tokens=n_blocks * 16)
+    req_fail = create_request(num_tokens=n_blocks * 16)
+    scheduler = _per_leg_scheduler({req_rec.request_id})
+    scheduler.add_request(request=req_rec)
+    scheduler.add_request(request=req_fail)
+    ext = n_ext * scheduler.block_size
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(
+            {req_rec.request_id: ext, req_fail.request_id: ext}, async_load=False
+        )
+    )
+    scheduler_output = scheduler.schedule()
+    assert len(scheduler.running) == 2
+    by_id = {r.req_id: r for r in scheduler_output.scheduled_new_reqs}
+    bad_rec = by_id[req_rec.request_id].block_ids[0][3]
+    bad_fail = by_id[req_fail.request_id].block_ids[0][5]
+    out = create_model_runner_output(
+        [req_rec, req_fail], invalid_block_ids={bad_rec, bad_fail}, use_eos=False
+    )
+    scheduler.update_from_output(scheduler_output, out)
+    assert req_fail.status == RequestStatus.FINISHED_ERROR
+    assert req_fail.request_id not in scheduler.requests
+    assert not scheduler.running
+    assert req_rec.status == RequestStatus.PREEMPTED
+    assert req_rec.has_failed_kv_load

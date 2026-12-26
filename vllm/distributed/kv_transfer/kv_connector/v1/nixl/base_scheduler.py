@@ -3,6 +3,8 @@
 """Base scheduler-side logic for the NIXL connector."""
 
 import ipaddress
+import math
+import os
 import threading
 import time
 from dataclasses import replace
@@ -31,24 +33,39 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlHandshakePayload,
     ReqId,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
+    get_representative_spec_type,
+    zmq_ctx,
+)
 from vllm.logger import init_logger
+
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     FullAttentionManager,
     MambaManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_pair_exchange import (
+        PairUnit,
+    )
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+# K31: pulls wait for the oldest unprocessed step's fence (see
+# _k31_set_recv_fences); =0 restores the per-step fence.
+_K31_PULL_EARLY_FENCE = os.environ.get("VLLM_K31_PULL_EARLY_FENCE", "1") == "1"
+
 
 
 class NixlBaseConnectorScheduler:
@@ -58,6 +75,12 @@ class NixlBaseConnectorScheduler:
     # pull (READ) producer from a push (WRITE) one. Overridden by the push
     # scheduler.
     _TRANSFER_MODE: str = "pull"
+
+    # DCP pair mode (decoder, pull; see dcp_pair_exchange.py), set in
+    # __init__. The class default keeps schedulers built without __init__
+    # (unit tests) off it.
+    _pair_mode: bool = False
+    _transfer_block_size: int | None = None
 
     def __init__(
         self,
@@ -206,6 +229,8 @@ class NixlBaseConnectorScheduler:
             )
         )
 
+        self._init_pair_mode(vllm_config, kv_cache_config)
+
         if self.is_bidirectional_kv_xfer_enabled and self.kv_recompute_threshold > 0:
             logger.info(
                 "Bidirectional KV transfer is enabled and the kv "
@@ -213,6 +238,77 @@ class NixlBaseConnectorScheduler:
                 "KV blocks on D are released after a TTL of %d seconds.",
                 self.kv_recompute_threshold,
                 self.decoder_kv_blocks_ttl,
+            )
+
+    def _init_pair_mode(
+        self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> None:
+        """DCP pair mode (decoder, pull; kv_connector_extra_config
+        `dcp_pair_exchange`): partner DCP ranks rewrite each pull's blocks
+        into interleave-1 order once every rank has pulled them. Only a JSON
+        true enables it, as in the worker, whose startup checks reject any
+        other truthy value. A producer (kv_producer or kv_both) ignores it, as
+        its workers do."""
+        transfer_config = vllm_config.kv_transfer_config
+        assert transfer_config is not None
+        # Per-rank tokens per transfer block, as the worker computes it: the
+        # LCM of the non-state transfer groups' block sizes. The engine's
+        # cache_config.block_size is the smallest prefix-cacheable group's
+        # block, which a smaller group (e.g. a slot-packed draft window) can
+        # drag below the attention blocks that P and D pair and count.
+        sizes = [
+            group.block_size
+            for group in kv_cache_config.transfer_groups
+            if get_representative_spec_type(group) is not MambaSpec
+            and not issubclass(group.manager_cls, CircularBufferManager)
+        ]
+        self._transfer_block_size = math.lcm(*sizes) if sizes else self.block_size
+        self._pair_mode = (
+            self._TRANSFER_MODE == "pull"
+            and not transfer_config.is_kv_producer
+            and transfer_config.get_from_extra_config("dcp_pair_exchange", False)
+            is True
+        )
+        # The exchanged groups: the DCP-sharded attention groups, whose blocks
+        # the pull matches by DCP position. Transfer-group indices, as in the
+        # worker's read path.
+        self._pair_groups: tuple[int, ...] = (
+            tuple(
+                i
+                for i, group in enumerate(kv_cache_config.transfer_groups)
+                if group.dcp_sharded
+                and issubclass(get_representative_spec_type(group), AttentionSpec)
+            )
+            if self._pair_mode
+            else ()
+        )
+        # Exchange plans, built at allocation. Ready once every rank finished
+        # the pull, then emitted with the next step's connector metadata.
+        self._pair_plans: dict[ReqId, list[PairUnit]] = {}
+        self._pair_ready: dict[ReqId, list[PairUnit]] = {}
+        # Deferred admission: a pulled request whose blocks need an exchange is
+        # withheld from the scheduler's finished pulls (hidden) until the step
+        # metadata carrying its exchange has been built, then released at the
+        # start of the next schedule() (take_deferred_recving). The exchange
+        # thus runs in a step that does not read the request's blocks, which
+        # the D workers order before the next forward on the device, instead
+        # of in front of the lockstep forward of the step that admits the
+        # request. Only when one host can hold the whole DCP group (the
+        # workers' one-host transports); otherwise deferring would only add a
+        # step.
+        self._pair_defer = self._pair_mode and (
+            vllm_config.parallel_config.decode_context_parallel_size
+            <= current_platform.device_count()
+        )
+        self._pair_hidden: set[ReqId] = set()
+        self._pair_release: set[ReqId] = set()
+        if self._pair_mode:
+            logger.info(
+                "NIXL DCP pair mode: partner ranks exchange the blocks of "
+                "transfer groups %s after each pull from a prefiller with this "
+                "DCP size over a power of two%s.",
+                self._pair_groups,
+                " (deferred admission)" if self._pair_defer else "",
             )
 
     def shutdown(self):
@@ -299,6 +395,10 @@ class NixlBaseConnectorScheduler:
             )
         info = self._heartbeat_by_engine[remote_engine_id]
         info.req_ids.add(remote_request_id)
+        info.registration_generation = max(
+            info.registration_generation,
+            params.get("remote_registration_generation", 0),
+        )
         expiry = params.get("remote_blocks_expiry_time")
         extension = params.get("remote_lease_extension")
         if expiry is not None and extension:
@@ -322,7 +422,10 @@ class NixlBaseConnectorScheduler:
                     del self._heartbeat_by_engine[engine_id]
 
     def get_exchange_clipped_blocks(
-        self, block_ids: BlockIds, clip_ssm: bool = True
+        self,
+        block_ids: BlockIds,
+        clip_ssm: bool = True,
+        num_tokens: int | None = None,
     ) -> BlockIds:
         """Clip a request's block lists down to the transferable blocks.
 
@@ -337,7 +440,9 @@ class NixlBaseConnectorScheduler:
 
         Use this at every block-id exchange point. Pass `clip_ssm=False`
         for per-step partial lists (host-buffer save), where the SSM strip
-        does not apply.
+        does not apply. Pass the computed `num_tokens` to drop speculative
+        lookahead blocks first, so a window ends at the last computed token
+        on both sides.
         """
         if len(block_ids) == 0:
             # No blocks to clip, e.g. a full prefix cache hit.
@@ -354,6 +459,9 @@ class NixlBaseConnectorScheduler:
         clipped = []
         for i, blocks in enumerate(block_ids):
             if n_sw := self.blocks_per_sw[i]:
+                if num_tokens:
+                    block_size = self.kv_cache_config.transfer_groups[i].block_size
+                    blocks = blocks[: cdiv(num_tokens, block_size)]
                 blocks = blocks[-n_sw:]
             elif (
                 clip_ssm
@@ -653,14 +761,28 @@ class NixlBaseConnectorScheduler:
 
         if self.use_host_buffer:
             self._build_save_meta(meta, scheduler_output)
+        if _K31_PULL_EARLY_FENCE:
+            self._k31_set_recv_fences(meta, scheduler_output)
 
         meta.reqs_to_send = self._reqs_need_send
+        if self.__dict__.get("_k31_hdcp_send"):
+            meta.k31_hdcp_cksum, self._k31_hdcp_send = self._k31_hdcp_send, {}
         # Clock reference for reqs_to_send: deadlines above are in this
         # process's perf_counter domain; workers (possibly on other nodes,
         # where perf_counter has a different epoch) rebase against this.
         meta.scheduler_clock = time.perf_counter()
         meta.reqs_in_batch = self._reqs_in_batch
         meta.reqs_not_processed = self._reqs_not_processed
+        if self._pair_mode and self._pair_ready:
+            # This step is the first that can promote these requests, so every
+            # rank exchanges their blocks before any forward reads them.
+            meta.reqs_to_pair_exchange, self._pair_ready = self._pair_ready, {}
+            if self._pair_defer:
+                # Their exchange is queued with this step; the next schedule()
+                # may admit them (see take_deferred_recving).
+                self._pair_release.update(
+                    r for r in meta.reqs_to_pair_exchange if r in self._pair_hidden
+                )
 
         # Package heartbeats, throttled by heartbeat_interval.
         if self._heartbeat_by_engine:
@@ -689,10 +811,82 @@ class NixlBaseConnectorScheduler:
 
         return meta
 
+    @staticmethod
+    def _k31_set_recv_fences(
+        meta: NixlConnectorMetadata, scheduler_output: SchedulerOutput
+    ) -> None:
+        """VLLM_K31_PULL_EARLY_FENCE: let this step's pulls wait for the fence
+        of the oldest step not yet processed instead of this step's own fence.
+
+        With overlapping batches the scheduler returns a request's blocks to the
+        pool only after the outputs of every step that ran it were processed
+        (Scheduler.defer_block_free), and blocks a pull writes are not zeroed by
+        the worker (skip_zeroing_group_ids). So all earlier GPU work on the
+        pull's blocks was enqueued before the oldest unprocessed step, whose
+        pre-forward event is usually done already when this step launches: the
+        READ posts at once instead of one step later (port of the Mooncake
+        store's start_loads_early fence, load_start.py). A pull into a block
+        that this step's copy-on-write copy writes keeps its own step's fence.
+        """
+        meta.k31_step_seq = scheduler_output.step_seq
+        fence_seq = scheduler_output.oldest_unprocessed_step_seq
+        if fence_seq is None or not meta.reqs_to_recv:
+            return
+        cow_dst = {
+            c.dst_block_id for c in (scheduler_output.kv_cache_block_copies or ())
+        }
+        for req_id, req_meta in meta.reqs_to_recv.items():
+            if cow_dst and any(
+                b in cow_dst for group in req_meta.local_block_ids for b in group
+            ):
+                continue
+            meta.k31_recv_fence_seq[req_id] = fence_seq
+
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
         """Stop heartbeating for requests whose KV transfer completed."""
+        withheld = []
         for req_id in connector_output.finished_recving or ():
             self._stop_heartbeat(req_id)
+            # A pull completes once, on every rank. A failed pull drops its
+            # plan: the request recomputes from token 0 or fails. A pull
+            # re-reported by take_deferred_recving has no plan left.
+            if (
+                self._pair_mode
+                and (units := self._pair_plans.pop(req_id, None))
+                and req_id not in connector_output.failed_recving
+            ):
+                self._pair_ready[req_id] = units
+                if self._pair_defer:
+                    withheld.append(req_id)
+        if withheld:
+            # The scheduler sees these pulls finish once their exchange is
+            # queued (take_deferred_recving), not now. In place: MultiConnector
+            # passes the same output to every child.
+            assert connector_output.finished_recving is not None
+            connector_output.finished_recving.difference_update(withheld)
+            self._pair_hidden.update(withheld)
+
+    def take_deferred_recving(self) -> set[ReqId]:
+        """Pulls to report finished now: withheld ones whose exchange went out
+        with the last built step metadata, or whose request finished first
+        (the scheduler frees their blocks on this report)."""
+        if not self._pair_mode or not self._pair_release:
+            return set()
+        ready, self._pair_release = self._pair_release, set()
+        self._pair_hidden -= ready
+        return ready
+
+    def _drop_pair_state(self, req_id: ReqId) -> None:
+        """Pair mode, a finished request: its blocks are freed when its pull
+        ends, or at once, so its exchange must not run. A withheld pull is
+        reported at the next schedule() so the scheduler frees the blocks it
+        kept for the unfinished pull."""
+        if not self._pair_mode:
+            return
+        self._pair_plans.pop(req_id, None)
+        self._pair_ready.pop(req_id, None)
+        if req_id in self._pair_hidden:
+            self._pair_release.add(req_id)
 
     def has_pending_push_work(self) -> bool:
         return False

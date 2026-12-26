@@ -179,6 +179,22 @@ class KVTransferConfig:
     def get_from_extra_config(self, key, default) -> Any:
         return self.kv_connector_extra_config.get(key, default)
 
+    @property
+    def uses_nixl_push(self) -> bool:
+        """Whether NIXL, directly or in MultiConnector, transfers in push mode
+        (`NixlPushConnector`, or `NixlConnector` with `transfer_mode: push`)."""
+        return self.has_connector("NixlPushConnector")
+
+    @property
+    def nixl_producer_has_stages(self) -> bool:
+        """Whether a NIXL extra config sets `producer_pipeline_parallel`: this
+        decoder pulls from a producer with pipeline_parallel_size > 1."""
+        configs = [self.kv_connector_extra_config] + [
+            child.get("kv_connector_extra_config") or {}
+            for child in self._connector_children()
+        ]
+        return any(config.get("producer_pipeline_parallel") for config in configs)
+
     def uses_custom_mem_pool(self) -> bool:
         """Whether a connector allocates the KV cache from its own memory pool
         (custom_mem_pool), directly or in MultiConnector."""
@@ -223,14 +239,26 @@ class KVTransferConfig:
         return self.kv_cache_access().needs_single_chunk()
 
     def has_connector(self, connector_name: str) -> bool:
-        """Whether `connector_name` is configured, directly or in MultiConnector."""
-        nixl_pull_names = ("NixlConnector", "NixlPullConnector")
-        connector_names = (
-            nixl_pull_names if connector_name in nixl_pull_names else (connector_name,)
+        """Whether `connector_name` is configured, directly or in MultiConnector.
+
+        `NixlConnector` names the mode its `transfer_mode` extra config selects
+        (the factory's mapping): pull by default, `NixlPushConnector` with
+        `transfer_mode: push` (the spelling Dynamo's PD handler recognises).
+        Querying `NixlConnector` means the pull connector, as before."""
+
+        def resolve(name: Any, extra: Any) -> Any:
+            if name != "NixlConnector":
+                return name
+            mode = extra.get("transfer_mode") if isinstance(extra, dict) else None
+            return "NixlPushConnector" if mode == "push" else "NixlPullConnector"
+
+        wanted = (
+            "NixlPullConnector" if connector_name == "NixlConnector" else connector_name
         )
-        if self.kv_connector in connector_names:
+        if resolve(self.kv_connector, self.kv_connector_extra_config) == wanted:
             return True
         return self.kv_connector == "MultiConnector" and any(
-            child.get("kv_connector") in connector_names
+            resolve(child.get("kv_connector"), child.get("kv_connector_extra_config"))
+            == wanted
             for child in self.kv_connector_extra_config.get("connectors", [])
         )

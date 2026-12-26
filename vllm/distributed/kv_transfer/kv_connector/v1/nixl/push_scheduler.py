@@ -14,6 +14,10 @@ In push mode, scheduler-side responsibilities are:
   `_newly_finished_push_blocks` so the P worker picks them up via
   `meta.push_finished_blocks` and matches against any D registrations
   it already received via NIXL notifications.
+* P side with pipeline parallelism: the step after a request's last prefill
+  chunk is scheduled announces its blocks early (see
+  `_build_early_announce_meta`), so each PP stage can WRITE once D registers
+  instead of when that step reaches it after the request finished.
 * Both sides: `has_pending_push_work` keeps the engine main loop stepping
   while pushes are in flight. `update_connector_output` cleans up
   `_finished_request_blocks` once the WRITE completes.
@@ -28,6 +32,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
+from vllm.distributed.kv_transfer.kv_connector.v1 import k31_push_f1
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
@@ -88,9 +93,41 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # P-side: block IDs for finished requests, kept for the lease and
         # used to drive ``has_pending_push_work``.
         self._finished_request_blocks: dict[ReqId, BlockIds] = {}
-        # P-side: newly finished blocks (and their transfer_id) to ship to P
-        # workers on next step.
-        self._newly_finished_push_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
+        # P-side: newly finished blocks to ship to P workers on next step, and
+        # the router's transfer_id of those that have one.
+        self._newly_finished_push_blocks: dict[ReqId, BlockIds] = {}
+        self._newly_finished_transfer_ids: dict[ReqId, TransferId] = {}
+
+        # P-side early announcement. A stage gets a step's metadata when it
+        # runs that step, so blocks shipped at request_finished reach stage s
+        # about s stage-steps after the last stage sampled. Shipping them with
+        # the step after the last prefill chunk lets every stage fence on its
+        # own copy of that chunk and be ready when D registers.
+        assert vllm_config.kv_transfer_config is not None
+        self._early_announce: bool = (
+            bool(
+                vllm_config.kv_transfer_config.get_from_extra_config(
+                    "push_early_announce",
+                    vllm_config.parallel_config.pipeline_parallel_size > 1,
+                )
+            )
+            and not self.use_host_buffer
+        )
+        if self._early_announce:
+            logger.info(
+                "NixlPushConnector: announcing prefill blocks on the step after "
+                "their last chunk."
+            )
+        if vllm_config.kv_transfer_config.kv_role != "kv_consumer":
+            k31_push_f1.log_boot("scheduler")
+        # Prefill-only requests (max_tokens == 1) that may be announced early.
+        self._early_candidates: dict[ReqId, Request] = {}
+        # Requests whose last prefill chunk is in the step just built.
+        self._early_pending: dict[ReqId, Request] = {}
+        # Requests announced early -> the announced (clipped) blocks.
+        self._early_announced: dict[ReqId, BlockIds] = {}
+        # Early announcements to withdraw on the next step.
+        self._early_revoked: set[ReqId] = set()
 
         # Soft watchdog timeout (seconds) for D-side registrations that
         # never receive a push completion. Defaults to the existing
@@ -121,19 +158,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
         if params is None or not params.get("do_remote_prefill"):
             return 0, False
-        if get_transfer_id(params) is None:
-            # P can't pair with this request, so prefill it locally.
-            logger.warning_once(
-                "Push mode: router did not set transfer_id in "
-                "kv_transfer_params; prefilling locally on D. Upgrade the "
-                "router to one that sets transfer_id on both requests."
-            )
-            logger.debug(
-                "Missing transfer_id, prefilling %s locally", request.request_id
-            )
-            params["do_remote_prefill"] = False
-            self._stop_heartbeat(request.request_id)
-            return 0, False
 
         actual = self._get_remote_prefill_token_count(request)
         count = actual - num_computed_tokens
@@ -162,6 +186,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # matches what the worker expects on the next step.
         if params.get("do_remote_decode"):
             self._reqs_in_batch.add(request.request_id)
+            # Later tokens would change the blocks after the early announcement.
+            if self._early_announce and request.max_tokens == 1:
+                self._early_candidates[request.request_id] = request
 
         # P side with host-buffer offload: defer save to the worker.
         if self.use_host_buffer and params.get("do_remote_decode"):
@@ -192,11 +219,13 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # reverse handshake before WRITE-ing.
         self._push_pending_registrations[request.request_id] = {
             "request_id": request.request_id,
-            "transfer_id": params["transfer_id"],
+            # None: the router set none, P pairs by base request id.
+            "transfer_id": get_transfer_id(params),
             "decode_engine_id": self.engine_id,
             "decode_host": self.side_channel_host,
             "decode_port": self.side_channel_port,
             "decode_tp_size": (self.vllm_config.parallel_config.tensor_parallel_size),
+            "decode_pp_size": (self.vllm_config.parallel_config.pipeline_parallel_size),
             "local_block_ids": local_block_ids,
             "remote_engine_id": params["remote_engine_id"],
             "remote_host": params["remote_host"],
@@ -242,6 +271,10 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
         is_p_node = bool(params.get("do_remote_decode"))
 
+        self._early_candidates.pop(request.request_id, None)
+        self._early_pending.pop(request.request_id, None)
+        early_blocks = self._early_announced.pop(request.request_id, None)
+
         self._stop_heartbeat(request.request_id)
         # Drop any pending registration deadline; the request either
         # completed or was cancelled.
@@ -266,24 +299,11 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         if not is_p_node:
             return False, None
 
-        transfer_id = None
-        if request.status in (
+        if request.status not in (
             RequestStatus.FINISHED_LENGTH_CAPPED,
             RequestStatus.FINISHED_STOPPED,
         ):
-            # Without a transfer_id no D can pair with this request.
-            transfer_id = get_transfer_id(params)
-            if transfer_id is None:
-                logger.warning_once(
-                    "Push mode: router did not set transfer_id in "
-                    "kv_transfer_params; P drops its prefilled KV and D "
-                    "has to prefill again. Upgrade the router to one that "
-                    "sets transfer_id on both requests."
-                )
-                logger.debug(
-                    "Missing transfer_id, not pushing KV for %s", request.request_id
-                )
-        if transfer_id is None:
+            # The P worker also drops any early-announced blocks on this.
             self._reqs_not_processed.add(request.request_id)
             self._reqs_need_save.pop(request.request_id, None)
             return False, None
@@ -307,10 +327,20 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             # Store finished blocks for worker-level matching with D
             # registrations (via NIXL notifications).
             self._finished_request_blocks[request.request_id] = block_ids
-            self._newly_finished_push_blocks[request.request_id] = (
-                block_ids,
-                transfer_id,
-            )
+            if early_blocks != block_ids:
+                if early_blocks is not None:
+                    logger.warning(
+                        "NixlPushConnector: blocks of %s changed after their "
+                        "early announcement; re-announcing.",
+                        request.request_id,
+                    )
+                self._newly_finished_push_blocks[request.request_id] = block_ids
+                if (transfer_id := get_transfer_id(params)) is not None:
+                    self._newly_finished_transfer_ids[request.request_id] = (
+                        transfer_id
+                    )
+        elif early_blocks is not None:
+            self._early_revoked.add(request.request_id)
 
         return delay_free_blocks, dict(
             do_remote_prefill=True,
@@ -365,17 +395,86 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             meta.push_registrations = dict(self._push_pending_registrations)
             self._push_pending_registrations.clear()
 
+        if self._early_announce:
+            self._build_early_announce_meta(meta, scheduler_output)
+
         # P side: package newly finished blocks for P workers to match against
         # any D registrations they have received via NIXL notifications.
         if self._newly_finished_push_blocks:
-            meta.push_finished_blocks = dict(self._newly_finished_push_blocks)
+            meta.push_finished_blocks.update(self._newly_finished_push_blocks)
             self._newly_finished_push_blocks.clear()
+            meta.push_finished_transfer_ids.update(self._newly_finished_transfer_ids)
+            self._newly_finished_transfer_ids.clear()
             # Their KV checksums, sent with the WRITE's completion notif.
             meta.push_finished_kv_checksums = (
                 scheduler_output.kv_checksums_to_send or {}
             )
 
+        if k31_push_f1.ENABLED and meta.push_finished_blocks:
+            # Decided on the scheduler's clock, so every PP stage's worker takes
+            # the same arm for a request.
+            now = time.time()
+            meta.k31_f1_reqs = {
+                r for r in meta.push_finished_blocks if k31_push_f1.f1_on(r, now)
+            }
+
         return meta
+
+    def _build_early_announce_meta(
+        self, meta: NixlConnectorMetadata, scheduler_output: SchedulerOutput
+    ) -> None:
+        """Announce the blocks of requests whose last prefill chunk was in the
+        previous step.
+
+        A worker fences an announced request's WRITEs on the event recorded
+        before the forward of the step that carries the announcement, which on
+        each PP stage covers its part of the previous step (drafter included),
+        so the pushed bytes are the ones a request_finished announcement would
+        push. D registers only after the request finished, so no WRITE starts
+        before then.
+        """
+        from vllm.v1.request import RequestStatus
+
+        for req_id in scheduler_output.preempted_req_ids or ():
+            self._early_pending.pop(req_id, None)
+            if self._early_announced.pop(req_id, None) is not None:
+                self._early_revoked.add(req_id)
+        if self._early_revoked:
+            meta.push_revoked_blocks = self._early_revoked
+            self._early_revoked = set()
+
+        kv_cache_manager = getattr(self, "_kv_cache_manager", None)
+        if kv_cache_manager is not None:
+            for req_id, request in self._early_pending.items():
+                if (
+                    request.status != RequestStatus.RUNNING
+                    or request.num_computed_tokens < request.num_prompt_tokens
+                ):
+                    continue
+                block_ids = self.get_exchange_clipped_blocks(
+                    kv_cache_manager.get_block_ids_for_computed_tokens(
+                        request_id=req_id,
+                        num_computed_tokens=request.num_computed_tokens,
+                    )
+                )
+                if not any(len(group) > 0 for group in block_ids):
+                    continue
+                self._early_announced[req_id] = block_ids
+                meta.push_finished_blocks[req_id] = block_ids
+                params = request.kv_transfer_params or {}
+                if (transfer_id := get_transfer_id(params)) is not None:
+                    meta.push_finished_transfer_ids[req_id] = transfer_id
+                logger.debug("NixlPushConnector: announced %s early", req_id)
+        self._early_pending.clear()
+
+        # num_computed_tokens is advanced after this hook.
+        for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+            cand = self._early_candidates.get(req_id)
+            if (
+                cand is not None
+                and cand.num_computed_tokens + num_tokens >= cand.num_prompt_tokens
+            ):
+                self._early_pending[req_id] = cand
 
     def has_pending_push_work(self) -> bool:
         # Keep the engine main loop alive while we have:
