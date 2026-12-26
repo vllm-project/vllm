@@ -295,6 +295,7 @@ class MockAttentionLayer:
         self._k_scale_float = k_scale
         self._v_scale_float = v_scale
         self.use_mm_prefix = True
+        self.mm_prefix_clamp_sliding_window = False
 
 
 def _clone_kv_cache_in_layout(
