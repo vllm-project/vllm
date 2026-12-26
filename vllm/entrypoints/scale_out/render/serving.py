@@ -37,7 +37,6 @@ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
-from vllm.multimodal.parse import MultiModalDataParser
 from vllm.parser.utils import count_history_tool_calls
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
@@ -101,9 +100,6 @@ class ServingRender(BaseServing):
         self._merge_inline_system = (
             AnthropicServingMessages._should_merge_inline_system(online_renderer)
         )
-
-        self._placeholder_metadata_parser: MultiModalDataParser | None = None
-        self._placeholder_metadata_parser_failed = False
 
         self.default_sampling_params = (
             online_renderer.model_config.get_diff_sampling_param()
@@ -412,27 +408,10 @@ class ServingRender(BaseServing):
 
     def _placeholder_metadata_fields(self, modality: str) -> set[str]:
         """Fields the EC consumer still requires after embeddings transfer."""
-        if self._placeholder_metadata_parser_failed:
+        mm_processor = self.online_renderer.renderer.mm_processor
+        if mm_processor is None:
             return set()
-        if self._placeholder_metadata_parser is None:
-            try:
-                from vllm.multimodal import MULTIMODAL_REGISTRY
-
-                self._placeholder_metadata_parser = (
-                    MULTIMODAL_REGISTRY.create_processor(
-                        self.model_config
-                    ).info.data_parser
-                )
-            except Exception:
-                logger.debug(
-                    "Could not load placeholder metadata fields; "
-                    "mm_metadata will use keep_on_cpu fields only."
-                )
-                self._placeholder_metadata_parser_failed = True
-                return set()
-        return set(
-            self._placeholder_metadata_parser.placeholder_metadata_fields(modality)
-        )
+        return set(mm_processor.info.data_parser.placeholder_metadata_fields(modality))
 
     def _extract_mm_features(
         self,

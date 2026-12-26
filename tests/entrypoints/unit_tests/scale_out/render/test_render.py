@@ -38,6 +38,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
@@ -97,6 +98,27 @@ def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
     )
     monkeypatch.setattr(serving, "_check_model", AsyncMock(return_value=None))
     return serving
+
+
+@pytest.mark.skip_global_cleanup
+def test_placeholder_metadata_fields_reuse_renderer_mm_processor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    serving = _build_serving_render(monkeypatch)
+    monkeypatch.setattr(
+        MULTIMODAL_REGISTRY,
+        "create_processor",
+        MagicMock(side_effect=AssertionError("built a new processor")),
+    )
+    assert serving._placeholder_metadata_fields("image") == set()
+
+    mm_processor = MagicMock()
+    fields = mm_processor.info.data_parser.placeholder_metadata_fields
+    fields.return_value = {"image_grid_thw"}
+    serving.online_renderer.renderer.mm_processor = mm_processor
+
+    assert serving._placeholder_metadata_fields("image") == {"image_grid_thw"}
+    fields.assert_called_once_with("image")
 
 
 @pytest.mark.asyncio
