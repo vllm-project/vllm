@@ -200,7 +200,10 @@ class LoRAConfig:
     def verify_with_kernel_config(self, kernel_config: KernelConfig) -> None:
         """Reject MegaMoE backends, which do not support LoRA."""
         moe_backend = kernel_config.moe_backend
-        if moe_backend in MEGA_MOE_BACKENDS or moe_backend == "aiter_mega_moe":
+        if moe_backend in MEGA_MOE_BACKENDS or moe_backend in (
+            "aiter_mega_moe",
+            "mori_mega_moe",
+        ):
             raise ValueError(
                 f"LoRA is not supported with moe_backend={moe_backend!r}. "
                 "Disable LoRA or select a MoE backend that supports LoRA."
