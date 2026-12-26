@@ -31,6 +31,12 @@ vllm serve <hybrid-model> \
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
 
+### Appending multimodal inputs
+
+On hybrid Mamba models, adding an image to a prompt can reuse a checkpoint from the previous prompt, even when the previous image was followed by a long text tail. The checkpoint falls on the last common block boundary covered by the final multimodal input and the text before it. When a draft model requires extra tokens for hashing, the boundary moves back far enough to keep those tokens within the shared prefix.
+
+The scheduler splits prefill at these boundaries so the shared inputs keep the same chunk sizes when another image is appended. This can increase the number of prefill steps. The final input's checkpoint is retained even with sparse retention. Prefix caching on hybrid models requires chunked multimodal inputs, so leave `--disable-chunked-mm-input` unset.
+
 ### Decode checkpoint alignment
 
 Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
