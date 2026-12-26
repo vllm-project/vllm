@@ -1113,12 +1113,6 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         max_num_pages = max_num_reqs * max_num_pages_per_req
         # Persistent uniform masks keep stable addresses for CUDA graphs.
         self._decode_mask_cache: dict[tuple[int, bool], torch.Tensor] = {}
-        speculative_config = vllm_config.speculative_config
-        num_spec_tokens = (
-            speculative_config.num_speculative_tokens
-            if speculative_config is not None
-            else 0
-        )
         self.enable_cuda_graph = (
             self.compilation_config.cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         )
@@ -1128,7 +1122,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             self._decode_wrappers_cudagraph: dict[
                 tuple[int, int], BatchDecodeWithPagedKVCacheWrapper
             ] = {}
-            self._decode_cudagraph_max_bs = (1 + num_spec_tokens) * max_num_reqs
+            self._decode_cudagraph_max_bs = max_num_reqs * max_decode_query_len(
+                vllm_config
+            )
             if self.compilation_config.max_cudagraph_capture_size is not None:
                 self._decode_cudagraph_max_bs = min(
                     self._decode_cudagraph_max_bs,
