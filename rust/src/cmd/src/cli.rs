@@ -281,6 +281,9 @@ pub struct RenderArgs {
     /// server fetches media too.
     #[command(flatten)]
     pub media: MediaArgs,
+    /// The request size limit.
+    #[command(flatten)]
+    request_body: RequestBodyArgs,
     /// TLS options for HTTPS/mTLS.
     #[command(flatten)]
     ssl: SslArgs,
@@ -331,6 +334,7 @@ impl RenderArgs {
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
+            request_body_limit_bytes: self.request_body.limit_bytes(),
             tls,
         }
     }
@@ -393,6 +397,34 @@ impl FromStr for MmProcessorCacheType {
                 "unsupported multi-modal processor cache type `{value}`: \
                  only `shm` is implemented in the Rust frontend"
             )),
+        }
+    }
+}
+
+/// The request size limit, shared by the frontend and the render server.
+#[derive(Clone, Debug, Default, Args, PartialEq, Eq, Deserialize)]
+pub struct RequestBodyArgs {
+    /// Maximum size in bytes of an HTTP request body and of a gRPC request
+    /// message (default 32 MiB); `0` removes the limit, like the Python
+    /// frontend, which has none. It is set only through
+    /// `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
+        value_parser = parse_byte_count
+    )]
+    #[serde(default)]
+    pub http_max_request_body_size: Option<usize>,
+}
+
+impl RequestBodyArgs {
+    /// The limit in bytes, or `None` for no limit.
+    fn limit_bytes(&self) -> Option<usize> {
+        match self.http_max_request_body_size {
+            None => Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES),
+            Some(0) => None,
+            Some(limit) => Some(limit),
         }
     }
 }
@@ -846,18 +878,10 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub keep_alive_on_engine_death: bool,
 
-    /// Maximum size in bytes of an HTTP request body and of a gRPC request
-    /// message (default 32 MiB); `0` removes the limit, like the Python
-    /// frontend, which has none. It is set only through
-    /// `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`.
-    #[arg(
-        long,
-        hide = true,
-        env = "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
-        value_parser = parse_byte_count
-    )]
-    #[serde(default)]
-    pub http_max_request_body_size: Option<usize>,
+    /// The request size limit.
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub request_body: RequestBodyArgs,
 
     /// Accept any requested model name, served by the base model unless it
     /// names a loaded LoRA adapter. Replaces the deprecated
@@ -1299,11 +1323,7 @@ impl SharedRuntimeArgs {
             allow_runtime_lora_updating: self.allow_runtime_lora_updating,
             sse_keep_alive_interval: (self.sse_keep_alive_interval > 0)
                 .then(|| Duration::from_secs(self.sse_keep_alive_interval)),
-            request_body_limit_bytes: match self.http_max_request_body_size {
-                None => Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES),
-                Some(0) => None,
-                Some(limit) => Some(limit),
-            },
+            request_body_limit_bytes: self.request_body.limit_bytes(),
             max_n_sequences: self.max_n_sequences.unwrap_or(DEFAULT_MAX_N_SEQUENCES),
             max_completion_prompts: self
                 .max_completion_prompts

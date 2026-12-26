@@ -77,6 +77,9 @@ pub struct RenderConfig {
     pub media_access: MediaAccess,
     /// How many requests may prepare media at once.
     pub media_concurrency: NonZeroUsize,
+    /// Maximum size in bytes of a request body
+    /// (`VLLM_HTTP_MAX_REQUEST_BODY_SIZE`). `None` removes the limit.
+    pub request_body_limit_bytes: Option<usize>,
     pub tls: Option<TlsConfig>,
 }
 
@@ -315,7 +318,8 @@ pub async fn serve_render(
         "starting engine-free Rust render server"
     );
 
-    axum::serve(listener, crate::routes::render::build_router(state))
+    let router = crate::routes::render::build_router(state, config.request_body_limit_bytes);
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown.cancelled_owned())
         .await
         .context("render server failed")
@@ -380,6 +384,7 @@ mod tests {
             mm_processor_kwargs: Default::default(),
             media_access: Default::default(),
             media_concurrency: NonZeroUsize::MIN,
+            request_body_limit_bytes: None,
             tls: None,
         }
     }
