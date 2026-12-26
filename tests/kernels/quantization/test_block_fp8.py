@@ -171,6 +171,49 @@ def test_w8a8_block_fp8_matmul(M, N, K, block_size, out_dtype, seed):
     assert rel_diff < 0.001
 
 
+@pytest.mark.parametrize("column_major_scales", [False, True])
+@torch.inference_mode()
+def test_w8a8_block_fp8_matmul_3d_scales(column_major_scales: bool):
+    """3D activations with row-contiguous or per-batch column-major scales must
+    match the flattened 2D w8a8_triton_block_scaled_mm output."""
+    torch.manual_seed(0)
+    B, T, K, N = 4, 16, 256, 128
+    block_size = [128, 128]
+    block_n, block_k = block_size[0], block_size[1]
+    G = (K + block_k - 1) // block_k
+    n_tiles = (N + block_n - 1) // block_n
+    fp8_dtype = current_platform.fp8_dtype()
+    fp8_info = torch.finfo(fp8_dtype)
+
+    A_fp32 = (torch.rand(B, T, K, dtype=torch.float32) - 0.5) * 2 * fp8_info.max
+    A_fp8 = A_fp32.clamp(min=fp8_info.min, max=fp8_info.max).to(fp8_dtype)
+    B_fp32 = (torch.rand(N, K, dtype=torch.float32) - 0.5) * 2 * fp8_info.max
+    B_fp8 = B_fp32.clamp(min=fp8_info.min, max=fp8_info.max).to(fp8_dtype)
+
+    As_contig = torch.rand(B, T, G, dtype=torch.float32) * 1e-2 + 1e-3
+    Bs = torch.rand(n_tiles, G, dtype=torch.float32) * 1e-2 + 1e-3
+
+    if column_major_scales:
+        As_3d = torch.empty_strided((B, T, G), (T * G, 1, T), dtype=torch.float32)
+        As_3d.copy_(As_contig)
+    else:
+        As_3d = As_contig
+
+    out_3d = w8a8_triton_block_scaled_mm(
+        A_fp8, B_fp8, As_3d, Bs, block_size, torch.bfloat16
+    )
+    out_2d = w8a8_triton_block_scaled_mm(
+        A_fp8.reshape(B * T, K),
+        B_fp8,
+        As_contig.reshape(B * T, G),
+        Bs,
+        block_size,
+        torch.bfloat16,
+    ).reshape(B, T, N)
+
+    torch.testing.assert_close(out_3d, out_2d, rtol=0.0, atol=0.0)
+
+
 @pytest.mark.parametrize(
     "M,N,K",
     [

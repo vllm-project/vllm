@@ -1075,6 +1075,11 @@ def w8a8_triton_block_scaled_mm(
     assert A.shape[:-1] == As.shape[:-1] and A.is_contiguous()
     assert triton.cdiv(A.shape[-1], block_k) == As.shape[-1]
     M = A.numel() // A.shape[-1]
+    # `_w8a8_triton_block_scaled_mm` indexes `As` as 2D (M, G) via its last two
+    # strides. `reshape` is a zero-copy view for 2D or row-contiguous 3D+ scales
+    # and materializes a contiguous 2D copy for per-batch column-major or
+    # otherwise non-contiguous 3D+ scales.
+    As = As.reshape(M, As.shape[-1])
 
     assert B.ndim == 2 and Bs.ndim == 2
     N, K = B.shape
