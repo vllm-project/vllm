@@ -6851,16 +6851,17 @@ def test_hf_token_is_excluded_from_serialization(mock_resolve):
         (False, False, False, 2, 1, None),
     ],
 )
-def test_hc_sp_model_support(
-    tmp_path, enabled, supported, cuda_alike, tp_size, pp_size, error
-):
+def test_hc_sp_model_support(enabled, supported, cuda_alike, tp_size, pp_size, error):
     """Validate active HC SP configurations and ignore the flag with TP=1."""
-    from transformers import LlamaConfig
-
     from vllm.model_executor.models.registry import ModelRegistry
 
-    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
-    model = ModelConfig(str(tmp_path))
+    model = SimpleNamespace(
+        architectures=["HCModel"],
+        registry=ModelRegistry,
+        model_arch_config=SimpleNamespace(total_num_attention_heads=8),
+        multimodal_config=None,
+        verify_eplb_config=lambda parallel_config: None,
+    )
     parallel = ParallelConfig(
         enable_hc_sp=enabled,
         tensor_parallel_size=tp_size,
@@ -6874,9 +6875,13 @@ def test_hc_sp_model_support(
             return_value=cuda_alike,
         ),
         patch.object(ModelRegistry, "is_hc_sp_supported_model", return_value=supported),
-        pytest.raises(ValueError, match=error) if error else nullcontext(),
+        patch.object(ModelRegistry, "is_pp_supported_model", return_value=True),
     ):
-        model.verify_with_parallel_config(parallel)
+        if error:
+            with pytest.raises(ValueError, match=error):
+                ModelConfig.verify_with_parallel_config(model, parallel)
+        else:
+            ModelConfig.verify_with_parallel_config(model, parallel)
 
 
 @pytest.mark.parametrize(

@@ -10,7 +10,6 @@ import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CacheConfig,
-    ParallelGroup,
     get_current_vllm_config,
 )
 from vllm.config.vllm import VllmConfig
@@ -389,14 +388,6 @@ class Attention(nn.Module, AttentionLayerBase):
         # NOTE: model_config may be None during certain tests
         model_config = vllm_config.model_config
         self.use_mm_prefix = use_mm_prefix
-
-        parallel_config = vllm_config.parallel_config
-        if (
-            model_config is not None
-            and self.num_output_heads == num_heads
-            and ParallelGroup.Q_PROJ in parallel_config.tensor_parallel_group_sizes
-        ):
-            model_config.verify_dcp(parallel_config)
 
         # During model initialization, the default dtype is set as the model
         # weight and activation dtype.
