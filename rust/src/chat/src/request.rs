@@ -633,8 +633,20 @@ impl ChatOptions {
     /// and a `chat_template` key is the request's chat template, as in Python's
     /// `merge_kwargs`. Python also unsets `"auto"`; here it is an ordinary
     /// value, since the template owns what its kwargs mean.
+    ///
+    /// `enable_thinking` must be a boolean, as in Python's
+    /// `validate_chat_template`: renderers and the engine's reasoning parser
+    /// read it as the thinking switch, and a template would take a string such
+    /// as `"false"` as true.
     pub(crate) fn normalize_template_kwargs(&mut self) -> Result<()> {
         self.template_kwargs.retain(|_, value| !value.is_null());
+        if let Some(value) = self.template_kwargs.get("enable_thinking")
+            && !value.is_boolean()
+        {
+            bail_invalid_chat_template_kwargs!(
+                "template kwarg `enable_thinking` must be a boolean, got {value}"
+            );
+        }
         match self.template_kwargs.remove("chat_template") {
             // The top-level `chat_template` wins, whatever the kwarg holds.
             None => {}

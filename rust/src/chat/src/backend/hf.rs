@@ -664,6 +664,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_boolean_enable_thinking_is_rejected() {
+        let hf = r#"{"model_type":"llama"}"#;
+        let native = r#"{"model_type":"deepseek_v4"}"#;
+        let prepare = async |config_json, kwargs: serde_json::Value| {
+            let backend = backend_for_selection(
+                RendererSelection::Auto,
+                config_json,
+                r#"{"chat_template":"{{ enable_thinking }}"}"#,
+            );
+            let mut request = request_with_user_text("hello");
+            request.chat_options.template_kwargs = serde_json::from_value(kwargs).unwrap();
+            crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+                .prepare_for_tokenization(request)
+                .await
+        };
+
+        let cases = [
+            (hf, serde_json::json!({"enable_thinking": 0})),
+            (hf, serde_json::json!({"enable_thinking": "false"})),
+            (native, serde_json::json!({"enable_thinking": 0})),
+            // Also when native renderers read the `thinking` alias instead.
+            (
+                native,
+                serde_json::json!({"thinking": true, "enable_thinking": "false"}),
+            ),
+        ];
+        let mut messages = Vec::new();
+        for (config_json, kwargs) in cases {
+            let error = prepare(config_json, kwargs).await.unwrap_err();
+            assert_eq!(
+                error.kind(),
+                crate::ErrorKind::invalid_param("chat_template_kwargs")
+            );
+            messages.push(error.to_report_string());
+        }
+        expect_test::expect![[r#"
+            [
+                "template kwarg `enable_thinking` must be a boolean, got 0",
+                "template kwarg `enable_thinking` must be a boolean, got \"false\"",
+                "template kwarg `enable_thinking` must be a boolean, got 0",
+                "template kwarg `enable_thinking` must be a boolean, got \"false\"",
+            ]
+        "#]]
+        .assert_debug_eq(&messages);
+    }
+
+    #[tokio::test]
     async fn template_kwargs_chat_template_is_the_request_template() {
         const TOKENIZER_CONFIG: &str = r#"{"chat_template":"model"}"#;
         let prepare = async |trusted, chat_template: Option<&str>, kwarg: serde_json::Value| {
