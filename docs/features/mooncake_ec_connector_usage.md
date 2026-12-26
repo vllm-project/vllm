@@ -138,6 +138,11 @@ Producer and consumer must use the same `mooncake_protocol`.
 | `WITH_NVIDIA_PEERMEM` | process environment | `1` | Read by Mooncake. Set `0` on hosts without `nvidia-peermem` (DMA-BUF path). |
 | `--ec-consumer-zmq-addrs` | proxy | empty | `tcp://<ec_ip>:<ec_port>` for each PD replica. Required for Mooncake EC. |
 
+To mix caller-supplied multimodal embeddings with remote encoder outputs, include
+the full embedding tensors for local items and list the remote items in
+`ec_items` with their `mm_hash` and `transfer_id`. An item that carries only
+placeholder metadata still requires a remote embedding.
+
 Caller-supplied `prompt_embeds` stay local. When sending `ec_items` without
 `mm_hash`, list only media in prompt order. For example, a prompt embedding
 followed by one image needs just one entry for the image. Token-level EPD
