@@ -15,13 +15,15 @@ from transformers import (
 )
 
 from vllm.config import CacheConfig, VllmConfig
-from vllm.config.multimodal import BaseDummyOptions, ImageDummyOptions
+from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import get_act_fn
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import MultiModalDataItems
@@ -49,12 +51,11 @@ from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
 
 
 class Blip2ImagePixelInputs(TensorSchema):
-    """
-    Dimensions:
-        - bn: Batch size * number of images
-        - c: Number of channels (3)
-        - h: Height of each image
-        - w: Width of each image
+    """Dimensions:
+    - bn: Batch size * number of images
+    - c: Number of channels (3)
+    - h: Height of each image
+    - w: Width of each image
     """
 
     type: Literal["pixel_values"]
@@ -62,11 +63,10 @@ class Blip2ImagePixelInputs(TensorSchema):
 
 
 class Blip2ImageEmbeddingInputs(TensorSchema):
-    """
-    Dimensions:
-        - bn: Batch size * number of images
-        - f: Image feature size
-        - h: Hidden size (must match the hidden size of language model backbone)
+    """Dimensions:
+    - bn: Batch size * number of images
+    - f: Image feature size
+    - h: Hidden size (must match the hidden size of language model backbone)
     """
 
     type: Literal["image_embeds"]
@@ -445,23 +445,19 @@ class Blip2DummyInputsBuilder(BaseDummyInputsBuilder[Blip2ProcessingInfo]):
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions],
+        mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
         hf_config = self.info.get_hf_config()
         vision_config = hf_config.vision_config
 
         max_image_size = vision_config.image_size
-        num_images = mm_counts.get("image", 0)
-
-        image_overrides = mm_options.get("image")
-        assert image_overrides is None or isinstance(image_overrides, ImageDummyOptions)
 
         return {
             "image": self._get_dummy_images(
                 width=max_image_size,
                 height=max_image_size,
-                num_images=num_images,
-                overrides=image_overrides,
+                num_images=mm_counts.get("image", 0),
+                overrides=mm_options.get("image"),
             )
         }
 
@@ -508,6 +504,7 @@ class Blip2ForConditionalGeneration(
     nn.Module, SupportsLoRA, SupportsMultiModal, SupportsPP, SupportsQuant
 ):
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -534,6 +531,9 @@ class Blip2ForConditionalGeneration(
         )
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             self.vision_model = BlipVisionModel(vision_config, quant_config)
             self.query_tokens = nn.Parameter(
                 torch.zeros(
@@ -598,7 +598,9 @@ class Blip2ForConditionalGeneration(
         return image_features
 
     def _process_image_pixels(self, inputs: Blip2ImagePixelInputs) -> torch.Tensor:
-        pixel_values = inputs["data"]
+        pixel_values = self.input_norm(
+            inputs["data"], self.vision_model.embeddings.patch_embedding.weight.dtype
+        )
 
         return self._image_pixels_to_features(self.vision_model, pixel_values)
 
@@ -656,11 +658,15 @@ class Blip2ForConditionalGeneration(
         Args:
             input_ids: Flattened (concatenated) input_ids corresponding to a
                 batch.
+            positions: Flattened (concatenated) position ids corresponding to a
+                batch.
+            intermediate_tensors: Intermediate tensors from prior forward pass.
+            inputs_embeds: Optional tensor of input embeddings.
 
         Info:
             [`Blip2ImageInputs`][vllm.model_executor.models.blip2.Blip2ImageInputs]
-        """
 
+        """
         if intermediate_tensors is not None:
             inputs_embeds = None
 
@@ -687,28 +693,25 @@ class Blip2ForConditionalGeneration(
             tower_model="vision_model",
         )
 
-    def get_num_mm_encoder_tokens(
+    def get_mm_lora_token_counts(
         self,
-        num_image_tokens: int,
-    ) -> int:
-        if num_image_tokens <= 0:
-            return 0
-        assert num_image_tokens % self.config.num_query_tokens == 0, (
-            "The number of image tokens must be a multiple of "
-            "the number of query tokens."
+        *,
+        modality: str,
+        mm_kwargs: MultiModalKwargsItem | None,
+        num_mm_embeds: int,
+    ) -> tuple[int, int | None]:
+        del modality
+        if num_mm_embeds <= 0:
+            return 0, 0
+        num_query_tokens = self.config.num_query_tokens
+        # A sizing budget can include leftover tokens that cannot fit an image.
+        if mm_kwargs is not None:
+            assert num_mm_embeds % num_query_tokens == 0, (
+                "The number of image tokens must be a multiple of "
+                "the number of query tokens."
+            )
+        num_images = num_mm_embeds // num_query_tokens
+        return (
+            num_images * self._vision_tokens_per_image,
+            num_images * num_query_tokens,
         )
-        num_images = num_image_tokens / self.config.num_query_tokens
-        return num_images * self._vision_tokens_per_image
-
-    def get_num_mm_connector_tokens(
-        self,
-        num_vision_tokens: int,
-    ) -> int:
-        if num_vision_tokens <= 0:
-            return 0
-        assert num_vision_tokens % self._vision_tokens_per_image == 0, (
-            "The number of vision tokens must be a multiple of "
-            "the number of tokens per image."
-        )
-        num_images = num_vision_tokens / self._vision_tokens_per_image
-        return num_images * self.config.num_query_tokens

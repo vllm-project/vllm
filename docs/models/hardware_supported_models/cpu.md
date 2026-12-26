@@ -12,17 +12,17 @@
 
 ## Deploy from a vLLM Recipe
 
-The **Recipe** column below links to validated Xeon 6 configurations when
-available. Use the Recipe conversion tool to generate `config.yaml` and
-`env.sh`; see the
-[Recipes conversion tool README](../../../tools/recipes/README.md) for usage.
+The **Recipe** column below links to published Xeon 6 configurations when
+available. Open a recipe to review the latest deployment configuration for the
+model and hardware.
 
-Load the generated environment before starting vLLM:
+For one-step deployment with the pre-built CPU image, see
+[Serve with vLLM Recipes](../../getting_started/installation/cpu.md#serve-with-vllm-recipes).
+The image includes the Recipes tool, which can retrieve the latest published
+recipe, apply Xeon hardware detection, and start `vllm serve`.
 
-```bash
-source env.sh
-vllm serve --config config.yaml
-```
+For converter usage and interactive model/hardware discovery, see the
+[Recipes tool documentation](https://github.com/vllm-project/vllm/blob/main/tools/recipes/README.md).
 
 ## Recommended Models
 
@@ -56,6 +56,8 @@ vllm serve --config config.yaml
 | Qwen/Qwen3-14B-AWQ | Qwen3ForCausalLM | ✅ | [Xeon 6](https://recipes.vllm.ai/Qwen/Qwen3-14B?hardware=xeon6&variant=awq) |
 | Qwen/Qwen3-30B-A3B | Qwen3MoeForCausalLM | ✅ | [Xeon 6](https://recipes.vllm.ai/Qwen/Qwen3-30B-A3B?hardware=xeon6) |
 | Qwen/Qwen3-30B-A3B-Instruct-2507-FP8 | Qwen3MoeForCausalLM | ✅ | — |
+| Qwen/Qwen3.8-Flash-Next-FP8 | Qwen4ExpForConditionalGeneration | ✅ (text-only) | — |
+| Qwen/Qwen4-35B-A3B-FP8 | Qwen4MoeForConditionalGeneration | ✅ (text-only) | — |
 | Qwen/QwQ-32B | Qwen2ForCausalLM | ✅ | [Xeon 6](https://recipes.vllm.ai/Qwen/QwQ-32B?hardware=xeon6) |
 | Qwen/QwQ-32B-AWQ | Qwen2ForCausalLM | ✅ | [Xeon 6](https://recipes.vllm.ai/Qwen/QwQ-32B?hardware=xeon6&variant=awq) |
 | Qwen/Qwen1.5-0.5B-Chat-GPTQ-Int4 | Qwen2ForCausalLM | ✅ | — |
@@ -65,6 +67,13 @@ vllm serve --config config.yaml
 | microsoft/Phi-4-reasoning | Phi3ForCausalLM | ✅ | [Xeon 6](https://recipes.vllm.ai/microsoft/Phi-4-reasoning?hardware=xeon6) |
 | mistralai/Mistral-7B-Instruct-v0.2 | MistralForCausalLM | ✅ | — |
 | TheBloke/Mistral-7B-Instruct-v0.2-AWQ | MistralForCausalLM | ✅ | — |
+
+!!! note "Qwen4 MoE / Qwen3.8-Flash-Next on CPU"
+    These models need an x86-64 CPU with AMX, the CPU build with Triton-CPU, and
+    `--language-model-only`. Activations and the KV cache are BF16. MTP
+    speculative decoding is supported, for example
+    `--speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'`;
+    LoRA, pipeline parallelism and sequence-parallel MoE are not.
 
 ### Multimodal Language Models
 

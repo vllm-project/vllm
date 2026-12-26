@@ -19,7 +19,12 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
     Transition,
 )
-from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
+from vllm.parser.engine.streaming_parser_engine import (
+    StreamingParserEngine,
+    _build_drop_info,
+)
+from vllm.parser.mistral import mistral_config
+from vllm.tokenizers import get_tokenizer
 
 
 def _hermes_config() -> ParserEngineConfig:
@@ -201,9 +206,11 @@ class TestStreaming:
         "text",
         [
             '<tool_call>{"name": "get", "arguments": {"x": "hello"}}</tool_call>',
-            '<tool_call>{"name": "f", "arguments": '
-            '{"items": [1, [2, 3]], "obj": {"k": "v"}}}'
-            "</tool_call>",
+            (
+                '<tool_call>{"name": "f", "arguments": '
+                '{"items": [1, [2, 3]], "obj": {"k": "v"}}}'
+                "</tool_call>"
+            ),
         ],
         ids=["flat_args", "nested_arrays"],
     )
@@ -785,9 +792,7 @@ class TestRegexTerminalInfraRemoved:
     matching loop were removed."""
 
     def test_terminal_def_no_priority(self):
-        import regex as re
-
-        td = TerminalDef(name="X", pattern=re.compile("x"))
+        td = TerminalDef(name="X", literal="x")
         assert not hasattr(td, "priority")
 
     def test_lexer_shape_no_regex_terminals(self):
@@ -801,7 +806,6 @@ class TestRegexTerminalInfraRemoved:
         names = {d.name for d in defs}
         assert names == {"TOOL_START", "TOOL_END"}
         for d in defs:
-            assert d.is_literal
             assert d.literal in ("<tool_call>", "</tool_call>")
 
 
@@ -953,3 +957,77 @@ class TestSkipToolParsingFromMessageHeader:
         assert types[0] == EventType.TEXT_CHUNK
         assert events[0].value == "<tool_call>"
         assert engine._message_header_buffer == ""
+
+
+# ── Terminals with several spellings ──────────────────────────────────
+
+
+def _alias_config() -> ParserEngineConfig:
+    """`TOOL_START` has a canonical spelling and one corrupted alias."""
+    return ParserEngineConfig(
+        name="alias_test",
+        terminals={"TOOL_START": ("<tc>", "<tcx>"), "TOOL_END": "</tc>"},
+        transitions={
+            (ParserState.CONTENT, "TOOL_START"): Transition(
+                ParserState.TOOL_ARGS,
+                (EventType.TOOL_CALL_START,),
+            ),
+            (ParserState.TOOL_ARGS, "TOOL_END"): Transition(
+                ParserState.CONTENT,
+                (EventType.TOOL_CALL_END,),
+            ),
+        },
+        content_events={
+            ParserState.CONTENT: EventType.TEXT_CHUNK,
+            ParserState.TOOL_ARGS: EventType.ARG_VALUE_CHUNK,
+        },
+        tool_args_json=False,
+    )
+
+
+class TestTerminalAliases:
+    def test_terminal_defs_expand_every_spelling(self):
+        defs = terminals_from_literals({"A": ("x", "y"), "B": "z"})
+        assert [(d.name, d.literal) for d in defs] == [
+            ("A", "x"),
+            ("A", "y"),
+            ("B", "z"),
+        ]
+
+    def test_terminal_literal_is_canonical_spelling(self):
+        cfg = _alias_config()
+        assert cfg.terminal_literal("TOOL_START") == "<tc>"
+        assert cfg.terminal_literal("TOOL_END") == "</tc>"
+        assert cfg.terminal_literal("MISSING") is None
+        assert cfg.terminal_literals == {"<tc>", "<tcx>", "</tc>"}
+
+    @pytest.mark.parametrize("spelling", ["<tc>", "<tcx>"])
+    @pytest.mark.parametrize("char_by_char", [False, True])
+    def test_every_spelling_shares_transitions(self, spelling, char_by_char):
+        engine = StreamingParserEngine(_alias_config(), None)
+        text = f"{spelling}a</tc>"
+        events = []
+        for chunk in list(text) if char_by_char else [text]:
+            events.extend(engine.feed(chunk, []))
+        events.extend(engine.finish())
+        assert [e.type for e in events] == [
+            EventType.TOOL_CALL_START,
+            EventType.ARG_VALUE_CHUNK,
+            EventType.TOOL_CALL_END,
+        ]
+
+
+def test_drop_info_is_built_once_across_requests():
+    tokenizer = get_tokenizer(
+        tokenizer_name="mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+        tokenizer_mode="mistral",
+    )
+    config = mistral_config(reasoning_encoding="text")
+
+    assert _build_drop_info(config, tokenizer) is _build_drop_info(config, tokenizer)
+
+    text = "Hello[IMG] world"
+    first = StreamingParserEngine(config, tokenizer).parse_complete(text)
+    second = StreamingParserEngine(config, tokenizer).parse_complete(text)
+    assert first == second
+    assert "".join(e.value for e in first) == "Hello world"

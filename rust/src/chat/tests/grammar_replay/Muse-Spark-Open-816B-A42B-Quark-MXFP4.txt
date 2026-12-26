@@ -1,0 +1,550 @@
+# auto (from_token_zero)
+sequence
+  star
+    or
+      sequence
+        sequence
+          ` to=self`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+      sequence
+        sequence
+          ` to=commentary`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+  or
+    sequence
+      or
+        sequence
+          sequence
+            ` to=get_weather`
+            token 200023
+          `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+          tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          `</atem:invoke>\n</atem:function_calls>`
+        sequence
+          sequence
+            ` to=add`
+            token 200023
+          `<atem:function_calls>\n<atem:invoke name="add">\n`
+          sequence
+            tag `<atem:parameter name="y">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+            tag `<atem:parameter name="x">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+            tag `<atem:parameter name="items">` json(string[]) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          `</atem:invoke>\n</atem:function_calls>`
+      star
+        sequence
+          token 200007
+          sequence
+            token 200022
+            `assistant`
+          star
+            or
+              sequence
+                sequence
+                  ` to=self`
+                  token 200023
+                tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+                sequence
+                  token 200022
+                  `assistant`
+              sequence
+                sequence
+                  ` to=commentary`
+                  token 200023
+                tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+                sequence
+                  token 200022
+                  `assistant`
+          or
+            sequence
+              sequence
+                ` to=get_weather`
+                token 200023
+              `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+              tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+              `</atem:invoke>\n</atem:function_calls>`
+            sequence
+              sequence
+                ` to=add`
+                token 200023
+              `<atem:function_calls>\n<atem:invoke name="add">\n`
+              sequence
+                tag `<atem:parameter name="y">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+                tag `<atem:parameter name="x">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+                tag `<atem:parameter name="items">` json(string[]) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+              `</atem:invoke>\n</atem:function_calls>`
+    sequence
+      sequence
+        ` to=user`
+        token 200023
+      text excluding [`<|eom|>`, `<|start|>`, `<|message|>`]
+
+# required (from_token_zero)
+sequence
+  star
+    or
+      sequence
+        sequence
+          ` to=self`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+      sequence
+        sequence
+          ` to=commentary`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+  sequence
+    or
+      sequence
+        sequence
+          ` to=get_weather`
+          token 200023
+        `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+        tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+        `</atem:invoke>\n</atem:function_calls>`
+      sequence
+        sequence
+          ` to=add`
+          token 200023
+        `<atem:function_calls>\n<atem:invoke name="add">\n`
+        sequence
+          tag `<atem:parameter name="y">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          tag `<atem:parameter name="x">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          tag `<atem:parameter name="items">` json(string[]) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+        `</atem:invoke>\n</atem:function_calls>`
+    star
+      sequence
+        token 200007
+        sequence
+          token 200022
+          `assistant`
+        star
+          or
+            sequence
+              sequence
+                ` to=self`
+                token 200023
+              tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+              sequence
+                token 200022
+                `assistant`
+            sequence
+              sequence
+                ` to=commentary`
+                token 200023
+              tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+              sequence
+                token 200022
+                `assistant`
+        or
+          sequence
+            sequence
+              ` to=get_weather`
+              token 200023
+            `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+            tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+            `</atem:invoke>\n</atem:function_calls>`
+          sequence
+            sequence
+              ` to=add`
+              token 200023
+            `<atem:function_calls>\n<atem:invoke name="add">\n`
+            sequence
+              tag `<atem:parameter name="y">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+              tag `<atem:parameter name="x">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+              tag `<atem:parameter name="items">` json(string[]) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+            `</atem:invoke>\n</atem:function_calls>`
+
+# named (from_token_zero)
+sequence
+  star
+    or
+      sequence
+        sequence
+          ` to=self`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+      sequence
+        sequence
+          ` to=commentary`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+  or
+    sequence
+      sequence
+        ` to=get_weather`
+        token 200023
+      `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+      tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+      `</atem:invoke>\n</atem:function_calls>`
+
+# none_schema (from_token_zero)
+sequence
+  star
+    sequence
+      sequence
+        ` to=self`
+        token 200023
+      tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+      sequence
+        token 200022
+        `assistant`
+  sequence
+    sequence
+      ` to=user`
+      token 200023
+    json({ answer: string })
+
+# auto_schema_content, auto_schema_calls, auto_schema_content_then_calls (from_token_zero)
+or
+  sequence
+    star
+      sequence
+        sequence
+          ` to=self`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+    optional
+      sequence
+        sequence
+          sequence
+            ` to=commentary`
+            token 200023
+          tag `` json({ answer: string }) token 200007
+          sequence
+            token 200022
+            `assistant`
+        star
+          sequence
+            sequence
+              ` to=self`
+              token 200023
+            tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+            sequence
+              token 200022
+              `assistant`
+    sequence
+      or
+        sequence
+          sequence
+            ` to=get_weather`
+            token 200023
+          `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+          tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          `</atem:invoke>\n</atem:function_calls>`
+        sequence
+          sequence
+            ` to=add`
+            token 200023
+          `<atem:function_calls>\n<atem:invoke name="add">\n`
+          sequence
+            tag `<atem:parameter name="y">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+            tag `<atem:parameter name="x">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+            tag `<atem:parameter name="items">` json(string[]) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          `</atem:invoke>\n</atem:function_calls>`
+      star
+        sequence
+          token 200007
+          sequence
+            token 200022
+            `assistant`
+          star
+            sequence
+              sequence
+                ` to=self`
+                token 200023
+              tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+              sequence
+                token 200022
+                `assistant`
+          or
+            sequence
+              sequence
+                ` to=get_weather`
+                token 200023
+              `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+              tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+              `</atem:invoke>\n</atem:function_calls>`
+            sequence
+              sequence
+                ` to=add`
+                token 200023
+              `<atem:function_calls>\n<atem:invoke name="add">\n`
+              sequence
+                tag `<atem:parameter name="y">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+                tag `<atem:parameter name="x">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+                tag `<atem:parameter name="items">` json(string[]) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+              `</atem:invoke>\n</atem:function_calls>`
+  sequence
+    star
+      sequence
+        sequence
+          ` to=self`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+    sequence
+      sequence
+        ` to=user`
+        token 200023
+      json({ answer: string })
+
+# auto_schema_single_call (from_token_zero)
+or
+  sequence
+    star
+      sequence
+        sequence
+          ` to=self`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+    optional
+      sequence
+        sequence
+          sequence
+            ` to=commentary`
+            token 200023
+          tag `` json({ answer: string }) token 200007
+          sequence
+            token 200022
+            `assistant`
+        star
+          sequence
+            sequence
+              ` to=self`
+              token 200023
+            tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+            sequence
+              token 200022
+              `assistant`
+    or
+      sequence
+        sequence
+          ` to=get_weather`
+          token 200023
+        `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+        tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+        `</atem:invoke>\n</atem:function_calls>`
+      sequence
+        sequence
+          ` to=add`
+          token 200023
+        `<atem:function_calls>\n<atem:invoke name="add">\n`
+        sequence
+          tag `<atem:parameter name="y">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          tag `<atem:parameter name="x">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          tag `<atem:parameter name="items">` json(string[]) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+        `</atem:invoke>\n</atem:function_calls>`
+  sequence
+    star
+      sequence
+        sequence
+          ` to=self`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+    sequence
+      sequence
+        ` to=user`
+        token 200023
+      json({ answer: string })
+
+# required_schema (from_token_zero)
+sequence
+  star
+    sequence
+      sequence
+        ` to=self`
+        token 200023
+      tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+      sequence
+        token 200022
+        `assistant`
+  optional
+    sequence
+      sequence
+        sequence
+          ` to=commentary`
+          token 200023
+        tag `` json({ answer: string }) token 200007
+        sequence
+          token 200022
+          `assistant`
+      star
+        sequence
+          sequence
+            ` to=self`
+            token 200023
+          tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+          sequence
+            token 200022
+            `assistant`
+  sequence
+    or
+      sequence
+        sequence
+          ` to=get_weather`
+          token 200023
+        `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+        tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+        `</atem:invoke>\n</atem:function_calls>`
+      sequence
+        sequence
+          ` to=add`
+          token 200023
+        `<atem:function_calls>\n<atem:invoke name="add">\n`
+        sequence
+          tag `<atem:parameter name="y">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          tag `<atem:parameter name="x">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          tag `<atem:parameter name="items">` json(string[]) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+        `</atem:invoke>\n</atem:function_calls>`
+    star
+      sequence
+        token 200007
+        sequence
+          token 200022
+          `assistant`
+        star
+          sequence
+            sequence
+              ` to=self`
+              token 200023
+            tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+            sequence
+              token 200022
+              `assistant`
+        or
+          sequence
+            sequence
+              ` to=get_weather`
+              token 200023
+            `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+            tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+            `</atem:invoke>\n</atem:function_calls>`
+          sequence
+            sequence
+              ` to=add`
+              token 200023
+            `<atem:function_calls>\n<atem:invoke name="add">\n`
+            sequence
+              tag `<atem:parameter name="y">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+              tag `<atem:parameter name="x">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+              tag `<atem:parameter name="items">` json(string[]) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+            `</atem:invoke>\n</atem:function_calls>`
+
+# auto_schema_commentary_calls (from_token_zero)
+sequence
+  star
+    or
+      sequence
+        sequence
+          ` to=self`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+      sequence
+        sequence
+          ` to=commentary`
+          token 200023
+        tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+        sequence
+          token 200022
+          `assistant`
+  or
+    sequence
+      or
+        sequence
+          sequence
+            ` to=get_weather`
+            token 200023
+          `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+          tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          `</atem:invoke>\n</atem:function_calls>`
+        sequence
+          sequence
+            ` to=add`
+            token 200023
+          `<atem:function_calls>\n<atem:invoke name="add">\n`
+          sequence
+            tag `<atem:parameter name="y">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+            tag `<atem:parameter name="x">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+            tag `<atem:parameter name="items">` json(string[]) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+          `</atem:invoke>\n</atem:function_calls>`
+      star
+        sequence
+          token 200007
+          sequence
+            token 200022
+            `assistant`
+          star
+            or
+              sequence
+                sequence
+                  ` to=self`
+                  token 200023
+                tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+                sequence
+                  token 200022
+                  `assistant`
+              sequence
+                sequence
+                  ` to=commentary`
+                  token 200023
+                tag `` text excluding [`<|eom|>`, `<|start|>`, `<|message|>`] token 200007
+                sequence
+                  token 200022
+                  `assistant`
+          or
+            sequence
+              sequence
+                ` to=get_weather`
+                token 200023
+              `<atem:function_calls>\n<atem:invoke name="get_weather">\n`
+              tag `<atem:parameter name="location">` text excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+              `</atem:invoke>\n</atem:function_calls>`
+            sequence
+              sequence
+                ` to=add`
+                token 200023
+              `<atem:function_calls>\n<atem:invoke name="add">\n`
+              sequence
+                tag `<atem:parameter name="y">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+                tag `<atem:parameter name="x">` json(number) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+                tag `<atem:parameter name="items">` json(string[]) excluding [`</atem:parameter>`, `</atem:invoke>`] `</atem:parameter>\n`
+              `</atem:invoke>\n</atem:function_calls>`
+    sequence
+      sequence
+        ` to=user`
+        token 200023
+      json({ answer: string })

@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
 from typing import TYPE_CHECKING, overload
 
 import torch
 import torch.nn as nn
-from transformers import PretrainedConfig
+from transformers import PreTrainedConfig
 
 from vllm.config.lora import LoRAConfig
 
@@ -32,18 +31,6 @@ class BaseLayerWithLoRA(nn.Module):
         raise AttributeError(
             f"{type(self).__name__!r} object has no attribute {name!r}"
         )
-
-    def load_weights(
-        self, weights: Iterable[tuple[str, torch.Tensor]]
-    ) -> Iterable[str]:
-        """Load checkpoint weights into the wrapped base layer."""
-        base_load_weights = getattr(self.base_layer, "load_weights", None)
-        if callable(base_load_weights):
-            return base_load_weights(weights)
-
-        from vllm.model_executor.models.utils import AutoWeightsLoader
-
-        return AutoWeightsLoader(self.base_layer).load_weights(weights)
 
     @overload
     def slice_lora_a(
@@ -73,7 +60,7 @@ class BaseLayerWithLoRA(nn.Module):
         self,
         max_loras: int,
         lora_config: LoRAConfig,
-        model_config: PretrainedConfig | None = None,
+        model_config: PreTrainedConfig | None = None,
     ) -> None:
         """Initializes lora matrices."""
         ...
@@ -103,7 +90,7 @@ class BaseLayerWithLoRA(nn.Module):
         source_layer: nn.Module,
         lora_config: LoRAConfig,
         packed_modules_list: list,
-        model_config: PretrainedConfig | None = None,
+        model_config: PreTrainedConfig | None = None,
     ) -> bool:
         """Returns True if the layer can be replaced by this LoRA layer."""
         raise NotImplementedError

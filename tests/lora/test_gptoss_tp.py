@@ -7,10 +7,29 @@ import pytest
 import vllm
 from vllm.lora.request import LoRARequest
 from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_humming
 
 from ..utils import multi_gpu_test
 
 MODEL_PATH = "openai/gpt-oss-20b"
+
+MXFP4_BACKENDS = [
+    "auto",
+    pytest.param(
+        "marlin",
+        marks=pytest.mark.skipif(
+            current_platform.is_rocm() or current_platform.is_xpu(),
+            reason="marlin not supported",
+        ),
+    ),
+    pytest.param(
+        "humming",
+        marks=pytest.mark.skipif(
+            not current_platform.is_cuda() or not has_humming(),
+            reason="humming not supported",
+        ),
+    ),
+]
 
 PROMPT_TEMPLATE = """<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.
 Knowledge cutoff: 2024-06
@@ -64,7 +83,13 @@ def _enable_deterministic_lora_shrink(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
 
-def generate_and_test(llm: vllm.LLM, lora_path: str, lora_id: int) -> None:
+def generate_and_test(
+    llm: vllm.LLM,
+    lora_path: str,
+    lora_id: int,
+    *,
+    is_3d_lora_weight: bool = False,
+) -> None:
     prompts = [
         PROMPT_TEMPLATE.format(
             context="Give the average number of working horses on farms with more than 5000 total horses."  # noqa: E501
@@ -80,7 +105,11 @@ def generate_and_test(llm: vllm.LLM, lora_path: str, lora_id: int) -> None:
     outputs = llm.generate(
         prompts,
         sampling_params,
-        lora_request=LoRARequest(str(lora_id), lora_id, lora_path) if lora_id else None,
+        lora_request=LoRARequest(
+            str(lora_id), lora_id, lora_path, is_3d_lora_weight=is_3d_lora_weight
+        )
+        if lora_id
+        else None,
     )
     # Print the outputs.
     generated_texts: list[str] = []
@@ -102,29 +131,18 @@ def generate_and_test(llm: vllm.LLM, lora_path: str, lora_id: int) -> None:
             )
 
 
-@pytest.mark.parametrize(
-    "mxfp4_use_marlin",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.skipif(
-                current_platform.is_rocm() or current_platform.is_xpu(),
-                reason="marlin not supported",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("mxfp4_backend", MXFP4_BACKENDS)
 @pytest.mark.parametrize("specialize_active_lora", [True, False])
 def test_gpt_oss_lora(
+    vllm_runner,
     gptoss20b_lora_files,
-    mxfp4_use_marlin,
+    mxfp4_backend,
     specialize_active_lora,
     monkeypatch: pytest.MonkeyPatch,
 ):
     _enable_deterministic_lora_shrink(monkeypatch)
 
-    llm = vllm.LLM(
+    with vllm_runner(
         MODEL_PATH,
         max_model_len=1024,
         enable_lora=True,
@@ -133,41 +151,30 @@ def test_gpt_oss_lora(
         max_num_seqs=2,
         max_num_batched_tokens=2048,
         specialize_active_lora=specialize_active_lora,
-        moe_backend="marlin" if mxfp4_use_marlin else "auto",
-        linear_backend="marlin" if mxfp4_use_marlin else "auto",
+        moe_backend=mxfp4_backend,
+        linear_backend=mxfp4_backend,
         compilation_config=vllm.config.CompilationConfig(  # Avoid OOM
             cudagraph_specialize_lora=False,
         ),
-    )
-
-    generate_and_test(llm, gptoss20b_lora_files, lora_id=1)
-    generate_and_test(llm, gptoss20b_lora_files, lora_id=2)
+        enable_chunked_prefill=None,
+    ) as runner:
+        generate_and_test(runner.llm, gptoss20b_lora_files, lora_id=1)
+        generate_and_test(runner.llm, gptoss20b_lora_files, lora_id=2)
 
 
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.parametrize("fully_sharded_loras", [False, True])
-@pytest.mark.parametrize(
-    "mxfp4_use_marlin",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.skipif(
-                current_platform.is_rocm() or current_platform.is_xpu(),
-                reason="marlin not supported",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("mxfp4_backend", MXFP4_BACKENDS)
 def test_gpt_oss_lora_tp2(
+    vllm_runner,
     gptoss20b_lora_files,
     fully_sharded_loras,
-    mxfp4_use_marlin,
+    mxfp4_backend,
     monkeypatch: pytest.MonkeyPatch,
 ):
     _enable_deterministic_lora_shrink(monkeypatch)
 
-    llm = vllm.LLM(
+    with vllm_runner(
         MODEL_PATH,
         max_model_len=1024,
         enable_lora=True,
@@ -178,12 +185,41 @@ def test_gpt_oss_lora_tp2(
         gpu_memory_utilization=0.8,
         fully_sharded_loras=fully_sharded_loras,
         enable_expert_parallel=not fully_sharded_loras,
-        moe_backend="marlin" if mxfp4_use_marlin else "auto",
-        linear_backend="marlin" if mxfp4_use_marlin else "auto",
+        moe_backend=mxfp4_backend,
+        linear_backend=mxfp4_backend,
         compilation_config=vllm.config.CompilationConfig(
             cudagraph_specialize_lora=False,
         ),
-    )
+        enable_chunked_prefill=None,
+    ) as runner:
+        generate_and_test(runner.llm, gptoss20b_lora_files, lora_id=1)
+        generate_and_test(runner.llm, gptoss20b_lora_files, lora_id=2)
 
-    generate_and_test(llm, gptoss20b_lora_files, lora_id=1)
-    generate_and_test(llm, gptoss20b_lora_files, lora_id=2)
+
+def test_gpt_oss_lora_mixed_moe_format(
+    vllm_runner,
+    gptoss20b_lora_files,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _enable_deterministic_lora_shrink(monkeypatch)
+
+    with vllm_runner(
+        MODEL_PATH,
+        max_model_len=1024,
+        enable_lora=True,
+        enable_mixed_moe_lora_format=True,
+        max_loras=2,
+        max_lora_rank=8,
+        max_num_seqs=2,
+        max_num_batched_tokens=2048,
+        compilation_config=vllm.config.CompilationConfig(
+            cudagraph_specialize_lora=False,
+        ),
+        enable_chunked_prefill=None,
+    ) as runner:
+        generate_and_test(
+            runner.llm, gptoss20b_lora_files, lora_id=1, is_3d_lora_weight=True
+        )
+        generate_and_test(
+            runner.llm, gptoss20b_lora_files, lora_id=2, is_3d_lora_weight=True
+        )

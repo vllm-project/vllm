@@ -8,14 +8,35 @@ chunk never covers a prefill without context (which is why the partial no
 longer needs an empty-span masking pass).
 """
 
+import warnings
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+import vllm.utils.gpu_sync_debug as gsd
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
 from vllm.model_executor.layers.attention.mla_attention import (
+    accumulate_mla_context_chunk,
     build_mla_chunked_context_metadata,
     init_mla_context_partial,
     reorg_kvcache,
 )
+from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    SparseMLACommonMetadata,
+    SparseMLACommonMetadataBuilder,
+)
+from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.ops.merge_attn_states import _merge_attn_states_torch
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 BLOCK_SIZE = 16
 
@@ -45,6 +66,179 @@ def build_chunked_context(
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sparse_context_lengths_do_not_force_gpu_sync(monkeypatch):
+    """Sparse MLA must pin computed context lengths before the H2D copy."""
+    builder = SimpleNamespace(
+        _context_lens_cpu=torch.empty(2, dtype=torch.int32, pin_memory=True),
+        _align_chunked_context_indptr=False,
+        chunked_prefill_workspace=torch.empty((2048, 1)),
+        chunked_prefill_workspace_size=1024,
+        kv_cache_spec=SimpleNamespace(block_size=BLOCK_SIZE),
+        device=torch.device("cuda"),
+        dcp_world_size=1,
+        dcp_local_block_size=1,
+        dcp_virtual_block_size=1,
+        dcp_manager=None,
+    )
+    common_metadata = SimpleNamespace(
+        seq_lens_cpu_upper_bound=torch.tensor([17, 2052, 324], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 1, 5, 9], dtype=torch.int32),
+    )
+    monkeypatch.setattr(gsd, "_SYNC_CHECK_MODE", "error")
+    monkeypatch.setattr(gsd, "_sync_check_enabled", True)
+    gsd._install_copy_checkers()
+    metadata = gsd.with_gpu_sync_check(
+        SparseMLACommonMetadataBuilder._build_chunked_context_fields
+    )(
+        builder,
+        common_metadata,
+        num_decodes=1,
+        num_prefills=2,
+        prefill_query_lens_cpu=torch.tensor([4, 4], dtype=torch.int32),
+    )
+    assert metadata is not None
+    assert metadata.context_lens.device.type == "cuda"
+    assert metadata.context_lens.tolist() == [2048, 320]
+
+
+@pytest.mark.parametrize("pcp_world_size", [1, 2, 4])
+def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
+    """Zigzag PCP preallocates _context_lens_cpu to 2 * max_num_seqs in __init__."""
+    max_num_seqs = 4
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=BLOCK_SIZE),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            prefill_context_parallel_size=pcp_world_size,
+            distributed_executor_backend="mp",
+        ),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=256,
+            max_model_len=256,
+            is_encoder_decoder=False,
+        ),
+    )
+    vllm_config.model_config = SimpleNamespace(  # type: ignore[assignment]
+        dtype=torch.bfloat16,
+        max_model_len=256,
+        hf_text_config=SimpleNamespace(
+            index_topk=128,
+            kv_lora_rank=16,
+            qk_nope_head_dim=16,
+            qk_rope_head_dim=8,
+            v_head_dim=16,
+        ),
+        model_arch_config=SimpleNamespace(total_num_attention_heads=4),
+    )
+    vllm_config.compilation_config.static_forward_context["layer"] = SimpleNamespace(  # type: ignore[assignment]
+        prefill_backend=None,
+        kv_cache_dtype="auto",
+        impl=SimpleNamespace(masked_mha_available=False),
+        get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "FLASHMLA_SPARSE"),
+        use_shardq=False,
+    )
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=24,
+        dtype=torch.bfloat16,
+    )
+
+    builder: SparseMLACommonMetadataBuilder[SparseMLACommonMetadata] = (
+        SparseMLACommonMetadataBuilder(
+            kv_cache_spec,
+            ["layer"],
+            vllm_config,
+            torch.device("cpu"),
+        )
+    )
+
+    expected_capacity = max_num_seqs if pcp_world_size == 1 else 2 * max_num_seqs
+    assert builder._context_lens_cpu.shape == (expected_capacity,)
+
+    if pcp_world_size > 1:
+        num_prefills = 2 * max_num_seqs
+        initial_ptr = builder._context_lens_cpu.data_ptr()
+        expected_context_lens = [BLOCK_SIZE * (i + 1) for i in range(num_prefills)]
+        query_len = 4
+        seq_lens = torch.tensor(
+            [c + query_len for c in expected_context_lens], dtype=torch.int32
+        )
+        query_start_loc = torch.arange(
+            0, (num_prefills + 1) * query_len, query_len, dtype=torch.int32
+        )
+        common_metadata = CommonAttentionMetadata(
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc,
+            seq_lens=seq_lens,
+            seq_lens_cpu_upper_bound=seq_lens,
+            num_reqs=num_prefills,
+            num_actual_tokens=num_prefills * query_len,
+            max_query_len=query_len,
+            max_seq_len=int(seq_lens[-1].item()),
+            block_table_tensor=torch.zeros((num_prefills, 1), dtype=torch.int32),
+            slot_mapping=torch.arange(num_prefills * query_len, dtype=torch.int64),
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            metadata = builder._build_chunked_context_fields(
+                common_metadata,
+                num_decodes=0,
+                num_prefills=num_prefills,
+                prefill_query_lens_cpu=torch.full(
+                    (num_prefills,), query_len, dtype=torch.int32
+                ),
+            )
+        assert not [w for w in caught if "resized" in str(w.message)]
+        assert builder._context_lens_cpu.data_ptr() == initial_ptr
+        assert metadata is not None
+        assert metadata.context_lens.tolist() == expected_context_lens
+
+
+@pytest.mark.parametrize("pcp_partitioned", [False, True])
+def test_sparse_mla_builder_propagates_pcp_partitioned(pcp_partitioned: bool):
+    """SparseMLACommonMetadataBuilder must forward pcp_partitioned to metadata."""
+    builder = object.__new__(SparseMLACommonMetadataBuilder)
+    builder.metadata_cls = SparseMLACommonMetadata
+    builder.reorder_batch_threshold = None
+    builder.use_pcp = True
+    builder.use_shardq = False
+    builder.dcp_shardq = None
+    builder._prefill_backend = None
+    builder.vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None)
+    )
+    builder.kv_cache_spec = SimpleNamespace(block_size=BLOCK_SIZE)
+    builder.topk_tokens = 128
+    builder.cp_kv_cache_interleave_size = 1
+    builder.device = torch.device("cpu")
+    builder._build_req_id_per_token = lambda _: torch.zeros(4, dtype=torch.int32)
+    builder._build_prefill_fields = lambda *_: (
+        torch.tensor([0, 4], dtype=torch.int32),
+        4,
+        torch.tensor([4], dtype=torch.int32),
+    )
+
+    common_attn_metadata = SimpleNamespace(
+        num_reqs=1,
+        max_query_len=4,
+        max_seq_len=4,
+        num_actual_tokens=4,
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        slot_mapping=torch.arange(4, dtype=torch.int64),
+        block_table_tensor=torch.zeros((1, 1), dtype=torch.int32),
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        pcp_partitioned=pcp_partitioned,
+    )
+    metadata = builder.build(
+        common_prefix_len=0, common_attn_metadata=common_attn_metadata
+    )
+    assert metadata.pcp_partitioned is pcp_partitioned
+
+
 @pytest.mark.parametrize(
     "context_lens,workspace_size",
     [
@@ -57,6 +251,9 @@ def build_chunked_context(
         ([1024, 1024, 1024], 1024),
         # Unaligned tails.
         ([37, 1000, 5], 1024),
+        # A zero-context request between active requests must not become an
+        # empty TRTLLM ragged-attention row.
+        ([4, 0, 2], 1024),
         ([1], 1024),
     ],
 )
@@ -70,10 +267,12 @@ def test_chunks_gather_every_context_row_exactly_once(context_lens, workspace_si
     query_lens = [4] * len(context_lens)
     metadata = build_chunked_context(context_lens, query_lens, workspace_size)
     assert metadata is not None
+    assert metadata.context_lens.tolist() == context_lens
 
     gathered: dict[int, list[tuple[int, int]]] = {}
     previous_request_start = -1
     for chunk in metadata.chunks:
+        assert chunk.all_rows_active
         assert chunk.num_context_tokens <= workspace_size
         assert chunk.num_context_tokens == int(chunk.cu_seq_lens[-1])
         assert chunk.token_to_seq.shape[0] == chunk.num_context_tokens
@@ -135,6 +334,69 @@ def test_continuation_is_confined_to_a_chunks_first_request():
             offset - chunk.token_slice.start
             for offset in query_start_loc[request_start : request_end + 1]
         ]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
+def test_continuation_merge_matches_an_out_of_place_merge():
+    """A continuation chunk merges into the running partial in place.
+
+    With V padded to the 192-wide qk head dim, 16 heads put head 5 across two
+    thread blocks of the native merge kernel, so one block can read the lse
+    another block already merged.
+    """
+    query_lens = [32, 32, 32]
+    metadata = build_chunked_context([768, 512, 512], query_lens, 1024)
+    assert metadata is not None
+    first, second = metadata.chunks
+    assert second.is_continuation
+    num_tokens, num_heads, head_size = sum(query_lens), 16, 192
+    device = torch.device(current_platform.device_type)
+
+    def random_partial(chunk):
+        chunk_tokens = chunk.token_slice.stop - chunk.token_slice.start
+        out = torch.randn(
+            chunk_tokens, num_heads, head_size, dtype=torch.bfloat16, device=device
+        )
+        return out, torch.randn(num_heads, chunk_tokens, device=device)
+
+    set_random_seed(0)
+    first_out, first_lse = random_partial(first)
+    second_out, second_lse = random_partial(second)
+    merged = slice(second.token_slice.start, second.continuation_token_end)
+    num_merged = merged.stop - merged.start
+    expected = torch.empty(
+        num_tokens, num_heads, head_size, dtype=torch.bfloat16, device=device
+    )
+    expected_lse = torch.empty(num_heads, num_tokens, device=device)
+    expected[first.token_slice] = first_out
+    expected_lse[:, first.token_slice] = first_lse
+    _merge_attn_states_torch(
+        expected[merged],
+        expected[merged].clone(),
+        expected_lse[:, merged].clone(),
+        second_out[:num_merged],
+        second_lse[:, :num_merged],
+        expected_lse[:, merged],
+    )
+    expected[merged.stop : second.token_slice.stop] = second_out[num_merged:]
+    expected_lse[:, merged.stop : second.token_slice.stop] = second_lse[:, num_merged:]
+
+    # A busy side stream staggers the merge kernel's thread blocks, which
+    # exposes the race.
+    side_stream = torch.cuda.Stream()
+    busy = torch.randn(8192, 8192, dtype=torch.bfloat16, device=device)
+    for _ in range(20):
+        output, output_lse = init_mla_context_partial(
+            metadata, first_out, first_lse, num_tokens=num_tokens
+        )
+        accumulate_mla_context_chunk(first, first_out, first_lse, output, output_lse)
+        torch.accelerator.synchronize()
+        with torch.cuda.stream(side_stream):
+            busy @ busy
+        accumulate_mla_context_chunk(second, second_out, second_lse, output, output_lse)
+        torch.accelerator.synchronize()
+        torch.testing.assert_close(output, expected)
+        torch.testing.assert_close(output_lse, expected_lse)
 
 
 def test_tail_splitting_minimizes_chunks():
@@ -209,6 +471,7 @@ def test_dcp_chunks_fit_the_per_rank_row_budget():
         dcp_local_block_size=interleave,
     )
     assert metadata is not None
+    assert metadata.context_lens.tolist() == context_lens
     virtual_block_size = interleave * dcp_world_size
 
     local_cursor: dict[int, int] = {}
@@ -286,3 +549,23 @@ def test_dcp_reorg_uses_each_chunks_local_starts():
         )
 
         torch.testing.assert_close(reorganized, torch.cat(expected))
+
+
+def test_chunked_context_metadata_owns_context_lengths():
+    """Reusing CPU scratch must not overwrite an earlier batch's context lengths."""
+    context_lens = torch.tensor([16, 32], dtype=torch.int32)
+    metadata = build_mla_chunked_context_metadata(
+        context_lens_cpu=context_lens,
+        prefill_query_start_loc_cpu=torch.tensor([0, 4, 8], dtype=torch.int32),
+        chunked_prefill_workspace=torch.empty((64, 1)),
+        chunked_prefill_workspace_size=64,
+        block_size=BLOCK_SIZE,
+        align_chunk_to_block=True,
+        device=torch.device("cpu"),
+        dcp_world_size=1,
+        dcp_local_block_size=1,
+        dcp_virtual_block_size=1,
+    )
+    context_lens.zero_()
+    assert metadata is not None
+    assert metadata.context_lens.tolist() == [16, 32]

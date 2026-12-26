@@ -74,3 +74,9 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
   is a good default to start with.
 - If your model does not support MTP, use another method such as EAGLE or draft
   model speculation.
+- When the MTP head shares the target's unquantized lm_head (most MTP models),
+  `--quantization-config.draft_lm_head fp8_per_channel` (or `nvfp4_weight_only`)
+  gives the drafter a quantized copy of that head without changing outputs. It
+  helps most on bandwidth-bound GPUs with a large vocabulary; see
+  [Quantizing the drafter's lm_head](../quantization/online.md#quantizing-the-drafters-lm_head)
+  for its memory cost.

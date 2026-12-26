@@ -1,23 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
+import os
 import queue
 import threading
 import time
 from abc import ABC, abstractmethod
 from collections import Counter, deque
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from itertools import count
 from queue import Queue
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 import zmq
 
-from vllm.config.kv_events import KVEventsConfig
+from vllm.config.ec_events import ECEventsConfig
+from vllm.config.kv_events import KVEventsConfig, PublisherConfig
 from vllm.logger import init_logger
+from vllm.utils.network_utils import (
+    get_ip,
+    get_tcp_uri,
+    is_valid_ipv6_address,
+    split_zmq_path,
+)
 from vllm.v1.core.kv_cache_utils import ExternalBlockHash
+
+if TYPE_CHECKING:
+    from vllm.distributed.kv_events_snapshot import KVEventSnapshotRecorder
 
 logger = init_logger(__name__)
 
@@ -39,7 +51,7 @@ class KVCacheEvent(
     gc=False,  # type: ignore[call-arg]
     tag=True,
 ):
-    """Base class for all KV cache-related events"""
+    """Base class for all KV cache-related events."""
 
 
 MEDIUM_GPU = "GPU"
@@ -62,9 +74,11 @@ class BlockStored(KVCacheEvent):
     lora_name: str | None
 
     """Extra keys used in block hash computation, one entry per block in
-    block_hashes. Each entry contains MM identifiers, LoRA name, cache_salt,
-    prompt embedding hashes, etc. for that specific block. Exposed for external
-    KV cache consumers to reconstruct block hashes.
+    block_hashes. Each entry contains, in order, the LoRA name (if
+    `lora_name` is set), `(mm_identifier, offset)` pairs, the cache_salt
+    string and prompt embedding digests for that specific block. These are
+    published untagged; the block hash itself uses each value tagged with
+    its source, e.g. `("lora", name)` or `("mm", mm_identifier, offset)`.
     """
     extra_keys: list[tuple[Any, ...] | None] | None = None
 
@@ -84,6 +98,10 @@ class BlockStored(KVCacheEvent):
     ownership of the underlying block, which may be shared across sessions.
     """
     session_id: str | None = None
+    """Tokens beyond each block used in its hash, one list per block_hashes entry.
+    None when lookahead hashing is disabled.
+    """
+    lookahead_token_ids: list[list[int]] | None = None
 
     def __hash__(self) -> int:
         return hash(
@@ -101,6 +119,9 @@ class BlockStored(KVCacheEvent):
                 self.locality,
                 self.ownership,
                 self.session_id,
+                tuple(map(tuple, self.lookahead_token_ids))
+                if self.lookahead_token_ids is not None
+                else None,
             )
         )
 
@@ -134,9 +155,19 @@ class KVEventBatch(EventBatch):
     events: list[BlockStored | BlockRemoved | AllBlocksCleared]
 
 
-class KVEventAggregator:
+class IdentifiedKVEventBatch(KVEventBatch):
+    """A live or replayed batch from a publisher that serves snapshots.
+
+    `publisher_id` changes only when the publisher restarts. It is the last
+    array element, so decoders that skip trailing elements, such as
+    `KVEventBatch`, read these batches unchanged.
     """
-    Aggregates KV events across multiple workers.
+
+    publisher_id: bytes | None = None
+
+
+class KVEventAggregator:
+    """Aggregates KV events across multiple workers.
     Tracks how many times each event appears and returns only those
     that were emitted by all workers.
     """
@@ -150,22 +181,22 @@ class KVEventAggregator:
         self._num_workers: int = num_workers
 
     def add_events(self, events: list[KVCacheEvent]) -> None:
-        """
-        Add events from a worker batch.
+        """Add events from a worker batch.
 
         Args:
             events: List of KVCacheEvent objects.
+
         """
         if not isinstance(events, list):
             raise TypeError("events must be a list of KVCacheEvent.")
         self._event_counter.update(events)
 
     def get_common_events(self) -> list[KVCacheEvent]:
-        """
-        Return events that appeared in all workers.
+        """Return events that appeared in all workers.
 
         Returns:
             List of events present in all workers.
+
         """
         return [
             event
@@ -174,43 +205,39 @@ class KVEventAggregator:
         ]
 
     def get_all_events(self) -> list[KVCacheEvent]:
-        """
-        Return all events for all workers.
+        """Return all events for all workers.
 
         Returns:
             List of events for all workers.
+
         """
         return list(self._event_counter.elements())
 
     def clear_events(self) -> None:
-        """
-        Clear all tracked events.
-        """
+        """Clear all tracked events."""
         self._event_counter.clear()
 
     def increment_workers(self, count: int = 1) -> None:
-        """
-        Increment the number of workers contributing events.
+        """Increment the number of workers contributing events.
 
         Args:
             count: Number to increment the workers by.
+
         """
         if count <= 0:
             raise ValueError("count must be positive.")
         self._num_workers += count
 
     def reset_workers(self) -> None:
-        """
-        Reset the number of workers to 1.
-        """
+        """Reset the number of workers to 1."""
         self._num_workers = 1
 
     def get_number_of_workers(self) -> int:
-        """
-        Return the number of workers.
+        """Return the number of workers.
 
         Returns:
             int number of workers.
+
         """
         return self._num_workers
 
@@ -222,8 +249,7 @@ class KVEventAggregator:
 
 
 class KVConnectorKVEvents(ABC):
-    """
-    Abstract base class for KV events.
+    """Abstract base class for KV events.
     Acts as a container for KV events from the connector.
     """
 
@@ -271,8 +297,13 @@ class EventPublisher(ABC):
     operates independently of DP topology and shouldn't need DP awareness.
     """
 
-    def __init__(self, data_parallel_rank: int = 0) -> None:
+    def __init__(
+        self,
+        data_parallel_rank: int = 0,
+        config: PublisherConfig | None = None,
+    ) -> None:
         self._data_parallel_rank = data_parallel_rank
+        self._publisher_config = config
 
     @abstractmethod
     def publish(self, events: EventBatch) -> None:
@@ -286,9 +317,9 @@ class EventPublisher(ABC):
     def shutdown(self) -> None:
         """Shutdown the publisher."""
 
-    def get_publisher_config(self) -> KVEventsConfig | None:
+    def get_publisher_config(self) -> PublisherConfig | None:
         """Return the publisher's resolved runtime configuration."""
-        return None
+        return self._publisher_config
 
 
 class NullEventPublisher(EventPublisher):
@@ -306,27 +337,35 @@ class ZmqEventPublisher(EventPublisher):
 
     Spawns a separate thread to handle publishing from a queue.
 
-    Parameters
-    ----------
-    endpoint:
-        PUB address. Use `tcp://*:5557` to bind or `tcp://host:5557` to
-        connect.
-    replay_endpoint:
-        Optional ROUTER address for replay requests. When given, subscribers can
-        request missed batches by sending the starting sequence number as an
-        8-byte big-endian integer.
-    buffer_steps:
-        Number of past batches to keep for replay.
-    hwm:
-        ZeroMQ high-water-mark for PUB socket.
-    max_queue_size:
-        Maximum number of events to buffer in memory.
-    topic:
-        Topic to publish events to.
+    Args:
+        endpoint: PUB address. Use `tcp://*:5557` to bind or `tcp://host:5557` to
+            connect.
+        replay_endpoint: Optional ROUTER address for replay requests. When given,
+            subscribers can request missed batches by sending the starting sequence
+            number as an 8-byte big-endian integer.
+        snapshot_endpoint: Optional ROUTER address serving snapshots of the live
+            KV cache state. When enabled, live and replay batches are
+            `IdentifiedKVEventBatch`, and idle publishers emit empty batches. See
+            `vllm.distributed.kv_events_snapshot`.
+        snapshot_max_blocks: Most block records the snapshot recorder retains, and
+            separately most live block references across all tiers.
+        snapshot_max_response_bytes: Most encoded bytes in one snapshot reply.
+        buffer_steps: Number of past batches to keep for replay.
+        hwm: ZeroMQ high-water-mark for PUB socket.
+        max_queue_size: Maximum number of events to buffer in memory.
+        topic: Topic to publish events to.
+        frontend_endpoint: Private address bound in addition to `endpoint`,
+            for the Rust frontend.
+
     """
 
     SHUTDOWN_TIMEOUT: float = 1.0
     END_SEQ = (-1).to_bytes(8, "big", signed=True)
+    # With snapshots on, an idle publisher sends an empty batch this often. A
+    # subscriber waits for a live message before it requests a snapshot, since
+    # a SUB socket drops messages until its subscription reaches the publisher,
+    # and the next sequence number exposes a lost final batch.
+    HEARTBEAT_INTERVAL_S: float = 1.0
 
     def __init__(
         self,
@@ -337,9 +376,14 @@ class ZmqEventPublisher(EventPublisher):
         hwm: int = 100_000,
         max_queue_size: int = 100_000,
         topic: str = "",
+        snapshot_endpoint: str | None = None,
+        snapshot_max_blocks: int = 1_000_000,
+        snapshot_max_response_bytes: int = 256 * 1024 * 1024,
+        config: PublisherConfig | None = None,
+        frontend_endpoint: str | None = None,
     ) -> None:
         # Storage
-        super().__init__(data_parallel_rank)
+        super().__init__(data_parallel_rank, config)
         self._event_queue = Queue[EventBatch | None](maxsize=max_queue_size)
         self._buffer = deque[tuple[int, bytes]](maxlen=buffer_steps)
 
@@ -354,18 +398,66 @@ class ZmqEventPublisher(EventPublisher):
             replay_endpoint, self._dp_rank
         )
         assert self._endpoint is not None
-        self._publisher_config = KVEventsConfig(
-            enable_kv_cache_events=True,
-            publisher="zmq",
-            endpoint=self._endpoint,
-            replay_endpoint=self._replay_endpoint,
-            buffer_steps=buffer_steps,
-            hwm=hwm,
-            max_queue_size=max_queue_size,
-            topic=topic,
-        )
+        self._frontend_endpoint = frontend_endpoint
         self._hwm = hwm
+        # ZMQ acks reads only every HWM/2 messages, so the sender can see up to
+        # HWM/2 stale messages; 2x lets a full replay plus marker always fit.
+        self._replay_hwm = 2 * (buffer_steps + 1)
         self._socket_setup()
+        snapshot_endpoint = self.offset_endpoint_port(snapshot_endpoint, self._dp_rank)
+        # Keep the caller's config type (KVEventsConfig / ECEventsConfig) but
+        # report the DP-offset endpoints consumers actually need to connect to.
+        if config is None:
+            self._publisher_config = KVEventsConfig(
+                enable_kv_cache_events=True,
+                publisher="zmq",
+                endpoint=self._endpoint,
+                replay_endpoint=self._replay_endpoint,
+                snapshot_max_blocks=snapshot_max_blocks,
+                snapshot_max_response_bytes=snapshot_max_response_bytes,
+                buffer_steps=buffer_steps,
+                hwm=hwm,
+                max_queue_size=max_queue_size,
+                topic=topic,
+                _frontend_endpoint=self._frontend_endpoint,
+            )
+        elif isinstance(config, KVEventsConfig):
+            self._publisher_config = replace(
+                config,
+                endpoint=self._endpoint,
+                replay_endpoint=self._replay_endpoint,
+                _frontend_endpoint=self._frontend_endpoint,
+            )
+        else:
+            self._publisher_config = replace(
+                config,
+                endpoint=self._endpoint,
+                replay_endpoint=self._replay_endpoint,
+            )
+
+        self._snapshot_recorder: KVEventSnapshotRecorder | None = None
+        if snapshot_endpoint is not None:
+            # Imported here because kv_events_snapshot imports this module.
+            from vllm.distributed import kv_events_snapshot
+
+            try:
+                self._snapshot_recorder = kv_events_snapshot.KVEventSnapshotRecorder(
+                    snapshot_endpoint,
+                    self._dp_rank,
+                    max_blocks=snapshot_max_blocks,
+                    max_response_bytes=snapshot_max_response_bytes,
+                )
+            except Exception:
+                logger.error("Failed to start KV snapshots on %s", snapshot_endpoint)
+                if self._pub is not None:
+                    self._pub.close(linger=0)
+                if self._replay is not None:
+                    self._replay.close(linger=0)
+                raise
+            if isinstance(self._publisher_config, KVEventsConfig):
+                self._publisher_config.snapshot_endpoint = (
+                    self._snapshot_recorder.endpoint
+                )
 
         # Payload
         self._seq_gen = count()
@@ -380,7 +472,8 @@ class ZmqEventPublisher(EventPublisher):
         )
         self._thread.start()
 
-    def get_publisher_config(self) -> KVEventsConfig:
+    def get_publisher_config(self) -> PublisherConfig:
+        assert self._publisher_config is not None
         return self._publisher_config
 
     def publish(self, events: EventBatch) -> None:
@@ -412,6 +505,9 @@ class ZmqEventPublisher(EventPublisher):
         if self._thread.is_alive():
             self._thread.join(timeout=self.SHUTDOWN_TIMEOUT)
 
+        if self._snapshot_recorder is not None:
+            self._snapshot_recorder.shutdown(timeout=self.SHUTDOWN_TIMEOUT)
+
         # Clean up ZMQ resources
         try:
             if self._pub is not None:
@@ -420,6 +516,11 @@ class ZmqEventPublisher(EventPublisher):
                 self._replay.close(linger=0)
         finally:
             pass  # Do not terminate context; other sockets may use it
+        # Nobody else removes the socket file of the frontend's address.
+        endpoint = self._frontend_endpoint
+        if endpoint is not None and endpoint.startswith("ipc://"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(endpoint.removeprefix("ipc://"))
 
     def _socket_setup(self) -> None:
         """Initialize sockets
@@ -428,16 +529,10 @@ class ZmqEventPublisher(EventPublisher):
         if self._pub is None:
             self._pub = self._ctx.socket(zmq.PUB)
             self._pub.set_hwm(self._hwm)
-            # Heuristic: bind if wildcard / * present, else connect.
-            # bind stable, connect volatile convention
-            if self._endpoint is not None and (
-                "*" in self._endpoint
-                or "::" in self._endpoint
-                or self._endpoint.startswith("ipc://")
-                or self._endpoint.startswith("inproc://")
-            ):
-                self._pub.bind(self._endpoint)
-            elif self._endpoint is not None:
+            assert self._endpoint is not None
+            if self._is_bind_endpoint(self._endpoint):
+                self._endpoint = self._bind(self._pub, self._endpoint)
+            else:
                 self._pub.connect(self._endpoint)
 
         # Set up replay socket: use ROUTER
@@ -446,7 +541,36 @@ class ZmqEventPublisher(EventPublisher):
         # 3) works in our non‑blocking poll loop alongside PUB
         if self._replay_endpoint is not None:
             self._replay = self._ctx.socket(zmq.ROUTER)
-            self._replay.bind(self._replay_endpoint)
+            # Queue a full replay plus its end marker for slow subscribers.
+            self._replay.setsockopt(zmq.SNDHWM, self._replay_hwm)
+            self._replay_endpoint = self._bind(self._replay, self._replay_endpoint)
+
+        if self._frontend_endpoint is not None:
+            self._frontend_endpoint = self._bind(self._pub, self._frontend_endpoint)
+
+    @staticmethod
+    def _is_bind_endpoint(endpoint: str) -> bool:
+        """Bind wildcard and ipc/inproc endpoints; connect to the rest."""
+        return (
+            "*" in endpoint
+            or "::" in endpoint
+            or endpoint.startswith(("ipc://", "inproc://"))
+        )
+
+    @staticmethod
+    def _bind(sock: zmq.Socket, endpoint: str) -> str:
+        """Bind; tcp://*:0 binds this node's IP and returns the bound endpoint."""
+        if endpoint != "tcp://*:0":
+            sock.bind(endpoint)
+            return endpoint
+        ip = get_ip()
+        if ip in ("0.0.0.0", "::"):
+            raise ValueError("tcp://*:0 needs a node IP; set VLLM_HOST_IP")
+        if is_valid_ipv6_address(ip):
+            sock.setsockopt(zmq.IPV6, 1)
+        sock.bind(get_tcp_uri(ip, 0))
+        _, _, port = split_zmq_path(sock.getsockopt_string(zmq.LAST_ENDPOINT))
+        return get_tcp_uri(ip, int(port))
 
     def _publisher_thread(self) -> None:
         """Background thread that processes the event queue."""
@@ -454,6 +578,7 @@ class ZmqEventPublisher(EventPublisher):
 
         assert self._pub is not None  # narrows type for mypy
 
+        last_send = time.monotonic()
         while self._running or self._event_queue.qsize() > 0:
             # --- replay (non-critical) ---------------------------------
             if self._replay is not None and self._replay.poll(0):
@@ -463,22 +588,46 @@ class ZmqEventPublisher(EventPublisher):
                     logger.exception("Error in replay: %s", e)
 
             # --- main queue (critical) ---------------------------------
+            is_heartbeat = False
             try:
                 event = self._event_queue.get(timeout=0.1)
                 if event is None:
                     break  # Sentinel received, exit thread
             except queue.Empty:
-                continue
+                if (
+                    self._snapshot_recorder is None
+                    or time.monotonic() - last_send < self.HEARTBEAT_INTERVAL_S
+                ):
+                    continue
+                is_heartbeat = True
+                event = KVEventBatch(
+                    ts=time.time(), events=[], data_parallel_rank=self._dp_rank
+                )
 
             try:
                 seq = next(self._seq_gen)
+                if self._snapshot_recorder is None:
+                    payload = self._pack.encode(event)
+                else:
+                    # Record before sending so that any batch a subscriber has
+                    # received is covered by the next snapshot it requests.
+                    self._snapshot_recorder.record(seq, event)
+                    payload = self._pack.encode(
+                        IdentifiedKVEventBatch(
+                            ts=event.ts,
+                            events=event.events,
+                            data_parallel_rank=event.data_parallel_rank,
+                            publisher_id=self._snapshot_recorder.publisher_id,
+                        )
+                    )
 
-                payload = self._pack.encode(event)
                 seq_bytes = seq.to_bytes(8, "big")
                 self._pub.send_multipart((self._topic_bytes, seq_bytes, payload))
 
                 self._buffer.append((seq, payload))
-                self._event_queue.task_done()
+                last_send = time.monotonic()
+                if not is_heartbeat:
+                    self._event_queue.task_done()
 
             except Exception as e:
                 # Publishing failed;  back-off a bit to avoid a tight error loop
@@ -519,7 +668,8 @@ class ZmqEventPublisher(EventPublisher):
 
         Returns:
             The endpoint with the port offset by data_parallel_rank
-                or suffix appended
+                or suffix appended; a tcp port of 0 is left for the OS.
+
         """
         # Do nothing if input is None or data_parallel_rank is 0
         if not endpoint or data_parallel_rank == 0:
@@ -533,6 +683,8 @@ class ZmqEventPublisher(EventPublisher):
                 last_colon_idx = endpoint.rfind(":")
                 base_addr = endpoint[:last_colon_idx]
                 base_port = int(endpoint[last_colon_idx + 1 :])
+                if base_port == 0:
+                    return endpoint
                 new_port = base_port + data_parallel_rank
                 return f"{base_addr}:{new_port}"
             return endpoint
@@ -545,6 +697,16 @@ class EventPublisherFactory:
         "zmq": ZmqEventPublisher,
     }
 
+    # The built-in publisher only accepts transport settings and the config.
+    _TRANSPORT_FIELDS = (
+        "endpoint",
+        "replay_endpoint",
+        "buffer_steps",
+        "hwm",
+        "max_queue_size",
+        "topic",
+    )
+
     @classmethod
     def register_publisher(cls, name: str, ctor: Callable[..., EventPublisher]) -> None:
         if name in cls._registry:
@@ -553,22 +715,45 @@ class EventPublisherFactory:
 
     @classmethod
     def create(
-        cls, config: KVEventsConfig | None, data_parallel_rank: int = 0
+        cls, config: PublisherConfig | None, data_parallel_rank: int = 0
     ) -> EventPublisher:
         """Create publisher from a config mapping."""
-        if (
-            config is None
-            or not config.enable_kv_cache_events
-            or config.publisher == "null"
-        ):
+        if config is None or not config.enable_events or config.publisher == "null":
             return NullEventPublisher()
 
-        config_dict = asdict(config)
-
-        kind = config_dict.pop("publisher")
-        config_dict.pop("enable_kv_cache_events")
+        kind = config.publisher
         try:
             constructor = cls._registry[kind]
         except KeyError as exc:
             raise ValueError(f"Unknown event publisher '{kind}'") from exc
-        return constructor(data_parallel_rank=data_parallel_rank, **config_dict)
+
+        if kind == "zmq":
+            kwargs = {name: getattr(config, name) for name in cls._TRANSPORT_FIELDS}
+            if isinstance(config, KVEventsConfig):
+                kwargs.update(
+                    frontend_endpoint=config._frontend_endpoint,
+                    snapshot_endpoint=config.snapshot_endpoint,
+                    snapshot_max_blocks=config.snapshot_max_blocks,
+                    snapshot_max_response_bytes=config.snapshot_max_response_bytes,
+                )
+            return constructor(
+                data_parallel_rank=data_parallel_rank, config=config, **kwargs
+            )
+
+        # Registered publishers receive individual fields, including any
+        # fields added by their own config subclass.
+        kwargs = asdict(config)
+        kwargs.pop("publisher")
+        if isinstance(config, KVEventsConfig):
+            # Settings of the built-in publisher only.
+            for name in (
+                "enable_kv_cache_events",
+                "_frontend_endpoint",
+                "snapshot_endpoint",
+                "snapshot_max_blocks",
+                "snapshot_max_response_bytes",
+            ):
+                kwargs.pop(name)
+        elif isinstance(config, ECEventsConfig):
+            kwargs.pop("enable_ec_cache_events")
+        return constructor(data_parallel_rank=data_parallel_rank, **kwargs)

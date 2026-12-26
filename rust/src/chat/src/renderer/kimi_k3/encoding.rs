@@ -10,9 +10,15 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 use vllm_tokenizer::Tokenizer;
 
-use crate::error::{Error, Result};
+use super::super::MediaPartSource;
+use super::super::tool_reference::run_schema_lines;
+use super::KimiK3Variant;
+use crate::EffortValue;
+use crate::error::{Error, Result, invalid_messages};
+use crate::reasoning::ReasoningControl;
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
+    ResolvedToolContext,
 };
 use crate::{AssistantContentBlock, AssistantToolCall};
 
@@ -23,12 +29,12 @@ pub(super) const END_OF_MSG: &str = "<|end_of_msg|>";
 pub(super) const IMAGE_PLACEHOLDER: &str = "<|media_pad|>";
 
 const DEFAULT_THINKING_EFFORT: &str = "max";
-const VALID_THINKING_EFFORTS: &[&str] = &["low", "high", "max"];
 
 /// K3 prompt encoder preserving Python's per-segment tokenization boundaries.
 pub(super) struct K3TokenWriter<'a> {
     tokenizer: &'a dyn Tokenizer,
     token_ids: Vec<u32>,
+    media_order: Vec<MediaPartSource>,
 }
 
 impl<'a> K3TokenWriter<'a> {
@@ -36,6 +42,7 @@ impl<'a> K3TokenWriter<'a> {
         Self {
             tokenizer,
             token_ids: Vec::new(),
+            media_order: Vec::new(),
         }
     }
 
@@ -55,16 +62,30 @@ impl<'a> K3TokenWriter<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Vec<u32> {
-        self.token_ids
+    fn image(&mut self, message_index: usize, content_part_index: usize) -> Result<()> {
+        self.control(IMAGE_PLACEHOLDER)?;
+        self.media_order.push(MediaPartSource {
+            message_index,
+            content_part_index,
+        });
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> (Vec<u32>, Vec<MediaPartSource>) {
+        (self.token_ids, self.media_order)
     }
 }
 
-/// Render and tokenize one chat request using K3's segment-aware contract.
-pub(super) fn render_request(request: &ChatRequest, tokenizer: &dyn Tokenizer) -> Result<Vec<u32>> {
-    let thinking = thinking_enabled(request)?;
-    let thinking_effort = thinking.then(|| thinking_effort(request)).transpose()?;
+/// Render and tokenize one chat request while recording media in placeholder order.
+pub(super) fn render_request_with_media_order(
+    request: &ChatRequest,
+    tokenizer: &dyn Tokenizer,
+    reasoning: &ReasoningControl,
+) -> Result<(Vec<u32>, Vec<MediaPartSource>)> {
+    let thinking = reasoning.is_enabled();
+    let thinking_effort = reasoning.effort().and_then(EffortValue::as_str);
     let tools = request_tools(request);
+    let tool_context = &request.tool_context;
     let mut out = K3TokenWriter::new(tokenizer);
 
     if !tools.is_empty() {
@@ -72,8 +93,8 @@ pub(super) fn render_request(request: &ChatRequest, tokenizer: &dyn Tokenizer) -
     }
 
     if let Some(effort) = thinking_effort {
-        // Preserve the checkpoint's literal guidance text: it still names
-        // `medium`, although the validator above no longer accepts it.
+        // Preserve the checkpoint's literal guidance text: it names `medium`
+        // even for K3, whose encoder does not accept it.
         write_internal_system(
             &mut out,
             "thinking-effort",
@@ -104,6 +125,7 @@ pub(super) fn render_request(request: &ChatRequest, tokenizer: &dyn Tokenizer) -
             let ChatMessage::ToolResponse {
                 content,
                 tool_call_id,
+                ..
             } = message
             else {
                 unreachable!("pending tool run only holds tool responses");
@@ -126,16 +148,22 @@ pub(super) fn render_request(request: &ChatRequest, tokenizer: &dyn Tokenizer) -
             resolved.sort_by_key(|item| (item.0, item.1));
         }
 
-        for (position, _, content, name) in resolved {
+        for (position, message_index, content, name) in resolved {
             let tool_name = name.as_deref().ok_or_else(|| {
-                Error::ChatTemplate(
+                invalid_messages!(
                     "Kimi K3 tool messages need a resolvable tool name: \
                          carry a matching tool_call_id against a preceding \
                          assistant tool_call"
-                        .to_string(),
                 )
             })?;
-            write_tool_message(out, tool_name, position, &content)?;
+            write_tool_message(
+                out,
+                tool_context,
+                tool_name,
+                position,
+                message_index,
+                &content,
+            )?;
         }
         Ok(())
     };
@@ -153,22 +181,33 @@ pub(super) fn render_request(request: &ChatRequest, tokenizer: &dyn Tokenizer) -
 
         match message {
             // Python: role=system with a `tools` field renders a dynamic
-            // tool-declare (`## New Tools Available`). Map that to Developer
-            // messages that carry tools (OpenAI "developer" / system-tools).
-            ChatMessage::Developer {
-                content,
-                tools: Some(local_tools),
-            } if !local_tools.is_empty() => {
-                write_tool_declare(&mut out, local_tools, true)?;
-                if !content_is_empty(content) {
-                    write_role_message(&mut out, "system", None, content)?;
+            // tool-declare (`## New Tools Available`). Map that to tool
+            // declarations.
+            ChatMessage::ToolDeclaration { tools, text } => {
+                write_tool_declare(&mut out, tools, true)?;
+                if let Some(text) = text {
+                    write_role_message(
+                        &mut out,
+                        tool_context,
+                        "system",
+                        None,
+                        message_index,
+                        &text.content,
+                    )?;
                 }
             }
-            ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
-                write_role_message(&mut out, "system", None, content)?;
+            ChatMessage::System { content } | ChatMessage::Developer { content } => {
+                write_role_message(
+                    &mut out,
+                    tool_context,
+                    "system",
+                    None,
+                    message_index,
+                    content,
+                )?;
             }
             ChatMessage::User { content } => {
-                write_role_message(&mut out, "user", None, content)?;
+                write_role_message(&mut out, tool_context, "user", None, message_index, content)?;
             }
             ChatMessage::Assistant { content } => {
                 tool_call_id_index.clear();
@@ -187,6 +226,9 @@ pub(super) fn render_request(request: &ChatRequest, tokenizer: &dyn Tokenizer) -
                 write_assistant_message(&mut out, content, thinking)?;
             }
             ChatMessage::ToolResponse { .. } => unreachable!("handled above"),
+            ChatMessage::Custom { role, .. } => {
+                return Err(Error::UnsupportedChatRole { role: role.clone() });
+            }
         }
     }
     flush_tool_run(&mut out, &mut pending_tool_run, &tool_call_id_index)?;
@@ -202,7 +244,7 @@ pub(super) fn render_request(request: &ChatRequest, tokenizer: &dyn Tokenizer) -
         }
         // Emit only when tools are present: Rust defaults tool_choice to None
         // for tool-free requests, which must not inject a tool-choice message.
-        ChatToolChoice::None if !request.tools().is_empty() => {
+        ChatToolChoice::None if !request.listed_tools().is_empty() => {
             write_internal_system(
                 &mut out,
                 "tool-choice",
@@ -210,7 +252,11 @@ pub(super) fn render_request(request: &ChatRequest, tokenizer: &dyn Tokenizer) -
                  You MUST NOT call any tools in the next message.",
             )?;
         }
-        ChatToolChoice::None | ChatToolChoice::Auto | ChatToolChoice::Function { .. } => {}
+        // Like the reference encoder, an object choice injects no message.
+        ChatToolChoice::None
+        | ChatToolChoice::Auto
+        | ChatToolChoice::Function { .. }
+        | ChatToolChoice::AllowedTools { .. } => {}
     }
 
     write_response_format(&mut out, request)?;
@@ -229,71 +275,30 @@ fn request_tools(request: &ChatRequest) -> &[ChatTool] {
     request.initial_tools()
 }
 
-fn thinking_enabled(request: &ChatRequest) -> Result<bool> {
-    if let Some(thinking) = request.parse_template_bool("thinking")? {
-        return Ok(thinking);
-    }
-    if let Some(enable_thinking) = request.parse_template_bool("enable_thinking")? {
-        return Ok(enable_thinking);
-    }
-    if let Some(reasoning_effort) = request.chat_options.reasoning_effort {
-        return Ok(reasoning_effort != crate::request::ReasoningEffort::None);
-    }
-    Ok(request
-        .chat_options
-        .template_kwargs
-        .get("reasoning_effort")
-        .and_then(Value::as_str)
-        != Some("none"))
-}
-
-fn thinking_effort(request: &ChatRequest) -> Result<String> {
-    let effort = if let Some(value) = request.chat_options.template_kwargs.get("thinking_effort") {
-        value.as_str().ok_or_else(|| {
-            Error::ChatTemplate(format!(
-                "template kwarg `thinking_effort` must be a string, got {value}"
-            ))
-        })?
-    } else if let Some(effort) = request.chat_options.reasoning_effort {
-        if effort == crate::request::ReasoningEffort::None {
-            DEFAULT_THINKING_EFFORT
-        } else {
-            effort.as_str()
-        }
-    } else if let Some(value) = request.chat_options.template_kwargs.get("reasoning_effort") {
+/// Resolve standard reasoning controls and validate K3's supported effort grades.
+pub(super) fn resolve_reasoning(
+    request: &ChatRequest,
+    defaults: &HashMap<String, Value>,
+    variant: KimiK3Variant,
+) -> Result<ReasoningControl> {
+    let reasoning = ReasoningControl::resolve(request, defaults)?
+        .fallback(ReasoningControl::enabled(DEFAULT_THINKING_EFFORT));
+    if let Some(value) = reasoning.effort() {
         let effort = value.as_str().ok_or_else(|| {
-            Error::ChatTemplate(format!(
-                "template kwarg `reasoning_effort` must be a string, got {value}"
+            Error::InvalidReasoningEffort(format!(
+                "Kimi K3 reasoning_effort must be a string, got {value}"
             ))
         })?;
-        if effort == "none" {
-            DEFAULT_THINKING_EFFORT
-        } else {
-            effort
+        let efforts = variant.thinking_efforts();
+        if !efforts.contains(&effort) {
+            let (last, rest) = efforts.split_last().expect("every variant accepts some effort");
+            let supported: String = rest.iter().map(|effort| format!("`{effort}`, ")).collect();
+            return Err(Error::InvalidReasoningEffort(format!(
+                "unsupported reasoning_effort={effort:?}; supported values are {supported}and `{last}`"
+            )));
         }
-    } else {
-        DEFAULT_THINKING_EFFORT
-    };
-
-    if !VALID_THINKING_EFFORTS.contains(&effort) {
-        return Err(Error::ChatTemplate(format!(
-            "unsupported thinking_effort={effort:?}; supported values are `low`, `high`, and `max`"
-        )));
     }
-    Ok(effort.to_string())
-}
-
-fn content_is_empty(content: &ChatContent) -> bool {
-    match content {
-        ChatContent::Text(text) => text.is_empty(),
-        ChatContent::Parts(parts) => parts.iter().all(|part| match part {
-            ChatContentPart::Text { text } => text.is_empty(),
-            ChatContentPart::ImageUrl { .. }
-            | ChatContentPart::VideoUrl { .. }
-            | ChatContentPart::InputAudio { .. }
-            | ChatContentPart::AudioUrl { .. } => false,
-        }),
-    }
+    Ok(reasoning)
 }
 
 fn write_tool_declare(
@@ -311,7 +316,10 @@ fn write_tool_declare(
             );
         }
         function.insert("name".to_string(), Value::String(tool.name.clone()));
-        function.insert("parameters".to_string(), sort_json(&tool.parameters));
+        // A tool sent without `parameters` reaches here as `null`.
+        if !tool.parameters.is_null() {
+            function.insert("parameters".to_string(), sort_json(&tool.parameters));
+        }
         if let Some(strict) = tool.strict {
             function.insert("strict".to_string(), Value::Bool(strict));
         }
@@ -362,8 +370,10 @@ fn write_internal_system(
 
 fn write_role_message(
     out: &mut K3TokenWriter<'_>,
+    tool_context: &ResolvedToolContext,
     role: &str,
     name: Option<&str>,
+    message_index: usize,
     content: &ChatContent,
 ) -> Result<()> {
     let mut attrs = vec![("role", role.to_string())];
@@ -372,15 +382,17 @@ fn write_role_message(
     }
     let attr_refs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     write_open_tag(out, "message", &attr_refs)?;
-    write_content(out, content)?;
+    write_content(out, tool_context, message_index, content)?;
     write_close_tag(out, "message")?;
     out.control(END_OF_MSG)
 }
 
 fn write_tool_message(
     out: &mut K3TokenWriter<'_>,
+    tool_context: &ResolvedToolContext,
     tool_name: &str,
     index: usize,
+    message_index: usize,
     content: &ChatContent,
 ) -> Result<()> {
     let index_str = index.to_string();
@@ -389,7 +401,7 @@ fn write_tool_message(
         "message",
         &[("role", "tool"), ("tool", tool_name), ("index", &index_str)],
     )?;
-    write_content(out, content)?;
+    write_content(out, tool_context, message_index, content)?;
     write_close_tag(out, "message")?;
     out.control(END_OF_MSG)
 }
@@ -407,7 +419,7 @@ fn write_assistant_message(
     for block in content {
         match block {
             AssistantContentBlock::Reasoning { text } => reasoning.push_str(text),
-            AssistantContentBlock::Text { text } => response.push_str(text),
+            AssistantContentBlock::Text { text, .. } => response.push_str(text),
             AssistantContentBlock::ToolCall(call) => tool_calls.push(call),
         }
     }
@@ -471,14 +483,26 @@ fn write_assistant_tool_call(
     write_close_tag(out, "call")
 }
 
-fn write_content(out: &mut K3TokenWriter<'_>, content: &ChatContent) -> Result<()> {
+fn write_content(
+    out: &mut K3TokenWriter<'_>,
+    tool_context: &ResolvedToolContext,
+    message_index: usize,
+    content: &ChatContent,
+) -> Result<()> {
     match content {
         ChatContent::Text(text) => write_text_with_images(out, text),
         ChatContent::Parts(parts) => {
-            for part in parts {
+            // Consecutive text parts are encoded as one segment, as the
+            // checkpoint encoder merges them so BPE can cross part boundaries;
+            // a media part ends the run.
+            let mut text_run = String::new();
+            for (content_part_index, part) in parts.iter().enumerate() {
                 match part {
-                    ChatContentPart::Text { text } => write_text_with_images(out, text)?,
-                    ChatContentPart::ImageUrl { .. } => out.control(IMAGE_PLACEHOLDER)?,
+                    ChatContentPart::Text { text } => text_run.push_str(text),
+                    ChatContentPart::ImageUrl { .. } => {
+                        write_text_with_images(out, &std::mem::take(&mut text_run))?;
+                        out.image(message_index, content_part_index)?;
+                    }
                     ChatContentPart::VideoUrl { .. } => {
                         return Err(Error::UnsupportedMultimodalContent("video_url"));
                     }
@@ -488,9 +512,18 @@ fn write_content(out: &mut K3TokenWriter<'_>, content: &ChatContent) -> Result<(
                     ChatContentPart::AudioUrl { .. } => {
                         return Err(Error::UnsupportedMultimodalContent("audio_url"));
                     }
+                    // K3 has no form of a tool reference: each run of them is
+                    // written as one text of the tools' schema lines.
+                    ChatContentPart::ToolReference { .. } => {
+                        if let Some(lines) =
+                            run_schema_lines(tool_context, parts, content_part_index)
+                        {
+                            text_run.push_str(&lines);
+                        }
+                    }
                 }
             }
-            Ok(())
+            write_text_with_images(out, &text_run)
         }
     }
 }
@@ -558,8 +591,8 @@ fn normalize_tool_arguments(arguments: &str) -> Result<(Map<String, Value>, Opti
     }
     match serde_json::from_str::<Value>(trimmed) {
         Ok(Value::Object(map)) => Ok((map, None)),
-        Ok(_) => Err(Error::ChatTemplate(
-            "Kimi K3 tool call arguments must be a JSON object".to_string(),
+        Ok(_) => Err(invalid_messages!(
+            "Kimi K3 tool call arguments must be a JSON object"
         )),
         Err(_) => Ok((Map::new(), Some(arguments.to_string()))),
     }

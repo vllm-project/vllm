@@ -16,9 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 def vllm_version_matches_substr(substr: str) -> bool:
-    """
-    Check to see if the vLLM version matches a substring.
-    """
+    """Check to see if the vLLM version matches a substring."""
     from importlib.metadata import PackageNotFoundError, version
 
     try:
@@ -37,7 +35,11 @@ def tpu_platform_plugin() -> str | None:
 
     # Check for Pathways TPU proxy
     if envs.VLLM_TPU_USING_PATHWAYS:
+        import importlib.util
+
         logger.debug("Confirmed TPU platform is available via Pathways proxy.")
+        if importlib.util.find_spec("vllm_jax") is not None:
+            return "vllm_jax.platforms.tpu_platform.TpuPlatform"
         return "tpu_inference.platforms.tpu_platform.TpuPlatform"
 
     # Check for libtpu installation
@@ -217,6 +219,15 @@ def cpu_platform_plugin() -> str | None:
                 "AMD Zen CPU detected but zentorch not installed, "
                 "falling back to CpuPlatform."
             )
+        except OSError:
+            # An ABI-mismatched build fails here with an undefined-symbol
+            # error; other failures are not known to be safe to recover from.
+            logger.warning(
+                "AMD Zen CPU detected but zentorch failed to import, falling "
+                "back to CpuPlatform. This usually means the zentorch build "
+                "does not match the installed torch version.",
+                exc_info=True,
+            )
 
     return "vllm.platforms.cpu.CpuPlatform"
 
@@ -251,11 +262,10 @@ def resolve_current_platform_cls_qualname() -> str:
             if platform_cls_qualname is not None:
                 activated_plugins.append(name)
         except Exception:
-            logger.debug(
-                "Platform plugin %s failed during detection.",
-                name,
-                exc_info=True,
-            )
+            # Built-in plugins handle their own expected failures, so anything
+            # escaping from an out-of-tree plugin is likely a real bug.
+            log = logger.debug if name in builtin_platform_plugins else logger.warning
+            log("Platform plugin %s failed during detection.", name, exc_info=True)
 
     activated_builtin_plugins = list(
         set(activated_plugins) & set(builtin_platform_plugins.keys())

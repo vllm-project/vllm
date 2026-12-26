@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Tests for manual fusion via maybe_fused_act_quant.
+"""Tests for manual fusion via maybe_fused_act_quant.
 
 Tests all fusion paths in _FUSED_ACT_QUANT:
 - kFp8StaticTensorSym: all platforms
@@ -20,11 +19,12 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.model_executor.kernels.linear import (
-    CutlassFP8ScaledMMLinearKernel,
-    FlashInferFP8ScaledMMLinearKernel,
-    FP8ScaledMMLinearKernel,
-    PerTensorTorchFP8ScaledMMLinearKernel,
-    ROCmFP8ScaledMMLinearKernel,
+    CutlassFp8BlockLinearKernel,
+    CutlassFp8LinearKernel,
+    FlashInferFp8LinearKernel,
+    Fp8LinearKernel,
+    PerTensorTorchFp8LinearKernel,
+    ROCmFp8LinearKernel,
 )
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fusion.fused_act_quant import (
@@ -34,9 +34,11 @@ from vllm.model_executor.layers.fusion.fused_act_quant import (
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     expose_input_quant_key,
+    get_input_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
+    kFp8Static128BlockSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
@@ -45,22 +47,30 @@ from vllm.platforms import current_platform
 
 # Mock linear layer for testing fusion paths that don't have real kernel support
 class MockLinearForFusion(torch.nn.Module):
-    """Mock linear layer that exposes input_quant_key for fusion testing."""
+    """Mock linear layer that exposes an input key for fusion testing."""
 
-    def __init__(self, quant_key, input_scale=None, input_global_scale=None):
+    def __init__(
+        self,
+        quant_key,
+        input_scale=None,
+        input_global_scale=None,
+        input_global_scale_inv=None,
+    ):
         super().__init__()
-        self.input_quant_key = quant_key
+        self._input_quant_key = quant_key
         if input_scale is not None:
             self.input_scale = input_scale
         if input_global_scale is not None:
             self.input_global_scale = input_global_scale
+        if input_global_scale_inv is not None:
+            self.input_global_scale_inv = input_global_scale_inv
 
 
-ROCM_KERNELS = [ROCmFP8ScaledMMLinearKernel, PerTensorTorchFP8ScaledMMLinearKernel]
+ROCM_KERNELS = [ROCmFp8LinearKernel, PerTensorTorchFp8LinearKernel]
 CUDA_KERNELS = [
-    FlashInferFP8ScaledMMLinearKernel,
-    CutlassFP8ScaledMMLinearKernel,
-    PerTensorTorchFP8ScaledMMLinearKernel,
+    FlashInferFp8LinearKernel,
+    CutlassFp8LinearKernel,
+    PerTensorTorchFp8LinearKernel,
 ]
 TEST_KERNELS = ROCM_KERNELS if current_platform.is_rocm() else CUDA_KERNELS
 
@@ -76,7 +86,7 @@ def test_manual_fusion_fp8_static_with_linear(
     num_tokens: int,
     hidden_size: int,
     dtype: torch.dtype,
-    force_kernel: FP8ScaledMMLinearKernel,
+    force_kernel: type[Fp8LinearKernel],
 ):
     """Test manual fusion with real FP8 linear layer (kFp8StaticTensorSym).
 
@@ -110,7 +120,7 @@ def test_manual_fusion_fp8_static_with_linear(
         # Enable fusion
         expose_input_quant_key(fp8_linear, fp8_linear.kernel)
 
-        if not hasattr(fp8_linear, "input_quant_key"):
+        if get_input_quant_key(fp8_linear) is None:
             pytest.skip(
                 f"Kernel {force_kernel.__name__} doesn't support input_quant_key"
             )
@@ -205,7 +215,69 @@ def test_manual_fusion_fp8_dynamic_128(dtype: torch.dtype):
         )
 
 
+# M > 1 checks the scale layout: the CUTLASS block kernel reads column-major
+# activation scales, and row-major ones only coincide with them at M = 1.
+@pytest.mark.parametrize("num_tokens", [1, 2, 7, 64, 512])
+@pytest.mark.parametrize("hidden_size", [256, 1024])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUTLASS block FP8 only")
+def test_manual_fusion_fp8_dynamic_128_with_cutlass_block_linear(
+    num_tokens: int, hidden_size: int
+):
+    """End to end kFp8Dynamic128Sym fusion into the CUTLASS block-FP8 linear."""
+    supported, reason = CutlassFp8BlockLinearKernel.is_supported()
+    if not supported:
+        pytest.skip(reason)
+    if (SiluAndMul, kFp8Dynamic128Sym) not in _FUSED_ACT_QUANT:
+        pytest.skip("kFp8Dynamic128Sym fusion not available")
+
+    dtype = torch.bfloat16
+    g = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(
+        num_tokens, hidden_size * 2, generator=g, device="cuda", dtype=dtype
+    )
+
+    config = VllmConfig(
+        compilation_config=CompilationConfig(custom_ops=["none"]),
+    )
+    with set_current_vllm_config(config):
+        silu_and_mul = SiluAndMul()
+        fp8_linear = TestFP8Layer(
+            weight_shape=(hidden_size, hidden_size),
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_quant_key=kFp8Static128BlockSym,
+            force_kernel=CutlassFp8BlockLinearKernel,
+            input_dtype=dtype,
+            out_dtype=dtype,
+            device="cuda",
+        )
+        assert fp8_linear.kernel.input_quant_key() == kFp8Dynamic128Sym
+
+        y_unfused = maybe_fused_act_quant(silu_and_mul, x, fp8_linear)
+        assert isinstance(y_unfused, torch.Tensor)
+        result_unfused = fp8_linear(y_unfused)
+
+        expose_input_quant_key(fp8_linear, fp8_linear.kernel)
+        y_fused = maybe_fused_act_quant(silu_and_mul, x, fp8_linear)
+        assert isinstance(y_fused, QuantizedActivation)
+        assert y_fused.quant_key == kFp8Dynamic128Sym
+        assert y_fused.scale.shape == (num_tokens, hidden_size // 128)
+        if num_tokens > 1:
+            assert y_fused.scale.stride() == (1, num_tokens)
+        result_fused = fp8_linear(y_fused)
+
+        assert result_fused.shape == result_unfused.shape
+        # The fused kernel quantizes the fp32 product while the unfused path
+        # rounds it to BF16 first, so some FP8 values differ by one step: about
+        # 1% relative RMS. Row-major scales would give about 50% at M > 1.
+        diff = (result_fused.float() - result_unfused.float()).norm()
+        assert diff / result_unfused.float().norm() < 0.03
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+# Cover M < 128 (padded swizzled SF tiles) and hidden_size that makes the
+# kernel launch grid.y > 1 (num_packed_cols = hidden_size / 16 > 512).
+@pytest.mark.parametrize("num_tokens", [1, 127, 128])
+@pytest.mark.parametrize("hidden_size", [256, 14336])
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="NVFP4 CUDA only")
 @pytest.mark.skipif(
     not current_platform.has_device_capability(100), reason="NVFP4 requires SM100+"
@@ -213,7 +285,9 @@ def test_manual_fusion_fp8_dynamic_128(dtype: torch.dtype):
 @pytest.mark.skipif(
     envs.VLLM_TARGET_DEVICE not in ["cuda", "rocm"], reason="Only test on CUDA and ROCm"
 )
-def test_manual_fusion_nvfp4_dynamic(dtype: torch.dtype):
+def test_manual_fusion_nvfp4_dynamic(
+    dtype: torch.dtype, num_tokens: int, hidden_size: int
+):
     """Test kNvfp4Dynamic fusion path.
 
     Compares fused (silu_and_mul_nvfp4_quant) vs unfused (silu_and_mul)
@@ -228,10 +302,12 @@ def test_manual_fusion_nvfp4_dynamic(dtype: torch.dtype):
     torch.set_default_dtype(dtype)
 
     # NVFP4 requires hidden_size divisible by 16 (block size) and by 2 (packing).
-    # M (num_tokens) must be >= 128 for the 128x4 swizzled scale layout.
-    num_tokens, hidden_size = 128, 256
     x = torch.rand(num_tokens, hidden_size * 2)
-    input_global_scale = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    # Non-1.0 global scale so the test is sensitive to the scale direction:
+    # the fused producer must quantize with input_global_scale_inv (the GEMM's
+    # alpha divides by input_global_scale), matching the unfused path.
+    input_global_scale = torch.tensor([0.5], dtype=torch.float32, device="cuda")
+    input_global_scale_inv = 1.0 / input_global_scale
 
     config = VllmConfig(
         compilation_config=CompilationConfig(custom_ops=["none"]),
@@ -247,7 +323,9 @@ def test_manual_fusion_nvfp4_dynamic(dtype: torch.dtype):
 
         # Fused path: apply silu_and_mul + NVFP4 quantization
         mock_linear_with_key = MockLinearForFusion(
-            kNvfp4Dynamic, input_global_scale=input_global_scale
+            kNvfp4Dynamic,
+            input_global_scale=input_global_scale,
+            input_global_scale_inv=input_global_scale_inv,
         )
         result_fused = maybe_fused_act_quant(silu_and_mul, x, mock_linear_with_key)
 
@@ -260,11 +338,24 @@ def test_manual_fusion_nvfp4_dynamic(dtype: torch.dtype):
         assert result_fused.orig_dtype == dtype
         assert result_fused.orig_shape == (num_tokens, hidden_size)
 
-        # Dequantize fused result and compare with unfused
+        # The scale tensor must use the padded 128x4-tile swizzled layout,
+        # same as scaled_fp4_quant's allocator; the kernel writes a full
+        # 128-row tile even when M is smaller.
+        from vllm.utils.math_utils import round_up
+
+        assert result_fused.scale.dtype == current_platform.fp8_dtype()
+        assert result_fused.scale.shape == (
+            round_up(num_tokens, 128),
+            round_up(hidden_size // 16, 4),
+        )
+
+        # Dequantize fused result and compare with unfused. The block scales
+        # must have been folded with input_global_scale_inv, so dequantize
+        # with the same inverse scale to recover the activation.
         dequant_result = dequantize_nvfp4_to_dtype(
             tensor_fp4=result_fused.data,
             tensor_sf=result_fused.scale,
-            global_scale=input_global_scale,
+            global_scale=input_global_scale_inv,
             dtype=dtype,
             device="cuda",
             block_size=16,
@@ -284,7 +375,7 @@ def test_manual_fusion_nvfp4_dynamic(dtype: torch.dtype):
     envs.VLLM_TARGET_DEVICE not in ["cuda", "rocm"], reason="Only test on CUDA and ROCm"
 )
 def test_manual_fusion_fallback_no_key(dtype: torch.dtype):
-    """Test that maybe_fused_act_quant falls back when no input_quant_key."""
+    """Test that maybe_fused_act_quant falls back without an input key."""
     torch.set_default_device("cuda")
     torch.set_default_dtype(dtype)
 
@@ -296,7 +387,7 @@ def test_manual_fusion_fallback_no_key(dtype: torch.dtype):
 
     with set_current_vllm_config(config):
         silu_and_mul = SiluAndMul()
-        # Linear without input_quant_key attribute
+        # Linear without an input quantization key
         mock_linear = torch.nn.Linear(128, 128)
 
         result = maybe_fused_act_quant(silu_and_mul, x, mock_linear)

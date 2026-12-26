@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Integration tests for TRTLLM gen-full attention through FlashInfer."""
 
+import dataclasses
+import math
 import unittest.mock
 from functools import partial
 
@@ -9,17 +11,22 @@ import pytest
 import torch
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
+from tests.kernels.attention.test_trtllm_kvfp8_dequant import make_random_kv_cache
 from tests.v1.attention.test_attention_backends import create_and_prepopulate_kv_cache
 from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
     create_vllm_config,
 )
-from vllm.config import set_current_vllm_config
+from vllm.config import AttentionConfig, VllmConfig, set_current_vllm_config
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim, set_random_seed
+from vllm.utils.torch_utils import (
+    is_strictly_contiguous,
+    nvfp4_kv_cache_full_dim,
+    set_random_seed,
+)
 from vllm.v1.attention.backends.utils import PerLayerParameters
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheLayout, KVQuantMode
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, KVQuantMode
 
 if not current_platform.is_device_capability_family(100):
     pytest.skip(
@@ -30,16 +37,19 @@ if not current_platform.is_device_capability_family(100):
 from vllm.v1.attention.backends.flashinfer import (  # noqa: E402
     FlashInferDecodeKernel,
     FlashInferImpl,
+    FlashInferMetadata,
     FlashInferMetadataBuilder,
     FlashInferTrtllmAPIDecode,
     TRTLLMPrefill,
+    trtllm_prefill_attn_kvfp8_dequant,
 )
 
 
-class MockAttentionLayer:
+class MockAttentionLayer(torch.nn.Module):
     """Minimal mock of an attention layer for testing."""
 
     def __init__(self, device: torch.device):
+        super().__init__()
         self._q_scale = torch.tensor(2.0, device=device)
         self._k_scale = torch.tensor(3.0, device=device)
         self._v_scale = torch.tensor(4.0, device=device)
@@ -83,6 +93,70 @@ def _mock_get_per_layer_parameters(vllm_config, layer_names, impl_cls):
     }
 
 
+@pytest.mark.parametrize(
+    "block_size,num_prefills,has_host_lengths,quantize_query",
+    [
+        (16, 1, True, False),
+        (64, 2, True, False),
+        (128, 2, True, False),
+        (16, 2, False, False),
+        (16, 2, True, True),
+    ],
+)
+@torch.inference_mode()
+def test_prefill_dequant_scratch_ignores_unused_capacity(
+    block_size, num_prefills, has_host_lengths, quantize_query, monkeypatch
+):
+    """Bound scratch by attended prefill KV, including cached prefixes."""
+    device = torch.device("cuda")
+    config = create_vllm_config(model_name=MODEL, max_model_len=32768)
+    config.cache_config.cache_dtype = "fp8"
+    config.cache_config.kv_cache_layout = "LBHNC"
+    config.attention_config.use_trtllm_attention = True
+    config.attention_config.disable_flashinfer_q_quantization = not quantize_query
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
+        _mock_get_per_layer_parameters,
+    )
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+    kv_cache, scale = make_random_kv_cache(32, 2, block_size, 64)
+    batch = BatchSpec(
+        seq_lens=[1024] + [17, 65][-num_prefills:],
+        query_lens=[1] + [2, 8][-num_prefills:],
+    )
+    common = create_common_attn_metadata(batch, block_size, device)
+    if not has_host_lengths:
+        common.seq_lens_cpu_upper_bound = None
+    live_pages = ((65 if has_host_lengths else 1024) + block_size - 1) // block_size
+    with set_current_vllm_config(config):
+        builder = FlashInferMetadataBuilder(spec, ["layer.0"], config, device)
+        for capacity in (64, 256):
+            # Unused columns can contain nonzero page IDs.
+            common.block_table_tensor = torch.randint(
+                1, 32, (batch.batch_size, capacity), dtype=torch.int32, device=device
+            )
+            metadata = builder.build(0, common)
+            assert isinstance(metadata.prefill, TRTLLMPrefill)
+            table = metadata.prefill.block_tables
+            assert is_strictly_contiguous(table)
+            assert (metadata.q_data_type_prefill == current_platform.fp8_dtype()) == (
+                quantize_query
+            )
+            if not quantize_query:
+                converted, _ = trtllm_prefill_attn_kvfp8_dequant(
+                    kv_cache, table, scale, scale, metadata.q_data_type_prefill
+                )
+                assert converted.shape[0] == num_prefills * live_pages + 1
+            width = capacity if quantize_query else live_pages
+            torch.testing.assert_close(table, common.block_table_tensor[1:, :width])
+
+
 def _create_nvfp4_hnd_kv_cache(
     k_contexts,
     v_contexts,
@@ -99,13 +173,13 @@ def _create_nvfp4_hnd_kv_cache(
     reshape_and_cache_flash, using the same block-table layout as
     create_and_prepopulate_kv_cache.
 
-    The returned tensor is dtype ``uint8`` with head-group layout
-      ``(num_blocks, 2 * num_kv_heads, block_size, full_dim)``
-    where K heads occupy the first ``num_kv_heads`` heads and V heads the second.
-    Each ``full_dim = head_size // 2 + head_size // 16`` block packs two regions:
-      - **FP4 data** (``head_size // 2`` bytes): pairs of E2M1 values,
+    The returned tensor is dtype `uint8` with head-group layout
+      `(num_blocks, 2 * num_kv_heads, block_size, full_dim)`
+    where K heads occupy the first `num_kv_heads` heads and V heads the second.
+    Each `full_dim = head_size // 2 + head_size // 16` block packs two regions:
+      - **FP4 data** (`head_size // 2` bytes): pairs of E2M1 values,
         two per byte.
-      - **FP8 block scales** (``head_size // 16`` bytes): one E4M3
+      - **FP8 block scales** (`head_size // 16` bytes): one E4M3
         scale per 16-element block.
 
     Args:
@@ -123,7 +197,8 @@ def _create_nvfp4_hnd_kv_cache(
             during quantization.
 
     Returns:
-        ``torch.Tensor``: The nvfp4 kv_cache tensor (uint8, LBHNC-strided).
+        `torch.Tensor`: The nvfp4 kv_cache tensor (uint8, LBHNC-strided).
+
     """
     # First create a bf16 cache so block tables are populated.
     bf16_cache = create_and_prepopulate_kv_cache(
@@ -313,7 +388,7 @@ def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL)
     is_nvfp4 = kv_cache_dtype == "nvfp4"
     kv_quant_mode = KVQuantMode.NVFP4 if is_nvfp4 else KVQuantMode.NONE
     spec_dtype = torch.uint8 if is_nvfp4 else dtype
-    kv_cache_spec = FullAttentionSpec(
+    kv_cache_spec = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=num_kv_heads,
         head_size=head_size,
@@ -381,7 +456,7 @@ def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL)
             key_vllm,
             value_vllm,
             kv_cache,
-            attn_metadata.slot_mapping,
+            common_attn_metadata.slot_mapping,
         )
 
         # nvfp4 trtllm kernel requires FP8 queries. In the real
@@ -429,6 +504,52 @@ def test_trtllm_gen_full_attention_integration(batch_spec_name: str):
     _run_trtllm_integration(BATCH_SPECS[batch_spec_name])
 
 
+@torch.inference_mode()
+def test_trtllm_gen_decode_uses_decode_query_scale() -> None:
+    """Decode restores the FP8 Q scale when prefill Q uses BF16 as in DCP."""
+    device = torch.device("cuda")
+    num_heads, head_size = 8, 128
+    scale = head_size**-0.5
+    query = torch.zeros((1, num_heads, head_size), dtype=torch.bfloat16, device=device)
+    query[..., 0] = 2.0
+    cache = torch.zeros((2, 1, BLOCK_SIZE, 2 * head_size), device=device)
+    cache[1, 0, 1, 0] = 2.0
+    cache[1, 0, 1, head_size:] = 1.0
+    cache = cache.to(torch.float8_e4m3fn)
+    metadata = FlashInferMetadata(
+        kv_cache_layout=KVCacheLayout.LBHNC,
+        num_actual_tokens=1,
+        q_data_type_prefill=torch.bfloat16,
+        q_data_type_decode=torch.float8_e4m3fn,
+        num_decodes=1,
+        num_decode_tokens=1,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        causal=True,
+        prefill=None,
+        decode=FlashInferTrtllmAPIDecode(
+            kernel=FlashInferDecodeKernel.TRTLLM_GEN,
+            block_tables=torch.tensor([[1]], dtype=torch.int32, device=device),
+            seq_lens=torch.tensor([2], dtype=torch.int32, device=device),
+            max_seq_len=2,
+        ),
+    )
+    config = VllmConfig(
+        attention_config=AttentionConfig(flashinfer_paged_backend="trtllm-gen"),
+    )
+    layer = MockAttentionLayer(device)
+    with set_current_vllm_config(config):
+        impl = FlashInferImpl(num_heads, head_size, scale, 1, None, None, "fp8")
+        output = impl.forward(
+            layer, query, None, None, cache, metadata, torch.empty_like(query)
+        )
+
+    # The two logits are 0 and (Q * dequantized K) * scale = 2 * (2 * 3) * scale.
+    # Only the second token contributes a nonzero value (1 * 4).
+    expected = torch.full_like(query, 4.0 / (1.0 + math.exp(-12.0 * scale)))
+    torch.testing.assert_close(output, expected, atol=0.015625, rtol=0)
+
+
 @pytest.mark.parametrize(
     "batch_spec_name",
     list(BATCH_SPECS.keys()),
@@ -442,3 +563,50 @@ def test_trtllm_gen_nvfp4_kv_integration(batch_spec_name: str):
         kv_cache_dtype="nvfp4",
         model_name=MODEL_NVFP4,
     )
+
+
+@torch.inference_mode()
+def test_trtllm_gen_draft_decode_metadata_tracks_in_place_seq_lens(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Fused draft steps reuse the step-1 build after advancing seq_lens in
+    place, so its decode metadata must match the split path's step-2 rebuild."""
+    monkeypatch.setattr(
+        "vllm.utils.flashinfer.supports_trtllm_attention",
+        unittest.mock.Mock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
+        _mock_get_per_layer_parameters,
+    )
+    vllm_config = create_vllm_config(
+        model_name=MODEL, block_size=BLOCK_SIZE, num_gpu_blocks=NUM_GPU_BLOCKS
+    )
+    model_config = vllm_config.model_config
+    kv_cache_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=model_config.get_num_kv_heads(vllm_config.parallel_config),
+        head_size=model_config.get_head_size(),
+        dtype=model_config.dtype,
+    )
+    device = torch.device(f"{DEVICE_TYPE}:0")
+    with set_current_vllm_config(vllm_config):
+        builder = FlashInferMetadataBuilder(
+            kv_cache_spec, ["test_layer_0"], vllm_config, device
+        )
+    assert builder.supports_draft_decode_metadata_update
+
+    step1 = create_common_attn_metadata(BATCH_SPECS["decode_only"], BLOCK_SIZE, device)
+    reused = builder.build(common_prefix_len=0, common_attn_metadata=step1)
+    step1.seq_lens.add_(1)
+    step2 = dataclasses.replace(step1, seq_lens_cpu_upper_bound=step1.seq_lens.cpu())
+    rebuilt = builder.build(common_prefix_len=0, common_attn_metadata=step2)
+
+    assert isinstance(reused.decode, FlashInferTrtllmAPIDecode)
+    for field in dataclasses.fields(reused.decode):
+        value = getattr(reused.decode, field.name)
+        expected = getattr(rebuilt.decode, field.name)
+        if isinstance(value, torch.Tensor):
+            assert torch.equal(value, expected), field.name
+        else:
+            assert value == expected, field.name

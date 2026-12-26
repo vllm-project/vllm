@@ -26,10 +26,37 @@
   #define NEON_DISPATCH(SCALAR_TYPE, ...) case cpu_utils::ISA::NEON:
 #endif
 
+#if defined(__powerpc64__)
+  #include "cpu/micro_gemm/cpu_micro_gemm_int8_vsx.hpp"
+  #define VSX_DISPATCH(SCALAR_TYPE, ...)                                   \
+    case cpu_utils::ISA::VSX: {                                            \
+      using gemm_t =                                                       \
+          cpu_micro_gemm::MicroGemmINT8<cpu_utils::ISA::VSX, SCALAR_TYPE>; \
+      return __VA_ARGS__();                                                \
+    }
+#else
+  #define VSX_DISPATCH(SCALAR_TYPE, ...) case cpu_utils::ISA::VSX:
+#endif
+
+// POWER VSX INT8 quantize_row only handles float32 and bfloat16 inputs.
+#if defined(__powerpc64__)
+  #define CPU_INT8_DISPATCH_CASE_FLOATING_TYPES(...)     \
+    AT_DISPATCH_CASE(at::ScalarType::Float, __VA_ARGS__) \
+    AT_DISPATCH_CASE(at::ScalarType::BFloat16, __VA_ARGS__)
+#else
+  #define CPU_INT8_DISPATCH_CASE_FLOATING_TYPES(...) \
+    VLLM_DISPATCH_CASE_FLOATING_TYPES(__VA_ARGS__)
+#endif
+
+#define CPU_INT8_DISPATCH_FLOATING_TYPES(TYPE, NAME, ...) \
+  AT_DISPATCH_SWITCH(TYPE, NAME,                          \
+                     CPU_INT8_DISPATCH_CASE_FLOATING_TYPES(__VA_ARGS__))
+
 #define CPU_INT8_ISA_DISPATCH_IMPL(ISA_TYPE, SCALAR_TYPE, ...) \
   [&] {                                                        \
     switch (ISA_TYPE) {                                        \
       NEON_DISPATCH(SCALAR_TYPE, __VA_ARGS__)                  \
+      VSX_DISPATCH(SCALAR_TYPE, __VA_ARGS__)                   \
       default: {                                               \
         TORCH_CHECK(false, "Invalid CPU ISA type.");           \
       }                                                        \
@@ -81,9 +108,9 @@ void fused_moe_int8_impl(
 
   const int32_t thread_num = cpu_utils::get_max_threads();
   const int32_t w13_input_buffer_size = cpu_utils::round_up<64>(
-      gemm_m_tile_size * input_size_13 * sizeof(int8_t));
-  const int32_t w2_input_buffer_size =
-      cpu_utils::round_up<64>(gemm_m_tile_size * input_size_2 * sizeof(int8_t));
+      (gemm_m_tile_size * input_size_13 + 64) * sizeof(int8_t));
+  const int32_t w2_input_buffer_size = cpu_utils::round_up<64>(
+      (gemm_m_tile_size * input_size_2 + 64) * sizeof(int8_t));
 
   const int32_t w13_n_tile_size = [&]() {
     const int64_t cache_size = cpu_utils::get_available_l2_size();
@@ -234,7 +261,7 @@ void fused_moe_int8_impl(
         if (task_id >= task_num) {
           break;
         }
-        const int32_t curr_expert_id = task_id / task_num_per_expert;
+        const int64_t curr_expert_id = task_id / task_num_per_expert;
         const int32_t curr_output_group_id = task_id % task_num_per_expert;
         const int32_t curr_token_num =
             token_num_per_group_buffer[curr_expert_id];
@@ -414,7 +441,7 @@ void fused_moe_int8_impl(
         if (task_id >= task_num) {
           break;
         }
-        const int32_t curr_expert_id = task_id / task_num_per_expert;
+        const int64_t curr_expert_id = task_id / task_num_per_expert;
         const int32_t curr_output_group_id = task_id % task_num_per_expert;
         const int32_t curr_token_num =
             token_num_per_group_buffer[curr_expert_id];
@@ -626,11 +653,13 @@ void cpu_fused_moe_int8(torch::Tensor& output, const torch::Tensor& input,
   const int32_t output_size_2 = w2.size(1);
   const int32_t topk_num = topk_id.size(1);
   const FusedMOEAct act_type = cpu_fused_moe_utils::get_act_type(act);
+  TORCH_CHECK(cpu_fused_moe_utils::is_gated_act(act_type),
+              "cpu_fused_moe_int8 only supports gated activations");
   const cpu_utils::ISA isa_type = cpu_utils::get_isa(isa);
   TORCH_CHECK(!skip_weighted || topk_num == 1,
               "skip_weighted is only supported for topk=1 on CPU");
 
-  VLLM_DISPATCH_FLOATING_TYPES(
+  CPU_INT8_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "cpu_fused_moe_int8", [&]() {
         CPU_INT8_ISA_DISPATCH_IMPL(isa_type, scalar_t, [&]() {
           fused_moe_int8_impl<scalar_t, gemm_t>(
