@@ -251,6 +251,10 @@ __device__ void _moe_align_block_size_small_batch_expert(
   // synchronization easier.
   const size_t tid = threadIdx.x - fill_threads;
   const size_t stride = blockDim.x - fill_threads;
+  // Pad even num_experts (e.g. 8/16/32/64) to an odd row stride so that
+  // tokens_cnts[(tid + 1) * expert_stride + ...] accesses across a warp are
+  // coprime to the 32/64 shared-memory banks.
+  const int32_t expert_stride = num_experts | 1;
 
   extern __shared__ int32_t shared_mem[];
   int32_t* cumsum = shared_mem;
@@ -264,7 +268,7 @@ __device__ void _moe_align_block_size_small_batch_expert(
     }
   } else {
     for (int i = 0; i < num_experts; ++i) {
-      tokens_cnts[(tid + 1) * num_experts + i] = 0;
+      tokens_cnts[(tid + 1) * expert_stride + i] = 0;
     }
 
     for (size_t i = tid; i < numel; i += stride) {
@@ -273,7 +277,7 @@ __device__ void _moe_align_block_size_small_batch_expert(
           expert_id != -1) {
         int mask = token_lora_mapping == nullptr ||
                    token_lora_mapping[i / topk_num] == model_offset;
-        tokens_cnts[(tid + 1) * num_experts + expert_id] += mask;
+        tokens_cnts[(tid + 1) * expert_stride + expert_id] += mask;
       }
     }
   }
@@ -283,8 +287,8 @@ __device__ void _moe_align_block_size_small_batch_expert(
   if (threadIdx.x >= fill_threads && tid < num_experts) {
     tokens_cnts[tid] = 0;
     for (int i = 1; i <= stride; ++i) {
-      tokens_cnts[i * num_experts + tid] +=
-          tokens_cnts[(i - 1) * num_experts + tid];
+      tokens_cnts[i * expert_stride + tid] +=
+          tokens_cnts[(i - 1) * expert_stride + tid];
     }
   }
 
@@ -295,7 +299,7 @@ __device__ void _moe_align_block_size_small_batch_expert(
     for (int i = 1; i <= num_experts; ++i) {
       cumsum[i] =
           cumsum[i - 1] +
-          CEILDIV(tokens_cnts[stride * num_experts + i - 1], block_size) *
+          CEILDIV(tokens_cnts[stride * expert_stride + i - 1], block_size) *
               block_size;
     }
     total_tokens_post_pad[model_offset] =
@@ -329,9 +333,9 @@ __device__ void _moe_align_block_size_small_batch_expert(
     }
     if (valid) {
       int32_t rank_post_pad =
-          tokens_cnts[tid * num_experts + expert_id] + cumsum[expert_id];
+          tokens_cnts[tid * expert_stride + expert_id] + cumsum[expert_id];
       sorted_token_ids[sorted_token_ids_offset + rank_post_pad] = i;
-      ++tokens_cnts[tid * num_experts + expert_id];
+      ++tokens_cnts[tid * expert_stride + expert_id];
     }
   }
 }
@@ -680,8 +684,9 @@ void moe_align_block_size(torch::stable::Tensor topk_ids, int64_t num_experts,
 
         if (small_batch_expert_mode) {
           const int32_t threads = max((int32_t)num_experts, WARP_SIZE);
+          const int32_t expert_stride = num_experts | 1;
           const int32_t shared_mem_size =
-              ((threads + 1) * num_experts + (num_experts + 1)) *
+              ((threads + 1) * expert_stride + (num_experts + 1)) *
               sizeof(int32_t);
 
           // threadIdx.x >= fill_threads: counting experts and aligning
@@ -1002,8 +1007,9 @@ void moe_lora_align_block_size(
 
         if (small_batch_expert_mode) {
           const int32_t num_thread = max((int32_t)num_experts, 128);
+          const int32_t expert_stride = num_experts | 1;
           const int32_t shared_mem =
-              (num_thread + 1) * num_experts * sizeof(int32_t) +
+              (num_thread + 1) * expert_stride * sizeof(int32_t) +
               (num_experts + 1) * sizeof(int32_t);
           if (shared_mem > device_max_shared_mem) {
             STD_TORCH_CHECK(false, "Shared memory usage exceeds device limit.");
