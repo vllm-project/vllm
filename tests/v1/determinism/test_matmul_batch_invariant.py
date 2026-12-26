@@ -401,3 +401,51 @@ def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
     assert table is not None
     monkeypatch.setitem(table, (n, k), table[(n, k)]._replace(split_k=1))
     assert not torch.equal(bi.linear_batch_invariant(x[:16], w, bias), full[:16])
+
+
+@skip_unsupported
+def test_addmm_unfused_epilogue_preserves_fp32_precision():
+    """Unfused addmm (alpha != 1 or 2D bias) must keep fp32 accumulation before
+    scaling/bias addition so fp16 intermediate overflow and double rounding
+    match torch.addmm."""
+    device = torch.device(DEVICE_TYPE)
+
+    # a @ b == 65536.0 overflows fp16 (max 65504), but alpha * (a @ b) == 32768.0
+    # is exact in fp16.
+    a = torch.full((4, 64), 32.0, dtype=torch.float16, device=device)
+    b = torch.full((64, 16), 32.0, dtype=torch.float16, device=device)
+    bias = torch.full((4, 16), 32760.0, dtype=torch.float16, device=device)
+
+    expected = torch.addmm(bias, a, b, beta=-1.0, alpha=0.5)
+    got = bi.addmm_batch_invariant(bias, a, b, beta=-1.0, alpha=0.5)
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+    out = torch.empty_like(got)
+    assert (
+        bi.addmm_out_batch_invariant(bias, a, b, beta=-1.0, alpha=0.5, out=out) is out
+    )
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    # Unfused 2D bias in bf16: accumulator 1 + 3 * 2**-10 plus bias 2**-8 rounds
+    # to 1 + 2**-7 when added in fp32, vs 1.0 if rounded to bf16 first.
+    a_bf16 = torch.ones((2, 32), dtype=torch.bfloat16, device=device)
+    col = torch.tensor(
+        [2.0**-4] * 16 + [2.0**-9, 2.0**-10] + [0.0] * 14,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    b_bf16 = col[:, None].expand(32, 16).contiguous()
+    bias_bf16 = torch.full((2, 16), 2.0**-8, dtype=torch.bfloat16, device=device)
+    expected_bf16 = torch.addmm(bias_bf16, a_bf16, b_bf16)
+    got_bf16 = bi.addmm_batch_invariant(bias_bf16, a_bf16, b_bf16)
+    assert (expected_bf16 == 1 + 2.0**-7).all()
+    torch.testing.assert_close(got_bf16, expected_bf16, rtol=0, atol=0)
+
+    # Batch invariance still holds on the unfused fp32-epilogue path.
+    torch.manual_seed(0)
+    x = torch.randn((32, 64), dtype=torch.float16, device=device)
+    w = torch.randn((64, 32), dtype=torch.float16, device=device)
+    b2d = torch.randn((32, 32), dtype=torch.float16, device=device)
+    full = bi.addmm_batch_invariant(b2d, x, w, beta=0.25, alpha=0.5)
+    single = bi.addmm_batch_invariant(b2d[:1], x[:1], w, beta=0.25, alpha=0.5)
+    assert torch.equal(single[0], full[0])
