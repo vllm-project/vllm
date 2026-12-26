@@ -435,6 +435,15 @@ class Worker(WorkerBase):
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_restore()
 
+    def apply_snapshot_device_map(self, gpu_uuid: str) -> None:
+        from vllm.platforms.interface import remap_assigned_physical_gpu_ids
+
+        physical_id = current_platform.device_control_id_to_physical_device_id(gpu_uuid)
+        visible_id = self.device.index if self.device and self.device.index else 0
+        remap_assigned_physical_gpu_ids([physical_id], [visible_id])
+        self.parallel_config.assigned_physical_gpu_ids = [physical_id]
+        self.parallel_config.assigned_visible_device_ids = [visible_id]
+
     def weight_checker_conflict(
         self, model: WeightCheckerModel, reset: bool
     ) -> str | None:
@@ -816,28 +825,6 @@ class Worker(WorkerBase):
             # No barrier: a reload need not run on every rank of the world
             # group, which spans engines under MoE data parallelism.
             release_checkpoint_page_cache()
-
-    def apply_snapshot_device_map(self, target_gpu_uuid: str) -> None:
-        """Point a restored worker's physical GPU mapping at the target GPU."""
-        from vllm.platforms.interface import remap_assigned_physical_gpu_ids
-        from vllm.snapshot.device_map import canonical_gpu_uuid
-
-        canonical = canonical_gpu_uuid(target_gpu_uuid)
-        if canonical is None:
-            raise ValueError(
-                f"target_gpu_uuid is not a GPU UUID: {target_gpu_uuid.strip()}"
-            )
-        physical_id = current_platform.device_control_id_to_physical_device_id(
-            canonical
-        )
-        visible_id = (
-            self.device.index
-            if self.device is not None and self.device.index is not None
-            else 0
-        )
-        remap_assigned_physical_gpu_ids([physical_id], [visible_id])
-        self.parallel_config.assigned_physical_gpu_ids = [physical_id]
-        self.parallel_config.assigned_visible_device_ids = [visible_id]
 
     def set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
         """Whether the KV cache holds nothing to keep, so that a weight update

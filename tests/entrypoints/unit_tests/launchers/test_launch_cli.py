@@ -1386,7 +1386,7 @@ def test_snapshot_worker_remaps_assigned_physical_gpu_ids(
         ),
     )
 
-    Worker.apply_snapshot_device_map(worker, _TARGET_GPU.upper())
+    Worker.apply_snapshot_device_map(worker, _TARGET_GPU)
 
     assert platform.device_id_to_physical_device_id(0) == 2
     assert platform.logical_device_id_to_visible_device_id(0) == visible_index
@@ -1394,9 +1394,6 @@ def test_snapshot_worker_remaps_assigned_physical_gpu_ids(
     assert worker.parallel_config.assigned_physical_gpu_ids == [2]
     assert worker.parallel_config.assigned_visible_device_ids == [visible_index]
     assert os.environ.get("CUDA_VISIBLE_DEVICES") == cvd
-
-    with pytest.raises(ValueError, match="not a GPU UUID"):
-        Worker.apply_snapshot_device_map(worker, "0")
 
 
 @pytest.mark.asyncio

@@ -197,7 +197,7 @@ vllm snapshot restore /snapshots/qwen3-0.6b \
     --host 0.0.0.0 --port 8000
   ```
 
-- Remapping requires CRIU 4.3+ (current official images ship CRIU 4.2.1).
+- Remapping requires CRIU 4.3+.
 - When `--device-map` is given, target selection is taken from the CLI and
   `CUDA_VISIBLE_DEVICES` is excluded from the restore environment comparison
   (whether it was unset, an index, or a UUID at capture or restore). After
