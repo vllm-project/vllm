@@ -100,33 +100,6 @@ if hasattr(torch.ops._C, "scaled_fp4_quant"):
     STATIC_FP4_QUANT_OP = torch.ops._C.scaled_fp4_quant.out
 
 # Max size of the input tensor per world size per device capability
-# to use flashinfer fused allreduce
-FI_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
-    90: {
-        2: 64,  # 64MB
-        4: 2,  # 2MB
-        8: 0.5,  # 0.5MB
-    },
-    100: {
-        2: 64,  # 64MB
-        4: 32,  # 32MB
-        8: 1,  # 1MB
-        16: 64,  # 64MB (mnnvl multi-node)
-    },
-    103: {
-        2: 64,  # 64MB
-        4: 64,  # 64MB
-        8: 4,  # 4MB
-        16: 64,  # 64MB (mnnvl multi-node)
-    },
-    107: {
-        2: 64,  # 64MB
-        4: 64,  # 64MB
-        8: 2,  # 2MB
-    },
-}
-
-# Max size of the input tensor per world size per device capability
 # to use flashinfer one shot fused allreduce
 # OneShot max size is at most 64MB / world size (FlashInfer restriction)
 _FI_ALLREDUCE_ONE_SHOT_MAX_SIZES_MB: dict[int, dict[int, float]] = {
@@ -179,11 +152,8 @@ def _select_flashinfer_allreduce_use_oneshot(
 if flashinfer_comm is not None:
     from vllm.distributed.device_communicators.flashinfer_all_reduce import (
         destroy_fi_ar_workspace,
-        get_fi_ar_quant_workspace,
         get_fi_ar_workspace,
     )
-
-    ar_fusion_patterns = flashinfer_comm.AllReduceFusionPattern
 
     def call_trtllm_fused_allreduce_norm(
         allreduce_in: torch.Tensor,
@@ -220,16 +190,7 @@ if flashinfer_comm is not None:
         curr_device = current_platform.get_device_capability()
         device_capability = curr_device.to_int() if curr_device is not None else None
 
-        # Select workspace based on pattern: quant patterns use the quant
-        # workspace, non-quant patterns use the primary workspace.
-        is_quant_pattern = pattern_code in (
-            ar_fusion_patterns.kARResidualRMSNormFP8Quant,
-            ar_fusion_patterns.kARResidualRMSNormFP4Quant,
-        )
-        get_workspace_fn = (
-            get_fi_ar_quant_workspace if is_quant_pattern else get_fi_ar_workspace
-        )
-        workspace = get_workspace_fn(
+        workspace = get_fi_ar_workspace(
             world_size=world_size,
             rank=get_tensor_model_parallel_rank(),
             max_token_num=max_token_num,
@@ -967,11 +928,10 @@ class AllReduceFusedAddRMSNormStaticQuantNVFP4Pattern(BasePattern):
 def _fused_ar_workspace_hidden_dim(config: VllmConfig) -> int:
     """Widest hidden size across the target and (optional) draft models.
 
-    The FlashInfer allreduce+RMSNorm workspace is a process-global singleton
-    created eagerly at pass construction and reused by every model. Under
+    The pass bounds the token count of every model it fuses by one limit. Under
     speculative decoding the draft shares it, so it must fit the larger of the
-    two hidden sizes; a draft wider than the target otherwise overflows the
-    target-sized buffer (vLLM #52023).
+    two hidden sizes; a draft wider than the target otherwise overflows its
+    buffer (vLLM #52023).
     """
     hidden_dim = config.model_config.get_hidden_size()
     spec = config.speculative_config
@@ -997,8 +957,8 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
                 "AllReduce fusion pass is disabled for missing model_config."
             )
             return
-        # Size the shared workspace for the widest model that reuses it (the
-        # draft under speculative decoding may be wider than the target).
+        # Size the workspace for the widest model (the draft under speculative
+        # decoding may be wider than the target).
         self.workspace_hidden_dim = _fused_ar_workspace_hidden_dim(config)
         self.group = get_tp_group().cpu_group
         rank = get_tensor_model_parallel_rank()
@@ -1033,7 +993,7 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
             scope="global",
         )
 
-        workspace_kwargs = dict(
+        workspace = get_fi_ar_workspace(
             world_size=self.tp_size,
             rank=rank,
             max_token_num=self.max_token_num,
@@ -1041,21 +1001,12 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
             dtype=self.model_dtype,
             group=self.group,
         )
-        if get_fi_ar_workspace(**workspace_kwargs) is None:
+        if workspace is None:
             logger.warning_once(
                 "Failed to initialize Flashinfer allreduce workspace. "
                 "Flashinfer allreduce-norm fusion will be disabled."
             )
             return
-
-        self.supports_quant_fusion = (
-            get_fi_ar_quant_workspace(**workspace_kwargs) is not None
-        )
-        if not self.supports_quant_fusion:
-            logger.warning_once(
-                "Failed to initialize Flashinfer allreduce workspace. "
-                "Flashinfer allreduce-norm-quant fusion will be disabled."
-            )
 
         self.allreduce_params = FlashInferFusedAllReduceParams(
             world_size=self.tp_size,
@@ -1068,32 +1019,31 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
     @enable_fake_mode
     def register_patterns(self) -> None:
         for epsilon in [1e-5, 1e-6]:
-            if self.supports_quant_fusion:
-                AllReduceFusedRMSNormStaticQuantFP8Pattern(
+            AllReduceFusedRMSNormStaticQuantFP8Pattern(
+                epsilon,
+                self.model_dtype,
+                self.device,
+                self.allreduce_params,
+            ).register(self.patterns)
+            AllReduceFusedAddRMSNormStaticQuantFP8Pattern(
+                epsilon,
+                self.model_dtype,
+                self.device,
+                self.allreduce_params,
+            ).register(self.patterns)
+            if current_platform.has_device_capability(100):
+                AllReduceFusedRMSNormStaticQuantNVFP4Pattern(
                     epsilon,
                     self.model_dtype,
                     self.device,
                     self.allreduce_params,
                 ).register(self.patterns)
-                AllReduceFusedAddRMSNormStaticQuantFP8Pattern(
+                AllReduceFusedAddRMSNormStaticQuantNVFP4Pattern(
                     epsilon,
                     self.model_dtype,
                     self.device,
                     self.allreduce_params,
                 ).register(self.patterns)
-                if current_platform.has_device_capability(100):
-                    AllReduceFusedRMSNormStaticQuantNVFP4Pattern(
-                        epsilon,
-                        self.model_dtype,
-                        self.device,
-                        self.allreduce_params,
-                    ).register(self.patterns)
-                    AllReduceFusedAddRMSNormStaticQuantNVFP4Pattern(
-                        epsilon,
-                        self.model_dtype,
-                        self.device,
-                        self.allreduce_params,
-                    ).register(self.patterns)
             AllReduceRMSNormPattern(
                 epsilon,
                 self.model_dtype,

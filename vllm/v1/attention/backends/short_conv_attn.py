@@ -65,7 +65,7 @@ class ShortConvAttentionMetadataBuilder(
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.checkpoint_builder = MambaPrefillCheckpointBuilder(
-            vllm_config, kv_cache_spec, self.checkpoint_alignment
+            vllm_config, self.checkpoint_alignment
         )
 
     def _checkpoint_rows(self, num_reqs: int, num_prefills: int) -> list[int]:
@@ -95,14 +95,8 @@ class ShortConvAttentionMetadataBuilder(
         blk_table: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> ShortConvAttentionMetadata:
-        new_metadata = super().update_block_table(metadata, blk_table, slot_mapping)
-        if metadata.checkpoint is None:
-            return new_metadata
-        # Checkpoint destinations are block-table entries of this group.
-        return replace(
-            new_metadata,
-            checkpoint=metadata.checkpoint.regather_state_indices(blk_table),
-        )
+        assert metadata.checkpoint is None
+        return super().update_block_table(metadata, blk_table, slot_mapping)
 
 
 @dataclass
@@ -337,7 +331,7 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
             m.block_table_tensor,
             m.seq_lens,
             self.kv_cache_spec,
-            self.vllm_config.cache_config.mamba_cache_mode,
+            self.vllm_config.cache_config.enable_prefix_caching,
             self.num_speculative_blocks,
         )
 

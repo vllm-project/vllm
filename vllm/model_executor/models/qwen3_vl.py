@@ -25,6 +25,8 @@
 """Inference-only Qwen3VL model compatible with HuggingFace weights."""
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from copy import copy
+from dataclasses import replace
 from functools import lru_cache, partial
 from itertools import islice
 from typing import Any, Literal
@@ -33,7 +35,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import BatchFeature, ProcessorMixin
+import transformers
+from packaging.version import Version
+from transformers import BatchFeature
 from transformers.models.qwen2_vl import Qwen2VLImageProcessor
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     smart_resize as image_smart_resize,
@@ -48,10 +52,7 @@ from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
 )
 from transformers.video_utils import VideoMetadata
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.multimodal import (
     MultiModalConfig,
@@ -60,7 +61,7 @@ from vllm.config.multimodal import (
     VideoPruningMethod,
 )
 from vllm.distributed import get_pp_group, parallel_state
-from vllm.inputs import MultiModalDataDict, MultiModalHashes
+from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import _ACTIVATION_REGISTRY
 from vllm.model_executor.layers.attention.mm_encoder_attention import (
@@ -71,6 +72,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import (
     IdentityInputNorm,
     build_mm_input_norm,
 )
+from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -78,10 +80,12 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
-from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldConfig,
@@ -95,11 +99,16 @@ from vllm.multimodal.parse import ImageSize, MultiModalDataItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
-    ProcessorInputs,
     PromptReplacement,
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.multimodal.processing.context import (
+    estimate_video_pixel_element_size,
+    get_video_frame_dimensions,
+    validate_video_preprocessing_budget,
+)
+from vllm.multimodal.processing.video_kwargs import QWEN3_VL_PER_VIDEO_KWARGS
 from vllm.multimodal.video_prune.evs import (
     compute_mrope_for_media,
     compute_retained_tokens_count,
@@ -115,11 +124,12 @@ from vllm.multimodal.video_prune.vidcom2 import (
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.protocol import TokenizerLike
 from vllm.tokenizers.registry import cached_tokenizer_from_config
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.cache import LRUCache
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from ...utils.gpu_sync_debug import gpu_sync_allowed
 from ...utils.torch_utils import async_tensor_h2d
@@ -152,6 +162,7 @@ from .qwen2_vl import (
 from .qwen3 import Qwen3DecoderLayer, Qwen3ForCausalLM, Qwen3Model
 from .utils import (
     AutoWeightsLoader,
+    DeepStackEmbeddingMixin,
     PPMissingLayer,
     StageMissingLayer,
     WeightsMapper,
@@ -162,8 +173,12 @@ from .vision import (
     get_fp8_padded_hidden_size,
     get_vit_attn_backend,
     is_vit_use_data_parallel,
+    pos_embed_interpolate_native,
     run_dp_sharded_mrope_vision_model,
 )
+
+if HAS_TRITON:
+    from .vision import triton_pos_embed_interpolate
 
 logger = init_logger(__name__)
 
@@ -171,209 +186,7 @@ logger = init_logger(__name__)
 # of the maximum size.
 DUMMY_VIDEO_NUM_FRAMES = 2048
 
-# ---------------------------------------------------------------------------
-# Triton kernel: fused bilinear position-embedding interpolation
-# ---------------------------------------------------------------------------
-# Replaces many small eager-mode CUDA kernels with a single launch.
-# The spatial-merge reorder is baked into the index math so the output
-# is ready to be added to the patch embeddings directly.
-# ---------------------------------------------------------------------------
 
-if HAS_TRITON:
-
-    @triton.jit
-    def _bilinear_pos_embed_kernel(
-        embed_ptr,
-        output_ptr,
-        H,
-        W,
-        h_scale,
-        w_scale,
-        NUM_GRID: tl.constexpr,
-        M_SIZE: tl.constexpr,
-        HIDDEN_DIM: tl.constexpr,
-        BLOCK_D: tl.constexpr,
-    ):
-        """Fused bilinear pos-embed interpolation with spatial-merge reorder."""
-        pid = tl.program_id(0)
-        total_spatial = H * W
-        spatial_idx = pid % total_spatial
-
-        num_blocks_w = W // M_SIZE
-        block_idx = spatial_idx // (M_SIZE * M_SIZE)
-        local_idx = spatial_idx % (M_SIZE * M_SIZE)
-        br = block_idx // num_blocks_w
-        bc = block_idx % num_blocks_w
-        lr = local_idx // M_SIZE
-        lc = local_idx % M_SIZE
-        row = br * M_SIZE + lr
-        col = bc * M_SIZE + lc
-
-        h_frac = row.to(tl.float32) * h_scale
-        w_frac = col.to(tl.float32) * w_scale
-
-        hf = tl.math.floor(h_frac).to(tl.int32)
-        wf = tl.math.floor(w_frac).to(tl.int32)
-        hc = tl.minimum(hf + 1, NUM_GRID - 1)
-        wc = tl.minimum(wf + 1, NUM_GRID - 1)
-
-        dh = h_frac - hf.to(tl.float32)
-        dw = w_frac - wf.to(tl.float32)
-        w11 = dh * dw
-        w10 = dh - w11
-        w01 = dw - w11
-        w00 = 1.0 - dh - w01
-
-        off00 = (hf * NUM_GRID + wf) * HIDDEN_DIM
-        off01 = (hf * NUM_GRID + wc) * HIDDEN_DIM
-        off10 = (hc * NUM_GRID + wf) * HIDDEN_DIM
-        off11 = (hc * NUM_GRID + wc) * HIDDEN_DIM
-        out_off = pid * HIDDEN_DIM
-
-        # Cast weights to output dtype so the multiply-accumulate stays
-        # in the same precision as the native PyTorch implementation.
-        out_dtype = output_ptr.dtype.element_ty
-        w00_c = w00.to(out_dtype)
-        w01_c = w01.to(out_dtype)
-        w10_c = w10.to(out_dtype)
-        w11_c = w11.to(out_dtype)
-
-        for d in tl.range(0, HIDDEN_DIM, BLOCK_D):
-            cols = d + tl.arange(0, BLOCK_D)
-            mask = cols < HIDDEN_DIM
-
-            e00 = tl.load(embed_ptr + off00 + cols, mask=mask)
-            e01 = tl.load(embed_ptr + off01 + cols, mask=mask)
-            e10 = tl.load(embed_ptr + off10 + cols, mask=mask)
-            e11 = tl.load(embed_ptr + off11 + cols, mask=mask)
-
-            val = w00_c * e00 + w01_c * e01 + w10_c * e10 + w11_c * e11
-
-            tl.store(output_ptr + out_off + cols, val, mask=mask)
-
-    def triton_pos_embed_interpolate(
-        embed_weight: torch.Tensor,
-        t: int,
-        h: int,
-        w: int,
-        num_grid_per_side: int,
-        m_size: int,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        """Launch the fused Triton kernel for one (t,h,w) grid.
-
-        Returns a tensor of shape `(t * h * w, hidden_dim)` with the
-        bilinearly-interpolated position embeddings in spatial-merge order.
-        """
-        assert h % m_size == 0 and w % m_size == 0, (
-            f"h={h} and w={w} must be divisible by m_size={m_size}"
-        )
-        hidden_dim = embed_weight.shape[1]
-        total_out = t * h * w
-        output = torch.empty(
-            total_out,
-            hidden_dim,
-            device=embed_weight.device,
-            dtype=dtype,
-        )
-
-        h_scale = float(num_grid_per_side - 1) / float(h - 1) if h > 1 else 0.0
-        w_scale = float(num_grid_per_side - 1) / float(w - 1) if w > 1 else 0.0
-
-        BLOCK_D = triton.next_power_of_2(hidden_dim)
-
-        _bilinear_pos_embed_kernel[(total_out,)](
-            embed_weight,
-            output,
-            h,
-            w,
-            h_scale,
-            w_scale,
-            num_grid_per_side,
-            m_size,
-            hidden_dim,
-            BLOCK_D,
-        )
-        return output
-
-
-def pos_embed_interpolate_native(
-    embed_weight: torch.Tensor,
-    t: int,
-    h: int,
-    w: int,
-    num_grid_per_side: int,
-    m_size: int,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    """Eager PyTorch bilinear position-embedding interpolation.
-
-    Returns a tensor of shape `(t * h * w, hidden_dim)` with the
-    bilinearly-interpolated position embeddings in spatial-merge order.
-    """
-    assert h % m_size == 0 and w % m_size == 0, (
-        f"h={h} and w={w} must be divisible by m_size={m_size}"
-    )
-    hidden_dim = embed_weight.shape[1]
-    device = embed_weight.device
-
-    h_idxs = torch.linspace(
-        0,
-        num_grid_per_side - 1,
-        h,
-        dtype=torch.float32,
-        device=device,
-    )
-    w_idxs = torch.linspace(
-        0,
-        num_grid_per_side - 1,
-        w,
-        dtype=torch.float32,
-        device=device,
-    )
-
-    h_floor = h_idxs.to(torch.long)
-    w_floor = w_idxs.to(torch.long)
-    h_ceil = torch.clamp(h_floor + 1, max=num_grid_per_side - 1)
-    w_ceil = torch.clamp(w_floor + 1, max=num_grid_per_side - 1)
-
-    dh = h_idxs - h_floor
-    dw = w_idxs - w_floor
-
-    dh_grid, dw_grid = torch.meshgrid(dh, dw, indexing="ij")
-    h_floor_grid, w_floor_grid = torch.meshgrid(h_floor, w_floor, indexing="ij")
-    h_ceil_grid, w_ceil_grid = torch.meshgrid(h_ceil, w_ceil, indexing="ij")
-
-    w11 = dh_grid * dw_grid
-    w10 = dh_grid - w11
-    w01 = dw_grid - w11
-    w00 = 1 - dh_grid - w01
-
-    h_grid = torch.stack([h_floor_grid, h_floor_grid, h_ceil_grid, h_ceil_grid])
-    w_grid = torch.stack([w_floor_grid, w_ceil_grid, w_floor_grid, w_ceil_grid])
-    h_grid_idx = h_grid * num_grid_per_side
-
-    indices = (h_grid_idx + w_grid).reshape(4, -1)
-    weights = torch.stack([w00, w01, w10, w11], dim=0).reshape(4, -1, 1)
-    weights = weights.to(dtype=dtype)
-
-    embeds = embed_weight[indices]
-    embeds *= weights
-    combined = embeds.sum(dim=0)
-
-    combined = combined.reshape(h // m_size, m_size, w // m_size, m_size, hidden_dim)
-    combined = combined.permute(0, 2, 1, 3, 4).reshape(1, -1, hidden_dim)
-    repeated = combined.expand(t, -1, -1).reshape(-1, hidden_dim)
-    return repeated.to(dtype=dtype)
-
-
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen3_VisionPatchEmbed(nn.Module):
     def __init__(
         self,
@@ -440,17 +253,6 @@ class Qwen3_VisionMLP(nn.Module):
         return mlp_output
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-        "cu_seqlens": 0,
-        "rotary_pos_emb_cos": 0,
-        "rotary_pos_emb_sin": 0,
-        "sequence_lengths": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen3_VisionBlock(nn.Module):
     def __init__(
         self,
@@ -464,7 +266,7 @@ class Qwen3_VisionBlock(nn.Module):
     ) -> None:
         super().__init__()
         if norm_layer is None:
-            norm_layer = partial(nn.LayerNorm, eps=1e-6)
+            norm_layer = partial(LayerNorm, eps=1e-6, enforce_enable=True)
         self.norm1 = norm_layer(dim)
         self.norm2 = norm_layer(dim)
         self.attn = Qwen2_5_VisionAttention(
@@ -491,18 +293,24 @@ class Qwen3_VisionBlock(nn.Module):
         rotary_pos_emb_sin: torch.Tensor,
         max_seqlen: torch.Tensor,  # Only used for Flash Attention
         sequence_lengths: torch.Tensor,  # Only used for FlashInfer CuDNN backend
-    ) -> torch.Tensor:
-        x = x + self.attn(
-            self.norm1(x),
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = x
+            x = self.norm1(x)
+        else:
+            x, residual = self.norm1(x, residual=residual)
+        x = self.attn(
+            x,
             cu_seqlens=cu_seqlens,
             rotary_pos_emb_cos=rotary_pos_emb_cos,
             rotary_pos_emb_sin=rotary_pos_emb_sin,
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-
-        x = x + self.mlp(self.norm2(x))
-        return x
+        x, residual = self.norm2(x, residual=residual)
+        x = self.mlp(x)
+        return x, residual
 
 
 class Qwen3_VisionPatchMerger(nn.Module):
@@ -580,7 +388,6 @@ class Qwen3_VisionTransformer(nn.Module):
         self.num_position_embeddings = vision_config.num_position_embeddings
         self.patch_size = vision_config.patch_size
         self.spatial_merge_size = vision_config.spatial_merge_size
-        self.spatial_merge_unit = self.spatial_merge_size**2
         self.temporal_patch_size = vision_config.temporal_patch_size
         self.deepstack_visual_indexes = (
             vision_config.deepstack_visual_indexes
@@ -615,7 +422,7 @@ class Qwen3_VisionTransformer(nn.Module):
 
         self.pos_embed = nn.Embedding(self.num_position_embeddings, self.hidden_size)
 
-        norm_layer = partial(nn.LayerNorm, eps=norm_eps)
+        norm_layer = partial(LayerNorm, eps=norm_eps, enforce_enable=True)
         head_dim = self.hidden_size // self.num_heads
 
         # FP8 attention: Q/K/V become independent contiguous tensors
@@ -878,25 +685,31 @@ class Qwen3_VisionTransformer(nn.Module):
             encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
 
         pos_embeds = encoder_metadata["pos_embeds"]
-        hidden_states = hidden_states + pos_embeds
+        assert pos_embeds is not None
         hidden_states = hidden_states.unsqueeze(1)
+        residual: torch.Tensor | None = pos_embeds.unsqueeze(1)
 
         deepstack_feature_lists = []
         for layer_num, blk in enumerate(self.blocks):
-            hidden_states = blk(
+            hidden_states, residual = blk(
                 hidden_states,
                 cu_seqlens=encoder_metadata["cu_seqlens"],
                 rotary_pos_emb_cos=encoder_metadata["rotary_pos_emb_cos"],
                 rotary_pos_emb_sin=encoder_metadata["rotary_pos_emb_sin"],
                 max_seqlen=encoder_metadata["max_seqlen"],
                 sequence_lengths=encoder_metadata.get("sequence_lengths"),
+                residual=residual,
             )
             if layer_num in self.deepstack_visual_indexes:
+                hidden_states = hidden_states + residual
+                residual = None
                 deepstack_merger_idx = self.deepstack_visual_indexes.index(layer_num)
                 deepstack_feature = self.deepstack_merger_list[deepstack_merger_idx](
                     hidden_states
                 )
                 deepstack_feature_lists.append(deepstack_feature)
+        if residual is not None:
+            hidden_states = hidden_states + residual
         hidden_states = self.merger(hidden_states)
         hidden_states = torch.cat(
             [hidden_states] + deepstack_feature_lists, dim=1
@@ -922,14 +735,28 @@ class Qwen3VLMultiModalDataParser(Qwen2VLMultiModalDataParser):
 
 
 class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
+    default_mm_limits = {"video": 32}
+
     def get_hf_config(self):
         return self.ctx.get_hf_config(Qwen3VLConfig)
 
     def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
-        return self.ctx.get_hf_processor(
-            Qwen3VLProcessor,
-            **kwargs,
-        )
+        processor = self.ctx.get_hf_processor(Qwen3VLProcessor, **kwargs)
+        merged_kwargs = self.ctx.get_merged_mm_kwargs(kwargs)
+        video_kwargs = {**merged_kwargs, **merged_kwargs.get("videos_kwargs", {})}
+        frame_limits = {
+            key: video_kwargs[key]
+            for key in ("min_frames", "max_frames")
+            if key in video_kwargs
+        }
+        if frame_limits:
+            # HF's sampler reads these from the instance, not call kwargs.
+            # Copy both objects so request overrides cannot mutate the cache.
+            processor = copy(processor)
+            processor.video_processor = copy(processor.video_processor)
+            for key, value in frame_limits.items():
+                setattr(processor.video_processor, key, value)
+        return processor
 
     def get_image_processor(self, **kwargs: object) -> Qwen2VLImageProcessor:
         return self.get_hf_processor(**kwargs).image_processor
@@ -954,6 +781,51 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         # folded into `size` before calling HF.
         supported["videos_kwargs"].update({"min_pixels", "max_pixels"})
         return supported
+
+    def _get_hf_video_kwargs(
+        self, videos_kwargs: Mapping[str, object]
+    ) -> dict[str, object]:
+        """Fold vLLM's `min_pixels`/`max_pixels` into the full `size` HF needs."""
+        videos_kwargs = dict(videos_kwargs)
+        if videos_kwargs.keys() & {"size", "min_pixels", "max_pixels"}:
+            videos_kwargs["size"] = self._get_vision_size(
+                videos_kwargs, default_size=self.get_video_processor().size
+            )
+        videos_kwargs.pop("min_pixels", None)
+        videos_kwargs.pop("max_pixels", None)
+        return videos_kwargs
+
+    def _get_num_video_patches(
+        self,
+        video_processor: Qwen3VLVideoProcessor,
+        num_frames: int,
+        height: int,
+        width: int,
+        videos_kwargs: Mapping[str, object],
+    ) -> int:
+        return video_processor.get_num_of_video_patches(
+            num_frames, height, width, dict(videos_kwargs)
+        )
+
+    def get_num_video_tokens(
+        self,
+        *,
+        image_width: int,
+        image_height: int,
+        num_frames: int,
+        image_processor: Qwen2VLImageProcessor | Qwen3VLVideoProcessor,
+        mm_kwargs: Mapping[str, object],
+    ) -> int:
+        merged_mm_kwargs = self._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        videos_kwargs = merged_mm_kwargs.get("videos_kwargs", {})
+        num_patches = self._get_num_video_patches(
+            self.get_video_processor(),
+            num_frames,
+            image_height,
+            image_width,
+            self._get_hf_video_kwargs(videos_kwargs),
+        )
+        return num_patches // self.get_hf_config().vision_config.spatial_merge_size ** 2
 
     def _get_vision_info(
         self,
@@ -1057,7 +929,8 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         target_width, target_height = self.get_image_size_with_most_features(
             max_pixels=video_max_pixels // temporal_patch_size
         )
-        num_video_soft_tokens = self.get_num_video_tokens(
+        # The nominal budget: HF's per-frame cap can only shrink two frames.
+        _, num_video_soft_tokens = self._get_vision_info(
             image_width=target_width,
             image_height=target_height,
             num_frames=2,
@@ -1087,8 +960,9 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         do_sample_frames: bool | None = None,
         sampled_fps: float | None = None,
         sampled_num_frames: int | None = None,
+        hf_processor_mm_kwargs: Mapping[str, object] | None = None,
     ) -> list[int]:
-        video_processor = self.get_video_processor()
+        video_processor = self.get_video_processor(**(hf_processor_mm_kwargs or {}))
         temporal_patch_size = video_processor.temporal_patch_size
         indices = metadata["frames_indices"]
 
@@ -1102,25 +976,8 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         # metadata.
         if do_sample_frames:
             total_num_frames = metadata["total_num_frames"]
-
-            # When num_frames is explicitly provided, use it directly
-            # instead of computing from fps. This mirrors the behavior of
-            # HF's Qwen3VLVideoProcessor.sample_frames where num_frames
-            # and fps are mutually exclusive.
-            if sampled_num_frames is not None:
-                num_frames = sampled_num_frames
-            else:
-                # here video_fps is the fps of the sampled video, and
-                # metadata["fps"] refers to the fps of the original video.
-                sampled_fps = sampled_fps if sampled_fps else video_processor.fps
-                num_frames = int(total_num_frames / metadata["fps"] * sampled_fps)
-
-            num_frames = min(
-                min(
-                    max(num_frames, video_processor.min_frames),
-                    video_processor.max_frames,
-                ),
-                total_num_frames,
+            num_frames = _get_num_sampled_frames(
+                video_processor, metadata, sampled_num_frames, sampled_fps
             )
             indices = (
                 np.linspace(0, total_num_frames - 1, num_frames)
@@ -1130,6 +987,59 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
             )
         timestamps = self._calculate_timestamps(indices, video_fps, temporal_patch_size)
         return timestamps
+
+
+def _get_num_sampled_frames(
+    video_processor: Qwen3VLVideoProcessor,
+    metadata: Mapping[str, Any],
+    num_frames: int | None,
+    fps: float | None,
+) -> int:
+    """Length of HF's `sample_frames` output, without allocating the indices."""
+    if num_frames is not None:
+        if fps is not None:
+            raise ValueError("`num_frames` and `fps` are mutually exclusive.")
+        # An explicit count is used as is. Frame limits only apply otherwise.
+        return num_frames
+
+    # metadata["fps"] refers to the fps of the original video.
+    total_num_frames = metadata["total_num_frames"]
+    fps = video_processor.fps if fps is None else fps
+    if fps is None:
+        num_frames = max(total_num_frames, video_processor.min_frames)
+        return min(num_frames, video_processor.max_frames)
+
+    num_frames = int(total_num_frames / metadata["fps"] * fps)
+    return min(
+        max(num_frames, video_processor.min_frames),
+        video_processor.max_frames,
+        total_num_frames,
+    )
+
+
+def _get_max_video_tokens_per_frame(
+    video_processor: Qwen3VLVideoProcessor, video_kwargs: Mapping[str, object]
+) -> int | None:
+    if not video_kwargs.get(
+        "cap_pixels_per_frame", getattr(video_processor, "cap_pixels_per_frame", None)
+    ):
+        return None
+    # HF resolves the enable flag at call time. The ceiling comes from the instance.
+    return getattr(video_processor, "max_video_tokens", None)
+
+
+def _get_capped_video_max_pixels(
+    max_video_tokens: int,
+    factor: int,
+    size: Mapping[str, int],
+    num_frames: int,
+) -> int:
+    # Mirrors HF `Qwen3VLVideoProcessor.resize` with `cap_pixels_per_frame`.
+    pixels_per_frame = max(
+        min(max_video_tokens * factor**2, size["longest_edge"] // num_frames),
+        int(size["shortest_edge"] * 1.05),
+    )
+    return pixels_per_frame * num_frames
 
 
 class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
@@ -1191,39 +1101,58 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
         # so we divide by 2 to get the maximum number of image pixels.
         video_max_pixels = video_size["longest_edge"]
 
-        # With the HF processor's per-frame pixel cap enabled
-        # (cap_pixels_per_frame, huggingface/transformers#48071), a 2-frame
-        # dummy is processed at only 2 * cap pixels, so memory profiling
-        # underestimates the largest possible item: a fully sampled video
-        # still reaches the whole longest_edge budget. Spread the budget
-        # over enough frames that the cap is not binding for the dummy.
-        # This takes precedence over a shrinking num_frames override, which
-        # would otherwise reintroduce the under-profiling.
-        if video_mm_kwargs.get("cap_pixels_per_frame"):
-            max_video_tokens = video_mm_kwargs.get(
-                "max_video_tokens",
-                getattr(video_processor, "max_video_tokens", 768),
-            )
+        # Spread the nominal video pixel budget over more frames when HF's
+        # per-frame cap can make a two-frame dummy smaller than a request.
+        max_video_tokens = _get_max_video_tokens_per_frame(
+            video_processor, video_mm_kwargs
+        )
+        capped_max_pixels = None
+        if max_video_tokens is not None and video_mm_kwargs.get(
+            "do_resize", video_processor.do_resize
+        ):
             patch_size = video_mm_kwargs.get("patch_size", video_processor.patch_size)
             merge_size = video_mm_kwargs.get("merge_size", video_processor.merge_size)
-            per_frame_cap = max_video_tokens * (patch_size * merge_size) ** 2
+            # The shortest-edge floor can apply independently to every frame.
+            per_frame_cap = max(max_video_tokens * (patch_size * merge_size) ** 2, 1)
             target_num_frames = max(
                 target_num_frames,
                 min(video_processor.max_frames, cdiv(video_max_pixels, per_frame_cap)),
+            )
+            # HF counts frames padded to `temporal_patch_size` in the budget.
+            target_num_frames = round_up(target_num_frames, temporal_patch_size)
+            capped_max_pixels = _get_capped_video_max_pixels(
+                max_video_tokens,
+                patch_size * merge_size,
+                video_size,
+                target_num_frames,
             )
 
         target_video_width, target_video_height = (
             self.info.get_image_size_with_most_features(
                 max_pixels=video_max_pixels // temporal_patch_size
+                if capped_max_pixels is None
+                else capped_max_pixels // target_num_frames
             )
         )
-        target_video_size, _ = self.info._get_vision_info(
-            image_width=target_video_width,
-            image_height=target_video_height,
-            num_frames=target_num_frames,
-            image_processor=video_processor,
-            mm_kwargs={},
-        )
+        if capped_max_pixels is None:
+            target_video_size, _ = self.info._get_vision_info(
+                image_width=target_video_width,
+                image_height=target_video_height,
+                num_frames=target_num_frames,
+                image_processor=video_processor,
+                mm_kwargs={},
+            )
+        else:
+            height, width = video_smart_resize(
+                num_frames=target_num_frames,
+                height=target_video_height,
+                width=target_video_width,
+                factor=patch_size * merge_size,
+                temporal_factor=temporal_patch_size,
+                min_pixels=video_size["shortest_edge"],
+                max_pixels=capped_max_pixels,
+            )
+            target_video_size = ImageSize(width=width, height=height)
         # NOTE: we need to do this check here since Qwen3-VL resizes video
         # frames depending on how many frames there are.
         target_video_width, target_video_height = (
@@ -1302,75 +1231,25 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
 
 
 class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo]):
-    def _get_per_video_kwargs(
-        self, kwargs: Mapping[str, object], num_videos: int | None = None
-    ) -> dict[str, list[Any]]:
-        merged = self.info._merge_and_resolve_mm_processor_kwargs(kwargs)
-        per_video_kwargs = {
-            key: value
-            for key, value in merged.get("videos_kwargs", {}).items()
-            if key in ("fps", "num_frames") and isinstance(value, list)
-        }
-        if num_videos:
-            for key, values in per_video_kwargs.items():
-                if len(values) < num_videos:
-                    raise ValueError(
-                        f"{key} must have at least {num_videos} entries "
-                        "(one per video); "
-                        f"got {len(values)}."
-                    )
-        return per_video_kwargs
+    per_video_kwargs = QWEN3_VL_PER_VIDEO_KWARGS
 
-    def _get_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
-        hashes = dict(super()._get_mm_hashes(inputs))
-        per_video_kwargs = self._get_per_video_kwargs(
-            inputs.hf_processor_mm_kwargs, len(hashes.get("video", []))
-        )
-        if per_video_kwargs and "video" in hashes:
-            algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
-            hashes["video"] = [
-                MultiModalHasher.hash_kwargs(
-                    algorithm,
-                    mm_hash=mm_hash,
-                    **{key: values[i] for key, values in per_video_kwargs.items()},
-                )
-                for i, mm_hash in enumerate(hashes["video"])
-            ]
-        return hashes
-
-    def _get_cache_missing_processor_kwargs(
-        self,
-        inputs: ProcessorInputs,
-        mm_is_cached: Mapping[str, list[bool]],
+    def _resolve_per_video_kwargs(
+        self, kwargs: Mapping[str, object]
     ) -> Mapping[str, object]:
-        per_video_kwargs = self._get_per_video_kwargs(
-            inputs.hf_processor_mm_kwargs, len(mm_is_cached.get("video", []))
-        )
-        if not per_video_kwargs or "video" not in mm_is_cached:
-            return inputs.hf_processor_mm_kwargs
-        kwargs = self.info._merge_and_resolve_mm_processor_kwargs(
-            inputs.hf_processor_mm_kwargs
-        )
-        kwargs["videos_kwargs"].update(
-            {
-                key: [
-                    value
-                    for value, hit in zip(values, mm_is_cached["video"])
-                    if not hit
-                ]
-                for key, values in per_video_kwargs.items()
-            }
-        )
-        return kwargs
+        return self.info._merge_and_resolve_mm_processor_kwargs(kwargs)
 
-    @staticmethod
-    def _expands_only_video_token(hf_processor: ProcessorMixin) -> bool:
-        """Transformers>=5.10 processors override `replace_video_token`
-        to expand only the bare video token, keeping the prompt's outer
-        `<|vision_start|>`/`<|vision_end|>` markers."""
-        mixin_impl = getattr(ProcessorMixin, "replace_video_token", None)
-        proc_impl = getattr(type(hf_processor), "replace_video_token", None)
-        return proc_impl is not None and proc_impl is not mixin_impl
+    def _get_per_video_lists(
+        self, kwargs: Mapping[str, object], num_videos: int = 0
+    ) -> dict[str, list[Any]]:
+        # Only the options routed to HF's video scope affect Qwen video sampling.
+        return super()._get_per_video_lists(
+            {"videos_kwargs": kwargs.get("videos_kwargs", {})}, num_videos
+        )
+
+    # Whether the HF processor keeps the chat template's outer
+    # `<|vision_start|>`/`<|vision_end|>` around all the frames.
+    # TODO: remove once Transformers 5.25 is the minimum supported version.
+    _expands_only_video_token = Version(transformers.__version__).release < (5, 25)
 
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
@@ -1407,35 +1286,19 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             merged_mm_kwargs["images_kwargs"] = image_scoped_kwargs
 
         if "videos_kwargs" in merged_mm_kwargs:
-            video_scoped_kwargs = dict(merged_mm_kwargs["videos_kwargs"])
-
-            # Qwen3VLVideoProcessor requires both `size` edges. If a partial size
-            # override is passed, fill missing edges from the processor defaults
-            # before any HF call.
-            if video_scoped_kwargs.keys() & {"size", "min_pixels", "max_pixels"}:
-                default_video_size = self.info.get_video_processor().size
-                video_scoped_kwargs["size"] = self.info._get_vision_size(
-                    video_scoped_kwargs,
-                    default_size=default_video_size,
-                )
-
-            # Qwen3VLVideoProcessor does not accept vLLM's min/max pixel
-            # compatibility kwargs. They have already been folded into `size`,
-            # so remove them before any HF call, including calls that contain
-            # only text/images.
-            video_scoped_kwargs.pop("min_pixels", None)
-            video_scoped_kwargs.pop("max_pixels", None)
-
-            merged_mm_kwargs["videos_kwargs"] = video_scoped_kwargs
+            merged_mm_kwargs["videos_kwargs"] = self.info._get_hf_video_kwargs(
+                merged_mm_kwargs["videos_kwargs"]
+            )
 
         # Separate video processing from image processing. Because the videos
         # are processed into several image patches
         if videos := hf_data.pop("videos", []):
             assert isinstance(videos, list)
-            self._get_per_video_kwargs(hf_kwargs, len(videos))
+            self._get_per_video_lists(merged_mm_kwargs, len(videos))
             video_grid_thw_lst = []
             pixel_values_videos_lst = []
             timestamps_per_video = []
+            video_tensor_bytes = 0
 
             for item_idx, item in enumerate(videos):
                 video_array, metadata = item
@@ -1452,7 +1315,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 video_mm_kwargs["videos_kwargs"] = video_scoped_kwargs
 
                 sampled_fps = video_scoped_kwargs.get("fps")
-                if is_list_of(sampled_fps, float):
+                if is_list_of(sampled_fps, (int, float)):
                     video_scoped_kwargs["fps"] = sampled_fps[item_idx]
                 sampled_num_frames = video_scoped_kwargs.get("num_frames")
                 if is_list_of(sampled_num_frames, int):
@@ -1468,15 +1331,6 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                     **{k: metadata[k] for k in metadata if k != "do_sample_frames"}
                 )
 
-                # Compute timestamps here where we have access to metadata
-                timestamps = self.info._get_video_second_idx(
-                    metadata=metadata,
-                    do_sample_frames=video_scoped_kwargs["do_sample_frames"],
-                    sampled_fps=video_scoped_kwargs.get("fps"),
-                    sampled_num_frames=video_scoped_kwargs.get("num_frames"),
-                )
-                timestamps_per_video.append(timestamps)
-
                 video_mm_data = dict()
                 video_mm_data["videos"] = [[video_array]]
                 video_mm_data["video_metadata"] = [[metadata]]
@@ -1491,14 +1345,67 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 ):
                     video_scoped_kwargs["fps"] = None
 
+                hf_processor = self.info.get_hf_processor(**video_mm_kwargs)
+                video_processor = hf_processor.video_processor
+                video_kwargs = self.info.ctx.get_hf_processor_kwargs(
+                    hf_processor, video_mm_kwargs, scope="videos_kwargs"
+                )
+                patch_size = video_kwargs.get("patch_size", video_processor.patch_size)
+                merge_size = video_kwargs.get("merge_size", video_processor.merge_size)
+                temporal_patch_size = video_kwargs.get(
+                    "temporal_patch_size", video_processor.temporal_patch_size
+                )
+                if min(patch_size, merge_size, temporal_patch_size) <= 0:
+                    raise ValueError("Video patch and merge sizes must be positive.")
+
+                frame_count = len(video_array)
+                if video_kwargs["do_sample_frames"]:
+                    frame_count = _get_num_sampled_frames(
+                        video_processor,
+                        metadata,
+                        num_frames=video_kwargs.get(
+                            "num_frames", video_processor.num_frames
+                        ),
+                        fps=video_kwargs.get("fps", video_processor.fps),
+                    )
+                height, width, channels = get_video_frame_dimensions(video_array)
+                num_pixels = round_up(frame_count, temporal_patch_size) * height * width
+                if video_kwargs.get("do_resize", video_processor.do_resize):
+                    num_patches = self.info._get_num_video_patches(
+                        video_processor, frame_count, height, width, video_kwargs
+                    )
+                    num_pixels = num_patches * temporal_patch_size * patch_size**2
+                element_size = estimate_video_pixel_element_size(
+                    video_array, video_processor, video_kwargs
+                )
+                estimated_bytes = num_pixels * channels * element_size
+                validate_video_preprocessing_budget(
+                    video_tensor_bytes + 2 * estimated_bytes
+                )
+
+                # Sample only after the budget check, with the validated count.
+                timestamps = self.info._get_video_second_idx(
+                    metadata=metadata,
+                    do_sample_frames=video_kwargs["do_sample_frames"],
+                    sampled_num_frames=frame_count,
+                    hf_processor_mm_kwargs=video_scoped_kwargs,
+                )
+                timestamps_per_video.append(timestamps)
+
                 video_outputs = self.info.ctx.call_hf_processor(
-                    self.info.get_hf_processor(**video_mm_kwargs),
+                    hf_processor,
                     dict(text=self._get_hf_mm_text({"video": 1}), **video_mm_data),
                     video_mm_kwargs,
                 )
 
+                video_pixels = video_outputs["pixel_values_videos"]
+                # Reserve the concatenated tensor while the inputs are live.
+                video_tensor_bytes += (
+                    video_pixels.untyped_storage().nbytes() + video_pixels.nbytes
+                )
+                validate_video_preprocessing_budget(video_tensor_bytes)
                 video_grid_thw_lst.append(video_outputs["video_grid_thw"])
-                pixel_values_videos_lst.append(video_outputs["pixel_values_videos"])
+                pixel_values_videos_lst.append(video_pixels)
             video_outputs = dict(
                 pixel_values_videos=torch.cat(pixel_values_videos_lst),
                 video_grid_thw=torch.cat(video_grid_thw_lst),
@@ -1515,7 +1422,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             non_video_scoped_kwargs.pop("fps", None)
             non_video_scoped_kwargs.pop("num_frames", None)
             # The context merges model defaults again when calling HF.
-            for key in self._get_per_video_kwargs({}):
+            for key in self._get_per_video_lists(self._resolve_per_video_kwargs({})):
                 non_video_scoped_kwargs[key] = None
             non_video_mm_kwargs["videos_kwargs"] = non_video_scoped_kwargs
         # Videos were processed above, so drop their placeholders from the text.
@@ -1576,10 +1483,6 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             grid_thw = out_item["video_grid_thw"].data
             assert isinstance(grid_thw, torch.Tensor)
 
-            sampled_fps = hf_processor_mm_kwargs.get("fps")
-            if is_list_of(sampled_fps, float):
-                sampled_fps = sampled_fps[item_idx]
-
             timestamps = out_item["timestamps"].data
             assert isinstance(timestamps, (list, torch.Tensor))
             assert len(timestamps) == grid_thw[0], (
@@ -1620,16 +1523,11 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 select_token_id=select_token_id,
             )
 
-        if self._expands_only_video_token(hf_processor):
-            # transformers>=5.10 expands only the bare video_token
-            video_target = [video_token_id]
-        else:
-            # Old-style processors expand the full placeholder
-            video_target = [
-                vision_start_token_id,
-                video_token_id,
-                vision_end_token_id,
-            ]
+        video_targets = [[video_token_id]]
+        if not self._expands_only_video_token:
+            # Tried first, the bare token remains for prompts without the wrapper
+            wrapper = [vision_start_token_id, video_token_id, vision_end_token_id]
+            video_targets.insert(0, wrapper)
 
         return [
             PromptReplacement(
@@ -1637,10 +1535,13 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 target=[hf_processor.image_token_id],
                 replacement=get_image_replacement_qwen3vl,
             ),
-            PromptReplacement(
-                modality="video",
-                target=video_target,
-                replacement=get_video_replacement_qwen3vl,
+            *(
+                PromptReplacement(
+                    modality="video",
+                    target=target,
+                    replacement=get_video_replacement_qwen3vl,
+                )
+                for target in video_targets
             ),
         ]
 
@@ -1837,6 +1738,7 @@ class Qwen3VLForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
     Qwen2VLEncoderCudaGraphMixin,
+    DeepStackEmbeddingMixin,
     SupportsLoRA,
     SupportsPP,
     SupportsMRoPE,
@@ -1892,6 +1794,51 @@ class Qwen3VLForConditionalGeneration(
             multimodal_config.is_multimodal_pruning_enabled()
         )
 
+    def _init_marker_embed_tokens(
+        self, vllm_config: VllmConfig, prefix: str, *, use_quant_config: bool = True
+    ) -> None:
+        """Keep the token embedding on an encoder-only instance that prunes.
+
+        Pruned video outputs include the embeddings of the timestamp and
+        vision marker tokens, which `--mm-encoder-only` otherwise leaves
+        unloaded with the rest of the language model.
+
+        Set `use_quant_config` to False when the full model uses an
+        unquantized token embedding table.
+        """
+        multimodal_config = vllm_config.model_config.get_multimodal_config()
+        if not (
+            multimodal_config.mm_encoder_only and self.is_multimodal_pruning_enabled
+        ):
+            self.marker_embed_tokens = None
+            return
+
+        text_config = self.config.text_config
+        self.marker_embed_tokens = VocabParallelEmbedding(
+            text_config.vocab_size,
+            text_config.hidden_size,
+            quant_config=vllm_config.quant_config if use_quant_config else None,
+            prefix=maybe_prefix(prefix, "language_model.model.embed_tokens"),
+        )
+        self.hf_to_vllm_mapper = self._get_marker_embed_weights_mapper()
+
+    @classmethod
+    def _get_marker_embed_weights_mapper(cls) -> WeightsMapper:
+        mapper = cls.hf_to_vllm_mapper
+        return replace(
+            mapper,
+            orig_to_new_prefix={
+                **mapper.orig_to_new_prefix,
+                "language_model.model.embed_tokens.": "marker_embed_tokens.",
+            },
+        )
+
+    def _embed_marker_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
+        marker_embed_tokens = getattr(self, "marker_embed_tokens", None)
+        if marker_embed_tokens is not None:
+            return marker_embed_tokens(input_ids)
+        return self.get_language_model().embed_input_ids(input_ids)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
         super().__init__()
         config: Qwen3VLConfig = vllm_config.model_config.hf_config
@@ -1945,6 +1892,7 @@ class Qwen3VLForConditionalGeneration(
                 ),
                 prefix=maybe_prefix(prefix, "language_model"),
             )
+        self._init_marker_embed_tokens(vllm_config, prefix)
 
         if not get_pp_group().is_first_rank and hasattr(
             config.vision_config, "deepstack_visual_indexes"
@@ -1966,14 +1914,15 @@ class Qwen3VLForConditionalGeneration(
     ) -> IntermediateTensors | None:
         if not getattr(self, "deepstack_input_embeds", None):
             return None  # If vision tower is skipped
-        if num_tokens > self.deepstack_input_embeds[0].size(0):
-            self._resize_deepstack_input_embeds(num_tokens)
+        start = dbo_current_ubatch_token_offset()
+        end = start + num_tokens
+        if end > self.deepstack_input_embeds[0].size(0):
+            self._resize_deepstack_input_embeds(end)
 
-        # get deepstack_input_embeds from buffer, and clear the buffer
         return IntermediateTensors(
             {
                 f"deepstack_input_embeds_{idx}": self.deepstack_input_embeds[idx][
-                    :num_tokens
+                    start:end
                 ]
                 for idx in range(self.deepstack_num_level)
             }
@@ -1998,22 +1947,17 @@ class Qwen3VLForConditionalGeneration(
         num_tokens = deepstack_input_embeds.size(1)
         if num_tokens > self.deepstack_input_embeds[0].size(0):
             self._resize_deepstack_input_embeds(num_tokens)
+        self.deepstack_input_embeds_num_tokens = num_tokens
         for idx in range(self.deepstack_num_level):
             self.deepstack_input_embeds[idx][:num_tokens].copy_(
                 deepstack_input_embeds[idx]
             )
-        self.deepstack_input_embeds_num_tokens = num_tokens
 
-    def _clear_deepstack_input_embeds(self, num_tokens: int) -> None:
-        if not getattr(self, "deepstack_input_embeds", None):
-            return
-        if getattr(self, "deepstack_input_embeds_num_tokens", 0) == 0:
-            return
-
-        # clear deepstack_input_embeds in buffer
-        if num_tokens > 0:
-            for idx in range(self.deepstack_num_level):
-                self.deepstack_input_embeds[idx][:num_tokens].zero_()
+    def _clear_deepstack_input_embeds(self) -> None:
+        num_tokens = getattr(self, "deepstack_input_embeds_num_tokens", 0)
+        if num_tokens:
+            for buf in self.deepstack_input_embeds:
+                buf[:num_tokens].zero_()
             self.deepstack_input_embeds_num_tokens = 0
 
     # -- SupportsEncoderCudaGraph protocol methods --
@@ -2322,7 +2266,7 @@ class Qwen3VLForConditionalGeneration(
         is_video_embed = torch.isin(repl_token_ids, embed_token_id)
 
         # Get text embeddings for indicator tokens (has only `visual_dim``).
-        text_embeddings = self.get_language_model().embed_input_ids(repl_token_ids)
+        text_embeddings = self._embed_marker_tokens(repl_token_ids)
 
         if self.use_deepstack:
             (
@@ -2616,6 +2560,8 @@ class Qwen3VLForConditionalGeneration(
         multimodal_embeddings: Sequence[torch.Tensor],
         mrope_positions: torch.LongTensor,
         num_computed_tokens: int,
+        *,
+        multimodal_ranges: Sequence[PlaceholderRange] | None = None,
     ) -> tuple[Sequence[torch.Tensor], torch.Tensor, int]:
         """Update part of input mrope positions (starting with
         num_computed_tokens index). Original mrope_positions are computed
@@ -2631,6 +2577,8 @@ class Qwen3VLForConditionalGeneration(
             mrope_positions: Existing mrope positions (3, N) for entire
                 sequence
             num_computed_tokens: A number of computed tokens so far.
+            multimodal_ranges: Request-local placeholder ranges, one per
+                gathered embedding, including passthrough text.
 
         Returns:
             Tuple of (multimodal_embeddings, mrope_positions,
@@ -2642,6 +2590,7 @@ class Qwen3VLForConditionalGeneration(
             multimodal_embeddings=multimodal_embeddings,
             mrope_positions=mrope_positions,
             num_computed_tokens=num_computed_tokens,
+            multimodal_ranges=multimodal_ranges,
             image_token_id=self.config.image_token_id,
             video_token_id=self.config.video_token_id,
             vision_start_token_id=self.config.vision_start_token_id,
@@ -2656,6 +2605,8 @@ class Qwen3VLForConditionalGeneration(
         vision_start_token_id: int,
         image_token_id: int,
         video_token_id: int,
+        *,
+        multimodal_ranges: Sequence[PlaceholderRange] | None = None,
     ) -> tuple[Sequence[torch.Tensor], torch.Tensor, int]:
         # Device
         device = (
@@ -2673,9 +2624,16 @@ class Qwen3VLForConditionalGeneration(
 
         mm_embeddings_out = []
         mm_embeddings_pos = []
+        ranges: list[PlaceholderRange] = []
         # Strip position information from embeddings (last 5 channels)
         # For Qwen3 VL, handle potentially empty frames (from unpacking)
-        for mm in multimodal_embeddings:
+        for i, mm in enumerate(multimodal_embeddings):
+            if getattr(mm, "modality", None) == "prompt_embeds":
+                # Passthrough text has no appended visual position channels.
+                mm_embeddings_out.append(mm)
+                continue
+            if multimodal_ranges is not None:
+                ranges.append(multimodal_ranges[i])
             if mm.shape[0] > 0:  # Only process non-empty frames
                 mm_embeddings_out.append(mm[:, :-5])
                 mm_embeddings_pos.append(mm[:, -5:].permute(1, 0).long())
@@ -2696,6 +2654,7 @@ class Qwen3VLForConditionalGeneration(
                 vision_start_token_id,
                 image_token_id,
                 video_token_id,
+                multimodal_ranges=ranges if multimodal_ranges is not None else None,
             )
 
         return mm_embeddings_out, positions, mrope_positions_delta
@@ -2730,47 +2689,6 @@ class Qwen3VLForConditionalGeneration(
         embeddings_tuple = tuple(multimodal_embeddings)
         return embeddings_tuple
 
-    def _compute_deepstack_embeds(
-        self,
-        inputs_embeds: torch.Tensor,
-        multimodal_embeddings: MultiModalEmbeddings,
-        is_multimodal: torch.Tensor,
-    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
-        visual_lens = [len(x) for x in multimodal_embeddings]
-        multimodal_embeddings_cat = torch.cat(multimodal_embeddings, dim=0)
-
-        (
-            multimodal_embeddings_main,
-            multimodal_embeddings_multiscale,
-        ) = torch.split(
-            multimodal_embeddings_cat,
-            [self.visual_dim, self.multiscale_dim],
-            dim=-1,
-        )
-
-        multimodal_embeddings = torch.split(
-            multimodal_embeddings_main, visual_lens, dim=0
-        )
-        multimodal_embeddings_multiscale = torch.split(
-            multimodal_embeddings_multiscale, visual_lens, dim=0
-        )
-
-        deepstack_input_embeds = inputs_embeds.new_zeros(
-            inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
-        )
-
-        deepstack_input_embeds = _merge_multimodal_embeddings(
-            inputs_embeds=deepstack_input_embeds,
-            multimodal_embeddings=multimodal_embeddings_multiscale,
-            is_multimodal=is_multimodal,
-        )
-        deepstack_input_embeds = deepstack_input_embeds.view(
-            inputs_embeds.shape[0], self.deepstack_num_level, self.visual_dim
-        )
-        deepstack_input_embeds = deepstack_input_embeds.permute(1, 0, 2)
-
-        return deepstack_input_embeds, multimodal_embeddings
-
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -2778,6 +2696,8 @@ class Qwen3VLForConditionalGeneration(
         *,
         is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Reset the previous batch's scratch outside CUDA graph replay.
+        self._clear_deepstack_input_embeds()
         inputs_embeds = self._embed_text_input_ids(
             input_ids,
             self.language_model.embed_input_ids,
@@ -2862,9 +2782,6 @@ class Qwen3VLForConditionalGeneration(
             # args for deepstack
             deepstack_input_embeds=deepstack_input_embeds,
         )
-
-        if inputs_embeds is not None and get_pp_group().is_first_rank:
-            self._clear_deepstack_input_embeds(inputs_embeds.size(0))
 
         return hidden_states
 

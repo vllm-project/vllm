@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
+
 import torch
 
 from tests.v1.kv_connector.unit.utils import MockKVConfig
@@ -39,9 +41,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheBlockSpan,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
+    KVCacheMemory,
     KVCacheSpec,
     KVQuantMode,
     MambaSpec,
@@ -71,6 +75,7 @@ def create_scheduler(
     enable_prefix_caching: bool = False,
     long_prefill_token_threshold: int = 0,
     long_prefill_token_threshold_adaptive: bool = False,
+    enable_prefill_progress: bool = False,
     disable_chunked_mm_input: bool = False,
     mm_encoder_only: bool = False,
     use_kv_connector: None | bool | str | MockKVConfig = None,
@@ -85,7 +90,7 @@ def create_scheduler(
     pipeline_parallel_size: int = 1,
     data_parallel_size: int = 1,
     num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None,
-    use_ec_connector: bool = False,
+    use_ec_connector: bool | ECTransferConfig = False,
     ec_role: str | None = None,
     kv_cache_layer_config: KVCacheLayerConfig | None = None,
     mamba_layer_config: KVCacheLayerConfig | None = None,
@@ -93,12 +98,16 @@ def create_scheduler(
     per_request_spec_decode_metrics: str = "none",
     cache_aware_admission_window: int = 0,
     cache_aware_admission_threshold: float = 0.5,
+    enable_prefill_hold: bool = False,
+    prefill_hold_max_wait: float = 1.0,
     scheduling_policy: SchedulerPolicy = "fcfs",
     diffusion_canvas_length: int | None = None,
     scheduler_cls: type[Scheduler] | None = None,
     lora_config: LoRAConfig | None = None,
     speculative_config: SpeculativeConfig | None = None,
     encoder_cache_size: int | None = None,
+    prefix_cache_retention_interval: int | None = None,
+    enable_logging_iteration_details: bool = False,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -128,11 +137,18 @@ def create_scheduler(
         runner=runner,
     )
     if mm_encoder_only:
+        assert model_config.multimodal_config is not None
         model_config.multimodal_config.mm_encoder_only = True
     if use_ec_connector and ec_role == "ec_producer":
         model_config.multimodal_config = MultiModalConfig()
     if max_model_len is None:
         max_model_len = max_num_batched_tokens
+        if not enable_chunked_prefill:
+            # Without chunked prefill a prompt has to fit one step, and the
+            # config rejects a context longer than the step budget.
+            model_config.max_model_len = min(
+                model_config.max_model_len, max_num_batched_tokens
+            )
     scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
         max_num_active_seqs=max_num_active_seqs,
@@ -140,6 +156,7 @@ def create_scheduler(
         max_model_len=max_model_len,
         long_prefill_token_threshold=long_prefill_token_threshold,
         long_prefill_token_threshold_adaptive=(long_prefill_token_threshold_adaptive),
+        enable_prefill_progress=enable_prefill_progress,
         disable_chunked_mm_input=disable_chunked_mm_input,
         encoder_cache_size=encoder_cache_size,
         enable_chunked_prefill=enable_chunked_prefill,
@@ -147,6 +164,8 @@ def create_scheduler(
         is_encoder_decoder=model_config.is_encoder_decoder,
         cache_aware_admission_window=cache_aware_admission_window,
         cache_aware_admission_threshold=cache_aware_admission_threshold,
+        enable_prefill_hold=enable_prefill_hold,
+        prefill_hold_max_wait=prefill_hold_max_wait,
         # Ensure admission/preemption mechanics are deterministic
         watermark=0.0,
         policy=scheduling_policy,
@@ -157,11 +176,6 @@ def create_scheduler(
         gpu_memory_utilization=0.9,
         cache_dtype="auto",
         enable_prefix_caching=enable_prefix_caching,
-        mamba_cache_mode=(
-            mamba_layer_config.manager_config.params.mamba_cache_mode
-            if mamba_layer_config
-            else "none"
-        ),
     )
     kv_transfer_config = None
     if isinstance(use_kv_connector, MockKVConfig):
@@ -203,15 +217,15 @@ def create_scheduler(
             spec_kwargs["prompt_lookup_min"] = 1
         speculative_config = SpeculativeConfig(**spec_kwargs)
 
-    ec_transfer_config = (
-        ECTransferConfig(
+    ec_transfer_config = None
+    if isinstance(use_ec_connector, ECTransferConfig):
+        ec_transfer_config = use_ec_connector
+    elif use_ec_connector:
+        ec_transfer_config = ECTransferConfig(
             ec_connector="ECExampleConnector",
             ec_role=ec_role,
             ec_connector_extra_config={"shared_storage_path": "/tmp/ec_test"},
         )
-        if use_ec_connector
-        else None
-    )
 
     diffusion_config: DiffusionConfig | None = None
     if diffusion_canvas_length is not None:
@@ -234,6 +248,7 @@ def create_scheduler(
         lora_config=lora_config,
         observability_config=ObservabilityConfig(
             per_request_spec_decode_metrics=per_request_spec_decode_metrics,
+            enable_logging_iteration_details=enable_logging_iteration_details,
         ),
     )
     if kv_cache_layer_config is None:
@@ -251,6 +266,7 @@ def create_scheduler(
             if mamba_layer_config
             else []
         ),
+        prefix_cache_retention_interval=prefix_cache_retention_interval,
     )
     cache_config.num_gpu_blocks = num_blocks
     if scheduler_cls is None:
@@ -259,7 +275,7 @@ def create_scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         block_size=block_size,
-        log_stats=True,
+        collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
     return scheduler
@@ -412,11 +428,14 @@ def chunked_local_layer(
 
 
 def mamba_layer(
-    spec: MambaSpec, mamba_cache_mode="none", num_speculative_blocks=2, **config_kwargs
+    spec: MambaSpec,
+    enable_prefix_caching=False,
+    num_speculative_blocks=2,
+    **config_kwargs,
 ) -> KVCacheLayerConfig:
     return MambaManager.layer_config(
         spec,
-        mamba_cache_mode=mamba_cache_mode,
+        enable_prefix_caching=enable_prefix_caching,
         num_speculative_blocks=num_speculative_blocks,
         **config_kwargs,
     )
@@ -437,11 +456,11 @@ def new_sliding_window_layer(sliding_window=1, **spec_kwargs):
 
 
 def new_mamba_layer(
-    mamba_cache_mode="none", num_speculative_blocks=2, **spec_kwargs
+    enable_prefix_caching=False, num_speculative_blocks=2, **spec_kwargs
 ) -> KVCacheLayerConfig:
     return mamba_layer(
         new_mamba_spec(**spec_kwargs),
-        mamba_cache_mode=mamba_cache_mode,
+        enable_prefix_caching=enable_prefix_caching,
         num_speculative_blocks=num_speculative_blocks,
     )
 
@@ -467,9 +486,6 @@ def new_kv_cache_group(
         layer = KVCacheLayerConfig(manager_config or manager_cls.config(), layer)
     else:
         assert manager_config is None
-    if not layer_names:
-        # A pipeline stage holding none of the group's layers.
-        kwargs.setdefault("unprojected_specs", (layer.spec,))
     return KVCacheGroup(
         dict.fromkeys(layer_names, layer.spec),
         layer.manager_config,
@@ -491,14 +507,58 @@ def new_mla_spec(cache_dtype_str=None, block_size: int = 16):
     )
 
 
-def get_kv_cache_configs(
+def plan_kv_cache(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
-) -> list[KVCacheConfig]:
-    return kv_cache_planning.get_kv_cache_configs(
+) -> tuple[KVCacheConfig, list[KVCacheConfig]]:
+    """Plan scheduler and worker configs from the workers' layer configs."""
+    return kv_cache_planning.plan_kv_cache(
         vllm_config,
         layer_configs,
         available_memory,
         kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
     )
+
+
+def element_byte_addrs(view: torch.Tensor) -> list[int]:
+    """Absolute byte addresses of every element of a (possibly strided) view."""
+    offsets = torch.zeros(view.shape, dtype=torch.int64)
+    for dim, (size, stride) in enumerate(zip(view.shape, view.stride())):
+        shape = [1] * view.ndim
+        shape[dim] = size
+        offsets = offsets + torch.arange(size, dtype=torch.int64).view(shape) * stride
+    esize = view.element_size()
+    byte_offsets = (offsets.flatten() * esize).tolist()
+    base = view.data_ptr()
+    return [base + offset + i for offset in byte_offsets for i in range(esize)]
+
+
+def span_bytes(
+    memory: KVCacheMemory, spans: tuple[KVCacheBlockSpan, ...], block: int
+) -> set[int]:
+    """Absolute byte addresses `spans` hold in `block`."""
+    return {
+        memory.address(span) + block * span.block_stride + i
+        for span in spans
+        for i in range(span.length)
+    }
+
+
+def get_kv_cache_configs(
+    vllm_config: VllmConfig,
+    layer_configs: list[dict[str, KVCacheLayerConfig]],
+    available_memory: list[int],
+) -> list[KVCacheConfig]:
+    """Each worker's config, without the layout and the whole model's groups
+    and stages, which have tests of their own."""
+    _, worker_configs = plan_kv_cache(vllm_config, layer_configs, available_memory)
+    return [
+        replace(
+            config,
+            kv_cache_layout=None,
+            global_kv_cache_groups=(),
+            pipeline_stages=(),
+        )
+        for config in worker_configs
+    ]

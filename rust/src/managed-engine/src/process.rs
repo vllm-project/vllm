@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::interval;
-use tracing::info;
+use tracing::{info, warn};
 
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,7 +24,8 @@ const SENSITIVE_FLAGS: [&str; 3] = ["--api-key", "--hf-token", "--watermark-conf
 /// Allocate one ephemeral TCP port for the managed headless-engine handshake on
 /// the given host.
 pub fn allocate_handshake_port(host: &str) -> Result<u16> {
-    let listener = TcpListener::bind((host, 0)).context("failed to allocate handshake port")?;
+    let listener = TcpListener::bind((host, 0))
+        .with_context(|| format!("failed to allocate handshake port on {host}"))?;
     let port = listener
         .local_addr()
         .context("failed to inspect allocated handshake listener address")?
@@ -85,7 +86,10 @@ impl ManagedEngineConfig {
             .arg("--data-parallel-rpc-port")
             .arg(self.handshake_port.to_string())
             .arg("--data-parallel-size")
-            .arg(self.data_parallel_size.to_string());
+            .arg(self.data_parallel_size.to_string())
+            // Managed serve overrides this default when it configures a cache.
+            .arg("--mm-processor-cache-gb")
+            .arg("0");
         if let Some(client_handshake_address) = &self.client_handshake_address {
             command.arg("--headless-client-handshake-address").arg(client_handshake_address);
         }
@@ -123,8 +127,31 @@ fn redacted_for_log(command: &StdCommand) -> StdCommand {
 /// RAII-style handle for one managed Python headless engine subprocess.
 #[derive(Clone)]
 pub struct ManagedEngineHandle {
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<ManagedChild>>,
     shutdown_started: Arc<AtomicBool>,
+}
+
+struct ManagedChild {
+    process: Child,
+    group: Option<u32>,
+}
+
+impl ManagedChild {
+    fn cleanup_group(&mut self) -> Result<()> {
+        if let Some(group) = self.group {
+            process_group::kill(group)?;
+            self.group = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if let Err(error) = self.cleanup_group() {
+            warn!(%error, "failed to clean up managed engine process group");
+        }
+    }
 }
 
 impl ManagedEngineHandle {
@@ -148,73 +175,82 @@ impl ManagedEngineHandle {
 
         process_group::configure(&mut command);
 
-        let child = command.spawn().context("failed to spawn managed engine")?;
+        let child = command.spawn().with_context(|| {
+            let program = command.as_std().get_program().to_string_lossy();
+            format!("failed to spawn managed engine with `{program}`")
+        })?;
+        let group = child.id().expect("spawned engine has a process group");
 
         Ok(Self {
-            child: Arc::new(Mutex::new(child)),
+            child: Arc::new(Mutex::new(ManagedChild {
+                process: child,
+                group: Some(group),
+            })),
             shutdown_started: Arc::new(AtomicBool::new(false)),
         })
     }
 
     /// Poll whether the managed engine has exited yet.
-    pub async fn try_wait(&self) -> Option<ExitStatus> {
+    async fn try_wait(&self) -> Result<Option<ExitStatus>> {
         let mut child = self.child.lock().await;
-        child.try_wait().expect("failed to poll the status of managed engine")
+        let status = child.process.try_wait().context("polling managed engine status")?;
+        if status.is_some() {
+            // Kill remaining workers as soon as the leader is reaped, before PGID reuse.
+            child.cleanup_group()?;
+        }
+        Ok(status)
     }
 
     /// Wait until the managed engine exits.
-    pub async fn wait_for_exit(&self) -> ExitStatus {
+    pub async fn wait_for_exit(&self) -> Result<ExitStatus> {
         let mut interval = interval(CHILD_POLL_INTERVAL);
         loop {
             interval.tick().await;
-            if let Some(status) = self.try_wait().await {
-                return status;
+            if let Some(status) = self.try_wait().await? {
+                return Ok(status);
             }
         }
     }
 
     /// Shut down the managed engine and wait for it to stop.
     ///
-    /// SIGTERM goes only to the Python launcher process, not to the whole
-    /// process group: the engine workers exit immediately on SIGTERM, which
-    /// would fail every in-flight request, while the launcher drains them for
-    /// up to `--shutdown-timeout` and then stops the workers in order. The
-    /// group is still SIGKILLed if the launcher does not exit in time, and
-    /// once more after it exits to reap any stragglers.
-    pub async fn shutdown(&self, timeout: Duration) -> Result<()> {
+    /// SIGTERM goes only to the Python leader so workers can finish in-flight
+    /// requests. The rest of the group is killed at the deadline or leader exit.
+    pub async fn shutdown(&self, remaining: Duration) -> Result<()> {
         if self.shutdown_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
 
-        let Some(pid) = self.child.lock().await.id() else {
-            return Ok(());
+        let pid = {
+            let child = self.child.lock().await;
+            let Some(pid) = child.group else {
+                return Ok(());
+            };
+            terminate(pid)?;
+            pid
         };
 
-        // Enforce a minimum shutdown timeout to give the engine process enough time to
-        // clean up.
-        let shutdown_timeout = std::cmp::max(timeout, MIN_SHUTDOWN_TIMEOUT);
+        let shutdown_timeout = remaining.max(MIN_SHUTDOWN_TIMEOUT);
 
-        // First, try to gracefully terminate the launcher alone.
         info!(
             pid,
             ?shutdown_timeout,
             "shutting down managed engine with SIGTERM"
         );
-        terminate(pid)?;
-
-        // Wait for the process to exit on its own.
-        if tokio::time::timeout(shutdown_timeout, self.wait_for_exit()).await.is_err() {
-            // If it doesn't exit within the timeout, force kill it.
-            info!(
-                pid,
-                "managed engine did not exit within timeout, sending SIGKILL"
-            );
-            process_group::kill(pid)?;
-            let _ = self.wait_for_exit().await;
+        match tokio::time::timeout(shutdown_timeout, self.wait_for_exit()).await {
+            Ok(status) => {
+                status?;
+            }
+            Err(_) => {
+                info!(
+                    pid,
+                    "managed engine did not exit within timeout, sending SIGKILL"
+                );
+                let mut child = self.child.lock().await;
+                child.cleanup_group()?;
+                child.process.wait().await.context("reaping managed engine after SIGKILL")?;
+            }
         }
-
-        // Tear down the rest of the process subtree; an empty group is fine.
-        process_group::kill(pid)?;
         Ok(())
     }
 }
@@ -236,7 +272,9 @@ fn signal(target: i32, signal: i32) -> Result<()> {
     if matches!(error.raw_os_error(), Some(code) if code == libc::ESRCH) {
         return Ok(());
     }
-    Err(error).context("failed to signal managed engine")
+    Err(error).with_context(|| {
+        format!("failed to send signal {signal} to managed engine (kill target {target})")
+    })
 }
 
 /// Process group helper functions for managing the Python subprocess and its
@@ -273,8 +311,16 @@ mod tests {
 
     use super::{
         MIN_SHUTDOWN_TIMEOUT, ManagedEngineConfig, ManagedEngineHandle, allocate_handshake_port,
-        redacted_for_log,
+        process_group, redacted_for_log,
     };
+
+    struct KillGroupOnDrop(i32);
+
+    impl Drop for KillGroupOnDrop {
+        fn drop(&mut self) {
+            process_group::kill(self.0 as u32).unwrap();
+        }
+    }
 
     #[test]
     fn command_snapshot() {
@@ -312,6 +358,8 @@ mod tests {
                 "62100",
                 "--data-parallel-size",
                 "4",
+                "--mm-processor-cache-gb",
+                "0",
                 "--data-parallel-size-local",
                 "2",
                 "--data-parallel-start-rank",
@@ -361,7 +409,33 @@ mod tests {
         let command = config.to_command();
         assert!(format!("{command:?}").contains("hf_secret"));
 
-        expect![[r#"VLLM_USE_RUST_FRONTEND="1" "python3" "-m" "vllm.entrypoints.cli.main" "serve" "Qwen/Qwen3-0.6B" "--headless" "--data-parallel-address" "127.0.0.1" "--data-parallel-rpc-port" "62100" "--data-parallel-size" "1" "--hf-token" "***" "--api_key=***" "--hf-token" "--dtype" "float16""#]].assert_eq(&format!("{:?}", redacted_for_log(&command)));
+        expect![[r#"VLLM_USE_RUST_FRONTEND="1" "python3" "-m" "vllm.entrypoints.cli.main" "serve" "Qwen/Qwen3-0.6B" "--headless" "--data-parallel-address" "127.0.0.1" "--data-parallel-rpc-port" "62100" "--data-parallel-size" "1" "--mm-processor-cache-gb" "0" "--hf-token" "***" "--api_key=***" "--hf-token" "--dtype" "float16""#]].assert_eq(&format!("{:?}", redacted_for_log(&command)));
+    }
+
+    #[tokio::test]
+    async fn spawn_failure_names_only_the_program() {
+        let config = ManagedEngineConfig {
+            python: "/nonexistent/python3".to_string(),
+            model: "Qwen/Qwen3-0.6B".to_string(),
+            handshake_host: "127.0.0.1".to_string(),
+            handshake_port: 62100,
+            data_parallel_size: 1,
+            client_handshake_address: None,
+            python_args: ["--hf-token", "hf_secret"].map(str::to_string).to_vec(),
+        };
+        let Err(error) = ManagedEngineHandle::spawn(config).await else {
+            panic!("spawning a missing program should fail");
+        };
+
+        expect!["failed to spawn managed engine with `/nonexistent/python3`: No such file or directory (os error 2)"]
+            .assert_eq(&format!("{error:#}"));
+    }
+
+    #[test]
+    fn allocate_handshake_port_failure_names_the_host() {
+        let error = allocate_handshake_port("invalid host").unwrap_err();
+
+        expect!["failed to allocate handshake port on invalid host"].assert_eq(&error.to_string());
     }
 
     #[test]
@@ -395,6 +469,27 @@ mod tests {
         }
     }
 
+    /// Wait for a script to write a pid file with `echo`, and return the pid.
+    ///
+    /// The shell creates the file before `echo` writes to it, so the file can
+    /// exist while still empty; the trailing newline marks the pid as complete.
+    async fn wait_for_pid(path: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(content) = fs::read_to_string(path)
+                && let Some(pid) = content.strip_suffix('\n')
+            {
+                return pid.parse().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for a pid in {}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn spawn_script(dir: &Path, script: &str) -> ManagedEngineHandle {
         let path = dir.join("child.sh");
         fs::write(&path, script).unwrap();
@@ -409,9 +504,23 @@ mod tests {
         }
         // A zombie has been killed but not reaped yet; treat it as gone.
         let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return false;
+            return std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .is_ok_and(|output| {
+                    output.status.success()
+                        && !String::from_utf8_lossy(&output.stdout).trim_start().starts_with('Z')
+                });
         };
         !matches!(stat.rsplit(") ").next(), Some(rest) if rest.starts_with('Z'))
+    }
+
+    async fn assert_process_exits(pid: i32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process_alive(pid) {
+            assert!(Instant::now() < deadline, "descendant {pid} still alive");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[tokio::test]
@@ -429,12 +538,7 @@ mod tests {
         .await;
 
         wait_for_file(&dir.path().join("child-ready")).await;
-        wait_for_file(&dir.path().join("grandchild.pid")).await;
-        let grandchild_pid: i32 = fs::read_to_string(dir.path().join("grandchild.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let grandchild_pid = wait_for_pid(&dir.path().join("grandchild.pid")).await;
 
         handle.shutdown(Duration::from_secs(30)).await.unwrap();
 
@@ -443,14 +547,55 @@ mod tests {
 
         // The post-exit group SIGKILL reaps the grandchild; allow a brief
         // window for the zombie to be reaped.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while process_alive(grandchild_pid) {
-            assert!(
-                Instant::now() < deadline,
-                "grandchild {grandchild_pid} still alive"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        assert_process_exits(grandchild_pid).await;
+    }
+
+    #[tokio::test]
+    async fn reaping_exited_leader_still_kills_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = spawn_script(
+            dir.path(),
+            "#!/bin/sh\nsleep 600 &\necho $! > \"$1/worker.pid\"\nwhile [ ! -e \"$1/exit\" ]; do sleep 0.05; done\n",
+        )
+        .await;
+        let worker = wait_for_pid(&dir.path().join("worker.pid")).await;
+        assert!(process_alive(worker));
+        let leader = handle.child.lock().await.process.id().unwrap() as i32;
+        let _cleanup = KillGroupOnDrop(leader);
+        fs::write(dir.path().join("exit"), "").unwrap();
+
+        assert!(handle.wait_for_exit().await.unwrap().success());
+        assert_process_exits(worker).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_handle_kills_the_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = spawn_script(
+            dir.path(),
+            "#!/bin/sh\nsleep 600 &\necho $! > \"$1/worker.pid\"\ntouch \"$1/leader.pid\"\nwait\n",
+        )
+        .await;
+        let worker = wait_for_pid(&dir.path().join("worker.pid")).await;
+        let leader = handle.child.lock().await.process.id().unwrap() as i32;
+        let _cleanup = KillGroupOnDrop(leader);
+
+        drop(handle);
+
+        assert_process_exits(leader).await;
+        assert_process_exits(worker).await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_exit_reports_external_reaping_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = spawn_script(dir.path(), "#!/bin/sh\nexit 0\n").await;
+        let pid = handle.child.lock().await.process.id().unwrap() as i32;
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+
+        let error = handle.wait_for_exit().await.unwrap_err();
+        assert!(error.to_string().contains("polling managed engine status"));
     }
 
     #[tokio::test]
@@ -469,6 +614,6 @@ mod tests {
 
         assert!(elapsed >= MIN_SHUTDOWN_TIMEOUT);
         assert!(elapsed < Duration::from_secs(15));
-        assert!(handle.try_wait().await.is_some());
+        assert!(handle.try_wait().await.unwrap().is_some());
     }
 }

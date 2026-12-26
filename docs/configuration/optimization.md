@@ -45,13 +45,21 @@ Set it below 1.0 only to leave memory for something vLLM doesn't measure:
   the operating system share the same memory.
 - **Weight updates**, for example in reinforcement learning. Weight transfer engines
   create their communicators and receive buffers (such as the NCCL backend's packed
-  buffers or [sharded RDT](../training/weight_transfer/sharded_rdt.md)'s receive
+  buffers or the [sharded engine](../training/weight_updates/engines/sharded.md)'s receive
   buffers) after the KV cache is sized, and vLLM doesn't reserve memory for them.
   During a pause that cleared the KV cache, a layer-by-layer update that is short of
   memory for the weights borrows the cache's memory, but that check doesn't count
   these buffers.
 - **KV connectors that allocate their own device buffers**, which they do after the
   KV cache is sized (for example the HF3FS connector's copy buffers).
+
+Once the KV cache is sized, vLLM limits how much memory PyTorch's caching allocator
+may reserve, so that it releases cached blocks rather than taking the memory kept for
+other allocations. On ROCm, PyTorch also allocates from
+[expandable segments](https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)
+from then on, so that at that limit it can release free memory even from a block that
+is partly in use, instead of failing with fragmented memory. Set
+`PYTORCH_ALLOC_CONF=expandable_segments:False` to keep its default segments.
 
 On other platforms (TPU, XPU, CPU and others), and where vLLM falls back to
 estimate-based sizing, `gpu_memory_utilization` still sets the fraction of device memory
@@ -105,8 +113,12 @@ You can tune the performance by adjusting `max_num_batched_tokens`:
 - If `max_num_batched_tokens` is the same as `max_model_len`, that's almost the equivalent to the V0 default scheduling policy (except that it still prioritizes decodes).
 
 !!! warning
-    When chunked prefill is disabled, `max_num_batched_tokens` must be greater than `max_model_len`.  
-    In that case, if `max_num_batched_tokens < max_model_len`, vLLM may crash at server start‑up.
+    When you disable chunked prefill, set `max_num_batched_tokens` to at least `max_model_len`.
+    The longest allowed prompt must fit in one scheduling step, including any limit set by
+    `max_num_scheduled_tokens` and the space reserved for speculative decoding.
+    Generation leaves room for one output token. If the engine discovers at startup that a
+    model has no KV cache, it disables chunked prefill and prefix caching and lowers the
+    effective context length when necessary to fit this budget.
 
 ```python
 from vllm import LLM
@@ -116,6 +128,10 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 ```
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
+
+## Prefill Progress
+
+`--enable-prefill-progress` makes the engine report, per request, how much prefill work it has left, so a router can price a running request by what remains instead of by what it estimated at admission. It is off by default and requires the Rust frontend: the value travels on the request's gRPC stream, which the Python OpenAI server does not serve.
 
 ## Parallelism Strategies
 
@@ -136,8 +152,6 @@ from vllm import LLM
 # Split model across 4 GPUs
 llm = LLM(model="meta-llama/Llama-3.3-70B-Instruct", tensor_parallel_size=4)
 ```
-
-For models that are too large to fit on a single GPU (like 70B parameter models), tensor parallelism is essential.
 
 ### Pipeline Parallelism (PP)
 
@@ -160,6 +174,46 @@ llm = LLM(
     pipeline_parallel_size=2,
 )
 ```
+
+#### Balancing pipeline stages
+
+By default, vLLM divides the layers evenly. It assigns any remaining layers
+one per stage, starting at the second-to-last stage and working backward.
+For example, the default split for 22 layers across four stages is `5,6,6,5`.
+
+To override the split, set `VLLM_PP_LAYER_PARTITION` to a comma-separated list
+of nonnegative layer counts in pipeline order. Specify one count per stage.
+The counts must sum to the model's layer count. Use the same setting on all nodes.
+For example, if the last stage needs more memory for the LM head,
+`VLLM_PP_LAYER_PARTITION=5,6,7,4` moves one layer to the preceding stage.
+
+When [speculative decoding](../features/speculative_decoding/README.md#speculative-decoding-with-pipeline-parallelism)
+uses a draft model, the entire draft model runs on the last stage.
+`VLLM_PP_LAYER_PARTITION` applies only to the target model.
+
+#### Sizing prefill chunks
+
+With [chunked prefill](#chunked-prefill), different stages can process successive
+chunks of a long prompt concurrently. To limit prefill work at each step, vLLM
+divides the remaining uncached prefill tokens across all requests by the number
+of stages and rounds up.
+`--pp-microbatch-min-tokens` (default `4096`) sets a lower bound on this limit.
+The available token budget or the remaining prompt can still yield a smaller chunk.
+
+The PP limit does not apply when chunked prefill is disabled or when
+`--disable-chunked-mm-input` is set. It also does not apply when prefill chunks
+must meet alignment requirements, such as when prefix caching is enabled for
+models with Mamba layers.
+
+For example, consider a single uncached prompt of 18,000 tokens, four stages,
+and `--max-num-batched-tokens 16384`. With no other limits on the prefill budget,
+the first chunk has 4,500 tokens (`18000 / 4`). At the next step,
+`13500 / 4 = 3375`, so the 4,096-token floor applies. The five chunks contain
+`4500, 4096, 4096, 4096, 1212` tokens.
+
+Lower the floor to allow smaller chunks and more overlap on light workloads.
+Set `--pp-microbatch-min-tokens 0` to disable the PP limit while keeping chunked
+prefill enabled. The same prompt then splits into `16384, 1616` tokens.
 
 ### Expert Parallelism (EP)
 
@@ -342,14 +396,19 @@ Batch-level DP needs to be implemented on a per-model basis,
 and enabled by setting `supports_encoder_tp_data = True` in the model class.
 Regardless, you need to set `mm_encoder_tp_mode="data"` in engine arguments to use this feature.
 
-Known supported models (with corresponding benchmarks):
+Known supported models (with implementation references and benchmarks where available):
 
 - dots_ocr (<https://github.com/vllm-project/vllm/pull/25466>)
+- Gemma 4 (<https://github.com/vllm-project/vllm/pull/60314>)
 - GLM-4.1V or above (<https://github.com/vllm-project/vllm/pull/23168>)
+- HY4 VL and HY4-Flash VL (<https://github.com/vllm-project/vllm/pull/69676>)
 - InternVL (<https://github.com/vllm-project/vllm/pull/23909>)
+- Kimi-K2.5/K2.6 (<https://github.com/vllm-project/vllm/pull/68739>)
 - Kimi-VL (<https://github.com/vllm-project/vllm/pull/23817>)
 - Llama4 (<https://github.com/vllm-project/vllm/pull/18368>)
 - MiniCPM-V-2.5 or above (<https://github.com/vllm-project/vllm/pull/23327>, <https://github.com/vllm-project/vllm/pull/23948>)
+- MiMo-V2.6 (<https://github.com/vllm-project/vllm/pull/64179>)
+- Mistral 3 or above, Pixtral and LightOnOCR (<https://github.com/vllm-project/vllm/pull/71968>)
 - Qwen2-VL or above (<https://github.com/vllm-project/vllm/pull/22742>, <https://github.com/vllm-project/vllm/pull/24955>, <https://github.com/vllm-project/vllm/pull/25445>)
 - Step3 (<https://github.com/vllm-project/vllm/pull/22697>)
 
@@ -379,7 +438,7 @@ from vllm import LLM
 llm = LLM(model="Qwen/Qwen3-8B")
 ```
 
-The `fastokens` Python package (>= 0.3.5) must be installed; if it isn't, or
+The `fastokens` Python package (>= 0.3.6) must be installed; if it isn't, or
 is older, vLLM raises a clear `ImportError` at tokenizer load. The override applies to
 any `--tokenizer-mode` that ends up loading an HF fast tokenizer (`hf`,
 `deepseek_v32`, `deepseek_v4`, …). Models that don't use the HF

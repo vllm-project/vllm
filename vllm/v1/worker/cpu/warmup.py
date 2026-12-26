@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from array import array
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -45,7 +46,7 @@ def _reserved_block_count(
     num_speculative_blocks = 0
     if isinstance(config.params, MambaManager.Params):
         num_speculative_blocks = config.params.num_speculative_blocks
-        if config.params.mamba_cache_mode == "align":
+        if config.params.enable_prefix_caching:
             return cdiv(num_tokens, block_size) + num_speculative_blocks
     num_tokens = min(num_tokens + num_lookahead_tokens, max_model_len)
     return cdiv(num_tokens, block_size) + num_speculative_blocks
@@ -145,7 +146,9 @@ def warmup_kernels(
                 pooling_params,
                 mm_features=warmup_mm_features,
             ),
-            block_ids=tuple(_alloc_blocks(n) for n in prefill_block_counts),
+            packed_block_ids=tuple(
+                array("i", _alloc_blocks(n)) for n in prefill_block_counts
+            ),
             prefill_token_ids=prompt_token_ids,
         )
         for i in range(num_reqs)

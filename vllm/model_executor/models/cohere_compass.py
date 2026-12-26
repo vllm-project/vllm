@@ -24,7 +24,7 @@
 """Inference-only Cohere Compass model compatible with HuggingFace weights."""
 
 import math
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import lru_cache, partial
 from itertools import islice
 from typing import Annotated, Any, Literal, TypeAlias
@@ -59,13 +59,16 @@ from vllm.distributed import (
 )
 from vllm.distributed import utils as dist_utils
 from vllm.inputs import ModalityData, MultiModalDataDict
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import _ACTIVATION_REGISTRY
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.mm_encoder_attention import (
     MMEncoderAttention,
 )
 from vllm.model_executor.layers.conv import Conv3dLayer
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    IdentityInputNorm,
+    build_mm_input_norm,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -84,6 +87,7 @@ from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
     MultiModalKwargsItem,
     MultiModalKwargsItems,
+    PlaceholderRange,
 )
 from vllm.multimodal.parse import (
     DictEmbeddingItems,
@@ -105,11 +109,12 @@ from vllm.multimodal.video_prune.evs import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
-from ...utils.torch_utils import async_tensor_h2d
+from ...utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from .commandr import CohereForCausalLM, CohereMLP, LayerNorm
 from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin
 from .interfaces import (
@@ -125,6 +130,7 @@ from .interfaces import (
 )
 from .utils import (
     AutoWeightsLoader,
+    DeepStackEmbeddingMixin,
     WeightsMapper,
     _merge_multimodal_embeddings,
     extract_layer_index,
@@ -136,205 +142,12 @@ from .vision import (
     get_fp8_padded_hidden_size,
     get_vit_attn_backend,
     is_vit_use_data_parallel,
+    pos_embed_interpolate_native,
     run_dp_sharded_mrope_vision_model,
 )
 
-logger = init_logger(__name__)
-
-# ---------------------------------------------------------------------------
-# Triton kernel: fused bilinear position-embedding interpolation
-# ---------------------------------------------------------------------------
-# Replaces many small eager-mode CUDA kernels with a single launch.
-# The spatial-merge reorder is baked into the index math so the output
-# is ready to be added to the patch embeddings directly.
-# ---------------------------------------------------------------------------
-
 if HAS_TRITON:
-
-    @triton.jit
-    def _bilinear_pos_embed_kernel(
-        embed_ptr,
-        output_ptr,
-        H,
-        W,
-        h_scale,
-        w_scale,
-        NUM_GRID: tl.constexpr,
-        M_SIZE: tl.constexpr,
-        HIDDEN_DIM: tl.constexpr,
-        BLOCK_D: tl.constexpr,
-    ):
-        """Fused bilinear pos-embed interpolation with spatial-merge reorder."""
-        pid = tl.program_id(0)
-        total_spatial = H * W
-        spatial_idx = pid % total_spatial
-
-        num_blocks_w = W // M_SIZE
-        block_idx = spatial_idx // (M_SIZE * M_SIZE)
-        local_idx = spatial_idx % (M_SIZE * M_SIZE)
-        br = block_idx // num_blocks_w
-        bc = block_idx % num_blocks_w
-        lr = local_idx // M_SIZE
-        lc = local_idx % M_SIZE
-        row = br * M_SIZE + lr
-        col = bc * M_SIZE + lc
-
-        h_frac = row.to(tl.float32) * h_scale
-        w_frac = col.to(tl.float32) * w_scale
-
-        hf = tl.math.floor(h_frac).to(tl.int32)
-        wf = tl.math.floor(w_frac).to(tl.int32)
-        hc = tl.minimum(hf + 1, NUM_GRID - 1)
-        wc = tl.minimum(wf + 1, NUM_GRID - 1)
-
-        dh = h_frac - hf.to(tl.float32)
-        dw = w_frac - wf.to(tl.float32)
-        w11 = dh * dw
-        w10 = dh - w11
-        w01 = dw - w11
-        w00 = 1.0 - dh - w01
-
-        off00 = (hf * NUM_GRID + wf) * HIDDEN_DIM
-        off01 = (hf * NUM_GRID + wc) * HIDDEN_DIM
-        off10 = (hc * NUM_GRID + wf) * HIDDEN_DIM
-        off11 = (hc * NUM_GRID + wc) * HIDDEN_DIM
-        out_off = pid * HIDDEN_DIM
-
-        # Cast weights to output dtype so the multiply-accumulate stays
-        # in the same precision as the native PyTorch implementation.
-        out_dtype = output_ptr.dtype.element_ty
-        w00_c = w00.to(out_dtype)
-        w01_c = w01.to(out_dtype)
-        w10_c = w10.to(out_dtype)
-        w11_c = w11.to(out_dtype)
-
-        for d in tl.range(0, HIDDEN_DIM, BLOCK_D):
-            cols = d + tl.arange(0, BLOCK_D)
-            mask = cols < HIDDEN_DIM
-
-            e00 = tl.load(embed_ptr + off00 + cols, mask=mask)
-            e01 = tl.load(embed_ptr + off01 + cols, mask=mask)
-            e10 = tl.load(embed_ptr + off10 + cols, mask=mask)
-            e11 = tl.load(embed_ptr + off11 + cols, mask=mask)
-
-            val = w00_c * e00 + w01_c * e01 + w10_c * e10 + w11_c * e11
-
-            tl.store(output_ptr + out_off + cols, val, mask=mask)
-
-    def triton_pos_embed_interpolate(
-        embed_weight: torch.Tensor,
-        t: int,
-        h: int,
-        w: int,
-        num_grid_per_side: int,
-        m_size: int,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        """Launch the fused Triton kernel for one (t,h,w) grid.
-
-        Returns a tensor of shape `(t * h * w, hidden_dim)` with the
-        bilinearly-interpolated position embeddings in spatial-merge order.
-        """
-        assert h % m_size == 0 and w % m_size == 0, (
-            f"h={h} and w={w} must be divisible by m_size={m_size}"
-        )
-        hidden_dim = embed_weight.shape[1]
-        total_out = t * h * w
-        output = torch.empty(
-            total_out,
-            hidden_dim,
-            device=embed_weight.device,
-            dtype=dtype,
-        )
-
-        h_scale = float(num_grid_per_side - 1) / float(h - 1) if h > 1 else 0.0
-        w_scale = float(num_grid_per_side - 1) / float(w - 1) if w > 1 else 0.0
-
-        BLOCK_D = triton.next_power_of_2(hidden_dim)
-
-        _bilinear_pos_embed_kernel[(total_out,)](
-            embed_weight,
-            output,
-            h,
-            w,
-            h_scale,
-            w_scale,
-            num_grid_per_side,
-            m_size,
-            hidden_dim,
-            BLOCK_D,
-        )
-        return output
-
-
-def pos_embed_interpolate_native(
-    embed_weight: torch.Tensor,
-    t: int,
-    h: int,
-    w: int,
-    num_grid_per_side: int,
-    m_size: int,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    """Eager PyTorch bilinear position-embedding interpolation.
-
-    Returns a tensor of shape `(t * h * w, hidden_dim)` with the
-    bilinearly-interpolated position embeddings in spatial-merge order.
-    """
-    assert h % m_size == 0 and w % m_size == 0, (
-        f"h={h} and w={w} must be divisible by m_size={m_size}"
-    )
-    hidden_dim = embed_weight.shape[1]
-    device = embed_weight.device
-
-    h_idxs = torch.linspace(
-        0,
-        num_grid_per_side - 1,
-        h,
-        dtype=torch.float32,
-        device=device,
-    )
-    w_idxs = torch.linspace(
-        0,
-        num_grid_per_side - 1,
-        w,
-        dtype=torch.float32,
-        device=device,
-    )
-
-    h_floor = h_idxs.to(torch.long)
-    w_floor = w_idxs.to(torch.long)
-    h_ceil = torch.clamp(h_floor + 1, max=num_grid_per_side - 1)
-    w_ceil = torch.clamp(w_floor + 1, max=num_grid_per_side - 1)
-
-    dh = h_idxs - h_floor
-    dw = w_idxs - w_floor
-
-    dh_grid, dw_grid = torch.meshgrid(dh, dw, indexing="ij")
-    h_floor_grid, w_floor_grid = torch.meshgrid(h_floor, w_floor, indexing="ij")
-    h_ceil_grid, w_ceil_grid = torch.meshgrid(h_ceil, w_ceil, indexing="ij")
-
-    w11 = dh_grid * dw_grid
-    w10 = dh_grid - w11
-    w01 = dw_grid - w11
-    w00 = 1 - dh_grid - w01
-
-    h_grid = torch.stack([h_floor_grid, h_floor_grid, h_ceil_grid, h_ceil_grid])
-    w_grid = torch.stack([w_floor_grid, w_ceil_grid, w_floor_grid, w_ceil_grid])
-    h_grid_idx = h_grid * num_grid_per_side
-
-    indices = (h_grid_idx + w_grid).reshape(4, -1)
-    weights = torch.stack([w00, w01, w10, w11], dim=0).reshape(4, -1, 1)
-    weights = weights.to(dtype=dtype)
-
-    embeds = embed_weight[indices]
-    embeds *= weights
-    combined = embeds.sum(dim=0)
-
-    combined = combined.reshape(h // m_size, m_size, w // m_size, m_size, hidden_dim)
-    combined = combined.permute(0, 2, 1, 3, 4).reshape(1, -1, hidden_dim)
-    repeated = combined.expand(t, -1, -1).reshape(-1, hidden_dim)
-    return repeated.to(dtype=dtype)
+    from .vision import triton_pos_embed_interpolate
 
 
 class Cohere_VLImagePixelInputs(TensorSchema):
@@ -696,6 +509,7 @@ class Cohere_VisionTransformer(nn.Module):
         vision_config: CohereCompassVisionConfig,
         norm_eps: float = 1e-6,
         quant_config: QuantizationConfig | None = None,
+        input_norm: nn.Module | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -704,7 +518,6 @@ class Cohere_VisionTransformer(nn.Module):
         self.num_position_embeddings = vision_config.num_position_embeddings
         self.patch_size = vision_config.patch_size
         self.spatial_merge_size = vision_config.spatial_merge_size
-        self.spatial_merge_unit = self.spatial_merge_size**2
         self.temporal_patch_size = vision_config.temporal_patch_size
         self.deepstack_visual_indexes = (
             vision_config.deepstack_visual_indexes
@@ -732,6 +545,7 @@ class Cohere_VisionTransformer(nn.Module):
             in_channels=vision_config.in_channels,
             hidden_size=self.hidden_size,
         )
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
 
         self.pos_embed = nn.Embedding(self.num_position_embeddings, self.hidden_size)
 
@@ -838,7 +652,15 @@ class Cohere_VisionTransformer(nn.Module):
             else self.rot_pos_ids(h, w, self.spatial_merge_size).repeat(t, 1)
             for t, h, w in grid_thw
         ]
-        pos_ids = torch.cat(pos_ids, dim=0).to(self.device, non_blocking=True)
+        num_pos = sum(p.shape[0] for p in pos_ids)
+        pinned = torch.empty(
+            (num_pos, pos_ids[0].shape[1]),
+            dtype=pos_ids[0].dtype,
+            pin_memory=PIN_MEMORY,
+        )
+        pos_ids = torch.cat(pos_ids, dim=0, out=pinned).to(
+            self.device, non_blocking=True
+        )
 
         # Use pre-computed cos_sin_cache from RotaryEmbedding
         cos, sin = self.rotary_pos_emb.get_cos_sin(max_grid_size)
@@ -971,7 +793,9 @@ class Cohere_VisionTransformer(nn.Module):
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        hidden_states = x.to(device=self.device, dtype=self.dtype, non_blocking=True)
+        hidden_states = self.input_norm(
+            x.to(device=self.device, non_blocking=True), self.dtype
+        )
         hidden_states = self.patch_embed(hidden_states)
 
         if encoder_metadata is None:
@@ -1301,6 +1125,7 @@ class CohereCompassForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
     Qwen2VLEncoderCudaGraphMixin,
+    DeepStackEmbeddingMixin,
     SupportsLoRA,
     SupportsPP,
     SupportsMRoPE,
@@ -1322,6 +1147,7 @@ class CohereCompassForConditionalGeneration(
     }
 
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(
@@ -1364,6 +1190,7 @@ class CohereCompassForConditionalGeneration(
                 config.vision_config,
                 norm_eps=1e-6,
                 quant_config=quant_config,
+                input_norm=build_mm_input_norm(self.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
             )
             if self.use_deepstack:
@@ -1414,14 +1241,15 @@ class CohereCompassForConditionalGeneration(
     ) -> IntermediateTensors | None:
         if not getattr(self, "deepstack_input_embeds", None):
             return None  # If vision tower is skipped
-        if num_tokens > self.deepstack_input_embeds[0].size(0):
-            self._resize_deepstack_input_embeds(num_tokens)
+        start = dbo_current_ubatch_token_offset()
+        end = start + num_tokens
+        if end > self.deepstack_input_embeds[0].size(0):
+            self._resize_deepstack_input_embeds(end)
 
-        # get deepstack_input_embeds from buffer, and clear the buffer
         return IntermediateTensors(
             {
                 f"deepstack_input_embeds_{idx}": self.deepstack_input_embeds[idx][
-                    :num_tokens
+                    start:end
                 ]
                 for idx in range(self.deepstack_num_level)
             }
@@ -1446,22 +1274,17 @@ class CohereCompassForConditionalGeneration(
         num_tokens = deepstack_input_embeds.size(1)
         if num_tokens > self.deepstack_input_embeds[0].size(0):
             self._resize_deepstack_input_embeds(num_tokens)
+        self.deepstack_input_embeds_num_tokens = num_tokens
         for idx in range(self.deepstack_num_level):
             self.deepstack_input_embeds[idx][:num_tokens].copy_(
                 deepstack_input_embeds[idx]
             )
-        self.deepstack_input_embeds_num_tokens = num_tokens
 
-    def _clear_deepstack_input_embeds(self, num_tokens: int) -> None:
-        if not getattr(self, "deepstack_input_embeds", None):
-            return
-        if getattr(self, "deepstack_input_embeds_num_tokens", 0) == 0:
-            return
-
-        # clear deepstack_input_embeds in buffer
-        if num_tokens > 0:
-            for idx in range(self.deepstack_num_level):
-                self.deepstack_input_embeds[idx][:num_tokens].zero_()
+    def _clear_deepstack_input_embeds(self) -> None:
+        num_tokens = getattr(self, "deepstack_input_embeds_num_tokens", 0)
+        if num_tokens:
+            for buf in self.deepstack_input_embeds:
+                buf[:num_tokens].zero_()
             self.deepstack_input_embeds_num_tokens = 0
 
     # -- SupportsEncoderCudaGraph protocol methods --
@@ -1507,67 +1330,6 @@ class CohereCompassForConditionalGeneration(
             return "image"
         raise AssertionError("This line should be unreachable.")
 
-    def prepare_encoder_cudagraph_capture_inputs(
-        self,
-        token_budget: int,
-        max_batch_size: int,
-        max_frames_per_batch: int,
-        device: torch.device,
-        dtype: torch.dtype,
-        path: str = "default",
-        axis_keys: tuple[Hashable, ...] | None = None,
-    ):
-        from vllm.v1.worker.encoder_cudagraph_defs import (
-            EncoderCudaGraphCaptureInputs,
-        )
-
-        spatial_merge_size = self.visual.spatial_merge_size
-        # Ceil so the buffer fits the worst case of one item using the full
-        # budget. Floor under-allocates when budget is not a multiple of
-        # max_batch_size.
-        per_mm_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-
-        # Image-format grid_config (T=1).
-        grid_config = [
-            [1, spatial_merge_size, per_mm_item_output * spatial_merge_size]
-            for _ in range(max_batch_size)
-        ]
-
-        # Create dummy pixel_values
-        patch_embed = self.visual.patch_embed
-        in_channels = patch_embed.proj.in_channels
-        patch_size = patch_embed.patch_size
-        temporal_patch_size = patch_embed.temporal_patch_size
-        total_patches = sum(t * h * w for t, h, w in grid_config)
-        flattened_patch_size = (
-            in_channels * temporal_patch_size * patch_size * patch_size
-        )
-        dummy_pixel_values = torch.randn(
-            total_patches, flattened_patch_size, device=device, dtype=dtype
-        )
-
-        # Override max_seqlen with a safe upper bound for capture.
-        # max_seqlen.item() gets baked into the CUDA graph (not replayed),
-        # so the capture value must cover any replay scenario.
-        # Worst case: 1 item consuming the full budget ->
-        # seq_len = token_budget * spatial_merge_size^2.
-        metadata = self.visual.prepare_encoder_metadata(
-            grid_config,
-            max_batch_size=max_batch_size,
-            max_frames_per_batch=max_frames_per_batch,
-            max_seqlen_override=token_budget * (spatial_merge_size**2),
-            device=device,
-        )
-
-        # Just use image-modality dummy input_buffer for capturing
-        values = metadata | {
-            "pixel_values": dummy_pixel_values,
-        }
-
-        return EncoderCudaGraphCaptureInputs(
-            values=values,
-        )
-
     def _parse_and_validate_image_input(
         self, **kwargs: object
     ) -> Cohere_VLImageInputs | None:
@@ -1602,7 +1364,7 @@ class CohereCompassForConditionalGeneration(
         if image_input["type"] == "image_embeds":
             image_embeds = image_input["image_embeds"].type(self.visual.dtype)
         else:
-            pixel_values = image_input["pixel_values"].type(self.visual.dtype)
+            pixel_values = image_input["pixel_values"]
             if self.use_data_parallel:
                 return run_dp_sharded_mrope_vision_model(
                     self.visual, pixel_values, grid_thw.tolist(), rope_type="rope_3d"
@@ -1712,6 +1474,8 @@ class CohereCompassForConditionalGeneration(
         multimodal_embeddings: MultiModalEmbeddings,
         mrope_positions: torch.LongTensor,
         num_computed_tokens: int,
+        *,
+        multimodal_ranges: Sequence[PlaceholderRange] | None = None,
     ) -> tuple[MultiModalEmbeddings, torch.Tensor, int]:
         """Update part of input mrope positions (starting with
         num_computed_tokens index). Original mrope_positions are computed
@@ -1727,6 +1491,7 @@ class CohereCompassForConditionalGeneration(
             mrope_positions: Existing mrope positions (3, N) for entire
                 sequence
             num_computed_tokens: A number of computed tokens so far.
+            multimodal_ranges: Unused. Media boundaries are inferred from input IDs.
 
         Returns:
             Tuple of (multimodal_embeddings, mrope_positions,
@@ -1768,6 +1533,10 @@ class CohereCompassForConditionalGeneration(
         # Strip position information from embeddings (last 5 channels)
         # For Cohere VL, handle potentially empty frames (from unpacking)
         for mm in multimodal_embeddings:
+            if getattr(mm, "modality", None) == "prompt_embeds":
+                # Passthrough text has no appended visual position channels.
+                mm_embeddings_out.append(mm)
+                continue
             if mm.shape[0] > 0:  # Only process non-empty frames
                 mm_embeddings_out.append(mm[:, :-5])
                 mm_embeddings_pos.append(mm[:, -5:].permute(1, 0).long())
@@ -1814,47 +1583,6 @@ class CohereCompassForConditionalGeneration(
         embeddings_tuple = tuple(multimodal_embeddings)
         return embeddings_tuple
 
-    def _compute_deepstack_embeds(
-        self,
-        inputs_embeds: torch.Tensor,
-        multimodal_embeddings: MultiModalEmbeddings,
-        is_multimodal: torch.Tensor,
-    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
-        visual_lens = [len(x) for x in multimodal_embeddings]
-        multimodal_embeddings_cat = torch.cat(multimodal_embeddings, dim=0)
-
-        (
-            multimodal_embeddings_main,
-            multimodal_embeddings_multiscale,
-        ) = torch.split(
-            multimodal_embeddings_cat,
-            [self.visual_dim, self.multiscale_dim],
-            dim=-1,
-        )
-
-        multimodal_embeddings = torch.split(
-            multimodal_embeddings_main, visual_lens, dim=0
-        )
-        multimodal_embeddings_multiscale = torch.split(
-            multimodal_embeddings_multiscale, visual_lens, dim=0
-        )
-
-        deepstack_input_embeds = inputs_embeds.new_zeros(
-            inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
-        )
-
-        deepstack_input_embeds = _merge_multimodal_embeddings(
-            inputs_embeds=deepstack_input_embeds,
-            multimodal_embeddings=multimodal_embeddings_multiscale,
-            is_multimodal=is_multimodal,
-        )
-        deepstack_input_embeds = deepstack_input_embeds.view(
-            inputs_embeds.shape[0], self.deepstack_num_level, self.visual_dim
-        )
-        deepstack_input_embeds = deepstack_input_embeds.permute(1, 0, 2)
-
-        return deepstack_input_embeds, multimodal_embeddings
-
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -1862,6 +1590,8 @@ class CohereCompassForConditionalGeneration(
         *,
         is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Reset the previous batch's scratch outside CUDA graph replay.
+        self._clear_deepstack_input_embeds()
         inputs_embeds = self._embed_text_input_ids(
             input_ids,
             self.language_model.embed_input_ids,
@@ -1942,9 +1672,6 @@ class CohereCompassForConditionalGeneration(
             # args for deepstack
             deepstack_input_embeds=deepstack_input_embeds,
         )
-
-        if inputs_embeds is not None and get_pp_group().is_first_rank:
-            self._clear_deepstack_input_embeds(inputs_embeds.size(0))
 
         return hidden_states
 

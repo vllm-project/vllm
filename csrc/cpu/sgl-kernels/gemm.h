@@ -99,12 +99,14 @@ enum class CPUActMethod : int {
   swiglu = 1,
   gelu_and_mul = 2,
   gelu_tanh_and_mul = 3,
+  // relu(x)^2 on a single (non-gated) projection; FP8_W8A16 experts only
+  relu2_no_mul = 4,
 };
 
 inline CPUActMethod act_method_from_int(int64_t act_method) {
   TORCH_CHECK(
       act_method >= static_cast<int64_t>(CPUActMethod::silu_and_mul) &&
-          act_method <= static_cast<int64_t>(CPUActMethod::gelu_tanh_and_mul),
+          act_method <= static_cast<int64_t>(CPUActMethod::relu2_no_mul),
       "Unsupported act_method: ",
       act_method);
   return static_cast<CPUActMethod>(act_method);

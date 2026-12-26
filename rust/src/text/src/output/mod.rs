@@ -17,7 +17,7 @@ mod logprobs;
 use std::sync::Arc;
 
 use futures::{StreamExt as _, pin_mut};
-use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
+use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::WeightVersionSpan;
@@ -51,6 +51,9 @@ pub struct CollectedTextOutput {
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
     /// Routed-expert rows for the whole request, when the engine returned any.
     pub routed_experts: Option<WireNdArray>,
+    /// Listing of the request's auxiliary outputs in the object store, when
+    /// the engine writes them there.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 #[allow(clippy::manual_async_fn, reason = "specify `Send` bound")]
@@ -73,11 +76,13 @@ impl<T: TextOutputStream> T {
                         prompt_logprobs: start_prompt_logprobs,
                         prompt_token_ids: start_prompt_token_ids,
                         prompt_token_id_logprobs: start_prompt_token_id_logprobs,
+                        ..
                     } => {
                         prompt_logprobs = start_prompt_logprobs;
                         prompt_token_id_logprobs = start_prompt_token_id_logprobs;
                         prompt_token_ids = start_prompt_token_ids;
                     }
+                    DecodedTextEvent::PrefillProgress(_) => {}
                     DecodedTextEvent::TextDelta {
                         decoded,
                         sampled:
@@ -85,6 +90,7 @@ impl<T: TextOutputStream> T {
                                 token_ids: delta_token_ids,
                                 logprobs: mut delta_logprobs,
                                 sampling_mask: delta_sampling_mask,
+                                ..
                             },
                         finished,
                     } => {
@@ -118,6 +124,7 @@ impl<T: TextOutputStream> T {
                                 spec_decode_metrics: None,
                                 weight_versions: None,
                                 routed_experts: None,
+                                aux_objects: None,
                             })
                         };
 
@@ -133,6 +140,7 @@ impl<T: TextOutputStream> T {
                             collected.spec_decode_metrics = finished.spec_decode_metrics;
                             collected.weight_versions = finished.weight_versions;
                             collected.routed_experts = finished.routed_experts.map(|rows| *rows);
+                            collected.aux_objects = finished.aux_objects;
                             return Ok(collected);
                         }
                     }
@@ -160,16 +168,13 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![10, 11].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 0,
                     first_token: "o".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "p".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                     }],
                 }),
                 prompt_token_id_logprobs: None,
@@ -177,24 +182,15 @@ mod tests {
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("bc"),
                 sampled: SampledDelta {
+                    timestamp: 0.0,
                     token_ids: vec![1, 2],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "a".to_string(),
-                                    logprob: -0.2,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "a", -0.2, 1)],
                             },
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "bc".to_string(),
-                                    logprob: -0.3,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "bc", -0.3, 1)],
                             },
                         ],
                     }),
@@ -212,6 +208,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }),
@@ -224,13 +221,9 @@ mod tests {
             Some(DecodedPromptLogprobs {
                 first_token_id: 0,
                 first_token: "o".to_string(),
+                detokenized: true,
                 scored_positions: vec![DecodedPositionLogprobs {
-                    entries: vec![DecodedTokenLogprob {
-                        token_id: 0,
-                        token: "p".to_string(),
-                        logprob: -0.1,
-                        rank: 1,
-                    }],
+                    entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                 }],
             })
         );
@@ -239,20 +232,10 @@ mod tests {
             Some(DecodedLogprobs {
                 positions: vec![
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "a".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "a", -0.2, 1)],
                     },
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "bc".to_string(),
-                            logprob: -0.3,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "bc", -0.3, 1)],
                     },
                 ],
             })
@@ -264,30 +247,22 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![10, 11].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("he"),
                 sampled: SampledDelta {
+                    timestamp: 0.0,
                     token_ids: vec![1, 2],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "h".to_string(),
-                                    logprob: -0.1,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "h", -0.1, 1)],
                             },
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "e".to_string(),
-                                    logprob: -0.2,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "e", -0.2, 1)],
                             },
                         ],
                     }),
@@ -298,32 +273,18 @@ mod tests {
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("llo"),
                 sampled: SampledDelta {
+                    timestamp: 0.0,
                     token_ids: vec![3, 4, 5],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "l".to_string(),
-                                    logprob: -0.3,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "l", -0.3, 1)],
                             },
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "l".to_string(),
-                                    logprob: -0.4,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "l", -0.4, 1)],
                             },
                             DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "o".to_string(),
-                                    logprob: -0.5,
-                                    rank: 1,
-                                }],
+                                entries: vec![DecodedTokenLogprob::from_text(0, "o", -0.5, 1)],
                             },
                         ],
                     }),
@@ -341,6 +302,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }),
@@ -355,44 +317,19 @@ mod tests {
             Some(DecodedLogprobs {
                 positions: vec![
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "h".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "h", -0.1, 1)],
                     },
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "e".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "e", -0.2, 1)],
                     },
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "l".to_string(),
-                            logprob: -0.3,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "l", -0.3, 1)],
                     },
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "l".to_string(),
-                            logprob: -0.4,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "l", -0.4, 1)],
                     },
                     DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob {
-                            token_id: 0,
-                            token: "o".to_string(),
-                            logprob: -0.5,
-                            rank: 1,
-                        }],
+                        entries: vec![DecodedTokenLogprob::from_text(0, "o", -0.5, 1)],
                     },
                 ],
             })

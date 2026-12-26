@@ -18,6 +18,7 @@ from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
+    KVConnectorWorkerMetadata,
 )
 from vllm.distributed.parallel_state import (
     get_pipeline_model_parallel_rank,
@@ -63,6 +64,14 @@ class MoRIIOTransferAck(NamedTuple):
 
 
 @dataclass(slots=True)
+class WriteTransferState:
+    """Submission gate shared by queued tasks; not a transport fence."""
+
+    submit_started: bool = False
+    cancelled: bool = False
+
+
+@dataclass(slots=True)
 class WriteTask:
     request_id: ReqId
     transfer_id: TransferId
@@ -82,6 +91,7 @@ class WriteTask:
     tp_mapping: "MoRIIOWriteTPMapping | None" = None
     enqueue_time: float = field(default_factory=time.perf_counter)
     retried: int = 0
+    transfer_state: WriteTransferState | None = None
 
 
 @dataclass(slots=True)
@@ -103,8 +113,9 @@ class RemoteAllocInfo:
     """Information about remote block allocation."""
 
     block_ids: BlockIds | None
-    # Leading blocks the consumer already holds from its own prefix cache.
-    num_skip_blocks: int = 0
+    # Leading blocks the consumer already holds or loads from another source,
+    # for every group or per group.
+    num_skip_blocks: int | list[int] = 0
     writes_done: int = 0
     writes_expected: int | None = None
     decode_dp_rank: int = 0
@@ -117,6 +128,7 @@ class RemoteAllocInfo:
     # producer whose copy another producer writes still has to finish).
     completion_targets_resolved: bool = False
     completion_notified: bool = False
+    bytes_written: int = 0
     transfer_statuses: list[Any] = field(default_factory=list)
     transfer_offsets: dict[
         TransferOffsetsKey,
@@ -152,6 +164,35 @@ class MoRIIOAgentMetadata(
     # Layer name -> index of its first region in kv_caches_base_addr. Peers can
     # register different layers (a pipeline stage holds a slice of them).
     layer_base_addr_index: dict[str, int] = {}
+    # None: a peer that does not advertise its DCP layout.
+    dcp_size: int | None = None
+    cp_kv_cache_interleave_size: int | None = None
+    tp_size: int | None = None
+    # Per-transfer-group sliding-window reach in tokens (0: not a
+    # sliding-window group). WRITE and Mamba-hybrid READ peers cut
+    # sliding-window prompt spans from it, so they must agree. None: a peer
+    # that does not advertise it.
+    sliding_window_reaches: list[int] | None = None
+
+
+def validate_peer_window_reaches(
+    local: list[int] | None, remote: list[int] | None
+) -> None:
+    """WRITE peers and Mamba-hybrid READ peers select a sliding-window
+    group's prompt blocks from N - reach, and the two block lists are paired
+    front-aligned, so a different reach (e.g. different speculative configs
+    on the two instances, which set the cache manager's extra retained
+    tokens) would shift the sliding-window KV by whole blocks without any
+    error."""
+    if local is None or remote is None or list(local) == list(remote):
+        return
+    raise ValueError(
+        f"sliding-window reach per transfer group differs: {list(local)} here, "
+        f"{list(remote)} on the peer. It is the window minus one plus the "
+        "cache manager's extra retained tokens, which depend on the "
+        "speculative config; run both instances with the same speculative "
+        "config (method and number of speculative tokens)"
+    )
 
 
 class RoleManager:
@@ -220,6 +261,11 @@ class HandshakeError(MoRIIOError):
     """Exception raised when handshake fails."""
 
     pass
+
+
+class HandshakeRefusedError(HandshakeError):
+    """The peer's KV cache layout cannot be transferred with; a retry fails
+    the same way."""
 
 
 class TransferError(MoRIIOError):
@@ -475,6 +521,18 @@ class MoRIIOConfig:
         )
 
 
+def supports_zero_submit_abort(
+    local_tp_size: int, remote_tp_size: int, pp_size: int = 1
+) -> bool:
+    """Admission shared by scheduler retention and worker cancellation.
+
+    Unknown peer TP (0) follows the existing homogeneous-TP convention.
+    Heterogeneous-TP and pipeline-parallel transfers have several writers per
+    decode rank, so they retain their pre-existing behavior.
+    """
+    return pp_size == 1 and remote_tp_size in (0, local_tp_size)
+
+
 class MoRIIOConstants:
     """Constants for MoRIIO connector."""
 
@@ -487,6 +545,10 @@ class MoRIIOConstants:
 
     PING_INTERVAL = 3
     MAX_PING_RETRIES = 100
+    # Steps referencing a failed engine that fail its requests without a new
+    # handshake, doubling on each further failure.
+    HANDSHAKE_FAILURE_COOLDOWN = 1
+    MAX_HANDSHAKE_FAILURE_COOLDOWN = 512
     DEFAULT_HANDSHAKE_PORT = "6301"
     DEFAULT_NOTIFY_PORT = "61005"
 
@@ -592,20 +654,46 @@ class ReqMeta:
     # Per-pod DP size; 0 means fallback to remote_dp_size.
     remote_dp_size_local: int = 0
 
+    transfer_state: WriteTransferState | None = None
+
+
+@dataclass
+class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
+    blocks_to_zero: set[int]
+    # WRITE producer: transfers whose decode blocks arrived, or that the decode
+    # released without allocating (prefill_admission="after_decode_alloc").
+    allocated_transfer_ids: set[TransferId] = field(default_factory=set)
+
+    def aggregate(
+        self, other: KVConnectorWorkerMetadata
+    ) -> "MoRIIOConnectorWorkerMetadata":
+        assert isinstance(other, MoRIIOConnectorWorkerMetadata)
+        return MoRIIOConnectorWorkerMetadata(
+            self.blocks_to_zero | other.blocks_to_zero,
+            self.allocated_transfer_ids | other.allocated_transfer_ids,
+        )
+
 
 class MoRIIOConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.reqs_to_recv: dict[ReqId, ReqMeta] = {}
         self.reqs_to_save: dict[ReqId, ReqMeta] = {}
+        self.reqs_to_abort: dict[ReqId, ReqMeta] = {}
         self.reqs_to_send: dict[ReqId, float] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
+        self.order_reads_after_compute_stream = False
+        self.unzeroed_read_block_ids: set[int] = set()
 
     def __repr__(self):
         return (
             f"MoRIIOConnectorMetadata: reqs_to_recv={self.reqs_to_recv}, "
             f"reqs_to_save={self.reqs_to_save}, "
+            f"reqs_to_abort={self.reqs_to_abort}, "
             f"reqs_to_send={self.reqs_to_send}, "
-            f"transfer_id_to_request_id={self.transfer_id_to_request_id}"
+            f"transfer_id_to_request_id={self.transfer_id_to_request_id}, "
+            f"order_reads_after_compute_stream="
+            f"{self.order_reads_after_compute_stream}, "
+            f"unzeroed_read_block_ids={self.unzeroed_read_block_ids}"
         )
 
     def add_new_req(

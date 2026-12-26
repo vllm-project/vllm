@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
 )
+from vllm.utils.torch_utils import new_unpooled_stream
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.hisparse.backend import get_hisparse_backend
@@ -32,10 +34,12 @@ from vllm.v1.hisparse.runtime import (
     HiSparseHostPool,
     HiSparseSlotInvalidator,
     drop_hisparse_host_pool,
+    get_hisparse_host_leader_rank,
+    int64_address,
     release_pinned_state,
     update_hisparse_residency,
 )
-from vllm.v1.hisparse.types import SparseKVPageTransfer, SparseKVRowMirror
+from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
@@ -62,9 +66,9 @@ class _SlotMappingStaging:
     stream: torch.Stream
     event: torch.Event
     slots: torch.Tensor
-    candidates: tuple[SparseKVRowMirror, ...] = ()
+    candidates: tuple[HiSparseRowMirror, ...] = ()
     num_tokens: int = 0
-    source_index: int = 0
+    device_group_index: int = 0
 
 
 def _allocate_dma_descriptors(size: int) -> _DMADescriptors:
@@ -92,9 +96,9 @@ def _get_hisparse_cache(
 
 
 def _flatten_row_mirrors(
-    row_mirrors: Mapping[str, tuple[SparseKVRowMirror, ...]],
+    row_mirrors: Mapping[str, tuple[HiSparseRowMirror, ...]],
     request_ids: Sequence[str] | None,
-) -> tuple[SparseKVRowMirror, ...]:
+) -> tuple[HiSparseRowMirror, ...]:
     ordered_ids = row_mirrors if request_ids is None else request_ids
     return tuple(
         mirror
@@ -104,10 +108,10 @@ def _flatten_row_mirrors(
 
 
 def _select_written_row_mirrors(
-    candidates: tuple[SparseKVRowMirror, ...],
+    candidates: tuple[HiSparseRowMirror, ...],
     source_slots: np.ndarray,
-    source_index: int,
-) -> tuple[SparseKVRowMirror, ...]:
+    device_group_index: int,
+) -> tuple[HiSparseRowMirror, ...]:
     """Select and coalesce GPU-written rows from a scheduler-owned envelope."""
     source_slots = source_slots[source_slots >= 0]
     if source_slots.size == 0 or not candidates:
@@ -117,9 +121,9 @@ def _select_written_row_mirrors(
     destinations = np.fromiter(
         [mirror.destination_start for mirror in candidates], dtype=np.int64
     )
-    if source_index >= starts.shape[1]:
+    if device_group_index >= starts.shape[1]:
         raise RuntimeError("HiSparse row-mirror source index is out of range.")
-    source_starts = starts[:, source_index]
+    source_starts = starts[:, device_group_index]
     order = np.argsort(source_starts)
     matches = np.searchsorted(source_starts[order], source_slots, side="right") - 1
     candidate_ids = order[np.maximum(matches, 0)]
@@ -146,7 +150,7 @@ def _select_written_row_mirrors(
     run_starts = np.concatenate(([0], boundaries))
     run_ends = np.concatenate((boundaries, [destinations.size]))
     return tuple(
-        SparseKVRowMirror(
+        HiSparseRowMirror(
             source_starts=tuple(int(value) for value in sources[start]),
             destination_start=int(destinations[start]),
             num_rows=int(end - start),
@@ -155,9 +159,42 @@ def _select_written_row_mirrors(
     )
 
 
+@dataclass(frozen=True)
+class _StepShape:
+    """The attention-metadata fields a HiSparse forward is prepared from."""
+
+    num_actual_tokens: int
+    num_decode_tokens: int
+    max_query_len: int
+    num_reqs: int
+    req_id_per_token: torch.Tensor
+
+
+@functools.cache
+def _uniform_decode_step_shape(
+    num_tokens: int, num_reqs: int, device: torch.device
+) -> _StepShape:
+    """The shape of a whole DBO step, which has no step-wide metadata.
+
+    HiSparse microbatches only uniform decode steps, so every request holds the
+    same number of rows. Cached: a server sees few distinct decode shapes.
+    """
+    query_len, remainder = divmod(num_tokens, num_reqs)
+    assert remainder == 0, "HiSparse microbatches only uniform decode steps."
+    rows = torch.arange(num_tokens, dtype=torch.int32, device=device)
+    return _StepShape(
+        num_actual_tokens=num_tokens,
+        num_decode_tokens=num_tokens,
+        max_query_len=query_len,
+        num_reqs=num_reqs,
+        req_id_per_token=rows // query_len,
+    )
+
+
 def _create_hisparse_host_events(
     shared_host_region: SharedOffloadRegion | None,
     is_host_writer: bool,
+    host_leader_rank: int,
     device: torch.device,
 ) -> tuple[torch.Event, torch.Event]:
     backend = get_hisparse_backend()
@@ -175,7 +212,12 @@ def _create_hisparse_host_events(
         for event in events:
             event.record(stream)
         ipc_handles = tuple(backend.export_event(event) for event in events)
-    ipc_handles = get_tp_group().broadcast_object(ipc_handles, src=0)
+    tp_group = get_tp_group()
+    all_ipc_handles: list[Any] = [None] * tp_group.world_size
+    torch.distributed.all_gather_object(
+        all_ipc_handles, ipc_handles, group=tp_group.cpu_group
+    )
+    ipc_handles = all_ipc_handles[host_leader_rank]
     if events is None:
         events = (
             backend.import_event(device, ipc_handles[0]),
@@ -229,8 +271,10 @@ class HiSparseConnectorWorker:
         host_pool = next(iter(host_pools.values()))
         shared_host_region = host_pool.shared_region
         pinned_host_pools = host_pool.pinned
+        host_leader_rank = get_hisparse_host_leader_rank(self.vllm_config)
         is_host_writer = (
-            shared_host_region is None or get_tensor_model_parallel_rank() == 0
+            shared_host_region is None
+            or get_tensor_model_parallel_rank() == host_leader_rank
         )
         host_num_blocks = self.kv_cache_config.hisparse_host_num_blocks
         assert host_num_blocks is not None
@@ -244,6 +288,7 @@ class HiSparseConnectorWorker:
                 pinned_host_pools,
                 shared_host_region=shared_host_region,
                 is_host_writer=is_host_writer,
+                host_leader_rank=host_leader_rank,
             )
         except Exception:
             release_pinned_state(
@@ -266,12 +311,13 @@ class HiSparseConnectorWorker:
         *,
         shared_host_region: SharedOffloadRegion | None = None,
         is_host_writer: bool = True,
+        host_leader_rank: int = 0,
     ) -> None:
         if self._initialized:
             raise RuntimeError("HiSparse connector worker is already initialized.")
-        resident = cache_handles[0].view
-        assert resident is not None
-        self.kernel_block_size = resident.block_size
+        device_view = cache_handles[0].view
+        assert device_view is not None
+        self.kernel_block_size = device_view.block_size
         self._block_row_offsets = torch.arange(
             self.kernel_block_size, dtype=torch.int32, device=device
         )
@@ -279,7 +325,7 @@ class HiSparseConnectorWorker:
         self.pinned_host_pools = pinned_host_pools
         self.shared_host_region = shared_host_region
         self.is_host_writer = is_host_writer
-        self.dma_stream = torch.Stream(device=device) if self.is_host_writer else None
+        self.dma_stream = new_unpooled_stream(device) if self.is_host_writer else None
         self._slot_mapping_staging = None
         if self.is_host_writer:
             max_mirror_rows = (
@@ -287,7 +333,7 @@ class HiSparseConnectorWorker:
                 + max_num_reqs * (self.vllm_config.num_lookahead_tokens + 1)
             )
             self._slot_mapping_staging = _SlotMappingStaging(
-                stream=torch.Stream(device=device),
+                stream=new_unpooled_stream(device),
                 event=torch.Event(),
                 slots=torch.empty(
                     max_mirror_rows,
@@ -316,7 +362,7 @@ class HiSparseConnectorWorker:
             if cache.runtime.is_group_leader
         )
         self.host_write_events = _create_hisparse_host_events(
-            shared_host_region, is_host_writer, device
+            shared_host_region, is_host_writer, host_leader_rank, device
         )
         self.host_write_event = self.host_write_events[1]
         self._next_host_write_event = 0
@@ -346,7 +392,7 @@ class HiSparseConnectorWorker:
         self._pending_invalid_block_ids: list[int] = []
         # Destination block ids of host copies this worker has run.
         self._completed_host_copy_dst_ids: list[int] = []
-        self._post_forward_transfers: list[SparseKVPageTransfer] = []
+        self._post_forward_transfers: list[HiSparsePageTransfer] = []
         self._enqueued_transfer_ids: list[int] = []
         self._pending_transfer_events: deque[tuple[torch.Event, tuple[int, ...]]] = (
             deque()
@@ -382,21 +428,21 @@ class HiSparseConnectorWorker:
 
     def _init_dma(self) -> None:
         host_caches = tuple(cache.runtime.host_cache for cache in self.cache_handles)
-        resident_caches = []
+        device_caches = []
         for cache in self.cache_handles:
             assert cache.view is not None and cache.slot_mapping is not None
-            resident_caches.append(cache.view.cache)
+            device_caches.append(cache.view.cache)
         self.host_caches = host_caches
-        self.resident_caches = tuple(resident_caches)
+        self.device_caches = tuple(device_caches)
 
-        for resident_cache, host_cache in zip(resident_caches, host_caches):
-            row_bytes = resident_cache.shape[-1] * resident_cache.element_size()
+        for device_cache, host_cache in zip(device_caches, host_caches):
+            row_bytes = device_cache.shape[-1] * device_cache.element_size()
             if (
-                resident_cache.ndim != 3
-                or resident_cache.shape[1] != self.kernel_block_size
-                or resident_cache.stride(1) * resident_cache.element_size() != row_bytes
+                device_cache.ndim != 3
+                or device_cache.shape[1] != self.kernel_block_size
+                or device_cache.stride(1) * device_cache.element_size() != row_bytes
             ):
-                raise RuntimeError("HiSparse DMA requires contiguous resident rows.")
+                raise RuntimeError("HiSparse DMA requires contiguous device rows.")
             if (
                 host_cache.ndim != 2
                 or not host_cache.is_contiguous()
@@ -430,18 +476,18 @@ class HiSparseConnectorWorker:
         self._clear_forward_mirror_state()
         self._in_step = True
         for handle in self.cache_handles:
-            handle.all_context_pages_resident = metadata.all_context_pages_resident
+            handle.all_context_pages_on_device = metadata.all_context_pages_on_device
         for handle in self.kv_sharing_handles:
-            handle.all_context_pages_resident = metadata.all_context_pages_resident
-        self._copy_host_blocks(metadata.host_block_copies, previous_host_write_event)
+            handle.all_context_pages_on_device = metadata.all_context_pages_on_device
+        self._copy_host_blocks(metadata.host_cow_copies, previous_host_write_event)
         transfers = (
             metadata.command.page_transfers if metadata.command is not None else []
         )
-        self._restore_pages([transfer for transfer in transfers if transfer.restore])
+        self._restore_pages([transfer for transfer in transfers if transfer.is_restore])
         self._post_forward_transfers = [
-            transfer for transfer in transfers if not transfer.restore
+            transfer for transfer in transfers if not transfer.is_restore
         ]
-        self._pending_invalid_block_ids.extend(metadata.source_block_ids)
+        self._pending_invalid_block_ids.extend(metadata.host_block_ids)
         if request_state_indices is not None:
             self.set_request_state_indices(request_state_indices)
         if metadata.residency_updates:
@@ -458,15 +504,19 @@ class HiSparseConnectorWorker:
         self._per_layer_mirrored.clear()
         self._submitted_mirror_layers.clear()
         for handle in self.cache_handles:
-            handle.decode_batch = False
-            handle.host_mirror_required = False
-            handle.num_actual_tokens = 0
-            handle.num_decode_tokens = 0
-            handle.req_id_per_token = None
+            handle.clear_forward_state()
 
-    def prepare_forward(self, attn_metadata: Mapping[str, Any] | None) -> None:
+    def prepare_forward(
+        self, attn_metadata: Mapping[str, Any] | None, num_tokens: int, num_reqs: int
+    ) -> None:
         if attn_metadata is None:
-            return
+            # Only a microbatched step runs a forward without step-wide
+            # metadata; each microbatch prepares its own during the forward.
+            if num_tokens == 0:
+                return
+            device = self._block_row_offsets.device
+            step = _uniform_decode_step_shape(num_tokens, num_reqs, device)
+            attn_metadata = {name: step for name, _ in self._group_leaders}
         for layer_name, handle in self._group_leaders:
             metadata = attn_metadata.get(layer_name)
             if metadata is not None:
@@ -475,7 +525,7 @@ class HiSparseConnectorWorker:
     def _stage_row_mirror_mapping(self, num_tokens: int) -> None:
         """Snapshot the rows this forward will write, off the compute stream.
 
-        The resident slot mapping is a persistent view bound at registration
+        The device slot mapping is a persistent view bound at registration
         time, so the rows are already staged by the time the forward launches.
         """
         state = self._slot_mapping_staging
@@ -484,7 +534,7 @@ class HiSparseConnectorWorker:
         handle = self.cache_handles[0]
         slots = handle.slot_mapping
         assert slots is not None
-        source_index = handle.runtime.resident_source_index
+        device_group_index = handle.runtime.device_group_index
         start = state.num_tokens
         end = start + num_tokens
         if end > state.slots.shape[0]:
@@ -501,7 +551,7 @@ class HiSparseConnectorWorker:
             )
             state.event.record(state.stream)
         state.num_tokens = end
-        state.source_index = source_index
+        state.device_group_index = device_group_index
 
     def _resolve_row_mirrors(self, state: _SlotMappingStaging) -> None:
         """Compute the final row mirrors from the staged GPU slot mapping."""
@@ -509,27 +559,27 @@ class HiSparseConnectorWorker:
             _select_written_row_mirrors(
                 state.candidates,
                 state.slots[: state.num_tokens].numpy(),
-                state.source_index,
+                state.device_group_index,
             )
         )
         state.num_tokens = 0
 
     def _copy_host_blocks(
         self,
-        host_block_copies: Sequence[KVCacheBlockCopy],
+        host_cow_copies: Sequence[KVCacheBlockCopy],
         previous_host_write_event: torch.Event,
     ) -> None:
-        if not host_block_copies:
+        if not host_cow_copies:
             return
         self._completed_host_copy_dst_ids.extend(
-            copy.dst_block_id for copy in host_block_copies
+            copy.dst_block_id for copy in host_cow_copies
         )
         if self.is_host_writer:
             previous_host_write_event.synchronize()
             copy_kv_cache_blocks_inplace(
                 self.host_caches,
                 self.host_num_blocks,
-                host_block_copies,
+                host_cow_copies,
             )
         if self.shared_host_region is not None:
             get_tp_group().barrier()
@@ -563,7 +613,10 @@ class HiSparseConnectorWorker:
                 group = runtime.index_group
                 hits, misses = group.swap_stats_host.tolist()
                 if hits or misses:
-                    stats.record_snapshot(hits, misses, misses * group.stats_row_bytes)
+                    unit = runtime.rows_per_unit
+                    stats.record_snapshot(
+                        hits * unit, misses * unit, misses * group.stats_row_bytes
+                    )
             self._metrics_pending = False
             if stats.is_empty():
                 stats = None
@@ -625,7 +678,7 @@ class HiSparseConnectorWorker:
             self._pending_transfer_events.append((completion_event, transfer_ids))
             self._enqueued_transfer_ids.extend(transfer_ids)
 
-    def _set_row_mirrors(self, mirrors: tuple[SparseKVRowMirror, ...]) -> None:
+    def _set_row_mirrors(self, mirrors: tuple[HiSparseRowMirror, ...]) -> None:
         self._row_mirrors = mirrors
         self._row_mirror_destination_starts = np.fromiter(
             (mirror.destination_start for mirror in mirrors),
@@ -664,11 +717,11 @@ class HiSparseConnectorWorker:
         row_counts = self._row_mirror_counts
         for descriptor_offset, layer_index in enumerate(layer_indices):
             cache = self.cache_handles[layer_index]
-            source_index = cache.runtime.resident_source_index
-            if source_index >= self._row_mirror_source_starts.shape[1]:
+            device_group_index = cache.runtime.device_group_index
+            if device_group_index >= self._row_mirror_source_starts.shape[1]:
                 raise RuntimeError("HiSparse row DMA source index is out of range.")
-            source_rows = self._row_mirror_source_starts[:, source_index]
-            source = self.resident_caches[layer_index]
+            source_rows = self._row_mirror_source_starts[:, device_group_index]
+            source = self.device_caches[layer_index]
             destination = self.host_caches[layer_index]
             row_bytes = source.shape[-1] * source.element_size()
             source_blocks, source_row_offsets = np.divmod(
@@ -687,12 +740,12 @@ class HiSparseConnectorWorker:
                 raise RuntimeError("HiSparse row DMA index is out of range.")
             descriptor_slice = slice(descriptor_offset, descriptor_count, num_layers)
             descriptors.src_np[descriptor_slice] = (
-                source.data_ptr()
+                int64_address(source)
                 + source_blocks * source.stride(0) * source.element_size()
                 + source_row_offsets * row_bytes
             )
             descriptors.dst_np[descriptor_slice] = (
-                destination.data_ptr() + destination_starts * row_bytes
+                int64_address(destination) + destination_starts * row_bytes
             )
             descriptors.sizes_np[descriptor_slice] = row_counts * row_bytes
 
@@ -702,7 +755,7 @@ class HiSparseConnectorWorker:
 
     def _enqueue_layer_mirror(self, layer_index: int) -> None:
         handle = self.cache_handles[layer_index]
-        if not self._in_step or not handle.host_mirror_required:
+        if not self._in_step or not handle.forward.host_mirror_required:
             return
         if layer_index in self._per_layer_mirrored:
             raise RuntimeError(f"HiSparse layer {layer_index} mirrored twice.")
@@ -717,8 +770,8 @@ class HiSparseConnectorWorker:
         next_layer = layer_index + 1
         if (
             next_layer < len(self.cache_handles)
-            and self.cache_handles[next_layer].runtime.resident_source_index
-            == handle.runtime.resident_source_index
+            and self.cache_handles[next_layer].runtime.device_group_index
+            == handle.runtime.device_group_index
         ):
             return
         ready_event = self._layer_ready_events[layer_index]
@@ -734,7 +787,7 @@ class HiSparseConnectorWorker:
 
     def _record_transfer_completion(
         self,
-        transfers: list[SparseKVPageTransfer],
+        transfers: list[HiSparsePageTransfer],
         *,
         stream: torch.Stream | None = None,
     ) -> None:
@@ -751,8 +804,8 @@ class HiSparseConnectorWorker:
         self._pending_transfer_events.append((completion_event, transfer_ids))
         self._enqueued_transfer_ids.extend(transfer_ids)
 
-    def _restore_pages(self, transfers: list[SparseKVPageTransfer]) -> None:
-        """Copy host pages into resident pages on every rank before its forward.
+    def _restore_pages(self, transfers: list[HiSparsePageTransfer]) -> None:
+        """Copy host pages into device pages on every rank before its forward.
 
         Covers imported tails and promoted imports. One batched H2D call per
         step, instead of one copy per page and layer, keeps a long promoted
@@ -768,17 +821,17 @@ class HiSparseConnectorWorker:
             dtype=np.int64,
             count=len(transfers),
         )
-        resident_blocks_by_transfer = np.asarray(
-            [transfer.resident_block_ids for transfer in transfers], dtype=np.int64
+        device_blocks_by_transfer = np.asarray(
+            [transfer.device_block_ids for transfer in transfers], dtype=np.int64
         )
         for layer_index, cache in enumerate(self.cache_handles):
-            resident_blocks = resident_blocks_by_transfer[
-                :, cache.runtime.resident_source_index
+            device_blocks = device_blocks_by_transfer[
+                :, cache.runtime.device_group_index
             ]
             source = self.host_caches[layer_index]
-            destination = self.resident_caches[layer_index]
-            if np.any(resident_blocks < 0) or np.any(
-                resident_blocks >= destination.shape[0]
+            destination = self.device_caches[layer_index]
+            if np.any(device_blocks < 0) or np.any(
+                device_blocks >= destination.shape[0]
             ):
                 raise RuntimeError("HiSparse restore destination is out of range.")
             if np.any(host_rows < 0) or np.any(
@@ -788,11 +841,11 @@ class HiSparseConnectorWorker:
             row_bytes = destination.shape[-1] * destination.element_size()
             descriptor_slice = slice(layer_index, descriptor_count, num_layers)
             descriptors.src_np[descriptor_slice] = (
-                source.data_ptr() + host_rows * row_bytes
+                int64_address(source) + host_rows * row_bytes
             )
             descriptors.dst_np[descriptor_slice] = (
-                destination.data_ptr()
-                + resident_blocks * destination.stride(0) * destination.element_size()
+                int64_address(destination)
+                + device_blocks * destination.stride(0) * destination.element_size()
             )
             descriptors.sizes_np[descriptor_slice] = self.kernel_block_size * row_bytes
         stream = torch.accelerator.current_stream()
@@ -806,13 +859,13 @@ class HiSparseConnectorWorker:
         self._pending_dma_descriptors.append((completion_event, descriptors))
         self._record_transfer_completion(transfers, stream=stream)
 
-    def _submit_transfers(self, transfers: list[SparseKVPageTransfer]) -> None:
+    def _submit_transfers(self, transfers: list[HiSparsePageTransfer]) -> None:
         if self.cache_handles[0].runtime.eager_host_mirror:
             self._record_transfer_completion(transfers)
         else:
             self._enqueue_transfers(transfers)
 
-    def _enqueue_transfers(self, transfers: list[SparseKVPageTransfer]) -> None:
+    def _enqueue_transfers(self, transfers: list[HiSparsePageTransfer]) -> None:
         if not transfers or not self.is_host_writer:
             return
         num_layers = len(self.cache_handles)
@@ -824,33 +877,37 @@ class HiSparseConnectorWorker:
             count=len(transfers),
         )
         source_blocks_by_transfer = np.asarray(
-            [transfer.resident_block_ids for transfer in transfers], dtype=np.int64
+            [transfer.device_block_ids for transfer in transfers], dtype=np.int64
         )
         if source_blocks_by_transfer.ndim != 2:
             raise RuntimeError(
-                "HiSparse spill DMA source mappings must be rectangular."
+                "HiSparse write-back DMA source mappings must be rectangular."
             )
         for layer_index, cache in enumerate(self.cache_handles):
-            source_index = cache.runtime.resident_source_index
-            if source_index >= source_blocks_by_transfer.shape[1]:
-                raise RuntimeError("HiSparse spill DMA source index is out of range.")
-            source_blocks = source_blocks_by_transfer[:, source_index]
-            source = self.resident_caches[layer_index]
+            device_group_index = cache.runtime.device_group_index
+            if device_group_index >= source_blocks_by_transfer.shape[1]:
+                raise RuntimeError(
+                    "HiSparse write-back DMA source index is out of range."
+                )
+            source_blocks = source_blocks_by_transfer[:, device_group_index]
+            source = self.device_caches[layer_index]
             destination = self.host_caches[layer_index]
             if np.any(source_blocks < 0) or np.any(source_blocks >= source.shape[0]):
-                raise RuntimeError("HiSparse spill DMA source is out of range.")
+                raise RuntimeError("HiSparse write-back DMA source is out of range.")
             if np.any(destination_rows < 0) or np.any(
                 destination_rows + self.kernel_block_size > destination.shape[0]
             ):
-                raise RuntimeError("HiSparse spill DMA destination is out of range.")
+                raise RuntimeError(
+                    "HiSparse write-back DMA destination is out of range."
+                )
             row_bytes = source.shape[-1] * source.element_size()
             descriptor_slice = slice(layer_index, descriptor_count, num_layers)
             descriptors.src_np[descriptor_slice] = (
-                source.data_ptr()
+                int64_address(source)
                 + source_blocks * source.stride(0) * source.element_size()
             )
             descriptors.dst_np[descriptor_slice] = (
-                destination.data_ptr() + destination_rows * row_bytes
+                int64_address(destination) + destination_rows * row_bytes
             )
             descriptors.sizes_np[descriptor_slice] = self.kernel_block_size * row_bytes
         self._submit_dma_descriptors(
@@ -866,18 +923,19 @@ class HiSparseConnectorWorker:
         active = [
             (index, handle)
             for index, handle in enumerate(self.cache_handles)
-            if handle.num_actual_tokens != 0
+            if handle.forward.num_actual_tokens != 0
         ]
         if not active:
             return
 
         def mirror_key(handle: HiSparseCacheHandle) -> tuple:
             slots = handle.mirror_slot_mapping
+            forward = handle.forward
             return (
-                handle.num_actual_tokens,
-                handle.num_decode_tokens,
-                handle.decode_batch,
-                handle.host_mirror_required,
+                forward.num_actual_tokens,
+                forward.num_decode_tokens,
+                forward.decode_batch,
+                forward.host_mirror_required,
                 handle.runtime.eager_host_mirror,
                 None if slots is None else slots.data_ptr(),
             )
@@ -888,12 +946,13 @@ class HiSparseConnectorWorker:
                 f"HiSparse cache layers disagree on mirror metadata: {list(keys)}."
             )
         cache = active[0][1]
-        if not cache.host_mirror_required:
+        forward = cache.forward
+        if not forward.host_mirror_required:
             return
         dst_slots = cache.mirror_slot_mapping
         if dst_slots is None:
             raise RuntimeError("HiSparse host mirror has no source slot mapping.")
-        num_rows = min(cache.num_actual_tokens, dst_slots.numel())
+        num_rows = min(forward.num_actual_tokens, dst_slots.numel())
         if num_rows == 0:
             return
         if self.is_host_writer:
@@ -915,11 +974,11 @@ class HiSparseConnectorWorker:
             if pending_layers:
                 self._enqueue_row_dma(pending_layers, ready_event=ready_event)
                 self._submitted_mirror_layers.update(pending_layers)
-        assert cache.req_id_per_token is not None
+        assert forward.req_id_per_token is not None
         self._invalidate_written_slots(
             [handle.runtime for _, handle in active if handle.runtime.is_group_leader],
             dst_slots[:num_rows],
-            cache.req_id_per_token[:num_rows],
+            forward.req_id_per_token[:num_rows],
         )
 
     def _finish_mirror_phase(self, ready_event: torch.Event | None = None) -> None:
@@ -951,10 +1010,10 @@ class HiSparseConnectorWorker:
 
         Runs before this step's work, so after the previous step's drafter.
         Post-forward transfers are ordered behind the draft mirror, so a page is
-        never reported clean, and its resident block never released, before
+        never reported host-synced, and its device block never released, before
         its draft-layer rows reach the host. Both land in the previous step's
         host write event, which this step waits on before its forward and its
-        host copies, since the scheduler may already have reused the
+        host copies, since the pool may already have evicted the
         finished requests' blocks they read and write.
         """
         if self._draft_mirror_pending:
@@ -964,7 +1023,7 @@ class HiSparseConnectorWorker:
         self._post_forward_transfers = []
         self._submit_transfers(transfers)
 
-    def take_completed_host_copies(self) -> list[int]:
+    def take_completed_host_cow_copies(self) -> list[int]:
         """Drain host copies this worker has enqueued for this step."""
         completed = self._completed_host_copy_dst_ids
         self._completed_host_copy_dst_ids = []

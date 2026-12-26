@@ -3,15 +3,20 @@
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal, Protocol, TypeAlias, TypedDict
+from functools import cached_property
+from typing import Annotated, Any, Literal, Protocol, TypeAlias, TypedDict, cast
 
 import torch
 import torch.nn as nn
 from transformers import BatchFeature, LlavaOnevisionConfig, LlavaOnevisionProcessor
+from transformers.image_processing_utils import get_size_dict
+from transformers.image_transforms import get_size_with_aspect_ratio
+from transformers.image_utils import get_image_size_for_max_height_width
 from transformers.models.llava_onevision.modeling_llava_onevision import (
     get_anyres_image_grid_shape,
     unpad_image,
 )
+from transformers.video_utils import make_batched_metadata
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
@@ -30,11 +35,21 @@ from vllm.multimodal.parse import (
     VideoProcessorItems,
 )
 from vllm.multimodal.processing import PromptReplacement, PromptUpdate
+from vllm.multimodal.processing.context import (
+    estimate_video_pixel_element_size,
+    get_video_frame_dimensions,
+    validate_video_preprocessing_budget,
+)
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .clip import CLIPVisionModel
-from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
+from .interfaces import (
+    MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
+    SupportsMultiModal,
+    SupportsPP,
+)
 from .llava import LlavaDummyInputsBuilder, init_vision_tower_for_llava
 from .llava_next import (
     BaseLlavaNextMultiModalProcessor,
@@ -48,6 +63,7 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
+from .vision import get_num_selected_vision_tokens, get_vision_encoder_info
 
 # For profile run
 _MAX_FRAMES_PER_VIDEO = 16
@@ -118,6 +134,7 @@ LlavaOnevisionImageInputs: TypeAlias = (
 
 class LlavaOnevisionLikeConfig(LlavaNextLikeConfig, Protocol):
     video_token_index: int
+    vision_aspect_ratio: str
 
 
 class LlavaOnevisionInputsByModality(TypedDict, total=False):
@@ -126,6 +143,8 @@ class LlavaOnevisionInputsByModality(TypedDict, total=False):
 
 
 class LlavaOnevisionProcessingInfo(LlavaNextProcessingInfo):
+    default_mm_limits = {"video": 32}
+
     def get_hf_config(self) -> LlavaOnevisionLikeConfig:
         return self.ctx.get_hf_config(LlavaOnevisionConfig)
 
@@ -168,12 +187,17 @@ class LlavaOnevisionProcessingInfo(LlavaNextProcessingInfo):
         unpadded_features = current_height * current_width
         newline_features = current_height
 
-        ratio = math.sqrt(current_height * current_width / (9 * npatches**2))
-        if ratio > 1.1:
-            height_factor = int(current_height // ratio)
-            width_factor = int(current_width // ratio)
-            unpadded_features = height_factor * width_factor
-            newline_features = height_factor
+        vision_aspect_ratio = self.get_hf_config().vision_aspect_ratio
+        if vision_aspect_ratio.startswith("anyres_max_"):
+            max_num_patches = int(vision_aspect_ratio.removeprefix("anyres_max_"))
+            ratio = math.sqrt(
+                current_height * current_width / (max_num_patches * npatches**2)
+            )
+            if ratio > 1.1:
+                height_factor = int(current_height // ratio)
+                width_factor = int(current_width // ratio)
+                unpadded_features = height_factor * width_factor
+                newline_features = height_factor
 
         return (unpadded_features, newline_features)
 
@@ -317,6 +341,22 @@ class LlavaOnevisionMultiModalProcessor(
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
+    @staticmethod
+    def _get_video_resize_shape(
+        height: int, width: int, size: Mapping[str, int]
+    ) -> tuple[int, int]:
+        if shortest_edge := size.get("shortest_edge"):
+            return get_size_with_aspect_ratio(
+                (height, width), shortest_edge, size.get("longest_edge")
+            )
+        if size.get("max_height") and size.get("max_width"):
+            return get_image_size_for_max_height_width(
+                (height, width), size["max_height"], size["max_width"]
+            )
+        if size.get("height") and size.get("width"):
+            return size["height"], size["width"]
+        raise ValueError(f"Invalid video resize size: {size}")
+
     def _apply_hf_processor_main(
         self,
         mm_items: MultiModalDataItems,
@@ -370,14 +410,77 @@ class LlavaOnevisionMultiModalProcessor(
             image_outputs = {}
 
         pixel_values_videos = []
+        video_tensor_bytes = 0
+        processor = self.info.get_hf_processor(**hf_kwargs)
+        video_processor = processor.video_processor
+        video_kwargs = self.info.ctx.get_hf_processor_kwargs(
+            processor, hf_kwargs, scope="videos_kwargs"
+        )
+        size = None
+        if video_kwargs.get("do_resize", video_processor.do_resize):
+            size = get_size_dict(
+                size=video_kwargs.get("size", video_processor.size),
+                default_to_square=video_kwargs.get(
+                    "default_to_square", video_processor.default_to_square
+                ),
+            )
+        crop_size = None
+        if video_kwargs.get("do_center_crop", video_processor.do_center_crop):
+            crop_size = get_size_dict(
+                video_kwargs.get("crop_size", video_processor.crop_size),
+                param_name="crop_size",
+            )
+            if "height" not in crop_size or "width" not in crop_size:
+                raise ValueError(f"Invalid video crop size: {crop_size}")
+
         for video in videos:
+            frame_count = len(video)
+            if video_kwargs.get("do_sample_frames", video_processor.do_sample_frames):
+                try:
+                    metadata = make_batched_metadata(
+                        [video], video_kwargs.get("video_metadata")
+                    )[0]
+                    # Length of HF's `sample_frames` output, without allocating
+                    # the indices. HF rejects invalid settings before sampling.
+                    num_frames = video_kwargs.get(
+                        "num_frames", video_processor.num_frames
+                    )
+                    fps = video_kwargs.get("fps", video_processor.fps)
+                    frame_count = metadata.total_num_frames
+                    if None not in (fps, metadata.fps) and num_frames is None:
+                        num_frames = max(1, int(frame_count / metadata.fps * fps))
+                    if num_frames is not None:
+                        frame_count = min(num_frames, frame_count)
+                except (ArithmeticError, AttributeError, IndexError, TypeError) as exc:
+                    raise ValueError("Invalid video sampling settings.") from exc
+            height, width, channels = get_video_frame_dimensions(video)
+            if size is not None:
+                height, width = self._get_video_resize_shape(height, width, size)
+            if crop_size is not None:
+                height = max(height, crop_size["height"])
+                width = max(width, crop_size["width"])
+            estimated_bytes = (
+                frame_count
+                * height
+                * width
+                * channels
+                * estimate_video_pixel_element_size(
+                    video,
+                    video_processor,
+                    video_kwargs,
+                )
+            )
+            validate_video_preprocessing_budget(video_tensor_bytes + estimated_bytes)
             item_outputs = self.info.ctx.call_hf_processor(
-                self.info.get_hf_processor(**hf_kwargs),
+                processor,
                 dict(text=video_token, **{"videos": video}),
                 hf_kwargs,
             )
 
-            pixel_values_videos.append(item_outputs["pixel_values_videos"][0])
+            video_pixels = item_outputs["pixel_values_videos"][0]
+            video_tensor_bytes += video_pixels.untyped_storage().nbytes()
+            validate_video_preprocessing_budget(video_tensor_bytes)
+            pixel_values_videos.append(video_pixels)
 
         video_outputs = {"pixel_values_videos": pixel_values_videos}
 
@@ -415,11 +518,14 @@ class LlavaOnevisionMultiModalProcessor(
                 num_video_tokens = videos.get_feature_size(item_idx)
             else:
                 assert isinstance(videos, VideoProcessorItems)
-                image_size = videos.get_frame_size(item_idx)
+                pixel_values = out_mm_kwargs["video"][item_idx][
+                    "pixel_values_videos"
+                ].data
+                assert isinstance(pixel_values, torch.Tensor)
                 num_video_tokens = self.info.get_num_video_tokens(
-                    image_width=image_size.width,
-                    image_height=image_size.height,
-                    num_frames=videos.get_num_frames(item_idx),
+                    image_width=pixel_values.shape[-1],
+                    image_height=pixel_values.shape[-2],
+                    num_frames=pixel_values.shape[0],
                 )
 
             return [video_token_id] * num_video_tokens
@@ -462,9 +568,10 @@ class LlavaOnevisionMultiModalProjector(nn.Module):
     info=LlavaOnevisionProcessingInfo,
     dummy_inputs=LlavaOnevisionDummyInputsBuilder,
 )
-class LlavaOnevisionForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP):
+class LlavaOnevisionForConditionalGeneration(
+    nn.Module, SupportsMultiModal, SupportsPP, SupportsEncoderCudaGraph
+):
     supports_mm_device_do_normalize = True
-
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             # mapping for new names in checkpoint saved after transformers v4.52
@@ -485,6 +592,318 @@ class LlavaOnevisionForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         raise ValueError("Only image or video modality is supported")
 
+    def _get_image_output_tokens(self, image_size: torch.Tensor) -> int:
+        orig_height, orig_width = [int(v) for v in image_size.tolist()]
+        grid_h, grid_w = get_anyres_image_grid_shape(
+            (orig_height, orig_width),
+            self.config.image_grid_pinpoints,
+            self.config.vision_config.image_size,
+        )
+        patch_grid = (
+            self.config.vision_config.image_size // self.config.vision_config.patch_size
+        )
+        current_height = patch_grid * grid_h
+        current_width = patch_grid * grid_w
+
+        aspect_ratio = orig_width / orig_height
+        current_aspect_ratio = current_width / current_height
+        if aspect_ratio > current_aspect_ratio:
+            new_height = int(round(orig_height * current_width / orig_width, 7))
+            current_height -= 2 * ((current_height - new_height) // 2)
+        else:
+            new_width = int(round(orig_width * current_height / orig_height, 7))
+            current_width -= 2 * ((current_width - new_width) // 2)
+
+        ratio = math.sqrt(current_height * current_width / (9 * patch_grid**2))
+        if ratio > 1.1:
+            current_height = int(current_height // ratio)
+            current_width = int(current_width // ratio)
+
+        return patch_grid**2 + current_height * current_width + current_height
+
+    def _get_video_output_tokens(self, num_frames: int) -> int:
+        vision_config = self.config.vision_config
+        patch_grid = vision_config.image_size // vision_config.patch_size
+        stride = getattr(self.config, "spatial_pool_stride", 2)
+        pooled_grid = math.ceil(patch_grid / stride)
+        return num_frames * pooled_grid**2 + 1
+
+    def get_input_modality(self, mm_kwargs: dict[str, object]) -> str:
+        return "video" if "pixel_values_videos" in mm_kwargs else "image"
+
+    @cached_property
+    def _encoder_tokens_per_tile(self) -> int:
+        encoder_info = get_vision_encoder_info(self.config)
+        tile_size = encoder_info.get_image_size()
+        tokens_per_tile = encoder_info.get_num_image_tokens(
+            image_width=tile_size,
+            image_height=tile_size,
+        )
+        return get_num_selected_vision_tokens(
+            tokens_per_tile,
+            self.config.vision_feature_select_strategy,
+        )
+
+    def _get_pixel_items(
+        self, mm_kwargs: dict[str, Any], modality: str
+    ) -> list[torch.Tensor]:
+        key = "pixel_values" if modality == "image" else "pixel_values_videos"
+        pixel_values = mm_kwargs[key]
+        if isinstance(pixel_values, torch.Tensor):
+            return list(pixel_values.unbind(0))
+        return list(pixel_values)
+
+    def _get_image_tile_counts(
+        self,
+        pixel_items: list[torch.Tensor],
+        image_sizes: torch.Tensor | None,
+    ) -> list[int]:
+        if image_sizes is None:
+            return [int(item.shape[0]) for item in pixel_items]
+
+        counts: list[int] = []
+        for item, image_size in zip(pixel_items, image_sizes):
+            orig_height, orig_width = [int(v) for v in image_size.tolist()]
+            grid_h, grid_w = get_anyres_image_grid_shape(
+                (orig_height, orig_width),
+                self.config.image_grid_pinpoints,
+                self.config.vision_config.image_size,
+            )
+            count = 1 + grid_h * grid_w
+            if count > item.shape[0]:
+                raise ValueError(
+                    f"Image needs {count} vision tiles, but only "
+                    f"{item.shape[0]} were provided."
+                )
+            counts.append(count)
+        return counts
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
+
+        return EncoderCudaGraphConfig(
+            modalities=["image", "video"],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=self.config.text_config.hidden_size,
+            max_frames_per_video=_MAX_FRAMES_PER_VIDEO,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._encoder_tokens_per_tile,
+                )
+            },
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        min_budget = self._encoder_tokens_per_tile
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return min_budget, max(min_budget, max_budget)
+
+    def get_encoder_cudagraph_item_specs(self, mm_kwargs: dict[str, Any]):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        modality = self.get_input_modality(mm_kwargs)
+        pixel_items = self._get_pixel_items(mm_kwargs, modality)
+        tokens_per_tile = self._encoder_tokens_per_tile
+
+        if modality == "video":
+            return [
+                EncoderItemSpec(
+                    input_size=int(item.shape[0]),
+                    output_tokens=self._get_video_output_tokens(int(item.shape[0])),
+                    path_output_tokens={
+                        "default": int(item.shape[0]) * tokens_per_tile
+                    },
+                )
+                for item in pixel_items
+            ]
+
+        image_sizes = mm_kwargs.get("image_sizes")
+        tile_counts = self._get_image_tile_counts(pixel_items, image_sizes)
+        if image_sizes is None:
+            default_size = self.config.vision_config.image_size
+            default_image_size = torch.tensor([default_size, default_size])
+            multi_tile_tokens = self._get_image_output_tokens(default_image_size)
+            output_tokens = [
+                tokens_per_tile + 1 if tile_count == 1 else multi_tile_tokens
+                for tile_count in tile_counts
+            ]
+        else:
+            output_tokens = [
+                self._get_image_output_tokens(image_size) for image_size in image_sizes
+            ]
+
+        return [
+            EncoderItemSpec(
+                input_size=tile_count,
+                output_tokens=num_output_tokens,
+                path_output_tokens={"default": tile_count * tokens_per_tile},
+            )
+            for tile_count, num_output_tokens in zip(tile_counts, output_tokens)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        modality = self.get_input_modality(mm_kwargs)
+        pixel_items = self._get_pixel_items(mm_kwargs, modality)
+
+        if modality == "video":
+            selected_videos = [pixel_items[i] for i in indices]
+            return {"pixel_values_videos": selected_videos}
+
+        image_sizes = mm_kwargs.get("image_sizes")
+        tile_counts = self._get_image_tile_counts(pixel_items, image_sizes)
+        selected_pixels = [pixel_items[i][: tile_counts[i]] for i in indices]
+        selected_sizes = None if image_sizes is None else image_sizes[indices]
+        return {"pixel_values": selected_pixels, "image_sizes": selected_sizes}
+
+    def get_max_frames_per_video(self) -> int:
+        return _MAX_FRAMES_PER_VIDEO
+
+    def _flatten_encoder_pixels(self, mm_kwargs: dict[str, Any]) -> torch.Tensor:
+        modality = self.get_input_modality(mm_kwargs)
+        pixel_items = self._get_pixel_items(mm_kwargs, modality)
+        if pixel_items:
+            return torch.cat(pixel_items, dim=0)
+
+        image_size = self.config.vision_config.image_size
+        return torch.empty(
+            (0, 3, image_size, image_size),
+            device=self.image_newline.device,
+            dtype=self.image_newline.dtype,
+        )
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Any, ...] | None = None,
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphCaptureInputs
+
+        del max_batch_size, max_frames_per_batch, axis_keys
+        assert path == "default"
+        num_tiles = max(token_budget // self._encoder_tokens_per_tile, 1)
+        vision_config = self.config.vision_config
+        pixel_values = torch.zeros(
+            (
+                num_tiles,
+                getattr(vision_config, "num_channels", 3),
+                vision_config.image_size,
+                vision_config.image_size,
+            ),
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixel_values})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphReplayBuffers
+
+        del max_batch_size, max_frames_per_batch
+        assert path == "default"
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": self._flatten_encoder_pixels(mm_kwargs)}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        assert path == "default"
+        image_features = self._image_pixels_to_features(
+            cast(CLIPVisionModel | SiglipVisionModel, self.vision_tower),
+            values["pixel_values"],
+        )
+        projected = self.multi_modal_projector(image_features)
+        return projected.flatten(0, 1)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        assert path == "default"
+        return self.encoder_cudagraph_forward(
+            {"pixel_values": self._flatten_encoder_pixels(mm_kwargs)}
+        )
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        assert batch_mm_kwargs is not None
+        modality = self.get_input_modality(batch_mm_kwargs)
+        pixel_items = self._get_pixel_items(batch_mm_kwargs, modality)
+        item_sizes = [int(item.shape[0]) for item in pixel_items]
+        tokens_per_tile = self._encoder_tokens_per_tile
+        total_tiles = sum(item_sizes)
+
+        output = outputs["default"]
+        hidden_size = output.shape[-1]
+        tile_features = output[: total_tiles * tokens_per_tile].reshape(
+            total_tiles, tokens_per_tile, hidden_size
+        )
+
+        if modality == "video":
+            pooled_features = self.apply_pooling(tile_features)
+            cursor = 0
+            for orig_idx, num_frames in zip(indices, item_sizes):
+                video_features = pooled_features[cursor : cursor + num_frames].reshape(
+                    -1, hidden_size
+                )
+                cursor += num_frames
+                merged = torch.cat((video_features, self.image_newline[None]), dim=0)
+                if merged.shape[0] != per_item_out_tokens[orig_idx]:
+                    raise ValueError("Unexpected LLaVA-OneVision video output length")
+                dest[orig_idx] = merged.clone() if clone else merged
+            return
+
+        image_sizes = batch_mm_kwargs.get("image_sizes")
+        if image_sizes is None:
+            image_size = self.config.vision_config.image_size
+            image_sizes = torch.tensor(
+                [[image_size, image_size]] * len(pixel_items), dtype=torch.long
+            )
+
+        cursor = 0
+        for orig_idx, num_tiles, image_size in zip(indices, item_sizes, image_sizes):
+            patch_features = tile_features[cursor : cursor + num_tiles]
+            cursor += num_tiles
+            merged = self._merge_image_patch_embeddings(
+                image_size,
+                patch_features,
+                image_newline=self.image_newline,
+                strategy="spatial_unpad",
+            )
+            if merged.shape[0] != per_item_out_tokens[orig_idx]:
+                raise ValueError("Unexpected LLaVA-OneVision image output length")
+            dest[orig_idx] = merged.clone() if clone else merged
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -492,6 +911,7 @@ class LlavaOnevisionForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         multimodal_config = vllm_config.model_config.multimodal_config
 
         self.config = config
+        self.vllm_config = vllm_config
         self.multimodal_config = multimodal_config
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
@@ -616,7 +1036,6 @@ class LlavaOnevisionForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         patch_embeddings: torch.Tensor,
         *,
         image_newline=None,
-        vision_aspect_ratio="anyres_max_9",
         strategy: str,
     ) -> torch.Tensor:
         if strategy == "flat":
@@ -663,20 +1082,22 @@ class LlavaOnevisionForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     other_patch_embeds = unpad_image(
                         other_patch_embeds, (orig_height, orig_width)
                     )
-                    max_num_patches = int(
-                        vision_aspect_ratio.removeprefix("anyres_max_")
-                    )
-                    channels, curr_height, curr_width = other_patch_embeds.shape
-                    ratio = math.sqrt(
-                        curr_height * curr_width / (max_num_patches * height**2)
-                    )
-                    if ratio > 1.1:
-                        other_patch_embeds = other_patch_embeds[None]
-                        other_patch_embeds = nn.functional.interpolate(
-                            other_patch_embeds,
-                            [int(curr_height // ratio), int(curr_width // ratio)],
-                            mode="bilinear",
-                        )[0]
+                    vision_aspect_ratio = self.config.vision_aspect_ratio
+                    if vision_aspect_ratio.startswith("anyres_max_"):
+                        max_num_patches = int(
+                            vision_aspect_ratio.removeprefix("anyres_max_")
+                        )
+                        channels, curr_height, curr_width = other_patch_embeds.shape
+                        ratio = math.sqrt(
+                            curr_height * curr_width / (max_num_patches * height**2)
+                        )
+                        if ratio > 1.1:
+                            other_patch_embeds = other_patch_embeds[None]
+                            other_patch_embeds = nn.functional.interpolate(
+                                other_patch_embeds,
+                                [int(curr_height // ratio), int(curr_width // ratio)],
+                                mode="bilinear",
+                            )[0]
                     if image_newline is not None:
                         other_patch_embeds = torch.cat(
                             (

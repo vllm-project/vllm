@@ -17,6 +17,7 @@ from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec 
     replayssm_materialize,
     selective_state_update_replayssm_spec,
 )
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.replayssm_utils import _cuda_i64_ptrs, _cuda_i64_slot_strides
@@ -43,11 +44,12 @@ def _step_ref(S, x, dt, A, B, C, D):
     ],
 )
 @pytest.mark.parametrize("num_spec,max_window", [(1, 4), (5, 16), (3, 4)])
+@pytest.mark.parametrize("strided_trackers", [False, True])
 def test_replayssm_spec_decode_matches_recurrence(
-    state_dtype, act_dtype, num_spec, max_window
+    state_dtype, act_dtype, num_spec, max_window, strided_trackers
 ):
     set_random_seed(0)
-    device = "cuda"
+    device = current_platform.device_type
     T = 1 + num_spec
     ring_len = max_window + T
     batch, num_slots, num_steps = 4, 8, 24
@@ -72,6 +74,13 @@ def test_replayssm_spec_decode_matches_recurrence(
     ring_start = torch.randint(0, ring_len, (num_slots,), device=device)
     ring_start = ring_start.to(torch.int32)
     num_committed = torch.zeros(num_slots, device=device, dtype=torch.int32)
+    if strided_trackers:
+        # Like the in-page ring trackers: both live in one buffer with a
+        # non-unit slot stride.
+        trackers = torch.zeros(num_slots, 6, device=device, dtype=torch.int32)
+        trackers[:, 0] = ring_start
+        ring_start, num_committed = trackers[:, 0], trackers[:, 1]
+        assert ring_start.stride(0) == num_committed.stride(0) == 6
     true_state = {s: state[s].float() for s in slots[:batch].tolist()}
     pad_x = torch.randn(NHEADS, HEADDIM, device=device).to(act_dtype)
 

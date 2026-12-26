@@ -160,11 +160,15 @@ class Inkling2MoEWithLoRA(BaseLayerWithLoRA):
         self.punica_wrapper = punica_wrapper
 
     def forward(
-        self, x: torch.Tensor, reduce: bool = True, push: SeqParallel | None = None
+        self,
+        x: torch.Tensor,
+        reduce: bool = True,
+        push: SeqParallel | None = None,
+        pass_idx: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
-        return self.base_layer(x, reduce, push, lora=self)
+        return self.base_layer(x, reduce, push, lora=self, pass_idx=pass_idx)
 
-    def add_w13(
+    def add_w13(  # unref: ignore[unused-method]
         self,
         gate_up: torch.Tensor,
         x: torch.Tensor,
@@ -180,7 +184,7 @@ class Inkling2MoEWithLoRA(BaseLayerWithLoRA):
         self._row_masks = (row_lora[None, :] == slots[:, None]).to(x.dtype)
         self._add(gate_up, x, 0, perm, offsets, topk, gather=True)
 
-    def add_w2(
+    def add_w2(  # unref: ignore[unused-method]
         self,
         down: torch.Tensor,
         activated: torch.Tensor,

@@ -24,6 +24,7 @@ from vllm.model_executor.layers.mamba.gdn.kimi_gdn_linear_attn import (
     _make_fused_conv1d_weight_loader,
 )
 from vllm.model_executor.layers.mamba.kda_checkpoint import (
+    FLASHINFER_KDA_PREFILL_KERNEL,
     FlashKDAPrefillCheckpointExporter,
     TritonKDACheckpointSpec,
     get_triton_kda_checkpoint_buffer,
@@ -48,6 +49,11 @@ from vllm.model_executor.utils import (
     maybe_disable_graph_partition,
     refill_derived,
     set_weight_attrs,
+)
+from vllm.models.glm5next.nvidia.ops.kda_prefill_conv import (
+    causal_conv1d_planar,
+    planar_conv_pays_off,
+    planar_conv_warmup_plan,
 )
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
@@ -192,6 +198,61 @@ def _resolve_kda_prefill_backend(
             "and a bounded KDA gate."
         )
     return "flashkda" if supported and backend != "triton" else "triton"
+
+
+def _resolve_kda_prefill_conv(
+    conv: str,
+    conv_size: int,
+    dtype: torch.dtype,
+    conv_state_dtype: torch.dtype,
+    weight_dtype: torch.dtype = torch.float32,
+) -> str:
+    """The kernel of the q|k|v short conv in chunked prefill: "causal_conv1d"
+    (`causal_conv1d_fn`) or "planar" (`causal_conv1d_planar`: dense
+    q/k/v planes, width 4, CUDA only, bf16 activations with conv states in
+    bf16 or, under fp32 conv weights (`weight_dtype`, the layer's), in fp32:
+    the two pairings whose conv states match `causal_conv1d_fn` exactly and
+    whose outputs are within one bf16 ulp of it, see there;
+    the stock kernel casts its input to the conv-state dtype before
+    multiplying and the planar kernel does not, so other pairings can round
+    differently). "auto" (the
+    default) takes the planar kernel on SM10x devices, where its dispatch
+    guard was calibrated, when that pairing holds, and `causal_conv1d_fn`
+    otherwise; "planar" forces it on any CUDA device and raises if it cannot
+    run. `conv` comes from `additional_config.kda_prefill_conv`."""
+    if conv not in ("auto", "causal_conv1d", "planar"):
+        raise ValueError(
+            f"Unsupported KDA prefill conv {conv!r}: "
+            "'auto', 'causal_conv1d' or 'planar'"
+        )
+    if conv == "causal_conv1d":
+        return conv
+    # The wrapper's rule (see `causal_conv1d_planar`): states in the
+    # activation dtype, or fp32 states under fp32 weights.
+    pairing_ok = dtype == torch.bfloat16 and (
+        conv_state_dtype == dtype
+        or (conv_state_dtype == torch.float32 and weight_dtype == torch.float32)
+    )
+    if conv == "auto":
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(100)
+            and conv_size == 4
+            and pairing_ok
+        ):
+            return "planar"
+        return "causal_conv1d"
+    if not current_platform.is_cuda():
+        raise ValueError("kda_prefill_conv=planar is only available on CUDA")
+    if conv_size != 4:
+        raise ValueError(f"kda_prefill_conv=planar needs width 4, got {conv_size}")
+    if not pairing_ok:
+        raise ValueError(
+            "kda_prefill_conv=planar needs bfloat16 activations and conv states in "
+            "bfloat16, or float32 conv states under float32 conv weights; got "
+            f"{dtype} activations, {conv_state_dtype} states, {weight_dtype} weights"
+        )
+    return conv
 
 
 def _fused_qkv_conv1d(
@@ -351,8 +412,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     head_dim: int
     num_heads: int
     conv_size: int
+    kda_prefill_conv: str
 
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
+    def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
 
     def get_state_dtype(
@@ -532,10 +594,42 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._fi_conv_weight: torch.Tensor | None = None
         self._fi_norm_weight: torch.Tensor | None = None
 
+        self.kda_prefill_conv = _resolve_kda_prefill_conv(
+            additional_config.get("kda_prefill_conv", "auto")
+            if isinstance(additional_config, dict)
+            else "auto",
+            self.conv_size,
+            vllm_config.model_config.dtype,
+            self.get_state_dtype()[0],
+            self.conv1d.weight.dtype,
+        )
+        if self.kda_prefill_conv == "planar":
+            # Startup JIT warmup of the stencil kernel this shard's rows select,
+            # the fixup and the state update (docs/contributing/jit_kernel_warmup.md).
+            plan = planar_conv_warmup_plan(
+                dtype=vllm_config.model_config.dtype,
+                weight_dtype=self.conv1d.weight.dtype,
+                bias_dtype=None if self.conv1d.bias is None else self.conv1d.bias.dtype,
+                dim=3 * self.local_projection_size,
+                num_planes=3,
+                row_strides=(
+                    # q|k|v is the leading slice of the fused projection's row;
+                    # spec-decode steps gather the non-spec rows densely.
+                    self.in_proj_qkvbfg_a.output_size_per_partition,
+                    3 * self.local_projection_size,
+                ),
+                conv_state_dim_first=self._conv_state_dim_first,
+                conv_state_dtype=self.get_state_dtype()[0],
+                # width - 1 history positions plus the speculative tokens.
+                state_len=self.conv_size - 1 + self.num_spec,
+            )
+            for dispatcher, kwargs in plan:
+                dispatcher.register_warmup(**kwargs)
         self._flashkda_buffer_specs: (
             tuple[tuple[tuple[int, ...], torch.dtype], ...] | None
         ) = None
         self._triton_checkpoint_spec: TritonKDACheckpointSpec | None = None
+        self._flashinfer_checkpoint_spec: TritonKDACheckpointSpec | None = None
         self._checkpoint_exporter: FlashKDAPrefillCheckpointExporter | None = None
         if kda_prefill_checkpoint_alignment(self.kda_prefill_backend) is not None:
             self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(
@@ -547,6 +641,23 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.local_num_heads,
                 self.head_dim,
                 self.get_state_dtype()[1],
+            )
+        elif self.kda_prefill_backend == "flashinfer":
+            assert self.kda_lower_bound is not None
+            state_dtype = self.get_state_dtype()[1]
+            enable_prefix_caching = vllm_config.cache_config.enable_prefix_caching
+            if enable_prefix_caching:
+                self._flashinfer_checkpoint_spec = reserve_triton_kda_checkpoint_buffer(
+                    vllm_config,
+                    self.local_num_heads,
+                    self.head_dim,
+                    state_dtype,
+                )
+            FLASHINFER_KDA_PREFILL_KERNEL.register_warmup(
+                lower_bound=self.kda_lower_bound,
+                state_dtype=state_dtype,
+                has_state_indices=True,
+                enable_prefix_caching=enable_prefix_caching,
             )
         if self.kda_prefill_backend == "flashkda":
             import vllm._flashkda_C  # noqa: F401
@@ -621,13 +732,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.A_log.view(-1),
             self.dt_bias.view(-1, self.head_dim),
             self.kda_lower_bound,
-            initial_state.contiguous(),
-            final_state,
-            cu_seqlens.contiguous(),
-            checkpoint_state,
-            checkpoint.checkpoint_offsets.contiguous()
-            if checkpoint is not None
-            else None,
+            cu_seqlens=cu_seqlens.contiguous(),
+            initial_state=initial_state.contiguous(),
+            final_state=final_state,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=(
+                checkpoint.checkpoint_offsets.contiguous()
+                if checkpoint is not None
+                else None
+            ),
         )
         if checkpoint is not None:
             assert self._checkpoint_exporter is not None
@@ -642,6 +755,70 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 cu_seqlens=cu_seqlens,
             )
         return out, final_state
+
+    def _prefill_conv(
+        self,
+        qkv: torch.Tensor,
+        conv_weights: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        conv_state: torch.Tensor,
+        cache_indices: torch.Tensor,
+        attn_metadata: GDNAttentionMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The q|k|v short conv (+ SiLU) of a chunked-prefill step, with the
+        conv-state update, as (q, k, v).
+
+        Both kernels compute the same values and update `conv_state` in
+        place for every sequence with a real slot: `cache_indices` holds the
+        slot per sequence (the step's non-spec state indices; a caller that
+        has already advanced some rows' conv state passes those rows as null
+        slots, for which neither kernel reads or writes state), the sequence
+        bounds and the history flags come from the metadata. `causal_conv1d_fn`
+        works channel-major and, transposed back, yields the merged `[T, 3P]`
+        tensor, so q, k and v are column slices of it;
+        `causal_conv1d_planar` (`kda_prefill_conv` planar, the default on
+        SM10x) returns
+        `[3, T, P]`, so each is dense and a consumer that needs contiguous
+        inputs (the Triton chunk path) copies nothing.
+
+        The planar kernel runs only where it pays off (`planar_conv_pays_off`:
+        enough prefill tokens for the decode rows that share the step); the
+        stock kernel is the fallback. In steps with speculative rows the
+        metadata builder folds plain decode rows into the prefill counts, so
+        they weigh as one prefill token each here instead of six; such steps
+        carry few of them.
+        """
+        assert attn_metadata.non_spec_query_start_loc is not None
+        assert attn_metadata.has_initial_state is not None
+        if self.kda_prefill_conv == "planar" and planar_conv_pays_off(
+            attn_metadata.num_prefill_tokens,
+            attn_metadata.num_decodes,
+            self.local_num_heads,
+        ):
+            planes = causal_conv1d_planar(
+                qkv,
+                conv_weights,
+                conv_bias,
+                conv_state,
+                query_start_loc=attn_metadata.non_spec_query_start_loc,
+                cache_indices=cache_indices,
+                has_initial_state=attn_metadata.has_initial_state,
+                activation="silu",
+            )
+            return planes[0], planes[1], planes[2]
+        qkv = causal_conv1d_fn(
+            qkv.transpose(0, 1),
+            conv_weights,
+            conv_bias,
+            activation="silu",
+            conv_states=conv_state,
+            has_initial_state=attn_metadata.has_initial_state,
+            cache_indices=cache_indices,
+            query_start_loc=attn_metadata.non_spec_query_start_loc,
+            metadata=attn_metadata,
+        ).transpose(0, 1)
+        q, k, v = qkv.split(self.local_projection_size, dim=-1)
+        return q, k, v
 
     def forward(
         self,
@@ -830,6 +1007,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         cu_seqlens: torch.Tensor,
         metadata: GDNAttentionMetadata,
         out: torch.Tensor | None,
+        checkpoint: MambaPrefillCheckpointMetadata | None = None,
+        raw_qkv: torch.Tensor | None = None,
+        conv_state: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """FlashInfer's CuTe DSL chunked prefill from the raw gate and beta
         logits, reading and writing the recurrent states in place at
@@ -846,6 +1026,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # [N, 1 + num_spec] block table, which FlashInfer rejects.
         state_indices = state_indices.contiguous()
         if q.size(1) == 1:
+            assert checkpoint is None
             # FlashInfer's prefill needs two tokens; one is a decode step.
             fused_recurrent_kda(
                 q=q,
@@ -866,6 +1047,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             return out
         assert self.kda_lower_bound is not None
+        plan = metadata.flashinfer_checkpoint_plan if checkpoint is not None else None
+        state_checkpoints: torch.Tensor | None = None
+        if checkpoint is not None:
+            assert plan is not None and plan.slots is not None
+            assert self._flashinfer_checkpoint_spec is not None
+            (state_checkpoints,) = current_workspace_manager().get_simultaneous(
+                self._flashinfer_checkpoint_spec
+            )
+            state_checkpoints = state_checkpoints[: plan.num_checkpoints]
         flashinfer_recurrent_kda(
             q=q.contiguous(),
             k=k.contiguous(),
@@ -884,8 +1074,24 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             ssm_state_indices=state_indices,
             output=out,
             beta_is_logit=True,
+            state_checkpoints=state_checkpoints,
+            checkpoint_cu_starts=plan.cu_starts if plan is not None else None,
+            checkpoint_every_n_tokens=plan.every_n_tokens if plan is not None else 0,
+            checkpoint_state_indices=plan.slots if plan is not None else None,
             backend="cute-dsl",
         )
+        if checkpoint is not None:
+            assert self._checkpoint_exporter is not None
+            assert raw_qkv is not None and conv_state is not None and plan is not None
+            self._checkpoint_exporter.export(
+                checkpoint,
+                raw_qkv=raw_qkv,
+                conv_state=conv_state,
+                recurrent_checkpoint=state_checkpoints,
+                recurrent_state=state,
+                cu_seqlens=cu_seqlens,
+                recurrent_rows=plan.rows,
+            )
         return out
 
     @eager_break_during_capture
@@ -1030,18 +1236,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             prefill_has_initial_state = attn_metadata_narrowed.prefill_has_initial_state
         if attn_metadata_narrowed.num_prefills > 0:
             assert qkv_ns is not None
-            qkv_ns = causal_conv1d_fn(
-                qkv_ns.transpose(0, 1),
+            assert conv_cache_indices is not None
+            q_ns, k_ns, v_ns = self._prefill_conv(
+                qkv_ns,
                 conv_weights,
                 conv_bias,
-                activation="silu",
-                conv_states=conv_state,
-                has_initial_state=has_initial_state,
-                cache_indices=conv_cache_indices,
-                query_start_loc=non_spec_query_start_loc,
-                metadata=attn_metadata_narrowed,
-            ).transpose(0, 1)
-            q_ns, k_ns, v_ns = qkv_ns.split(self.local_projection_size, dim=-1)
+                conv_state,
+                conv_cache_indices,
+                attn_metadata_narrowed,
+            )
         elif attn_metadata_narrowed.num_decodes > 0:
             assert non_spec_state_indices_tensor is not None
             decode_conv_indices = non_spec_state_indices_tensor[
@@ -1133,6 +1336,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     cu_seqlens=prefill_query_start_loc,
                     metadata=attn_metadata_narrowed,
                     out=ns_out,
+                    checkpoint=attn_metadata_narrowed.checkpoint,
+                    raw_qkv=raw_qkv_ns,
+                    conv_state=conv_state,
                 )
             else:
                 initial_state = gather_initial_states(

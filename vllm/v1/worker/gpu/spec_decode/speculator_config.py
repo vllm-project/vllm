@@ -14,13 +14,16 @@ they're used in every process. Custom speculators are registered with
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, final, get_args
 
+from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
+
+logger = init_logger(__name__)
 
 # vllm.config imports this module, so it imports vllm.config lazily.
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
-    from vllm.config import ParallelConfig, SpeculativeConfig
+    from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 
 _PKG = "vllm.v1.worker.gpu.spec_decode"
 
@@ -59,12 +62,15 @@ class SpeculatorConfig:
     parallel_drafting: ClassVar[bool] = False
     # The draft model has its own vocabulary, which must match the target's.
     draft_has_own_vocab: ClassVar[bool] = False
+    # Runs the draft steps after the first as one-token decodes, with FULL graphs.
+    one_token_draft_decodes: ClassVar[bool] = False
 
     supports_watermarking: ClassVar[bool] = False
     # Prefill context parallelism.
     supports_pcp: ClassVar[bool] = False
-    # See `SpeculativeConfig.prefill_context_kv_only`.
-    supports_prefill_context_kv_only: ClassVar[bool] = False
+    # Its context KV is projected from the target's hidden states, so it supports
+    # `prefill_context_kv_only` and drafts read only its sliding-window tail.
+    projects_context_kv: ClassVar[bool] = False
 
     # --- SpeculativeConfig setup ---
 
@@ -97,6 +103,17 @@ class SpeculatorConfig:
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
         """Apply method-specific options to the draft model config."""
         return
+
+    @classmethod
+    def supports_draft_eplb(cls, draft_model_config: "ModelConfig") -> bool:
+        """Whether the draft model's experts can be balanced by EPLB."""
+        return False
+
+    @classmethod
+    def verify_draft_eplb(cls, spec: "SpeculativeConfig") -> int | None:
+        """Validate draft EPLB with the target's, for a draft that supports it.
+        Returns the draft's routed expert count if its model config's isn't."""
+        return None
 
     # --- Behavior ---
 
@@ -134,6 +151,14 @@ class SpeculatorConfig:
         unlimited. A smaller limit lowers overall max_model_len."""
         return None
 
+    def max_num_target_forward_tokens(
+        self, max_num_batched_tokens: int, max_num_seqs: int
+    ) -> int:
+        """The most tokens one target model forward runs, which bounds the
+        compile ranges: more than max_num_batched_tokens when the speculator
+        runs rows of its own through the target."""
+        return max_num_batched_tokens
+
     @property
     def num_prefill_lookahead_tokens(self) -> int:
         """See `VllmConfig.num_prefill_lookahead_tokens`."""
@@ -168,13 +193,13 @@ class SpeculatorConfig:
         """Why prefill context parallelism can't be used, or None."""
         if self.supports_pcp:
             return None
-        return (
-            "MRV2 PCP only supports DSpark or single-module MTP speculative decoding."
-        )
+        return f"MRV2 PCP does not support {type(self).__name__}."
 
 
 class DraftModelSpeculatorConfig(SpeculatorConfig):
     """A speculator whose draft model is loaded from the `model` checkpoint."""
+
+    supported_options = frozenset({"draft_temperature_scale"})
 
     # The draft model takes the target's positions, so its
     # max_position_embeddings is raised to the target's max_model_len where its
@@ -201,6 +226,13 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
 
     @classmethod
     def default_model(cls, spec: "SpeculativeConfig") -> str | None:
+        """Overridden by drafts whose checkpoint the target implies (e.g.
+        MTP), which may then also give `num_speculative_tokens`."""
+        if spec.num_speculative_tokens is None:
+            return None
+        method = spec.method
+        if method and (draft := spec.get_subfolder_checkpoint(method, required=False)):
+            return draft
         raise ValueError(
             "num_speculative_tokens was provided but without speculative model."
         )
@@ -232,6 +264,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             max_model_len=spec.max_model_len,  # type: ignore[arg-type]
             spec_target_max_model_len=target.max_model_len,
             quantization=spec.quantization,
+            quantization_config=cls.draft_quantization_config(spec),
             enforce_eager=target.enforce_eager,
             max_logprobs=target.max_logprobs,
             hf_overrides=draft_hf_overrides,
@@ -266,13 +299,28 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
                 spec.target_parallel_config, spec.draft_decode_context_parallel_size
             )
         )
+        prev_draft_max_model_len = spec.draft_model_config.max_model_len
+        draft_max_model_len = prev_draft_max_model_len
+        # Size draft layers (e.g. the sparse indexer's logits and top-k
+        # buffers) for every position max_model_len lets the draft take.
+        if config_cls.shares_target_positions:
+            draft_max_model_len = config_cls(spec).max_model_len or target.max_model_len
         spec.draft_model_config.max_model_len = (
             SpeculativeConfig._maybe_override_draft_max_model_len(
                 spec.max_model_len,
-                spec.draft_model_config.max_model_len,
+                draft_max_model_len,
                 target.max_model_len,
             )
         )
+        if (
+            spec.max_model_len is None
+            and spec.draft_model_config.max_model_len > prev_draft_max_model_len
+        ):
+            logger.info(
+                "Overriding draft model max model len from %d to %d",
+                prev_draft_max_model_len,
+                spec.draft_model_config.max_model_len,
+            )
         # From the final draft config, so EP agrees with its expert count.
         spec.draft_parallel_config = SpeculativeConfig.create_draft_parallel_config(
             spec.target_parallel_config,
@@ -298,6 +346,12 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
     ) -> dict[str, Any] | None:
         """HF config updates for a draft built by the Transformers modeling
         backend, which replace the usual draft config rewrites, or None."""
+        return None
+
+    @classmethod
+    def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
+        """`--quantization-config` for the draft `ModelConfig`. Overridden by
+        drafts that ship inside the target checkpoint."""
         return None
 
     @classmethod
@@ -349,6 +403,12 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
+    "single_forward": _builtin(
+        "single_forward.config", "SingleForwardSpeculatorConfig"
+    ),
+    "double_forward": _builtin(
+        "single_forward.config", "DoubleForwardSpeculatorConfig"
+    ),
 }
 
 # Combined checkpoints need a model-specific transform before the draft's
