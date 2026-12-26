@@ -41,6 +41,7 @@ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash_per_token_head_quant,
 )
 from vllm.v1.attention.ops.triton_unified_attention import (
+    BI_SPLIT_KV_TOKENS,
     MAX_3D_QUERY_LEN,
     unified_attention,
 )
@@ -168,6 +169,14 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 self.max_seqs_64_segments = (
                     2 * current_platform.num_compute_units() - 1
                 ) // (NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv)
+        if envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda():
+            # Fixed segments must cover max_model_len (at most 128); else 2D.
+            self.max_seqs_64_segments = 0
+            bi_segments = cdiv(model_config.max_model_len, BI_SPLIT_KV_TOKENS)
+            if bi_segments <= 128:
+                self.num_par_softmax_segments = bi_segments
+            else:
+                self.seq_threshold_3D = 0
         headdim_padded = next_power_of_2(self.headdim)
         max_query_len_3d = 1
         speculative_config = vllm_config.speculative_config
