@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use futures::{StreamExt as _, TryStreamExt as _};
 use llm_multimodal::{
     FieldLayout, MediaItemInfo, Modality, PreprocessedEncoderInputs, PromptReplacement,
     RgbFrameRef, VideoClip, VideoClipOptions, VideoFetchConfig, VideoSource,
@@ -58,8 +59,17 @@ impl MultimodalModelInfo {
         let compute =
             async |misses: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>| {
                 let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
-                let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(
-                    |(input, key)| async move {
+                // Decode and preprocess each clip in one pipeline stage, so a
+                // clip starts preprocessing as soon as its own decode finishes
+                // instead of waiting for every other clip in the request.
+                // `buffered` keeps the request order and bounds the clips in
+                // flight to the machine's parallelism.
+                let in_flight = inputs.len().clamp(
+                    1,
+                    std::thread::available_parallelism().map_or(1, usize::from),
+                );
+                let computed = futures::stream::iter(inputs.into_iter().zip(hashes))
+                    .map(|(input, mm_hash)| async move {
                         let (raw, cfg) = input
                             .resolve_bytes(Modality::Video, |s| {
                                 self.media_connector.fetch_video_bytes(s)
@@ -67,17 +77,14 @@ impl MultimodalModelInfo {
                             .await?;
                         let clip =
                             self.media_connector.decode_video(raw.bytes, cfg, raw.source).await?;
-                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
-                        Ok::<_, crate::error::Error>(clip)
-                    },
-                ))
-                .await?;
-                let mut computed = Vec::with_capacity(clips.len());
-                for (clip, mm_hash) in clips.into_iter().zip(hashes) {
-                    computed.push(
-                        self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?,
-                    );
-                }
+                        debug_assert!(
+                            mm_hash.strip_prefix("content:").is_none_or(|h| clip.hash == h)
+                        );
+                        self.preprocess_video_item(support, clip, mm_hash, model_dtype).await
+                    })
+                    .buffered(in_flight)
+                    .try_collect::<Vec<_>>()
+                    .await?;
                 Ok(computed.into_iter().unzip())
             };
         self.prepare_media(
