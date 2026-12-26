@@ -70,6 +70,13 @@ pub enum Error {
          a different instance."
     )]
     PrefillBacklogFull,
+    /// The request alone needs more slots than `--max-num-queued-reqs` allows.
+    #[error(
+        "The request needs {n} slots, more than --max-num-queued-reqs ({max}). No server \
+         with this limit can admit it: send fewer sequences or items per request, or raise \
+         --max-num-queued-reqs."
+    )]
+    RequestExceedsQueueLimit { n: u64, max: u64 },
     /// A remote implementation rejected the request as invalid.
     #[error("{message}")]
     RemoteInvalidRequest { message: String },

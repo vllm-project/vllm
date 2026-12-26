@@ -167,7 +167,8 @@ impl Error {
                 LlmError::Unsupported { field } => ErrorKind::invalid_param(field),
                 LlmError::MmEmbedsExceedEncoderCache { .. }
                 | LlmError::InvalidMultimodalInput { .. }
-                | LlmError::RemoteInvalidRequest { .. } => ErrorKind::invalid_request(),
+                | LlmError::RemoteInvalidRequest { .. }
+                | LlmError::RequestExceedsQueueLimit { .. } => ErrorKind::invalid_request(),
                 LlmError::EngineCoreClient(error) => engine_core_error_kind(error),
                 // Like the server's per-request engine errors: the engine
                 // validated the request, or rejected it for now.
