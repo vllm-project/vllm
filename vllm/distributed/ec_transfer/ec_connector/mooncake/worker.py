@@ -47,12 +47,12 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.reservation import (
     ConsumerReservationManager,
     ConsumerReservationState,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
+    build_embedding_namespace,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     MooncakeTransfer,
     ensure_mooncake_available,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    build_embedding_namespace,
 )
 from vllm.logger import init_logger
 from vllm.utils.network_utils import get_ip
@@ -64,9 +64,7 @@ _T = TypeVar("_T")
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-    from ..mooncake_store_embedding.backend import (
-        MooncakeEmbeddingStoreBackend,
-    )
+    from .store.backend import MooncakeEmbeddingStoreBackend
 
 _RESERVATION_REFRESH_SECONDS = _RESERVATION_TTL_SECONDS / 2
 _MAX_CANCELLED_TRANSFER_IDS = 1 << 16
@@ -251,12 +249,8 @@ class ECMooncakeWorker:
 
     def start_services(self) -> None:
         if self._store_config is not None and self._output_store is None:
-            from ..mooncake_store_embedding.backend import (
-                MooncakeEmbeddingStoreBackend,
-            )
-            from ..mooncake_store_embedding.store_client import (
-                create_mooncake_embedding_store_client,
-            )
+            from .store.backend import MooncakeEmbeddingStoreBackend
+            from .store.store_client import create_mooncake_embedding_store_client
 
             namespace, max_items, max_bytes, read_bytes = self._store_config
             self._output_store = MooncakeEmbeddingStoreBackend(

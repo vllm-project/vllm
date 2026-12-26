@@ -87,3 +87,10 @@ def test_xgrammar_vocabulary_stops_on_turn_end(tokenizer):
     )
     assert not matcher.accept_token(ctrl(tokenizer, 3))
     assert matcher.accept_token(tokenizer.encode("{")[0])
+
+
+def test_get_vocab_is_not_copied_per_call(tokenizer):
+    """Parsers call `get_vocab()` on every request."""
+    vocab = tokenizer.get_vocab()
+    assert tokenizer.get_vocab() is vocab
+    assert tokenizer.max_chars_per_token == max(len(piece) for piece in vocab)

@@ -4,8 +4,8 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict, deque
-from collections.abc import Iterable
+from collections import OrderedDict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 
@@ -45,6 +45,7 @@ class SchedulerTransfer:
     state: SchedulerTransferState
     spec: ECMooncakeLoadSpec | None
     deadline: float | None
+    needed_until: float = 0.0
     notified_requests: set[str] = field(default_factory=set, repr=False)
 
 
@@ -72,7 +73,7 @@ class SchedulerTransferTable:
         self._terminal_ids: OrderedDict[str, None] = OrderedDict()
         self._resident_ids: OrderedDict[str, None] = OrderedDict()
         self._resident_bytes = 0
-        self._hash_index: dict[str, deque[str]] = {}
+        self._hash_index: dict[str, dict[SchedulerTransferState, dict[str, None]]] = {}
         self._loads_to_dispatch: OrderedDict[str, None] = OrderedDict()
         self._unavailable_requests: set[str] = set()
         # Records expired straight out of READY/RESIDENT: the consumer worker
@@ -94,38 +95,26 @@ class SchedulerTransferTable:
         self._orphaned = []
         return orphaned
 
+    def _ids_for_hash(
+        self, mm_hash: str, states: Iterable[SchedulerTransferState]
+    ) -> Iterator[str]:
+        ids_by_state = self._hash_index.get(mm_hash, {})
+        return (tid for state in states for tid in ids_by_state.get(state, ()))
+
     def records_for_hash(
         self,
         mm_hash: str,
         states: Iterable[SchedulerTransferState],
     ) -> list[SchedulerTransfer]:
-        wanted = set(states)
-        return [
-            record
-            for transfer_id in self._hash_index.get(mm_hash, ())
-            if (record := self._records.get(transfer_id)) is not None
-            and record.state in wanted
-        ]
+        return [self._records[tid] for tid in self._ids_for_hash(mm_hash, states)]
 
     def first_for_hash(
         self,
         mm_hash: str,
         states: Iterable[SchedulerTransferState],
     ) -> SchedulerTransfer | None:
-        states = tuple(states)
-        if len(states) == 1:
-            wanted_state = states[0]
-            for transfer_id in self._hash_index.get(mm_hash, ()):
-                record = self._records.get(transfer_id)
-                if record is not None and record.state is wanted_state:
-                    return record
-            return None
-        wanted_states = set(states)
-        for transfer_id in self._hash_index.get(mm_hash, ()):
-            record = self._records.get(transfer_id)
-            if record is not None and record.state in wanted_states:
-                return record
-        return None
+        transfer_id = next(self._ids_for_hash(mm_hash, states), None)
+        return self._records[transfer_id] if transfer_id is not None else None
 
     def has_state(self, mm_hash: str, states: Iterable[SchedulerTransferState]) -> bool:
         return self.first_for_hash(mm_hash, states) is not None
@@ -186,6 +175,7 @@ class SchedulerTransferTable:
             return record, False
         record.spec = spec
         record.deadline = deadline
+        record.needed_until = deadline
         self._transition(record, SchedulerTransferState.AVAILABLE)
         return record, True
 
@@ -193,6 +183,13 @@ class SchedulerTransferTable:
         record = self._records.get(transfer_id)
         if record is not None and record.state is SchedulerTransferState.AVAILABLE:
             record.deadline = deadline
+
+    def is_retired_before_push(self, mm_hash: str, transfer_id: str) -> bool:
+        """Whether a load would reuse a retired copy with this push still to come."""
+        own = self._records.get(transfer_id)
+        if own is not None and own.state is not SchedulerTransferState.WAITING_EVENT:
+            return False
+        return self.has_state(mm_hash, (SchedulerTransferState.RESIDENT,))
 
     def begin_load(
         self,
@@ -211,14 +208,13 @@ class SchedulerTransferTable:
             record = self.first_for_hash(
                 mm_hash,
                 (
-                    SchedulerTransferState.AVAILABLE,
                     SchedulerTransferState.RESIDENT,
+                    SchedulerTransferState.AVAILABLE,
                 ),
             )
         if record is None or record.spec is None:
             return None
-        if not record.request_id:
-            record.request_id = request_id
+        record.request_id = request_id or record.request_id
         # A dispatched load that never reports back would otherwise hold this
         # hash in LOADING for good, deferring every later request for it.
         record.deadline = deadline
@@ -376,12 +372,19 @@ class SchedulerTransferTable:
                 deadline=None,
             )
             self._insert(record)
+        record.needed_until = 0.0
         if record.state in {
             SchedulerTransferState.CANCELLED,
             SchedulerTransferState.READY,
             SchedulerTransferState.RESIDENT,
             SchedulerTransferState.FAILED,
         }:
+            return False
+        if (
+            record.state is SchedulerTransferState.LOADING
+            and request_id
+            and record.request_id != request_id
+        ):
             return False
         self._transition(record, SchedulerTransferState.CANCELLED, now=now)
         self._loads_to_dispatch.pop(transfer_id, None)
@@ -436,10 +439,19 @@ class SchedulerTransferTable:
     def _insert(self, record: SchedulerTransfer) -> None:
         self._records[record.transfer_id] = record
         self._active_ids[record.transfer_id] = None
+        self._index(record)
+
+    def _index(self, record: SchedulerTransfer) -> None:
         if record.mm_hash:
-            self._hash_index.setdefault(record.mm_hash, deque()).append(
-                record.transfer_id
-            )
+            ids_by_state = self._hash_index.setdefault(record.mm_hash, {})
+            ids_by_state.setdefault(record.state, {})[record.transfer_id] = None
+
+    def _unindex(self, record: SchedulerTransfer) -> None:
+        if record.mm_hash:
+            ids_by_state = self._hash_index[record.mm_hash]
+            del ids_by_state[record.state][record.transfer_id]
+            if not any(ids_by_state.values()):
+                del self._hash_index[record.mm_hash]
 
     @staticmethod
     def _identity_matches(record: SchedulerTransfer, mm_hash: str) -> bool:
@@ -492,7 +504,9 @@ class SchedulerTransferTable:
             SchedulerTransferState.RESIDENT,
         ):
             self._orphaned.append(record.transfer_id)
+        self._unindex(record)
         record.state = state
+        self._index(record)
         self._records.move_to_end(record.transfer_id)
 
     def _evict_residents(self, now: float) -> None:
@@ -509,9 +523,5 @@ class SchedulerTransferTable:
             if record is not None and record.spec is not None:
                 self._resident_bytes -= record.spec.nbytes
         self._loads_to_dispatch.pop(transfer_id, None)
-        if record is None or not record.mm_hash:
-            return
-        transfer_ids = self._hash_index[record.mm_hash]
-        transfer_ids.remove(transfer_id)
-        if not transfer_ids:
-            self._hash_index.pop(record.mm_hash)
+        if record is not None:
+            self._unindex(record)
