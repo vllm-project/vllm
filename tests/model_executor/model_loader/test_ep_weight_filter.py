@@ -12,6 +12,7 @@ import torch
 from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
+    local_expert_ids_from_expert_maps,
     parse_expert_id,
     should_skip_weight,
 )
@@ -267,6 +268,67 @@ class TestComputeEplbLocalExpertIds:
             assert strategy == "linear"
 
 
+class TestLocalExpertIdsFromExpertMaps:
+    def test_follows_the_layers_placement_not_the_request(self):
+        # round_robin without expert groups falls back to linear in the layer;
+        # the filter must keep the experts the layer actually holds.
+        from vllm.model_executor.layers.fused_moe.config import (
+            FusedMoEParallelConfig,
+        )
+        from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+            determine_expert_map,
+            determine_expert_placement_strategy,
+        )
+
+        moe_parallel_config = FusedMoEParallelConfig(
+            tp_size=1,
+            pcp_size=1,
+            dp_size=4,
+            ep_size=4,
+            tp_rank=0,
+            pcp_rank=0,
+            dp_rank=1,
+            ep_rank=1,
+            sp_size=1,
+            use_ep=True,
+            all2all_backend="allgather_reducescatter",
+            enable_eplb=False,
+        )
+        strategy = determine_expert_placement_strategy(
+            "round_robin",
+            moe_parallel_config,
+            num_expert_group=None,
+            num_redundant_experts=0,
+            enable_eplb=False,
+        )
+        assert strategy == "linear"
+        # Two layers; the second also maps a fused shared expert past the end.
+        maps = [
+            determine_expert_map(4, 1, 16, strategy)[1],
+            determine_expert_map(
+                4, 1, 16, strategy, num_fused_shared_experts=1, return_expert_mask=True
+            )[1],
+        ]
+        ids = local_expert_ids_from_expert_maps(maps, 16)
+        assert ids == compute_local_expert_ids(16, 4, 1, "linear") == {4, 5, 6, 7}
+        assert ids != compute_local_expert_ids(16, 4, 1, "round_robin")
+
+    def test_ep_disabled(self):
+        assert local_expert_ids_from_expert_maps([None, None], 16) is None
+
+    def test_layers_that_disagree_disable_the_filter(self):
+        from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+            determine_expert_map,
+        )
+
+        maps = [
+            determine_expert_map(4, 1, 16, "linear")[1],
+            determine_expert_map(4, 1, 16, "round_robin")[1],
+        ]
+        with pytest.raises(ValueError):
+            local_expert_ids_from_expert_maps(maps, 16)
+
+
 # ---------------------------------------------------------------------------
 # Unit tests for should_skip_weight
 # ---------------------------------------------------------------------------
@@ -305,10 +367,11 @@ class TestShouldSkipWeight:
             "model.layers.0.mlp.experts.200.gate_proj.weight_packed", self.local_ids
         )
 
-    def test_remote_expert_scale_not_skipped(self):
-        assert not should_skip_weight(
-            "model.layers.0.mlp.experts.200.gate_proj.weight_scale", self.local_ids
-        )
+    def test_remote_block_scales_skipped(self):
+        for s in ("weight_scale", "weight_scale_inv", "scale"):
+            assert should_skip_weight(f"mlp.experts.200.w1.{s}", self.local_ids)
+        for s in ("input_scale", "weight_scale_2"):
+            assert not should_skip_weight(f"mlp.experts.200.w1.{s}", self.local_ids)
 
     def test_boundary_expert(self):
         # Expert 47 is local (last one), 48 is not
