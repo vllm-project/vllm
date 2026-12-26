@@ -1550,6 +1550,70 @@ class TestDetectMergeInlineSystem:
         template = "{{ undefined_var | tojson }}"
         assert AnthropicServingMessages._detect_merge_inline_system(template) is True
 
+    def test_generation_tag_inline_system_no_merge(self):
+        """Templates executing {% generation %} that preserve inline system."""
+        template = (
+            "{% for m in messages %}"
+            "{% if m['role'] == 'assistant' %}"
+            "{% generation %}{{ m['content'] }}{% endgeneration %}"
+            "{% else %}{{ m['role'] }}:{{ m['content'] }}{% endif %}"
+            "{% endfor %}"
+        )
+        assert AnthropicServingMessages._detect_merge_inline_system(template) is False
+
+    def test_generation_tag_silent_drop_inline_system_merges(self):
+        """Silently dropping non-leading system must still fall back to merge."""
+        template = (
+            "{% for m in messages %}"
+            "{% if m['role'] == 'system' %}"
+            "{% if loop.first %}{{ m['content'] }}{% endif %}"
+            "{% elif m['role'] == 'assistant' %}"
+            "{% generation %}{{ m['content'] }}{% endgeneration %}"
+            "{% else %}{{ m['content'] }}{% endif %}"
+            "{% endfor %}"
+        )
+        assert AnthropicServingMessages._detect_merge_inline_system(template) is True
+
+    def test_generation_tag_hoisted_inline_system_merges(self):
+        """Hoisting inline system messages ahead of prior turns must merge."""
+        template = (
+            "{% for m in messages if m['role'] == 'system' %}{{ m['content'] }}"
+            "{% endfor %}"
+            "{% for m in messages if m['role'] != 'system' %}"
+            "{% if m['role'] == 'assistant' %}"
+            "{% generation %}{{ m['content'] }}{% endgeneration %}"
+            "{% else %}{{ m['content'] }}{% endif %}"
+            "{% endfor %}"
+        )
+        assert AnthropicServingMessages._detect_merge_inline_system(template) is True
+
+    def test_generation_tag_non_leading_system_guard_merges(self):
+        """Templates using {% generation %} with loop.first guard must merge."""
+        template = (
+            "{% for m in messages %}"
+            "{% if m['role'] == 'system' and not loop.first %}"
+            "{{ raise_exception('system must be first') }}"
+            "{% elif m['role'] == 'assistant' %}"
+            "{% generation %}{{ m['content'] }}{% endgeneration %}"
+            "{% else %}{{ m['role'] }}:{{ m['content'] }}{% endif %}"
+            "{% endfor %}"
+        )
+        assert AnthropicServingMessages._detect_merge_inline_system(template) is True
+
+    @pytest.mark.parametrize("case_filter", ["lower", "upper"])
+    def test_case_transform_inline_system_no_merge(self, case_filter):
+        """Case-normalizing templates preserving message order must not merge."""
+        template = (
+            "{% for m in messages %}"
+            "{% if m['role'] == 'assistant' %}"
+            f"{{% generation %}}{{{{ m['content'] | {case_filter} }}}}"
+            "{% endgeneration %}"
+            f"{{% else %}}{{{{ m['role'] }}}}:{{{{ m['content'] | {case_filter} }}}}"
+            "{% endif %}"
+            "{% endfor %}"
+        )
+        assert AnthropicServingMessages._detect_merge_inline_system(template) is False
+
     @pytest.mark.parametrize(
         ("resolved", "expected"),
         [(PERMISSIVE_TEMPLATE, False), (Q35_TEMPLATE, True)],
