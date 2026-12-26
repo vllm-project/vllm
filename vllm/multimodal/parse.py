@@ -609,10 +609,11 @@ def _is_image_tensor(data: Any) -> bool:
     )
 
 
-def _normalize_image_item(item: Any) -> Any:
+def _normalize_image_item(item: Any, normalize_orientation: bool = True) -> Any:
     """Match MediaIO's RGB default for images that never went through it."""
     if isinstance(item, PILImage.Image):
-        return convert_image_mode(normalize_image(item), "RGB")
+        image = normalize_image(item) if normalize_orientation else item
+        return convert_image_mode(image, "RGB")
     if isinstance(item, torch.Tensor):
         return _normalize_torch_image(item)
     if isinstance(item, np.ndarray):
@@ -640,6 +641,10 @@ class MultiModalDataParser:
         allow_missing_mm_embeddings (bool): Whether pre-computed embedding
             tensors may be absent from the request on a disaggregated consumer.
             Derived by `BaseProcessingInfo.allow_missing_mm_embeddings`.
+        normalize_image_orientation (bool): Whether to apply EXIF orientation
+            normalization to directly passed PIL images. Disabled for the
+            Mistral tokenizer path, whose chat template decodes images from
+            their source bytes without EXIF normalization.
 
     """
 
@@ -692,10 +697,12 @@ class MultiModalDataParser:
         video_needs_metadata: bool = False,
         expected_hidden_size: int | None = None,
         allow_missing_mm_embeddings: bool = False,
+        normalize_image_orientation: bool = True,
     ) -> None:
         super().__init__()
 
         self.allow_missing_mm_embeddings = allow_missing_mm_embeddings
+        self.normalize_image_orientation = normalize_image_orientation
 
         self.audio_resampler = AudioResampler(
             target_sr=target_sr,
@@ -867,7 +874,10 @@ class MultiModalDataParser:
         else:
             data_items = data
 
-        data_items = [_normalize_image_item(item) for item in data_items]
+        data_items = [
+            _normalize_image_item(item, self.normalize_image_orientation)
+            for item in data_items
+        ]
 
         data_items = [
             np.ascontiguousarray(item)
