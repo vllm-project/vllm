@@ -3429,3 +3429,83 @@ async def test_non_streaming_finish_reason_matches_tool_calls(
     assert bool(choice.message.tool_calls) == (text != "Hello, how are you?"), (
         "finish_reason must reflect whether tool calls were emitted"
     )
+
+
+def _make_reasoning_parser_stub(
+    *, is_reasoning_end: bool, reasoning_end_str: str | None
+) -> MagicMock:
+    parser = MagicMock()
+    parser.reasoning_parser.reasoning_end_str = reasoning_end_str
+    parser.is_reasoning_end.return_value = is_reasoning_end
+    return parser
+
+
+def _make_stop_string_request(**overrides: Any) -> ChatCompletionRequest:
+    body: dict[str, Any] = dict(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        stop=["END"],
+        skip_special_tokens=False,
+        spaces_between_special_tokens=False,
+    )
+    body.update(overrides)
+    return ChatCompletionRequest.model_validate(body)
+
+
+def _reasoning_kwargs(parser: MagicMock, request: ChatCompletionRequest) -> dict:
+    serving_chat = _build_serving_chat(_build_mock_engine())
+    return serving_chat._engine_reasoning_kwargs(request, parser, {}, None)
+
+
+def test_engine_reasoning_kwargs_send_reasoning_end_marker():
+    """Early-think + verbatim marker + stop strings: send the marker."""
+    marker = "<|close|>think<|sep|>"
+    parser = _make_reasoning_parser_stub(
+        is_reasoning_end=False, reasoning_end_str=marker
+    )
+    kwargs = _reasoning_kwargs(parser, _make_stop_string_request())
+    assert kwargs["reasoning_end_str"] == marker
+    assert kwargs["reasoning_ended"] is False
+
+
+def test_engine_reasoning_kwargs_omit_marker_when_reasoning_ended():
+    """Generation starts in the answer: stop strings match from the start."""
+    parser = _make_reasoning_parser_stub(
+        is_reasoning_end=True, reasoning_end_str="<|close|>think<|sep|>"
+    )
+    kwargs = _reasoning_kwargs(parser, _make_stop_string_request())
+    assert "reasoning_end_str" not in kwargs
+    assert kwargs["reasoning_ended"] is True
+
+
+def test_engine_reasoning_kwargs_omit_marker_without_stop_strings():
+    """No stop strings: the detokenizer never matches anything."""
+    parser = _make_reasoning_parser_stub(
+        is_reasoning_end=False, reasoning_end_str="<|close|>think<|sep|>"
+    )
+    kwargs = _reasoning_kwargs(parser, _make_stop_string_request(stop=None))
+    assert "reasoning_end_str" not in kwargs
+
+
+def test_engine_reasoning_kwargs_omit_marker_when_not_verbatim():
+    """The marker only applies when it is written verbatim in the output."""
+    marker = "<|close|>think<|sep|>"
+    parser = _make_reasoning_parser_stub(
+        is_reasoning_end=False, reasoning_end_str=marker
+    )
+    # Special tokens skipped or spaced apart: the marker never appears as
+    # written, so the detokenizer cannot look for it.
+    for overrides in (
+        {"skip_special_tokens": True},
+        {"spaces_between_special_tokens": True},
+        {"skip_special_tokens": None},
+    ):
+        kwargs = _reasoning_kwargs(parser, _make_stop_string_request(**overrides))
+        assert "reasoning_end_str" not in kwargs
+
+
+def test_engine_reasoning_kwargs_omit_marker_without_marker_support():
+    """A reasoning parser without a verbatim marker keeps current behavior."""
+    parser = _make_reasoning_parser_stub(is_reasoning_end=False, reasoning_end_str=None)
+    kwargs = _reasoning_kwargs(parser, _make_stop_string_request())
+    assert "reasoning_end_str" not in kwargs

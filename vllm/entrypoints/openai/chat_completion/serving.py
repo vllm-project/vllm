@@ -200,12 +200,30 @@ class OpenAIServingChat(GenerateBaseServing):
                     self.online_renderer.parser_kwargs(chat_params)
                 ),
             }
-        return {
-            "reasoning_ended": request.resolve_reasoning_ended(
-                parser, prompt_token_ids or []
-            ),
+        reasoning_ended: bool | None = request.resolve_reasoning_ended(
+            parser, prompt_token_ids or []
+        )
+        kwargs: dict[str, Any] = {
+            "reasoning_ended": reasoning_ended,
             "reasoning_parser_kwargs": reasoning_parser_kwargs,
         }
+
+        reasoning_parser = parser.reasoning_parser if parser is not None else None
+        reasoning_end_str = (
+            getattr(reasoning_parser, "reasoning_end_str", None)
+            if reasoning_parser is not None
+            else None
+        )
+        if (
+            request.stop
+            and reasoning_ended is False
+            # Only when the marker is written verbatim in the output text.
+            and reasoning_end_str
+            and request.skip_special_tokens is False
+            and request.spaces_between_special_tokens is False
+        ):
+            kwargs["reasoning_end_str"] = reasoning_end_str
+        return kwargs
 
     async def render_chat_request(
         self,
