@@ -14,7 +14,7 @@ use super::{
     Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput, token_id,
 };
 use crate::reasoning::last_reasoning_boundary;
-use crate::tool::{JsonStyle, Tool, ToolCallDelta};
+use crate::tool::{JsonStyle, Tool, ToolCallDelta, convert_integer_text};
 use crate::unified::parsing_failed;
 use crate::utils::recursion::ParserRecursionGuard;
 use crate::utils::{incomplete, parse_buffered_event, partial_prefix_len, safe_text_len_mul};
@@ -537,7 +537,7 @@ fn gemma4_array_content(input: &mut &str) -> ModalResult<Vec<Value>> {
     .parse_next(input)
 }
 
-/// Parse a Gemma4 bare scalar.
+/// Parse a Gemma4 bare scalar, preserving integers from `i64::MIN` to `u64::MAX`.
 fn gemma4_bare_value(input: &mut &str) -> ModalResult<Value> {
     take_till(1.., |char: char| matches!(char, ',' | '}' | ']'))
         .map(parse_gemma4_scalar)
@@ -569,8 +569,10 @@ fn parse_gemma4_scalar(value: &str) -> Value {
         {
             return Value::Number(number);
         }
-    } else if let Ok(parsed) = value.parse::<i64>() {
-        return Value::Number(Number::from(parsed));
+    } else if !value.contains('_')
+        && let Some(integer) = convert_integer_text(value)
+    {
+        return integer;
     }
 
     Value::String(value.to_string())
@@ -1040,6 +1042,25 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&first_call(&output).arguments).unwrap(),
             json!({ "count": 42 })
+        );
+    }
+
+    #[test]
+    fn gemma4_preserves_unsigned_integer_arguments() {
+        let output = collect_stream(&[
+            "<|tool_call>call:set{id:9223372036854775808,",
+            "ids:[18446744073709551615],overflow:18446744073709551616,",
+            r#"text:<|"|>9223372036854775808<|"|>}<tool_call|>"#,
+        ]);
+
+        assert_eq!(
+            serde_json::from_str::<Value>(&first_call(&output).arguments).unwrap(),
+            json!({
+                "id": 1_u64 << 63,
+                "ids": [u64::MAX],
+                "overflow": "18446744073709551616",
+                "text": "9223372036854775808",
+            })
         );
     }
 
