@@ -17,15 +17,14 @@ This page specifies the second path: an engine started with `object_key_prefix` 
 
 ## Rows follow the KV
 
-This section describes full collection and open-ended windows. Finite windows
-use a separate KV namespace and request-private objects as described under
+This section describes full collection. Finite windows use a separate KV namespace and request-private objects as described under
 [collection windows](#per-request-collection-windows).
 
 A request that reuses KV computed its later tokens against that KV, so the rows it needs for those positions are those of the computation that produced the KV. The design makes the name of a span identify that computation:
 
 1. The engine core replaces every request's cache salt by `@` followed by the JSON of `[object_key_prefix, cache_salt]` (`aux_object_cache_salt`), requests without a salt included, whichever frontend sent it, and hashes its prompt itself, since prompt block hashes a frontend computed carry the client's salt. A request therefore reuses only KV that requests of its scope computed for the same tokens under the same key prefix, never KV of requests that write no objects or write under another prefix, and every KV connector keyed by block hashes follows with no connector code. No KV hit crosses scopes.
 2. A full span is stored as `<object_key_prefix>/<directory>/<hash of its last hash block, hex>`. Block hashes chain, so the name identifies the whole token prefix within the scope.
-3. Every run writes the full spans it collects, and the store keeps the first copy of a name. Open-ended windows can skip spans before their start. A later request that needs skipped rows recomputes those spans and publishes their shared objects before they can be reused. A request that hits covered KV lists the same shared names.
+3. Every run writes every full span it computes, and the store keeps the first copy of a name. A request that hits KV lists the name under which the computation that produced the KV stored its rows.
 
 The weight version is in neither the salt nor the name: a request that hits KV computed at an earlier version lists that computation's rows, which is what its tokens attended to. The objects carry no version: `weight_versions` in the response gives the version that sampled each token, not the version of the listed rows.
 
@@ -46,11 +45,11 @@ Requests without a salt share one scope across the engine, directory `@none`. Re
 | --- | --- |
 | `cache_salt` | The scope (an existing request field, top-level on every route). Without it the request is in the scope of all requests without a salt. |
 | `routed_experts_prompt_start` | How many leading positions the client already holds rows for, `0 <= S <= prompt length` (default 0). It also sets where inline rows start. |
-| `aux_output_start` / `aux_output_end` | `SamplingParams` absolute collection interval `[start, end)` shared by all enabled object fields; omitted or null bounds preserve defaults, `end=0` opts out. See [collection windows](#per-request-collection-windows). |
+| `aux_output_start` / `aux_output_end` | `SamplingParams` absolute positions, applied to all enabled object fields together. `start` alone trims the listing; with `end`, only `[start, end)` is stored; `end=0` opts out. See [collection windows](#per-request-collection-windows). |
 
 `routed_experts_prompt_start` is a `SamplingParams` field, accepted on `POST /inference/v1/generate` (inside `sampling_params`), top-level on the OpenAI routes, and by the offline `LLM` API. The listing is returned there and offline; the OpenAI routes return none. With `object_key_prefix` configured, every request is rejected with a validation error (`VLLMValidationError`) with `n > 1` (send each sample as its own request), with `stop` strings (the frontend would end the request before the engine returns its listing; use `stop_token_ids`), and as a streaming-input request. The input processor rejects `n > 1`, since the engine core receives each sample as its own request; the engine core rejects the other two and returns the error to the client.
 
-The final output of a request that stops or is aborted (the last chunk when streaming) carries `aux_objects`, in order of `start`. With the default collection range, the entries cover `[S, num_tokens - 1)` for a stopped request without a gap or an overlap, one key per span. They include the spans the request took from the prefix cache, so the first entry is the object that holds position `S` and can start before it. A finite window instead lists only its intersection with the computed positions, using private objects; open-ended windows reuse shared objects, including an enclosing leading span; opt-out requests list no objects. A key is listed whether its write has landed, is pending, or was dropped. A stopped request with nothing to list gets an empty listing.
+The final output of a request that stops or is aborted (the last chunk when streaming) carries `aux_objects`, in order of `start`. With the default collection range, the entries cover `[S, num_tokens - 1)` for a stopped request without a gap or an overlap, one key per span. They include the spans the request took from the prefix cache, so the first entry is the object that holds position `S` and can start before it. A finite window instead lists only its intersection with the computed positions, using private objects; opt-out requests list no objects. A key is listed whether its write has landed, is pending, or was dropped. A stopped request with nothing to list gets an empty listing.
 
 - **Aborted.** An aborted request lists the positions its returned tokens cover from `S`: full objects for the spans they complete, then a tail for the rest, or nothing (`aux_objects` is null) if they cover no position at or after `S`. One whose rows were dropped before it ran again (a prefix-cache reset while it was preempted, or a `recompute` of a failed load below its written spans) lists only its written spans, with no tail, so its listing can end before its returned tokens; continue the trajectory from the listing's end. When a client aborts its own request, `AsyncLLM.abort` delivers a final output with `finish_reason` `abort` and no listing (`aux_objects` is null), while offline `LLMEngine.abort_request` produces no final output at all; either way, the engine still writes the request's spans and an unlisted tail, removed with the scope.
 - **Preempted.** A preempted request writes the full spans it computed. It resumes from its prefix-cache hit, a span boundary, and computes the positions after it again; as for inline rows, its listing holds that recomputation.
@@ -68,7 +67,7 @@ An object is a safetensors file containing the enabled fields and their bound `t
 
 **Partial hash hits.** When a Mamba or linear-attention group with prefix caching has a block larger than the hash block, vLLM lets prefix-cache hits end inside a KV block. Objects then span one hash block (`--prefix-match-unit` when set, else the gcd of the prefix-cacheable groups' block sizes), so every hit ends on an object boundary. Otherwise an object spans one block of the anchor group (the full-attention group, else group 0), whatever the block sizes of the other groups.
 
-**Write rule.** A run writes every full span it collects, once the span is hashed, whatever any KV cache group keeps (the full-attention prefix cache, a sliding-window or Mamba group, a KV tier, a host tier that publishes blocks late). Open-ended windows skip spans before their start; requests that need those rows backfill them as described under [collection windows](#per-request-collection-windows). Every span listed as a shared object was computed by a run that writes it. The object is written from the run's rows once the step that computed the span's last position has delivered them: a running request writes the spans its settled steps completed; a request that finishes or is preempted also writes the spans its steps in flight complete. A tail is written only when the request stops or is aborted. A listing names full objects only up to the last span the request's runs wrote or hit; the positions after it are its tail. Writing a key that exists keeps the first copy.
+**Write rule.** A run writes every full span it computes, once the span is hashed, whatever any KV cache group keeps (the full-attention prefix cache, a sliding-window or Mamba group, a KV tier, a host tier that publishes blocks late). Every span another request can hit was therefore computed by a run that wrote it. The exception is a [finite window](#per-request-collection-windows), which writes only its own rows and shares KV with no full-collection request. The object is written from the run's rows once the step that computed the span's last position has delivered them: a running request writes the spans its settled steps completed; a request that finishes or is preempted also writes the spans its steps in flight complete. A tail is written only when the request stops or is aborted. A listing names full objects only up to the last span the request's runs wrote or hit; the positions after it are its tail. Writing a key that exists keeps the first copy.
 
 **Errors and KV that fails to load.** A request that ends with an error still writes the spans it computed, so that a request that hit them, in the same step or later, finds them. Under the default `fail` policy (`kv_load_failure_policy`), the scheduler reports the requests whose KV failed to load before ending them with an error; their steps in flight computed over the failed KV and write nothing more.
 
@@ -78,7 +77,7 @@ An object is a safetensors file containing the enabled fields and their bound `t
 
 ## Hits, replicas and weight updates
 
-A request may hit up to the last span boundary below its last token, from the GPU prefix cache or any KV connector keyed by vLLM's block hashes (offloading, simple CPU, HiSparse, Mooncake store, and the multi connector over them). A hit stops before the first span whose required Aux rows this engine skipped. An external hit is used only if it ends on a span boundary within the hashed blocks and this engine has queued the shared objects needed by the request. Unknown external coverage is recomputed, including KV produced by another replica that may have skipped Aux rows. A connector that loads the whole prompt asynchronously is the exception to the first rule: the request computes its last prompt position again, and its run starts after the hit, so the hit's objects are listed and that position's rows are not written again.
+A request may hit up to the last span boundary below its last token, from the GPU prefix cache or any KV connector keyed by vLLM's block hashes (offloading, simple CPU, HiSparse, Mooncake store, and the multi connector over them). An external hit is used only if it ends on a span boundary within the hashed blocks. A connector that loads the whole prompt asynchronously is the exception to the first rule: the request computes its last prompt position again, and its run starts after the hit, so the hit's objects are listed and that position's rows are not written again.
 
 **Replicas.** Routing all requests of a scope to one replica is recommended, not required: names, listings and release stay correct across replicas when every write lands. One replica keeps the prefix hits, avoids two replicas computing the same shared span, and keeps drop recovery on the engine that saw the drop — drop reports are per engine and are not shared across DP ranks or replicas, so another rank that hits a dropped span in a shared external KV tier keeps listing the missing key until that rank computes the span itself. Replicas that share a KV tier or the object store hash identically: the same hash algorithm (with `PYTHONHASHSEED` set to one value everywhere or unset everywhere; unset, only a cryptographic algorithm such as `sha256` gives every process the same seed), hash block size and object span.
 
@@ -105,7 +104,7 @@ Example, span 16. Turn 1, `routed_experts_prompt_start` 0: a 40-token prompt and
 ## Per-request collection windows
 
 With auxiliary object-store delivery enabled, set
-`SamplingParams(aux_output_start=start, aux_output_end=end)` to collect only absolute token
+`SamplingParams(aux_output_start=start, aux_output_end=end)` to store only absolute token
 positions `[start, end)`. Position `p` processes token `p` and predicts token
 `p + 1`; one window can include both prompt and generated positions.
 
@@ -116,7 +115,7 @@ full = SamplingParams(max_tokens=32)
 # Collect absolute prediction positions 1000 through 1031 if reached.
 window = SamplingParams(max_tokens=1056, aux_output_start=1000, aux_output_end=1032)
 
-# Collect from position 128 until the request ends.
+# Store every row, but list only the objects from position 128 on.
 suffix = SamplingParams(max_tokens=32, aux_output_start=128)
 
 # Generate without exporting auxiliary rows.
@@ -125,12 +124,14 @@ off = SamplingParams(max_tokens=32, aux_output_end=0)
 
 Omitted or `None` bounds preserve full collection and the legacy
 `routed_experts_prompt_start`. Specifying either bound overrides that offset;
-an omitted start becomes zero, and an omitted end means the end of the sequence.
+an omitted start becomes zero, and an omitted end keeps full collection.
 Set `aux_output_end=0` to disable collection, even with a nonzero start. Equal
 bounds also opt out. Other nonzero ends must be at least the start; both bounds
 must be nonnegative integers. A request that ends before its window returns an
 empty `aux_objects` listing. Windows apply to all enabled fields together,
-including hidden states, routed experts and top-k logprobs. Explicit bounds
+including hidden states, routed experts and top-k logprobs; per-field windows are
+not supported. To keep complete routed experts for a request, set no end and read
+only the hidden-state rows you need. Explicit bounds
 require enabled object-store delivery; they are rejected when auxiliary outputs
 are disabled or routed experts use inline delivery.
 Use the existing `read_aux_fields(_batch)` APIs to read the listed objects;
@@ -151,28 +152,25 @@ sampled teacher token is outside the selected range. Reconstruct full-vocabulary
 logits with the matching checkpoint's output head and logits processing, or use
 the enabled raw top-k fields when only a sparse teacher distribution is needed.
 
-Open-ended windows (`aux_output_end=None`) share KV and hash-keyed objects with
-full collection. The listing starts at the beginning of the span enclosing
-`aux_output_start`, so it can contain up to one span of extra leading rows.
-Use `read_aux_tensors(..., token_ranges=[(start, end)])` to select exact positions
-without changing the shared objects. Hits can extend past `start` when the
-corresponding objects are available. If an earlier request skipped required
-spans, the later request recomputes from the first missing span and backfills
-the shared objects, including with hybrid cache groups.
+A start without an end is `routed_experts_prompt_start` for every field: it says
+which rows the client already holds. The request still writes every full span it
+computes, so its KV and objects stay shared with full collection, also through
+KV connectors and across replicas, and only its listing is trimmed. It is
+optional: without it each turn lists its objects from position 0. The listing
+starts with the span enclosing `aux_output_start`, whose entry carries the span's
+own start, so it can contain up to one span of extra leading rows. Use
+`read_aux_tensors(..., token_ranges=[(start, end)])` to select exact positions.
 
-Open-ended windows with `aux_output_start > 0` are rejected when a KV connector
-is configured: external KV currently carries no Aux coverage information. Default
-full collection retains external KV reuse. Local shared-prefix reuse and backfill
-remain available without a KV connector. Coverage bookkeeping is bounded by the KV
-block count; evicted coverage is treated conservatively as requiring recomputation.
 The Rust `/inference/v1/generate` frontend currently rejects non-null collection
 bounds with HTTP 400; use the Python frontend for per-request windows.
 
 Finite windows (`aux_output_end` set) write private objects containing exactly
-the selected rows. Their KV cache namespace is separate from full collection
-and open-ended windows, including across replicas and external KV tiers. They
+the selected rows. Their KV cache namespace is separate from full collection,
+including across replicas and external KV tiers. They
 can reuse KV before their window, but recompute positions inside it; opt-out
-requests can reuse their whole cached prefix.
+requests can reuse their whole cached prefix. In a trajectory that mixes turns
+with and without a window, send `aux_output_end=0` on the turns without one, so
+that all turns share KV.
 
 The worker selects rows before hidden-state snapshots, raw top-k projection,
 and D2H transfers, without disabling asynchronous scheduling. All TP ranks

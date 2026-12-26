@@ -975,19 +975,17 @@ def test_aux_output_window_through_llm(
             )
             assert torch.equal(actual, expected[19:47])
 
-        _, skipped = collect("backfill", 35)
-        assert skipped[0][1] == 32
-        repaired, complete = collect("backfill")
-        assert repaired.num_cached_tokens == 0
+        # A start without an end still stores the rows before it.
+        _, trimmed = collect("start-first", 35)
+        assert trimmed[0][1] == 32
+        reused, complete = collect("start-first")
+        assert reused.num_cached_tokens >= 32
         got, _, positions = read_aux_tensors(store, complete, "hidden_states")
         assert positions.tolist() == list(range(47))
         assert torch.equal(got, reference)
         for name, expected in topk_reference.items():
             actual, _, _ = read_aux_tensors(store, complete, name)
             assert torch.equal(actual, expected)
-        hit, again = collect("backfill")
-        assert hit.num_cached_tokens >= 32
-        assert again[:2] == complete[:2]
 
         if speculative:
             counters = {metric.name: metric for metric in runner.llm.get_metrics()}

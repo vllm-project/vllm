@@ -460,15 +460,18 @@ class SamplingParams(
     covered by earlier turns. Default 0 returns routing for all prompt
     tokens."""
     aux_output_start: int | None = None
-    """First absolute token position to collect through the auxiliary object
-    store. `None` uses zero when an end is specified, otherwise preserves
-    `routed_experts_prompt_start`. An explicit start overrides that legacy offset.
-    With an open end, the listing includes the shared object enclosing the
-    start; use `token_ranges` when reading to select the exact positions.
+    """First absolute token position to return through the auxiliary object
+    store. An explicit start overrides `routed_experts_prompt_start`.
+    Without `aux_output_end` it only trims the listing, as that field does:
+    every row is still stored and shared, and the listing starts at the object
+    enclosing the start; use `token_ranges` when reading to select the exact
+    positions. With `aux_output_end`, only the window is stored.
     """
     aux_output_end: int | None = None
-    """Exclusive absolute end of auxiliary collection. `None` collects until
-    the request ends. Zero or an empty interval disables collection.
+    """Exclusive absolute end of auxiliary collection: only the rows of
+    `[aux_output_start or 0, aux_output_end)` are stored, in objects of this
+    request. `None` collects until the request ends. Zero or an empty interval
+    disables collection.
     """
     trace_decode_token_ids: list[int] | None = None
     """If provided, forces the engine to emit this predetermined sequence of

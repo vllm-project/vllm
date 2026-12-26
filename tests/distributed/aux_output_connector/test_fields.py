@@ -710,7 +710,7 @@ def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():
     assert tensors[TOPK_LOGPROBS].shape == (1000, 32)
 
 
-@pytest.mark.parametrize("window", [(3, 6), (0, 0), (24, None)])
+@pytest.mark.parametrize("window", [(3, 6), (0, 0), (24, 30)])
 def test_window_skips_head_rows_before_topk(dist_init, window):
     """Window filtering saves real LM-head rows and preserves stored top-k data."""
     from torch.utils._python_dispatch import TorchDispatchMode
