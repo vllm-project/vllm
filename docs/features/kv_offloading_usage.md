@@ -511,6 +511,35 @@ Two consequences worth knowing:
 
 Setting `tier_poll_interval_s` to `0` disables the thread; opted-in tiers then get serviced once per engine step, as they were before it existed. With the thread disabled the engine keeps stepping for such a tier's lifetime, so an idle engine does not report itself idle and pause and graceful shutdown do not complete on their own. A round that keeps failing does not stop the thread: after 30 s of consecutive failures it backs off to a slower interval — the larger of 1 s and `tier_poll_interval_s` — and keeps retrying, so peers are still served while the engine is idle. Failing rounds log at most one message every 30 s: a full traceback for the first failure of a run, a one-line summary for the rest.
 
+### Backpressure
+
+A store to a secondary tier keeps its chunks pinned in the CPU tier until the write finishes. If a tier writes more slowly than chunks arrive, a growing part of the CPU tier stays pinned, and new chunks no longer fit. With a `backpressure` field in the tier's entry, vLLM skips some of the stores to that tier while it is slow:
+
+```json
+{
+  "type": "fs",
+  "root_dir": "/mnt/kv",
+  "backpressure": {"backpressure_cls": "EMABackpressureDetector"}
+}
+```
+
+It is off by default. A chunk whose store is skipped stays in the CPU tier, but it does not reach the secondary tier, so it has to be recomputed once the CPU tier evicts it. `p2p` tiers reject the field, because a skipped store can leave a decoder waiting for it.
+
+The detector keeps a moving average of the time from submitting a store to its completion, in seconds per MiB. The tier is under pressure from the moment the average passes `high_water_s` until it is below `low_water_s`. While under pressure, the average also decays when no store finishes, so that stores are tried again.
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `backpressure_cls` | required | `EMABackpressureDetector`, or the dotted path of your own `BackpressureDetector`. |
+| `policy_cls` | `ThrottledDropPolicy` | Which stores to skip under pressure. `ThrottledDropPolicy` skips a share that grows with the average, from none at `high_water_s` to all at three times that. `DropStorePolicy` skips all. Also takes a dotted path. |
+| `high_water_s`, `low_water_s` | `0.010`, `0.002` | Thresholds in seconds per MiB. The defaults suit a local disk. For `obj` tiers, and for tiers with `"locality": "REMOTE"`, they are `0.050` and `0.010`. |
+| `failure_threshold` | `3` for `fs` and `obj` | This many failed stores in a row, for example on a full disk, also count as pressure. |
+| `alpha` | `0.15` | Weight of the latest store in the average. |
+| `warmup_completions` | `10` | Stores that must finish before the average counts. |
+| `decay_half_life_s` | `2.0` | The average halves in this time while the tier is under pressure and no store finishes. |
+| `cooldown_s` | `1.0` | After the pressure ends, skip every second store for this long. |
+
+vLLM logs a line when a tier comes under pressure. `vllm:kv_offload_tiering_backpressure_store_latency_ema` is the current average, and `vllm:kv_offload_tiering_backpressure_stores_dropped_total` and `vllm:kv_offload_tiering_backpressure_blocks_dropped_total` count the skipped stores and chunks.
+
 ### Filesystem (FS)
 
 The filesystem tier (`type: "fs"`) writes blocks to a filesystem directory.
@@ -524,6 +553,7 @@ The filesystem tier (`type: "fs"`) writes blocks to a filesystem directory.
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
+| `backpressure` | no | off | Skip stores while the tier is slow (see [Backpressure](#backpressure)). |
 
 Each thread group prefers its own queue but pulls from the other when its primary queue is empty, so a write-heavy or read-heavy burst won't leave the off-priority queue waiting. Size the totals to your storage's effective concurrency.
 
@@ -569,6 +599,7 @@ Set `type: "obj"` to use the object-storage tier. The `client` field selects the
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
+| `backpressure` | no | off | Skip stores while the tier is slow (see [Backpressure](#backpressure)). |
 
 Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
 
