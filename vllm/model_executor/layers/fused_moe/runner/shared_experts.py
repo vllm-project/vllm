@@ -163,7 +163,12 @@ class SharedExperts(torch.nn.Module):
     def wait(self) -> None:
         """Block the main stream until `maybe_forward_async` output is ready."""
         assert self._stream is not None
-        self._output_ready_event[self._output_idx].wait(current_stream())
+        cur = current_stream()
+        idx = self._output_idx
+        self._output_ready_event[idx].wait(cur)
+        out = self._output[idx]
+        if out is not None:
+            out.record_stream(cur)
 
     @property
     def _output_idx(self) -> int:
