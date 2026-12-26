@@ -997,6 +997,9 @@ class DelegatingParser(Parser):
         if finished:
             delta_message = self.finalize_generation(delta_message, request, state)
             delta_message = self._flush_engine_parsers(delta_message)
+            # The flush can return a tool call that the stream ended inside.
+            if request.tool_choice == "none" and delta_message:
+                delta_message.tool_calls = []
 
         # Suppress reasoning deltas if not requested
         if delta_message and not request.include_reasoning:
