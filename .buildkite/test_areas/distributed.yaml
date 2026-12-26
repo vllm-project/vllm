@@ -644,6 +644,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] Distributed Features Examples"
   key: distributed-examples-2xh100
+  whole_gpu: true
   timeout_in_minutes: 30
   device: h100
   optional: true
@@ -687,6 +688,7 @@ steps:
 
 - label: ":nvidia: (H100) ShardQ Sequence Parallel"
   key: deepseek-shardq-sequence-parallel
+  gpu_memory_gib: 13
   automatic_shard: true
   timeout_in_minutes: 30
   device: h100
@@ -812,6 +814,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] Distributed Features"
   key: distributed-tests-2xh100-2xmi300
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 30
   device: h100

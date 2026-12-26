@@ -96,6 +96,7 @@ steps:
 
 - label: ":nvidia: (H100) MiniMax Reduce RMS Kernels"
   key: kernels-minimax-reduce-rms-test-2-gpus
+  gpu_memory_gib: 2
   automatic_shard: true
   timeout_in_minutes: 20
   num_devices: 2
@@ -135,6 +136,7 @@ steps:
 
 - label: ":nvidia: (H100) DeepSeek V4 Kernels"
   key: deepseek-v4-kernel-test-h100
+  gpu_memory_gib: 12
   automatic_shard: true
   timeout_in_minutes: 30
   device: h100
@@ -197,6 +199,7 @@ steps:
 
 - label: ":nvidia: (H100) BF16x3 Router GEMM Kernels"
   key: kernels-bf16x3-router-gemm-h100
+  gpu_memory_gib: 4
   automatic_shard: true
   timeout_in_minutes: 20
   device: h100
@@ -646,6 +649,7 @@ steps:
 
 - label: ":nvidia: (H100) MLA Kernel Test"
   key: kernels-flashmla-test-h100
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 25
   device: h100
@@ -876,6 +880,7 @@ steps:
 
 - label: ":nvidia: (H100) DeepGEMM Kernels"
   key: kernels-deepgemm-test-h100
+  gpu_memory_gib: 19
   automatic_shard: true
   timeout_in_minutes: 35
   device: h100
@@ -1324,6 +1329,7 @@ steps:
 # (fails with NVMLError_NoPermission on MIG); the other 6 files fit on 35GB MIG.
 - label: ":nvidia: (H100) [Nightly] FP8 MoE Kernels (Large Cutlass & OAI Triton)"
   key: kernels-fp8-moe-test-1xh100
+  whole_gpu: true
   automatic_shard: true
   timeout_in_minutes: 30
   device: h100
@@ -1354,6 +1360,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] DeepEP FP8 MoE Kernels"
   key: kernels-fp8-moe-test-2xh100
+  gpu_memory_gib: 10
   automatic_shard: true
   timeout_in_minutes: 45
   device: h100
@@ -1476,6 +1483,7 @@ steps:
 
 - label: ":nvidia: (H100) FusedMoE Layer Kernels (2 GPUs)"
   key: kernels-fusedmoe-layer-test-2-h100s
+  gpu_memory_gib: 13
   automatic_shard: true
   timeout_in_minutes: 40
   device: h100
