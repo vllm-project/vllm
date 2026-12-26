@@ -502,6 +502,8 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "tiny-random": "TitanML/tiny-mixtral",
         },
     ),
+    # MobileMoE checkpoints are gated (FAIR Noncommercial license).
+    "MobileMoEForCausalLM": _HfExamplesInfo("facebook/MobileMoE-S-SFT"),
     "ModernBertDecoderForCausalLM": _HfExamplesInfo("jhu-clsp/ettin-decoder-17m"),
     "NemotronForCausalLM": _HfExamplesInfo("nvidia/Minitron-8B-Base"),
     "NemotronForDecision": _HfExamplesInfo(
