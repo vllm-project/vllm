@@ -514,6 +514,14 @@ doubled prompt. To use one pass for every request, set
 other checkpoint marker fields you need because the override replaces the
 whole object.
 
+The label softmax divides the label logprobs by `temperature` (default 1.0).
+Checkpoints trained on the KnowLine or llm2jev layout usually serve with the
+temperature their training script fitted on a held-out split; pass it under
+`knowline_config.temperature`, e.g.
+`--hf-overrides '{"knowline_config": {"temperature": <value>}}'`.
+The temperature preserves the option ranking and only scales the probability
+magnitudes.
+
 The reference server uses FP8 weights with an FP32 LM head. To match those
 settings, pass `--quantization fp8_per_tensor` and include
 `"head_dtype": "float32"` alongside the marker in `--hf-overrides`.

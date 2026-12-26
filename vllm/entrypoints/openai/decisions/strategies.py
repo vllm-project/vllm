@@ -3203,6 +3203,21 @@ class KnowLineStrategy(ReadStrategy):
                 "knowline_config.twice_max_tokens must be a non-negative "
                 f"int, got {cut!r}"
             )
+        temperature = config.get("temperature", 1.0)
+        if (
+            isinstance(temperature, bool)
+            or not isinstance(temperature, (int, float))
+            or not math.isfinite(temperature)
+            or temperature <= 0
+        ):
+            raise ValueError(
+                "knowline_config.temperature must be a positive number, "
+                f"got {temperature!r}"
+            )
+        # The temperature fitted by the training script on a held-out split
+        # to calibrate the label softmax; 1.0, the default, leaves the label
+        # logprobs raw.
+        self.temperature = float(temperature)
         try:
             self.labels, label_ids = knowline.discover_labels(
                 self.tokenizer, self._template_kwargs(None)
@@ -3213,7 +3228,11 @@ class KnowLineStrategy(ReadStrategy):
         self.label_token = dict(zip(self.labels, label_ids))
         self.question_types = knowline.knowline_question_types(self.labels)
         self.twice_max_tokens = cut
-        logger.info("KnowLine strategy: twice_max_tokens=%d", cut)
+        logger.info(
+            "KnowLine strategy: twice_max_tokens=%d temperature=%g",
+            cut,
+            self.temperature,
+        )
         self.max_model_len = model_config.max_model_len
 
     def limits(self) -> DecisionLimits:
@@ -3332,15 +3351,14 @@ class KnowLineStrategy(ReadStrategy):
             for ids, r in zip(label_groups, reads)
         ]
 
-    @staticmethod
     def _question_read(
-        result: RequestOutput, ids: list[int], logprobs: list[float]
+        self, result: RequestOutput, ids: list[int], logprobs: list[float]
     ) -> QuestionRead:
         if not any(math.isfinite(lp) for lp in logprobs):
             raise GenerationError("no finite label logprob")
         token_ids = result.outputs[0].token_ids
         read = QuestionRead(
-            probs=label_softmax(logprobs),
+            probs=label_softmax([lp / self.temperature for lp in logprobs]),
             label_mass=sum(math.exp(lp) for lp in logprobs),
             argmax_is_label=len(token_ids) > 0 and token_ids[0] in ids,
         )
