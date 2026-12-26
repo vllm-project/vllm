@@ -5,7 +5,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -532,6 +531,8 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             draft_config.get("input_embedding_scale", 1.0)
         )
         # Without its own tag the selector shares the draft head's compile cache.
+        from vllm.compilation.backends import set_model_tag
+
         with set_model_tag("dflash2_candidate_selector"):
             self.candidate_selector = CandidateSelector(
                 hidden_size=self.config.hidden_size,
