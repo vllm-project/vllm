@@ -1401,7 +1401,7 @@ def test_canonical_dsa_indexer_portable_across_tp_at_dcp1_and_isolated_at_dcp2()
             ],
             kv_cache_groups=[uniform],
         )
-        expected_row = round_up(393216, TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
+        expected_row = round_up(386560, TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
         config = _make_vllm_config(
             tensor_parallel_size=tp_size,
             decode_context_parallel_size=dcp_size,
@@ -1428,7 +1428,7 @@ def test_canonical_dsa_indexer_portable_across_tp_at_dcp1_and_isolated_at_dcp2()
         tp1_spec.kv_bytes_per_chunk
         == tp4_mp_spec.kv_bytes_per_chunk
         == tp4_ray_spec.kv_bytes_per_chunk
-        == round_up(393216, TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
+        == round_up(386560, TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
     )
     assert tp1_mapper.base_path == tp4_mp_mapper.base_path == tp4_ray_mapper.base_path
 

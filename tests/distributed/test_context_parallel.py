@@ -934,3 +934,220 @@ def test_flashinfer_dcp_fp8_kv_cache(vllm_runner, num_gpus_available):
             name_0="tp",
             name_1=name,
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="Canonical DCP secondary-tier KV offload test requires CUDA",
+)
+@pytest.mark.parametrize("family", ["gqa", "mla"])
+@create_new_process_for_each_test()
+def test_canonical_dcp_secondary_tier_cross_topology_reuse(
+    vllm_runner,
+    tmp_path,
+    num_gpus_available,
+    family: Literal["gqa", "mla"],
+):
+    """Persist canonical KV under (TP=2, DCP=2) and reload across topologies."""
+    from safetensors.torch import save_file
+    from transformers import (
+        DeepseekV2Config,
+        DeepseekV2ForCausalLM,
+        LlamaConfig,
+        LlamaForCausalLM,
+    )
+
+    if num_gpus_available < 2:
+        pytest.skip("DCP requires two GPUs")
+
+    model_dir = tmp_path / f"{family}_model"
+    model_dir.mkdir()
+    vocab_size = 256
+    if family == "gqa":
+        config = LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            vocab_size=vocab_size,
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            head_dim=64,
+            max_position_embeddings=1024,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            hf_model = LlamaForCausalLM(config).to(torch.bfloat16)
+        writer_topo = (2, 2, 16, 2)  # (tp, dcp, block_size, interleave) -> 32 logical
+        reader_topo = (1, 1, 32, 1)  # cross-TP, cross-DCP, and cross-interleave
+    else:
+        config = DeepseekV2Config(
+            architectures=["DeepseekV2ForCausalLM"],
+            vocab_size=vocab_size,
+            hidden_size=512,
+            intermediate_size=1024,
+            moe_intermediate_size=256,
+            num_hidden_layers=2,
+            first_k_dense_replace=2,
+            n_routed_experts=8,
+            num_experts_per_tok=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            kv_lora_rank=512,
+            q_lora_rank=None,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            max_position_embeddings=2048,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            hf_model = DeepseekV2ForCausalLM(config).to(torch.bfloat16)
+        writer_topo = (2, 2, 64, 1)  # replicated_layout=False -> 128 logical
+        reader_topo = (2, 1, 128, 1)  # replicated_layout=True on mp -> 128 logical
+
+    config.save_pretrained(model_dir)
+    save_file(hf_model.state_dict(), model_dir / "model.safetensors")
+    del hf_model
+
+    logical_block_size = writer_topo[2] * writer_topo[1]
+    assert logical_block_size == reader_topo[2] * reader_topo[1]
+    num_prefix_chunks = 3
+    rng = np.random.default_rng(74558)
+    prefix = rng.integers(
+        16, vocab_size, size=num_prefix_chunks * logical_block_size
+    ).tolist()
+    tail = [9, 11, 13]
+    prompt = TokensPrompt(prompt_token_ids=prefix + tail)
+    sampling_params = SamplingParams(
+        temperature=0,
+        max_tokens=6,
+        ignore_eos=True,
+        logprobs=vocab_size,
+    )
+
+    def _transfer_config(root_dir) -> KVTransferConfig:
+        return KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "cpu_bytes_to_use": 64 << 20,
+                "spec_name": "TieringOffloadingSpec",
+                "canonical_layout": True,
+                "secondary_tiers": [{"type": "fs", "root_dir": str(root_dir)}],
+            },
+        )
+
+    def _extract_tokens_and_logprobs(req_output) -> tuple[list[int], torch.Tensor]:
+        out = req_output.outputs[0]
+        assert out.logprobs is not None
+        vec = torch.tensor(
+            [[step[tok].logprob for tok in range(vocab_size)] for step in out.logprobs],
+            dtype=torch.float32,
+        )
+        return list(out.token_ids), vec
+
+    def _run_once(
+        topo: tuple[int, int, int, int],
+        fs_root,
+        *,
+        wait_for_fs_chunks: int = 0,
+    ) -> tuple[int, float, list[int], torch.Tensor]:
+        tp_size, dcp_size, block_size, interleave = topo
+        with vllm_runner(
+            str(model_dir),
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            tensor_parallel_size=tp_size,
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=interleave,
+            distributed_executor_backend="mp",
+            block_size=block_size,
+            max_model_len=1024,
+            max_logprobs=vocab_size,
+            logprobs_mode="raw_logprobs",
+            max_num_seqs=2,
+            max_num_batched_tokens=1024,
+            kv_cache_memory_bytes=64 << 20,
+            enable_prefix_caching=True,
+            enforce_eager=True,
+            disable_log_stats=False,
+            kv_transfer_config=_transfer_config(fs_root),
+        ) as runner:
+            llm = runner.llm
+            before_ext = _offload_metric(
+                llm, "vllm:external_prefix_cache_hits", Counter
+            )
+            [res] = llm.generate([prompt], sampling_params, use_tqdm=False)
+            ext_hits = (
+                _offload_metric(llm, "vllm:external_prefix_cache_hits", Counter)
+                - before_ext
+            )
+            if wait_for_fs_chunks > 0:
+                dummy_prompt = [TokensPrompt(prompt_token_ids=[5])]
+                dummy_params = SamplingParams(max_tokens=1)
+                deadline = time.monotonic() + 30.0
+                while sum(1 for _ in fs_root.rglob("*.bin")) < wait_for_fs_chunks:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for {wait_for_fs_chunks} FS chunks "
+                            f"in {fs_root}"
+                        )
+                    llm.generate(dummy_prompt, dummy_params, use_tqdm=False)
+                    time.sleep(0.05)
+            toks, lps = _extract_tokens_and_logprobs(res)
+            assert res.num_cached_tokens is not None
+            return res.num_cached_tokens, ext_hits, toks, lps
+
+    # 1. Cold reader baseline on an isolated empty directory.
+    cold_cached, cold_ext, cold_tokens, cold_logprobs = _run_once(
+        reader_topo, tmp_path / "cold_fs"
+    )
+    assert cold_cached == 0
+    assert cold_ext == 0
+
+    # 2. Writer persists canonical v3 chunks under (TP=2, DCP=2).
+    shared_fs = tmp_path / "shared_fs"
+    writer_cached, _, _, _ = _run_once(
+        writer_topo, shared_fs, wait_for_fs_chunks=num_prefix_chunks
+    )
+    assert writer_cached == 0
+    bin_files = sorted(shared_fs.rglob("*.bin"))
+    assert len(bin_files) == num_prefix_chunks
+    config_files = sorted(shared_fs.rglob("config.json"))
+    assert len(config_files) == 1
+    persisted_cfg = json.loads(config_files[0].read_text())
+    assert str(persisted_cfg["canonical_format"]).startswith("v3-")
+    assert persisted_cfg["tp_size"] == 1
+    assert persisted_cfg["dcp_size"] == 1
+
+    # 3. Cross-topology reader hits the persisted secondary-tier chunks.
+    warm_cached, warm_ext, warm_tokens, warm_logprobs = _run_once(
+        reader_topo, shared_fs
+    )
+    assert warm_cached == len(prefix)
+    assert warm_ext == len(prefix)
+    assert warm_tokens == cold_tokens
+    torch.testing.assert_close(warm_logprobs, cold_logprobs, atol=5e-2, rtol=5e-2)
+
+    # 4. Fault injection: corrupt persisted KV bytes in place (keeping exact
+    # file sizes so short-read unlinking does not trigger) and confirm a fresh
+    # reader consumes the corrupted disk KV rather than recomputing prefill.
+    pattern = b"\x00\x41\x00\xc1"  # finite BF16 (+8.0, -8.0)
+    for bin_path in bin_files:
+        raw = bytearray(bin_path.read_bytes())
+        start = (len(raw) // 4) & ~3
+        end = ((3 * len(raw)) // 4) & ~3
+        span = end - start
+        assert span >= len(pattern)
+        raw[start:end] = (pattern * (span // len(pattern) + 1))[:span]
+        bin_path.write_bytes(raw)
+
+    corrupt_cached, corrupt_ext, _, corrupt_logprobs = _run_once(reader_topo, shared_fs)
+    assert corrupt_cached == len(prefix)
+    assert corrupt_ext == len(prefix)
+    max_logprob_shift = (corrupt_logprobs - warm_logprobs).abs().max().item()
+    assert max_logprob_shift > 0.1, (
+        "Expected corrupted disk KV to perturb reader logprobs, "
+        f"got {max_logprob_shift}"
+    )
