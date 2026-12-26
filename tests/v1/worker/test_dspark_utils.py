@@ -6,15 +6,24 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import DeepseekV3Config, LlamaConfig
 
 from tests.v1.core.utils import full_layer
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import EPLBConfig, ParallelConfig, SpeculativeConfig
+from vllm.config import (
+    CacheConfig,
+    EPLBConfig,
+    ModelConfig,
+    ParallelConfig,
+    SpeculativeConfig,
+    VllmConfig,
+)
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu import eplb_utils, model_runner
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import _get_dspark_parallel_config
@@ -553,3 +562,114 @@ def test_dspark_pcp_only_disables_unused_draft_eplb(
     assert target_parallel.prefill_context_parallel_size == 4
     assert target_parallel.enable_eplb
     assert target_parallel.eplb_config.num_redundant_experts == 4
+
+
+def _tiny_mla_config() -> DeepseekV3Config:
+    return DeepseekV3Config(
+        architectures=["DeepseekV3ForCausalLM"],
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        n_shared_experts=1,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        first_k_dense_replace=0,
+        kv_lora_rank=16,
+        q_lora_rank=None,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=16,
+        v_head_dim=16,
+    )
+
+
+def _tiny_llama_config() -> LlamaConfig:
+    return LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+    )
+
+
+def _draft_cache_dtype_after_load(
+    monkeypatch, tmp_path, cache_dtype, *, draft_kv_cache_dtype=None, mla_draft=False
+):
+    """Run load_dspark_model up to get_model and return the draft's and the
+    target's KV cache dtypes."""
+    _tiny_mla_config().save_pretrained(tmp_path / "target")
+    draft_config = _tiny_mla_config() if mla_draft else _tiny_llama_config()
+    draft_config.save_pretrained(tmp_path / "draft")
+    target_config = ModelConfig(
+        model=str(tmp_path / "target"), skip_tokenizer_init=True
+    )
+    vllm_config = VllmConfig(
+        model_config=target_config,
+        cache_config=CacheConfig(cache_dtype=cache_dtype),
+        parallel_config=ParallelConfig(),
+        speculative_config=SpeculativeConfig(
+            target_model_config=target_config,
+            target_parallel_config=ParallelConfig(),
+            model=str(tmp_path / "draft"),
+            method="eagle",
+            num_speculative_tokens=1,
+            kv_cache_dtype=draft_kv_cache_dtype,
+        ),
+    )
+    assert vllm_config.speculative_config.draft_model_config.use_mla == mla_draft
+
+    class _Loaded(Exception):
+        pass
+
+    captured = {}
+
+    def _get_model(*, vllm_config, model_config):
+        captured["cache_dtype"] = vllm_config.cache_config.cache_dtype
+        raise _Loaded
+
+    monkeypatch.setattr("vllm.model_executor.model_loader.get_model", _get_model)
+    with pytest.raises(_Loaded):
+        dspark_utils.load_dspark_model(None, vllm_config)
+    return captured["cache_dtype"], vllm_config.cache_config.cache_dtype
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8_ds_mla", "nvfp4_ds_mla"])
+def test_dspark_non_mla_draft_drops_mla_only_kv_cache_dtype(
+    monkeypatch, tmp_path, cache_dtype
+):
+    """A non-MLA draft on a sparse MLA target (e.g. a Qwen3 DSpark draft on
+    GLM-5.3 NVFP4) must not inherit a KV cache format only MLA backends read."""
+    draft_dtype, target_dtype = _draft_cache_dtype_after_load(
+        monkeypatch, tmp_path, cache_dtype
+    )
+    assert draft_dtype == "auto"
+    assert target_dtype == cache_dtype
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "mla_draft", "draft_kv_cache_dtype", "expected"),
+    [
+        ("nvfp4_ds_mla", True, None, "nvfp4_ds_mla"),
+        ("fp8_ds_mla", True, None, "fp8_ds_mla"),
+        ("nvfp4_ds_mla", False, "bfloat16", "bfloat16"),
+        ("fp8", False, None, "fp8"),
+        ("auto", False, None, "auto"),
+    ],
+)
+def test_dspark_draft_kv_cache_dtype_otherwise_unchanged(
+    monkeypatch, tmp_path, cache_dtype, mla_draft, draft_kv_cache_dtype, expected
+):
+    draft_dtype, _ = _draft_cache_dtype_after_load(
+        monkeypatch,
+        tmp_path,
+        cache_dtype,
+        draft_kv_cache_dtype=draft_kv_cache_dtype,
+        mla_draft=mla_draft,
+    )
+    assert draft_dtype == expected
