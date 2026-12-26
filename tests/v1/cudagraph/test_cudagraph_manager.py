@@ -739,10 +739,8 @@ def _split_capture_sizes(vllm_config: MagicMock, legacy_sizes: bool) -> None:
     vllm_config.get_decode_cudagraph_query_lens = lambda decode_query_len: (
         VllmConfig.get_decode_cudagraph_query_lens(vllm_config, decode_query_len)
     )
-    vllm_config.get_varlen_decode_cudagraph_token_sizes = lambda decode_query_len: (
-        VllmConfig.get_varlen_decode_cudagraph_token_sizes(
-            vllm_config, decode_query_len
-        )
+    vllm_config.get_varlen_decode_cudagraph_token_sizes = lambda q, **kwargs: (
+        VllmConfig.get_varlen_decode_cudagraph_token_sizes(vllm_config, q, **kwargs)
     )
     VllmConfig._split_cudagraph_capture_sizes(
         vllm_config,
@@ -764,6 +762,7 @@ def _make_spec_decode_manager(
     use_kda_recoverssm: bool = False,
     varlen_decode: bool = False,
     decode_sizes: list[int] | None = None,
+    min_query_len: int = 1,
 ) -> gpu_cudagraph_utils.CudaGraphManager:
     if num_speculative_tokens is None:
         num_speculative_tokens = decode_query_len - 1
@@ -793,6 +792,7 @@ def _make_spec_decode_manager(
             vllm_config, decode_query_len
         ),
         varlen_decode=varlen_decode,
+        min_query_len=min_query_len,
     )
     manager._graphs_captured = True
     return manager
@@ -1153,6 +1153,26 @@ def test_mixed_batch_never_selects_a_uniform_decode_graph(monkeypatch):
     assert desc.cg_mode == CUDAGraphMode.PIECEWISE
     assert desc.uniform_token_count is None
     assert desc.num_tokens == 16
+
+
+def test_standalone_varlen_decode_respects_capture_limits(monkeypatch):
+    # The target records 3 * 3 tokens. Each expanded draft query needs at
+    # least two, so a graph with nine tokens can serve at most four requests.
+    manager = _make_spec_decode_manager(
+        monkeypatch,
+        decode_query_len=4,
+        num_speculative_tokens=2,
+        capture_sizes=[3],
+        decode_sizes=[3],
+        varlen_decode=True,
+        min_query_len=2,
+    )
+    desc = manager.dispatch(4, 9, None, 0, max_query_len=3)
+    assert desc.cg_mode == CUDAGraphMode.FULL
+    assert desc.num_tokens == 9
+    assert desc.num_reqs == 4
+    larger = manager.dispatch(5, 10, None, 0, max_query_len=2)
+    assert larger.cg_mode == CUDAGraphMode.NONE
 
 
 def test_varlen_decode_graph_takes_bounded_decode_batches_only(monkeypatch):

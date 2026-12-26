@@ -14,7 +14,10 @@ from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+from vllm.v1.worker.gpu.attn_utils import (
+    build_slot_mappings_by_layer,
+    get_varlen_cudagraph_unsupported_backend,
+)
 from vllm.v1.worker.gpu.block_table import BlockTables, make_slot_mappings
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
@@ -60,14 +63,24 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # The expanded prefill adds a correction token to each request.
+        query_len = self.vllm_config.uniform_decode_query_len + 1
+        prefill_mode = cudagraph_mode
+        # The draft model can use a different attention backend from the target.
+        if (
+            self.enable_adaptive_verification
+            and get_varlen_cudagraph_unsupported_backend(
+                self.attn_groups, self.attn_vllm_config, query_len
+            )
+            is not None
+        ):
+            prefill_mode = cudagraph_mode.mixed_mode()
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
             self.device,
-            cudagraph_mode,
-            self.vllm_config.get_decode_cudagraph_query_lens(
-                self.vllm_config.uniform_decode_query_len + 1
-            ),
+            prefill_mode,
+            self.vllm_config.get_decode_cudagraph_query_lens(query_len),
             varlen_decode=self.enable_adaptive_verification,
+            min_query_len=2,
         )
         super().init_cudagraph_manager(cudagraph_mode)
 
@@ -366,11 +379,11 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 max_num_reqs=self.max_num_reqs,
                 max_model_len=self.max_model_len,
             )
-            max_query_len = int(input_batch.num_scheduled_tokens.max())
+            max_query_len = int(input_batch.num_scheduled_tokens.max()) + 1
             uniform_token_count = get_uniform_decode_token_count(
                 num_reqs,
                 total_expanded,
-                max_query_len + 1,
+                max_query_len,
                 input_batch.decode_graph_eligible,
             )
             # Standalone AR prefill adds a correction-token slot per request,
@@ -382,6 +395,9 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 uniform_token_count=uniform_token_count,
                 dp_size=self.dp_size,
                 dp_rank=self.dp_rank,
+                max_query_len=(
+                    max_query_len if input_batch.decode_graph_eligible else None
+                ),
                 need_eager=is_profile,
             )
             num_tokens_across_dp = (
@@ -414,15 +430,14 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 step=0,
                 slot_mappings=slot_mappings,
             )
-            kv_cache_config = self.kv_cache_config
-            assert kv_cache_config is not None
-            prefill_slot_maps_by_layer = build_slot_mappings_by_layer(
-                slot_mappings, self.kv_cache_config
-            )
             if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
                 assert self.prefill_cudagraph_manager is not None
                 self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
             else:
+                assert self.kv_cache_config is not None
+                prefill_slot_maps_by_layer = build_slot_mappings_by_layer(
+                    slot_mappings, self.kv_cache_config
+                )
                 self._prefill(
                     prefill_batch_desc.num_reqs or num_reqs,
                     prefill_batch_desc.num_tokens,
