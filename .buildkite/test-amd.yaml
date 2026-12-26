@@ -1505,6 +1505,7 @@ steps:
   - tests/models/minimax_m3/test_index_cache_overrides.py
   - tests/models/minimax_m3/test_mono_host.py
   - tests/models/minimax_m3/test_dspark_drafter.py
+  - tests/models/minimax_m3/test_aiter_mega_moe.py
   - vllm/model_executor/models/config.py
   - vllm/platforms/rocm.py
   commands:
@@ -1518,6 +1519,7 @@ steps:
   - pytest -v -s tests/models/minimax_m3/test_index_cache_overrides.py
   - pytest -v -s tests/models/minimax_m3/test_mono_host.py
   - pytest -v -s tests/models/minimax_m3/test_dspark_drafter.py
+  - pytest -v -s tests/models/minimax_m3/test_aiter_mega_moe.py
   # the long TP4 hand-off stress, the one pytest.mark.optional in the directory
   - pytest -v -s --optional -m optional tests/models/minimax_m3/amd_specialized_decode/test_ops.py
 
