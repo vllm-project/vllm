@@ -974,6 +974,10 @@ class MPClient(EngineCoreClient):
             self._kv_event_sources[response.data_parallel_rank] = (
                 response.kv_events_config
             )
+        # The startup identity, for the cache_config_info metric.
+        if response.kv_identity is not None and cache_config.kv_identity is None:
+            cache_config.kv_identity = response.kv_identity
+            cache_config.kv_identity_components = response.kv_identity_components
 
         parallel_config = vllm_config.parallel_config
         if response.coord_store_port:
@@ -1550,6 +1554,10 @@ class AsyncMPClient(MPClient):
             "collective_rpc", "staging_status", None, (), None
         )
         return [status for workers in per_engine for status in workers]
+
+    async def get_kv_identities_async(self) -> dict[int, dict[str, Any]]:
+        """Current KV identity of each engine, keyed by DP rank."""
+        return dict(await self.call_utility_all_async("get_kv_identity"))
 
     async def compute_weight_checksums_async(
         self, model: str = "target"
