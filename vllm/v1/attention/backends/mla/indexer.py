@@ -1018,6 +1018,23 @@ def upload_shardq_indices(
     return async_tensor_h2d(indices, device), renumbered
 
 
+def shardq_renumber_query_start_loc(
+    gather_indices: torch.Tensor, query_start_loc: torch.Tensor
+) -> torch.Tensor:
+    """Request boundaries renumbered over the gathered rows, on whichever
+    device the inputs live on.
+
+    The decode rows keep their original positions in the gathered layout, so
+    a request's renumbered boundary is its own boundary in `query_start_loc`.
+    Under adaptive verification only the device query offsets hold the
+    per-request admitted counts — the host metadata carries an even split of
+    the draft budget — so this must run against the device offsets. Syncing
+    them to the host instead would stall this step's metadata build on the
+    previous step's forward.
+    """
+    return torch.searchsorted(gather_indices, query_start_loc, out_int32=True)
+
+
 class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     # The indexer opts out of the shared reorder-threshold vote (see __init__),
     # so this is None; its own split uses self.decode_threshold.
@@ -1638,7 +1655,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 assert num_decode_tokens <= split.num_decode_tokens
                 # Every rank scores every decode token in place, then its own
                 # tokens compactly, in the order the token-sharded attention
-                # reads them.
+                # reads them. The returned host renumbering is exact for the
+                # prefill requests, whose rows carry no draft tokens; under
+                # adaptive verification its decode region instead repeats the
+                # even split of the draft budget that the host metadata
+                # carries, not the per-request counts admitted on device.
                 shardq_gather_indices, query_start_loc_cpu = upload_shardq_indices(
                     split, query_start_loc_cpu[: num_reqs + 1], self.device
                 )
@@ -1652,7 +1673,17 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     + seq_lens[token_to_req]
                     - query_start_loc[token_to_req + 1]
                 )
-                query_start_loc = async_tensor_h2d(query_start_loc_cpu, self.device)
+                # Renumber against the device query offsets, which hold the
+                # admitted counts: decode rows keep their original positions
+                # in the gathered layout, so a request's renumbered boundary
+                # is its own boundary there. Renumbering from the host copy
+                # instead misplaces the decode requests' ranges under
+                # adaptive verification (#72991), and syncing the device
+                # offsets to the host would stall this step's metadata build
+                # on the previous step's forward.
+                query_start_loc = shardq_renumber_query_start_loc(
+                    shardq_gather_indices, query_start_loc[: num_reqs + 1]
+                )
                 if split.sequence_parallel:
                     # Q and head weights already arrive in the local row order.
                     shardq_gather_indices = None
