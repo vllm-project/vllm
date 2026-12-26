@@ -1221,7 +1221,13 @@ class TieringOffloadingManager(OffloadingManager):
             promotion_keys = [key for _, key in to_promote]
             num_pending_residents = self._count_pending_evictable_residents(wanted)
             if not self._admit_promotions(state, promotion_keys, num_pending_residents):
-                if req_id not in self._prefetch_jobs and self._prefetch_jobs:
+                if (
+                    req_id not in self._prefetch_jobs
+                    and self._prefetch_jobs
+                    and not self._promotion_blocked_without_capacity(
+                        req_id, promotion_keys
+                    )
+                ):
                     self._close_prefetch_jobs()
                     return self.commit_hits(keys, positions, req_context)
                 self._release_plan(req_id)
@@ -1494,6 +1500,16 @@ class TieringOffloadingManager(OffloadingManager):
         """
         return self.primary_tier.is_invalidated(key)
 
+    def _promotion_blocked_without_capacity(
+        self, req_id: str, keys: Collection[OffloadKey]
+    ) -> bool:
+        """Whether promoting `keys` is refused for a reason closing hints
+        cannot fix."""
+        return bool(keys) and (
+            req_id in self._promotion_failed_requests
+            or any(self._promotion_cannot_hit(key) for key in keys)
+        )
+
     def _close_prefetch_jobs(self) -> None:
         for req_id in list(self._prefetch_jobs):
             self._close_prefetch_job(req_id)
@@ -1542,9 +1558,7 @@ class TieringOffloadingManager(OffloadingManager):
         its plan's residents before allocating. Hint promotions count in the
         budget. An earlier failed promotion refuses the request only if `keys`
         is non-empty."""
-        if keys and state.req_context.req_id in self._promotion_failed_requests:
-            return False
-        if any(self._promotion_cannot_hit(key) for key in keys):
+        if self._promotion_blocked_without_capacity(state.req_context.req_id, keys):
             return False
         unallocated = len(self._unallocated_promotion_keys)
         return (
@@ -2191,7 +2205,13 @@ class TieringOffloadingManager(OffloadingManager):
             ):
                 pending.append(key)
                 continue
-            if req_context.req_id not in self._prefetch_jobs and self._prefetch_jobs:
+            if (
+                req_context.req_id not in self._prefetch_jobs
+                and self._prefetch_jobs
+                and not self._promotion_blocked_without_capacity(
+                    req_context.req_id, [key]
+                )
+            ):
                 self._close_prefetch_jobs()
                 num_pending_residents = self._count_pending_evictable_residents()
                 if self._initiate_promotion(

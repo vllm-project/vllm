@@ -3214,6 +3214,40 @@ class TestTieringOffloadingManager:
             resident: CacheHitSource.HOST
         }
 
+    def test_failed_request_keeps_hints_open(self, manager_setup, monkeypatch):
+        """A request whose promotion failed does not close hint jobs when its
+        commit or claim is refused."""
+        failed_key, commit_key, claim_key = to_keys([44, 45, 46])
+        hint_keys = to_keys([1, 2])
+        for key in (failed_key, commit_key, claim_key):
+            self.secondary_tier2.chunks[key] = True
+        for key in hint_keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+
+        def submit_failing(job_metadata):
+            self.secondary_tier2.completed_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+
+        monkeypatch.setattr(self.secondary_tier2, "submit_load", submit_failing)
+        self._commit_promotion([failed_key])
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.lookup([failed_key], _CTX)[0] is LookupResult.MISS
+
+        carrier = ReqContext("carrier")
+        self._start_request(carrier)
+        self.manager.prefetch(hint_keys, positions_for(hint_keys), carrier)
+        self.manager._advance_prefetch_jobs()
+        assert self.manager.has_pending_work()
+
+        assert self.manager.commit_hits([commit_key], [16], _CTX) is None
+        assert self.manager.has_pending_work()
+        claim = self.manager._claim([claim_key], {}, _CTX, 0, kind=JobKind.SERVE)
+        assert claim.rejected_keys == [claim_key]
+        assert self.manager.has_pending_work()
+
     def test_failed_request_can_wait_on_a_shared_promotion(self, manager_setup):
         """A failed request can still use a promotion another request started."""
         key = to_keys([0])[0]
@@ -5244,6 +5278,44 @@ def test_live_commit_closes_hints_even_when_the_retry_does_not_fit():
     mgr.on_new_request(live)
     assert mgr.commit_hits(to_keys([5, 6]), [16, 32], live) is None
     assert mgr._prefetch_jobs == {}
+
+
+def test_live_commit_keeps_hints_when_an_invalidated_chunk_blocks_promotion():
+    """An invalidated primary chunk refuses a promotion for a reason that
+    closing hints cannot fix."""
+    mgr, sec = _make_hint_tiering(4)
+    hint_keys = to_keys([1, 2])
+    (target,) = to_keys([4])
+    sec.lookup_result = LookupResult.RETRY
+    mgr.prefetch(hint_keys, [16, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    assert mgr.has_pending_work()
+
+    trigger = StoreTrigger.ON_COMPUTE
+    writer = _invalidate_request_ctx("writer")
+    mgr.on_new_request(writer)
+    out = mgr.prepare_store([target], [64], writer, trigger=trigger)
+    assert out is not None and out.keys_to_store == [target]
+    mgr.complete_store([target], [64], writer, trigger=trigger)
+    sec.finished_jobs.extend(
+        JobResult(job_id=job.job_id, success=True) for job in sec.submitted_stores
+    )
+    sec.submitted_stores.clear()
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    assert mgr.primary_tier.lookup([target], writer)[0] is LookupResult.HIT
+
+    reader = ReqContext("reader")
+    mgr.on_new_request(reader)
+    assert mgr.commit_hits([target], [64], reader) is not None
+    mgr.on_request_finished(writer)
+    assert mgr.primary_tier.is_invalidated(target)
+    assert mgr.has_pending_work()
+
+    sec.lookup_result = LookupResult.HIT
+    live = ReqContext("live")
+    mgr.on_new_request(live)
+    assert mgr.commit_hits([target], [64], live) is None
+    assert mgr.has_pending_work()
 
 
 def test_prefetch_probes_each_key_once_and_reprobes_only_retry_keys():
