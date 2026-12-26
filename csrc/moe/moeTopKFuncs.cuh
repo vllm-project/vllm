@@ -79,7 +79,7 @@ struct TopKRedType {
   __device__ inline TypeCmp reduce(
       cg::thread_block_tile<kWARP_SIZE> const& warp) {
 #ifdef __CUDA_ARCH__
-    static constexpr bool kHAS_FAST_REDUX = (__CUDA_ARCH__ / 100) >= 10;
+    static constexpr bool kHAS_FAST_REDUX = (__CUDA_ARCH__ / 100) >= 9;
 #else
     static constexpr bool kHAS_FAST_REDUX = false;
 #endif
@@ -241,6 +241,99 @@ struct Sort<4, RedType> {
     topkCompareSwap<0, 1, 4>(topK);
     topkCompareSwap<2, 3, 4>(topK);
     topkCompareSwap<1, 2, 4>(topK);
+  }
+};
+
+template <typename RedType>
+struct Sort<8, RedType> {
+  static __device__ void run(RedType* topK) {
+    // Optimal 19-comparator sorting network (vs 24-comparator bitonic).
+    topkCompareSwap<0, 2, 8>(topK);
+    topkCompareSwap<1, 3, 8>(topK);
+    topkCompareSwap<4, 6, 8>(topK);
+    topkCompareSwap<5, 7, 8>(topK);
+    topkCompareSwap<0, 4, 8>(topK);
+    topkCompareSwap<1, 5, 8>(topK);
+    topkCompareSwap<2, 6, 8>(topK);
+    topkCompareSwap<3, 7, 8>(topK);
+    topkCompareSwap<0, 1, 8>(topK);
+    topkCompareSwap<2, 3, 8>(topK);
+    topkCompareSwap<4, 5, 8>(topK);
+    topkCompareSwap<6, 7, 8>(topK);
+    topkCompareSwap<2, 4, 8>(topK);
+    topkCompareSwap<3, 5, 8>(topK);
+    topkCompareSwap<1, 4, 8>(topK);
+    topkCompareSwap<3, 6, 8>(topK);
+    topkCompareSwap<1, 2, 8>(topK);
+    topkCompareSwap<3, 4, 8>(topK);
+    topkCompareSwap<5, 6, 8>(topK);
+  }
+};
+
+template <typename RedType>
+struct Sort<16, RedType> {
+  static __device__ void run(RedType* topK) {
+    // Optimal 60-comparator Green sorting network (vs 80-comparator bitonic).
+    topkCompareSwap<0, 1, 16>(topK);
+    topkCompareSwap<2, 3, 16>(topK);
+    topkCompareSwap<4, 5, 16>(topK);
+    topkCompareSwap<6, 7, 16>(topK);
+    topkCompareSwap<8, 9, 16>(topK);
+    topkCompareSwap<10, 11, 16>(topK);
+    topkCompareSwap<12, 13, 16>(topK);
+    topkCompareSwap<14, 15, 16>(topK);
+    topkCompareSwap<0, 2, 16>(topK);
+    topkCompareSwap<1, 3, 16>(topK);
+    topkCompareSwap<4, 6, 16>(topK);
+    topkCompareSwap<5, 7, 16>(topK);
+    topkCompareSwap<8, 10, 16>(topK);
+    topkCompareSwap<9, 11, 16>(topK);
+    topkCompareSwap<12, 14, 16>(topK);
+    topkCompareSwap<13, 15, 16>(topK);
+    topkCompareSwap<0, 4, 16>(topK);
+    topkCompareSwap<1, 5, 16>(topK);
+    topkCompareSwap<2, 6, 16>(topK);
+    topkCompareSwap<3, 7, 16>(topK);
+    topkCompareSwap<8, 12, 16>(topK);
+    topkCompareSwap<9, 13, 16>(topK);
+    topkCompareSwap<10, 14, 16>(topK);
+    topkCompareSwap<11, 15, 16>(topK);
+    topkCompareSwap<0, 8, 16>(topK);
+    topkCompareSwap<1, 9, 16>(topK);
+    topkCompareSwap<2, 10, 16>(topK);
+    topkCompareSwap<3, 11, 16>(topK);
+    topkCompareSwap<4, 12, 16>(topK);
+    topkCompareSwap<5, 13, 16>(topK);
+    topkCompareSwap<6, 14, 16>(topK);
+    topkCompareSwap<7, 15, 16>(topK);
+    topkCompareSwap<5, 10, 16>(topK);
+    topkCompareSwap<6, 9, 16>(topK);
+    topkCompareSwap<3, 12, 16>(topK);
+    topkCompareSwap<13, 14, 16>(topK);
+    topkCompareSwap<7, 11, 16>(topK);
+    topkCompareSwap<1, 2, 16>(topK);
+    topkCompareSwap<4, 8, 16>(topK);
+    topkCompareSwap<1, 4, 16>(topK);
+    topkCompareSwap<7, 13, 16>(topK);
+    topkCompareSwap<2, 8, 16>(topK);
+    topkCompareSwap<11, 14, 16>(topK);
+    topkCompareSwap<2, 4, 16>(topK);
+    topkCompareSwap<5, 6, 16>(topK);
+    topkCompareSwap<9, 10, 16>(topK);
+    topkCompareSwap<11, 13, 16>(topK);
+    topkCompareSwap<3, 8, 16>(topK);
+    topkCompareSwap<7, 12, 16>(topK);
+    topkCompareSwap<6, 8, 16>(topK);
+    topkCompareSwap<10, 12, 16>(topK);
+    topkCompareSwap<3, 5, 16>(topK);
+    topkCompareSwap<7, 9, 16>(topK);
+    topkCompareSwap<3, 4, 16>(topK);
+    topkCompareSwap<5, 6, 16>(topK);
+    topkCompareSwap<7, 8, 16>(topK);
+    topkCompareSwap<9, 10, 16>(topK);
+    topkCompareSwap<11, 12, 16>(topK);
+    topkCompareSwap<6, 7, 16>(topK);
+    topkCompareSwap<8, 9, 16>(topK);
   }
 };
 
