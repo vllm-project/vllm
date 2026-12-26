@@ -21,6 +21,10 @@ from vllm.config.mamba import MambaBackendEnum, MambaConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import (
     worker as hisparse_worker_module,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+    HiSparseConnector,
+    HiSparseConnectorMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
     HiSparseConnectorWorker,
     _flatten_row_mirrors,
@@ -112,6 +116,17 @@ def test_hisparse_group_prefetch_requires_bounded_decode_only(
     assert not hisparse_runtime_module.is_hisparse_group_prefetch_batch(None, max_rows)
 
 
+def _empty_hisparse_metadata() -> HiSparseConnectorMetadata:
+    return HiSparseConnectorMetadata(
+        command=None,
+        host_cow_copies=(),
+        host_block_ids=(),
+        row_mirrors={},
+        all_context_pages_on_device=True,
+        residency_updates={},
+    )
+
+
 def _make_hisparse_worker() -> HiSparseConnectorWorker:
     worker = object.__new__(HiSparseConnectorWorker)
     worker.backend = CUDAHiSparseBackend()
@@ -129,6 +144,7 @@ def _make_hisparse_worker() -> HiSparseConnectorWorker:
     worker._next_host_write_event = 0
     worker.dma_stream = None
     worker.shared_host_region = None
+    worker._host_pool_provider = None
     worker._completed_host_copy_dst_ids = []
     worker._metrics_calls = 0
     worker._metrics_event = MagicMock()
@@ -1299,36 +1315,69 @@ def test_hisparse_step_waits_for_previous_host_write(monkeypatch, is_host_writer
     stream = MagicMock()
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
 
-    worker.start_step(
-        SimpleNamespace(
-            host_cow_copies=[],
-            command=None,
-            host_block_ids=[],
-            row_mirrors={},
-            all_context_pages_on_device=True,
-            row_mirrors_from_device=False,
-            residency_updates={},
-        ),
-        None,
-    )
-    worker.start_step(
-        SimpleNamespace(
-            host_cow_copies=[],
-            command=None,
-            host_block_ids=[],
-            row_mirrors={},
-            all_context_pages_on_device=True,
-            row_mirrors_from_device=False,
-            residency_updates={},
-        ),
-        None,
-    )
+    worker.start_step(_empty_hisparse_metadata(), None)
+    worker.start_step(_empty_hisparse_metadata(), None)
 
     assert stream.wait_event.call_args_list == [
         call(host_write_events[1]),
         call(host_write_events[0]),
     ]
     assert worker.host_write_event is host_write_events[1]
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_hisparse_draft_mirror_on_save(monkeypatch, external):
+    worker = _make_hisparse_worker()
+    connector = object.__new__(HiSparseConnector)
+    connector.connector_worker = worker
+    worker._host_pool_provider = MagicMock() if external else None
+    worker._draft_mirror_pending = True
+    worker._draft_layers = (1,)
+    stream = MagicMock()
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
+
+    def submit(layers):
+        assert layers == (1,)
+        stream.wait_event.assert_not_called()
+        worker._dma_submitted = True
+
+    monkeypatch.setattr(worker, "_enqueue_row_dma", submit)
+    connector.wait_for_save()
+    connector.wait_for_save()
+    if external:
+        stream.wait_event.assert_called_once_with(worker.host_write_event)
+        assert not worker._draft_mirror_pending and not worker._dma_submitted
+    else:
+        stream.wait_event.assert_not_called()
+        assert worker._draft_mirror_pending
+
+
+def test_hisparse_provider_copy_requires_backend_support():
+    worker = _make_hisparse_worker()
+    worker.is_host_writer = True
+    worker._host_pool_provider = object()
+    worker.host_num_blocks = 2
+    cache = torch.zeros((2, 1))
+    worker.host_caches = (cache,)
+    worker.host_write_event.synchronize.side_effect = lambda: cache[0].fill_(7)
+    copies = [KVCacheBlockCopy(0, 1)]
+    with pytest.raises(NotImplementedError, match="safe host block copies"):
+        worker._copy_host_blocks(copies, worker.host_write_event)
+    assert not worker.take_completed_host_cow_copies()
+
+    class CopyBackend(HiSparseBackend):
+        def copy_host_blocks(
+            self, provider, host_caches, num_blocks, copies, previous_write
+        ):
+            assert provider is worker._host_pool_provider
+            assert previous_write is worker.host_write_event
+            previous_write.synchronize()
+            copy_kv_cache_blocks_inplace(host_caches, num_blocks, copies)
+
+    worker.backend = CopyBackend()
+    worker._copy_host_blocks(copies, worker.host_write_event)
+    assert cache[1].item() == 7
+    assert worker.take_completed_host_cow_copies() == [1]
 
 
 @pytest.mark.parametrize("tp_rank, expected_copies", [(0, 1), (1, 0)])
@@ -1382,18 +1431,7 @@ def test_hisparse_empty_step_does_not_replay_stale_host_mirror(monkeypatch):
     stream = MagicMock()
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
 
-    worker.start_step(
-        SimpleNamespace(
-            host_cow_copies=[],
-            command=None,
-            host_block_ids=[],
-            row_mirrors={},
-            all_context_pages_on_device=True,
-            row_mirrors_from_device=False,
-            residency_updates={},
-        ),
-        None,
-    )
+    worker.start_step(_empty_hisparse_metadata(), None)
     worker.finish_forward()
 
     enqueue_host_mirror.assert_called_once_with(worker._forward_ready_event)
@@ -1426,18 +1464,7 @@ def test_hisparse_layer_mirror_only_inside_connector_step(monkeypatch):
     monkeypatch.setattr(worker, "_enqueue_row_dma", enqueue_row_dma)
     monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock)
 
-    worker.start_step(
-        SimpleNamespace(
-            host_cow_copies=[],
-            command=None,
-            host_block_ids=[],
-            row_mirrors={},
-            all_context_pages_on_device=True,
-            row_mirrors_from_device=False,
-            residency_updates={},
-        ),
-        None,
-    )
+    worker.start_step(_empty_hisparse_metadata(), None)
     handle.forward = HiSparseForwardState(host_mirror_required=True)
     worker._enqueue_layer_mirror(0)
     enqueue_row_dma.assert_called_once_with(

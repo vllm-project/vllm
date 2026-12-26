@@ -194,6 +194,9 @@ def allocate_hisparse_kv_caches(
     ]
     (host_size,) = {tensor.size for tensor in host_tensors}
     backing = host_pool.allocate(host_size)
+    if not isinstance(backing, torch.Tensor):
+        # Only tensor-backed regions belong in KVCacheMemory.
+        return kv_caches
     (host_group_id,) = kv_cache_config.host_group_ids
     host_specs = kv_cache_config.kv_cache_groups[host_group_id].kv_cache_specs
     for tensor in host_tensors:
@@ -317,7 +320,6 @@ def bind_hisparse_kv_caches(
     host_pool: HiSparseHostPool,
 ) -> list[HiSparseCacheHandle]:
     """Bind existing cache storage and block tables; return the bound handles."""
-    assert host_pool.registered is not None
     (host_group_id,) = kv_cache_config.host_group_ids
     host_specs = kv_cache_config.kv_cache_groups[host_group_id].kv_cache_specs
     kv_sharing_readers = get_kv_sharing_readers(forward_context)
@@ -402,11 +404,15 @@ def bind_hisparse_kv_caches(
                 or device_view.cache.stride() != hot.cache.stride()
             ):
                 raise RuntimeError("HiSparse device and hot layouts must match.")
-            host_cache = kv_caches[layer_name]
-            assert host_cache.untyped_storage().data_ptr() == (
-                host_pool.registered.untyped_storage().data_ptr()
-            )
-            if not isinstance(host_specs[layer_name], MLAAttentionSpec):
+            host_cache = None
+            if host_pool.registered is not None:
+                host_cache = kv_caches[layer_name]
+                assert host_cache.untyped_storage().data_ptr() == (
+                    host_pool.registered.untyped_storage().data_ptr()
+                )
+            if host_cache is not None and not isinstance(
+                host_specs[layer_name], MLAAttentionSpec
+            ):
                 token_rows = host_cache.transpose(1, 2)
                 try:
                     host_cache = token_rows.view(*token_rows.shape[:2], -1)
@@ -418,10 +424,15 @@ def bind_hisparse_kv_caches(
             for handle in (cache_handle, *readers):
                 handle.draft_layer = forward_context[layer_name].is_draft_layer
                 handle.runtime.host_pool = host_pool
-                handle.runtime.bind_host_cache(
-                    host_cache,
-                    registered_host_pool=host_pool.registered,
-                )
+                if host_cache is None:
+                    assert host_pool.binding is not None
+                    handle.runtime.bind_host_addresses(
+                        layer_name, host_pool.binding, kv_caches
+                    )
+                else:
+                    handle.runtime.bind_host_cache(
+                        host_cache, registered_host_pool=host_pool.registered
+                    )
             cache_handles.extend((cache_handle, *readers))
             # The hot slab is raw storage owned by the runtime, not a layer
             # cache: nothing downstream binds or registers it.
