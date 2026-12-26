@@ -3542,6 +3542,7 @@ fn unsupported_args_fail_startup() {
             "enable_tower_connector_lora",
         ),
         ("--enable-elastic-ep", "true", "enable_elastic_ep"),
+        ("--media-fetch-timeout", "{}", "media_fetch_timeout"),
         (
             "--enable-tokenizer-info-endpoint",
             "true",

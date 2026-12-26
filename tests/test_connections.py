@@ -206,7 +206,7 @@ def test_media_connector_deadline_interrupts_slow_stream(
     monkeypatch: pytest.MonkeyPatch,
     local_media_server: str,
 ) -> None:
-    monkeypatch.setattr(envs, "VLLM_IMAGE_FETCH_TIMEOUT", 0.2)
+    monkeypatch.setenv("VLLM_IMAGE_FETCH_TIMEOUT", "1")
     connector = MediaConnector(connection=HTTPConnection(reuse_client=False))
     start = time.monotonic()
 
@@ -215,7 +215,7 @@ def test_media_connector_deadline_interrupts_slow_stream(
     ):
         connector.fetch_image(f"{local_media_server}/drip")
 
-    assert time.monotonic() - start < 2
+    assert time.monotonic() - start < 4
 
 
 @pytest.mark.asyncio

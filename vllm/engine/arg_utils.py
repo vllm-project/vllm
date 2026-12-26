@@ -101,6 +101,7 @@ from vllm.config.model import (
     TokenizerMode,
 )
 from vllm.config.multimodal import (
+    MediaFetchTimeoutConfig,
     MMCacheType,
     MMEncoderTPMode,
     MMHasherAlgorithm,
@@ -650,6 +651,7 @@ class EngineArgs:
     media_io_kwargs: dict[str, dict[str, Any]] = get_field(
         MultiModalConfig, "media_io_kwargs"
     )
+    media_fetch_timeout: MediaFetchTimeoutConfig | dict[str, int] | None = None
     mm_processor_kwargs: dict[str, Any] | None = MultiModalConfig.mm_processor_kwargs
     mm_processor_cache_gb: float = MultiModalConfig.mm_processor_cache_gb
     mm_processor_cache_type: MMCacheType | None = (
@@ -1559,6 +1561,10 @@ class EngineArgs:
             "--media-io-kwargs", **multimodal_kwargs["media_io_kwargs"]
         )
         multimodal_group.add_argument(
+            "--media-fetch-timeout",
+            **{**multimodal_kwargs["media_fetch_timeout"], "default": None},
+        )
+        multimodal_group.add_argument(
             "--mm-processor-kwargs", **multimodal_kwargs["mm_processor_kwargs"]
         )
         multimodal_group.add_argument(
@@ -2152,6 +2158,7 @@ class EngineArgs:
             enable_mm_embeds=self.enable_mm_embeds,
             interleave_mm_strings=self.interleave_mm_strings,
             media_io_kwargs=self.media_io_kwargs,
+            media_fetch_timeout=self.media_fetch_timeout,
             skip_mm_profiling=self.skip_mm_profiling,
             config_format=self.config_format,
             mm_processor_kwargs=self.mm_processor_kwargs,
