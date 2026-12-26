@@ -7205,8 +7205,8 @@ async fn generate_text_output_mode_returns_text_cut_at_stop_string() {
             .map(|content| (content["token"].as_str().expect("token"), &content["bytes"]))
             .collect();
 
-        // Streaming holds `h` back until `hi` can no longer begin `i!`.
-        let expected_texts: &[&str] = if stream { &["", "h", ""] } else { &["h"] };
+        // Streaming releases `h` at once and holds `i`, which begins `i!`.
+        let expected_texts: &[&str] = if stream { &["h", "", ""] } else { &["h"] };
         assert_eq!(texts, expected_texts, "stream={stream}: {body}");
         assert_eq!(token_ids, b"hi!".map(u64::from), "stream={stream}");
         assert_eq!(

@@ -331,11 +331,11 @@ pub fn decode_chunks(tokenizer: &dyn Tokenizer, chunks: &[&str]) -> Vec<DecodedT
 /// Decode generated `token_ids` through the incremental decoder, as the
 /// frontend does, keeping each token's attribution.
 pub fn decode_ids(tokenizer: &dyn Tokenizer, token_ids: &[u32]) -> DecodedText {
-    let mut decoder = tokenizer.create_decode_stream(&[], false, 0);
+    let mut decoder = tokenizer.create_decode_stream(&[], false);
     for &token_id in token_ids {
         decoder.push_token(token_id).unwrap();
     }
-    decoder.flush(None).unwrap().1
+    decoder.flush().unwrap().1
 }
 
 /// Tokenizer that panics on any encode, decode or token lookup, for tests that
@@ -373,7 +373,6 @@ impl Tokenizer for PanickingTokenizer {
         &self,
         _prompt_token_ids: &[u32],
         _skip_special_tokens: bool,
-        _min_bytes_to_buffer: usize,
     ) -> Box<dyn IncrementalDecoder + '_> {
         panic!("unexpected tokenizer call: create_decode_stream")
     }
