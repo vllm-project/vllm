@@ -1167,8 +1167,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Warmup-param pass: warmup_kernels (run after the KV cache is sized)
         # pays for the fp32 logits pipeline, so the profiled peak must too.
         warmup_params = SamplingParams.for_sampler_warmup()
+        # To warm up top_k_top_p_sampling_from_logits with the path that uses most
+        # memory, we need to pass at least one request with top-k disabled.
+        topk_disabled = SamplingParams.for_sampler_warmup(top_k=-1)  # topk disabled
         for req_idx in range(num_reqs):
-            self.sampler.add_request(req_idx, warmup_params)
+            params = topk_disabled if req_idx == 0 else warmup_params
+            self.sampler.add_request(req_idx, params)
         self.sampler.apply_staged_writes()
         self.sampler(logits, dummy_input_batch)
 
