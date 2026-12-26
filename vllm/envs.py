@@ -226,6 +226,9 @@ if TYPE_CHECKING:
     VLLM_USE_DIRECT_DCP_A2A: bool | None = None
     VLLM_USE_DIRECT_DCP_Q_GATHER: bool | None = None
     VLLM_USE_DIRECT_DCP_KV_GATHER: bool | None = None
+    VLLM_DCP_TOPK_SEND_K: int | None = None
+    VLLM_DCP_TOPK_THRESHOLD_MERGE: bool = True
+    VLLM_DCP_TOPK_THRESHOLD_MIN_ROWS: int | None = None
     VLLM_DEEP_GEMM_WARMUP: Literal[
         "skip",
         "full",
@@ -2548,6 +2551,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_USE_DIRECT_DCP_KV_GATHER": lambda: maybe_convert_bool(
         os.getenv("VLLM_USE_DIRECT_DCP_KV_GATHER")
+    ),
+    # Shrunk direct DCP top-k exchange candidate count per rank (power of two
+    # below topk; 0 disables; default 512 at DCP >= 8 with interleave 1).
+    "VLLM_DCP_TOPK_SEND_K": lambda: (
+        int(v) if (v := os.getenv("VLLM_DCP_TOPK_SEND_K")) is not None else None
+    ),
+    # Distributed radix threshold search for large prefill DCP top-k merges.
+    "VLLM_DCP_TOPK_THRESHOLD_MERGE": lambda: bool(
+        int(os.getenv("VLLM_DCP_TOPK_THRESHOLD_MERGE", "1"))
+    ),
+    "VLLM_DCP_TOPK_THRESHOLD_MIN_ROWS": lambda: (
+        int(v)
+        if (v := os.getenv("VLLM_DCP_TOPK_THRESHOLD_MIN_ROWS")) is not None
+        else None
     ),
     # If set to 1, use Python spinloop extension to poll in a more efficient
     # way when using the mp backend.

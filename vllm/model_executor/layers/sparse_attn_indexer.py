@@ -130,7 +130,10 @@ def _assert_cutedsl_dcp_merge_supported(
 
 
 def _get_direct_dcp_topk_workspace(
-    device: torch.device, max_rows: int, topk_tokens: int
+    device: torch.device,
+    max_rows: int,
+    topk_tokens: int,
+    cp_interleave: int = 1,
 ) -> "DirectDCPTopKWorkspace | None":
     from vllm.model_executor.kernels.attention.dsa.dcp_topk_direct import (
         get_direct_dcp_topk_workspace,
@@ -143,6 +146,7 @@ def _get_direct_dcp_topk_workspace(
         max_rows,
         topk_tokens,
         envs.VLLM_USE_DIRECT_DCP_A2A,
+        cp_interleave=cp_interleave,
     )
 
 
@@ -206,15 +210,43 @@ def _merge_dcp_topk_global(
 
     score_bits = dcp_topk_score_bits(logits_dtype)
     id_bits = 32 if num_positions is None else dcp_topk_id_bits(num_positions)
-    if 0 < topk_indices.shape[0] <= direct_max_rows:
+    rows = topk_indices.shape[0]
+    if 0 < rows <= direct_max_rows:
         workspace = _get_direct_dcp_topk_workspace(
-            topk_indices.device, direct_max_rows, topk_tokens
+            topk_indices.device, direct_max_rows, topk_tokens, cp_interleave
         )
         assert workspace is not None
         workspace.merge(
             logits, topk_indices, cp_interleave, row_starts, score_bits, id_bits
         )
         return
+
+    threshold_min_rows = envs.VLLM_DCP_TOPK_THRESHOLD_MIN_ROWS
+    if threshold_min_rows is None:
+        # 7 serial all-reduces pay off once candidate all-gather traffic exceeds
+        # the round-trip floor (~3072 rows at DCP8, ~4096 rows at DCP4).
+        threshold_min_rows = 3072 if dcp_world_size >= 8 else 4096
+    if (
+        envs.VLLM_DCP_TOPK_THRESHOLD_MERGE
+        and num_positions is not None
+        and rows >= max(direct_max_rows + 1, threshold_min_rows)
+    ):
+        comm = getattr(get_dcp_group().device_communicator, "pynccl_comm", None)
+        if comm is not None and not comm.disabled:
+            from vllm.model_executor.kernels.attention.dsa.dcp_topk_threshold import (
+                DCPTopKThresholdMerge,
+            )
+
+            DCPTopKThresholdMerge.create(
+                logits,
+                topk_indices,
+                row_starts,
+                dcp_rank,
+                dcp_world_size,
+                cp_interleave,
+                num_positions,
+            ).run(lambda hist: comm.all_reduce(hist, hist))
+            return
 
     packed = torch.empty(
         (*topk_indices.shape, 2),
@@ -1562,7 +1594,10 @@ class SparseAttnIndexer(CustomOp):
             # Rendezvous now, while every rank is constructing the model.
             max_rows = get_dcp_workspace_max_num_tokens(vllm_config)
             workspace = _get_direct_dcp_topk_workspace(
-                topk_indices_buffer.device, max_rows, topk_tokens
+                topk_indices_buffer.device,
+                max_rows,
+                topk_tokens,
+                parallel_config.cp_kv_cache_interleave_size,
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
@@ -1573,6 +1608,23 @@ class SparseAttnIndexer(CustomOp):
             )
 
         if vllm_config.kernel_config.enable_jit_warmup:
+            if (
+                self.dcp_world_size > 1
+                and not self.use_pcp
+                and envs.VLLM_DCP_TOPK_THRESHOLD_MERGE
+                and current_platform.is_cuda()
+            ):
+                from vllm.model_executor.kernels.attention.dsa.dcp_topk_threshold import (  # noqa: E501
+                    register_threshold_merge_warmup,
+                )
+
+                register_threshold_merge_warmup(
+                    vllm_config,
+                    topk=topk_tokens,
+                    num_global_ids=vllm_config.model_config.max_model_len,
+                    dcp_rank=self.dcp_rank,
+                    dcp_world_size=self.dcp_world_size,
+                )
             from vllm.v1.attention.ops.common import (
                 _PACK_SEQ_TRITON_KERNEL,
                 _UNPACK_SEQ_TRITON_KERNEL,

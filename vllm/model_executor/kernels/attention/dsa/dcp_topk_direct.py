@@ -15,11 +15,17 @@ push, publish and select kernels; device-side waits keep the data dependencies.
 """
 
 import functools
+import time
 
 import torch
 
+import vllm.envs as envs
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.attention.dsa.dcp_topk_shrink import (
+    certify_and_fallback,
+    shrink_push,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.cp_common import DirectCPWorkspace, direct_cp_enabled
@@ -106,8 +112,17 @@ def _publish_and_wait_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+_SHRINK_STATS_LOG_INTERVAL_S = 60.0
+_SHRINK_FALLBACK_WARN_FRACTION = 0.01
+
+
 class DirectDCPTopKWorkspace(DirectCPWorkspace):
-    """Symmetric ping-pong inboxes for the DCP top-k candidate exchange."""
+    """Symmetric ping-pong inboxes for the DCP top-k candidate exchange.
+
+    When `send_k > 0`, sizes the symmetric inboxes for `send_k` candidates per
+    rank and uses the certified shrunk exchange (`dcp_topk_shrink`) with exact
+    fallback over full peer candidate lists.
+    """
 
     def __init__(
         self,
@@ -115,18 +130,33 @@ class DirectDCPTopKWorkspace(DirectCPWorkspace):
         device: torch.device,
         max_rows: int,
         candidates_per_rank: int,
+        send_k: int = 0,
     ) -> None:
+        if send_k:
+            world_size = group.size()
+            assert 0 < send_k < candidates_per_rank and send_k & (send_k - 1) == 0, (
+                f"VLLM_DCP_TOPK_SEND_K must be a power of two below "
+                f"{candidates_per_rank}, got {send_k}"
+            )
+            assert world_size * send_k > candidates_per_rank, (
+                f"VLLM_DCP_TOPK_SEND_K={send_k} x {world_size} ranks "
+                f"must exceed {candidates_per_rank} candidates per rank"
+            )
+            assert world_size * send_k % 512 == 0, (
+                f"Expected a multiple of 512 sent candidates per row, got "
+                f"{world_size} ranks x {send_k}"
+            )
         super().__init__(group, device, num_ubatches=1)
         self.max_rows = max_rows
         self.candidates_per_rank = candidates_per_rank
+        self.send_k = send_k
         self.use_pdl = current_platform.is_arch_support_pdl()
+        inbox_k = send_k or candidates_per_rank
         # [ubatch, ping-pong slot, row, source rank, candidate, (score, token id)]
-        inbox_shape = (1, 2, max_rows, self.world_size, candidates_per_rank, 2)
+        inbox_shape = (1, 2, max_rows, self.world_size, inbox_k, 2)
         inboxes, peer_inbox_ptrs = self._allocate(inbox_shape, torch.float32)
         signals, peer_signal_ptrs = self._allocate((1, 1), torch.int64)
-        self.inboxes = inboxes[0].reshape(
-            2, max_rows, self.world_size * candidates_per_rank, 2
-        )
+        self.inboxes = inboxes[0].reshape(2, max_rows, self.world_size * inbox_k, 2)
         self.peer_inbox_ptrs = peer_inbox_ptrs[0]
         # This rank's published epoch; its parity selects the inbox to write.
         self.write_seq = signals[0]
@@ -134,6 +164,26 @@ class DirectDCPTopKWorkspace(DirectCPWorkspace):
         self.packed = torch.empty(
             (max_rows, candidates_per_rank, 2), dtype=torch.float32, device=device
         )
+        if send_k:
+            self.kth_keys = torch.zeros((max_rows, 2), dtype=torch.int32, device=device)
+            bounds, peer_bound_ptrs = self._allocate(
+                (1, 2, max_rows, self.world_size), torch.int64
+            )
+            full, peer_full_ptrs = self._allocate(
+                (1, 2, max_rows, candidates_per_rank, 2), torch.float32
+            )
+            self.bounds = bounds[0]
+            self.peer_bound_ptrs = peer_bound_ptrs[0]
+            self.full = full[0]
+            self.peer_full_ptrs = peer_full_ptrs[0]
+            self.stats = torch.zeros(2, dtype=torch.int64, device=self.device)
+            self._stats_host = torch.zeros(
+                2, dtype=torch.int64, device="cpu", pin_memory=True
+            )
+            self._stats_ready = torch.cuda.Event()
+            self._next_stats_log = 0.0
+            self._logged_stats = (0, 0)
+            self._warned_fallback = False
 
     def merge(
         self,
@@ -162,6 +212,46 @@ class DirectDCPTopKWorkspace(DirectCPWorkspace):
             cp_interleave,
             row_starts,
         )
+        if self.send_k:
+            shrink_push(
+                self.packed[:rows],
+                self.full,
+                self.peer_inbox_ptrs,
+                self.peer_bound_ptrs,
+                self.write_seq,
+                self.rank,
+                self.world_size,
+                self.send_k,
+                self.use_pdl,
+            )
+            _publish_and_wait_kernel[(1,)](
+                self.peer_signal_ptrs,
+                my_rank=self.rank,
+                world_size=self.world_size,
+                block_size=triton.next_power_of_2(self.world_size),
+                max_spins=100_000_000,
+                launch_pdl=self.use_pdl,
+            )
+            stable_topk_from_pingpong_candidates_cutedsl(
+                self.inboxes,
+                self.write_seq,
+                self.candidates_per_rank,
+                out=topk_indices,
+                use_pdl=self.use_pdl,
+                kth_keys=self.kth_keys,
+            )
+            certify_and_fallback(
+                self.kth_keys.view(torch.int64).view(-1),
+                self.bounds,
+                self.peer_full_ptrs,
+                self.write_seq,
+                topk_indices,
+                self.stats,
+                self.use_pdl,
+            )
+            self._maybe_log_stats()
+            return
+
         num_elems = rows * self.candidates_per_rank * 2
         block_size = 1024
         _push_candidates_kernel[(triton.cdiv(num_elems, block_size),)](
@@ -194,6 +284,41 @@ class DirectDCPTopKWorkspace(DirectCPWorkspace):
             id_bits=id_bits,
         )
 
+    def _maybe_log_stats(self) -> None:
+        now = time.monotonic()
+        if now < self._next_stats_log or torch.cuda.is_current_stream_capturing():
+            return
+        if self._next_stats_log and self._stats_ready.query():
+            merged, fallback = self._stats_host.tolist()
+            logger.debug(
+                "DCP top-k shrink (send_k=%d): %d rows merged, %d fell back to "
+                "the full candidates (%.4f%%).",
+                self.send_k,
+                merged,
+                fallback,
+                100.0 * fallback / max(merged, 1),
+            )
+            rows = merged - self._logged_stats[0]
+            fell_back = fallback - self._logged_stats[1]
+            if (
+                not self._warned_fallback
+                and fell_back > _SHRINK_FALLBACK_WARN_FRACTION * rows
+            ):
+                self._warned_fallback = True
+                logger.warning(
+                    "DCP top-k shrink (send_k=%d): %d of %d rows (%.2f%%) fell "
+                    "back to the full candidates since the last check; set "
+                    "VLLM_DCP_TOPK_SEND_K=0 to disable shrunk exchange.",
+                    self.send_k,
+                    fell_back,
+                    rows,
+                    100.0 * fell_back / max(rows, 1),
+                )
+            self._logged_stats = (merged, fallback)
+        self._stats_host.copy_(self.stats, non_blocking=True)
+        self._stats_ready.record()
+        self._next_stats_log = now + _SHRINK_STATS_LOG_INTERVAL_S
+
 
 @functools.cache
 def get_direct_dcp_topk_workspace(
@@ -202,19 +327,34 @@ def get_direct_dcp_topk_workspace(
     max_rows: int,
     candidates_per_rank: int,
     use_direct: bool | None,
+    cp_interleave: int = 1,
 ) -> DirectDCPTopKWorkspace | None:
     """Collective on first call (symmetric-memory rendezvous): every DCP rank
     must call it with the same arguments, outside CUDA graph capture."""
     if not direct_cp_enabled(group, torch.float32, use_direct):
         return None
     assert group.device_group is not None
+    send_k = envs.VLLM_DCP_TOPK_SEND_K
+    if send_k is None:
+        send_k = 0
+        if (
+            group.world_size >= 8
+            and cp_interleave == 1
+            and 512 < candidates_per_rank < group.world_size * 512
+        ):
+            send_k = 512
     workspace = DirectDCPTopKWorkspace(
-        group.device_group, device, max_rows, candidates_per_rank
+        group.device_group,
+        device,
+        max_rows,
+        candidates_per_rank,
+        send_k=send_k,
     )
     logger.info_once(
         "Using symmetric-memory direct DCP top-k candidate exchange "
-        "(max_rows=%d, candidates_per_rank=%d).",
+        "(max_rows=%d, candidates_per_rank=%d, send_k=%d).",
         max_rows,
         candidates_per_rank,
+        workspace.send_k,
     )
     return workspace
