@@ -4117,6 +4117,44 @@ def test_cache_reset_without_in_flight_jobs_holds_nothing():
         scheduler.shutdown()
 
 
+def test_tiering_on_preemption_cascades_to_secondary(tmp_path, monkeypatch):
+    """Tiering preemption spills cascade to secondary with no eager stores."""
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
+    )
+    model = tmp_path / "model"
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
+    scheduler, manager = _make_tiering_engine_scheduler(
+        [{"type": "example"}],
+        num_blocks=16,
+        model=str(model),
+        store_trigger="on_preemption",
+    )
+    try:
+        secondary = manager.secondary_tiers[0]
+        assert isinstance(secondary, ExampleSecondaryTierManager)
+        req = create_request(request_id=0, num_tokens=8, block_size=4)
+        scheduler.add_request(req)
+        out = scheduler.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata) and not meta.store_jobs
+        scheduler.update_from_output(out, create_model_runner_output([req]))
+
+        pool = scheduler.kv_cache_manager.block_pool
+        held = pool.get_new_blocks(pool.get_num_free_blocks())
+        try:
+            out = scheduler.schedule()
+            assert out.preempted_req_ids == {req.request_id}
+            meta = out.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata) and meta.store_jobs
+            _report_jobs(scheduler, out, set(meta.store_jobs))
+            assert len(secondary.chunks) == 2
+        finally:
+            pool.free_blocks(held)
+    finally:
+        scheduler.shutdown()
+
+
 def test_cascade_from_the_last_store_keeps_engine_stepping():
     """The store reports reach the manager in one call, and the cascade they
     start keeps the engine stepping until the secondary tier is done."""
