@@ -2,9 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
+import torch
 
 from vllm.assets.audio import AudioAsset
-from vllm.model_executor.models.moss_audio import MOSS_AUDIO_PLACEHOLDER
+from vllm.model_executor.models.moss_audio import (
+    MOSS_AUDIO_PLACEHOLDER,
+    MossAudioEncoder,
+    MossAudioEncoderConfig,
+)
 from vllm.platforms import current_platform
 
 from ...registry import HF_EXAMPLE_MODELS
@@ -37,6 +42,52 @@ HF_ACCURACY_SKIP_REASON = (
     "HF AutoModelForCausalLM cannot load remote MOSS-Audio configs; "
     "vLLM generation coverage is provided by the smoke tests below."
 )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA sync debug mode"
+)
+@torch.inference_mode()
+def test_moss_audio_encoder_without_host_sync(dist_init) -> None:
+    """A padded batch matches per-clip encoding without blocking on the GPU."""
+    torch.manual_seed(0)
+    config = MossAudioEncoderConfig(
+        d_model=64,
+        output_dim=64,
+        num_mel_bins=16,
+        encoder_layers=2,
+        encoder_attention_heads=2,
+        encoder_ffn_dim=128,
+        downsample_hidden_size=8,
+        n_window=16,
+        conv_chunksize=2,
+        deepstack_encoder_layer_indexes=[0],
+    )
+    encoder = MossAudioEncoder(config).to(current_platform.device_type).eval()
+    for parameter in encoder.parameters():
+        parameter.normal_(std=0.2)
+
+    # Multiples of 8 keep the strided convolutions from reading past a clip's end.
+    feature_lens = torch.tensor([8, 24, 40, 64])
+    features = torch.randn(
+        4, config.num_mel_bins, 64, device=current_platform.device_type
+    )
+    singles = [encoder(features[i : i + 1], feature_lens[i : i + 1]) for i in range(4)]
+    previous_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        hidden, deepstack = encoder(features, feature_lens)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_mode)
+
+    for actual, expected in (
+        (hidden, [single[0] for single in singles]),
+        (deepstack[0], [single[1][0] for single in singles]),
+    ):
+        torch.testing.assert_close(
+            actual, torch.cat(expected, dim=1), rtol=1e-4, atol=1e-4
+        )
 
 
 @pytest.mark.core_model

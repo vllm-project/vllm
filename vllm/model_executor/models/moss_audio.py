@@ -59,8 +59,8 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -594,9 +594,10 @@ class MossAudioEncoder(nn.Module):
             x = x[:, :max_len, :]
         x = x + self.embed_positions(x.shape[1], x.device).to(x.dtype)
 
-        attention_mask = (
-            torch.arange(x.size(1), device=x.device)[None, :]
-            < downsampled_lengths[:, None]
+        attention_mask = async_tensor_h2d(
+            torch.arange(x.size(1), device="cpu")[None, :]
+            < downsampled_lengths[:, None],
+            device=x.device,
         )
 
         deepstack_hidden_states: list[torch.Tensor | None] = []
@@ -632,17 +633,15 @@ class MossAudioEncoder(nn.Module):
         feature_lens: torch.Tensor | None = None,
         output_deepstack_hidden_states: bool = True,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
+        if feature_lens is not None:
+            feature_lens = feature_lens.to(device="cpu", dtype=torch.long)
         if input_features.dim() == 3:
             if feature_lens is None:
                 feature_lens = torch.full(
                     (input_features.size(0),),
                     input_features.size(-1),
                     dtype=torch.long,
-                    device=input_features.device,
-                )
-            else:
-                feature_lens = feature_lens.to(
-                    device=input_features.device, dtype=torch.long
+                    device="cpu",
                 )
             valid_chunks = [
                 input_features[i, :, : int(feature_lens[i].item())]
@@ -658,12 +657,8 @@ class MossAudioEncoder(nn.Module):
         if feature_lens is None:
             feature_lens = torch.tensor(
                 [int(input_features.shape[1])],
-                device=input_features.device,
+                device="cpu",
                 dtype=torch.long,
-            )
-        else:
-            feature_lens = feature_lens.to(
-                device=input_features.device, dtype=torch.long
             )
 
         chunk_num = torch.ceil(
@@ -690,8 +685,13 @@ class MossAudioEncoder(nn.Module):
             if feature_lens_after_cnn.numel() > 0
             else 0
         )
-        indices = torch.arange(t_down_max, device=padded_feature.device)
-        padded_mask_after_cnn = indices[None, :] < feature_lens_after_cnn[:, None]
+        valid = (
+            torch.arange(t_down_max, device="cpu")[None, :]
+            < feature_lens_after_cnn[:, None]
+        )
+        valid_indices = async_tensor_h2d(
+            valid.flatten().nonzero().squeeze(1), device=padded_feature.device
+        )
 
         num_deepstack = len(self.deepstack_encoder_layer_indexes)
         should_output_deepstack = output_deepstack_hidden_states and num_deepstack > 0
@@ -732,7 +732,9 @@ class MossAudioEncoder(nn.Module):
                 dtype=padded_feature.dtype,
             )
 
-        last_hidden_state = padded_embed[padded_mask_after_cnn].unsqueeze(0)
+        last_hidden_state = (
+            padded_embed.flatten(0, 1).index_select(0, valid_indices).unsqueeze(0)
+        )
 
         deepstack_states: tuple[torch.Tensor, ...] | None = None
         if should_output_deepstack:
@@ -740,7 +742,9 @@ class MossAudioEncoder(nn.Module):
             for chunks_list in deepstack_padded_embeds:
                 if chunks_list:
                     ds = torch.cat(chunks_list, dim=0)
-                    collected.append(ds[padded_mask_after_cnn].unsqueeze(0))
+                    collected.append(
+                        ds.flatten(0, 1).index_select(0, valid_indices).unsqueeze(0)
+                    )
                 else:
                     collected.append(
                         torch.empty(
@@ -1712,19 +1716,16 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
         """
         audio_data = audio_input["audio_data"]
         audio_data_seqlens = audio_input["audio_data_seqlens"]
-        # The encoder chunks the input by per-audio feature lengths, which
-        # needs Python ints for `split`/`pad_sequence`.
         want_deepstack = len(self.deepstack_audio_merger_list) > 0
-        with gpu_sync_allowed():
-            last_hidden_state, deepstack = self.audio_encoder(
-                audio_data.to(self.audio_encoder.dtype),
-                feature_lens=audio_data_seqlens,
-                output_deepstack_hidden_states=want_deepstack,
-            )
-            audio_embeds = self.audio_adapter(last_hidden_state)
-            audio_lengths = MossAudioEncoder._compute_downsampled_length(
-                audio_data_seqlens.to(device=audio_embeds.device, dtype=torch.long)
-            ).tolist()
+        last_hidden_state, deepstack = self.audio_encoder(
+            audio_data.to(self.audio_encoder.dtype),
+            feature_lens=audio_data_seqlens,
+            output_deepstack_hidden_states=want_deepstack,
+        )
+        audio_embeds = self.audio_adapter(last_hidden_state)
+        audio_lengths = MossAudioEncoder._compute_downsampled_length(
+            audio_data_seqlens
+        ).tolist()
         main_embeddings = tuple(audio_embeds.squeeze(0).split(audio_lengths, dim=0))
 
         deepstack_embeddings: list[tuple[torch.Tensor, ...]] = []
