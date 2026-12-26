@@ -268,7 +268,7 @@ kv_hints = KvHintsEnvelope(
 
 | Action | Payload | Effect |
 | --- | --- | --- |
-| `cpu.retain` | `lease_id`, optional `ttl_s` | When the request finishes, the CPU chunks it stored or reused join the lease, which expires `ttl_s` seconds later. A retain on a live lease adds the request's chunks and can extend the expiry, never shorten it. |
+| `cpu.retain` | `lease_id`, optional `ttl_s` | When the request finishes, the CPU chunks it stored or reused join the lease, which expires `ttl_s` seconds later. While the request runs, those chunks are retained too. A retain on a live lease adds the request's chunks and can extend the expiry, never shorten it. |
 | `cpu.release` | `lease_id` | Ends the lease when the request arrives, and cancels the retains of that lease that other unfinished requests carry. |
 | `cpu.invalidate` | `lease_id`, or `scope: "request"` | With `lease_id`, ends the lease like `cpu.release` and drops its chunks from the CPU tier. With `scope: "request"`, drops the chunks the request stores when it finishes. Either way a chunk that another live lease retains stays, and a chunk in use is dropped once its transfers finish. |
 
@@ -278,7 +278,7 @@ kv_hints = KvHintsEnvelope(
 - A lease ends when its TTL passes, on `cpu.release` or `cpu.invalidate`, or when the CPU cache is reset. The tier tracks up to 64,000 leases; a `cpu.retain` that would start another one is dropped.
 - An envelope whose `protocol_version` is not `0.1` is skipped, and so is a `cpu.*` action of another type, or one whose `action_version` major is not `1`, whose `action_id` repeats an earlier one in the envelope, or whose `lease_id`, `scope` or `ttl_s` is invalid. `vllm:kv_offload_hint_actions` counts each action by outcome (see [KV hint action metrics](#kv-hint-action-metrics)).
 
-`vllm:kv_offload_cpu_cache_retained_perc` reports the share of the tier that live leases hold (see [CPU cache occupancy metrics](#cpu-cache-occupancy-metrics)).
+`vllm:kv_offload_cpu_cache_retained_perc` reports the share of the tier that live leases and unfinished requests with a `cpu.retain` hold (see [CPU cache occupancy metrics](#cpu-cache-occupancy-metrics)).
 
 ## CPU cache occupancy metrics
 
@@ -290,7 +290,7 @@ The CPU tier publishes five gauges, and they answer different questions. The `us
 | `vllm:kv_offload_cpu_cache_write_usage_perc` | Chunks pinned by in-flight stores | The store half of the gauge above. |
 | `vllm:kv_offload_cpu_cache_read_usage_perc` | Chunks pinned by in-flight loads | The load half of the gauge above. |
 | `vllm:kv_offload_cpu_cache_resident_perc` | Allocated chunks minus free chunks | How full the tier is, whatever the chunks are doing: 1.0 means every chunk slot holds KV. |
-| `vllm:kv_offload_cpu_cache_retained_perc` | Resident chunks that carry a live lease | The share leases keep alive. It is a subset of the resident share, so subtracting it gives the room an unleased store can still claim. |
+| `vllm:kv_offload_cpu_cache_retained_perc` | Resident chunks that carry a live lease or that an unfinished request with a `cpu.retain` uses | The share that hints keep alive. It is a subset of the resident share, so subtracting it gives the room an unleased store can still claim. |
 
 All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_config_info`, so a chunk counts once however many leases it carries. A retained gauge that falls while the resident gauge stays near 1.0 means leased KV is being evicted to make room.
 

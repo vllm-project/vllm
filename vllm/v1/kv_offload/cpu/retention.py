@@ -3,8 +3,8 @@
 import heapq
 import time
 from collections import Counter
-from collections.abc import Collection, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Iterable, Sequence
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from vllm.logger import init_logger
@@ -45,13 +45,24 @@ class _Lease:
     expires_at: float
 
 
+@dataclass(slots=True)
+class _PendingRetain:
+    """The retains of an unfinished request, granted when it finishes."""
+
+    message_id: str
+    ttl_by_lease: dict[str, float]
+    # Chunks the request stored or reused, retained until the grant.
+    held: dict[OffloadKey, ChunkStatus] = field(default_factory=dict)
+
+
 class RetentionLeases:
     """Applies `cpu.*` KV hints: retains and releases as best-effort leases,
     invalidates as keys the manager drops from the cache.
 
     A lease raises `lease_cnt` on its resident chunks; the policy only learns
     about 0<->1 transitions. Evicted keys stay in their lease until it is
-    refreshed, so a re-store while the lease is live is retained again.
+    refreshed, so a re-store while the lease is live is retained again. An
+    unfinished request that carries a retain holds its chunks the same way.
     """
 
     def __init__(self, policy: CachePolicy, default_ttl_s: float) -> None:
@@ -62,15 +73,34 @@ class RetentionLeases:
         self._key_to_leases: dict[OffloadKey, set[str]] = {}
         # (expires_at, lease_id); entries older than the lease are skipped.
         self._expiry_heap: list[tuple[float, str]] = []
-        # req_id -> (envelope message_id, lease_id -> ttl_s) for active
-        # requests, granted on finish.
-        self._pending_retains: dict[str, tuple[str, dict[str, float]]] = {}
+        self._pending_retains: dict[str, _PendingRetain] = {}  # by req_id
         # Keys whose resident chunk carries a lease. A set rather than a count:
         # every edge is then idempotent, so a repeated insert or a chunk that
         # leaves twice cannot skew it, and a gauge read never walks the leases.
         self._retained_resident: set[OffloadKey] = set()
         # (action_type, outcome) -> count for vllm:kv_offload_hint_actions.
         self._action_outcomes: Counter[tuple[str, str]] = Counter()
+
+    def _add_lease(self, key: OffloadKey, chunk: ChunkStatus) -> None:
+        chunk.lease_cnt += 1
+        if chunk.lease_cnt == 1:
+            self._retained_resident.add(key)
+            self._policy.on_retention_changed(key, True)
+
+    def _drop_lease(self, key: OffloadKey, chunk: ChunkStatus) -> None:
+        # Update lease_cnt first: policies read chunk.retained in the hook.
+        chunk.lease_cnt -= 1
+        assert chunk.lease_cnt >= 0
+        if chunk.lease_cnt == 0:
+            self._retained_resident.discard(key)
+            self._policy.on_retention_changed(key, False)
+
+    def _pop_pending(self, req_id: str) -> None:
+        """Forget a request's retains and let go of the chunks it held."""
+        for key, chunk in self._pending_retains.pop(req_id).held.items():
+            # An evicted chunk took its lease_cnt with it.
+            if self._policy.get(key) is chunk:
+                self._drop_lease(key, chunk)
 
     def _unlink(self, key: OffloadKey, lease_id: str) -> None:
         lease_ids = self._key_to_leases[key]
@@ -91,25 +121,19 @@ class RetentionLeases:
         for key in keys:
             self._unlink(key, lease_id)
             if (chunk := self._policy.get(key)) is not None:
-                # Update lease_cnt first: policies read chunk.retained in the hook.
-                chunk.lease_cnt -= 1
-                assert chunk.lease_cnt >= 0
-                if chunk.lease_cnt == 0:
-                    self._retained_resident.discard(key)
-                    self._policy.on_retention_changed(key, False)
+                self._drop_lease(key, chunk)
         return keys
 
     def _release(self, lease_id: str, message_id: str) -> set[OffloadKey]:
         """Release a lease and return the keys it held."""
         # A release also cancels retains pending on active requests, except
         # those from its own envelope: n>1 children share one and each applies it.
-        for req_id, (pending_message_id, retains) in list(
-            self._pending_retains.items()
-        ):
-            if pending_message_id == message_id:
+        for req_id, pending in list(self._pending_retains.items()):
+            if pending.message_id == message_id:
                 continue
+            retains = pending.ttl_by_lease
             if retains.pop(lease_id, None) is not None and not retains:
-                del self._pending_retains[req_id]
+                self._pop_pending(req_id)
         if lease_id not in self._leases:
             return set()
         keys = self._remove_lease(lease_id)
@@ -150,10 +174,7 @@ class RetentionLeases:
             if key not in lease.keys:
                 lease.keys.add(key)
                 self._key_to_leases.setdefault(key, set()).add(lease_id)
-                chunk.lease_cnt += 1
-                if chunk.lease_cnt == 1:
-                    self._retained_resident.add(key)
-                    self._policy.on_retention_changed(key, True)
+                self._add_lease(key, chunk)
         return len(resident)
 
     def sweep_expired(self, now: float | None = None) -> None:
@@ -185,11 +206,23 @@ class RetentionLeases:
         for lease_id in actions.releases:
             self._release(lease_id, hints.message_id)
         if actions.retains:
-            self._pending_retains[req_context.req_id] = (
-                hints.message_id,
-                actions.retains,
+            self._pending_retains[req_context.req_id] = _PendingRetain(
+                hints.message_id, actions.retains
             )
         return HintInvalidations(invalidated, actions.invalidate_request)
+
+    def hold(self, req_context: ReqContext, keys: Iterable[OffloadKey]) -> None:
+        """Retain the resident chunks among `keys` until the request finishes, if
+        it carries a retain."""
+        pending = self._pending_retains.get(req_context.req_id)
+        if pending is None:
+            return
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is None or chunk.invalidated or pending.held.get(key) is chunk:
+                continue
+            pending.held[key] = chunk
+            self._add_lease(key, chunk)
 
     def on_request_finished(
         self, req_context: ReqContext, keys: Collection[OffloadKey]
@@ -200,10 +233,10 @@ class RetentionLeases:
         not_cached if the key is not resident or already invalidated, and
         lease_limit if a new lease hit `MAX_LEASES`.
         """
-        pending = self._pending_retains.pop(req_context.req_id, None)
+        pending = self._pending_retains.get(req_context.req_id)
         if pending is None:
             return HintKeyOutcomes()
-        _, retains = pending
+        retains = pending.ttl_by_lease
         now = time.monotonic()
         self.sweep_expired(now)
         resident = [
@@ -214,6 +247,8 @@ class RetentionLeases:
         applied = 0
         for lease_id, ttl_s in retains.items():
             applied += self._grant(lease_id, resident, now + ttl_s)
+        # After the grants, so that the chunks stay retained in between.
+        self._pop_pending(req_context.req_id)
         return HintKeyOutcomes(
             applied=applied,
             not_cached=len(retains) * (len(keys) - len(resident)),
@@ -244,9 +279,13 @@ class RetentionLeases:
         """
         self._retained_resident.discard(key)
 
+    def is_leased(self, key: OffloadKey) -> bool:
+        """Whether a live lease covers the key; a hold alone does not count."""
+        return key in self._key_to_leases
+
     @property
     def resident_retained(self) -> int:
-        """Number of resident chunks covered by a live lease."""
+        """Number of resident chunks that a live lease covers or a request holds."""
         return len(self._retained_resident)
 
     def reset_cache(self) -> None:

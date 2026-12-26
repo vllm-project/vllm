@@ -475,6 +475,110 @@ def test_retained_evicted_last_and_still_evictable(
     assert mgr.lookup([k4], _ctx())[0] is LookupResult.HIT
 
 
+def _start_turn(
+    mgr: CPUOffloadingManager, keys: list[OffloadKey], *actions: KvHintAction
+) -> ReqContext:
+    """Run a request that stores keys, up to the point where it would finish."""
+    turn = _ctx(*actions)
+    mgr.on_new_request(turn)
+    positions = positions_for(keys)
+    assert mgr.prepare_store(keys, positions, turn, trigger=_TRIGGER) is not None
+    mgr.complete_store(keys, positions, turn, trigger=_TRIGGER)
+    return turn
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_unfinished_request_with_retain_keeps_the_chunks_it_stored(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=3, cache_policy=policy)
+    k1, k2, k3, k4 = (_key(n) for n in range(1, 5))
+    _store(mgr, [k1], retain="other session")
+
+    turn = _start_turn(mgr, [k2, k3], _act("cpu.retain", lease_id="session"))
+    # The turn has no lease yet, but its chunks are the newest ones.
+    assert _store(mgr, [k4]) == [k1]
+
+    # A release cancels the retain, and the chunks lose their protection.
+    _send(mgr, _act("cpu.release", lease_id="session"))
+    assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+    mgr.on_request_finished(turn)
+    assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+
+
+def test_unfinished_request_with_retain_keeps_the_chunks_it_reuses(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1], retain="session", ttl_s=10.0)
+    clock.advance(10.0)
+    _store(mgr, [k2], retain="other session")
+
+    # The session's lease has expired when its next turn loads k1.
+    turn = _ctx(_act("cpu.retain", lease_id="session", ttl_s=10.0))
+    mgr.on_new_request(turn)
+    mgr.prepare_load([k1], [16], turn)
+    mgr.complete_load([k1], turn)
+    assert _store(mgr, [k3]) == [k2]
+
+    mgr.on_request_finished(turn)
+    clock.advance(10.0)
+    mgr.on_schedule_end(_STEP)
+    assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+
+
+def test_unfinished_request_with_retain_keeps_a_chunk_another_request_stored(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1], retain="other session")
+
+    turn = _ctx(_act("cpu.retain", lease_id="session", ttl_s=10.0))
+    mgr.on_new_request(turn)
+    assert mgr.prepare_store([k2], [16], turn, trigger=_TRIGGER) is not None
+    mgr.complete_store([k2], [16], turn, trigger=_TRIGGER, success=False)
+    # Another request stores the chunk before the turn offers it again, twice.
+    _store(mgr, [k2])
+    for _ in range(2):
+        mgr.prepare_store([k2], [16], turn, trigger=_TRIGGER)
+    assert _store(mgr, [k3]) == [k1]
+
+    mgr.on_request_finished(turn)
+    clock.advance(10.0)
+    mgr.on_schedule_end(_STEP)
+    assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+
+
+def test_unfinished_request_lets_go_of_an_evicted_chunk(clock: _FakeClock) -> None:
+    mgr = CPUOffloadingManager(num_chunks=1)
+    k1, k2 = _key(1), _key(2)
+    _start_turn(mgr, [k1], _act("cpu.retain", lease_id="session"))
+    # A retained chunk still makes room when nothing else is left.
+    assert _store(mgr, [k2]) == [k1]
+    _store(mgr, [k1], retain="other session")
+
+    # The end of the turn's hold does not touch the lease on the new copy.
+    _send(mgr, _act("cpu.release", lease_id="session"))
+    assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 1.0
+
+
+def test_unfinished_request_does_not_keep_the_chunks_it_invalidates(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1], retain="other session")
+    actions = (
+        _act("cpu.retain", lease_id="session"),
+        _act("cpu.invalidate", scope="request"),
+    )
+    turn = _start_turn(mgr, [k2], *actions)
+    mgr.prepare_store([k2], [16], turn, trigger=_TRIGGER)
+    assert _store(mgr, [k3]) == [k2]
+
+
 @pytest.mark.parametrize("policy", ["lru", "arc"])
 def test_ttl_default_and_clamp(clock: _FakeClock, policy: str) -> None:
     mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy)
