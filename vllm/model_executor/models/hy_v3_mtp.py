@@ -257,6 +257,12 @@ class HYV3MTP(nn.Module):
         v = v.reshape(-1, hidden_size)
         return torch.concat((q, k, v))
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return (
+            name not in ("model.embed_tokens.weight", "lm_head.weight")
+            and get_spec_layer_idx_from_weight_name(self.config, name) is None
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         if self.quant_config is not None and (
             cache_scale_mapper := self.quant_config.get_cache_scale_mapper()

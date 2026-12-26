@@ -210,15 +210,16 @@ class ErnieMTP(nn.Module):
     ) -> torch.Tensor | None:
         return self.model.compute_logits(hidden_states, self.lm_head, spec_step_idx)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
         # Checkpoint bundles the full base model; only MTP, embed_tokens and
         # lm_head weights belong to this module.
-        def _filter(
-            weights: Iterable[tuple[str, torch.Tensor]],
-        ) -> Iterable[tuple[str, torch.Tensor]]:
-            for name, weight in weights:
-                if any(k in name for k in ("mtp", "embed_tokens", "lm_head")):
-                    yield name, weight
+        return not any(k in name for k in ("mtp", "embed_tokens", "lm_head"))
 
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        mtp_weights = (
+            (name, weight)
+            for name, weight in weights
+            if not self.is_unused_checkpoint_weight(name)
+        )
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(_filter(weights), mapper=self.hf_to_vllm_mapper)
+        return loader.load_weights(mtp_weights, mapper=self.hf_to_vllm_mapper)

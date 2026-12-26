@@ -257,6 +257,14 @@ class MiMoV2MTP(nn.Module):
     ) -> torch.Tensor | None:
         return self.model.compute_logits(hidden_states, self.lm_head, spec_step_idx)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        # Only load MTP-related weights, shared embeddings, and lm_head
+        return (
+            "model.mtp" not in name
+            and "model.embed_tokens" not in name
+            and not name.startswith("lm_head")
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         tp_rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
@@ -283,12 +291,7 @@ class MiMoV2MTP(nn.Module):
             if "rotary_emb.inv_freq" in name:
                 continue
 
-            # Only load MTP-related weights, shared embeddings, and lm_head
-            if (
-                "model.mtp" not in name
-                and "model.embed_tokens" not in name
-                and not name.startswith("lm_head")
-            ):
+            if self.is_unused_checkpoint_weight(name):
                 continue
 
             # Fused qkv_proj: the fp8 weight and its block scales arrive as
