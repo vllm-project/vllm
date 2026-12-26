@@ -151,7 +151,7 @@ def test_invalid_slice_kwargs_are_client_errors(mm_device_do_normalize, mm_kwarg
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     image = np.zeros((896, 896, 3), dtype=np.uint8)
 
-    with pytest.raises(ValueError, match="Failed to apply"):
+    with pytest.raises(ValueError, match="Failed to apply MiniCPMV"):
         processor(
             "(<image>./</image>)",
             mm_items=processor.info.parse_mm_data({"image": image}),
