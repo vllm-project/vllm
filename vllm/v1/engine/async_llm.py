@@ -61,6 +61,7 @@ from vllm.v1.engine import (
     CheckpointState,
     EngineCoreRequest,
     EngineHealthState,
+    ExpertReshufflePolicy,
     KVCacheGroupMetadata,
     PauseMode,
 )
@@ -1451,17 +1452,34 @@ class AsyncLLM(EngineClient):
             raise
 
     async def scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int = 300
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int = 300,
+        *,
+        expert_reshuffle_policy: ExpertReshufflePolicy = "rebalance",
     ):
         """Scale the elastic EP data parallel size."""
         async with self._elastic_ep_lock:
-            await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
+            await self._scale_elastic_ep(
+                new_data_parallel_size, drain_timeout, expert_reshuffle_policy
+            )
 
     async def _scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int
+        self,
+        new_data_parallel_size: int,
+        drain_timeout: int,
+        expert_reshuffle_policy: ExpertReshufflePolicy,
     ) -> None:
         parallel_config = self.vllm_config.parallel_config
         old_data_parallel_size = parallel_config.data_parallel_size
+        if expert_reshuffle_policy == "restore":
+            if new_data_parallel_size <= old_data_parallel_size:
+                raise ValueError("expert_reshuffle_policy='restore' requires scale-up")
+            eplb = parallel_config.eplb_config
+            if not (parallel_config.enable_eplb and eplb.use_async and eplb.rebalance):
+                raise ValueError(
+                    "expert_reshuffle_policy='restore' requires async EPLB"
+                )
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
                 "Data parallel size is already %s, skipping scale",
@@ -1485,7 +1503,9 @@ class AsyncLLM(EngineClient):
                 self._logger_ref[0] = self.logger_manager
             self.logger_manager.log_engine_initialized()
 
-        await self.engine_core.prepare_elastic_ep(new_data_parallel_size)
+        await self.engine_core.prepare_elastic_ep(
+            new_data_parallel_size, expert_reshuffle_policy
+        )
 
         set_scaling_elastic_ep(True)
         if envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:

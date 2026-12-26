@@ -444,6 +444,9 @@ class EngineCoreRequestType(enum.Enum):
     FT_PAUSE = b"\x06"
 
 
+ExpertReshufflePolicy = Literal["rebalance", "restore"]
+
+
 class ReconfigureDistributedRequest(msgspec.Struct):
     new_data_parallel_size: int
     new_data_parallel_rank: int
@@ -452,6 +455,7 @@ class ReconfigureDistributedRequest(msgspec.Struct):
     new_data_parallel_master_port: int
     new_data_parallel_master_port_list: list[int]
     coord_store_port: int
+    expert_reshuffle_policy: ExpertReshufflePolicy = "rebalance"
 
 
 class ReconfigureRankType(enum.IntEnum):

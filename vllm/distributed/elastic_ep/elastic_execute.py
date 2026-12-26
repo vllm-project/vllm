@@ -617,6 +617,7 @@ class ElasticEPScalingExecutor:
         self,
         rank_mapping: dict[int, int] | None = None,
         async_op: bool = False,
+        restore_capacity: bool = False,
     ) -> None:
         if get_ep_group().rank == 0:
             logger.info("[Elastic EP] Starting expert resharding...")
@@ -627,7 +628,11 @@ class ElasticEPScalingExecutor:
         is_async_enabled = eplb_state.is_async
         run_async = async_op and is_async_enabled
         eplb_state.is_async = run_async
-        eplb_state.rearrange(rank_mapping=rank_mapping, use_last_expert_load=True)
+        eplb_state.rearrange(
+            rank_mapping=rank_mapping,
+            use_last_expert_load=True,
+            restore_capacity=restore_capacity,
+        )
         if not run_async:
             # Wait for non-blocking expert resharding copies before continuing
             # the Elastic EP reconfiguration.
@@ -646,7 +651,9 @@ class ElasticEPScalingExecutor:
                 "scheduled" if run_async else "completed",
             )
 
-    def commit_scale_up(self, is_existing_worker: bool) -> None:
+    def commit_scale_up(
+        self, is_existing_worker: bool, restore_capacity: bool = False
+    ) -> None:
         if is_existing_worker:
             self.broadcast_expert_mapping()
             retired_groups = self.switch_and_prepare()
@@ -659,7 +666,7 @@ class ElasticEPScalingExecutor:
         elif current_platform.is_rocm():
             # Reuse path skips warm_and_capture; warm the deferred groups here.
             self._warm_target_groups(get_dp_group(), get_ep_group())
-        self._perform_eplb_reshuffle(async_op=True)
+        self._perform_eplb_reshuffle(async_op=True, restore_capacity=restore_capacity)
         if is_existing_worker:
             self._start_group_cleanup(retired_groups)
 

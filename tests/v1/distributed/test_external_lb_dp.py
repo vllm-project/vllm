@@ -62,7 +62,10 @@ def test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase(monkeypatch):
     monkeypatch.setattr(
         coordinator, "_setup_reconfig_bootstrap", lambda: ("127.0.0.1", 12348)
     )
-    epoch, bootstrap = coordinator._prepare_reconfig_bootstrap(control_store, 2, 3)
+    epoch, bootstrap = coordinator._prepare_reconfig_bootstrap(
+        control_store, 2, 3, expert_reshuffle_policy="restore"
+    )
+    assert bootstrap.expert_reshuffle_policy == "restore"
 
     for store in (control_store, reconfig_store):
         # DictStore preserves insertion order: metadata must precede the epoch.
@@ -381,6 +384,14 @@ def test_external_lb_elastic_ep_scale_up(default_server_args) -> None:
 
     with server_manager:
         existing_servers = [server for server, _ in server_manager.servers]
+        # Synchronous EPLB must reject restore before entering distributed prepare.
+        response = requests.post(
+            existing_servers[0].url_for("scale_elastic_ep"),
+            json={"new_data_parallel_size": 3, "expert_reshuffle_policy": "restore"},
+            timeout=30,
+        )
+        assert response.status_code == 400
+        assert "async EPLB" in response.text
         with ThreadPoolExecutor(max_workers=2) as executor:
             scale_requests = [
                 executor.submit(_send_scale_command, server, 3)
