@@ -50,7 +50,7 @@ group "default" {
 }
 
 group "all" {
-  targets = ["openai", "openai-ubuntu2404"]
+  targets = ["openai", "openai-ubuntu2404", "openai-ubuntu2604"]
 }
 
 # Base targets
@@ -127,4 +127,25 @@ target "openai-ubuntu2404" {
     GDRCOPY_OS_VERSION      = "Ubuntu24_04"
   }
   output = ["type=docker"]
+}
+
+# Ubuntu 26.04 targets
+target "_ubuntu2604" {
+  args = {
+    UBUNTU_VERSION       = "26.04"
+    RUNTIME_CUDA_VERSION = "13.3.1"
+    GDRCOPY_CUDA_VERSION = "13.3"
+    GDRCOPY_OS_VERSION   = "Ubuntu26_04"
+    GDRCOPY_VERSION      = "2.6-1"
+  }
+}
+
+target "test-ubuntu2604" {
+  inherits = ["test", "_ubuntu2604"]
+  tags     = ["vllm:test-ubuntu26.04"]
+}
+
+target "openai-ubuntu2604" {
+  inherits = ["openai", "_ubuntu2604"]
+  tags     = ["vllm:openai-ubuntu26.04"]
 }
