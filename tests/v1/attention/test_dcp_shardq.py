@@ -488,8 +488,9 @@ def _leading(lens, max_query_len: int) -> int:
 
 def _dsa_layer(config, topk_buffer, layer_index=0):
     """A real KimiK3DSAAttention, its MLA layer's weights processed."""
+    from transformers import KimiLinearConfig
+
     from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAAttention
-    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
     mla_dims = dict(qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128)
     text_config = KimiLinearConfig(

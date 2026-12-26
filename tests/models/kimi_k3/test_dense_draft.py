@@ -31,7 +31,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 # Kimi-K3.1's text config: DSA with 128-dim indexer keys, on a KDA hybrid.
 K31_TEXT_CONFIG = SimpleNamespace(
-    dsa_config=SimpleNamespace(index_head_dim=128), linear_attn_config={}
+    dsa_config={"dsa_layers": [], "index_head_dim": 128}, linear_attn_config={}
 )
 
 
@@ -177,7 +177,7 @@ def test_gqa_draft_gets_its_own_group_and_a_fitting_block(
 # Kimi-K3.1's layer pattern: 93 layers, DSA every 4th and the last, KDA otherwise.
 K31_DSA_LAYERS = [i + 1 for i in range(93) if i % 4 == 3 or i == 92]
 K31_PACKED_TEXT_CONFIG = SimpleNamespace(
-    dsa_config=SimpleNamespace(index_head_dim=128),
+    dsa_config={"dsa_layers": K31_DSA_LAYERS, "index_head_dim": 128},
     linear_attn_config={
         "full_attn_layers": K31_DSA_LAYERS,
         "kda_layers": [i + 1 for i in range(93) if i + 1 not in K31_DSA_LAYERS],
