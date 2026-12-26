@@ -32,6 +32,7 @@ from vllm.multimodal.inputs import NestedTensors
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
+    check_draft_vocab_map,
     get_draft_quant_config,
     maybe_prefix,
     process_eagle_weight,
@@ -412,7 +413,7 @@ class Eagle3LlamaForCausalLM(_Eagle3LlamaForCausalLMBase):
         model_weights = {}
         includes_draft_id_mapping = False
         includes_embed_tokens = False
-        for name, loaded_weight in weights:
+        for name, loaded_weight in check_draft_vocab_map(weights):
             if "t2d" in name:
                 continue
             if "d2t" in name:
