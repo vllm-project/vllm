@@ -390,7 +390,14 @@ class KVCacheCoordinator(ABC):
         pools = dict.fromkeys(
             manager.block_pool for manager in self.single_type_managers
         )
-        if not all([pool.reset_prefix_cache() for pool in pools]):
+        fenced_blocks = [
+            block
+            for manager in self.single_type_managers
+            for block in manager.get_fenced_blocks()
+        ]
+        if not all(pool.can_reset_prefix_cache(fenced_blocks) for pool in pools):
+            return False
+        if not all([pool.reset_prefix_cache(fenced_blocks) for pool in pools]):
             return False
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()

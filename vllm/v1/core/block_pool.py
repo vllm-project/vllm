@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from operator import attrgetter
 from typing import Any
@@ -894,23 +895,55 @@ class BlockPool:
             block = self.blocks[block_id]
             self._maybe_evict_cached_block(block)
 
-    def reset_prefix_cache(self) -> bool:
-        """Reset prefix cache. This function may be used in RLHF
-        flows to invalidate prefix caching after the weights are updated,
-        or used for resetting prefix caching status for benchmarking.
+    def _num_non_fenced_used_blocks(
+        self, fenced_blocks: Iterable[KVCacheBlock] = ()
+    ) -> int:
+        fenced_ref_counts: Counter[int] = Counter()
+        for block in fenced_blocks:
+            if block.is_null:
+                continue
+            if block.pool is not None and block.pool is not self._weak_self:
+                continue
+            fenced_ref_counts[block.block_id] += 1
 
-        Returns:
-            bool: True if the prefix cache is successfully reset,
-            False otherwise.
+        num_fenced_only = sum(
+            1
+            for block_id, count in fenced_ref_counts.items()
+            if count > 0 and self.blocks[block_id].ref_cnt == count
+        )
+        return self.num_gpu_blocks - self.get_num_free_blocks() - num_fenced_only
 
-        """
-        num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
+    def can_reset_prefix_cache(
+        self, fenced_blocks: Iterable[KVCacheBlock] = ()
+    ) -> bool:
+        """Check whether prefix cache reset can succeed without mutating state."""
+        num_used_blocks = self._num_non_fenced_used_blocks(fenced_blocks)
         if num_used_blocks != 1:  # The null block is always marked as used
             logger.warning(
                 "Failed to reset prefix cache because some "
                 "blocks (%d) are not freed yet",
                 num_used_blocks - 1,
             )
+            return False
+        return True
+
+    def reset_prefix_cache(self, fenced_blocks: Iterable[KVCacheBlock] = ()) -> bool:
+        """Reset prefix cache. This function may be used in RLHF
+        flows to invalidate prefix caching after the weights are updated,
+        or used for resetting prefix caching status for benchmarking.
+
+        Args:
+            fenced_blocks: Blocks held solely by background/deferred leases
+                (e.g. in-flight HiSparse transfers). They remain fenced (not
+                returned to the free queue) while their prefix-cache hashes
+                are cleared.
+
+        Returns:
+            bool: True if the prefix cache is successfully reset,
+            False otherwise.
+
+        """
+        if not self.can_reset_prefix_cache(fenced_blocks):
             return False
 
         # Remove all hashes so that no new blocks will hit. Clear in place: a
