@@ -237,6 +237,7 @@ impl HfChatRenderer {
             .chat_options
             .chat_template
             .as_ref()
+            .filter(|template| !template.is_empty())
             .map(|template| self.compile_template(template.clone(), self.request_template_fuel))
             .transpose()
             .map_err(request_template_error)?;

@@ -576,7 +576,7 @@ pub struct ChatOptions {
     /// all.
     pub generation_prompt_mode: GenerationPromptMode,
 
-    /// Per-request Jinja chat template override. When set, this template is
+    /// Per-request Jinja chat template override. When non-empty, this template is
     /// used instead of the model's default chat template. Only the HF renderer
     /// honors it, and only with `--trust-request-chat-template`; native
     /// renderers ignore it. A `chat_template` key in `template_kwargs` is
@@ -636,9 +636,9 @@ impl ChatOptions {
     pub(crate) fn normalize_template_kwargs(&mut self) -> Result<()> {
         self.template_kwargs.retain(|_, value| !value.is_null());
         match self.template_kwargs.remove("chat_template") {
-            // The top-level `chat_template` wins, whatever the kwarg holds.
+            // A non-empty top-level `chat_template` wins, whatever the kwarg holds.
             None => {}
-            Some(_) if self.chat_template.is_some() => {}
+            Some(_) if self.chat_template.as_ref().is_some_and(|t| !t.is_empty()) => {}
             Some(Value::String(template)) => self.chat_template = Some(template),
             Some(other) => bail_invalid_chat_template_kwargs!(
                 "template kwarg `chat_template` must be a string, got {other}"
