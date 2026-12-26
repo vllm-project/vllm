@@ -327,6 +327,13 @@ python examples/disaggregated/disaggregated_serving/disagg_proxy_multiturn.py \
 
 Include a `conversation_id` field in the request body to enable cross-turn KV reuse. Without it, the proxy cannot link turns and falls back to full recomputation.
 
+!!! warning "Verify the token prefix before reusing KV"
+    Check that the next rendered prompt starts with the exact token IDs covered
+    by D's export. Qwen3's chat template can drop an empty `<think>` block
+    when rendering a previous turn, even if you set `enable_thinking=False`
+    and replay the full assistant response. If you cannot verify the prefix,
+    omit `conversation_id` for that turn or use a new ID to skip the remote read.
+
 ```bash
 # Turn 1
 curl http://localhost:8000/v1/chat/completions \
@@ -339,7 +346,7 @@ curl http://localhost:8000/v1/chat/completions \
     ]
   }'
 
-# Turn 2 — same conversation_id triggers bidirectional KV pull
+# Turn 2 — replace the example reply and verify the token prefix before reuse
 curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
@@ -371,10 +378,36 @@ python benchmarks/multi_turn/benchmark_serving_multi_turn.py \
   --send-conversation-id
 ```
 
+### Bidirectional transfer through CPU buffers
+
+On both CUDA workers, use the pull connector, set `kv_buffer_device` to
+`"cpu"`, enable `bidirectional_kv_xfer` in `kv_connector_extra_config`,
+and pass `--no-async-scheduling`. Keep the producer and consumer roles.
+
+Host staging requires an additional host copy of the KV cache per worker.
+Each decode step stages the rows it writes, including incomplete blocks.
+The worker copies each shared row once per step, groups adjacent rows, and
+waits for all copies to finish before publishing the result. Measure both inter-token latency and time to first
+token, especially when the prefill worker already caches most of the prefix.
+After preemption, missing KV is recomputed locally without consuming the
+remote lease again.
+
+The next turn must extend the previous token sequence exactly. If the new
+prompt is shorter than the exported history, P skips the remote read.
+This length check cannot detect an edited prefix of equal or greater length.
+
+Use a single prompt with `n=1` and forward each export to only one request.
+Discard the metadata on cancellation or expiry. Do not reuse it for retries.
+If a follow-up is cancelled or fails in the scheduler before allocation, P
+queues a release notification for D. A cold handshake can delay delivery until
+another engine step. Keep the router's retention time below
+`decoder_kv_blocks_ttl` and allow for queueing and transfer time. D reclaims
+unacknowledged blocks when their TTL expires.
+
 ### Limitations
 
 - Requires a stateful proxy (or equivalent router) to track and forward `kv_transfer_params` between turns.
-- Currently supported on CUDA with device-buffer KV cache. Host-buffer support (e.g., for Intel XPU) is planned for future work.
+- Bidirectional host staging requires the CUDA GPU model runner, one full-attention group, matching block sizes, and no tensor, pipeline or context parallelism. Speculative decoding is unsupported.
 
 !!! warning "Reasoning models with stripped thinking traces"
     When using reasoning models (e.g. DeepSeek-R1) that produce thinking traces
@@ -382,7 +415,7 @@ python benchmarks/multi_turn/benchmark_serving_multi_turn.py \
     thinking tokens. If the client strips thinking traces from the conversation
     history before sending the next turn, the prompt P receives will be missing
     tokens from the middle of what D generated. The block-alignment logic assumes
-    P's prompt is a prefix of D's sequence, so pulling KV blocks from D in this
+    D's exported sequence is a prefix of P's prompt, so pulling KV blocks in this
     case transfers cache computed for the wrong token positions, producing
     incorrect results.
 
