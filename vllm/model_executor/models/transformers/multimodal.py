@@ -21,6 +21,7 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -206,6 +207,32 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         if split > 0 and empty[split:] == tokenizer_ids and nonempty[:split] == prefix:
             return prefix
         return []
+
+    def _lay_out_text(self, text: str, num_images: int) -> str:
+        """`text` as the HF processor lays it out around `num_images` images, such as
+        PaliGemma's BOS after the images and newline at the end."""
+        # Layouts depend on the number of images, not on their content
+        side = _MIN_DUMMY_SIDE
+        image = np.zeros((side, side, 3), dtype=np.uint8)
+        images = [[image] * num_images] if num_images else None
+        _, (laid_out,), *_ = self.get_hf_processor().prepare_inputs_layout(
+            text=[text], images=images
+        )
+        return laid_out
+
+    @cached_property
+    def _lays_out_prompt(self) -> bool:
+        """Whether the HF processor's layout changes a prompt with a placeholder,
+        beyond the prefix `_postprocess_prompt` adds."""
+        num_images = int(self._is_image_model)
+        text = self._get_placeholder_text("image") * num_images + "a"
+        try:
+            laid_out = self._lay_out_text(text, num_images)
+        # e.g. GOT-OCR2's layout reads kwargs that only its `__call__` passes
+        except (ValueError, KeyError, IndexError, AttributeError, TypeError):
+            return False
+        prefix = self.get_tokenizer().decode(self._prompt_prefix_ids)
+        return laid_out not in (text, prefix + text)
 
     def _get_placeholder_ids(self, modality: str) -> list[int]:
         token = getattr(self.get_hf_processor(), f"{modality}_token")
@@ -860,6 +887,16 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             "cannot be attributed to a video."
         )
 
+    def _apply_inputs_layout(
+        self, prompt: list[int], mm_items: MultiModalDataItems
+    ) -> list[int]:
+        if not self.info._lays_out_prompt:
+            return prompt
+        tokenizer = self.info.get_tokenizer()
+        num_images = mm_items.get_count("image", strict=False)
+        text = self.info._lay_out_text(tokenizer.decode(prompt), num_images)
+        return tokenizer.encode(text, add_special_tokens=False)
+
     def _postprocess_prompt(self, prompt: list[int]) -> list[int]:
         prefix = self.info._prompt_prefix_ids
         if not prefix or prompt[: len(prefix)] == prefix:
@@ -1008,6 +1045,8 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         inputs: ProcessorInputs,
         timing_ctx: TimingContext,
     ) -> MultiModalProcessingResult:
+        prompt = self._apply_inputs_layout(inputs.prompt, inputs.mm_data_items)
+        inputs = replace(inputs, prompt=prompt)
         if self.info._fuses_audio_into_video:
             # load_audio_from_video can't make use of a cache yet
             return self._apply_hf_processor(inputs, timing_ctx)
