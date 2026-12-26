@@ -568,10 +568,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # `ColumnParallelLinear` and `MergedColumnParallelLinear`,
         # and `set_weight_attrs` doesn't allow to override it
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
-        conv_weights = self.conv1d.weight.view(
-            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
-        )
-        self.register_buffer("conv_weights", conv_weights, persistent=False)
 
         # - these are TPed by heads to reduce the size of the
         #   temporal shape
@@ -1044,9 +1040,15 @@ class MambaMixer2(MambaBase, PluggableLayer):
             x = hidden_states_B_C_p.transpose(
                 0, 1
             )  # this is the form that causal-conv see
+            # Derive the view from conv1d.weight on each forward pass so
+            # offloaders that replace conv1d.weight.data do not leave a stale
+            # buffer pointing at old storage.
+            conv_weights = self.conv1d.weight.view(
+                self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+            )
             hidden_states_B_C_p = causal_conv1d_fn(
                 x,
-                self.conv_weights,
+                conv_weights,
                 self.conv1d.bias,
                 activation=self.activation,
                 conv_states=conv_state,
@@ -1183,10 +1185,16 @@ class MambaMixer2(MambaBase, PluggableLayer):
             assert state_indices_tensor_d is not None
 
             # 2. Convolution sequence transformation
+            # Derive the view from conv1d.weight on each forward pass so
+            # offloaders that replace conv1d.weight.data do not leave a stale
+            # buffer pointing at old storage.
+            conv_weights = self.conv1d.weight.view(
+                self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+            )
             hidden_states_B_C_d = causal_conv1d_update(
                 hidden_states_B_C_d,
                 conv_state,
-                self.conv_weights,
+                conv_weights,
                 self.conv1d.bias,
                 self.activation,
                 conv_state_indices=state_indices_tensor_d,
