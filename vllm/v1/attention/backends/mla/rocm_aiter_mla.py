@@ -144,6 +144,19 @@ def _max_mla_metadata_info(
     return merged
 
 
+@functools.cache
+def _aiter_mla_decode_96h(num_heads: int, kv_lora_rank: int) -> Callable | None:
+    """AITER's prebuilt gfx942 decode for 96 heads padded to 128."""
+    try:
+        from aiter.ops.asm.mla_decode_96h import (
+            mla_decode_96h,
+            mla_decode_96h_supports,
+        )
+    except ImportError:
+        return None
+    return mla_decode_96h if mla_decode_96h_supports(num_heads, kv_lora_rank) else None
+
+
 @functools.lru_cache(maxsize=1)
 def _get_mla_gluon():
     """Load the small-head Gluon MLA entry point."""
@@ -3029,6 +3042,26 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
         )
         return None if num_heads % self._decode_num_heads else num_heads
 
+    def decode_96h(self, attn_metadata: AiterMLAMetadata) -> Callable | None:
+        """`mla_decode_96h`, when it covers this decode step."""
+        decode = attn_metadata.decode
+        if (
+            not envs.VLLM_ROCM_USE_AITER_GFX942_DECODE
+            or decode is None
+            or decode.padded_num_heads != 128
+            or decode.max_qo_len != 1
+            or decode.dcp_route is not _DCPDecodeRoute.PLAIN
+            or decode.use_gluon_decode
+            or decode.use_gluon_verify
+            or decode.fp8_v_scale_fix
+            or decode.attn_out_dtype != torch.bfloat16
+            or self.dcp_world_size > 1
+            or attn_metadata.work_meta_data is None
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        return _aiter_mla_decode_96h(self._decode_num_heads, self.kv_lora_rank)
+
     def _concat_k_nope_k_pe(
         self, k_nope: torch.Tensor, k_pe: torch.Tensor
     ) -> torch.Tensor:
@@ -3981,6 +4014,24 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             assert lse is not None, (
                 "aiter mla_decode_fwd(return_lse=True) returned no LSE; upgrade "
                 "aiter to a build with decode LSE support."
+            )
+        elif (
+            mla_padded_q.dtype == kv_buffer.dtype == current_platform.fp8_dtype()
+            and (decode_96h := self.decode_96h(attn_metadata)) is not None
+        ):
+            decode_96h(
+                mla_padded_q,
+                kv_buffer.view(-1, kv_buffer.shape[-1]),
+                o,
+                decode.paged_kv_indices,
+                attn_metadata.work_indptr,
+                attn_metadata.work_info_set,
+                attn_metadata.reduce_indptr,
+                attn_metadata.reduce_final_map,
+                attn_metadata.reduce_partial_map,
+                self.scale,
+                layer._q_scale,
+                layer._k_scale,
             )
         else:
             rocm_aiter_ops.mla_decode_fwd(

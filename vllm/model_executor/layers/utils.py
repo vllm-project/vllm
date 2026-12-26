@@ -275,6 +275,24 @@ _cuda_flashinfer_bf16_gemm_op = eager_bypass_custom_op(
 )
 
 
+# Weight shapes of AITER's prebuilt gfx942 kernels, for up to 16 rows
+_AITER_LARGE_NK = {(7168, 12288), (14400, 7168), (49376, 7168)}
+
+
+@functools.cache
+def _aiter_large_nk_gemm(n: int, m: int, k: int) -> Callable | None:
+    if not rocm_aiter_ops.is_linear_enabled():
+        return None
+    try:
+        from aiter.ops.asm.gemm_a16w16_large_nk import (
+            gemm_a16w16_large_nk,
+            gemm_a16w16_large_nk_supports,
+        )
+    except ImportError:
+        return None
+    return gemm_a16w16_large_nk if gemm_a16w16_large_nk_supports(n, m, k) else None
+
+
 def use_aiter_triton_gemm(n, m, k, dtype):
     from vllm.platforms.rocm import on_gfx1250
 
@@ -500,6 +518,21 @@ def rocm_unquantized_gemm_impl(
     n = x.numel() // x.size(-1)
     m = weight.shape[0]
     k = weight.shape[1]
+
+    if (
+        n <= 16
+        and (m, k) in _AITER_LARGE_NK
+        # An eager launch from Python costs more host time than F.linear
+        and torch.cuda.is_current_stream_capturing()
+        and envs.VLLM_ROCM_USE_AITER_GFX942_DECODE
+        and bias is None
+        and x.dim() == 2
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and (gemm := _aiter_large_nk_gemm(n, m, k)) is not None
+    ):
+        return gemm(x, weight)
 
     cu_count = num_compute_units()
 
