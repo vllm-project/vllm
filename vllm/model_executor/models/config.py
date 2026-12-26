@@ -1798,6 +1798,14 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                     "Qwen4Exp supports only the following speculative decoding "
                     f"methods on this platform: {sorted(supported_methods)}"
                 )
+            if spec_config.method == "dflash":
+                from vllm.v1.worker.gpu.spec_decode.dspine.config import (
+                    DSpine2SpeculatorConfig,
+                )
+
+                config = spec_config.speculator_config
+                if isinstance(config, DSpine2SpeculatorConfig):
+                    config.verify_and_update_config(vllm_config)
         if current_platform.is_cpu():
             from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config
 
