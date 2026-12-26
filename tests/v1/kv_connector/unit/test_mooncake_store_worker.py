@@ -3870,7 +3870,7 @@ def test_every_pp_stage_looks_up_the_last_stage_with_its_draft_layers(
 
 
 def _hybrid_pp_workers(
-    tmp_path, monkeypatch, tp_size, layer_counts, block_sizes=(16, 16)
+    tmp_path, monkeypatch, tp_size, layer_counts, block_sizes=(16, 16), heads=(1, 1)
 ):
     monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "0")
     store = MagicMock()
@@ -3892,23 +3892,17 @@ def _hybrid_pp_workers(
     )
 
     kv_config = _make_hybrid_gdn_kv_cache_config(tp_size)
-    groups = [
-        replace(
-            group,
-            kv_cache_specs=dict.fromkeys(
-                (
-                    f"pp{pp_rank}_g{g}_l{i}"
-                    for pp_rank, counts in enumerate(layer_counts)
-                    for i in range(counts[g])
-                ),
-                replace(
-                    next(iter(group.kv_cache_specs.values())), block_size=block_sizes[g]
-                ),
-            ),
-            block_size=block_sizes[g],
+    groups = []
+    for g, group in enumerate(kv_config.kv_cache_groups):
+        spec = replace(
+            next(iter(group.kv_cache_specs.values())), block_size=block_sizes[g]
         )
-        for g, group in enumerate(kv_config.kv_cache_groups)
-    ]
+        specs = {}
+        for rank, counts in enumerate(layer_counts):
+            local = replace(spec, num_kv_heads=heads[rank]) if g == 0 else spec
+            for i in range(counts[g]):
+                specs[f"pp{rank}_g{g}_l{i}"] = local
+        groups.append(replace(group, kv_cache_specs=specs, block_size=block_sizes[g]))
     stage_layers = [
         {name for group in groups for name in group.layer_names if pp in name}
         for pp in ("pp0_", "pp1_")
@@ -3976,6 +3970,20 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
         )
 
 
+@pytest.mark.parametrize("heads", [(2, 2), (2, 3), (3, 2)])
+def test_hybrid_pp_store_tp_needs_compatible_nonempty_stages(
+    tmp_path, monkeypatch, exchange_pp_prefixes, heads
+):
+    # Six global heads cannot be split over four Store shards.
+    _, stages = _hybrid_pp_workers(
+        tmp_path, monkeypatch, 2, ((1, 1), (1, 1)), block_sizes=(32, 16), heads=heads
+    )
+    compatible = heads == (2, 2)
+    for stage in stages:
+        assert stage.store_tp_size == (4 if compatible else None)
+        assert stage.token_dbs[0].chunk_size == (16 if compatible else 32)
+
+
 @pytest.mark.parametrize(
     "layer_counts", [((1, 1), (1, 0)), ((1, 0), (1, 1)), ((0, 1), (1, 1))]
 )
@@ -3988,6 +3996,11 @@ def test_hybrid_pp_lookup_with_empty_stage_group(
         tmp_path, monkeypatch, 2, layer_counts, block_sizes=(32, 16)
     )
     prefixes = exchange_pp_prefixes(stages)
+    for stage, groups, counts in zip(stages, prefixes, layer_counts, strict=True):
+        assert stage.store_tp_size == 4
+        assert stage.token_dbs[0].chunk_size == 16
+        for db, keys, count in zip(stage.token_dbs, groups, counts, strict=True):
+            assert bool(db.store_layout.local_shard_ids) == bool(keys) == bool(count)
     hashes = _hashes(b"h0", b"h1")
     present = {
         PoolKey.build_key_string(prefix, digest.hex())

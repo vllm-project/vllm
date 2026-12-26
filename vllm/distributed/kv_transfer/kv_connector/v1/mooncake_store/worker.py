@@ -19,7 +19,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -1943,6 +1943,19 @@ class MooncakeStoreWorker:
 
         setup_mooncake_store(self.store, config, local_hostname, engine=shared_engine)
 
+    def _store_group_projections(
+        self, group_index: int, group: KVCacheGroup
+    ) -> Iterator[KVCacheGroup]:
+        """Visit the local stage first so it supplies its own payload schema."""
+        yield group
+        if self.pp_size > 1:
+            config = self._kv_cache_config
+            group_id = config.prefix_cacheable_group_ids[group_index]
+            whole = config.global_kv_cache_groups[group_id]
+            for rank, stage in enumerate(config.pipeline_stages):
+                if rank != self.pp_rank:
+                    yield whole.for_layers(stage.layers)
+
     def _select_store_layout(
         self, extra_config: dict[str, Any]
     ) -> tuple[int | None, str, tuple[_StoreGroupPlan | None, ...] | None]:
@@ -2010,34 +2023,26 @@ class MooncakeStoreWorker:
                 if not group.prefix_cacheable:
                     plans.append(None)
                     continue
-                plan = self._make_store_group_plan(
-                    group,
-                    requested_store_tp_size,
-                    store_layout_cls,
-                    replication_factor,
-                )
-                # Lookup applies one chunk size to all PP prefixes. A stage
-                # with an empty or incompatible group falls back for *all*
-                # groups, so check the same stage projections on every rank.
-                if plan is not None and self.pp_size > 1:
-                    config = self._kv_cache_config
-                    group_id = config.prefix_cacheable_group_ids[group_index]
-                    whole = config.global_kv_cache_groups[group_id]
-                    for rank, stage in enumerate(config.pipeline_stages):
-                        if rank == self.pp_rank:
-                            continue
-                        peer = self._make_store_group_plan(
-                            whole.for_layers(stage.layers),
-                            requested_store_tp_size,
-                            store_layout_cls,
-                            replication_factor,
-                        )
-                        if (
-                            peer is None
-                            or peer.store_chunk_size != plan.store_chunk_size
-                        ):
-                            plan = None
-                            break
+                # Lookup uses one chunk size across PP. Empty stages contribute
+                # no objects but still need the chunk size for remote prefixes.
+                plan = None
+                for projection in self._store_group_projections(group_index, group):
+                    if not projection.kv_cache_specs:
+                        continue
+                    candidate = self._make_store_group_plan(
+                        projection,
+                        requested_store_tp_size,
+                        store_layout_cls,
+                        replication_factor,
+                    )
+                    if candidate is None or (
+                        plan is not None
+                        and candidate.store_chunk_size != plan.store_chunk_size
+                    ):
+                        plan = None
+                        break
+                    if plan is None:
+                        plan = candidate
                 if plan is None:
                     fallback_reason = (
                         f"cache group {group_index} has an incompatible Store layout"
@@ -2208,7 +2213,7 @@ class MooncakeStoreWorker:
                 self.hash_block_size if group.prefix_cacheable else group.block_size
             )
             plan = plans[group_idx] if plans is not None else None
-            if plan is None:
+            if plan is None or not group.kv_cache_specs:
                 group_metadata = self._group_metadata(metadata, group_idx, group)
                 range_objects = _group_range_objects(
                     group_metadata,
@@ -2219,7 +2224,7 @@ class MooncakeStoreWorker:
                 token_dbs.append(
                     ChunkedTokenDatabase(
                         group_metadata,
-                        group.block_size,
+                        (plan.store_chunk_size if plan else None) or group.block_size,
                         store_layout=RankLocalStoreLayout(
                             group.block_size, hash_block_size, range_objects
                         ),
