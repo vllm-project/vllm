@@ -55,6 +55,7 @@ from .mamba import (
     MambaBackendEnum,
     MambaConfig,
     decode_backend_ssm_dtypes,
+    is_qwen_gdn,
     prefill_backend_ssm_dtypes,
 )
 from .model import ModelConfig
@@ -4220,6 +4221,27 @@ class VllmConfig:
         if ssm_dtype not in QUANTIZED_MAMBA_SSM_DTYPES:
             return self
         use_replayssm = self.cache_config.use_replayssm
+        if is_qwen_gdn(self.model_config):
+            # Qwen GDN wraps Triton with FP32 gather and scaled INT8 scatter.
+            # Do not advertise INT8 on the generic Mamba2 SSU kernel.
+            if ssm_dtype != "int8":
+                raise ValueError("GatedDeltaNet supports int8 only for scaled state")
+            if use_replayssm:
+                raise ValueError("GatedDeltaNet int8 is incompatible with ReplaySSM")
+            if (
+                self.mamba_config.backend != MambaBackendEnum.TRITON
+                or self.mamba_config.prefill_backend != MambaBackendEnum.TRITON
+            ):
+                raise ValueError("GatedDeltaNet int8 requires Triton decode and prefill")
+            if self.model_config.dtype != torch.bfloat16:
+                raise ValueError("GatedDeltaNet int8 requires BF16 activations")
+            if self.mamba_config.ssu_algorithm not in (None, "auto"):
+                raise ValueError("GatedDeltaNet int8 requires the automatic SSU algorithm")
+            if self.mamba_config.enable_stochastic_rounding:
+                raise ValueError("GatedDeltaNet int8 uses nearest rounding")
+            if self.speculative_config is not None:
+                raise ValueError("GatedDeltaNet int8 cannot use speculative decoding")
+            return self
         for kind, backend, supported in (
             (
                 "decode",

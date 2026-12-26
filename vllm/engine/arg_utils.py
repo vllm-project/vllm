@@ -91,7 +91,7 @@ from vllm.config.kernel import (
 from vllm.config.load import SafetensorsLoadStrategy
 from vllm.config.logging import LogLevel
 from vllm.config.lora import MaxLoRARanks
-from vllm.config.mamba import MambaBackendEnum, MambaSSUAlgorithm
+from vllm.config.mamba import MambaBackendEnum, MambaSSUAlgorithm, is_qwen_gdn
 from vllm.config.model import (
     ConvertOption,
     HfOverrides,
@@ -2966,6 +2966,14 @@ class EngineArgs:
             mamba_config.stochastic_rounding_philox_rounds = (
                 self.mamba_cache_philox_rounds
             )
+        # The generic backend rejects even explicit "auto" on Triton.
+        if (
+            is_qwen_gdn(model_config)
+            and cache_config.mamba_ssm_cache_dtype == "int8"
+            and mamba_config.backend == MambaBackendEnum.TRITON
+            and mamba_config.ssu_algorithm == "auto"
+        ):
+            mamba_config.ssu_algorithm = None
         mamba_config.__post_init__()
 
         # Kernel config overrides

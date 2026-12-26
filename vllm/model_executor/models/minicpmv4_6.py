@@ -1931,6 +1931,7 @@ class MiniCPMV4_6ForConditionalGeneration(
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
             num_spec,
+            mamba_ssm_cache_dtype=vllm_config.cache_config.mamba_ssm_cache_dtype,
         )
 
     @classmethod

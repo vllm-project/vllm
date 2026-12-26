@@ -22,6 +22,7 @@ from vllm.config import (
     VllmConfig,
     get_current_vllm_config,
 )
+from vllm.config.cache import QUANTIZED_MAMBA_SSM_DTYPES
 from vllm.config.mamba import MambaBackendEnum
 from vllm.distributed import (
     divide,
@@ -75,6 +76,10 @@ from vllm.model_executor.layers.mamba.ops.hip_gdn_chunk import (
 from vllm.model_executor.layers.mamba.ops.replayssm_config import GDN_MAX_BUFFER_LEN
 from vllm.model_executor.layers.mamba.ops.scatter_states import (
     scatter_states,
+)
+from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
+    dequantize_ssm_state,
+    quantize_ssm_state,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import plan_replayssm_decode
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -341,6 +346,15 @@ def _hip_gdn_unsupported_reasons(
     return reasons
 
 
+def _gdn_decode_workspace(state, scale, indices):
+    """Gather only active rows, keeping local block zero reserved during replay."""
+    indices = indices.reshape(-1)
+    padded = torch.cat((indices.new_zeros((1,)), indices))
+    values = dequantize_ssm_state(state, scale, padded, padded > 0)
+    local = torch.arange(1, indices.numel() + 1, dtype=indices.dtype, device=indices.device)
+    return values, torch.where(indices > 0, local, 0)
+
+
 def _resolve_gdn_prefill_backend(
     vllm_config: VllmConfig,
 ) -> tuple[
@@ -386,6 +400,14 @@ def _resolve_gdn_prefill_backend(
         else "auto"
     )
     backend = str(backend_cfg).strip().lower()
+    # The metadata builder, chunk kernel and checkpoint exporter must agree.
+    if vllm_config.cache_config.mamba_ssm_cache_dtype == "int8":
+        from vllm.config.mamba import is_qwen_gdn
+
+        if is_qwen_gdn(vllm_config.model_config):
+            if backend not in ("auto", "triton"):
+                raise ValueError("GatedDeltaNet int8 requires Triton/FLA prefill")
+            return backend, "triton"
 
     if backend == "sycl" and not current_platform.is_xpu():
         raise ValueError("GDN prefill backend 'sycl' is only supported on XPU.")
@@ -937,6 +959,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.cache_config.replayssm_buffer_len
             if self.cache_config.use_replayssm
             else None,
+            mamba_ssm_cache_dtype=self.cache_config.mamba_ssm_cache_dtype,
         )
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
@@ -1084,8 +1107,33 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             prefix=f"{prefix}.out_proj",
         )
 
+        self.ssm_state_quantized = (
+            self.cache_config.mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES
+        )
+        if self.ssm_state_quantized:
+            if self.cache_config.mamba_ssm_cache_dtype != "int8":
+                raise ValueError(
+                    "Quantized GatedDeltaNet SSM state currently supports "
+                    f"'int8' only; got {self.cache_config.mamba_ssm_cache_dtype!r}"
+                )
+            if self.head_k_dim % 32 != 0:
+                raise ValueError(
+                    f"Quantized GatedDeltaNet SSM state requires head_k_dim divisible "
+                    f"by 32; got head_k_dim={self.head_k_dim}"
+                )
+            if self.speculative_config is not None:
+                raise ValueError(
+                    "Quantized int8 GatedDeltaNet SSM state does not yet support "
+                    "speculative decoding paths that read ssm_state without scales"
+                )
+            if self.cache_config.use_replayssm:
+                raise ValueError(
+                    "Quantized int8 GatedDeltaNet SSM state cannot be combined with ReplaySSM"
+                )
         self.chunk_gated_delta_rule = ChunkGatedDeltaRule()
         self.gdn_prefill_backend = self.chunk_gated_delta_rule.gdn_prefill_backend
+        if self.ssm_state_quantized and self.gdn_prefill_backend != "triton":
+            raise ValueError("scaled GDN state requires Triton/FLA prefill")
         self._prefill_kernels_warmed_up = False
         self.use_aiter_fused_gdn_decode = False
         if GDN_AITER_FUSED_DECODE_AVAILABLE:
@@ -1146,10 +1194,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 state_len=self.conv_kernel_size - 1
             )
         # Decodes must take the same kernels with or without prefills alongside.
+        # Packed recurrent decode reads stored state directly without scales, so disable when int8.
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
             and self.beta_scale == 1.0
             and not envs.VLLM_BATCH_INVARIANT
+            and not self.ssm_state_quantized
         )
         # Off by default; the Qwen3.5 NVIDIA variant passes a fused gated RMS
         # norm that reads z strided from the packed qkvz projection and
@@ -1267,6 +1317,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def _aiter_fused_gdn_decode_unsupported_reason(
         self, vllm_config: VllmConfig
     ) -> str | None:
+        if self.ssm_state_quantized:
+            return "AITER fused GDN decode does not support quantized int8 SSM state"
         if self.cache_config.use_replayssm:
             return "ReplaySSM decodes through its own kernel"
         conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()[:2]
@@ -1316,10 +1368,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_k_dim,
         )
         if self.gdn_prefill_backend != "flashinfer":
-            # One state per sequence, in the cache dtype.
+            # FLA produces floating-point checkpoints before the scaled store.
             return (
                 (self.vllm_config.scheduler_config.max_num_seqs, *state_shape),
-                self.get_state_dtype()[1],
+                torch.float32 if self.ssm_state_quantized else self.get_state_dtype()[1],
             )
         # Offsets on the grid emit at most one state per grid step of a batch.
         # Read lazily: the block size is final only after the model is built.
@@ -1338,6 +1390,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def _fused_gdn_decode_unsupported_reason(
         self, vllm_config: VllmConfig
     ) -> str | None:
+        if self.ssm_state_quantized:
+            return "fused CUDA GDN decode does not support quantized int8 SSM state"
         if self.cache_config.use_replayssm and self.speculative_config is not None:
             return "ReplaySSM verifies speculative tokens through its own kernel"
         conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()[:2]
@@ -1999,7 +2053,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_k_heads = self.num_k_heads // self.tp_size
         num_v_heads = self.num_v_heads // self.tp_size
         # get_state_dtype() is (conv, ssm[, d, k, g]); we only need the ssm dtype.
-        state_dtype = self.get_state_dtype()[1]
+        state_dtype = torch.float32 if self.ssm_state_quantized else self.get_state_dtype()[1]
 
         # All kernels use BT = chunk_size, so a single pass with T = chunk_size
         # is sufficient to populate every autotuner cache. Mirror the real
@@ -2410,6 +2464,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         if (
             (self.use_replayssm or self.enable_packed_recurrent_decode)
+            and not self.ssm_state_quantized
             and attn_metadata.spec_sequence_masks is None
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decodes > 0
@@ -2439,6 +2494,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             else self_kv_cache[0].transpose(-1, -2)
         )
         ssm_state = self_kv_cache[1]
+        ssm_state_scale = self_kv_cache[2] if self.ssm_state_quantized else None
         num_actual_tokens = attn_metadata.num_actual_tokens
         num_accepted_tokens = attn_metadata.num_accepted_tokens
 
@@ -2825,23 +2881,52 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
                     mixed_qkv_non_spec[:num_decode_tokens]  # type: ignore[index]
                 )
-                core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
-                    A_log=self.A_log,
-                    a=a[:num_decode_tokens],
-                    b=b[:num_decode_tokens],
-                    dt_bias=self.dt_bias,
-                    q=query_decode,
-                    k=key_decode,
-                    v=value_decode,
-                    initial_state=ssm_state,
-                    inplace_final_state=True,
-                    cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
-                        : attn_metadata.num_decodes + 1
-                    ],
-                    ssm_state_indices=non_spec_state_indices_tensor,
-                    use_qk_l2norm_in_kernel=True,
-                    beta_scale=self.beta_scale,
-                )
+                decode_indices = non_spec_state_indices_tensor[  # type: ignore[index]
+                    : attn_metadata.num_decodes
+                ]
+                if self.ssm_state_quantized:
+                    assert ssm_state_scale is not None
+                    decode_fp32, local_idx = _gdn_decode_workspace(
+                        ssm_state, ssm_state_scale, decode_indices
+                    )
+                    core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
+                        A_log=self.A_log,
+                        a=a[:num_decode_tokens],
+                        b=b[:num_decode_tokens],
+                        dt_bias=self.dt_bias,
+                        q=query_decode,
+                        k=key_decode,
+                        v=value_decode,
+                        initial_state=decode_fp32,
+                        inplace_final_state=True,
+                        cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
+                            : attn_metadata.num_decodes + 1
+                        ],
+                        ssm_state_indices=local_idx,
+                        use_qk_l2norm_in_kernel=True,
+                        beta_scale=self.beta_scale,
+                    )
+                    quantize_ssm_state(
+                        decode_fp32[1:], ssm_state, ssm_state_scale, decode_indices
+                    )
+                else:
+                    core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
+                        A_log=self.A_log,
+                        a=a[:num_decode_tokens],
+                        b=b[:num_decode_tokens],
+                        dt_bias=self.dt_bias,
+                        q=query_decode,
+                        k=key_decode,
+                        v=value_decode,
+                        initial_state=ssm_state,
+                        inplace_final_state=True,
+                        cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
+                            : attn_metadata.num_decodes + 1
+                        ],
+                        ssm_state_indices=non_spec_state_indices_tensor,
+                        use_qk_l2norm_in_kernel=True,
+                        beta_scale=self.beta_scale,
+                    )
         else:
             core_attn_out_decode = None
 
@@ -2905,6 +2990,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         beta_non_spec,
                         attn_metadata,
                         ssm_state=ssm_state,
+                        ssm_state_scale=ssm_state_scale,
                         conv_state=conv_state,
                         conv_input=conv_input_non_spec,
                     )
@@ -2925,9 +3011,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
                 last_recurrent_state = pool
             else:
-                initial_state = gather_initial_states(
-                    ssm_state, prefill_state_indices, prefill_has_initial_state
-                )
+                if self.ssm_state_quantized:
+                    assert ssm_state_scale is not None
+                    initial_state = dequantize_ssm_state(
+                        ssm_state,
+                        ssm_state_scale,
+                        prefill_state_indices,
+                        prefill_has_initial_state & (prefill_state_indices > 0),
+                    )
+                else:
+                    initial_state = gather_initial_states(
+                        ssm_state, prefill_state_indices, prefill_has_initial_state
+                    )
                 prefill_out = (
                     core_attn_out[prefill_slice].unsqueeze(0)
                     if self.gdn_prefill_backend == "aiter_flydsl"
@@ -2955,7 +3050,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 prefill_in_place = prefill_out is not None
             # Init cache (FlashInfer updates it in place)
             if self.gdn_prefill_backend != "flashinfer":
-                scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
+                if self.ssm_state_quantized:
+                    assert ssm_state_scale is not None
+                    quantize_ssm_state(
+                        last_recurrent_state,
+                        ssm_state,
+                        ssm_state_scale,
+                        prefill_state_indices,
+                    )
+                else:
+                    scatter_states(
+                        ssm_state, last_recurrent_state, prefill_state_indices
+                    )
             if (
                 self.use_replayssm
                 and not self.use_replayssm_trackers
@@ -2975,26 +3081,59 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     [core_attn_out_decode, core_attn_out_non_spec], dim=1
                 )
         elif attn_metadata.num_decodes > 0:
-            core_attn_out_non_spec, last_recurrent_state = (
-                fused_sigmoid_gating_delta_rule_update(
-                    A_log=self.A_log,
-                    a=a,
-                    b=b,
-                    dt_bias=self.dt_bias,
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    initial_state=ssm_state,
-                    inplace_final_state=True,
-                    cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
-                        : attn_metadata.num_decodes
-                        + 1  # type: ignore[attr-defined]
-                    ],
-                    ssm_state_indices=non_spec_state_indices_tensor,
-                    use_qk_l2norm_in_kernel=True,
-                    beta_scale=self.beta_scale,
+            if self.ssm_state_quantized:
+                assert ssm_state_scale is not None
+                assert non_spec_state_indices_tensor is not None
+                decode_indices = non_spec_state_indices_tensor[
+                    : attn_metadata.num_decodes
+                ]
+                decode_fp32, local_idx = _gdn_decode_workspace(
+                    ssm_state, ssm_state_scale, decode_indices
                 )
-            )
+                core_attn_out_non_spec, last_recurrent_state = (
+                    fused_sigmoid_gating_delta_rule_update(
+                        A_log=self.A_log,
+                        a=a,
+                        b=b,
+                        dt_bias=self.dt_bias,
+                        q=query_non_spec,
+                        k=key_non_spec,
+                        v=value_non_spec,
+                        initial_state=decode_fp32,
+                        inplace_final_state=True,
+                        cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
+                            : attn_metadata.num_decodes
+                            + 1  # type: ignore[attr-defined]
+                        ],
+                        ssm_state_indices=local_idx,
+                        use_qk_l2norm_in_kernel=True,
+                        beta_scale=self.beta_scale,
+                    )
+                )
+                quantize_ssm_state(
+                    decode_fp32[1:], ssm_state, ssm_state_scale, decode_indices
+                )
+            else:
+                core_attn_out_non_spec, last_recurrent_state = (
+                    fused_sigmoid_gating_delta_rule_update(
+                        A_log=self.A_log,
+                        a=a,
+                        b=b,
+                        dt_bias=self.dt_bias,
+                        q=query_non_spec,
+                        k=key_non_spec,
+                        v=value_non_spec,
+                        initial_state=ssm_state,
+                        inplace_final_state=True,
+                        cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
+                            : attn_metadata.num_decodes
+                            + 1  # type: ignore[attr-defined]
+                        ],
+                        ssm_state_indices=non_spec_state_indices_tensor,
+                        use_qk_l2norm_in_kernel=True,
+                        beta_scale=self.beta_scale,
+                    )
+                )
         else:
             core_attn_out_non_spec, last_recurrent_state = None, None
 
@@ -3189,6 +3328,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         attn_metadata: GDNAttentionMetadata,
         *,
         ssm_state: torch.Tensor,
+        ssm_state_scale: torch.Tensor | None = None,
         conv_state: torch.Tensor,
         conv_input: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3206,11 +3346,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert attn_metadata.prefill_has_initial_state is not None
         assert attn_metadata.non_spec_query_start_loc is not None
         assert conv_input is not None
-        initial_state = gather_initial_states(
-            ssm_state,
-            attn_metadata.prefill_state_indices,
-            attn_metadata.prefill_has_initial_state,
-        )
+        indices = attn_metadata.prefill_state_indices
+        valid = attn_metadata.prefill_has_initial_state
+        if self.ssm_state_quantized:
+            assert ssm_state_scale is not None
+            initial_state = dequantize_ssm_state(
+                ssm_state, ssm_state_scale, indices, valid & (indices > 0)
+            )
+        else:
+            initial_state = gather_initial_states(ssm_state, indices, valid)
         num_rows = checkpoint.checkpoint_offsets.shape[0]
         (checkpoint_state,) = current_workspace_manager().get_simultaneous(
             self._checkpoint_buffer_spec
@@ -3237,10 +3381,22 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint,
             raw_qkv=conv_input,
             conv_state=conv_state,
-            recurrent_checkpoint=checkpoint_state,
-            recurrent_state=ssm_state,
+            recurrent_checkpoint=None if self.ssm_state_quantized else checkpoint_state,
+            recurrent_state=None if self.ssm_state_quantized else ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
         )
+        if self.ssm_state_quantized:
+            assert ssm_state_scale is not None
+            # Rows before first are peeled decodes. Null and zero-offset rows
+            # have no checkpoint. Never read uninitialized scratch for them.
+            dest = torch.where(
+                checkpoint.checkpoint_offsets[first:] > 0,
+                checkpoint.state_indices[first:],
+                0,
+            )
+            quantize_ssm_state(
+                checkpoint_state[first:], ssm_state, ssm_state_scale, dest
+            )
         return core_out, final_state
 
     def _forward_core_decode_aiter(
@@ -3261,6 +3417,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             if is_conv_state_dim_first()
             else self_kv_cache[0].transpose(-1, -2)
         )
+        if self.ssm_state_quantized:
+            raise RuntimeError(
+                "AITER fused GDN decode path does not consume per-row scales "
+                "for quantized int8 GatedDeltaNet SSM state"
+            )
         ssm_state = self_kv_cache[1]
 
         # 1. Convolution sequence transformation
@@ -3373,6 +3534,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             if is_conv_state_dim_first()
             else self_kv_cache[0].transpose(-1, -2)
         )
+        if self.ssm_state_quantized:
+            raise RuntimeError(
+                "Packed/ReplaySSM non-spec decode path does not consume per-row "
+                "scales for quantized int8 GatedDeltaNet SSM state"
+            )
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
         state_indices = non_spec_state_indices_tensor[:num_actual_tokens]
