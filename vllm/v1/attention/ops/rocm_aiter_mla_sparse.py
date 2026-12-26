@@ -1628,7 +1628,6 @@ def _paged_mqa_scores_workspace(
             return None
         return op.paged_mqa_scores_workspace(max_rows, max_len, device)
 
-    # Persistent: a launch leaves it ready for the next one.
     return current_workspace_manager().get_persistent_resource(
         ("aiter_paged_mqa_scores", max_len), allocate
     )
@@ -1672,6 +1671,88 @@ def _paged_mqa_scores(
         candidate_blocks[:rows],
         candidate_write,
         workspace,
+    )
+
+
+# Batches that take the one launch; keys per block -> bounds on a row's keys.
+_PAGED_MQA_TOPK_ROWS = (1, 4)
+_PAGED_MQA_TOPK_KEYS = {32: (512, 65540), 64: (1024, 131080)}
+
+
+@functools.cache
+def _paged_mqa_topk_op() -> ModuleType | None:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if envs.VLLM_BATCH_INVARIANT or not (
+        rocm_aiter_ops.is_mla_enabled() and on_mi300x()
+    ):
+        return None
+    try:
+        from aiter.ops.asm import paged_mqa_topk as op
+    except ImportError:
+        return None
+    return op
+
+
+def _paged_mqa_topk_workspace(op: ModuleType, device: torch.device) -> torch.Tensor:
+    return current_workspace_manager().get_persistent_resource(
+        ("aiter_paged_mqa_topk",),
+        lambda: op.paged_mqa_topk_workspace(max(_PAGED_MQA_TOPK_ROWS), device),
+    )
+
+
+def _paged_mqa_topk(
+    q_fp8: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_len: int,
+    topk_indices: torch.Tensor,
+    candidate_blocks: torch.Tensor | None,
+    candidate_block_size: int,
+    candidate_write: bool,
+) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    rows, next_n, heads, _ = q_fp8.shape
+    page = kv_cache.shape[1]
+    op = _paged_mqa_topk_op()
+    if op is None or next_n != 1 or rows not in _PAGED_MQA_TOPK_ROWS:
+        return None
+    if page not in _PAGED_MQA_TOPK_KEYS:
+        return None
+    shortest, longest = _PAGED_MQA_TOPK_KEYS[page]
+    if not shortest <= max_len <= longest:
+        return None
+    use = ""
+    if candidate_blocks is not None:
+        if (candidate_block_size, candidate_blocks.shape[1]) != (8, 2048):
+            return None
+        use = "select" if candidate_write else "within"
+        candidate_blocks = candidate_blocks[:rows]
+    # The attention output was slightly less accurate for these.
+    if (
+        page == 64
+        and rows == 4
+        and 1025 < max_len < (65536 if use == "within" else 16384)
+    ):
+        return None
+    max_len = min(max_len, block_tables.shape[1] * page)
+    if not op.paged_mqa_topk_supports(
+        rows, heads, page, topk_indices.shape[1], max_len, use
+    ):
+        return None
+    logger.info_once("Using AITER for the decode top-k of sparse attention on gfx942")
+    return page, *op.paged_mqa_topk(
+        q_fp8,
+        kv_cache,
+        weights[:rows],
+        context_lens.reshape(-1),
+        block_tables,
+        max_len,
+        topk_indices,
+        _paged_mqa_topk_workspace(op, q_fp8.device),
+        candidate_blocks,
+        candidate_write,
     )
 
 
@@ -1745,6 +1826,8 @@ def rocm_aiter_sparse_attn_indexer(
         decode_rows = _max_decode_logits_rows(hidden_states.shape[0])
         if _USE_FUSED_PAGED_MQA_LOGITS:
             _decode_logits_workspace(decode_rows, decode_max_model_len)
+            if topk_op := _paged_mqa_topk_op():
+                _paged_mqa_topk_workspace(topk_op, q_fp8.device)
             rows = min(decode_rows, 256)
             op = (
                 _paged_mqa_scores_op(
@@ -2065,6 +2148,28 @@ def rocm_aiter_sparse_attn_indexer(
         next_n = padded_q_fp8_decode_tokens.shape[1]
         assert batch_size == decode_metadata.seq_lens.shape[0]
         num_padded_tokens = batch_size * next_n
+
+        decode_metadata.topk_ragged = None
+        if (
+            decode_only
+            and dcp_world_size == 1
+            and cache_layout is None
+            and not decode_metadata.requires_padding
+        ):
+            decode_metadata.topk_ragged = _paged_mqa_topk(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights,
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                -(-layer_attn_metadata.max_seq_len // compress_ratio),
+                topk_indices_buffer[:num_padded_tokens],
+                candidate_blocks,
+                candidate_block_size,
+                candidate_write,
+            )
+            if decode_metadata.topk_ragged is not None:
+                return topk_indices_buffer
 
         joined = None
         if (

@@ -32,6 +32,7 @@ PREFIX = "model.layers.24.attn.indexer.k_cache"
 def joined(monkeypatch):
     op = pytest.importorskip("aiter.ops.asm.paged_mqa_scores")
     from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _paged_mqa_scores_op
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
@@ -40,6 +41,8 @@ def joined(monkeypatch):
         _paged_mqa_scores_op.cache_clear()
 
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    # Batches that would skip the joined scores for the one-launch top-k.
+    monkeypatch.setattr(mod, "_PAGED_MQA_TOPK_ROWS", ())
     switch(True)
     spy = Mock(side_effect=op.paged_mqa_scores)
     spy.off = lambda: switch(False)

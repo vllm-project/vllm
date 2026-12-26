@@ -356,6 +356,31 @@ def _decode_row_lens(
     return decode.seq_lens.reshape(-1)
 
 
+def _indexer_topk_ragged(
+    attn_metadata: Any,
+    indexer_prefix: str | None,
+    block_table: torch.Tensor,
+    block_size: int,
+    num_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    metadata = attn_metadata.get(indexer_prefix)
+    if not isinstance(metadata, DeepseekV32IndexerMetadata):
+        return None
+    decode = metadata.decode
+    if decode is None or decode.topk_ragged is None:
+        return None
+    page, slots, indptr, lens = decode.topk_ragged
+    if (
+        page != block_size
+        or lens.shape[0] != num_tokens
+        or decode.block_table.data_ptr() != block_table.data_ptr()
+        or decode.block_table.stride() != block_table.stride()
+    ):
+        return None
+    decode.topk_ragged = None
+    return slots, indptr, lens
+
+
 def compute_global_topk_ragged_indices_and_indptr(
     topk_indices: torch.Tensor,
     token_to_req_indices: torch.Tensor,
@@ -818,6 +843,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         # same thing. The source owns one cache per compress ratio, refreshed
         # when it runs; consumers below it read through.
         self._topk_ragged_cache: dict[int, _TopkRagged] = {}
+        self._topk_ragged_by_indexer: set[int] = set()
         self._prefill_topk_ragged_cache: dict[
             str, tuple[torch.Tensor, torch.Tensor]
         ] = {}
@@ -1577,6 +1603,18 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         if cached is not None:
             return cached
 
+        built = _indexer_topk_ragged(
+            get_forward_context().attn_metadata,
+            self._index_k_cache_prefix,
+            attn_metadata.block_table,
+            attn_metadata.block_size // self.compress_ratio,
+            num_decode_tokens,
+        )
+        if built is not None:
+            source._topk_ragged_cache[self.compress_ratio] = built
+            source._topk_ragged_by_indexer.add(self.compress_ratio)
+            return built
+        source._topk_ragged_by_indexer.discard(self.compress_ratio)
         built = compute_global_topk_ragged_indices_and_indptr(
             self.topk_indices_buffer[:num_decode_tokens],
             swa_metadata.token_to_req_indices,
@@ -1672,6 +1710,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 output,
             )
             self._aiter_decode_resolved = True
+        aiter_decode = self._aiter_decode
+        if aiter_decode is not None and not swa_only and self._wants_fp32_weights():
+            aiter_decode = functools.partial(aiter_decode, fp32_weights=True)
 
         return rocm_sparse_attn_decode(
             q=q,
@@ -1702,8 +1743,14 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 self._has_foreign_kv_writer,
                 not swa_only and kv_cache is not None,
             ),
-            aiter_decode=self._aiter_decode,
+            aiter_decode=aiter_decode,
         )
+
+    def _wants_fp32_weights(self) -> bool:
+        # More accurate than the bf16 weights, for the order of the keys that the
+        # one-launch indexer publishes.
+        source = self._static_forward_context[self._index_source_prefix]
+        return self.compress_ratio in source._topk_ragged_by_indexer
 
     def _forward_prefill(
         self,

@@ -724,6 +724,9 @@ class DeepSeekV32IndexerDecodeMetadata:
     write_max_decode_len: int = 0
     indices: torch.Tensor | None = None
     query_start_loc: torch.Tensor | None = None
+    # Set by an indexer that also packs the chosen keys: keys per block, then the
+    # cache slots of all rows, where each row starts in them, and its length.
+    topk_ragged: tuple[int, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
 
 @dataclass
