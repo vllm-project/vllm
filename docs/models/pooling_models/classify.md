@@ -108,6 +108,42 @@ data = output.outputs.data
 print(f"Data: {data!r}")
 ```
 
+### Streaming input with `AsyncLLM.encode`
+
+A causal classifier with `LAST` pooling can classify a growing prefix.
+Supply only the new token IDs in each update. For example, sending
+`[10, 11]` and then `[12]` yields decisions for `[10, 11]` and `[10, 11, 12]`.
+Closing the input stream ends iteration without an extra prediction.
+Here `chunks` is an async generator of token ID lists.
+
+```python
+import asyncio
+from contextlib import aclosing
+
+from vllm.engine.protocol import StreamingInput
+from vllm.inputs.engine import tokens_input
+from vllm.pooling_params import PoolingParams
+
+
+async def classify_updates(engine, chunks, request_id, timeout_s):
+    async def updates():
+        async for ids in chunks:
+            yield StreamingInput(prompt=tokens_input(ids))
+
+    params = PoolingParams(task="classify")
+    outputs = engine.encode(updates(), params, request_id)
+    async with asyncio.timeout(timeout_s), aclosing(chunks), aclosing(outputs):
+        async for result in outputs:
+            print(result.outputs.data)
+```
+
+Use a unique request ID and fixed pooling parameters per stream. The producer
+can read one update ahead. An idle stream holds a scheduler slot and cache
+state, so bound the session lifetime and close the iterator on disconnect.
+
+The full prefix must fit within `max_model_len`. Raw text is unsupported because
+tokenizing pieces independently can split tokens or repeat special tokens.
+
 ## Online Serving
 
 ### Classification API
