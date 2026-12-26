@@ -176,7 +176,12 @@ class MuseSparkOmniMixin:
         hf_config = vllm_config.model_config.hf_config
         text_vllm_config = copy(vllm_config)
         text_vllm_config.model_config = copy(vllm_config.model_config)
-        text_vllm_config.model_config.hf_config = hf_config.text_config
+        text_config = hf_config.text_config
+        # The LoRA wrapper needs the architecture stored on the outer checkpoint.
+        if vllm_config.lora_config is not None and not text_config.architectures:
+            text_config = copy(text_config)
+            text_config.architectures = hf_config.architectures
+        text_vllm_config.model_config.hf_config = text_config
         super().__init__(vllm_config=text_vllm_config, prefix=prefix)  # type: ignore[call-arg]
 
         vision_config = hf_config.vision_config
