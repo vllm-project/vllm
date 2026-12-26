@@ -47,6 +47,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
 )
+from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     record_metadata_for_reloading,
@@ -292,21 +293,31 @@ PACKED_QKV_KWARGS = dict(
 )
 
 
-@pytest.mark.parametrize(
-    "config, target",
-    [
-        # Sliced into q, k and v
-        (
-            Phi3Config(
-                num_key_value_heads=2, intermediate_size=128, **PACKED_QKV_KWARGS
-            ),
-            "qkv_proj",
+PACKED_QKV_MODELS = [
+    # Sliced into q, k and v
+    pytest.param(
+        Phi3Config(
+            architectures=["Phi3ForCausalLM"],
+            num_key_value_heads=2,
+            intermediate_size=128,
+            **PACKED_QKV_KWARGS,
         ),
-        # Split into q, k and v
-        (GPTBigCodeConfig(**PACKED_QKV_KWARGS), "c_attn"),
-    ],
-    ids=["phi3", "gpt_bigcode"],
-)
+        "qkv_proj",
+        id="phi3",
+    ),
+    # Split into q, k and v
+    pytest.param(
+        GPTBigCodeConfig(
+            architectures=["GPTBigCodeForCausalLM"],
+            **PACKED_QKV_KWARGS,
+        ),
+        "c_attn",
+        id="gpt_bigcode",
+    ),
+]
+
+
+@pytest.mark.parametrize("config, target", PACKED_QKV_MODELS)
 def test_packed_qkv_lora(
     vllm_runner: type[VllmRunner], tmp_path, config: PreTrainedConfig, target: str
 ) -> None:
@@ -342,6 +353,46 @@ def test_packed_qkv_lora(
             lora_request=LoRARequest(target, 1, str(tmp_path / "lora")),
         )
     assert list(outputs[0].outputs[0].token_ids) == [peft_token]
+
+
+@override_parallel_groups(SingleRankGroup())
+@pytest.mark.parametrize("config, target", PACKED_QKV_MODELS)
+def test_packed_qkv_quant_config(
+    tmp_path, config: PreTrainedConfig, target: str
+) -> None:
+    """Self-mapping packed qkv entries reach LoRA but not `quant_config`, so Quark
+    keeps a per-layer config for the projection."""
+    config.save_pretrained(tmp_path)
+    layer_quant = {"weight": {"dtype": "int8"}}
+    quant_config = QuarkConfig(
+        {
+            "exclude": ["re:.*"],
+            "global_quant_config": {"weight": {"dtype": "fp8_e4m3"}},
+            "layer_type_quant_config": {},
+            "layer_quant_config": {f"*{target}": layer_quant},
+        }
+    )
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path),
+            model_impl="transformers",
+            dtype="bfloat16",
+            enforce_eager=True,
+            skip_tokenizer_init=True,
+        ),
+        quant_config=quant_config,
+    )
+    with set_current_vllm_config(vllm_config):
+        model = Base(vllm_config=vllm_config)
+
+    assert model.packed_modules_mapping == {target: [target]}
+    assert target not in quant_config.packed_modules_mapping
+    packed = next(
+        name
+        for name, module in model.named_modules()
+        if isinstance(module, QKVParallelLinear)
+    )
+    assert quant_config.get_layer_quant_config_from_name(packed) == layer_quant
 
 
 @create_new_process_for_each_test("spawn")
