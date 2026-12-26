@@ -353,6 +353,23 @@ class ExpertMapManager:
 
         return self._expert_map_cpu[global_id]
 
+    def local_to_global_expert_ids(self) -> list[int]:
+        """Return the global expert ID for each local expert slot."""
+        if self._expert_map_cpu is None:
+            return list(range(self._local_num_experts))
+        local_to_global = [-1] * self._local_num_experts
+        for global_id, local_id in enumerate(self._expert_map_cpu):
+            if 0 <= local_id < self._local_num_experts:
+                local_to_global[local_id] = global_id
+        next_shared_id = self.global_num_experts
+        for local_id, global_id in enumerate(local_to_global):
+            if global_id == -1:
+                # Fused shared experts have no routed global ID; append
+                # synthetic IDs after the routed experts.
+                local_to_global[local_id] = next_shared_id
+                next_shared_id += 1
+        return local_to_global
+
     def is_local_expert(self, global_id: int) -> bool:
         """Check if expert is assigned to this rank."""
         if self._expert_map_cpu is None:

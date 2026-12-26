@@ -191,7 +191,7 @@ class RandomWeightLoader(DummyModelLoader):
     processing, so every processed copy follows (plain dummy weights leave the
     E8M0 scales zero, and both paths would agree on zeros)."""
 
-    def _process_online_quant_layer(self, layer, info) -> None:
+    def _process_online_quant_layer(self, layer, info, module_name="") -> None:
         """Online quantization (`--quantization-config`) processes a layer as
         it loads: fill it first, as the checkpoint would."""
         from vllm.model_executor.model_loader import dummy_loader
@@ -201,7 +201,7 @@ class RandomWeightLoader(DummyModelLoader):
 
         self._online.add(layer)
         with patch.object(dummy_loader, "initialize_single_dummy_weight", fill):
-            super()._process_online_quant_layer(layer, info)
+            super()._process_online_quant_layer(layer, info, module_name)
 
     def load_weights(self, model, model_config) -> None:
         from vllm.distributed import get_tensor_model_parallel_world_size
