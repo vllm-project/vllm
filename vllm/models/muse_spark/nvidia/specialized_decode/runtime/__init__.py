@@ -22,7 +22,7 @@ TP_SIZES = (4, 8, 16)
 @dataclass(frozen=True, slots=True)
 class DecodeConfig:
     tp: int
-    # Tokens per request in a verify step (1 + draft tokens).
+    # Tokens per request in a decode step (1 + draft tokens, 1 without spec).
     q: int
     max_context: int
     capture_sizes: tuple[int, ...]
@@ -32,6 +32,12 @@ def decode_backend(vllm_config) -> str:
     """The requested `decode_backend` (`additional_config`), "auto" if unset."""
     extra = vllm_config.additional_config
     return extra.get("decode_backend", "auto") if isinstance(extra, dict) else "auto"
+
+
+def query_len(vllm_config) -> int:
+    """Tokens per request in a decode step: 1, or 1 + the DSpark draft tokens."""
+    spec = vllm_config.speculative_config
+    return 1 + (spec.num_speculative_tokens if spec is not None else 0)
 
 
 def specialized_decode_config(vllm_config) -> DecodeConfig | None:
@@ -47,7 +53,7 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
         raise ValueError(f"Muse Spark specialized decode does not support {reason}")
     return DecodeConfig(
         tp=vllm_config.parallel_config.tensor_parallel_size,
-        q=1 + vllm_config.speculative_config.num_speculative_tokens,
+        q=query_len(vllm_config),
         max_context=vllm_config.model_config.max_model_len,
         capture_sizes=tuple(
             vllm_config.compilation_config.cudagraph_capture_sizes or ()
@@ -118,7 +124,7 @@ def unsupported(vllm_config) -> str | None:
             "deployments without FULL decode CUDA graphs (e.g. enforce-eager)",
         ),
         (
-            spec is None or spec.method != "dspark",
+            spec is not None and spec.method != "dspark",
             "speculative methods but DSpark",
         ),
         (
