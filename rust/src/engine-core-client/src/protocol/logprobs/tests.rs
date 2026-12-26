@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use bytes::Bytes;
 use rmpv::Value;
 
-use super::{Logprobs, PositionLogprobs, TokenLogprob};
-use crate::protocol::output::{EngineCoreFinishReason, decode_engine_core_outputs};
+use super::{Logprobs, PositionLogprobs, TokenLogprob, WireLogprobs};
+use crate::protocol::output::{EngineCoreFinishReason, EngineCoreOutputs};
+use crate::protocol::tensor::WireNdArray;
 
 fn encode_value(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
@@ -15,25 +16,51 @@ fn encode_value(value: &Value) -> Vec<u8> {
     out
 }
 
-fn output_wire_with_custom_fields(
-    new_logprobs: Option<Value>,
-    prompt_logprobs: Option<Value>,
-) -> Value {
+/// Set a logprobs payload's `cu_num_generated_tokens`, as the engine does for
+/// `EngineCoreOutputs.packed_logprobs`.
+fn with_starts(logprobs: Value, starts: &[usize]) -> Value {
+    let Value::Array(mut fields) = logprobs else {
+        panic!("logprobs payload must be an array");
+    };
+    fields[3] = Value::Array(starts.iter().copied().map(Value::from).collect());
+    Value::Array(fields)
+}
+
+/// An `EngineCoreOutputs` message for `outputs`, with the outputs' sample
+/// logprobs batched in `packed_logprobs`.
+fn outputs_wire(outputs: Vec<Value>, packed_logprobs: Option<Value>) -> Value {
     Value::Array(vec![
         Value::from(0),
-        Value::Array(vec![Value::Array(vec![
-            Value::from("req-1"),
-            Value::Array(vec![Value::from(7), Value::from(8)]),
-            new_logprobs.unwrap_or(Value::Nil),
-            prompt_logprobs.unwrap_or(Value::Nil),
-            Value::Nil,
-            Value::from(EngineCoreFinishReason::Length as u8),
-        ])]),
+        Value::Array(outputs),
         Value::Nil,
         Value::from(0.0),
         Value::Nil,
         Value::Array(vec![Value::from("req-1")]),
+        Value::Nil,
+        Value::Nil,
+        Value::Nil,
+        packed_logprobs.unwrap_or(Value::Nil),
     ])
+}
+
+fn output_wire(request_id: &str, prompt_logprobs: Option<Value>) -> Value {
+    Value::Array(vec![
+        Value::from(request_id),
+        Value::Array(vec![Value::from(7), Value::from(8)]),
+        prompt_logprobs.unwrap_or(Value::Nil),
+        Value::Nil,
+        Value::from(EngineCoreFinishReason::Length as u8),
+    ])
+}
+
+fn output_wire_with_custom_fields(
+    new_logprobs: Option<Value>,
+    prompt_logprobs: Option<Value>,
+) -> Value {
+    outputs_wire(
+        vec![output_wire("req-1", prompt_logprobs)],
+        new_logprobs.map(|logprobs| with_starts(logprobs, &[0])),
+    )
 }
 
 fn ndarray_value(dtype: &str, shape: &[usize], data: Value) -> Value {
@@ -187,7 +214,7 @@ fn decodes_inline_new_logprobs() {
         Some(inline_logprobs_value()),
         None,
     )))];
-    let decoded = decode_engine_core_outputs(&frames).unwrap().into_request_batch().unwrap();
+    let decoded = EngineCoreOutputs::from_frames(&frames).unwrap().into_request_batch().unwrap();
 
     let logprobs = decoded.outputs[0].new_logprobs.clone().unwrap().into_direct().unwrap();
     assert_eq!(logprobs, expected_sample_logprobs());
@@ -218,7 +245,7 @@ fn decodes_multipart_new_logprobs() {
         ]),
         Bytes::from_static(&[1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]),
     ];
-    let decoded = decode_engine_core_outputs(&frames).unwrap().into_request_batch().unwrap();
+    let decoded = EngineCoreOutputs::from_frames(&frames).unwrap().into_request_batch().unwrap();
 
     let logprobs = decoded.outputs[0].new_logprobs.clone().unwrap().into_direct().unwrap();
     assert_eq!(logprobs, expected_sample_logprobs());
@@ -230,7 +257,7 @@ fn decodes_inline_prompt_logprobs() {
         None,
         Some(inline_prompt_logprobs_value()),
     )))];
-    let decoded = decode_engine_core_outputs(&frames).unwrap().into_request_batch().unwrap();
+    let decoded = EngineCoreOutputs::from_frames(&frames).unwrap().into_request_batch().unwrap();
 
     let logprobs = decoded.outputs[0]
         .new_prompt_logprobs_tensors
@@ -253,7 +280,7 @@ fn rejects_non_none_cu_num_generated_tokens_tensor() {
         Some(Value::Array(fields)),
     )))];
 
-    let error = decode_engine_core_outputs(&frames).unwrap_err();
+    let error = EngineCoreOutputs::from_frames(&frames).unwrap_err();
     let crate::error::Error::ExtValueDecode { message } = &error else {
         panic!("expected ValueDecodeExt");
     };
@@ -279,7 +306,7 @@ fn decodes_big_endian_payloads() {
         ])),
         None,
     )))];
-    let decoded = decode_engine_core_outputs(&frames).unwrap().into_request_batch().unwrap();
+    let decoded = EngineCoreOutputs::from_frames(&frames).unwrap().into_request_batch().unwrap();
     let logprobs = decoded.outputs[0].new_logprobs.clone().unwrap().into_direct().unwrap();
     assert_eq!(
         logprobs,
@@ -317,37 +344,37 @@ fn rejects_supported_array_dtypes_in_incompatible_logprobs_fields() {
             ])),
             None,
         )))];
-        let error = decode_engine_core_outputs(&frames).unwrap_err();
+        let error = EngineCoreOutputs::from_frames(&frames).unwrap_err();
         let crate::error::Error::ExtValueDecode { message } = error else {
             panic!("expected ExtValueDecode");
         };
-        assert!(message.starts_with(&format!("new_logprobs.{field}: expected dtype")));
+        assert!(message.starts_with(&format!("packed_logprobs.{field}: expected dtype")));
     }
 }
 
 #[test]
 fn rejects_non_none_cu_num_generated_tokens() {
     let frames = vec![Bytes::from(encode_value(&output_wire_with_custom_fields(
+        None,
         Some(Value::Array(vec![
             ndarray_value("<i8", &[1, 1], Value::Ext(3, vec![1, 0, 0, 0, 0, 0, 0, 0])),
             ndarray_value("<f4", &[1, 1], Value::Ext(3, vec![0, 0, 128, 63])),
             ndarray_value("<i8", &[1], Value::Ext(3, vec![1, 0, 0, 0, 0, 0, 0, 0])),
             Value::Array(vec![Value::from(0usize), Value::from(1usize)]),
         ])),
-        None,
     )))];
 
-    let error = decode_engine_core_outputs(&frames).unwrap_err();
+    let error = EngineCoreOutputs::from_frames(&frames).unwrap_err();
     let crate::error::Error::ExtValueDecode { message } = &error else {
         panic!("expected ValueDecodeExt");
     };
     assert_eq!(
         message,
-        "new_logprobs.cu_num_generated_tokens: expected None for per-request engine-core logprobs payload, got [0, 1]"
+        "new_prompt_logprobs_tensors.cu_num_generated_tokens: expected None for per-request engine-core logprobs payload, got [0, 1]"
     );
     assert_eq!(
         error.to_string(),
-        "messagepack ext value decode failed: new_logprobs.cu_num_generated_tokens: expected None for per-request engine-core logprobs payload, got [0, 1]"
+        "messagepack ext value decode failed: new_prompt_logprobs_tensors.cu_num_generated_tokens: expected None for per-request engine-core logprobs payload, got [0, 1]"
     );
 }
 
@@ -363,7 +390,8 @@ fn decodes_zero_row_logprobs_as_empty() {
                 Value::Nil,
             ])),
         )))];
-        let decoded = decode_engine_core_outputs(&frames).unwrap().into_request_batch().unwrap();
+        let decoded =
+            EngineCoreOutputs::from_frames(&frames).unwrap().into_request_batch().unwrap();
         let logprobs = decoded.outputs[0]
             .new_prompt_logprobs_tensors
             .clone()
@@ -387,13 +415,13 @@ fn rejects_zero_column_logprobs_with_rows() {
         None,
     )))];
 
-    let error = decode_engine_core_outputs(&frames).unwrap_err();
+    let error = EngineCoreOutputs::from_frames(&frames).unwrap_err();
     let crate::error::Error::ExtValueDecode { message } = &error else {
         panic!("expected ExtValueDecode");
     };
     assert_eq!(
         message,
-        "new_logprobs: zero-column logprobs payload with 2 rows"
+        "packed_logprobs: zero-column logprobs payload with 2 rows"
     );
 }
 
@@ -424,32 +452,28 @@ fn logprobs_value(ids: &[i64], probs: &[f32], ranks: &[i64]) -> Value {
 fn zero_sampled_rank_does_not_fail_frame_mates() {
     // A batched EngineCoreOutputs frame where one request's row has rank 0
     // must still resolve; the other requests' logprobs stay intact.
-    let frames = vec![Bytes::from(encode_value(&Value::Array(vec![
-        Value::from(0),
-        Value::Array(vec![
-            Value::Array(vec![
-                Value::from("req-nan"),
-                Value::Array(vec![Value::from(7), Value::from(8)]),
-                logprobs_value(&[1, 2], &[f32::NAN, f32::NEG_INFINITY], &[0]),
-                logprobs_value(&[7, 8], &[f32::NAN, f32::NEG_INFINITY], &[0]),
-                Value::Nil,
-                Value::from(EngineCoreFinishReason::Length as u8),
-            ]),
-            Value::Array(vec![
-                Value::from("req-ok"),
-                Value::Array(vec![Value::from(9)]),
-                logprobs_value(&[3, 4], &[-3.0, -0.5], &[7]),
-                Value::Nil,
-                Value::Nil,
-                Value::from(EngineCoreFinishReason::Length as u8),
-            ]),
-        ]),
-        Value::Nil,
-        Value::from(0.0),
-        Value::Nil,
-        Value::Nil,
-    ])))];
-    let decoded = decode_engine_core_outputs(&frames).unwrap().into_request_batch().unwrap();
+    let frames = vec![Bytes::from(encode_value(&outputs_wire(
+        vec![
+            output_wire(
+                "req-nan",
+                Some(logprobs_value(
+                    &[7, 8],
+                    &[f32::NAN, f32::NEG_INFINITY],
+                    &[0],
+                )),
+            ),
+            output_wire("req-ok", None),
+        ],
+        Some(with_starts(
+            logprobs_value(
+                &[1, 2, 3, 4],
+                &[f32::NAN, f32::NEG_INFINITY, -3.0, -0.5],
+                &[0, 7],
+            ),
+            &[0, 1],
+        )),
+    )))];
+    let decoded = EngineCoreOutputs::from_frames(&frames).unwrap().into_request_batch().unwrap();
 
     let bad = decoded.outputs[0].new_logprobs.as_ref().unwrap();
     let prompt = decoded.outputs[0].new_prompt_logprobs_tensors.as_ref().unwrap();
@@ -513,4 +537,29 @@ fn zero_sampled_rank_does_not_fail_frame_mates() {
         )
     "#]]
     .assert_debug_eq(&(&**bad, &**prompt, &**good));
+}
+
+#[test]
+fn wire_logprobs_encode_fits_both_python_tuples() {
+    // `LogprobsLists` takes at most four elements; only a set
+    // `cu_num_generated_tokens_tensor` makes a fifth.
+    let mut wire = WireLogprobs {
+        logprob_token_ids: WireNdArray::from_i64(vec![1, 1], vec![7]).unwrap(),
+        logprobs: WireNdArray::from_f32(vec![1, 1], vec![-0.5]).unwrap(),
+        token_ranks: WireNdArray::from_i64(vec![1], vec![1]).unwrap(),
+        cu_num_generated_tokens: None,
+        cu_num_generated_tokens_tensor: None,
+    };
+    let len = |wire: &WireLogprobs| {
+        let bytes = rmp_serde::to_vec(wire).unwrap();
+        match rmpv::decode::read_value(&mut bytes.as_slice()).unwrap() {
+            Value::Array(items) => items.len(),
+            other => panic!("expected an array, got {other:?}"),
+        }
+    };
+    assert_eq!(len(&wire), 4);
+    wire.cu_num_generated_tokens = Some(vec![0, 1]);
+    assert_eq!(len(&wire), 4);
+    wire.cu_num_generated_tokens_tensor = Some(Value::Nil);
+    assert_eq!(len(&wire), 5);
 }

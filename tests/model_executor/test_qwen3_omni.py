@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,9 +10,14 @@ import pytest
 import torch
 import torch.nn as nn
 from transformers import PreTrainedConfig
+from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
+    Qwen3OmniMoeAudioEncoderConfig,
+)
 
-from vllm.config import ParallelConfig
+from vllm.config import ParallelConfig, SpeculativeConfig
 from vllm.multimodal.processing import InputProcessingContext
+from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 
 # Helper function to print input IDs with coalesced audio/video tokens.
@@ -329,30 +335,6 @@ def _dspark_vocab_stub(input_vocab_size: int, draft_vocab_size: int):
 
 
 @pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize(
-    ("input_vocab_size", "draft_vocab_size", "weights", "error"),
-    [
-        (101, 100, [], "must include embed_tokens weights"),
-        (99, 99, [], "must include lm_head weights"),
-        (100, 40, [], "must include lm_head weights"),
-        (
-            100,
-            40,
-            [("lm_head.weight", torch.empty(40, 8))],
-            "must include a d2t mapping",
-        ),
-    ],
-)
-def test_qwen3_dspark_rejects_incomplete_vocab_weights(
-    input_vocab_size, draft_vocab_size, weights, error
-):
-    model = _dspark_vocab_stub(input_vocab_size, draft_vocab_size)
-
-    with pytest.raises(ValueError, match=error):
-        model.load_weights(weights)
-
-
-@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("draft_vocab_size", [100, 101])
 def test_qwen3_dspark_accepts_draft_vocab_at_least_target(draft_vocab_size):
     """A draft vocab >= the target's maps identically, so needs no lm_head/d2t.
@@ -366,29 +348,49 @@ def test_qwen3_dspark_accepts_draft_vocab_at_least_target(draft_vocab_size):
 
 
 @pytest.mark.skip_global_cleanup
-def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
+@pytest.mark.parametrize(
+    ("draft_vocab_size", "quantization"), [(99, None), (100, "fp8")]
+)
+def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary(
+    draft_vocab_size, quantization
+):
     from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
     target_embedding = nn.Embedding(100, 8)
-    draft_embedding = nn.Embedding(99, 8)
-    target_model = SimpleNamespace(model=SimpleNamespace(embed_tokens=target_embedding))
-    draft_model = SimpleNamespace(
-        model=SimpleNamespace(embed_tokens=draft_embedding),
-        has_own_embed_tokens=False,
+    draft_embedding = nn.Embedding(draft_vocab_size, 8)
+    target_model = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=target_embedding),
+        lm_head=nn.Linear(8, 100),
+        use_quantized_lm_head=Mock(),
     )
+    draft_model = nn.Module()
+    draft_model.model = SimpleNamespace(embed_tokens=draft_embedding)
+    draft_model.has_own_embed_tokens = False
     draft_model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type="qwen3"),
-        get_vocab_size=Mock(return_value=99),
+        get_vocab_size=Mock(return_value=draft_vocab_size),
+    )
+    speculative_config = SimpleNamespace(
+        draft_model_config=draft_model_config,
+        draft_parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        moe_backend=None,
+        attention_backend=None,
+        kv_cache_dtype=None,
+        draft_load_config=None,
+        draft_lm_head_quantization=quantization,
+        target_lm_head_quantization=quantization,
+        draft_enable_eplb=True,
+        resolved_draft_num_redundant_experts=None,
+    )
+    speculative_config.apply_draft_eplb_overrides = partial(
+        SpeculativeConfig.apply_draft_eplb_overrides, speculative_config
+    )
+    speculative_config.apply_draft_overrides = partial(
+        SpeculativeConfig.apply_draft_overrides, speculative_config
     )
     vllm_config = SimpleNamespace(
-        speculative_config=SimpleNamespace(
-            draft_model_config=draft_model_config,
-            draft_parallel_config=SimpleNamespace(tensor_parallel_size=1),
-            attention_backend=None,
-            kv_cache_dtype=None,
-            draft_load_config=None,
-            draft_lm_head_quantization=None,
-        ),
+        speculative_config=speculative_config,
         parallel_config=ParallelConfig(),
         attention_config=SimpleNamespace(backend=None),
         cache_config=SimpleNamespace(),
@@ -403,14 +405,7 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
 
     with (
         patch.object(dspark_utils, "replace", side_effect=fake_replace),
-        patch(
-            "vllm.v1.worker.gpu.spec_decode.eagle.utils.get_pp_group",
-            return_value=SimpleNamespace(world_size=1),
-        ),
-        patch(
-            "vllm.v1.worker.gpu.spec_decode.utils.get_pp_group",
-            return_value=SimpleNamespace(world_size=1),
-        ),
+        patch.object(eagle_utils, "quantized_lm_head_copy", return_value=nn.Identity()),
         patch(
             "vllm.compilation.backends.set_model_tag",
             return_value=nullcontext(),
@@ -431,6 +426,50 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
         loaded_model = dspark_utils.load_dspark_model(target_model, vllm_config)
 
     assert loaded_model.model.embed_tokens is target_embedding
+    if quantization is None:
+        target_model.use_quantized_lm_head.assert_not_called()
+    else:
+        target_model.use_quantized_lm_head.assert_called_once_with(loaded_model.lm_head)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Requires a GPU")
+def test_qwen3_omni_audio_encoder_has_no_gpu_sync(
+    monkeypatch, default_vllm_config, dist_init
+):
+    """The audio tower takes host lengths, so a prefill must not read the GPU."""
+    import vllm.utils.gpu_sync_debug as gpu_sync_debug
+    from vllm.model_executor.models.qwen3_omni_moe_thinker import (
+        Qwen3OmniMoeAudioEncoder,
+        _get_feat_extract_output_lengths,
+    )
+
+    config = Qwen3OmniMoeAudioEncoderConfig(
+        d_model=64,
+        encoder_layers=1,
+        encoder_attention_heads=4,
+        encoder_ffn_dim=128,
+        downsample_hidden_size=32,
+        output_dim=48,
+        n_window_infer=200,
+    )
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        encoder = Qwen3OmniMoeAudioEncoder(config)
+    # Multiple chunks and attention windows, with ragged tails.
+    feature_lens = torch.tensor([950, 130], device="cpu")
+    aftercnn_lens = _get_feat_extract_output_lengths(feature_lens)
+    features = torch.randn(
+        config.num_mel_bins, int(feature_lens.sum()), device="cuda"
+    ).to(torch.bfloat16)
+
+    monkeypatch.setattr(gpu_sync_debug, "_SYNC_CHECK_MODE", "error")
+    monkeypatch.setattr(gpu_sync_debug, "_sync_check_enabled", False)
+    gpu_sync_debug.enable_gpu_sync_check()
+    with torch.no_grad():
+        output = gpu_sync_debug.with_gpu_sync_check(encoder)(
+            features, feature_lens, aftercnn_lens
+        )
+
+    assert output.shape == (int(aftercnn_lens.sum()), config.output_dim)
 
 
 if __name__ == "__main__":

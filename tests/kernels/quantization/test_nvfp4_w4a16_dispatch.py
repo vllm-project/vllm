@@ -147,7 +147,7 @@ def test_layers_of_one_shape_make_the_same_choice():
 @requires_sm12x
 def test_selection_picks_the_dispatch_by_default():
     with set_current_vllm_config(VllmConfig()):
-        kernel = init_nvfp4_linear_kernel(use_a16=True)
+        kernel = init_nvfp4_linear_kernel(activation_quant_key=None)
     assert type(kernel) is MarlinCuteDslNvFp4W4A16DispatchKernel
 
 
@@ -155,7 +155,7 @@ def test_selection_picks_the_dispatch_by_default():
 def test_selection_keeps_marlin_when_the_dispatch_is_disabled(monkeypatch):
     monkeypatch.setenv("VLLM_NVFP4_W4A16_DISPATCH", "0")
     with set_current_vllm_config(VllmConfig()):
-        kernel = init_nvfp4_linear_kernel(use_a16=True)
+        kernel = init_nvfp4_linear_kernel(activation_quant_key=None)
     assert type(kernel) is MarlinNvFp4LinearKernel
 
 
@@ -170,5 +170,5 @@ def test_selection_keeps_marlin_when_the_dispatch_is_disabled(monkeypatch):
 def test_selection_honors_an_explicit_backend(backend, expected):
     config = VllmConfig(kernel_config=KernelConfig(linear_backend=backend))
     with set_current_vllm_config(config):
-        kernel = init_nvfp4_linear_kernel(use_a16=True)
+        kernel = init_nvfp4_linear_kernel(activation_quant_key=None)
     assert type(kernel) is expected

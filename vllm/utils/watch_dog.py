@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import faulthandler
 import os
+import sys
 import threading
 import time
+import traceback
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
 from logging import Logger
 
@@ -22,6 +24,14 @@ class WatchDog(ABC):
         """Suspend timeout detection, e.g. while blocking on idle input."""
 
     @abstractmethod
+    def wait(self, timeout: int) -> AbstractContextManager[None]:
+        """Wait for custom timeout, e.g. while a long wait more than the config.
+
+        The timeout budget starts fresh when entering the context and is
+        restarted again on exit, so the block gets the full `timeout`.
+        """
+
+    @abstractmethod
     def handle_failure(self, reason: str) -> None:
         """Record the state of all threads for debugging."""
 
@@ -31,7 +41,11 @@ class NoopWatchDog(WatchDog):
         pass
 
     @contextmanager
-    def disable(self) -> Iterator[None]:
+    def disable(self) -> Generator[None]:
+        yield
+
+    @contextmanager
+    def wait(self, timeout: int) -> Generator[None]:
         yield
 
     def handle_failure(self, reason: str) -> None:
@@ -41,31 +55,35 @@ class NoopWatchDog(WatchDog):
 class ThreadedWatchDog(WatchDog):
     """Dumps the stacks of all threads when not fed within the timeout."""
 
+    # Reentrant: handle_failure() may be re-entered from the handlers.
+    lock = threading.RLock()
+    handlers = []
+
     def __init__(self, name: str, watchdog_config: WatchdogConfig, logger: Logger):
         self.name = name
+        self.timeout_cfg = watchdog_config.timeout
         self.timeout = watchdog_config.timeout
         self.check_interval = watchdog_config.check_interval
         self.dump_dir = watchdog_config.dump_dir
-        self.dump_file = os.path.join(
-            self.dump_dir, f"VLLM_STACK_DUMP_for_{name}_{os.getpid()}.log"
-        )
+        if self.dump_dir:
+            self.dump_file = os.path.join(
+                self.dump_dir, f"VLLM_STACK_DUMP_for_{name}_{os.getpid()}.log"
+            )
         self.dump_seq = 1
         self.logger = logger
         self.last_feed_time = time.monotonic()
         # 0.0 so that the first timeout is always dumped.
         self.last_timeout_log = 0.0
         self.active = True
-        # Reentrant: handle_failure() may be re-entered from a signal handler.
-        self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
-        self.handler = None
+        self.main_thread_id = 0
 
     def feed(self) -> None:
         self.last_feed_time = time.monotonic()
 
     @contextmanager
-    def disable(self) -> Iterator[None]:
+    def disable(self) -> Generator[None]:
         assert self.active, "WatchDog.disable() is not re-entrant"
         self.active = False
         try:
@@ -73,13 +91,49 @@ class ThreadedWatchDog(WatchDog):
         finally:
             self.active = True
 
+    @contextmanager
+    def wait(self, timeout: int) -> Generator[None]:
+        self.timeout = timeout
+        self.feed()
+        try:
+            yield
+        finally:
+            self.feed()
+            self.timeout = self.timeout_cfg
+
+    @classmethod
+    def register_handler(cls, handler) -> None:
+        with cls.lock:
+            cls.handlers.append(handler)
+
     def handle_failure(self, reason: str) -> None:
         """Append a numbered dump of all thread stacks to the dump file."""
         with self.lock:
-            if self.handler is None:
+            if self.dump_dir:
                 self.dump_stack(reason)
-            else:
-                self.handler(reason)
+            # Read via the class to bypass the function descriptor, so a
+            # plain `def handler(reason)` or lambda installed on `cls.handler`
+            # is invoked as `handler(reason)`, not `handler(self, reason)`.
+            handlers = type(self).handlers
+            for handler in handlers:
+                try:
+                    handler(reason)
+                except Exception as e:
+
+                    def _handler_name(handler):
+                        for attr in ("__qualname__", "__name__"):
+                            name = getattr(handler, attr, None)
+                            if isinstance(name, str) and name:
+                                return name
+                        func = getattr(handler, "func", None)
+                        if callable(func) and func is not handler:
+                            return f"partial({_handler_name(func)})"
+                        return type(handler).__name__
+
+                    name = _handler_name(handler)
+                    self.logger.warning(
+                        "[Watchdog]Handler %s failed for %s: %s", name, reason, e
+                    )
 
     def dump_stack(self, reason: str) -> None:
         try:
@@ -89,7 +143,13 @@ class ThreadedWatchDog(WatchDog):
                     f"\n>>> Call stack dump #{self.dump_seq} at "
                     f"{time.ctime()} due to {reason}\n\n"
                 )
-                faulthandler.dump_traceback(file=f, all_threads=True)
+                frames = sys._current_frames()
+                for tid, frame in reversed(list(frames.items())):
+                    name = ""
+                    if tid == self.main_thread_id:
+                        name = "(Main)"
+                    f.write(f"--- {name}thread {tid} ---\n")
+                    traceback.print_stack(frame, file=f)
                 f.write("\n" + "=" * 64 + "\n")
             self.dump_seq += 1
             self.logger.info(
@@ -101,9 +161,6 @@ class ThreadedWatchDog(WatchDog):
                 self.dump_file,
                 e,
             )
-
-    def set_handler(self, handler) -> None:
-        self.handler = handler
 
     def _check_loop(self) -> None:
         while not self.stop_event.wait(self.check_interval):
@@ -125,6 +182,7 @@ class ThreadedWatchDog(WatchDog):
         if self.thread is not None and self.thread.is_alive():
             return
         self.stop_event.clear()
+        self.main_thread_id = threading.get_ident()
         self.thread = threading.Thread(target=self._check_loop, daemon=True)
         self.feed()
         self.thread.start()
@@ -153,22 +211,18 @@ def start_watch_dog(
     name: str,
     watchdog_config: WatchdogConfig,
     logger: Logger,
-) -> WatchDog:
-    """Start the process-wide watchdog if ``watchdog_config.dump_dir`` is set.
+):
+    """Enable termination stack dumps and start the process-wide watchdog.
 
-    Returns the WatchDog singleton either way.
+    `dump_on_termination` enables faulthandler; `enable` starts timeout
+    detection. Stack dumps are only written when `dump_dir` is set.
     """
-    global _watch_dog
-    if not watchdog_config.dump_dir:
-        return _watch_dog
+    if watchdog_config.dump_on_termination:
+        faulthandler.enable(all_threads=True)
+    if not watchdog_config.enable:
+        return
 
-    logger.info(
-        "[Watchdog]Start with timeout=%s check_interval=%s dump_dir=%s",
-        watchdog_config.timeout,
-        watchdog_config.check_interval,
-        watchdog_config.dump_dir,
-    )
-    faulthandler.enable(all_threads=True)
+    logger.info("[Watchdog]Start with config: %s", watchdog_config)
+    global _watch_dog
     _watch_dog = ThreadedWatchDog(name, watchdog_config, logger)
     _watch_dog.start()
-    return _watch_dog

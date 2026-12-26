@@ -44,7 +44,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -105,8 +104,6 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl
 
-logger = init_logger(__name__)
-
 
 def split_to_interleaved(x):
     # Split halves:  x0 x1 x2 x3 ... y0 y1 y2 y3 ...
@@ -120,26 +117,19 @@ def interleaved_to_split(x):
     return x.reshape(*x.shape[:-1], -1, 2).transpose(-1, -2).reshape(*x.shape[:-1], -1)
 
 
-def is_rope_weights_folding_supported(
-    qk_proj: nn.Module,
-    dual_chunk_attention_config: dict[str, Any] | None,
-) -> bool:
+def is_rope_weights_folding_supported(qk_proj: nn.Module) -> bool:
     """Whether the partial-RoPE weight-fold path is safe for this attention.
 
     Folding permutes the q/k projection's output channels at load time, which
-    only produces correct numerics when:
+    only produces correct numerics when the q/k projection is dense/unquantized.
 
-    * the q/k projection is dense/unquantized and
-    * dual-chunk attention is disabled -- the P.RoPE equivalence has not been
-      validated with dual-chunk attention.
-
-    When either condition fails we fall back to the runtime channel-permutation
+    Otherwise we fall back to the runtime channel-permutation
     RoPE path instead of folding.
     """
     is_dense_qk_proj = isinstance(
         getattr(qk_proj, "quant_method", None), UnquantizedLinearMethod
     )
-    return is_dense_qk_proj and dual_chunk_attention_config is None
+    return is_dense_qk_proj
 
 
 def apply_partial_rope(
@@ -190,8 +180,8 @@ def _rope_weight_perm(head_dim: int, rope_head_dim: int) -> torch.Tensor:
     The K2Horizon checkpoint stores each head's channels in a GPT-J-interleaved
     convention with rope/nope channels interleaved. Applying this fixed
     (position-independent) permutation to the q/k weight rows lets the runtime
-    use vLLM's *native* NeoX partial-RoPE path (``head_size = head_dim``,
-    ``rotary_dim = rope_head_dim``) with no per-forward permutes/all-gather.
+    use vLLM's *native* NeoX partial-RoPE path (`head_size = head_dim`,
+    `rotary_dim = rope_head_dim`) with no per-forward permutes/all-gather.
     """
     D, R = head_dim, rope_head_dim
     assert R % 2 == 0 and R <= D, (
@@ -463,7 +453,6 @@ class K2HorizonSparseMoeBlock(nn.Module):
         self.tp_size = get_tensor_model_parallel_world_size()
 
         self.ep_group = get_ep_group().device_group
-        self.ep_rank = get_ep_group().rank_in_group
         self.ep_size = self.ep_group.size()
         self.n_routed_experts = config.num_experts
 
@@ -484,11 +473,6 @@ class K2HorizonSparseMoeBlock(nn.Module):
         self.n_redundant_experts = eplb_config.num_redundant_experts
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
-
-        self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
-        self.physical_expert_end = (
-            self.physical_expert_start + self.n_local_physical_experts
-        )
 
         self.gate = GateLinear(
             config.hidden_size,
@@ -576,7 +560,6 @@ class K2HorizonAttention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        dual_chunk_attention_config: dict[str, Any] | None = None,
         gate_func: str | None = None,
     ) -> None:
         super().__init__()
@@ -600,7 +583,6 @@ class K2HorizonAttention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
         self.max_position_embeddings = max_position_embeddings
-        self.dual_chunk_attention_config = dual_chunk_attention_config
 
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
@@ -622,12 +604,10 @@ class K2HorizonAttention(nn.Module):
 
         self.rope_head_dim = rope_head_dim or self.head_dim
         # Fold the partial-RoPE channel permutation into the q/k weights only
-        # when supported (dense projections + no dual-chunk attention);
+        # when supported (dense projections);
         # otherwise keep the runtime channel-permutation path
         # (see ``is_rope_weights_folding_supported``).
-        self.fold_rope_weights = is_rope_weights_folding_supported(
-            self.qkv_proj, dual_chunk_attention_config
-        )
+        self.fold_rope_weights = is_rope_weights_folding_supported(self.qkv_proj)
         if self.fold_rope_weights:
             rope_parameters = dict(rope_parameters)
             rope_parameters["rope_dim"] = self.rope_head_dim
@@ -636,23 +616,13 @@ class K2HorizonAttention(nn.Module):
                 max_position=max_position_embeddings,
                 is_neox_style=True,
                 rope_parameters=rope_parameters,
-                dual_chunk_attention_config=dual_chunk_attention_config,
             )
         else:
             self.rotary_emb = get_rope(
                 self.rope_head_dim,
                 max_position=max_position_embeddings,
                 rope_parameters=rope_parameters,
-                dual_chunk_attention_config=dual_chunk_attention_config,
             )
-        attn_kwargs: dict[str, Any] = (
-            {
-                "layer_idx": extract_layer_index(prefix),
-                "dual_chunk_attention_config": dual_chunk_attention_config,
-            }
-            if dual_chunk_attention_config
-            else {}
-        )
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -661,7 +631,6 @@ class K2HorizonAttention(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
-            **attn_kwargs,
         )
 
         self.query_key_norm = query_key_norm
@@ -747,7 +716,6 @@ class K2HorizonMoVAAttention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        dual_chunk_attention_config: dict[str, Any] | None = None,
         gate_func: str | None = None,
     ) -> None:
         super().__init__()
@@ -772,7 +740,6 @@ class K2HorizonMoVAAttention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
         self.max_position_embeddings = max_position_embeddings
-        self.dual_chunk_attention_config = dual_chunk_attention_config
 
         self.num_experts = num_experts
         self.num_experts_per_tok = num_experts_per_tok
@@ -823,12 +790,10 @@ class K2HorizonMoVAAttention(nn.Module):
 
         self.rope_head_dim = rope_head_dim or self.head_dim
         # Fold the partial-RoPE channel permutation into the q/k weights only
-        # when supported (dense projections + no dual-chunk attention);
+        # when supported (dense projections);
         # otherwise keep the runtime channel-permutation path
         # (see ``is_rope_weights_folding_supported``).
-        self.fold_rope_weights = is_rope_weights_folding_supported(
-            self.qk_proj, dual_chunk_attention_config
-        )
+        self.fold_rope_weights = is_rope_weights_folding_supported(self.qk_proj)
         if self.fold_rope_weights:
             rope_parameters = dict(rope_parameters)
             rope_parameters["rope_dim"] = self.rope_head_dim
@@ -837,23 +802,13 @@ class K2HorizonMoVAAttention(nn.Module):
                 max_position=max_position_embeddings,
                 is_neox_style=True,
                 rope_parameters=rope_parameters,
-                dual_chunk_attention_config=dual_chunk_attention_config,
             )
         else:
             self.rotary_emb = get_rope(
                 self.rope_head_dim,
                 max_position=max_position_embeddings,
                 rope_parameters=rope_parameters,
-                dual_chunk_attention_config=dual_chunk_attention_config,
             )
-        attn_kwargs: dict[str, Any] = (
-            {
-                "layer_idx": extract_layer_index(prefix),
-                "dual_chunk_attention_config": dual_chunk_attention_config,
-            }
-            if dual_chunk_attention_config
-            else {}
-        )
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -862,7 +817,6 @@ class K2HorizonMoVAAttention(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
-            **attn_kwargs,
         )
 
         self.query_key_norm = query_key_norm
@@ -987,9 +941,6 @@ class K2HorizonDecoderLayer(nn.Module):
 
         self.hidden_size = config.hidden_size
         max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
-        dual_chunk_attention_config = getattr(
-            config, "dual_chunk_attention_config", None
-        )
 
         # `mlp_only_layers` in the config.
         layer_idx = extract_layer_index(prefix)
@@ -1017,7 +968,6 @@ class K2HorizonDecoderLayer(nn.Module):
                 cache_config=cache_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
-                dual_chunk_attention_config=dual_chunk_attention_config,
                 num_experts=config.mova_num_experts,
                 num_experts_per_tok=config.mova_num_experts_per_tok,
                 moe_gate_bias=config.moe_gate_bias,
@@ -1040,7 +990,6 @@ class K2HorizonDecoderLayer(nn.Module):
                 cache_config=cache_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
-                dual_chunk_attention_config=dual_chunk_attention_config,
             )
 
         if is_sparse_layer:

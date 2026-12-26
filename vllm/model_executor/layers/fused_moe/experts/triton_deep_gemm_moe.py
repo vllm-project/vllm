@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -11,8 +13,8 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
     DeepGemmExperts,
+    _use_deep_gemm_for_shape,
     _valid_deep_gemm,
-    _valid_deep_gemm_shape,
 )
 from vllm.model_executor.layers.fused_moe.experts.fallback import FallbackExperts
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
@@ -20,9 +22,14 @@ from vllm.utils.deep_gemm import (
     is_deep_gemm_e8m0_used,
 )
 
+if TYPE_CHECKING:
+    pass
+
 
 class TritonOrDeepGemmExperts(FallbackExperts):
     """DeepGemm with fallback to Triton for low latency shapes."""
+
+    prepare_fp8_weights = staticmethod(DeepGemmExperts.prepare_fp8_weights)
 
     def __init__(self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig):
         super().__init__(
@@ -37,6 +44,11 @@ class TritonOrDeepGemmExperts(FallbackExperts):
     ]:
         return (DeepGemmExperts, TritonExperts)
 
+    @property
+    def expects_unquantized_inputs(self) -> bool:
+        # Only E8M0 guarantees that no shape falls back to Triton.
+        return is_deep_gemm_e8m0_used() and self.experts.expects_unquantized_inputs
+
     def workspace_shapes(
         self,
         M: int,
@@ -48,10 +60,11 @@ class TritonOrDeepGemmExperts(FallbackExperts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        # Note: the deep gemm workspaces are strictly larger than the triton
-        # workspaces so we can be pessimistic here and allocate for DeepGemm
-        # even if we fall back to triton later, e.g. if expert maps are set.
-        if is_deep_gemm_e8m0_used() or _valid_deep_gemm_shape(M, N, K):
+        # Match the w2 width used for dispatch. DeepGEMM sizes workspace13
+        # in FP8 bytes, while the Triton fallback needs activation-dtype rows.
+        if is_deep_gemm_e8m0_used() or _use_deep_gemm_for_shape(
+            M, self.adjust_N_for_activation(N, activation), K
+        ):
             return self.experts.workspace_shapes(
                 M,
                 N,

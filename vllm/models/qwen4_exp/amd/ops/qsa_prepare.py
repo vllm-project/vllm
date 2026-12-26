@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused QSA prepare kernel for the AMD Qwen4Exp path.
 
-Started as a copy of the NVIDIA kernel (``nvidia/ops/qsa_prepare.py``) and is
+Started as a copy of the NVIDIA kernel (`nvidia/ops/qsa_prepare.py`) and is
 kept separate so either vendor can change its own copy without re-validating
 the other. The state source select is two masked loads rather than a pointer
 select, which ROCm Triton rejects.
@@ -131,7 +131,7 @@ def _to_dst_dtype(x, dst, scale):
 
 @triton.jit
 def _store_rotated(dst, y, o1, o2, scale):
-    """Store a normalized head whose first ``2 * len(o1)`` dims are rotated."""
+    """Store a normalized head whose first `2 * len(o1)` dims are rotated."""
     HALF: tl.constexpr = o1.shape[0]
     dims = tl.arange(0, y.shape[0])
     rot = tl.arange(0, HALF)
@@ -369,7 +369,7 @@ def _qsa_prepare_kernel(
                 & (compressed_slot < num_compressed_blocks * COMP_PAGE_SIZE)
             )
             state_block = tl.load(state_table_ptr + request * state_table_stride_req)
-            state_block_valid = (state_block >= 0) & (state_block < num_state_blocks)
+            state_block_valid = (state_block > 0) & (state_block < num_state_blocks)
             safe_state_block = tl.maximum(state_block, 0).to(tl.int64)
             group_offsets = tl.arange(0, COMPRESS_RATIO)
             source_positions = end_position - (COMPRESS_RATIO - 1) + group_offsets
@@ -581,7 +581,7 @@ def qsa_prepare(
     """Normalize Q, compress K, then update the circular raw state.
 
     Also prepares the main attention (QK-norm/RoPE, gate copy, K/V cache write)
-    and returns its Q and gate. ``main_gate_out`` lets the gate land in a
+    and returns its Q and gate. `main_gate_out` lets the gate land in a
     caller-owned buffer, e.g. one that outlives an opaque custom op.
     """
     num_tokens = q.shape[0]

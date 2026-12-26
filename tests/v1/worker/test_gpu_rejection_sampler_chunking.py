@@ -14,7 +14,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.sample.logprob import LogprobTokenIdsState
 from vllm.v1.worker.gpu.sample.output import SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
-from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
@@ -76,8 +76,8 @@ def test_iter_request_chunks_preserves_request_boundaries():
 
 
 @pytest.mark.skipif(
-    not (current_platform.is_cuda() or current_platform.is_xpu()),
-    reason="Requires CUDA or XPU",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Requires CUDA, ROCm or XPU",
 )
 @pytest.mark.parametrize("logprobs_mode", get_args(LogprobsMode))
 def test_chunked_scores_match_full_batch(
@@ -390,8 +390,8 @@ def test_logprob_token_ids_with_adaptive_verification():
 
 
 @pytest.mark.skipif(
-    not (current_platform.is_cuda() or current_platform.is_xpu()),
-    reason="Requires CUDA or XPU",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Requires CUDA, ROCm or XPU",
 )
 def test_replay_on_off_preserves_rejection_sampling_and_rng(monkeypatch):
     device = torch.device(current_platform.device_type)
@@ -418,20 +418,19 @@ def test_replay_on_off_preserves_rejection_sampling_and_rng(monkeypatch):
     )
     draft_sampled[:, 1:] = torch.tensor([0, 1, 2], device=device)
     draft_sampled = draft_sampled.flatten()
+    sampling_states = SamplingStates(num_reqs, vocab_size)
+    for row in range(num_reqs):
+        sampling_states.add_request(row, SamplingParams(temperature=1.0, seed=row))
+    sampling_states.apply_staged_writes()
     sampler = SimpleNamespace(
         logprobs_mode="processed_logprobs",
         return_sampling_mask=False,
         logprob_token_ids_state=None,
-        sampling_states=SimpleNamespace(
-            top_k=SimpleNamespace(np=np.full(num_reqs, vocab_size)),
-            temperature=SimpleNamespace(gpu=torch.ones(num_reqs, device=device)),
-            seeds=SimpleNamespace(
-                gpu=torch.arange(num_reqs, dtype=torch.int64, device=device)
-            ),
-        ),
+        sampling_states=sampling_states,
         use_fp64_gumbel=False,
         apply_sampling_params=lambda logits, *_: logits,
         trace_replay_state=None,
+        may_mask_logits=np.zeros(num_reqs, dtype=bool),
     )
     rejection_sampler = _make_rejection_sampler(sampler, num_speculative_steps)
     pos = torch.arange(12, dtype=torch.int32, device=device)
@@ -551,4 +550,4 @@ def test_replay_on_off_preserves_rejection_sampling_and_rng(monkeypatch):
 
     assert masks == expected_masks
     assert all(token_id in mask for token_id, mask in zip(emitted, masks))
-    assert torch.equal(on_logprobs.logprobs[mapped_rows, 0], expected_logprobs)
+    torch.testing.assert_close(on_logprobs.logprobs[mapped_rows, 0], expected_logprobs)

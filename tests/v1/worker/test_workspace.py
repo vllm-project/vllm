@@ -31,21 +31,19 @@ class _VllmConfig:
 
 
 @pytest.mark.parametrize(
-    ("use_v2_model_runner", "spec_config", "expected"),
+    ("spec_config", "expected"),
     [
-        (True, _SpecConfig(True), 2),
-        (False, _SpecConfig(True), 1),
-        (True, _SpecConfig(False), 1),
-        (True, None, 1),
+        (_SpecConfig(True), 2),
+        (_SpecConfig(False), 1),
+        (None, 1),
     ],
 )
 def test_workspace_lane_count_is_dspark_only(
-    use_v2_model_runner: bool,
     spec_config: _SpecConfig | None,
     expected: int,
 ) -> None:
     config = cast(VllmConfig, _VllmConfig(spec_config))
-    assert _num_workspace_lanes(config, use_v2_model_runner) == expected
+    assert _num_workspace_lanes(config) == expected
 
 
 def test_workspace_lanes_do_not_alias_and_restore_context(monkeypatch) -> None:
@@ -253,3 +251,33 @@ def test_retained_span_is_per_slot(monkeypatch) -> None:
         assert not intact
     _, intact = manager.get_retained("kv", (256,), torch.int32)
     assert intact
+
+
+def test_profile_reservation_covers_microbatches_per_lane(monkeypatch):
+    """Every slot fits after locking without growing lanes or shrinking peers."""
+    active_ubatch = 0
+    monkeypatch.setattr(workspace, "dbo_current_ubatch_id", lambda: active_ubatch)
+    manager = workspace.WorkspaceManager(
+        torch.device("cpu"), num_ubatches=2, num_lanes=2
+    )
+    manager.get_simultaneous(((512,), torch.uint8))
+    with workspace.use_workspace_lane(1):
+        manager.get_simultaneous(((256,), torch.uint8))
+    active_ubatch = 1
+    (larger_peer,) = manager.get_simultaneous(((1024,), torch.uint8))
+    larger_peer.fill_(17)
+
+    manager.reserve_ubatch_workspaces(lane=0)
+    manager.reserve_ubatch_workspaces(lane=1)
+    manager.lock()
+
+    for ubatch, lane_sizes in enumerate(((512, 256), (1024, 256))):
+        active_ubatch = ubatch
+        for lane, capacity in enumerate(lane_sizes):
+            with workspace.use_workspace_lane(lane):
+                (buffer,) = manager.get_simultaneous(((capacity,), torch.uint8))
+                if ubatch == 1 and lane == 0:
+                    assert buffer.data_ptr() == larger_peer.data_ptr()
+                    assert torch.all(buffer == 17)
+                with pytest.raises(AssertionError, match="Workspace is locked"):
+                    manager.get_simultaneous(((capacity + 1,), torch.uint8))

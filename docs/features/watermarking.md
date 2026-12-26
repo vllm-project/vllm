@@ -17,6 +17,17 @@ vllm serve MODEL \
   --watermark-config '{"algorithm":"gumbel","key":42}'
 ```
 
+To keep the key off the command line, read it from a file instead, for example
+a mounted Docker or Kubernetes secret:
+
+```bash
+vllm serve MODEL \
+  --watermark-config '{"algorithm":"gumbel","key_file":"/secrets/watermark_key"}'
+```
+
+The file holds the key as a decimal integer; surrounding whitespace is ignored.
+vLLM reads it once at startup. Set either `key` or `key_file`, not both.
+
 Watermarking is disabled when `--watermark-config` is omitted. Gumbel-max (see
 `gumbel`) is the default algorithm within an enabled `WatermarkConfig`.
 
@@ -50,11 +61,15 @@ and defaults to 4. Larger values make the watermark less robust to
 edits because an insertion, deletion, or substitution changes more subsequent
 contexts. Values above 16 are allowed but emit a warning.
 
-`allow_target_only_watermarking` defaults to false and only has an effect when
-speculative decoding is enabled. It permits speculative decoding with a
+Watermark contexts use generated tokens only. The first `context_width` tokens
+use ordinary sampling, independently of context deduplication. Prompt tokens
+are not needed for detection.
+
+`allow_target_only_watermarking` defaults to false and only has an effect with
+probabilistic speculative drafts. It permits probabilistic drafting with a
 watermarking algorithm that does not support it natively, at the cost of
-weaker detectability. See
-[Speculative decoding](#speculative-decoding).
+weaker detectability. Greedy drafts, the default, work with every algorithm and
+do not need it. See [Speculative decoding](#speculative-decoding).
 
 ## Monitoring
 
@@ -74,8 +89,7 @@ When `watermark_config` is set, the Prometheus counter
 Each finished request has exactly one status, so the sum over `status` equals
 `vllm:request_success_total` on the same instance. Requests that the client
 aborts are in neither counter. The counter does not exist without
-`watermark_config`. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not
-export this counter yet. With `n > 1`, each sequence counts once. In a
+`watermark_config`. With `n > 1`, each sequence counts once. In a
 disaggregated prefill/decode deployment, both instances count a request: sum
 over decode instances only. For streaming input, the first input chunk sets
 the status.
@@ -127,21 +141,27 @@ generation.
 
 ## Speculative decoding
 
-Watermarking requires speculative decoding to use probabilistic draft sampling,
-standard rejection sampling, and a model-based method (`dflash`, `dspark`,
-`eagle`, `eagle3`, or `mtp`). Parallel drafting is supported only by `dflash`
-and `dspark`. DFlash drafters with a candidate head (`DFlash2DraftModel`,
-`LiLiCorrDraftModel`) are not supported.
+Watermarking requires speculative decoding to use standard rejection sampling
+and a model-based method (`dflash`, `dspark`, `eagle`, `eagle3`, or `mtp`).
+Parallel drafting is supported only by `dflash`, including DFlash2
+(`DFlash2DraftModel`), and `dspark`. LiLiCorr (`LiLiCorrDraftModel`)
+and DSpine (`DSpineDraftModel`) drafters are not supported.
 
-A watermarking algorithm without native speculative-decoding support is
-rejected before model loading. Set
+With greedy drafts, which are the default, a draft is accepted only when it
+equals the token that non-speculative watermarked decoding would sample. Every
+output token is that sample, so the watermark is as strong as without
+speculative decoding, for every algorithm. `temperature=0` and non-watermarked
+requests use ordinary verification.
+
+With `"draft_sample_method": "probabilistic"`, a watermarking algorithm without
+native speculative-decoding support is rejected before model loading. Set
 `"allow_target_only_watermarking": true` to allow it: accepted draft tokens are
 not watermarked, while target-side rejection recovery and bonus sampling remain
 watermarked. The watermark signal is diluted in proportion to the share of
 output tokens supplied by accepted drafts; rejected drafts do not dilute it
 because their recovery tokens are watermarked.
 
-For `dual_key_gumbel`, `alpha` has no effect under speculative decoding. The
+For `dual_key_gumbel` with probabilistic drafting, `alpha` has no effect. The
 speculative protocol selects the key for each token instead.
 
 ## Context deduplication
@@ -213,14 +233,16 @@ key. During ordinary generation, each token uses key A with probability
 `1 - alpha` and key B with probability `alpha`. The algorithm-specific `alpha`
 parameter defaults to 0.1. Detection scores every token against both keys.
 
-The same two key streams support speculative decoding without changing its
-acceptance rate. In this mode, the speculative protocol selects the key instead
-of `alpha`: draft tokens use key A, while rejection recovery and bonus tokens
-use key B. The ordinary target-to-draft probability-ratio test remains unchanged,
-implementing [SynthID-Text Supplementary Algorithm
+With greedy drafts, speculative decoding keeps this per-token selection.
+
+The same two key streams also support probabilistic drafting without changing
+its acceptance rate. In this mode, the speculative protocol selects the key
+instead of `alpha`: draft tokens use key A, while rejection recovery and bonus
+tokens use key B. The ordinary target-to-draft probability-ratio test remains
+unchanged, implementing [SynthID-Text Supplementary Algorithm
 6](https://media.springernature.com/original/springer-static/esm/art%3A10.1038%2Fs41586-024-08025-4/MediaObjects/41586_2024_8025_MOESM1_ESM.pdf).
 
-Select `dual_key_gumbel` together with probabilistic drafting:
+To use `dual_key_gumbel` with probabilistic drafting:
 
 ```bash
 vllm serve MODEL \
@@ -280,10 +302,15 @@ random vectors are not treated as independent evidence. Keep
 `deduplicate_contexts=True` unless the detector's calibration has been adjusted
 for correlated scores.
 
-The reported p-value is calibrated under the assumption that scored PRF inputs
-are independent. A deployment uses one fixed key, so repeated structures across
-documents reuse the same PRF values and can make the realized false-positive
-rate key-dependent even when contexts are deduplicated within each document.
+The p-value calculation assumes that scored PRF inputs are independent.
+For `alpha` values other than `0`, `0.5`, or `1`, the dual-key Gumbel null
+score does not follow a Gamma distribution exactly. To estimate the p-value,
+the detector uses a Gamma distribution with the same mean and variance as
+the null score.
+
+A deployment uses one fixed key, so repeated structures across documents reuse
+the same PRF values and can make the empirical false-positive rate key-dependent
+even when contexts are deduplicated within each document.
 Measure the false-positive rate on representative unwatermarked traffic with the
 deployed key before relying on `is_watermarked` for decisions.
 
@@ -307,9 +334,8 @@ watermarked output or to modify watermarked text so it is no longer detected.
 
 ## Limitations
 
-- Watermarking is currently available only with Model Runner V2.
-- Not all watermarking algorithms have native speculative-decoding support.
+- With probabilistic drafts, not all watermarking algorithms have native
+  speculative-decoding support. Greedy drafts work with every algorithm.
 - Models that replace the vLLM sampler with a custom sampler cannot use
   configured watermarking.
-- Global custom logits processors are unavailable because Model Runner V2 does
-  not support them.
+- Global custom logits processors are not supported.

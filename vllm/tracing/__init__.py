@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any, TypeAlias
 
 # Import the implementation details
+from . import startup_timing
 from .otel import (
     SpanKind,
     extract_trace_context,
@@ -106,14 +107,13 @@ def instrument(
     # Dispatch to OTel (and potentially others later)
     is_available, _, _, otel_instrument, _ = _REGISTERED_TRACING_BACKENDS["otel"]
     if is_available():
-        return otel_instrument(
+        obj = otel_instrument(
             func=obj,
             span_name=span_name,
             attributes=attributes,
             record_exception=record_exception,
         )
-    else:
-        return obj
+    return startup_timing.wrap(obj, span_name)
 
 
 def instrument_manual(
@@ -148,8 +148,7 @@ def is_tracing_available() -> bool:
     """Returns True if any tracing backend (OTel, Profiler, etc.) is available.
     Use this to guard expensive tracing logic in the main code.
     """
-    check_available = [
-        is_available
+    return any(
+        is_available()
         for is_available, _, _, _, _ in _REGISTERED_TRACING_BACKENDS.values()
-    ]
-    return any(check_available)
+    )

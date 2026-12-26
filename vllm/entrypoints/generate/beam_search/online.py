@@ -39,6 +39,7 @@ class BeamSearchOnlineMixin(ABC):
         trace_headers: Mapping[str, str] | None = None,
         session_id: str | None = None,
         priority: int = 0,
+        data_parallel_rank: int | None = None,
     ) -> AsyncGenerator[RequestOutput, None]:
         beam_width = params.beam_width
         max_tokens = params.max_tokens
@@ -108,12 +109,21 @@ class BeamSearchOnlineMixin(ABC):
                             trace_headers=trace_headers,
                             session_id=session_id,
                             priority=priority,
+                            data_parallel_rank=data_parallel_rank,
                         )
                     )
                 )
                 tasks.append(task)
 
-            output = [x[0] for x in await asyncio.gather(*tasks)]
+            try:
+                output = [x[0] for x in await asyncio.gather(*tasks)]
+            except BaseException:
+                # gather does not cancel siblings when one candidate fails.
+                # Wait for their cleanup so engine requests are aborted too.
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
             for result in output:
                 # check for error finish reason and abort beam search
@@ -216,6 +226,12 @@ class BeamSearchOnlineMixin(ABC):
                     )
                 )
 
+            # Finished hypotheses never change score. Keep only the ones that
+            # could still be returned, preserving insertion order on ties.
+            if len(completed) > beam_width:
+                completed = sorted(completed, key=sort_beams_key, reverse=True)[
+                    :beam_width
+                ]
             all_beams = new_beams
             if not all_beams:
                 break
@@ -239,7 +255,7 @@ class BeamSearchOnlineMixin(ABC):
             prompt=prompt_text,
             outputs=[
                 CompletionOutput(
-                    text=beam.text,  # type: ignore
+                    text=beam.text,
                     cumulative_logprob=beam.cum_logprob,
                     token_ids=beam.tokens[tokenized_length:],
                     index=i,
