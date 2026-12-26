@@ -50,6 +50,8 @@ class FileMapper:
             tp_size = pp_size = pcp_size = dcp_size = 1
             rank = 0
         self.rank: int = rank
+        # Rank was forced to 0, so every worker of this layout names one file.
+        self.ranks_share_one_file: bool = parallel_agnostic
         self.fields: dict = {
             "model_name": model_name,
             "tokens_per_hash": tokens_per_hash,
