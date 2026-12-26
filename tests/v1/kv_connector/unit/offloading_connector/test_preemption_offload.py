@@ -63,12 +63,18 @@ class _RecordingCPUManager(CPUOffloadingManager):
         *,
         trigger: StoreTrigger,
         drain: bool = False,
+        request_level: bool = False,
     ):
         self.seen_store_triggers.append(trigger)
         assert positions is not None
         self.store_positions.extend(positions)
         return super().prepare_store(
-            keys, positions, req_context, trigger=trigger, drain=drain
+            keys,
+            positions,
+            req_context,
+            trigger=trigger,
+            drain=drain,
+            request_level=request_level,
         )
 
 
