@@ -163,6 +163,66 @@ def _modelopt_mixed_has_nvfp4(quant_config: dict[str, Any] | None) -> bool:
     )
 
 
+def _is_fp8_input_spec(spec: Any) -> bool:
+    """Whether a Compressed Tensors activation spec is 8-bit float."""
+    return (
+        isinstance(spec, dict)
+        and spec.get("type") == "float"
+        and spec.get("num_bits") == 8
+    )
+
+
+def _quant_config_has_mxfp4_linear(
+    quantization: str | None, quant_config: dict[str, Any] | None
+) -> bool:
+    """Whether the checkpoint quantizes dense linears MXFP4 W4A4 (MXFP4 weights,
+    dynamic MXFP4 activations). gpt-oss `mxfp4` does not count."""
+    if quantization == "quark" and isinstance(quant_config, dict):
+        # Local import: the quantization package is not imported at config import.
+        from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+        from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
+            ocp_mx_weight_dtype_and_rows,
+        )
+
+        entries = [quant_config.get("global_quant_config")]
+        for name in ("layer_quant_config", "layer_type_quant_config"):
+            overrides = quant_config.get(name)
+            if isinstance(overrides, dict):
+                entries.extend(overrides.values())
+
+        unwrap = QuarkConfig._unwrap_single_quant_config
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            weight = ocp_mx_weight_dtype_and_rows(unwrap(entry.get("weight")))
+            inputs = unwrap(entry.get("input_tensors"))
+            if (
+                weight is not None
+                and weight[0] == "mxfp4"
+                and isinstance(inputs, dict)
+                and inputs.get("dtype") == "fp4"
+                and inputs.get("is_dynamic")
+            ):
+                return True
+        return False
+
+    if quantization == "compressed-tensors" and isinstance(quant_config, dict):
+        fmt, groups = quant_config.get("format"), quant_config.get("config_groups")
+        return (
+            isinstance(fmt, str)
+            and "mxfp4" in fmt.lower()
+            and isinstance(groups, dict)
+            and any(
+                isinstance(group, dict)
+                and "Linear" in (group.get("targets") or [])
+                and not _is_fp8_input_spec(group.get("input_activations"))
+                for group in groups.values()
+            )
+        )
+
+    return False
+
+
 AttnTypeStr = Literal[
     "decoder", "encoder", "encoder_only", "encoder_decoder", "attention_free", "hybrid"
 ]
@@ -2628,6 +2688,12 @@ class ModelConfig:
             self.quantization == "compressed-tensors"
             and quant_config is not None
             and "nvfp4" in quant_config.get("format", "").lower()
+        )
+
+    def is_mxfp4_quantized(self) -> bool:
+        """Whether any dense linear is quantized MXFP4 W4A4."""
+        return _quant_config_has_mxfp4_linear(
+            self.quantization, self.model_arch_config.quantization_config
         )
 
 
