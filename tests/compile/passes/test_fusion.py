@@ -9,6 +9,7 @@ import vllm.config
 import vllm.ir.ops
 import vllm.plugins
 from tests.compile.backend import TestBackend
+from tests.config_utils import create_test_vllm_config
 from tests.kernels.quantization.nvfp4_utils import quant_nvfp4_tensor
 from tests.utils import TestFP8Layer
 from vllm._aiter_ops import IS_AITER_FOUND, rocm_aiter_ops
@@ -49,6 +50,10 @@ from vllm.model_executor.kernels.linear import (
     _KernelT,
 )
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
+from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    per_token_group_quant_fp8,
+    per_token_group_quant_fp8_packed_for_deepgemm,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     create_fp8_quant_key,
@@ -61,6 +66,7 @@ from vllm.utils.deep_gemm import (
     is_deep_gemm_e8m0_used,
     is_deep_gemm_supported,
 )
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 # Kernel and group_shape combinations: (kernel, group_shape)
 # CUDA kernels
@@ -453,7 +459,6 @@ def test_fusion_rmsnorm_quant(
 )
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
 def test_fusion_gemma_rmsnorm_block_quant(kernel_groupshape):
-    """GemmaRMSNorm's fp32 weight still fuses into rms_norm_per_block_quant."""
     force_kernel, group_shape = kernel_groupshape
     dtype, hidden_size, num_tokens = torch.bfloat16, 256, 257
     if group_shape == GroupShape(1, 64) and (
@@ -463,15 +468,15 @@ def test_fusion_gemma_rmsnorm_block_quant(kernel_groupshape):
     if (
         force_kernel
         in (
-            DeepGemmFp8BlockScaledMMKernel,
-            FlashInferFp8DeepGEMMDynamicBlockScaledKernel,
+            DeepGemmFp8BlockLinearKernel,
+            FlashInferFp8DeepGemmDynamicBlockLinearKernel,
         )
         and is_deep_gemm_e8m0_used()
     ):
-        pytest.skip("rms+quant fusion does not yet match the packed UE8M0 path")
+        pytest.skip("UE8M0 scales require separate quantization")
 
-    vllm_config = VllmConfig(
-        model_config=ModelConfig(dtype=dtype),
+    vllm_config = create_test_vllm_config(
+        model_config_kwargs={"dtype": dtype},
         compilation_config=CompilationConfig(
             mode=CompilationMode.VLLM_COMPILE,
             custom_ops=["+quant_fp8"],
@@ -481,9 +486,9 @@ def test_fusion_gemma_rmsnorm_block_quant(kernel_groupshape):
     with (
         vllm.config.set_current_vllm_config(vllm_config),
         vllm_config.kernel_config.ir_op_priority.set_priority(),
+        torch.device("cuda"),
+        set_default_torch_dtype(dtype),
     ):
-        torch.set_default_device(current_platform.device_type)
-        torch.set_default_dtype(dtype)
         torch.manual_seed(1)
 
         fusion_pass = RMSNormQuantFusionPass(vllm_config)
@@ -505,6 +510,58 @@ def test_fusion_gemma_rmsnorm_block_quant(kernel_groupshape):
         _run_fusion_test(
             model, fusion_pass, vllm_config, dtype, hidden_size, num_tokens
         )
+
+
+@pytest.mark.parametrize(
+    "case", ["plain", "ue8m0", "packed", "offset", "dtype_mismatch"]
+)
+@pytest.mark.parametrize("add_residual", [False, True])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@torch.inference_mode()
+def test_gemma_rmsnorm_block_fusion_eligibility(case, add_residual):
+    config = create_test_vllm_config(model_config_kwargs={"dtype": torch.bfloat16})
+    with (
+        vllm.config.set_current_vllm_config(config),
+        config.kernel_config.ir_op_priority.set_priority(),
+    ):
+        dtype = torch.float16 if case == "dtype_mismatch" else torch.bfloat16
+        norm = GemmaRMSNorm(512).to(device="cuda", dtype=dtype)
+        offset = int(case == "offset")
+        expect_fusion = case == "plain"
+
+        def forward(x, residual):
+            x = torch.relu(x)[offset:].view(8, 512)
+            if add_residual:
+                y, residual = norm(x, residual)
+            else:
+                y = norm(x)
+            if case == "packed":
+                result = per_token_group_quant_fp8_packed_for_deepgemm(
+                    y, 128, use_ue8m0=True
+                )
+            else:
+                result = per_token_group_quant_fp8(y, 128, use_ue8m0=case == "ue8m0")
+            return result, residual
+
+        backend = TestBackend(RMSNormQuantFusionPass(config))
+        x = torch.ones(8 * 512 + offset, device="cuda", dtype=dtype)
+        r = torch.ones(8, 512, device="cuda", dtype=dtype)
+        compiled = torch.compile(forward, backend=backend, fullgraph=True)
+        (q, scales), residual = compiled(x, r.clone())
+        op = (
+            torch.ops._C.per_token_group_fp8_quant_packed
+            if case == "packed"
+            else torch.ops._C.per_token_group_fp8_quant
+        )
+        assert backend.op_count(op, before=True) == 1
+        assert backend.op_count(op) == int(not expect_fusion)
+        fused_op = torch.ops._C.rms_norm_per_block_quant
+        assert backend.op_count(fused_op) == int(expect_fusion)
+        if not expect_fusion:
+            (ref_q, ref_scales), ref_residual = forward(x, r)
+            assert torch.equal(scales, ref_scales)
+            assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+            assert torch.equal(residual, ref_residual)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

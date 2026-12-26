@@ -427,28 +427,32 @@ def test_rms_norm(
 
 
 @pytest.mark.parametrize(
-    "num_tokens,hidden_size", [(1, 2048), (257, 4096), (2048, 5120)]
+    "dtype,num_tokens,hidden_size",
+    [
+        (torch.bfloat16, 1, 2048),
+        (torch.bfloat16, 257, 4096),
+        (torch.bfloat16, 2048, 5120),
+        (torch.float16, 17, 2048),
+    ],
 )
 @pytest.mark.parametrize("add_residual", ADD_RESIDUAL)
 @pytest.mark.parametrize("group_size", GROUP_SIZES)
 @torch.inference_mode()
 def test_rms_norm_per_block_quant_fp32_weight(
     default_vllm_config,
+    dtype: torch.dtype,
     num_tokens: int,
     hidden_size: int,
     add_residual: bool,
     group_size: list[int],
 ) -> None:
-    """GemmaRMSNorm passes an fp32 weight with a bf16 input; the fused kernel
-    must match the unfused norm followed by group quant."""
     set_random_seed(0)
-    torch.set_default_device("cuda")
     fp8_dtype = current_platform.fp8_dtype()
 
-    layer = GemmaRMSNorm(hidden_size, EPS).to(dtype=torch.bfloat16)
+    layer = GemmaRMSNorm(hidden_size, EPS).to(device="cuda", dtype=dtype)
     layer.weight.data.normal_(mean=0.0, std=0.1)
     fp32_weight = layer.weight.float() + 1.0
-    x = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16) / hidden_size
+    x = torch.randn(num_tokens, hidden_size, device="cuda", dtype=dtype) / hidden_size
     residual = torch.randn_like(x) / hidden_size if add_residual else None
 
     ref_out, ref_scales, ref_residual = ref_impl(
@@ -458,10 +462,37 @@ def test_rms_norm_per_block_quant_fp32_weight(
         fp32_weight, x, fp8_dtype, residual, None, group_size, 0
     )
 
-    # Reduction order can flip an isolated bf16 abs-max and fp8 code by one ULP.
-    torch.testing.assert_close(ops_scales, ref_scales, rtol=1e-2, atol=1e-8)
+    rtol = 1e-3 if dtype == torch.float16 else 1e-2
+    torch.testing.assert_close(ops_scales, ref_scales, rtol=rtol, atol=1e-8)
     ulp = fp8_ulp_distance(ref_out, ops_out)
     assert int(ulp.max()) <= 1
     assert int((ulp > 0).sum()) <= ulp.numel() // 100_000 + 8
     if add_residual:
         torch.testing.assert_close(ops_residual, ref_residual, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "case,error",
+    [
+        ("int8", "require FP8 output"),
+        ("cpu", "input device"),
+        ("weight_offset", "16-byte aligned"),
+        ("input_offset", "8-byte aligned"),
+        ("residual_offset", "8-byte aligned"),
+        ("too_many_groups", "too many groups"),
+    ],
+)
+def test_rms_norm_per_block_quant_rejects_invalid_fp32_weight(case, error):
+    hidden = 513 * 64 if case == "too_many_groups" else 128
+    device = "cpu" if case == "cpu" else "cuda"
+    offset = 2 if case == "weight_offset" else 0
+    weight = torch.ones(hidden + offset, device=device, dtype=torch.float32)[offset:]
+    x = torch.ones(1, hidden, device="cuda", dtype=torch.float16)
+    residual = None
+    if case == "input_offset":
+        x = torch.ones(hidden + 1, device="cuda", dtype=x.dtype)[1:].view_as(x)
+    if case == "residual_offset":
+        residual = torch.ones(hidden + 1, device="cuda", dtype=x.dtype)[1:].view_as(x)
+    dtype = torch.int8 if case == "int8" else current_platform.fp8_dtype()
+    with pytest.raises(RuntimeError, match=error):
+        ops.rms_norm_per_block_quant(x, weight, EPS, dtype, [1, 64], residual=residual)

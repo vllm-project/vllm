@@ -214,8 +214,6 @@ __device__ void norm_and_quant(
 
 namespace vectorized {
 
-// Matches the unfused rms_norm: the normalized value is rounded to the weight
-// dtype, multiplied by the weight, and the product is rounded to scalar_t.
 template <typename scalar_t, typename weight_t>
 __device__ __forceinline__ scalar_t apply_norm_weight(float normed,
                                                       weight_t weight) {

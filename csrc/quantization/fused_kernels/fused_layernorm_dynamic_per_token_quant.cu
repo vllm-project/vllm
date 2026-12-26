@@ -237,6 +237,10 @@ void rms_norm_per_block_quant_dispatch(
   const int max_block_size =
       batch_invariant_launch ? 512 : ((num_tokens <= 256) ? 512 : 256);
   dim3 block(std::min(hidden_size, max_block_size));
+  if (weight.scalar_type() != input.scalar_type()) {
+    STD_TORCH_CHECK(hidden_size / group_size <= max_block_size,
+                    "too many groups for mixed-weight block quantization");
+  }
   const torch::stable::accelerator::DeviceGuard device_guard(
       input.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
@@ -302,11 +306,31 @@ void rms_norm_per_block_quant(torch::stable::Tensor& out,
   if (scale_ub.has_value()) {
     STD_TORCH_CHECK(out.scalar_type() == kFp8Type);
   }
-  // Gemma-style norms keep an fp32 weight next to a 16-bit input.
-  STD_TORCH_CHECK(
-      weight.scalar_type() == input.scalar_type() ||
-          weight.scalar_type() == torch::headeronly::ScalarType::Float,
-      "weight must have the input dtype or float32");
+  if (weight.scalar_type() != input.scalar_type()) {
+    STD_TORCH_CHECK(
+        weight.scalar_type() == torch::headeronly::ScalarType::Float,
+        "weight must have the input dtype or float32");
+    STD_TORCH_CHECK(out.scalar_type() == kFp8Type,
+                    "mixed weights require FP8 output");
+    STD_TORCH_CHECK(weight.device() == input.device(),
+                    "weight must be on the input device");
+    if (residual) {
+      STD_TORCH_CHECK(residual->device() == input.device() &&
+                          residual->numel() == input.numel(),
+                      "residual must match input size and device");
+    }
+    auto const address = reinterpret_cast<uintptr_t>(weight.const_data_ptr());
+    STD_TORCH_CHECK(
+        weight.is_contiguous() && weight.numel() == input.size(-1),
+        "expected one contiguous float32 weight per hidden element");
+    STD_TORCH_CHECK(address % alignof(vllm::vec4_t<float>) == 0,
+                    "float32 weight must be 16-byte aligned");
+    auto const aligned = [](torch::stable::Tensor const& t) {
+      return reinterpret_cast<uintptr_t>(t.const_data_ptr()) % 8 == 0;
+    };
+    STD_TORCH_CHECK(aligned(input) && (!residual || aligned(*residual)),
+                    "input and residual must be 8-byte aligned");
+  }
   STD_TORCH_CHECK(scales.scalar_type() == torch::headeronly::ScalarType::Float);
   if (residual) {
     STD_TORCH_CHECK(residual->scalar_type() == input.scalar_type());
