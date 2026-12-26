@@ -223,6 +223,40 @@ class TestAdaptivePrefill(unittest.TestCase):
         budget.refund("a")
         self.assertEqual(budget.limit("b", 100, 0), 1)
 
+    def test_unadmitted_escape_reservation_can_be_refunded_within_the_step(self):
+        # Mirrors what the scheduler now does when a request that reserved
+        # the escape is never admitted this step (e.g. it preempted itself):
+        # it calls refund() even though admit() was never called for it.
+        # That must release the reservation for a different aged request.
+        budget = PrefillBudget(5, 10, 100, aged_prefill_ids=frozenset({"a", "b"}))
+        self.assertEqual(budget.limit("a", 100, 0), 1)
+        # "a" was never admitted this step (its allocation failed), so the
+        # scheduler refunds it without ever having charged it.
+        budget.refund("a")
+        self.assertEqual(budget.limit("b", 100, 0), 1)
+
+    def test_waiting_escape_priority_blocks_a_running_candidate(self):
+        # When a waiting request has been deferred by this budget, it takes
+        # the one-per-step escape ahead of a merely-aged running request,
+        # since the waiting request has had no share at all.
+        budget = PrefillBudget(
+            5,
+            10,
+            100,
+            aged_prefill_ids=frozenset({"running", "waiting"}),
+            escape_priority_ids=frozenset({"waiting"}),
+        )
+        self.assertEqual(budget.limit("running", 100, 0), 0)
+        self.assertEqual(budget.limit("waiting", 100, 0), 1)
+
+    def test_escape_priority_does_not_restrict_when_nobody_is_waiting(self):
+        # With no budget-deferred waiter this step, escape_priority_ids is
+        # empty and a running candidate may still use the escape as before.
+        budget = PrefillBudget(
+            5, 10, 100, aged_prefill_ids=frozenset({"running"})
+        )
+        self.assertEqual(budget.limit("running", 100, 0), 1)
+
     def test_decode_batch_overhead_is_not_multiplied_by_population(self):
         c = AdaptivePrefillController()
         for step, count in enumerate((1, 8, 4)):

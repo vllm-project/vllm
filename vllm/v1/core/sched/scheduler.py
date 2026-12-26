@@ -1035,6 +1035,14 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
+                if adaptive_budget is not None:
+                    # `request` is definitely not admitted this step (it was
+                    # never scheduled, so `admit()` was never called for it,
+                    # whether it preempted itself or ran out of other
+                    # victims). Release any escape reservation it holds now,
+                    # instead of leaving it held for the rest of the step.
+                    adaptive_budget.refund(request.request_id)
+                    adaptive_contexts.pop(request.request_id, None)
                 if (
                     self.policy == SchedulingPolicy.PRIORITY
                     or adaptive_budget is not None

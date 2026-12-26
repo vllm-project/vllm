@@ -228,6 +228,60 @@ def test_adaptive_prefill_preemption_only_caches_executed_prefix():
     assert resumed.num_computed_tokens == 16
 
 
+def test_adaptive_prefill_self_preemption_releases_reserved_escape():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=256,
+        long_prefill_token_threshold=16,
+        adaptive_prefill=True,
+        adaptive_prefill_token_ms=5,
+    )
+    older, newer = create_requests(
+        num_requests=2, num_tokens=128, req_ids=["older", "newer"]
+    )
+    for request in (older, newer):
+        scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"older": 4, "newer": 4}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(req_ids=["older", "newer"], sampled_token_ids=[[], []]),
+    )
+    controller = scheduler.adaptive_prefill
+    assert controller is not None
+    # Age both requests past max_wait_ms, "newer" the most stale so it is
+    # considered (and claims the escape) before "older" this step. Drive
+    # the per-step allowance to (near) zero, as a device-reported fixed
+    # step overhead would, so the escape is the only way either makes
+    # progress this step.
+    controller.last_progress["older"] -= controller.max_wait_ms / 1000
+    controller.last_progress["newer"] = controller.last_progress["older"] - 1
+    controller.step_ms = 271
+
+    allocate_slots = scheduler.kv_cache_manager.allocate_slots
+    attempted = []
+
+    def allocate_with_pressure(request, *args, **kwargs):
+        attempted.append(request.request_id)
+        if len(attempted) == 1:
+            return None
+        return allocate_slots(request, *args, **kwargs)
+
+    with patch.object(
+        scheduler.kv_cache_manager, "allocate_slots", side_effect=allocate_with_pressure
+    ):
+        output = scheduler.schedule()
+
+    assert attempted == ["newer", "older"]
+    assert newer.status == RequestStatus.PREEMPTED
+    # "newer" reserved the one-per-step escape before preempting itself and
+    # was never admitted this step, so refunding it must release the
+    # reservation -- otherwise "older" would be wrongly refused the escape
+    # it is now entitled to, even though preempting "newer" freed its blocks.
+    assert output.num_scheduled_tokens == {"older": 1}
+
+
 def test_adaptive_prefill_budget_deferred_waiter_can_make_progress():
     scheduler = create_scheduler(
         max_num_batched_tokens=64,

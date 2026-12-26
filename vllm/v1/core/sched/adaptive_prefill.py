@@ -27,6 +27,7 @@ class PrefillBudget:
     max_tokens: int
     request_limit_ms: float | None = None
     aged_prefill_ids: frozenset[str] = frozenset()
+    escape_priority_ids: frozenset[str] = frozenset()
     drain_only: bool = False
     drain_grant_tokens: int = 0
     used_ms: float = field(default=0.0, init=False)
@@ -47,11 +48,15 @@ class PrefillBudget:
             request_id in self.aged_prefill_ids
             and request_id not in self._costs
             and self._escape_request in (None, request_id)
+            and (not self.escape_priority_ids or request_id in self.escape_priority_ids)
             and min(tokens, self.max_tokens) > 0
             and available < unit_ms
         ):
             # Allow one escape per step even after ordinary prefill was
-            # charged. Reserve it across repeated allocation attempts.
+            # charged. Reserve it across repeated allocation attempts. A
+            # waiting request that has been deferred by this same budget
+            # (escape_priority_ids) takes the escape ahead of a running one:
+            # it has had no share at all, where a running request has.
             self._escape_request = request_id
             return 1
         if self.request_limit_ms is not None:
@@ -172,15 +177,17 @@ class AdaptivePrefillController:
             for rid, since in self._budget_deferred_waiting.items()
             if rid in prefill_ids and rid not in age_candidates
         }
-        aged = frozenset(
+        aged_running = frozenset(
             rid
             for rid in prefill_ids & age_candidates
             if (now - self.last_progress[rid]) * 1000 >= self.max_wait_ms
-        ) | frozenset(
+        )
+        aged_waiting = frozenset(
             rid
             for rid, since in self._budget_deferred_waiting.items()
             if (now - since) * 1000 >= self.max_wait_ms
         )
+        aged = aged_running | aged_waiting
         if aged or decode_reqs == 0:
             # Already-issued work must finish before spending the same reserve.
             allowance = max(allowance, max(0, self.credit_ms - inflight))
@@ -231,6 +238,9 @@ class AdaptivePrefillController:
             max_tokens,
             allowance / max(1, len(prefill_ids)),
             aged_prefill_ids=aged if len(self.pending) < 2 else frozenset(),
+            escape_priority_ids=(
+                aged_waiting if len(self.pending) < 2 else frozenset()
+            ),
             drain_only=drain_only,
             drain_grant_tokens=drain_grant_tokens,
         )
