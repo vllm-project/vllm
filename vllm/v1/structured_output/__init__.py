@@ -313,6 +313,15 @@ class StructuredOutputManager:
                 return ConstraintBounds(end.offset, constraint_start)
             return ConstraintBounds(constraint_start, constraint_start)
 
+        # Only exact built-ins opt in: subclasses may recognize other ends.
+        # Check the first output of each turn in full, since the prompt may
+        # already contain a close despite a false reasoning_ended flag.
+        last_id = getattr(reasoner, "_reasoning_end_last_token_id", None)
+        if last_id is not None and last_id not in spec_tokens:
+            committed = num_spec_tokens if spec_tokens_committed else 0
+            if request.num_output_tokens > committed:
+                return ConstraintBounds(num_spec_tokens + 1, num_spec_tokens + 1)
+
         # Keep the earliest ended prefix even if a later draft reopens reasoning.
         # Check each token with its preceding context, without copying prefixes.
         input_ids = TokenIdsView(
