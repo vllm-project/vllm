@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV cache helper for store."""
 
+import hashlib
 import math
 import time
+from array import array
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -53,6 +55,13 @@ BlockIds = tuple[list[int], ...] | list[list[int]]
 # --language-model-only) cannot derive this, and would otherwise place every
 # token it computes as if the prompt were plain text.
 MROPE_POSITION_DELTA_KEY = "mrope_position_delta"
+
+
+def remote_prefix_hash(token_ids: Sequence[int], num_tokens: int) -> str:
+    """Hash of the first `num_tokens` token ids, which a producer returns with
+    its KV so that the consumer can tell whether the KV belongs to its prompt."""
+    prefix = array("q", token_ids[:num_tokens])
+    return hashlib.blake2b(prefix.tobytes(), digest_size=16).hexdigest()
 
 
 def get_transferred_mrope_position_delta(

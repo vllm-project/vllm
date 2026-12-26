@@ -1514,3 +1514,45 @@ def test_load_covers_every_allocated_sliding_window_block(kv_connector):
             list(reqs_to_recv[request.request_id].local_block_ids)
             == blocks.get_unhashed_block_ids_all_groups()
         )
+
+
+@pytest.mark.parametrize("same_tokens", [True, False])
+def test_remote_kv_of_other_tokens_is_not_loaded(same_tokens: bool):
+    """D loads P's KV only if P computed it for D's own prompt tokens."""
+    vllm_config = create_vllm_config()
+    block_size = vllm_config.cache_config.block_size
+    num_tokens = int(block_size * 2.5)
+
+    prefiller = create_scheduler(vllm_config)
+    prefill = create_request(
+        request_id=1,
+        block_size=block_size,
+        num_tokens=num_tokens,
+        do_remote_decode=True,
+    )
+    prefiller.add_request(prefill)
+    outputs = prefiller.update_from_output(
+        prefiller.schedule(), create_model_runner_output(reqs=[prefill])
+    )
+    kv_transfer_params = outputs[0].outputs[0].kv_transfer_params
+
+    decoder = create_scheduler(vllm_config)
+    # Another request id gives a prompt of other tokens and the same length.
+    decode = create_request(
+        request_id=1 if same_tokens else 2,
+        block_size=block_size,
+        num_tokens=num_tokens,
+        do_remote_prefill=True,
+    )
+    decode.kv_transfer_params = kv_transfer_params
+    decoder.add_request(decode)
+    output = decoder.schedule()
+
+    recv = output.kv_connector_metadata.reqs_to_recv[decode.request_id]
+    if same_tokens:
+        assert decode.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert any(recv.local_block_ids)
+    else:
+        assert output.num_scheduled_tokens == {decode.request_id: num_tokens}
+        # An empty read only tells P to free its blocks.
+        assert not any(recv.local_block_ids)

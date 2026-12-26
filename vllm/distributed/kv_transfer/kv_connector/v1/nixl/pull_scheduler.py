@@ -5,7 +5,10 @@
 import time
 from typing import TYPE_CHECKING, Any
 
-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    BlockIds,
+    remote_prefix_hash,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
@@ -59,6 +62,9 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             params,
         )
 
+        if not self._remote_prefix_matches(request):
+            return 0, False
+
         if params is not None and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
             actual = self._get_remote_prefill_token_count(request)
@@ -106,6 +112,32 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
 
         # No remote prefill for this request.
         return 0, False
+
+    def _remote_prefix_matches(self, request: "Request") -> bool:
+        """Whether the remote KV was computed for this request's own tokens.
+
+        KV without a hash, from an older peer, is not checked. The result is kept
+        in the request's params, as a waiting request is asked again every step."""
+        params = request.kv_transfer_params or {}
+        if (expected := params.get("remote_prefix_hash")) is None:
+            return True
+        if (matches := params.get("_remote_prefix_matches")) is None:
+            num_tokens = params.get("remote_num_tokens") or 0
+            matches = (
+                num_tokens <= request.num_tokens
+                and remote_prefix_hash(request.all_token_ids, num_tokens) == expected
+            )
+            params["_remote_prefix_matches"] = matches
+            if not matches:
+                logger.warning(
+                    "The remote KV for request %s was computed for other tokens "
+                    "than the first %d of its prompt; computing the prompt "
+                    "locally. The prefiller and decoder must render the same "
+                    "prompt, and a next turn must repeat the previous one.",
+                    request.request_id,
+                    num_tokens,
+                )
+        return matches
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
@@ -243,6 +275,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         # remove the conditional below
         delay_free_blocks = any(len(group) > 0 for group in block_ids)
         remote_num_tokens = 0
+        prefix_hash = None
         blocks_expiry_time = None
         if delay_free_blocks:
             # Prefill request on remote. It will be read from D upon completion
@@ -268,6 +301,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             block_ids = self.get_exchange_clipped_blocks(block_ids)
 
             remote_num_tokens = request.num_computed_tokens
+            prefix_hash = remote_prefix_hash(request.all_token_ids, remote_num_tokens)
 
         return delay_free_blocks, dict(
             do_remote_prefill=is_p_node,
@@ -281,6 +315,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             dcp_size=self.vllm_config.parallel_config.decode_context_parallel_size,
             pp_size=self.vllm_config.parallel_config.pipeline_parallel_size,
             remote_num_tokens=remote_num_tokens,
+            remote_prefix_hash=prefix_hash,
             remote_blocks_expiry_time=blocks_expiry_time,
             # Heartbeat renewal amount; turn-2 D blocks have a fixed TTL.
             remote_lease_extension=(
