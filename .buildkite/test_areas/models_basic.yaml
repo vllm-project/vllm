@@ -270,6 +270,7 @@ steps:
 
 - label: ":nvidia: (B200) Inkling"
   key: inkling-unit-tests-b200
+  gpu_memory_gib: 29
   automatic_shard: true
   timeout_in_minutes: 40
   device: b200-k8s
