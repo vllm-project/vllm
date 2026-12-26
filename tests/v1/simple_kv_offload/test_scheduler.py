@@ -1828,6 +1828,160 @@ def test_cpu_hit_release_requeues_tail_first(via: str) -> None:
     assert _cpu_hit_tokens(sched, req_a) == 2 * BLOCK_SIZE
 
 
+@pytest.mark.parametrize("via", ["finish", "load", "lookup"])
+def test_hybrid_cpu_hit_release_preserves_prefix_across_groups(via: str) -> None:
+    """Requeuing or releasing a hybrid CPU hit must interleave groups by token
+    position tail-first, so evicting half the cache preserves half the prefix
+    instead of wiping out the last group."""
+    # 9 total = 8 usable CPU blocks (1 reserved for null_block), holding
+    # 4 blocks x 2 groups (FullAttention + SlidingWindow).
+    fix = make_scheduler(num_cpu_blocks=9, num_gpu_blocks=32, num_groups=2, lazy=False)
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+
+    def store_two_groups(request: Request, num_blocks: int) -> KVCacheBlocks:
+        g0 = _allocate_gpu_blocks(gpu_pool, request, num_blocks, group_id=0)
+        g1 = _allocate_gpu_blocks(gpu_pool, request, num_blocks, group_id=1)
+        kv = KVCacheBlocks(blocks=(g0, g1))
+        request.num_computed_tokens = num_blocks * BLOCK_SIZE
+        sched.update_state_after_alloc(request, kv, num_external_tokens=0)
+        meta = sched.build_connector_meta(
+            make_scheduler_output(
+                {request.request_id: num_blocks * BLOCK_SIZE},
+                new_reqs={request.request_id: kv.get_block_ids()},
+            )
+        )
+        assert len(meta.store_cpu_blocks) == 2 * num_blocks
+        simulate_store_completion(sched, meta.store_event)
+        return kv
+
+    req_a = make_request(num_blocks=4)
+    kv_a = store_two_groups(req_a, 4)
+
+    if via == "finish":
+        sched.request_finished_all_groups(req_a, kv_a.get_block_ids())
+    else:
+        reader = _same_prompt(req_a, "req-a-hybrid-reader")
+        hit_tokens, is_async = sched.get_num_new_matched_tokens(reader, 0)
+        assert (hit_tokens, is_async) == (4 * BLOCK_SIZE, True)
+        if via == "load":
+            kv_reader = KVCacheBlocks(
+                blocks=(
+                    gpu_pool.get_new_blocks(4),
+                    gpu_pool.get_new_blocks(4),
+                )
+            )
+            sched.update_state_after_alloc(reader, kv_reader, hit_tokens)
+            meta = sched.build_connector_meta(
+                make_scheduler_output(
+                    {reader.request_id: 1},
+                    new_reqs={reader.request_id: kv_reader.get_block_ids()},
+                )
+            )
+            assert len(meta.load_cpu_blocks) == 8
+            simulate_load_completion(sched, {reader.request_id})
+        else:
+            sched.request_finished(reader, block_ids=[])
+
+    # Evict 4 of the 8 cached CPU blocks (2 per group -> 2 blocks remain/group).
+    req_b = make_request(num_blocks=2)
+    kv_b = store_two_groups(req_b, 2)
+    sched.request_finished_all_groups(req_b, kv_b.get_block_ids())
+
+    assert _cpu_hit_tokens(sched, req_a) == 2 * BLOCK_SIZE
+
+
+@pytest.mark.parametrize("via", ["finish", "load", "lookup"])
+def test_hybrid_cpu_eviction_unequal_group_block_sizes(via: str) -> None:
+    """Hybrid CPU eviction must merge unequal group block sizes by token end
+    position so evicting half the cache keeps half the prefix."""
+    small_block_size = BLOCK_SIZE
+    large_block_size = 2 * BLOCK_SIZE
+    # 13 total = 12 usable CPU blocks: 8 small blocks + 4 large blocks = 128 tokens.
+    fix = _make_two_group_scheduler(
+        AttentionSpec(
+            block_size=small_block_size,
+            num_kv_heads=2 * NUM_KV_HEADS,
+            head_size=HEAD_SIZE,
+            dtype=DTYPE,
+        ),
+        (
+            "large_block_attention",
+            AttentionSpec(
+                block_size=large_block_size,
+                num_kv_heads=NUM_KV_HEADS,
+                head_size=HEAD_SIZE,
+                dtype=DTYPE,
+            ),
+        ),
+        num_cpu_blocks=13,
+        num_gpu_blocks=32,
+        scheduler_block_size=large_block_size,
+        hash_block_size=small_block_size,
+        dcp_world_size=1,
+    )
+    sched = fix.scheduler
+    gpu_pool = fix.gpu_block_pool
+    assert sched.num_cpu_blocks == 13
+
+    def store_unequal_groups(request: Request, num_small_blocks: int) -> KVCacheBlocks:
+        num_tokens = num_small_blocks * small_block_size
+        num_large_blocks = num_tokens // large_block_size
+        g0 = _allocate_cp_gpu_blocks(
+            gpu_pool, request, num_small_blocks, small_block_size, group_id=0
+        )
+        g1 = _allocate_cp_gpu_blocks(
+            gpu_pool, request, num_large_blocks, large_block_size, group_id=1
+        )
+        kv = KVCacheBlocks(blocks=(g0, g1))
+        request.num_computed_tokens = num_tokens
+        sched.update_state_after_alloc(request, kv, num_external_tokens=0)
+        meta = sched.build_connector_meta(
+            make_scheduler_output(
+                {request.request_id: num_tokens},
+                new_reqs={request.request_id: kv.get_block_ids()},
+            )
+        )
+        assert len(meta.store_cpu_blocks) == num_small_blocks + num_large_blocks
+        simulate_store_completion(sched, meta.store_event)
+        return kv
+
+    req_a = make_request(num_blocks=8)
+    kv_a = store_unequal_groups(req_a, 8)
+
+    if via == "finish":
+        sched.request_finished_all_groups(req_a, kv_a.get_block_ids())
+    else:
+        reader = _same_prompt(req_a, "req-a-unequal-reader")
+        hit_tokens, is_async = sched.get_num_new_matched_tokens(reader, 0)
+        assert (hit_tokens, is_async) == (8 * small_block_size, True)
+        if via == "load":
+            kv_reader = KVCacheBlocks(
+                blocks=(
+                    gpu_pool.get_new_blocks(8),
+                    gpu_pool.get_new_blocks(4),
+                )
+            )
+            sched.update_state_after_alloc(reader, kv_reader, hit_tokens)
+            meta = sched.build_connector_meta(
+                make_scheduler_output(
+                    {reader.request_id: 1},
+                    new_reqs={reader.request_id: kv_reader.get_block_ids()},
+                )
+            )
+            assert len(meta.load_cpu_blocks) == 12
+            simulate_load_completion(sched, {reader.request_id})
+        else:
+            sched.request_finished(reader, block_ids=[])
+
+    # Evict 6 of the 12 cached CPU blocks (4 small + 2 large = 64 tokens).
+    req_b = make_request(num_blocks=4)
+    kv_b = store_unequal_groups(req_b, 4)
+    sched.request_finished_all_groups(req_b, kv_b.get_block_ids())
+
+    assert _cpu_hit_tokens(sched, req_a) == 4 * small_block_size
+
+
 # ---------------------------------------------------------------------------
 # Test 5: Preemption no CPU block leak
 # ---------------------------------------------------------------------------

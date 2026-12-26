@@ -97,6 +97,8 @@ class LoadRequestState:
     transfer_meta: TransferMeta
     load_event: int | None = None
     finished: bool = False
+    # Eviction order (evicted first to last) for releasing CPU touch refs.
+    cpu_free_block_ids: list[int] | None = None
 
 
 # NOTE: This per-request state is only used in eager mode.
@@ -523,9 +525,17 @@ class SimpleCPUOffloadScheduler:
         assert self._kv_cache_manager is not None
         self._kv_cache_manager.touch_block_ids(gpu_block_ids)
 
+        cpu_free_block_ids = [
+            blk.block_id
+            for blk in self.cpu_coordinator.order_blocks_for_free(cpu_hit_blocks)
+            if not blk.is_null
+        ]
+
         assert self._reqs_to_load.get(req_id) is None
         self._reqs_to_load[req_id] = LoadRequestState(
-            request=request, transfer_meta=TransferMeta(gpu_block_ids, cpu_block_ids)
+            request=request,
+            transfer_meta=TransferMeta(gpu_block_ids, cpu_block_ids),
+            cpu_free_block_ids=cpu_free_block_ids,
         )
 
     def build_connector_meta(
@@ -1379,11 +1389,9 @@ class SimpleCPUOffloadScheduler:
     ) -> None:
         """Release the temporary CPU block pin taken in get_num_new_matched_tokens()."""
         cpu_hit_blocks, _hit_length, _num_computed_tokens = pending
-        blocks_to_free = [
-            blk for grp in cpu_hit_blocks for blk in grp if not blk.is_null
-        ]
+        blocks_to_free = self.cpu_coordinator.order_blocks_for_free(cpu_hit_blocks)
         if blocks_to_free:
-            self.cpu_block_pool.free_blocks(reversed(blocks_to_free))  # tail first
+            self.cpu_block_pool.free_blocks(blocks_to_free)
 
     def _cleanup_load_request(self, req_id: str) -> int:
         """Release all load resources for a request.
@@ -1411,10 +1419,14 @@ class SimpleCPUOffloadScheduler:
                     self._load_event_to_reqs.pop(state.load_event, None)
 
         if state.transfer_meta is not None:
-            # Free CPU touch refs, tail first
+            # Free CPU touch refs in hybrid tail-first eviction order
+            free_cpu_ids = (
+                state.cpu_free_block_ids
+                if state.cpu_free_block_ids is not None
+                else list(reversed(state.transfer_meta.cpu_block_ids))
+            )
             self.cpu_block_pool.free_blocks(
-                self.cpu_block_pool.blocks[bid]
-                for bid in reversed(state.transfer_meta.cpu_block_ids)
+                self.cpu_block_pool.blocks[bid] for bid in free_cpu_ids
             )
             # Free GPU touch refs
             assert self._kv_cache_manager is not None
@@ -1439,9 +1451,10 @@ class SimpleCPUOffloadScheduler:
         hit, _, _ = self.cpu_coordinator.find_longest_cache_hit(
             request.block_hashes, max_length
         )
-        blocks = [blk for grp in hit for blk in grp if not blk.is_null]
-        self.cpu_block_pool.touch(blocks)
-        self.cpu_block_pool.free_blocks(reversed(blocks))
+        blocks = self.cpu_coordinator.order_blocks_for_free(hit)
+        if blocks:
+            self.cpu_block_pool.touch(blocks)
+            self.cpu_block_pool.free_blocks(blocks)
 
     def _cleanup_store_request(self, req_id: str) -> None:
         """Release store metadata for a request.
