@@ -396,6 +396,30 @@ def has_flashinfer_autotune_v2() -> bool:
 
 
 @functools.cache
+def has_flashinfer_rank_independent_autotune() -> bool:
+    """Return `True` if FlashInfer autotune cache keys exclude rank indices.
+
+    FlashInfer removed `tp_rank`/`ep_rank`/`local_expert_offset` from persisted
+    MoE cache keys (flashinfer-ai/flashinfer#6082, verified in `v0.7.5+`).
+    Because `#6082` changed the returned key tuple rather than a callable
+    signature, gate on both `has_flashinfer_autotune_v2()` and installed
+    FlashInfer version `>= 0.7.6`.
+    """
+    if not has_flashinfer_autotune_v2():
+        return False
+    version = _installed_version("flashinfer-python")
+    if version is None:
+        mod = _get_submodule("flashinfer")
+        version = getattr(mod, "__version__", None)
+    if not version:
+        return False
+    try:
+        return Version(version) >= Version("0.7.6")
+    except Exception:
+        return False
+
+
+@functools.cache
 def has_flashinfer_comm() -> bool:
     """Return `True` if FlashInfer comm module is available."""
     return has_flashinfer() and importlib.util.find_spec("flashinfer.comm") is not None
@@ -1551,6 +1575,7 @@ __all__ = [
     "autotune",
     "has_flashinfer_moe",
     "has_flashinfer_autotune_v2",
+    "has_flashinfer_rank_independent_autotune",
     "has_flashinfer_comm",
     "has_flashinfer_nvlink_two_sided",
     "has_flashinfer_nvlink_one_sided",
