@@ -699,6 +699,15 @@ The parsers route `to=self` and recipient-less messages to reasoning,
 ATEM tool-call extraction. `to=developer` messages are omitted. Framing
 special tokens are preserved for parsing and removed from surfaced content.
 
+The Python `muse` parser can recover a single array parameter whose ATEM body
+contains a complete JSON member sequence, for example
+`["a.json"], "text": "hello"`. Recovery requires an explicit array schema,
+unique declared field names, finite JSON values, and validation against the
+complete tool schema without fetching external references. String parameters,
+multiple ATEM parameters, and ambiguous or invalid fragments retain their
+existing behavior. This tolerance does not enforce schema compliance for all
+model output; clients should still validate tool arguments before execution.
+
 The Rust frontend also provides a Muse unified parser under `muse` and
 `musespark`, and selects it automatically for Muse Spark model names.
 Existing automatic parser selection for Muse Glimmer is unchanged.

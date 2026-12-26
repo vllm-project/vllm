@@ -16,6 +16,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParserManager
 
@@ -97,6 +98,162 @@ def _parse(
 
 
 MODES = pytest.mark.parametrize("chunk", [1, 3, None], ids=["s1", "s3", "full"])
+
+
+def _write_tool() -> dict:
+    tool = _tool(
+        "write",
+        {
+            "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "text": {"type": "string", "maxLength": 128},
+        },
+    )
+    tool["function"]["parameters"]["required"] = ["paths", "text"]
+    return tool
+
+
+@MODES
+@pytest.mark.parametrize("kind", ["chat", "function", "namespace"])
+def test_json_members_in_single_array_parameter(chunk, kind):
+    tool = _write_tool()
+    name = "write"
+    if kind == "chat":
+        request = ChatCompletionRequest(
+            model="muse", messages=[{"role": "user", "content": "hi"}], tools=[tool]
+        )
+    else:
+        function = {"type": "function", **tool["function"]}
+        tools = [function]
+        if kind == "namespace":
+            name = "files__write"
+            tools = [
+                {
+                    "type": "namespace",
+                    "name": "files",
+                    "description": "Files",
+                    "tools": tools,
+                }
+            ]
+        request = ResponsesRequest(model="muse", input="hi", tools=tools)
+    text = '{ "a": 1.50, "b": 1e3, "quote": "a,b" }\n'
+    fragment = '["a.json"], "text": ' + json.dumps(text)
+    raw = _call(name, paths=fragment) + EOT
+    tokens = _tokens(raw)
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="muse", reasoning_parser_name="muse", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    parser = parser_cls(MockTokenizer(dict(VOCAB), tokens), request.tools)
+    if chunk is None:
+        _, _, calls = parser.parse(
+            raw,
+            request,
+            enable_auto_tools=True,
+            model_output_token_ids=[tid for tid, _ in tokens],
+        )
+        found = [(c.name, json.loads(c.arguments)) for c in calls or []]
+    else:
+        arguments = ""
+        names = ""
+        for start in range(0, len(tokens), chunk):
+            batch = tokens[start : start + chunk]
+            delta = parser.parse_delta(
+                "".join(t for _, t in batch),
+                [i for i, _ in batch],
+                request,
+                prompt_token_ids=[] if start == 0 else None,
+                finished=start + chunk >= len(tokens),
+            )
+            for call in delta.tool_calls or [] if delta else []:
+                names += call.function.name or ""
+                arguments += call.function.arguments or ""
+        found = [(names, json.loads(arguments))]
+    assert found == [(name, {"paths": ["a.json"], "text": text})]
+
+
+@MODES
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        '["a.json"], "text": "ok", "text": "duplicate"',
+        '["a.json"], "paths": [], "text": "ok"',
+        '["a.json"], "text": "ok", "unknown": true',
+        '[1], "text": "ok"',
+        '[], "text": "ok"',
+        '["a.json"], "text": {}',
+        '["a.json"], "text": NaN',
+        '["a.json"], "text": Infinity',
+        '["a.json"], "text": 1e999',
+        '["a.json"], "text": "unfinished',
+        '["a.json"], "text": "ok"}',
+        '["a.json"], "text": "ok",',
+        '["a.json"], "text": ' + json.dumps("x" * 129),
+    ],
+)
+def test_invalid_json_members_remain_raw(chunk, fragment):
+    raw = _call("write", paths=fragment) + EOT
+    assert _parse(raw, chunk, [_write_tool()])[2] == [("write", {"paths": fragment})]
+
+
+@MODES
+@pytest.mark.parametrize(
+    "schema_case", ["string", "union", "missing", "ref", "invalid"]
+)
+def test_json_members_require_unambiguous_array_schema(chunk, schema_case):
+    tool = _write_tool()
+    schema = tool["function"]["parameters"]
+    if schema_case == "missing":
+        schema["properties"].pop("paths")
+    elif schema_case == "ref":
+        schema["properties"]["text"] = {"$ref": "https://example.invalid/schema"}
+    elif schema_case == "invalid":
+        schema["required"] = "paths"
+    else:
+        schema["properties"]["paths"] = {
+            "type": "string" if schema_case == "string" else ["array", "string"]
+        }
+    fragment = '["a.json"], "text": "ok"'
+    raw = _call("write", paths=fragment) + EOT
+    assert _parse(raw, chunk, [tool])[2] == [("write", {"paths": fragment})]
+
+
+@MODES
+def test_json_members_do_not_override_other_atem_parameters(chunk):
+    fragment = '["a.json"], "text": "embedded"'
+    raw = _call("write", paths=fragment, text="explicit") + EOT
+    assert _parse(raw, chunk, [_write_tool()])[2] == [
+        ("write", {"paths": fragment, "text": "explicit"})
+    ]
+
+
+@MODES
+def test_valid_array_and_separate_parameters_are_unchanged(chunk):
+    text = '["a.json"], "text": "literal, not a field"'
+    raw = _call("write", paths='["a.json"]', text=text) + EOT
+    assert _parse(raw, chunk, [_write_tool()])[2] == [
+        ("write", {"paths": ["a.json"], "text": text})
+    ]
+
+
+@MODES
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e999"])
+def test_recovered_numeric_members_must_be_finite(chunk, value):
+    tool = _write_tool()
+    tool["function"]["parameters"]["properties"]["text"] = {"type": "number"}
+    fragment = '["a.json"], "text": ' + value
+    raw = _call("write", paths=fragment) + EOT
+    assert _parse(raw, chunk, [tool])[2] == [("write", {"paths": fragment})]
+
+
+@MODES
+def test_recovery_honors_declared_schema_dialect(chunk):
+    tool = _write_tool()
+    schema = tool["function"]["parameters"]
+    schema["$schema"] = "http://json-schema.org/draft-07/schema#"
+    schema["dependencies"] = {"text": ["encoding"]}
+    fragment = '["a.json"], "text": "hello"'
+    raw = _call("write", paths=fragment) + EOT
+    assert _parse(raw, chunk, [tool])[2] == [("write", {"paths": fragment})]
 
 
 @MODES
