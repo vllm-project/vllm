@@ -984,6 +984,7 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s -m 'cpu_test' tests/multimodal
+  - pytest -v -s tests/transformers_utils/processors/test_ovis2_5.py
   - pytest -v -s tests/config
   - >-
     pytest -v -s
