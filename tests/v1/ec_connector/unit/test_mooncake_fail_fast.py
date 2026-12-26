@@ -32,9 +32,6 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakeConnectorMetadata,
     ECMooncakePushSpec,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake.reservation import (
-    ConsumerReservationState,
-)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
 )
@@ -720,22 +717,15 @@ def test_tp2_pool_full_cleanup_failure_still_fails_fast_via_rejecting_shard(
     )
     producer.build_connector_worker_meta()
 
-    # Shard 0 still holds an active reservation, yet shard 1 (which returned
-    # retryable pool-full) receives op='fail' and fails the request fast.
+    # Shard 1 reports failure while shard 0 is handed off for cleanup.
     t0 = time.monotonic()
     assert _wait_for_unavailable(tp2.sched, req) == {"req-cleanup-fail"}
     assert time.monotonic() - t0 < 2.0
 
-    tp2.sched.request_finished(req)
     deadline = time.monotonic() + 5.0
-    while True:
-        tp2.sched._poll_pending_cancels()
-        st = tp2.shard0._reservations.status("t-cf")
-        if st is not None and st.state is ConsumerReservationState.CANCEL_PENDING:
-            break
+    while tp2.shard0._reservations.status("t-cf") is not None:
         assert time.monotonic() < deadline
         time.sleep(0.005)
-    tp2.shard0._reservations.cancel("t-cf", "", abandon=True)
 
 
 def _seed_evictable_resident(tp2, transfer_id: str, mm_hash: str) -> None:
@@ -1001,12 +991,11 @@ def test_retry_rpc_timeout_capped_by_remaining_budget(
     assert elapsed < 1.5
 
 
+@pytest.mark.parametrize("reserve_succeeds", [False, True])
 def test_tp2_pool_full_and_unresponsive_shard_fails_fast_without_cleanup_stall(
-    live_consumer, monkeypatch, request
+    live_consumer, monkeypatch, request, reserve_succeeds
 ):
-    """When shard 0 returns pool-full and shard 1 ignores both reserve and
-    cancel, op='fail' and reservation_future settlement must not wait for
-    shard 1's slow cancel cleanup, and close() must still return promptly."""
+    """A peer dropping cancel cannot hold up failure with or without an ID."""
     c = live_consumer
     _reserve_and_complete(c.client, c.addr, "t-fill-0", "h-fill-0")
     _reserve_and_complete(c.client, c.addr, "t-fill-1", "h-fill-1")
@@ -1036,9 +1025,16 @@ def test_tp2_pool_full_and_unresponsive_shard_fails_fast_without_cleanup_stall(
                 op = json.loads(frames[2].decode("utf-8")).get("op")
                 if op in {"reserve", "reserve_batch"}:
                     reserve_seen.set()
+                    if reserve_succeeds:
+                        reply = {
+                            "ok": True,
+                            "result": {"reservation_id": "reserved", "write": True},
+                        }
+                        sock.send_multipart(
+                            [frames[0], frames[1], json.dumps(reply).encode("utf-8")]
+                        )
                 elif op == "cancel":
                     cancel_seen.set()
-                # Intentionally drop both reserve and cancel without replying.
         finally:
             sock.close()
             ctx.term()
@@ -1051,7 +1047,7 @@ def test_tp2_pool_full_and_unresponsive_shard_fails_fast_without_cleanup_stall(
     # control_timeout_ms=1000ms: reserve timeout is ~1.0s, while 2 synchronous
     # cancel timeouts would add another ~2.0s (~3.0s total).
     cfg = replace(c.cfg, control_timeout_ms=1000)
-    producer = _make_producer(cfg, monkeypatch, request, retry_timeout_s=3.0)
+    producer = _make_producer(cfg, monkeypatch, request, retry_timeout_s=0.15)
 
     req = _request("req-silent-shard", ("h-silent", "t-silent"))
     assert not c.sched.ensure_cache_available(req, 0)
@@ -1099,3 +1095,72 @@ def test_tp2_pool_full_and_unresponsive_shard_fails_fast_without_cleanup_stall(
     t_close = time.monotonic()
     producer.close()
     assert time.monotonic() - t_close < 0.5
+
+
+def test_cleanup_capacity_limits_reserve_and_recovers(
+    live_tp2_consumer, monkeypatch, request
+):
+    tp2 = live_tp2_consumer
+    blocker = _reserve_and_complete(tp2.client, tp2.shard1_addr, "t-block", "h-block")
+    monkeypatch.setattr(worker_mod, "_MAX_OUTSTANDING_RESERVE_CLEANUPS", 1)
+    producer = _make_producer(tp2.cfg, monkeypatch, request, retry_timeout_s=0)
+    cleanup_started = threading.Event()
+    release_cleanup = threading.Event()
+    original_cleanup = producer._background_cancel_reservations
+    original_request = producer._control_client.request
+    reserve_ids = []
+
+    def hold_cleanup(spec, reservations):
+        cleanup_started.set()
+        assert release_cleanup.wait(timeout=5)
+        original_cleanup(spec, reservations)
+
+    def track_reserve(addr, payload, **kwargs):
+        if payload["op"] == "reserve":
+            reserve_ids.append(payload["transfer_id"])
+        return original_request(addr, payload, **kwargs)
+
+    monkeypatch.setattr(producer, "_background_cancel_reservations", hold_cleanup)
+    monkeypatch.setattr(producer._control_client, "request", track_reserve)
+
+    specs = [
+        ECMooncakePushSpec(name, NBYTES, SHAPE, "bfloat16", tp2.shard0_addr, name, name)
+        for name in ("first", "denied", "recovered")
+    ]
+    first, denied, recovered = [
+        producer._producer_pushes.reserve(spec, Future)[0] for spec in specs
+    ]
+    rejected_request = _request("req-denied", ("denied", "denied"))
+    assert not tp2.sched.ensure_cache_available(rejected_request, 0)
+
+    try:
+        producer._reserve_batch([first, denied])
+        assert cleanup_started.wait(timeout=1)
+        assert tp2.shard0._reservations.status("first") is not None
+        assert reserve_ids == ["first", "first"]
+        assert str(denied.reservation_future.exception(timeout=1)) == (
+            "EC reservation cleanup capacity exhausted"
+        )
+        assert _wait_for_unavailable(tp2.sched, rejected_request) == {"req-denied"}
+    finally:
+        release_cleanup.set()
+
+    # The slot is returned after the background cancel has freed the buffer.
+    assert producer._cleanup_slots.acquire(timeout=5)
+    producer._cleanup_slots.release()
+    assert tp2.shard0._reservations.status("first") is None
+    tp2.client.request(
+        tp2.shard1_addr,
+        make_cancel_request("t-block", blocker["reservation_id"], abandon=True),
+    )
+    follower, _ = producer._producer_pushes.reserve(
+        replace(recovered.spec, transfer_id="follower"), Future
+    )
+    # A healthy batch can reuse one slot for successive reservations.
+    producer._reserve_batch([recovered, follower])
+    reservations = recovered.reservation_future.result(timeout=1)
+    follower_reservations = follower.reservation_future.result(timeout=1)
+    assert [entry["write"] for entry in reservations] == [True, True]
+    assert [entry["write"] for entry in follower_reservations] == [False, False]
+    producer._retry_cancel_reservations(follower.spec, follower_reservations)
+    producer._retry_cancel_reservations(recovered.spec, reservations)
