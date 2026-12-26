@@ -22,6 +22,7 @@
 //! follows `think` alone.
 
 mod arguments;
+mod string;
 
 use xgrammar_structural_tag::NormalizedToolChoice;
 use xgrammar_structural_tag::format::Format;
@@ -47,26 +48,26 @@ pub(super) fn build_output_grammar(
     if normalized.is_none() && ctx.answer.is_none() {
         return Ok(None);
     }
-    let calls = normalized.map(
-        |NormalizedToolChoice {
-             function_tools,
-             choice,
-             ..
-         }| {
-            let single_call = choice == BuilderToolChoice::Forced || !ctx.parallel_tool_calls;
-            let tools = Format::tag(
-                TOOLS_OPEN,
-                Format::tags_with_separator(
-                    function_tools.iter().map(call_tag).collect(),
-                    "",
-                    true,
-                    single_call,
-                ),
-                TOOLS_CLOSE,
-            );
-            (choice, tools)
-        },
-    );
+    let calls = if let Some(NormalizedToolChoice {
+        function_tools,
+        choice,
+        ..
+    }) = normalized
+    {
+        let single_call = choice == BuilderToolChoice::Forced || !ctx.parallel_tool_calls;
+        let tags = function_tools
+            .iter()
+            .map(call_tag)
+            .collect::<output_grammar::Result<Vec<_>>>()?;
+        let tools = Format::tag(
+            TOOLS_OPEN,
+            Format::tags_with_separator(tags, "", true, single_call),
+            TOOLS_CLOSE,
+        );
+        Some((choice, tools))
+    } else {
+        None
+    };
     let answer = ctx.answer;
 
     let mut elements = match mode {
