@@ -111,8 +111,8 @@ The following command serves a `DeepSeek-V3-0324` model with 1-way tensor parall
 ```bash
 # Single node EP deployment
 vllm serve deepseek-ai/DeepSeek-V3-0324 \
-    --tensor-parallel-size 1 \       # Tensor parallelism across 1 GPU
-    --data-parallel-size 8 \         # Data parallelism across 8 processes
+    --tensor-parallel-size 1 \
+    --data-parallel-size 8 \
     --enable-expert-parallel         # Enable expert parallelism
 ```
 
@@ -188,30 +188,30 @@ For multi-node deployment, use the DeepEP communication kernel with one of two m
 
 ### Example: 2-Node Deployment
 
-The following example deploys `DeepSeek-V3-0324` across 2 nodes using `deepep_low_latency` mode:
+The following example deploys `DeepSeek-V3-0324` across 2 nodes using `deepep_low_latency` mode. Each node runs 8 of the 16 data parallel ranks. Replace `192.168.1.100` in both commands with the IP address of Node 1 and use the same RPC port on both nodes. The port must be reachable from both nodes.
 
 ```bash
 # Node 1 (Primary - handles incoming requests)
 vllm serve deepseek-ai/DeepSeek-V3-0324 \
     --all2all-backend deepep_low_latency \
-    --tensor-parallel-size 1 \               # TP size per node
-    --enable-expert-parallel \               # Enable EP
-    --data-parallel-size 16 \                # Total DP size across all nodes
-    --data-parallel-size-local 8 \           # Local DP size on this node (8 GPUs per node)
-    --data-parallel-address 192.168.1.100 \  # Replace with actual IP of Node 1
-    --data-parallel-rpc-port 13345 \         # RPC communication port, can be any port as long as reachable by all nodes
+    --tensor-parallel-size 1 \
+    --enable-expert-parallel \
+    --data-parallel-size 16 \
+    --data-parallel-size-local 8 \
+    --data-parallel-address 192.168.1.100 \
+    --data-parallel-rpc-port 13345 \
     --api-server-count=8                     # Number of API servers for load handling (scaling this out to # local ranks is recommended)
 
 # Node 2 (Secondary - headless mode, no API server)
 vllm serve deepseek-ai/DeepSeek-V3-0324 \
     --all2all-backend deepep_low_latency \
-    --tensor-parallel-size 1 \               # TP size per node
-    --enable-expert-parallel \               # Enable EP
-    --data-parallel-size 16 \                # Total DP size across all nodes
-    --data-parallel-size-local 8 \           # Local DP size on this node
-    --data-parallel-start-rank 8 \           # Starting rank offset for this node
-    --data-parallel-address 192.168.1.100 \  # IP of primary node (Node 1)
-    --data-parallel-rpc-port 13345 \         # Same RPC port as primary
+    --tensor-parallel-size 1 \
+    --enable-expert-parallel \
+    --data-parallel-size 16 \
+    --data-parallel-size-local 8 \
+    --data-parallel-start-rank 8 \
+    --data-parallel-address 192.168.1.100 \
+    --data-parallel-rpc-port 13345 \
     --headless                               # No API server, worker only
 ```
 
@@ -408,10 +408,10 @@ Single node deployment with EPLB enabled:
 ```bash
 # Single node with EPLB load balancing
 vllm serve deepseek-ai/DeepSeek-V3-0324 \
-    --tensor-parallel-size 1 \       # Tensor parallelism
-    --data-parallel-size 8 \         # Data parallelism
-    --enable-expert-parallel \       # Enable EP
-    --enable-eplb \                  # Enable load balancer
+    --tensor-parallel-size 1 \
+    --data-parallel-size 8 \
+    --enable-expert-parallel \
+    --enable-eplb \
     --eplb-config '{"window_size":1000,"step_interval":3000,"num_redundant_experts":2,"log_balancedness":true}'
 ```
 
