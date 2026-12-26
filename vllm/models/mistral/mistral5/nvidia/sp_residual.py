@@ -90,6 +90,10 @@ __all__ = [
 _active_sp: ContextVar["SPResidual | None"] = ContextVar(
     "mistral5_active_sp_residual", default=None
 )
+# Treat SP residual as active only while active() is on the stack: the
+# ContextVar value can be observed outside active() (e.g. via copied
+# execution contexts), which would enable fused GEMM+RS spuriously.
+_active_sp_depth: int = 0
 
 
 def call_row_parallel(
@@ -97,7 +101,7 @@ def call_row_parallel(
     x: torch.Tensor | QuantizedActivation,
 ) -> tuple[torch.Tensor, nn.Parameter | None]:
     """Run `linear(x)`, or fused SM100 GEMM+RS when active in SP residual."""
-    active = _active_sp.get()
+    active = _active_sp.get() if _active_sp_depth else None
     if active is not None and linear in active.fused_linears:
         if isinstance(x, torch.Tensor):
             if x.ndim > 2:
@@ -114,7 +118,7 @@ def maybe_scatter_sublayer(
     scatter: Callable[[torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
     """Reduce-scatter `x` unless `module`'s output projection already fused GEMM+RS."""
-    active = _active_sp.get()
+    active = _active_sp.get() if _active_sp_depth else None
     if active is not None and module in active.scattered_modules:
         return x
     return scatter(x)
@@ -388,6 +392,8 @@ class SPResidual:
     @contextlib.contextmanager
     def active(self) -> Generator[None]:
         """Switch sublayers to fused GEMM+RS / partial-sum mode for one step."""
+        global _active_sp_depth
+        _active_sp_depth += 1
         token = _active_sp.set(self)
         for linear in self._toggle_linears:
             linear.reduce_results = False
@@ -396,6 +402,7 @@ class SPResidual:
         try:
             yield
         finally:
+            _active_sp_depth -= 1
             _active_sp.reset(token)
             for linear in self._toggle_linears:
                 linear.reduce_results = True

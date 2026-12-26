@@ -680,6 +680,7 @@ class RocmPlatform(Platform):
         "online",
         "gpt_oss_mxfp4",
         "inkling2",
+        "mistral5",
     ]
 
     @classmethod
