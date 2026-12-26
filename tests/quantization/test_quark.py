@@ -73,6 +73,7 @@ from vllm.model_executor.layers.quantization.quark.quark_moe import (  # noqa: E
 )
 from vllm.model_executor.layers.quantization.quark.schemes import (
     QuarkScheme,
+    QuarkW4A8_MXFP4_FP8,
     QuarkW4A16Int4,
 )
 from vllm.model_executor.layers.quantization.quark.utils import (
@@ -2170,6 +2171,31 @@ def test_quark_w4a8_fp8_moe(monkeypatch, dist_init, workspace_init):
             hidden_states = model(input_ids, positions, None)
             logits = model.compute_logits(hidden_states)
         assert torch.isfinite(logits).all()
+
+
+@pytest.mark.skipif(
+    not (on_gfx942() and QUARK_MXFP4_AVAILABLE),
+    reason="Requires MI300 with amd-quark",
+)
+def test_quark_w4a8_mxfp4_emulation_keeps_the_input_range(monkeypatch):
+    """Quark maps the calibrated maximum to 448, which e4m3fnuz cannot hold."""
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
+    torch.manual_seed(0)
+    scheme = QuarkW4A8_MXFP4_FP8(kFp8StaticTensorSym)
+    layer = torch.nn.Module()
+    with torch.device("cuda"):
+        scheme.create_weights(
+            layer, [256], 256, torch.bfloat16, weight_loader=lambda *a, **k: None
+        )
+        x = torch.randn(4, 256, dtype=torch.bfloat16)
+    layer.weight.data.random_(0, 256)
+    layer.weight_scale.data.fill_(120)
+    layer.input_scale.data.copy_(x.abs().max() / 448)
+    expected = x @ dq_mxfp4_torch(layer.weight, layer.weight_scale, x.dtype).T
+    scheme.process_weights_after_loading(layer)
+    error = scheme.apply_weights(layer, x) - expected
+    assert error.norm() / expected.norm() < 0.05
 
 
 def test_quark_fp8_parity(dist_init, workspace_init):

@@ -1804,6 +1804,10 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
             layer.w2_input_scale = None
 
     def process_weights_after_loading(self, layer):
+        if self.static_input_scales and current_platform.is_fp8_fnuz():
+            # Checkpoint scales map to 448, but vLLM clamps e4m3fnuz to 224.
+            replace_parameter(layer, "w13_input_scale", layer.w13_input_scale * 2)
+            replace_parameter(layer, "w2_input_scale", layer.w2_input_scale * 2)
         self._setup_kernel(layer)
 
     def _setup_kernel(self, layer: RoutedExperts):
