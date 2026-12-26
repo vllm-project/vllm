@@ -54,6 +54,9 @@ def zigzag_partition(
 
     Returns segments indexed by `[rank][segment]`, in batch order.
     """
+    segments_by_rank: list[list[QuerySegment]] = [[] for _ in range(world)]
+    if not query_lens.any():
+        return segments_by_rank
     query_lens = query_lens[:, None]
     num_chunks = np.where(replicated_mask, 1, 2 * world)[..., None]
     padded_lens = query_lens
@@ -70,7 +73,6 @@ def zigzag_partition(
     rank, request, chunk = np.nonzero(starts < ends)
     offsets = starts[rank, request, chunk]
     lengths = ends[rank, request, chunk] - offsets
-    segments_by_rank: list[list[QuerySegment]] = [[] for _ in range(world)]
     for owner, *segment in np.stack((rank, request, offsets, lengths), 1).tolist():
         segments_by_rank[owner].append(QuerySegment(*segment))
     return segments_by_rank
