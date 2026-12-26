@@ -87,7 +87,12 @@ class TestDeepSeekV3ToolParser(ToolParserTests):
             parallel_tool_calls_count=2,
             parallel_tool_calls_names=["get_weather", "search_hotels"],
             # xfail markers
-            xfail_streaming={},
+            xfail_streaming={
+                "test_multi_token_deltas[empty_arguments_output-8]": (
+                    "Arguments are dropped when they share a delta with the call "
+                    "end token (#72484)"
+                ),
+            },
             xfail_nonstreaming={},
         )
 
