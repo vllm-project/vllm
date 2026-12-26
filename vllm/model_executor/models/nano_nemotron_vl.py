@@ -9,10 +9,10 @@
 
 import math
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from functools import cached_property
 from io import BytesIO
-from typing import Annotated, Literal, TypeAlias, TypedDict, cast
+from typing import Annotated, Any, Literal, TypeAlias, TypedDict, cast
 
 import torch
 import torch.nn as nn
@@ -38,6 +38,7 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MultiModalEmbeddings,
     SupportsEagle3,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsMultiModalPruning,
@@ -46,11 +47,14 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.parakeet import ParakeetExtractor, ProjectedParakeet
 from vllm.model_executor.models.radio import (
+    MaskMetadata,
     RadioModel,
     calc_seq_lens,
     radio_config_from_args,
 )
 from vllm.model_executor.models.utils import (
+    PPMissingLayer,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -106,8 +110,17 @@ from vllm.transformers_utils.processors.nano_nemotron_vl import (
     cvcuda_bicubic_resize,
     get_video_target_size_and_feature_size,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
-from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.utils.torch_utils import async_tensor_h2d, set_default_torch_dtype
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .utils import _merge_multimodal_embeddings
 
@@ -956,6 +969,7 @@ class NemotronH_Nano_VL_V2(
     SupportsMultiModalPruning,
     SupportsLoRA,
     SupportsReplaySSM,
+    SupportsEncoderCudaGraph,
 ):
     supports_mm_device_do_normalize = True
 
@@ -1854,3 +1868,526 @@ class NemotronH_Nano_VL_V2(
     @classmethod
     def get_mamba_state_copy_func(cls):
         return NemotronHForCausalLM.get_mamba_state_copy_func()
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    @property
+    def _supports_video_encoder_cudagraph(self) -> bool:
+        """Whether video shares the fixed-tile image CUDA graph path.
+
+        Disabled for dynamic-resolution checkpoints, temporal tubelet
+        compression (T > 1), EVS token pruning, and aspect-preserving or
+        custom-sized video frames whose resolution can differ from
+        ``force_image_size``.
+        """
+        if self.dynamic_resolution:
+            return False
+        if self.video_temporal_patch_size != 1:
+            return False
+        if self.video_pruning_rate is not None and self.video_pruning_rate > 0.0:
+            return False
+        vision_config = getattr(self.config, "vision_config", self.config)
+        return (
+            getattr(vision_config, "video_target_num_patches", None) is None
+            and getattr(vision_config, "video_target_img_size", None) is None
+        )
+
+    @property
+    def _encoder_input_dtype(self) -> torch.dtype | None:
+        return self.input_norm.input_dtype if self.input_norm is not None else None
+
+    @property
+    def _downsample_factor(self) -> int:
+        return int(round(1 / self.downsample_ratio))
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        out_hidden_size = int(self.config.text_config.hidden_size)
+        disabled_cfg = EncoderCudaGraphConfig(
+            modalities=[],
+            buffer_keys=[],
+            out_hidden_size=out_hidden_size,
+        )
+        missing_types = (StageMissingLayer, PPMissingLayer)
+        captured_modules: list[nn.Module] = [self.vision_model, self.mlp1]
+        if self.vision_final_layernorm is not None:
+            captured_modules.append(self.vision_final_layernorm)
+        if self.input_norm is not None:
+            captured_modules.append(self.input_norm)
+        if any(isinstance(m, missing_types) for m in captured_modules):
+            return disabled_cfg
+
+        # Non-UVA CPU offloading stages temporary H2D copies per call; dynamic
+        # FP8 attention scales mutate Python state and reduce across padded
+        # tokens.
+        weights_on_accelerator = all(
+            p.device.type != "cpu"
+            for module in captured_modules
+            for p in module.parameters()
+        )
+        encoder_layers = self.vision_model.encoder.layer
+        has_dynamic_fp8 = any(
+            bool(getattr(layer.attention.attn, "_fp8_dynamic_scale", False))
+            for layer in encoder_layers
+        )
+        attn_backend = (
+            encoder_layers[0].attention.attn.attn_backend
+            if len(encoder_layers) > 0
+            else None
+        )
+        # Dynamic-resolution attention uses packed varlen cu_seqlens, where
+        # TORCH_SDPA splits sequences via host .tolist() (not capturable).
+        # RadioAttention also does not pass FlashInfer sequence_lengths.
+        capturable_backends = {
+            AttentionBackendEnum.FLASH_ATTN,
+            AttentionBackendEnum.ROCM_AITER_FA,
+            AttentionBackendEnum.TRITON_ATTN,
+        }
+        if not self.dynamic_resolution:
+            capturable_backends.add(AttentionBackendEnum.TORCH_SDPA)
+        attn_backend_safe = attn_backend is None or attn_backend in capturable_backends
+        if not (weights_on_accelerator and not has_dynamic_fp8 and attn_backend_safe):
+            return disabled_cfg
+
+        if self.dynamic_resolution:
+            return EncoderCudaGraphConfig(
+                modalities=["image"],
+                buffer_keys=[
+                    "pixel_values_flat",
+                    "pos_embeds",
+                    "input_gather_idx",
+                    "output_gather_idx",
+                    "cu_seqlens",
+                    "max_seqlen",
+                ],
+                out_hidden_size=out_hidden_size,
+                eager_fallback_fast_path=True,
+            )
+
+        modalities = (
+            ["image", "video"] if self._supports_video_encoder_cudagraph else ["image"]
+        )
+        return EncoderCudaGraphConfig(
+            modalities=modalities,
+            buffer_keys=["pixel_values_flat"],
+            out_hidden_size=out_hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self.num_image_token,
+                )
+            },
+            eager_fallback_fast_path=True,
+        )
+
+    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
+        if (
+            "pixel_values_flat_video" in mm_kwargs
+            or "pixel_values_raw_video" in mm_kwargs
+        ):
+            return "video"
+        return "image"
+
+    def get_max_frames_per_video(self) -> int:
+        return 1 if self._supports_video_encoder_cudagraph else 0
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        if self.dynamic_resolution:
+            r = self._downsample_factor
+            vision_args = self.config.vision_config.args
+            min_patches = int(vision_args["min_num_patches"])
+            max_patches = int(vision_args.get("max_num_patches") or 0)
+            if max_patches > 0:
+                min_patches = min(min_patches, max_patches)
+            min_tokens = max(1, min_patches // (r * r))
+            return (min(min_tokens, max_budget), max_budget)
+
+        min_budget = self.num_image_token
+        return (min_budget, max(min_budget, max_budget))
+
+    def _get_num_patches_list(self, mm_kwargs: dict[str, Any]) -> list[int]:
+        """Return per-item tile/patch counts as a plain list of ints."""
+        patches_key = (
+            "video_num_patches"
+            if self.get_input_modality(mm_kwargs) == "video"
+            else "image_num_patches"
+        )
+        patches = mm_kwargs[patches_key]
+        if isinstance(patches, torch.Tensor):
+            return [int(n) for n in patches.tolist()]
+        return [int(n) for n in patches]
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        patches_list = self._get_num_patches_list(mm_kwargs)
+        if self.dynamic_resolution:
+            raw_tokens = mm_kwargs["num_tokens_per_image"]
+            tokens_list = (
+                [int(t) for t in raw_tokens.tolist()]
+                if isinstance(raw_tokens, torch.Tensor)
+                else [int(t) for t in raw_tokens]
+            )
+            return [
+                EncoderItemSpec(input_size=n_patches, output_tokens=n_tokens)
+                for n_patches, n_tokens in zip(patches_list, tokens_list, strict=True)
+            ]
+
+        return [
+            EncoderItemSpec(
+                input_size=n,
+                output_tokens=n * self.num_image_token,
+            )
+            for n in patches_list
+        ]
+
+    @staticmethod
+    def _select_seq(val: Any, indices: list[int]) -> Any:
+        if not indices:
+            return val[:0] if isinstance(val, torch.Tensor) else []
+        if isinstance(val, torch.Tensor):
+            return val[indices]
+        return [val[i] for i in indices]
+
+    @staticmethod
+    def _slice_flat_by_counts(
+        tensor: torch.Tensor,
+        counts: list[int],
+        indices: list[int],
+    ) -> torch.Tensor:
+        cum_counts = [0]
+        for count in counts:
+            cum_counts.append(cum_counts[-1] + count)
+        parts = [tensor[cum_counts[i] : cum_counts[i + 1]] for i in indices]
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        modality = self.get_input_modality(mm_kwargs)
+        patches_list = self._get_num_patches_list(mm_kwargs)
+
+        if self.dynamic_resolution:
+            pv_key = (
+                "pixel_values_raw"
+                if "pixel_values_raw" in mm_kwargs
+                else "pixel_values_flat"
+            )
+            meta_keys: tuple[str, ...] = (
+                "image_num_patches",
+                "imgs_sizes",
+                "num_tokens_per_image",
+            )
+            per_item_pv = pv_key == "pixel_values_raw"
+        elif modality == "video":
+            pv_key = (
+                "pixel_values_raw_video"
+                if "pixel_values_raw_video" in mm_kwargs
+                else "pixel_values_flat_video"
+            )
+            meta_keys = (
+                ("video_num_patches", "video_frame_sizes")
+                if "video_frame_sizes" in mm_kwargs
+                else ("video_num_patches",)
+            )
+            pv_val = mm_kwargs[pv_key]
+            per_item_pv = isinstance(pv_val, (list, tuple)) or pv_val.ndim == 5
+        else:
+            pv_key = "pixel_values_flat"
+            meta_keys = ("image_num_patches",)
+            per_item_pv = False
+
+        pixel_values = mm_kwargs[pv_key]
+        if indices == list(range(len(patches_list))):
+            return {pv_key: pixel_values, **{k: mm_kwargs[k] for k in meta_keys}}
+
+        if not indices:
+            selected_pv: Any = (
+                [] if isinstance(pixel_values, (list, tuple)) else pixel_values[:0]
+            )
+        elif per_item_pv:
+            # Keep per-item views in a list to avoid fancy-indexing copies on
+            # 5D GPU video tensors.
+            selected_pv = [pixel_values[i] for i in indices]
+        else:
+            selected_pv = self._slice_flat_by_counts(
+                pixel_values, patches_list, indices
+            )
+
+        return {
+            pv_key: selected_pv,
+            **{k: self._select_seq(mm_kwargs[k], indices) for k in meta_keys},
+        }
+
+    def _flatten_static_pixel_values(self, mm_kwargs: dict[str, Any]) -> torch.Tensor:
+        if "pixel_values_raw_video" in mm_kwargs:
+            raw_videos = mm_kwargs["pixel_values_raw_video"]
+            frame_sizes = mm_kwargs["video_frame_sizes"]
+            resized = [
+                self._resize_raw_pixels(frames, size)
+                for frames, size in zip(raw_videos, frame_sizes, strict=True)
+            ]
+            return resized[0] if len(resized) == 1 else torch.cat(resized, dim=0)
+
+        if "pixel_values_flat_video" in mm_kwargs:
+            pv = mm_kwargs["pixel_values_flat_video"]
+            if isinstance(pv, torch.Tensor):
+                return pv.flatten(0, 1) if pv.ndim == 5 else pv
+            return pv[0] if len(pv) == 1 else torch.cat(pv, dim=0)
+
+        return mm_kwargs["pixel_values_flat"]
+
+    def _prepare_dynamic_pixel_values(self, mm_kwargs: dict[str, Any]) -> torch.Tensor:
+        if "pixel_values_raw" in mm_kwargs:
+            resized = [
+                self._resize_raw_pixels(image[None], size)[0]
+                for image, size in zip(
+                    mm_kwargs["pixel_values_raw"],
+                    mm_kwargs["imgs_sizes"],
+                    strict=True,
+                )
+            ]
+            return DynamicResolutionImageTiler.stack(resized, self.patch_size)[0]
+        return mm_kwargs["pixel_values_flat"]
+
+    def _build_dynamic_gather_metadata(
+        self,
+        imgs_sizes: list[tuple[int, int]],
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build GPU gather indices and cu_seqlens for dynamic-resolution replay.
+
+        ``input_gather_idx`` assembles per-image ``[cls_register_token, patches]``
+        from ``cat([cls_register_token, patches_all], dim=0)``.
+        ``output_gather_idx`` strips ``cls_register_token`` and reorders each
+        image's spatial patches into ``pixel_shuffle`` order in one gather.
+        """
+        patch_size = self.patch_size
+        r = self._downsample_factor
+        num_skip = self.vision_model.embeddings.num_skip
+        ps_v1 = self.ps_version == "v1"
+
+        input_parts: list[torch.Tensor] = []
+        output_parts: list[torch.Tensor] = []
+        cu_seqlens_list = [0]
+        cls_indices = (
+            torch.arange(num_skip, dtype=torch.int64) if num_skip > 0 else None
+        )
+
+        patch_offset = 0
+        enc_offset = 0
+        for h_px, w_px in imgs_sizes:
+            h = h_px // patch_size
+            w = w_px // patch_size
+            n_patches = h * w
+
+            if cls_indices is not None:
+                input_parts.append(cls_indices)
+            input_parts.append(
+                torch.arange(
+                    num_skip + patch_offset,
+                    num_skip + patch_offset + n_patches,
+                    dtype=torch.int64,
+                )
+            )
+
+            base = enc_offset + num_skip
+            grid = torch.arange(base, base + n_patches, dtype=torch.int64).view(
+                h // r, r, w // r, r
+            )
+            perm = (2, 0, 1, 3) if ps_v1 else (0, 2, 1, 3)
+            output_parts.append(grid.permute(*perm).reshape(-1))
+
+            patch_offset += n_patches
+            enc_offset += num_skip + n_patches
+            cu_seqlens_list.append(enc_offset)
+
+        input_gather_idx = async_tensor_h2d(
+            torch.cat(input_parts, dim=0), device=device, dtype=torch.int64
+        )
+        output_gather_idx = async_tensor_h2d(
+            torch.cat(output_parts, dim=0), device=device, dtype=torch.int64
+        )
+        cu_seqlens = async_tensor_h2d(cu_seqlens_list, device=device, dtype=torch.int32)
+        return input_gather_idx, output_gather_idx, cu_seqlens
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        del max_frames_per_batch, path, axis_keys
+        input_dtype = self._encoder_input_dtype or dtype
+        if self.dynamic_resolution:
+            r = self._downsample_factor
+            total_patches = token_budget * r * r
+            emb = self.vision_model.embeddings
+            num_skip = emb.num_skip
+            max_seq_total = total_patches + max_batch_size * num_skip
+            single_img_seq = total_patches + num_skip
+            patch_dim = 3 * self.patch_size * self.patch_size
+
+            pixel_values_flat = torch.zeros(
+                (total_patches, patch_dim), device=device, dtype=input_dtype
+            )
+            pos_embeds = torch.zeros(
+                (total_patches, emb.embed_dim),
+                device=device,
+                dtype=emb.position_embedding.dtype,
+            )
+            input_gather_idx = torch.zeros(
+                max_seq_total, device=device, dtype=torch.int64
+            )
+            input_gather_idx[:single_img_seq] = torch.arange(
+                single_img_seq, device=device, dtype=torch.int64
+            )
+            output_gather_idx = torch.arange(
+                num_skip, num_skip + total_patches, device=device, dtype=torch.int64
+            )
+            cu_seqlens = torch.full(
+                (max_batch_size + 1,),
+                single_img_seq,
+                device=device,
+                dtype=torch.int32,
+            )
+            cu_seqlens[0] = 0
+            # Keep max_seqlen on CPU so vit_attn_wrappers reads it without GPU sync.
+            max_seqlen = torch.tensor(single_img_seq, dtype=torch.int32)
+            return EncoderCudaGraphCaptureInputs(
+                values={
+                    "pixel_values_flat": pixel_values_flat,
+                    "pos_embeds": pos_embeds,
+                    "input_gather_idx": input_gather_idx,
+                    "output_gather_idx": output_gather_idx,
+                    "cu_seqlens": cu_seqlens,
+                    "max_seqlen": max_seqlen,
+                }
+            )
+
+        total_tiles = max(1, cdiv(token_budget, self.num_image_token))
+        image_size = self.config.force_image_size
+        dummy_pixel_values = torch.zeros(
+            (total_tiles, 3, image_size, image_size),
+            device=device,
+            dtype=input_dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values_flat": dummy_pixel_values}
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        del max_batch_size, max_frames_per_batch, path
+        if self.dynamic_resolution:
+            pixel_values_flat = self._prepare_dynamic_pixel_values(mm_kwargs)
+            imgs_sizes = mm_kwargs["imgs_sizes"]
+            emb = self.vision_model.embeddings
+            pos_embeds = (
+                emb._get_pos_enc(1, input_size=imgs_sizes[0]).squeeze(0)
+                if len(imgs_sizes) == 1
+                else torch.cat(
+                    [emb._get_pos_enc(1, input_size=size) for size in imgs_sizes],
+                    dim=1,
+                ).squeeze(0)
+            )
+            input_gather_idx, output_gather_idx, cu_seqlens = (
+                self._build_dynamic_gather_metadata(
+                    imgs_sizes, device=pixel_values_flat.device
+                )
+            )
+            return EncoderCudaGraphReplayBuffers(
+                values={
+                    "pixel_values_flat": pixel_values_flat,
+                    "pos_embeds": pos_embeds,
+                    "input_gather_idx": input_gather_idx,
+                    "output_gather_idx": output_gather_idx,
+                    "cu_seqlens": cu_seqlens,
+                    "max_seqlen": None,
+                }
+            )
+
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values_flat": self._flatten_static_pixel_values(mm_kwargs)}
+        )
+
+    def _forward_dynamic_cudagraph(
+        self,
+        pixel_values_flat: torch.Tensor,
+        pos_embeds: torch.Tensor,
+        input_gather_idx: torch.Tensor,
+        output_gather_idx: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor,
+    ) -> torch.Tensor:
+        emb = self.vision_model.embeddings
+        pixel_values = self._normalize_pixel_values(pixel_values_flat.unsqueeze(0))
+        patches = emb.patch_projection(pixel_values).squeeze(0) + pos_embeds
+        if emb.num_skip > 0:
+            tokens_pool = torch.cat([emb.cls_register_token, patches], dim=0)
+        else:
+            tokens_pool = patches
+        hidden_states = emb.patch_normalizer(
+            tokens_pool.index_select(0, input_gather_idx).unsqueeze(0)
+        )
+        encoder_outputs = self.vision_model.encoder(
+            hidden_states,
+            mask_meta=MaskMetadata(cu_seqlens=cu_seqlens, max_seqlen=max_seqlen),
+        )
+        vit_embeds = encoder_outputs.squeeze(0).index_select(0, output_gather_idx)
+        vit_embeds = vit_embeds.to(dtype=torch.bfloat16)
+        if self.vision_final_layernorm is not None:
+            vit_embeds = self.vision_final_layernorm(vit_embeds)
+        r = self._downsample_factor
+        vit_embeds = vit_embeds.reshape(-1, vit_embeds.shape[-1] * r * r)
+        return self.mlp1(vit_embeds)
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        if self.dynamic_resolution:
+            return self._forward_dynamic_cudagraph(
+                pixel_values_flat=values["pixel_values_flat"],
+                pos_embeds=values["pos_embeds"],
+                input_gather_idx=values["input_gather_idx"],
+                output_gather_idx=values["output_gather_idx"],
+                cu_seqlens=values["cu_seqlens"],
+                max_seqlen=values["max_seqlen"],
+            )
+        out = self.extract_feature(values["pixel_values_flat"])
+        return out.view(-1, self.config.text_config.hidden_size)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        if self.dynamic_resolution:
+            pixel_values_flat = self._prepare_dynamic_pixel_values(mm_kwargs)
+            out = self.extract_feature_dynamic(
+                pixel_values_flat.unsqueeze(0), mm_kwargs["imgs_sizes"]
+            )
+            return out.view(-1, self.config.text_config.hidden_size)
+        out = self.extract_feature(self._flatten_static_pixel_values(mm_kwargs))
+        return out.view(-1, self.config.text_config.hidden_size)
