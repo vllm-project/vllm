@@ -864,3 +864,34 @@ def test_unescaped_apostrophe_with_echo_and_inner_end_marker(
         "a": f"it's {TOOL_CALL_END} y"
     }
     assert rec_m.other_content.strip() == "Done."
+
+    # 3. Unescaped quotes before `:`, `,`, `]`, `}` (e.g. dict/JSON/list text)
+    # both without and with an inner <|tool_call_end|> marker.
+    for body_expr, expected_val in [
+        ("[write_file(text='{'k': 'v'}')]", "{'k': 'v'}"),
+        ('[write_file(text="{"k": "v"}")]', '{"k": "v"}'),
+        ("[write_file(text='['x', 'y']')]", "['x', 'y']"),
+        (
+            f"[write_file(text='{{'k': '{TOOL_CALL_END}'}}')]",
+            f"{{'k': '{TOOL_CALL_END}'}}",
+        ),
+    ]:
+        sample = f"{TOOL_CALL_START}{body_expr}{TOOL_CALL_END}Done."
+        c_ns, tc_ns = run_tool_extraction(cls(lfm2_tokenizer), sample, streaming=False)
+        assert c_ns == "Done."
+        assert len(tc_ns) == 1
+        assert json.loads(tc_ns[0].function.arguments) == {"text": expected_val}
+
+        tail_s = sample[len(TOOL_CALL_START) :]
+        chunks_s = [
+            TOOL_CALL_START,
+            *(tail_s[i : i + 4] for i in range(0, len(tail_s), 4)),
+        ]
+        rec_s = run_tool_extraction_streaming(
+            cls(lfm2_tokenizer), chunks_s, assert_one_tool_per_delta=False
+        )
+        assert len(rec_s.tool_calls) == 1
+        assert json.loads(rec_s.tool_calls[0].function.arguments) == {
+            "text": expected_val
+        }
+        assert rec_s.other_content.strip() == "Done."

@@ -39,7 +39,6 @@ logger = init_logger(__name__)
 
 TOOL_CALL_START = "<|tool_call_start|>"
 TOOL_CALL_END = "<|tool_call_end|>"
-_STRING_CLOSER_FOLLOWERS = frozenset({",", ")", "]", "}", ":"})
 
 
 class Lfm2ToolParser(ToolParser):
@@ -83,8 +82,6 @@ class Lfm2ToolParser(ToolParser):
         self._stream_scan_text: str = ""
         self._stream_scan_body_start: int = -1
         self._stream_scan_pos: int = 0
-        self._stream_scan_quote: str | None = None
-        self._stream_scan_depths: tuple[int, int] = (0, 0)
         self._stream_end_idx: int = -1
 
     def adjust_request(
@@ -120,141 +117,61 @@ class Lfm2ToolParser(ToolParser):
         return tool_call
 
     @staticmethod
-    def _advance_end_scan(
-        text: str,
-        pos: int,
-        quote: str | None,
-        depths: tuple[int, int] = (0, 0),
-        *,
-        final: bool,
-    ) -> tuple[int, str | None, tuple[int, int], int]:
-        """Advance quote-aware scan for ``<|tool_call_end|>`` from ``(pos, quote)``.
+    def _is_closed_call_list_body(body: str) -> bool:
+        """Return whether ``body`` parses (with LFM2's progressive quote/ctrl/int
+        /keyword rewrites) as a closed ``[...]`` list of function calls."""
+        stripped = body.strip()
+        if not (stripped.startswith("[") and stripped.endswith("]")):
+            return False
 
-        Tracks ``(paren_depth, container_depth)`` outside string literals (where
-        ``container_depth`` counts nested ``[...]``/``{...}`` inside a call,
-        excluding the outer ``[...]`` wrapper). When ``final=False`` (live
-        streaming), stops before any ambiguous trailing token/quote prefix at
-        the end of ``text`` so the returned checkpoint can be resumed in O(1)
-        when more text arrives.
-        """
-        n = len(text)
-        paren_depth, container_depth = depths
-        while pos < n:
-            if quote is not None:
-                q_char = quote[0]
-                next_q = text.find(q_char, pos)
-                next_bs = text.find("\\", pos)
-                if next_bs != -1 and (next_q == -1 or next_bs < next_q):
-                    if not final and next_bs + 1 >= n:
-                        pos = next_bs
-                        break
-                    pos = next_bs + 2
-                    continue
-                if next_q == -1:
-                    pos = n
+        try:
+            module = ast.parse(stripped)
+        except (SyntaxError, ValueError):
+            escaped = escape_ctrl_chars_in_strings(
+                normalize_leading_zero_ints(stripped)
+            )
+            candidates = [escaped]
+            requoted, requote_changed = escape_nested_quotes_in_strings(escaped)
+            if requote_changed:
+                candidates.append(escape_ctrl_chars_in_strings(requoted))
+            renamed, kw_renamed = rename_reserved_kwargs(candidates[-1])
+            if kw_renamed:
+                candidates.append(renamed)
+            module = None
+            for candidate in candidates:
+                try:
+                    module = ast.parse(candidate)
                     break
-                pos = next_q
-                if len(quote) == 3:
-                    if text.startswith(quote, pos):
-                        quote = None
-                        pos += 3
-                        continue
-                    if not final and pos + 3 > n and quote.startswith(text[pos:]):
-                        break
-                    pos += 1
+                except (SyntaxError, ValueError):
                     continue
-                # Single-character quote: require a syntactic closer follower
-                # (matching escape_nested_quotes_in_strings) so unescaped inner
-                # apostrophes/quotes do not toggle quote state.
-                k = pos + 1
-                while k < n and text[k].isspace():
-                    k += 1
-                if k >= n:
-                    if not final:
-                        break
-                    quote = None
-                    pos += 1
-                    continue
-                follower = text[k]
-                if follower in _STRING_CLOSER_FOLLOWERS:
-                    # If closing the string here would immediately close the
-                    # top-level call `func(...)` via `)`, the outer `[...]`
-                    # list grammar requires `,` or `]` after that `)`. This
-                    # prevents nested inner `')` (e.g. `mul_symbol='\,'))"`)
-                    # from falsely closing the outer string.
-                    if follower == ")" and paren_depth == 1 and container_depth == 0:
-                        m = k + 1
-                        while m < n and text[m].isspace():
-                            m += 1
-                        if m >= n:
-                            if not final:
-                                break
-                            quote = None
-                        elif text[m] in (",", "]"):
-                            quote = None
-                    else:
-                        quote = None
-                pos += 1
-                continue
+            if module is None:
+                return False
 
-            ch = text[pos]
-            if ch == "<":
-                if text.startswith(TOOL_CALL_END, pos):
-                    return pos, None, (paren_depth, container_depth), pos
-                if (
-                    not final
-                    and pos + len(TOOL_CALL_END) > n
-                    and TOOL_CALL_END.startswith(text[pos:])
-                ):
-                    break
-                pos += 1
-                continue
-            if ch in ("'", '"'):
-                if text.startswith(ch * 3, pos):
-                    quote = ch * 3
-                    pos += 3
-                    continue
-                if not final and pos + 3 > n and (ch * 3).startswith(text[pos:]):
-                    break
-                quote = ch
-                pos += 1
-                continue
-            if ch == "(":
-                paren_depth += 1
-                pos += 1
-                continue
-            if ch == ")":
-                if paren_depth > 0:
-                    paren_depth -= 1
-                pos += 1
-                continue
-            if ch in ("[", "{"):
-                if paren_depth > 0:
-                    container_depth += 1
-                pos += 1
-                continue
-            if ch in ("]", "}"):
-                if paren_depth > 0 and container_depth > 0:
-                    container_depth -= 1
-                pos += 1
-                continue
-
-            pos += 1
-
-        return pos, quote, (paren_depth, container_depth), -1
+        if len(module.body) != 1:
+            return False
+        parsed = getattr(module.body[0], "value", None)
+        return isinstance(parsed, ast.List) and all(
+            isinstance(e, ast.Call) for e in parsed.elts
+        )
 
     @classmethod
     def _find_tool_call_end(cls, text: str, start: int = 0) -> int:
-        """Find the first `<|tool_call_end|>` at or after `start` that lies
-        outside any Python string literal."""
+        """Find the first ``<|tool_call_end|>`` at or after ``start`` that
+        terminates a complete ``[...]`` tool-call list rather than appearing
+        inside a string argument."""
         first_marker = text.find(TOOL_CALL_END, start)
         if first_marker == -1:
             return -1
         lstripped = text[start:].lstrip()
         if lstripped and not lstripped.startswith("["):
             return first_marker
-        _, _, _, found = cls._advance_end_scan(text, start, None, (0, 0), final=True)
-        return found
+
+        cand_idx = first_marker
+        while cand_idx != -1:
+            if cls._is_closed_call_list_body(text[start:cand_idx]):
+                return cand_idx
+            cand_idx = text.find(TOOL_CALL_END, cand_idx + len(TOOL_CALL_END))
+        return -1
 
     def _find_tool_call_end_streaming(
         self,
@@ -278,22 +195,24 @@ class Lfm2ToolParser(ToolParser):
             self._stream_scan_text = ""
             self._stream_scan_body_start = body_start
             self._stream_scan_pos = body_start
-            self._stream_scan_quote = None
-            self._stream_scan_depths = (0, 0)
             self._stream_end_idx = -1
 
         if self._stream_end_idx == -1:
-            pos, quote, depths, found = self._advance_end_scan(
-                current_text,
-                self._stream_scan_pos,
-                self._stream_scan_quote,
-                self._stream_scan_depths,
-                final=False,
-            )
-            self._stream_scan_pos = pos
-            self._stream_scan_quote = quote
-            self._stream_scan_depths = depths
-            self._stream_end_idx = found
+            cand_idx = current_text.find(TOOL_CALL_END, self._stream_scan_pos)
+            while cand_idx != -1:
+                if self._is_closed_call_list_body(current_text[body_start:cand_idx]):
+                    self._stream_end_idx = cand_idx
+                    break
+                # current_text[body_start:cand_idx] is immutable across future
+                # streaming appends, so a marker inside an open argument can
+                # never become the outer call terminator later.
+                self._stream_scan_pos = cand_idx + len(TOOL_CALL_END)
+                cand_idx = current_text.find(TOOL_CALL_END, self._stream_scan_pos)
+            if self._stream_end_idx == -1:
+                self._stream_scan_pos = max(
+                    self._stream_scan_pos,
+                    len(current_text) - len(TOOL_CALL_END) + 1,
+                )
 
         self._stream_scan_text = current_text
         end_idx = self._stream_end_idx
