@@ -1106,8 +1106,8 @@ def test_expanded_preparation_uses_64_bit_id_row_offsets():
         prepare_expanded_deepgemm_input,
     )
 
-    ids = torch.empty_strided((3, 1), (1 << 30, 1), device="cuda", dtype=torch.int64)
-    ids[:, 0].copy_(torch.arange(3, device="cuda"))
+    ids = torch.empty_strided((3, 1), (1 << 30, 1), device="cuda", dtype=torch.int32)
+    ids[:, 0].copy_(torch.arange(3, device="cuda", dtype=torch.int32))
     scales = torch.ones((3, 40), device="cuda")
     counts = torch.zeros(48, device="cuda", dtype=torch.int32)
     counts[:3] = 1
