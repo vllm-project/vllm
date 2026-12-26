@@ -26,6 +26,7 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
+from vllm.config import get_current_vllm_config
 from vllm.distributed import get_dcp_group
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
@@ -41,11 +42,10 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.ops.cp_common import symm_mem
 from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
 from vllm.v1.attention.ops.shardq import ShardQSplit
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 
 logger = init_logger(__name__)
 
@@ -57,18 +57,28 @@ DcpShardQPlanner = Callable[
 ]
 
 
-def _token_bytes(spec: KVCacheSpec, mla_layer: "MLAAttention") -> tuple[int, int]:
-    """(MLA, indexer) cache bytes per token of a layer DCP ShardQ can gather,
-    or (0, 0): one-byte MLA entries in blocks of whole pages, and an indexer."""
-    index_bytes = mla_layer.shardq_index_entry_bytes
+def _token_bytes(spec: KVCacheSpec, mla_layer: Any) -> tuple[int, int]:
+    """(KV, indexer) cache bytes per token of a layer DCP ShardQ can gather,
+    or (0, 0): 16-byte aligned single-KV-head entries in blocks of whole pages,
+    and an indexer."""
+    index_bytes = (
+        mla_layer.shardq_index_entry_bytes
+        if hasattr(mla_layer, "shardq_index_entry_bytes")
+        else mla_layer.impl.shardq_index_entry_bytes
+    )
     if (
-        not isinstance(spec, MLAAttentionSpec)
-        or get_dtype_size(spec.dtype) != 1
+        not isinstance(spec, AttentionSpec)
+        or spec.num_kv_heads != 1
         or spec.block_size % PAGE_TOKENS
         or index_bytes % 16 != INDEX_SCALE_BYTES
     ):
         return 0, 0
-    return spec.state_content_size_bytes, index_bytes
+    row_bytes = spec.state_content_size_bytes
+    if row_bytes % 16 != 0 or (
+        isinstance(spec, MLAAttentionSpec) and get_dtype_size(spec.dtype) != 1
+    ):
+        return 0, 0
+    return row_bytes, index_bytes
 
 
 def workspace_pages(vllm_config: "VllmConfig") -> int:
@@ -114,23 +124,27 @@ def _workspace(nbytes: int, device: torch.device) -> _Workspace:
 _dcp_path_warmed_up = False
 
 
-def reserve_dcp_shardq(mla_layer: "MLAAttention", device: torch.device) -> None:
+def reserve_dcp_shardq(mla_layer: Any, device: torch.device) -> None:
     """In the memory profile run: allocate the workspace (symmetric memory is
     non-torch memory), and run one full step of the DCP path's query gather
     and combine. DCP ShardQ takes most prefill steps off that path, so its
     first step may come late, after the KV cache took the memory its NCCL
     collectives allocate on first use."""
     global _dcp_path_warmed_up
-    vllm_config = mla_layer._vllm_config
-    mla_bytes, index_bytes = _token_bytes(
-        mla_layer.get_kv_cache_config(vllm_config).spec, mla_layer
-    )
+    vllm_config = getattr(mla_layer, "_vllm_config", None) or get_current_vllm_config()
+    kv_cfg = mla_layer.get_kv_cache_config(vllm_config)
+    if kv_cfg is None:
+        return
+    spec = kv_cfg.spec
+    if isinstance(spec, AttentionSpec) and hasattr(mla_layer, "attn_backend"):
+        spec = mla_layer.attn_backend.customize_spec(spec)
+    mla_bytes, index_bytes = _token_bytes(spec, mla_layer)
     if not mla_bytes:
         return
     _workspace(
         workspace_pages(vllm_config) * PAGE_TOKENS * (mla_bytes + index_bytes), device
     )
-    dcp = mla_layer.dcp_manager
+    dcp = getattr(mla_layer, "dcp_manager", None) or mla_layer.impl.dcp_manager
     assert dcp is not None
     if _dcp_path_warmed_up:
         return
@@ -232,6 +246,13 @@ class DcpShardQContext:
                 DCP_CONTEXT_PUSH_KERNEL,
             )
 
+            if mla_cache.ndim == 4:
+                assert mla_cache.shape[1] == 1, (
+                    f"Expected 1 KV head, got {mla_cache.shape}"
+                )
+                mla_cache = mla_cache[:, 0]
+            if mla_cache.element_size() != 1:
+                mla_cache = mla_cache.view(torch.uint8)
             first = self.num_decodes
             DCP_CONTEXT_PUSH_KERNEL(
                 mla_cache=mla_cache,
@@ -384,7 +405,7 @@ def build_dcp_shardq_context(
 
 
 def make_dcp_shardq_planner(
-    spec: KVCacheSpec, mla_layer: "MLAAttention", device: torch.device
+    spec: KVCacheSpec, mla_layer: Any, device: torch.device
 ) -> DcpShardQPlanner | None:
     """The step planner of a sparse MLA metadata builder under DCP, or None
     when DCP ShardQ cannot gather the layer's caches."""
@@ -399,7 +420,7 @@ def make_dcp_shardq_planner(
     # gather imports cutlass, so import it only on the SM100 path.
     from vllm.v1.attention.ops.dcp_shardq.gather import DCP_CONTEXT_PUSH_KERNEL
 
-    vllm_config = mla_layer._vllm_config
+    vllm_config = getattr(mla_layer, "_vllm_config", None) or get_current_vllm_config()
     world = get_dcp_group().world_size
     DCP_CONTEXT_PUSH_KERNEL.register_warmup(
         world=world, mla_token_bytes=mla_bytes, index_token_bytes=index_bytes
