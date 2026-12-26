@@ -3042,16 +3042,16 @@ class TestTieringOffloadingManager:
         self._start_request(other)
         self._write_primary(residents, reader)
         self.secondary_tier1.chunks[key] = True
-        # The request has lost a claim before, so the next one ends its promotions.
-        self.manager._lost_claim_requests.add(_CTX.req_id)
 
-        # A concurrent load takes all five slots before the promotion claims one.
-        self._commit_promotion([key])
+        # Twice, a concurrent load takes all five slots before the promotion
+        # claims one. After the second loss the request promotes no more.
         positions = positions_for(residents)
-        assert self.manager.commit_hits(residents, positions, reader) is not None
-        self.manager.prepare_load(residents, positions, reader)
-        self._simulate_on_schedule_end()
-        self.manager.complete_load(residents, reader)
+        for _ in range(2):
+            self._commit_promotion([key])
+            assert self.manager.commit_hits(residents, positions, reader) is not None
+            self.manager.prepare_load(residents, positions, reader)
+            self._simulate_on_schedule_end()
+            self.manager.complete_load(residents, reader)
         assert self.manager.lookup(key, _CTX) is LookupResult.MISS
 
         self._commit_promotion([key], other)
