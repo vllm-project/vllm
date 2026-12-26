@@ -74,6 +74,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqMeta,
     compute_nixl_compatibility_hash,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
+    get_cuda_gpu_uuids,
+)
 from vllm.distributed.kv_transfer.kv_transfer_state import (
     ensure_kv_transfer_shutdown,
     has_kv_transfer_group,
@@ -3212,6 +3215,101 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     agent = msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
     assert agent.agent_metadata == b"re-registered"
     connector.shutdown()
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.get_cuda_gpu_uuids",
+    return_value=(["gpu-1"], ["gpu-0", "gpu-1"]),
+)
+def test_handshake_metadata_carries_gpu_uuids(mock_gpu_uuids, dist_init):
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=4, head_size=16, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer0"], spec)],
+    )
+    raw = torch.zeros(spec.page_size_bytes * 2, dtype=torch.int8)
+    (cache,) = dense_kv_cache_views(
+        raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
+    )
+    with set_current_vllm_config(vllm_config):
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
+        connector.register_kv_caches({"layer0": cache})
+    worker = connector.connector_worker
+    assert worker is not None
+    mock_gpu_uuids.assert_called_once_with(worker.device_id)
+    payload = worker.xfer_handshake_metadata
+    assert payload is not None
+    agent = msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
+    assert agent.gpu_uuids == ["gpu-1"]
+    assert agent.visible_gpu_uuids == ["gpu-0", "gpu-1"]
+    connector.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("uuids", "device_id", "expected"),
+    [
+        (["a"], 0, (["a"], ["a"])),
+        (["a", "b"], 1, (["b"], ["a", "b"])),
+        (["a", "b"], 2, ([], ["a", "b"])),
+        (["a", None], 0, ([], [])),
+        ([], 0, ([], [])),
+    ],
+)
+def test_get_cuda_gpu_uuids(uuids, device_id, expected):
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.accelerator.device_count", return_value=len(uuids)),
+        patch(
+            "torch.cuda.get_device_properties",
+            side_effect=lambda index: SimpleNamespace(
+                **({} if uuids[index] is None else {"uuid": uuids[index]})
+            ),
+        ),
+    ):
+        assert get_cuda_gpu_uuids(device_id) == expected
+
+
+@pytest.mark.cpu_test
+def test_get_cuda_gpu_uuids_without_cuda():
+    with patch("torch.cuda.is_available", return_value=False):
+        assert get_cuda_gpu_uuids(0) == ([], [])
+
+
+@pytest.mark.cpu_test
+def test_agent_metadata_gpu_uuids_default_to_empty():
+    metadata = NixlAgentMetadata(
+        engine_id="engine",
+        agent_metadata=b"agent",
+        kv_caches_base_addr=[0],
+        device_id=0,
+        num_blocks=1,
+        block_lens=[1],
+        block_strides=[1],
+        kv_cache_layout="HND",
+        block_size=16,
+        attn_backend_name="FLASH_ATTN",
+        physical_blocks_per_group=[1],
+    )
+    fields = msgspec.msgpack.decode(msgspec.msgpack.encode(metadata))
+    del fields["gpu_uuids"], fields["visible_gpu_uuids"]
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(fields), type=NixlAgentMetadata
+    )
+    assert decoded.gpu_uuids == []
+    assert decoded.visible_gpu_uuids == []
 
 
 @pytest.mark.cpu_test
