@@ -66,7 +66,7 @@ fn wait_for_ready(child: &mut ChildGuard, addr: SocketAddr) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("timed out waiting for vllm-rs render server at {addr}");
+    panic!("timed out waiting for vllm-rs at {addr}");
 }
 
 /// Read the soft `Max open files` limit of a running process.
@@ -82,6 +82,12 @@ fn soft_nofile_limit(pid: u32) -> u64 {
         .next()
         .and_then(|soft| soft.parse().ok())
         .unwrap_or_else(|| panic!("unexpected `Max open files` row: {line:?}"))
+}
+
+fn open_fd_count(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("failed to read /proc/<pid>/fd")
+        .count()
 }
 
 /// Regression test for #68023: when `vllm-rs` starts with the typical Linux
@@ -133,4 +139,110 @@ fn render_raises_soft_nofile_above_1024_default() {
     wait_for_ready(&mut child, addr);
 
     assert_eq!(soft_nofile_limit(child.0.id()), hard_limit.min(65535));
+}
+
+#[test]
+fn grpc_accept_backs_off_at_nofile_limit() {
+    const NOFILE_LIMIT: u64 = 64;
+
+    let model_dir = tempfile::tempdir().expect("failed to create temp model dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"vocab_size": 128, "eos_token_id": [7, 9]}"#,
+    )
+    .expect("failed to write config.json");
+
+    let http_probe = TcpListener::bind("127.0.0.1:0").expect("failed to bind HTTP port");
+    let http_addr = http_probe.local_addr().expect("failed to inspect HTTP port");
+    let grpc_probe = TcpListener::bind("127.0.0.1:0").expect("failed to bind gRPC port");
+    let grpc_addr = grpc_probe.local_addr().expect("failed to inspect gRPC port");
+    drop(http_probe);
+    drop(grpc_probe);
+
+    // Remote generation starts the real gRPC listener without launching an engine.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vllm-rs"));
+    cmd.args([
+        "serve",
+        model_dir.path().to_str().expect("temp path is valid utf-8"),
+        "--skip-tokenizer-init",
+        "--remote-generation-url",
+        "http://127.0.0.1:0",
+        "--max-model-len",
+        "128",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &http_addr.port().to_string(),
+        "--grpc-port",
+        &grpc_addr.port().to_string(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    // SAFETY: `rlimit::Resource::NOFILE.set` only invokes `setrlimit(2)` with no
+    // heap allocations, so it is async-signal-safe in `pre_exec`.
+    unsafe {
+        cmd.pre_exec(|| rlimit::Resource::NOFILE.set(NOFILE_LIMIT, NOFILE_LIMIT));
+    }
+
+    let mut child = ChildGuard(cmd.spawn().expect("failed to spawn vllm-rs serve"));
+    wait_for_ready(&mut child, http_addr);
+    assert_eq!(soft_nofile_limit(child.0.id()), NOFILE_LIMIT);
+    let baseline_fd_count = open_fd_count(child.0.id());
+    assert!(baseline_fd_count < NOFILE_LIMIT as usize);
+
+    let mut connections = Vec::new();
+    for _ in 0..256 {
+        if let Ok(connection) = TcpStream::connect_timeout(&grpc_addr, Duration::from_millis(100)) {
+            connections.push(connection);
+        }
+        if open_fd_count(child.0.id()) == NOFILE_LIMIT as usize {
+            break;
+        }
+    }
+    assert_eq!(
+        open_fd_count(child.0.id()),
+        NOFILE_LIMIT as usize,
+        "gRPC connections did not exhaust the server's file descriptors"
+    );
+
+    // Leave a connection queued so accept must run with the descriptor table full.
+    let mut queued = TcpStream::connect_timeout(&grpc_addr, Duration::from_secs(1))
+        .expect("queue a gRPC connection at the limit");
+    std::thread::sleep(Duration::from_millis(200));
+    drop(connections);
+
+    // The remote worker's health probe can also open a socket. Check the gRPC
+    // server's HTTP/2 SETTINGS frame instead of inferring recovery from fd counts.
+    queued.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut header = [0; 9];
+    queued.read_exact(&mut header).expect("gRPC listener did not resume accepting");
+    assert_eq!(header[3], 0x4, "expected HTTP/2 SETTINGS");
+    drop(queued);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while open_fd_count(child.0.id()) > baseline_fd_count && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        open_fd_count(child.0.id()) <= baseline_fd_count,
+        "gRPC connections were not released after descriptor pressure ended"
+    );
+
+    child.0.kill().expect("kill vllm-rs serve");
+    child.0.wait().expect("wait for vllm-rs serve");
+    let mut logs = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .expect("capture vllm-rs stderr")
+        .read_to_string(&mut logs)
+        .expect("read vllm-rs stderr");
+    let accept_errors = logs.matches("accept error: Too many open files").count();
+    assert!(
+        (1..=4).contains(&accept_errors),
+        "expected backoff-limited gRPC accept errors, got {accept_errors}\n{logs}"
+    );
 }
