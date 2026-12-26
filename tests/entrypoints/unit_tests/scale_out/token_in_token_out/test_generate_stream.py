@@ -375,6 +375,30 @@ async def test_serve_tokens_rejects_invalid_shm_handle_before_engine_handoff():
 
 
 @pytest.mark.asyncio
+async def test_serve_tokens_rejection_notifies_kv_connector():
+    """A decode request rejected before the engine notifies the KV connector."""
+    engine = _mock_engine()
+    serving = _build_serving_tokens(engine)
+    serving.has_kv_connector = True
+    kv_transfer_params = {"do_remote_prefill": True}
+    request = GenerateRequest(
+        token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(
+            max_tokens=10, n=engine.vllm_config.scheduler_config.max_num_seqs + 1
+        ),
+        model=MODEL_NAME,
+        kv_transfer_params=kv_transfer_params,
+    )
+
+    response = await serving.serve_tokens(request)
+
+    assert isinstance(response, ErrorResponse)
+    engine.notify_kv_transfer_request_rejected.assert_awaited_once_with(
+        request.request_id, kv_transfer_params, data_parallel_rank=None
+    )
+
+
+@pytest.mark.asyncio
 async def test_null_kwargs_refs_fall_back_to_inline_data(tmp_path):
     """`null` references don't need the feature enabled or a read slot."""
     SmolVLMConfig(architectures=["SmolVLMForConditionalGeneration"]).save_pretrained(
