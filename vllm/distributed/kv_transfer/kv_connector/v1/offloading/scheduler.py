@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 import time
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import (
     Callable,
@@ -603,6 +604,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     break
         return None if defer_lookup else boundary
 
+    def _load_boundary_unit(self) -> int:
+        """Return the token spacing of the boundaries every group can load."""
+        return math.lcm(
+            self._mamba_align_size or 1,
+            *(group.tokens_per_chunk for group in self.config.kv_group_configs),
+        )
+
     def _initial_max_hit_size_tokens(
         self, req_status: RequestOffloadState, max_num_new_tokens: int | None
     ) -> int:
@@ -622,6 +630,31 @@ class OffloadingConnectorScheduler(OffloadingParent):
             max_hit_size_tokens = min(
                 max_hit_size_tokens,
                 num_computed_tokens + req_status.max_load_tokens,
+            )
+        max_load_keys = req_status.offloading_context.max_load_keys
+        if (
+            max_load_keys is not None
+            and sum(self._num_keys_to_commit(req_status, max_hit_size_tokens))
+            > max_load_keys
+        ):
+            unit = self._load_boundary_unit()
+            boundaries = range(unit, max_hit_size_tokens + 1, unit)
+
+            def num_full_attention_keys(num_tokens: int) -> int:
+                num_keys = self._num_keys_to_commit(req_status, num_tokens)
+                return sum(num_keys[i] for i in self._full_attention_groups)
+
+            # A sparse group can read fewer keys at a longer boundary, so only
+            # the full attention count is sorted. Search down from its limit.
+            fits = bisect_right(boundaries, max_load_keys, key=num_full_attention_keys)
+            max_hit_size_tokens = next(
+                (
+                    num_tokens
+                    for num_tokens in reversed(boundaries[:fits])
+                    if sum(self._num_keys_to_commit(req_status, num_tokens))
+                    <= max_load_keys
+                ),
+                0,
             )
         if self._sliding_window_groups and self._mamba_align_size is not None:
             # Constrain hit-window to the mamba block size.
@@ -1803,10 +1836,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return None
         probe.readable_keys |= primary_only.readable_keys
         local_tokens = req_status.num_locally_computed_tokens
-        unit = math.lcm(
-            self._mamba_align_size or 1,
-            *(group.tokens_per_chunk for group in self.config.kv_group_configs),
-        )
+        unit = self._load_boundary_unit()
         # Boundary indices: `lo` commits; `hi` is refused or past the hit.
         lo = floor_idx = (local_tokens + floor) // unit
         hi = cdiv(local_tokens + refused_hit_tokens, unit)
@@ -1920,6 +1950,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
                 start_chunk_idx = max(start_chunk_idx, num_chunks - window)
             yield group_config, group_state, start_chunk_idx
+
+    def _num_keys_to_commit(
+        self, req_status: RequestOffloadState, num_cached_tokens: int
+    ) -> list[int]:
+        """Return how many keys of each group a load to num_cached_tokens reads."""
+        return [
+            max(cdiv(num_cached_tokens, config.tokens_per_chunk) - start_chunk_idx, 0)
+            for config, _, start_chunk_idx in self._load_ranges(
+                req_status, num_cached_tokens
+            )
+        ]
 
     def _keys_to_commit(
         self, req_status: RequestOffloadState, num_cached_tokens: int
