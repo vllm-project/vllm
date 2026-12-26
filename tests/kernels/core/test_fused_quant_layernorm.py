@@ -424,3 +424,17 @@ def test_rms_norm(
                 True,  # is_scale_transposed
             ),
         )
+
+
+@pytest.mark.parametrize("group_size", GROUP_SIZES)
+@pytest.mark.parametrize("num_tokens,max_groups", [(1, 512), (257, 256)])
+def test_rms_norm_per_block_quant_rejects_too_many_groups(
+    group_size: list[int], num_tokens: int, max_groups: int
+) -> None:
+    """More groups than threads per block must raise, not return wrong scales."""
+    hidden_size = (max_groups + 1) * group_size[1]
+    x = torch.ones(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+    weight = torch.ones(hidden_size, dtype=torch.bfloat16, device="cuda")
+
+    with pytest.raises(RuntimeError, match=f"at most {max_groups} groups"):
+        ops.rms_norm_per_block_quant(x, weight, EPS, torch.int8, group_size)
