@@ -75,6 +75,12 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe(
             self._o_proj_block_size
         )
+        if type(self) is DeepseekV4FlashMLAAttention and self.indexer is not None:
+            from .prefill_windows import WindowedPrefill
+
+            self.indexer.prefill_windows = WindowedPrefill.create(
+                self.indexer, self.fused_wqa_wkv
+            )
         register_dsv41_o_proj_warmup(self)
 
     def _o_proj(self, attn_out: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:

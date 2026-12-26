@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from vllm.models.deepseek_v41.nvidia.ops.candidate_indexer import (
         CandidateIndexer,
     )
+    from vllm.models.deepseek_v41.nvidia.prefill_windows import WindowedPrefill
     from vllm.v1.attention.backends.mla.sparse_swa import (
         DeepseekSparseSWAMetadata,
     )
@@ -1051,6 +1052,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if self.shard_fused_wqa_wkv and num_tokens >= _SHARD_FUSED_WQA_WKV_MIN_TOKENS:
             qr_kv, _ = self.fused_wqa_wkv(sp_shard(hidden_states))
             return sp_all_gather(qr_kv)[:num_tokens]
+        if self.indexer is not None:
+            windows = self.indexer.prefill_windows
+            if (
+                windows is not None
+                and hidden_states.dtype == torch.bfloat16
+                and windows.active() is not None
+            ):
+                return windows.fused(hidden_states, skip_bias_add=True)
         qr_kv, _ = self.fused_wqa_wkv(hidden_states)
         return qr_kv
 
@@ -1127,12 +1136,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if self.indexer is not None and index_q is not None:
             assert index_weights is not None
             q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
-            self.indexer.indexer_op(
-                hidden_states,
-                q_quant,
-                None,
-                index_weights,
-            )
+            windows = self.indexer.prefill_windows
+            op = self.indexer.indexer_op
+            if windows is None or not windows.run(
+                op, hidden_states, q_quant, index_weights
+            ):
+                op(hidden_states, q_quant, None, index_weights)
 
         # MLA attention writes into the pre-allocated `out` buffer
         # ([num_tokens, padded_heads, head_dim]).
@@ -1502,6 +1511,7 @@ class DeepseekV4Indexer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.wq_b",
         )
+        self.prefill_windows: WindowedPrefill | None = None
         self.weights_proj = ReplicatedLinear(
             hidden_size,
             self.n_head,
@@ -1737,6 +1747,14 @@ class DeepseekV4Indexer(nn.Module):
         """Project normalized Q with the main attention's shared quantization."""
         assert qr_scale is None, "ROCm-only path"
         # ReplicatedLinear returns (output, bias); bias is None.
+        windows = self.prefill_windows
+        if (
+            windows is not None
+            and isinstance(qr, torch.Tensor)
+            and qr.dtype == torch.bfloat16
+            and windows.active() is not None
+        ):
+            return windows.q(qr, skip_bias_add=True)
         q, _ = self.wq_b(qr)
         return q
 
