@@ -44,6 +44,7 @@ class _PendingPublication:
     replay_boundaries: Sequence[int]
     deferred_free_host_blocks: list[KVCacheBlock] | None = None
     num_cached_blocks: int = 0
+    publish: bool = True
 
 
 @dataclass(slots=True)
@@ -988,6 +989,42 @@ class HiSparseCoordinator:
             or self._retained_cow_copies
         )
 
+    def get_fenced_blocks(self) -> list[KVCacheBlock]:
+        """Return GPU and host block leases held solely by in-flight HiSparse work."""
+        fenced: list[KVCacheBlock] = []
+        seen_states: set[int] = set()
+        for pending in self.pending_transfers.values():
+            fenced.append(pending.host_block)
+            if not pending.enqueue_applied:
+                fenced.extend(pending.device_blocks)
+            state = pending.request_state
+            state_id = id(state)
+            if state_id not in seen_states:
+                seen_states.add(state_id)
+                publication = state.pending_publication
+                if (
+                    publication is not None
+                    and publication.deferred_free_host_blocks is not None
+                ):
+                    fenced.extend(publication.deferred_free_host_blocks)
+        for source_block, cow_block in self._retained_cow_copies.values():
+            fenced.append(source_block)
+            fenced.append(cow_block)
+        return fenced
+
+    def reset_prefix_cache(self) -> None:
+        """Drop pre-reset GPU copies and suppress stale deferred publications."""
+        self.gpu_copies.clear()
+        self._gpu_copy_by_block.clear()
+        seen_states: set[int] = set()
+        for pending in self.pending_transfers.values():
+            state = pending.request_state
+            state_id = id(state)
+            if state_id not in seen_states:
+                seen_states.add(state_id)
+                if state.pending_publication is not None:
+                    state.pending_publication.publish = False
+
     def update_transfers(
         self,
         enqueued_counts: Mapping[int, int],
@@ -1075,16 +1112,17 @@ class HiSparseCoordinator:
             state.num_host_synced_prefix_pages += 1
         # The host group uses full-attention retention. Only sealed pages with
         # completed copies can outlive the request, including on cancellation.
-        self.host_manager.block_pool.cache_full_blocks(
-            request=publication.request,
-            blocks=blocks,
-            num_cached_blocks=publication.num_cached_blocks,
-            num_full_blocks=min(
-                state.num_host_synced_prefix_pages, publication.num_pages
-            ),
-            block_size=self.host_manager.block_size,
-            kv_cache_group_id=self.host_manager.kv_cache_group_id,
-        )
+        if publication.publish:
+            self.host_manager.block_pool.cache_full_blocks(
+                request=publication.request,
+                blocks=blocks,
+                num_cached_blocks=publication.num_cached_blocks,
+                num_full_blocks=min(
+                    state.num_host_synced_prefix_pages, publication.num_pages
+                ),
+                block_size=self.host_manager.block_size,
+                kv_cache_group_id=self.host_manager.kv_cache_group_id,
+            )
         self.host_manager.block_pool.free_blocks(reversed(blocks))
         state.pending_publication = None
 

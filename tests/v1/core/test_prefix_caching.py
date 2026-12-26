@@ -2287,6 +2287,302 @@ def test_hisparse_reset_prefix_cache_drops_copies():
     assert not coordinator.gpu_copies
 
 
+def test_hisparse_reset_prefix_cache_with_inflight_transfers():
+    """Reset succeeds when only in-flight HiSparse write-backs hold block leases.
+
+    Fenced blocks stay pinned until workers report transfer completion,
+    preventing DMA overwrites while allowing immediate cache invalidation and
+    rescheduling without leaks.
+    """
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    coordinator = get_hisparse_coordinator(manager)
+    assert coordinator.host_manager is not None
+    gpu_pool = manager.block_pool
+    host_pool = coordinator.host_manager.block_pool
+    init_gpu_free = gpu_pool.get_num_free_blocks()
+    init_host_free = host_pool.get_num_free_blocks()
+
+    tokens = list(range(3 * HISPARSE_BLOCK_SIZE))
+    request = make_request("r0", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, request, num_new_tokens=len(tokens)) is not None
+    coordinator.advance_scheduled([(request.request_id, len(tokens))])
+    command = coordinator.build_transfer_command()
+    assert command is not None and len(command.page_transfers) == 3
+
+    # While request is still live, reset without preemption must fail atomically.
+    assert not manager.reset_prefix_cache()
+
+    # Preempt / free the request while its 3 D2H transfers are still in flight.
+    manager.free(request)
+    assert len(coordinator.pending_transfers) == 3
+    fenced_gpu_free = gpu_pool.get_num_free_blocks()
+    fenced_host_free = host_pool.get_num_free_blocks()
+    assert fenced_gpu_free < init_gpu_free
+    assert fenced_host_free < init_host_free
+
+    assert manager.reset_prefix_cache()
+    # Fenced blocks remain out of the free queues until DMA completes.
+    assert gpu_pool.get_num_free_blocks() == fenced_gpu_free
+    assert host_pool.get_num_free_blocks() == fenced_host_free
+
+    # Prefix cache hashes were cleared.
+    probe = make_request("probe", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert manager.get_computed_blocks(probe)[1] == 0
+
+    # Complete the pre-reset transfers: all leases must release cleanly without
+    # publishing stale pre-reset hashes.
+    counts = {t.transfer_id: 1 for t in command.page_transfers}
+    coordinator.update_transfers(counts, counts)
+    assert not coordinator.pending_transfers
+    assert gpu_pool.get_num_free_blocks() == init_gpu_free
+    assert host_pool.get_num_free_blocks() == init_host_free
+    assert manager.get_computed_blocks(probe)[1] == 0
+
+
+def test_hisparse_reset_prefix_cache_suppresses_stale_finished_publication():
+    """Deferred publication from a finished request must not repopulate hashes
+    after reset.
+    """
+    from vllm.v1.request import RequestStatus
+
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    coordinator = get_hisparse_coordinator(manager)
+    assert coordinator.host_manager is not None
+    gpu_pool = manager.block_pool
+    host_pool = coordinator.host_manager.block_pool
+    init_gpu_free = gpu_pool.get_num_free_blocks()
+    init_host_free = host_pool.get_num_free_blocks()
+
+    tokens = list(range(3 * HISPARSE_BLOCK_SIZE))
+    request = make_request("finished", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, request, num_new_tokens=len(tokens)) is not None
+    coordinator.advance_scheduled([(request.request_id, len(tokens))])
+    command = coordinator.build_transfer_command()
+    assert command is not None and len(command.page_transfers) == 3
+
+    # Finish request while its transfers are still pending so coordinator.free()
+    # retains deferred_free_host_blocks for deferred publication.
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    manager.free(request)
+    assert len(coordinator.pending_transfers) == 3
+    pending_state = next(iter(coordinator.pending_transfers.values())).request_state
+    assert pending_state.pending_publication is not None
+    assert pending_state.pending_publication.deferred_free_host_blocks is not None
+
+    assert manager.reset_prefix_cache()
+    assert pending_state.pending_publication.publish is False
+
+    # Completing the transfers frees both transfer and deferred publication leases
+    # without publishing stale hashes back into the host prefix cache.
+    counts = {t.transfer_id: 1 for t in command.page_transfers}
+    coordinator.update_transfers(counts, counts)
+    assert not coordinator.pending_transfers
+    assert gpu_pool.get_num_free_blocks() == init_gpu_free
+    assert host_pool.get_num_free_blocks() == init_host_free
+    probe = make_request("probe", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert manager.get_computed_blocks(probe)[1] == 0
+
+
+def test_hisparse_reset_prefix_cache_with_retained_cow_copies():
+    """Reset succeeds when only retained host CoW copies hold host-pool leases."""
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    coordinator = get_hisparse_coordinator(manager)
+    assert coordinator.host_manager is not None
+    host_pool = coordinator.host_manager.block_pool
+    init_host_free = host_pool.get_num_free_blocks()
+
+    src, dst = host_pool.get_new_blocks(2)
+    coordinator._retained_cow_copies[dst.block_id] = (src, dst)
+    fenced_host_free = host_pool.get_num_free_blocks()
+    assert fenced_host_free == init_host_free - 2
+
+    assert manager.reset_prefix_cache()
+    assert host_pool.get_num_free_blocks() == fenced_host_free
+
+    coordinator.free_completed_host_cow_copies([dst.block_id])
+    assert not coordinator._retained_cow_copies
+    assert host_pool.get_num_free_blocks() == init_host_free
+
+
+def test_hisparse_scheduler_reset_prefix_cache_with_inflight_transfers(tmp_path):
+    """Regression test for #77975: reset_prefix_cache(reset_running_requests=True)
+    must not crash when HiSparse D2H write-backs are in flight (async_scheduling=False).
+    """
+    import json
+
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        KVTransferConfig,
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+    )
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        HiSparseDeviceManager,
+        HiSparseHostManager,
+        HiSparseHotManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        HiSparseHotPageSpec,
+        HiSparsePageSpec,
+        KVCacheConfig,
+        KVCacheGroup,
+        ManagerConfig,
+    )
+    from vllm.v1.request import Request
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "num_hidden_layers": 2,
+                "hidden_size": 128,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "intermediate_size": 256,
+                "max_position_embeddings": 512,
+                "vocab_size": 128,
+                "bos_token_id": 1,
+                "eos_token_id": 2,
+                "tie_word_embeddings": False,
+                "torch_dtype": "float16",
+            }
+        )
+    )
+    init_none_hash(sha256)
+
+    model_cfg = ModelConfig(
+        model=str(tmp_path),
+        tokenizer=str(tmp_path),
+        tokenizer_mode="auto",
+        trust_remote_code=False,
+        dtype="float16",
+        seed=0,
+        max_model_len=256,
+        runner="generate",
+        skip_tokenizer_init=True,
+    )
+    cache_cfg = CacheConfig(
+        block_size=16, enable_prefix_caching=True, gpu_memory_utilization=0.5
+    )
+    cache_cfg.num_gpu_blocks = 16
+    sched_cfg = SchedulerConfig(
+        max_num_batched_tokens=256,
+        max_num_seqs=4,
+        max_model_len=256,
+        async_scheduling=False,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=False,
+    )
+    vllm_cfg = VllmConfig(
+        model_config=model_cfg,
+        cache_config=cache_cfg,
+        scheduler_config=sched_cfg,
+        device_config=DeviceConfig(device="cpu"),
+    )
+    vllm_cfg.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector", kv_role="kv_both"
+    )
+
+    host_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=32, dtype=torch.float16
+    )
+    dev_spec = HiSparsePageSpec(block_size=16, page_size=16 * 2 * 32 * 2)
+    hot_spec = HiSparseHotPageSpec(block_size=16, page_size=16 * 2 * 32 * 2)
+    kv_cfg = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        hisparse_host_num_blocks=16,
+        kv_cache_groups=[
+            KVCacheGroup(
+                kv_cache_specs={"l0.h": host_spec},
+                manager_config=ManagerConfig(
+                    HiSparseHostManager, HiSparseHostManager.Params()
+                ),
+                block_size=16,
+                host_resident=True,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"l0.d": dev_spec},
+                manager_config=ManagerConfig(
+                    HiSparseDeviceManager, HiSparseDeviceManager.Params()
+                ),
+                block_size=16,
+                host_resident=False,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"l0.hot": hot_spec},
+                manager_config=ManagerConfig(
+                    HiSparseHotManager,
+                    HiSparseHotManager.Params(blocks_per_request=2),
+                ),
+                block_size=16,
+                host_resident=False,
+            ),
+        ],
+    )
+    sched = Scheduler(
+        vllm_config=vllm_cfg,
+        kv_cache_config=kv_cfg,
+        structured_output_manager=StructuredOutputManager(vllm_cfg),
+        block_size=16,
+    )
+    coord = get_hisparse_coordinator(sched.kv_cache_manager)
+    assert coord.host_manager is not None
+    gpu_pool = sched.kv_cache_manager.block_pool
+    host_pool = coord.host_manager.block_pool
+    init_gpu_free = gpu_pool.get_num_free_blocks()
+    init_host_free = host_pool.get_num_free_blocks()
+
+    req = Request(
+        request_id="r0",
+        prompt_token_ids=list(range(48)),
+        sampling_params=SamplingParams(max_tokens=2),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+    sched.add_request(req)
+    sched.schedule()
+    assert len(coord.pending_transfers) == 3
+    pre_reset_ids = list(coord.pending_transfers)
+
+    # Without preemption, reset returns False cleanly without disturbing r0.
+    assert sched.reset_prefix_cache(reset_running_requests=False) is False
+    assert len(sched.running) == 1
+
+    # With preemption, reset succeeds while keeping in-flight transfer blocks fenced.
+    assert sched.reset_prefix_cache(reset_running_requests=True) is True
+    assert len(sched.running) == 0
+    assert len(sched.waiting) == 1
+    assert len(coord.pending_transfers) == 3
+    assert gpu_pool.get_num_free_blocks() < init_gpu_free
+    assert host_pool.get_num_free_blocks() < init_host_free
+
+    # Rescheduling r0 while pre-reset transfers are still in flight works cleanly.
+    sched.schedule()
+    assert len(sched.running) == 1
+
+    # Completing pre-reset transfers releases their leases without disturbing new r0.
+    counts = {tid: 1 for tid in pre_reset_ids}
+    coord.update_transfers(counts, counts)
+    assert all(tid not in coord.pending_transfers for tid in pre_reset_ids)
+
+    # Preempt and drain remaining post-reset transfers; all blocks return free.
+    assert sched.reset_prefix_cache(reset_running_requests=True) is True
+    rem_counts = {tid: 1 for tid in list(coord.pending_transfers)}
+    coord.update_transfers(rem_counts, rem_counts)
+    assert not coord.pending_transfers
+    assert gpu_pool.get_num_free_blocks() == init_gpu_free
+    assert host_pool.get_num_free_blocks() == init_host_free
+
+
 def test_hisparse_evicted_copy_is_not_revived():
     """A host prefix hit must not revive a GPU copy the pool has handed out."""
     manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)

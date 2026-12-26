@@ -766,6 +766,10 @@ class SingleTypeKVCacheManager(ABC):
         """Cache blocks that are only retained once the request is freed."""
         return None
 
+    def get_fenced_blocks(self) -> Iterable[KVCacheBlock]:
+        """Return blocks fenced by manager-owned background work."""
+        return ()
+
     def reset_prefix_cache(self) -> None:
         """Reset any per-manager prefix-cache metadata."""
         return None
@@ -3307,6 +3311,16 @@ class HiSparseHostManager(FullAttentionManager):
         assert self.coordinator is not None
         self.coordinator.free(request_id)
         return super().pop_blocks_for_free(request_id)
+
+    def get_fenced_blocks(self) -> Iterable[KVCacheBlock]:
+        if self.coordinator is None:
+            return ()
+        return self.coordinator.get_fenced_blocks()
+
+    def reset_prefix_cache(self) -> None:
+        super().reset_prefix_cache()
+        if self.coordinator is not None:
+            self.coordinator.reset_prefix_cache()
 
 
 class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
