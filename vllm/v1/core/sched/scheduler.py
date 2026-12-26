@@ -2410,7 +2410,7 @@ class Scheduler(SchedulerInterface):
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
         if self.adaptive_prefill is not None:
-            step_id = getattr(scheduler_output, "adaptive_prefill_step_id", None)
+            step_id = scheduler_output.adaptive_prefill_step_id
             if step_id is not None:
                 self.adaptive_prefill.complete(
                     step_id,

@@ -329,6 +329,10 @@ class SchedulerOutput:
     # drafter can skip proposing them.
     skip_drafts: bool = False
 
+    # Opt-in adaptive-prefill step correlation id (see AdaptivePrefillController
+    # commit()/complete()). Scheduler-local; unset unless --adaptive-prefill.
+    adaptive_prefill_step_id: int | None = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(
