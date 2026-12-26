@@ -1988,34 +1988,6 @@ def test_allreduce_codec_follows_quickreduce(
     assert allreduce_codec(tp, rows) == codec
 
 
-@pytest.mark.parametrize(("tp", "codec"), tp_cases(["int4"], ["bf16"]))
-def test_layer_builds_take_their_tp_codec(monkeypatch, tp, codec):
-    """`Launcher.keys` builds a layer's launches with its own TP's exchange
-    codec: with QuickReduce at INT4 and no byte floor, TP2 quantizes and TP1
-    stays exact."""
-    from types import SimpleNamespace
-
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime.layers import (
-        Launcher,
-    )
-
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "INT4")
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", "0")
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", "0")
-    launcher = SimpleNamespace(tp=tp, rip=RIP[tp], traced=False)
-    layer = SimpleNamespace(
-        layer_type="full_attention",
-        attn_hyper_connection=SimpleNamespace(
-            config=SimpleNamespace(rms_norm_eps=1e-6)
-        ),
-    )
-    builds = Launcher.keys(launcher, layer, 16, True)
-    assert [(b.kind, b.tp, b.allreduce) for b in builds] == [
-        ("qsa_front", tp, codec),
-        ("qsa_back", tp, codec),
-    ]
-
-
 def test_unsupported_rejects_batch_invariant(monkeypatch):
     """`unsupported()` refuses `VLLM_BATCH_INVARIANT=1`."""
     from types import SimpleNamespace

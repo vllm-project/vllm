@@ -13,6 +13,8 @@ GPUs and at TP1 on one (at TP1 vLLM's QSA indexer and attention run between
 - Weight-reload refusal (`model.load_weights([])` raises `RuntimeError`).
 - Padded `FULL_DECODE_ONLY` CUDA-graph capture & replay (`5 -> 8`, `45 -> 48`)
   with `NULL_BLOCK_ID` / `-1` state-slot padding.
+- TP1 only: with QuickReduce at INT4 and no byte floor, the launch state and
+  every layer build keep exact bf16 TP exchange lines.
 """
 
 import os
@@ -753,6 +755,12 @@ def _worker(rank: int, port: int, tp: int) -> None:
     os.environ["VLLM_ROCM_USE_AITER_MOE"] = "1"
     os.environ["VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS"] = "1"
     os.environ["AITER_BYPASS_TUNE_CONFIG"] = "1"
+    if tp == 1:
+        # TP2's exchange would take INT4 lines at every width under these;
+        # one rank reduces nothing, so TP1's stay exact (checked after the build)
+        os.environ["VLLM_ROCM_QUICK_REDUCE_QUANTIZATION"] = "INT4"
+        os.environ["VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB"] = "0"
+        os.environ["VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB"] = "0"
     torch.accelerator.set_device_index(rank)
     sh = L.shard(tp)
     cfg = _make_vllm_config(CAPTURE_WIDTHS, tp)
@@ -799,6 +807,18 @@ def _worker(rank: int, port: int, tp: int) -> None:
             model.specialized_decode.bind_caches()
 
         decode = model.specialized_decode
+        if tp == 1:
+            codecs = {
+                (key.tp, key.allreduce)
+                for width in decode.config.widths
+                for layer in model.model.layers
+                for key in decode.launch.keys(layer, width, True)
+            }
+            assert codecs == {(1, "bf16")}, f"TP1 layer builds: {sorted(codecs)}"
+            assert decode.launch.allreduce == "bf16", (
+                f"TP1 launch state: {decode.launch.allreduce} lines"
+            )
+
         run_calls = 0
         orig_run = SpecializedDecode.run
 
