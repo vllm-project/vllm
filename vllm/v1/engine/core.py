@@ -750,6 +750,9 @@ class EngineCore:
         and a request was added first."""
         return False
 
+    def _maybe_sync_dp_step(self, model_executed: bool) -> None:
+        pass
+
     def post_step(self, model_executed: bool) -> None:
         # When using async scheduling we can't get draft token ids in advance,
         # so we update draft token ids in the worker process and don't
@@ -828,6 +831,7 @@ class EngineCore:
                 ):
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
+                    self._maybe_sync_dp_step(model_executed)
                     return None, model_executed
 
         elif not batch_queue:
@@ -836,6 +840,7 @@ class EngineCore:
             # is non-empty.
             return None, False
 
+        self._maybe_sync_dp_step(model_executed)
         if self._wait_for_new_request(batch_queue):
             # Schedule the newly arrived request into the free slot.
             return None, model_executed
@@ -1968,12 +1973,17 @@ class EngineCoreProc(EngineCore):
             stats.engine_idle = idle
             self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
 
-    def execute_dummy_batch(self) -> None:
-        records = self.model_executor.execute_dummy_batch()
+    def _publish_dummy_iteration_records(
+        self, records: list[SchedulerIterationDetails] | None
+    ) -> None:
         # No request output carries the iteration records a dummy batch returns.
         if records and (stats := self.scheduler.make_stats()) is not None:
             stats.iteration_records = records
             self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
+
+    def execute_dummy_batch(self) -> None:
+        records = self.model_executor.execute_dummy_batch()
+        self._publish_dummy_iteration_records(records)
 
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
@@ -1990,7 +2000,13 @@ class EngineCoreProc(EngineCore):
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self.scheduler.has_requests():
+        # Skip the sleep when batch_queue is non-empty since step_with_batch_queue
+        # already blocked waiting for in-flight worker outputs.
+        if (
+            not model_executed
+            and not self.batch_queue
+            and self.scheduler.has_requests()
+        ):
             time.sleep(0.001)
 
         return model_executed
@@ -2790,6 +2806,11 @@ class DPEngineCoreProc(EngineCoreProc):
         # START_DP_WAVE messages cannot re-wake the engines.
         self.pending_pause = False
         self.ignore_start_dp_wave = False
+        self._dp_synced_this_iter = False
+        self._dp_exec_flag: Any = None
+        self._pending_dummy_futs: deque[
+            Future[list[SchedulerIterationDetails] | None]
+        ] = deque()
 
         from vllm.distributed.elastic_ep.elastic_state import ElasticEPScalingState
 
@@ -2956,6 +2977,61 @@ class DPEngineCoreProc(EngineCoreProc):
             and self.step_counter % self.prefill_schedule_interval != 0
         )
 
+    def _drain_pending_dummies(self, *, block: bool) -> None:
+        while self._pending_dummy_futs:
+            fut = self._pending_dummy_futs[0]
+            if not block:
+                ready = fut.poll() if hasattr(fut, "poll") else fut.done()
+                if not ready:
+                    break
+            self._pending_dummy_futs.popleft()
+            self._publish_dummy_iteration_records(fut.result())
+
+    def _maybe_sync_dp_step(self, model_executed: bool) -> None:
+        if self._dp_synced_this_iter:
+            return
+        # Never enter dp_group collectives when all engines are idle (e.g. a
+        # single rank waking via has_work() for delayed KV connector frees).
+        if (
+            not model_executed
+            and not self.engines_running
+            and not self.scheduler.has_unfinished_requests()
+        ):
+            return
+        self._dp_synced_this_iter = True
+        self._drain_pending_dummies(block=False)
+
+        if self._dp_exec_flag is None:
+            import torch
+
+            self._dp_exec_flag = torch.zeros(1, dtype=torch.int32, device="cpu")
+        self._dp_exec_flag[0] = int(model_executed)
+        from vllm.distributed.utils import cpu_all_reduce_
+
+        cpu_all_reduce_(
+            self._dp_exec_flag,
+            self.dp_group,
+            timeout=self.vllm_config.parallel_config.cpu_distributed_timeout,
+        )
+        any_executed = self._dp_exec_flag[0].item() > 0
+
+        if not model_executed and any_executed and not self.model_executor.is_sleeping:
+            if self.batch_queue_size > 1:
+                fut = self.model_executor.execute_dummy_batch(non_block=True)
+                self._pending_dummy_futs.append(fut)
+                if len(self._pending_dummy_futs) >= self.batch_queue_size:
+                    self._publish_dummy_iteration_records(
+                        self._pending_dummy_futs.popleft().result()
+                    )
+            else:
+                self.execute_dummy_batch()
+            iteration_details = self._untimed_iteration_details(None)
+            if iteration_details is not None and not self.has_coordinator:
+                stats = self._make_iteration_details_stats(iteration_details)
+                self.output_queue.put_nowait(
+                    (0, EngineCoreOutputs(scheduler_stats=stats))
+                )
+
     @fault_tolerant_wrapper
     def run_busy_loop(self):
         """Core busy loop of the EngineCore for data parallel case."""
@@ -2986,6 +3062,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 elif not state.commit_requested and state.is_ready_for_switch():
                     self.process_input_queue_block = True
 
+            self._dp_synced_this_iter = False
             executed = self._process_engine_step()
             # Submit deferred sampling before a dummy forward can overwrite
             # the worker's pending execution state.
@@ -2994,21 +3071,19 @@ class DPEngineCoreProc(EngineCoreProc):
             self._maybe_publish_request_counts()
 
             local_unfinished_reqs = self.scheduler.has_unfinished_requests()
-            if not executed:
-                if not local_unfinished_reqs and not self.engines_running:
-                    # All engines are idle.
-                    continue
+            self._drain_pending_dummies(block=False)
+            if (
+                not self._dp_synced_this_iter
+                and not executed
+                and not local_unfinished_reqs
+                and not self.engines_running
+            ):
+                self._drain_pending_dummies(block=True)
+                # All engines are idle.
+                continue
 
-                # Execute a dummy pass when no ready requests ran, unless the
-                # engine is sleeping.
-                elif not self.model_executor.is_sleeping:
-                    self.execute_dummy_batch()
-                    iteration_details = self._untimed_iteration_details(None)
-                    if iteration_details is not None and not self.has_coordinator:
-                        stats = self._make_iteration_details_stats(iteration_details)
-                        self.output_queue.put_nowait(
-                            (0, EngineCoreOutputs(scheduler_stats=stats))
-                        )
+            if not self._dp_synced_this_iter:
+                self._maybe_sync_dp_step(executed)
 
             # 3) All-reduce operation to determine global unfinished reqs.
             self.engines_running = self._has_global_unfinished_reqs(
@@ -3016,6 +3091,7 @@ class DPEngineCoreProc(EngineCoreProc):
             )
 
             if not self.engines_running:
+                self._drain_pending_dummies(block=True)
                 if self.dp_rank == 0 or not self.has_coordinator:
                     # Notify client that we are pausing the loop.
                     logger.debug(

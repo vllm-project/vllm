@@ -127,6 +127,13 @@ class UniProcExecutor(Executor):
             single_value=True,
         )
 
+    def execute_dummy_batch(  # type: ignore[override]
+        self, non_block: bool = False
+    ) -> Any:
+        return self.collective_rpc(
+            "execute_dummy_batch", non_block=non_block, single_value=True
+        )
+
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.collective_rpc("take_draft_token_ids", single_value=True)
 
