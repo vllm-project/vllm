@@ -57,6 +57,7 @@ class TestConfig:
     num_experts: int
     router_skew: float
     apply_router_weight_on_input: bool = False
+    use_shard_views: bool = False
 
 
 @dataclasses.dataclass(slots=True)
@@ -132,6 +133,7 @@ def make_moonep_prepare_finalize(
     max_tokens_per_rank: int,
     weight_layout: "MoonEPExpertWeightLayout",
     pass_layout_to_pf: bool = True,
+    use_shard_views: bool = False,
 ):
     from moonep._C import nvl_multicast_supported
 
@@ -160,6 +162,7 @@ def make_moonep_prepare_finalize(
         num_dispatchers=pgi.world_size,
         num_global_experts=num_experts,
         weight_layout=weight_layout if pass_layout_to_pf else None,
+        use_shard_views=use_shard_views,
     )
 
 
@@ -229,6 +232,7 @@ def _no_quant_config():
     return FusedMoEQuantConfig.make(quant_dtype=None)
 
 
+@torch.inference_mode()
 def moonep_modular_kernel_impl(
     pg: ProcessGroup,
     pgi: ProcessGroupInfo,
@@ -260,6 +264,7 @@ def moonep_modular_kernel_impl(
         max_tokens_per_rank,
         weight_layout,
         pass_layout_to_pf=False,
+        use_shard_views=config.use_shard_views,
     )
     try:
         moe_config = make_dummy_moe_config(
@@ -275,7 +280,7 @@ def moonep_modular_kernel_impl(
         fake_layer = types.SimpleNamespace(_moonep_weight_layout=weight_layout)
         experts.process_weights_after_loading(fake_layer)
         kernel = FusedMoEKernel(prepare_finalize=pf, fused_experts=experts)
-        out = kernel.apply(
+        inputs = dict(
             hidden_states=test_tensors.rank_tokens,
             w1=weight_layout.full_gate_weight,
             w2=weight_layout.full_down_weight,
@@ -286,7 +291,14 @@ def moonep_modular_kernel_impl(
             expert_map=None,
             apply_router_weight_on_input=config.apply_router_weight_on_input,
         )
+        if config.use_shard_views:
+            # The next dispatch must not retain the preceding layer's output.
+            kernel.apply(**{**inputs, "hidden_states": -test_tensors.rank_tokens})
+        out = kernel.apply(**inputs)
+        assert isinstance(out, torch.Tensor)
         torch.accelerator.synchronize()
+        if config.use_shard_views:
+            assert pool.supports_shard_views
         return out
     finally:
         pool.destroy()
@@ -345,7 +357,10 @@ MNKs = [
 @pytest.mark.parametrize("router_skew", [1.0, 8.0])
 @pytest.mark.parametrize("num_prefetch_slots", [4])
 @pytest.mark.parametrize("world_size", [2])
-@pytest.mark.parametrize("use_modular_kernel", [False, True])
+@pytest.mark.parametrize(
+    "use_modular_kernel,use_shard_views",
+    [(False, False), (True, False), (True, True)],
+)
 @multi_gpu_test(num_gpus=2)
 @requires_moonep
 def test_moonep_bf16_moe(
@@ -358,6 +373,7 @@ def test_moonep_bf16_moe(
     num_prefetch_slots: int,
     world_size: int,
     use_modular_kernel: bool,
+    use_shard_views: bool,
 ):
     set_random_seed(7)
     config = TestConfig(
@@ -367,6 +383,7 @@ def test_moonep_bf16_moe(
         n=n,
         num_experts=num_experts,
         router_skew=router_skew,
+        use_shard_views=use_shard_views,
     )
     (_, w1, _, _), (_, w2, _, _) = make_test_weights(num_experts, n, k)
 
