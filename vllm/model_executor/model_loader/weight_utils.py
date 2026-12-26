@@ -1107,6 +1107,108 @@ def _prefetch_all_checkpoints(
     threading.Thread(target=_run_prefetch, daemon=True).start()
 
 
+_PINNED_RELOAD_SLABS: list[torch.Tensor] = []
+_PINNED_RELOAD_SLAB_BYTES: int = 0
+
+
+def _safe_pinned_safetensors_weights_iterator(hf_weights_files: list[str]):
+    """Zero-race 3-slot double-buffered CPU->pinned-slab safetensors loader.
+
+    Worker threads execute ONLY pure CPU reads+memcpy (zero CUDA calls);
+    main thread yields NUMA-local pinned views and tracks per-slot CUDA events.
+    """
+    global _PINNED_RELOAD_SLABS, _PINNED_RELOAD_SLAB_BYTES
+    import concurrent.futures
+
+    sorted_files = sorted(hf_weights_files, key=_natural_sort_key)
+    shard_infos = []
+    max_bytes = 0
+    for fp in sorted_files:
+        with safe_open(fp, framework="pt", device="cpu") as f:
+            ks = list(f.keys())
+            sb = 0
+            for k in ks:
+                sl = f.get_slice(k)
+                sh = sl.get_shape()
+                dt_s = sl.get_dtype().lower()
+                es = (
+                    2
+                    if dt_s in ("bf16", "f16", "i16", "u16")
+                    else (
+                        4
+                        if dt_s in ("f32", "i32", "u32")
+                        else (8 if dt_s in ("f64", "i64", "u64") else 1)
+                    )
+                )
+                n = 1
+                for d in sh:
+                    n *= d
+                sb += n * es
+            max_bytes = max(max_bytes, sb)
+            shard_infos.append((fp, ks, sb))
+    slots = min(3, max(1, len(shard_infos)))
+    if max_bytes > _PINNED_RELOAD_SLAB_BYTES or len(_PINNED_RELOAD_SLABS) < slots:
+        _PINNED_RELOAD_SLABS = [
+            torch.empty(max_bytes, dtype=torch.uint8, pin_memory=True)
+            for _ in range(slots)
+        ]
+        _PINNED_RELOAD_SLAB_BYTES = max_bytes
+    events: list[torch.cuda.Event | None] = [None] * slots
+
+    def _read_shard(fp: str, ks: list[str], slab: torch.Tensor):
+        off = 0
+        out = []
+        with safe_open(fp, framework="pt", device="cpu") as f:
+            for k in ks:
+                t = f.get_tensor(k)
+                nb = t.numel() * t.element_size()
+                dst = slab[off : off + nb].view(t.dtype).view(t.shape)
+                dst.copy_(t)
+                out.append((k, off, nb, t.dtype, t.shape))
+                off += nb
+        return out
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=slots) as ex:
+        futs: list[concurrent.futures.Future | None] = [None] * slots
+        for i, (fp, ks, _sb) in enumerate(shard_infos):
+            slot = i % slots
+            if futs[slot] is not None:
+                fut = futs[slot]
+                assert fut is not None
+                slices = fut.result()
+                for k, off, nb, dt, sh in slices:
+                    yield (
+                        k,
+                        _PINNED_RELOAD_SLABS[slot][off : off + nb].view(dt).view(sh),
+                    )
+                ev = torch.cuda.Event()
+                ev.record()
+                events[slot] = ev
+                futs[slot] = None
+            if events[slot] is not None:
+                ev = events[slot]
+                assert ev is not None
+                ev.synchronize()
+                events[slot] = None
+            futs[slot] = ex.submit(_read_shard, fp, ks, _PINNED_RELOAD_SLABS[slot])
+        for slot in range(slots):
+            if futs[slot] is not None:
+                fut = futs[slot]
+                assert fut is not None
+                slices = fut.result()
+                for k, off, nb, dt, sh in slices:
+                    yield (
+                        k,
+                        _PINNED_RELOAD_SLABS[slot][off : off + nb].view(dt).view(sh),
+                    )
+                ev = torch.cuda.Event()
+                ev.record()
+                events[slot] = ev
+        for ev in events:
+            if ev is not None:
+                ev.synchronize()
+
+
 def safetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
@@ -1123,6 +1225,13 @@ def safetensors_weights_iterator(
     this rank are skipped **before** reading from disk, which drastically
     reduces storage I/O for MoE models under EP.
     """
+    if (
+        os.environ.get("VLLM_SAFE_PINNED_RELOAD", "0") == "1"
+        and local_expert_ids is None
+        and torch.cuda.is_available()
+    ):
+        yield from _safe_pinned_safetensors_weights_iterator(hf_weights_files)
+        return
     loading_desc = "Loading safetensors checkpoint shards"
     if safetensors_load_strategy == "eager":
         loading_desc += " (eager)"
@@ -1255,6 +1364,13 @@ def multi_thread_safetensors_weights_iterator(
     shuffle_safetensors_files: bool = False,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Multi-Thread iterate over the weights in the model safetensor files."""
+    # _safe_pinned_mt_hook
+    if (
+        os.environ.get("VLLM_SAFE_PINNED_RELOAD", "0") == "1"
+        and torch.cuda.is_available()
+    ):
+        yield from _safe_pinned_safetensors_weights_iterator(hf_weights_files)
+        return
 
     def _load_file(st_file: str):
         result = load_file(st_file, device="cpu")
