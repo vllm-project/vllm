@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+
+import pytest
+
+from vllm.env_override import _setup_atomgit_env
 from vllm.transformers_utils.utils import (
     is_azure,
     is_cloud_storage,
@@ -43,27 +48,56 @@ def test_normalize_atomgit_repo_id():
     assert normalize_atomgit_repo_id("zai-org/GLM-4.6") == "zai-org/GLM-4.6"
     assert normalize_atomgit_repo_id("someuser") == "someuser"
     # 3+ segment ids collapse everything before the last slash into the owner.
-    assert normalize_atomgit_repo_id("hf_mirrors/Qwen/Qwen2.5-7B-Instruct") == \
-        "hf_mirrors-Qwen/Qwen2.5-7B-Instruct"
-    assert normalize_atomgit_repo_id("hf_mirrors/BAAI/bge-reranker-v2-m3") == \
-        "hf_mirrors-BAAI/bge-reranker-v2-m3"
+    assert (
+        normalize_atomgit_repo_id("hf_mirrors/Qwen/Qwen2.5-7B-Instruct")
+        == "hf_mirrors-Qwen/Qwen2.5-7B-Instruct"
+    )
+    assert (
+        normalize_atomgit_repo_id("hf_mirrors/BAAI/bge-reranker-v2-m3")
+        == "hf_mirrors-BAAI/bge-reranker-v2-m3"
+    )
     assert normalize_atomgit_repo_id("a/b/c/d") == "a-b-c/d"
     # Normalization is idempotent: the result is already in owner/repo form.
-    assert normalize_atomgit_repo_id("hf_mirrors-Qwen/Qwen2.5-7B-Instruct") == \
-        "hf_mirrors-Qwen/Qwen2.5-7B-Instruct"
+    assert (
+        normalize_atomgit_repo_id("hf_mirrors-Qwen/Qwen2.5-7B-Instruct")
+        == "hf_mirrors-Qwen/Qwen2.5-7B-Instruct"
+    )
     # URLs, object-storage URIs and paths are not repo ids.
-    assert normalize_atomgit_repo_id("s3://bucket/prefix/model") == \
-        "s3://bucket/prefix/model"
-    assert normalize_atomgit_repo_id("gs://bucket/prefix/model") == \
-        "gs://bucket/prefix/model"
-    assert normalize_atomgit_repo_id("az://container/prefix/model") == \
-        "az://container/prefix/model"
+    assert (
+        normalize_atomgit_repo_id("s3://bucket/prefix/model")
+        == "s3://bucket/prefix/model"
+    )
+    assert (
+        normalize_atomgit_repo_id("gs://bucket/prefix/model")
+        == "gs://bucket/prefix/model"
+    )
+    assert (
+        normalize_atomgit_repo_id("az://container/prefix/model")
+        == "az://container/prefix/model"
+    )
     assert normalize_atomgit_repo_id("runai://org/model") == "runai://org/model"
-    assert normalize_atomgit_repo_id("https://host/a/b/c") == \
-        "https://host/a/b/c"
-    assert normalize_atomgit_repo_id("/abs/path/to/model") == \
-        "/abs/path/to/model"
-    assert normalize_atomgit_repo_id("./rel/path/to/model") == \
-        "./rel/path/to/model"
-    assert normalize_atomgit_repo_id("../rel/path/to/model") == \
-        "../rel/path/to/model"
+    assert normalize_atomgit_repo_id("https://host/a/b/c") == "https://host/a/b/c"
+    assert normalize_atomgit_repo_id("/abs/path/to/model") == "/abs/path/to/model"
+    assert normalize_atomgit_repo_id("./rel/path/to/model") == "./rel/path/to/model"
+    assert normalize_atomgit_repo_id("../rel/path/to/model") == "../rel/path/to/model"
+    # Home-relative paths too: `Path("~/...").exists()` does not expand `~`, so
+    # ModelConfig passes them here.
+    assert normalize_atomgit_repo_id("~/models/Qwen/Qwen3") == "~/models/Qwen/Qwen3"
+
+
+def test_atomgit_flag_replaces_preset_endpoint_and_modelscope(monkeypatch):
+    """The flag also selects AtomGit repo ids, so downloads must go to AtomGit
+    even when HF_ENDPOINT or VLLM_USE_MODELSCOPE name another hub."""
+    monkeypatch.setenv("VLLM_USE_ATOMGIT", "1")
+    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com")
+    monkeypatch.setenv("VLLM_USE_MODELSCOPE", "True")
+    for name in ("HF_HOME", "HF_TOKEN", "HF_HUB_DISABLE_XET"):
+        monkeypatch.setenv(name, "preset")
+
+    with pytest.warns(UserWarning, match="https://hf-mirror.com is replaced"):
+        _setup_atomgit_env()
+
+    assert os.environ["HF_ENDPOINT"] == "https://hub.atomgit.com"
+    assert os.environ["VLLM_USE_MODELSCOPE"] == "False"
+    # The user's own cache and token settings are kept.
+    assert os.environ["HF_HOME"] == os.environ["HF_TOKEN"] == "preset"

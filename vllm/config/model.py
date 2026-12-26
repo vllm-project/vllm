@@ -671,12 +671,6 @@ class ModelConfig:
                 return normalize_atomgit_repo_id(value)
             return value
 
-        if envs.VLLM_USE_ATOMGIT and envs.VLLM_USE_MODELSCOPE:
-            logger.warning_once(
-                "Both VLLM_USE_ATOMGIT and VLLM_USE_MODELSCOPE are set; "
-                "AtomGit takes precedence and ModelScope will not be used."
-            )
-
         self.model = maybe_atomgit(maybe_model_redirect(self.model))
         # The tokenizer is consistent with the model by default.
         if self.tokenizer is None:
