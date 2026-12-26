@@ -112,6 +112,7 @@ from ..common.engram import (
     gather_engram_hashes,
 )
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, image_sentinel_mask
+from .engram import NvidiaEngram
 from .ops.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     hc_expand,
@@ -402,7 +403,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         if engram_layout is not None:
             layer_id = extract_layer_index(prefix)
             if layer_id in engram_layout.layer_ids:
-                engram_cls = Engram
+                engram_cls = NvidiaEngram
                 engram_config = vllm_config.engram_config
                 if engram_config and engram_config.peer_group_store is not None:
                     from .ops.engram_pool import PoolEngram as engram_cls
