@@ -870,6 +870,12 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         sliding_windows = {
             getattr(layer.impl, "sliding_window", None) for layer in layers.values()
         }
+        if uses_paged_kv and len(sliding_windows) > 1 and self._uses_full_cudagraphs():
+            raise ValueError(
+                f"Found differing sliding windows {sliding_windows}, cannot use "
+                "alternating sliding windows w/ full CUDA graphs; enable the hybrid "
+                "KV cache manager or use another attention backend"
+            )
         self.mixed_encoder_windows = not uses_paged_kv and len(sliding_windows) > 1
         self.sliding_window = (
             sliding_windows.pop() if len(sliding_windows) == 1 else None
