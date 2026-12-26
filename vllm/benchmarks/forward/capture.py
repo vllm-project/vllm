@@ -293,6 +293,7 @@ class ForwardBench:
         self.result.update(
             # Same step from the same restored state: should match exactly.
             eager_repeat=_compare(reference, eager),
+            graph_repeat=_compare(hidden, first),
             graph_vs_eager=_compare(first, reference),
             graph_deterministic=bool(torch.equal(first, hidden)),
             finite=bool(hidden.isfinite().all()),
