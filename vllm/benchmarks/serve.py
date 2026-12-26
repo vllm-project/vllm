@@ -1214,6 +1214,8 @@ async def benchmark(
                 slots[i] = await send_request(
                     make_request_input(request), benchmark_start_time
                 )
+                # Let other ready requests run before refilling this slot.
+                await asyncio.sleep(0)
 
         workers = min(max_concurrency, len(input_requests))
         await asyncio.gather(*(worker() for _ in range(workers)))
