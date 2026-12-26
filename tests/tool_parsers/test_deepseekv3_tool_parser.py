@@ -12,6 +12,8 @@ from tests.tool_parsers.common_tests import (
 from tests.tool_parsers.utils import (
     run_tool_extraction,
     run_tool_extraction_nonstreaming,
+    run_tool_extraction_streaming,
+    split_string_into_token_deltas,
 )
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 
@@ -144,6 +146,77 @@ class TestDeepSeekV3ToolParser(ToolParserTests):
         assert len(tool_calls) == 1
         assert tool_calls[0].function.name == "get_weather"
         assert tool_calls[0].function.arguments == '{"city": "Paris"}'
+
+    @pytest.mark.parametrize("merge_count", [10, 12, 16])
+    @pytest.mark.parametrize(
+        "args", [{"days": 3}, {"f": {"a": "b"}}, {"city": "Tokyo"}]
+    )
+    def test_streaming_end_tag_merged_with_call_start(
+        self, tool_parser, merge_count, args
+    ):
+        # Regression test: when several tokens are merged into one delta
+        # (e.g. stream_interval > 1), the end tag can share a delta with
+        # the function name or the start of the arguments, and the call
+        # must still be streamed instead of dropped or sent with empty
+        # arguments.
+        model_output = (
+            "<｜tool▁calls▁begin｜>"
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n"
+            f"```json\n{json.dumps(args)}\n```"
+            "<｜tool▁call▁end｜>"
+            "<｜tool▁calls▁end｜>"
+        )
+        deltas = split_string_into_token_deltas(
+            tool_parser.model_tokenizer, model_output
+        )
+        end = max(i for i, d in enumerate(deltas) if "<｜tool▁call▁end｜>" in d)
+        merged = min(merge_count, end)
+        deltas[end - merged : end + 1] = ["".join(deltas[end - merged : end + 1])]
+
+        reconstructor = run_tool_extraction_streaming(
+            tool_parser, deltas, assert_one_tool_per_delta=False
+        )
+
+        assert len(reconstructor.tool_calls) == 1
+        call = reconstructor.tool_calls[0]
+        assert call.function.name == "get_weather"
+        assert json.loads(call.function.arguments) == args
+
+    @pytest.mark.parametrize("extra_tokens", [0, 1, 2, 3, 4])
+    def test_streaming_two_begins_in_one_delta_not_duplicated(
+        self, tool_parser, extra_tokens
+    ):
+        # Regression test: one merged delta carries both calls' begin
+        # tags and the first call's end tag, so the second call is
+        # streamed under index 0 as its tokens arrive. When its end tag
+        # lands in a later delta, the call must not be emitted a second
+        # time under index 1.
+        model_output = (
+            "<｜tool▁calls▁begin｜>"
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>foo\n"
+            '```json\n{"x": 1}\n```'
+            "<｜tool▁call▁end｜>"
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>bar\n"
+            '```json\n{"y": 2}\n```'
+            "<｜tool▁call▁end｜>"
+            "<｜tool▁calls▁end｜>"
+        )
+        deltas = split_string_into_token_deltas(
+            tool_parser.model_tokenizer, model_output
+        )
+        begins = [i for i, d in enumerate(deltas) if "<｜tool▁call▁begin｜>" in d]
+        assert len(begins) == 2
+        hi = min(begins[1] + extra_tokens, len(deltas) - 1)
+        deltas[begins[0] : hi + 1] = ["".join(deltas[begins[0] : hi + 1])]
+
+        reconstructor = run_tool_extraction_streaming(
+            tool_parser, deltas, assert_one_tool_per_delta=False
+        )
+
+        assert len(reconstructor.tool_calls) == 1
+        call = reconstructor.tool_calls[0]
+        assert call.function.name == "bar"
+        assert json.loads(call.function.arguments) == {"y": 2}
 
     def test_malformed_input_preserves_content(
         self, tool_parser, test_config: ToolParserTestConfig
