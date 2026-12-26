@@ -11,11 +11,10 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 use serde_json::Value;
-use serde_json_fmt::JsonFormat;
 
 use crate::error::{Error, Result, bail_invalid_messages};
 use crate::reasoning::ReasoningControl;
-use crate::renderer::tool_call_arguments_or_empty;
+use crate::renderer::{python_json, tool_call_arguments_or_empty};
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, OperatorRole,
     OperatorText, ResolvedToolContext,
@@ -228,7 +227,7 @@ fn render_system_message(
     }
     if !tools.is_empty() {
         out.push_str("\n\n");
-        render_tools(out, tools)?;
+        render_tools(out, tools);
     }
     Ok(())
 }
@@ -249,7 +248,7 @@ fn render_developer_message(
     out.push_str("<｜User｜>");
     if !tools.is_empty() {
         out.push_str("\n\n");
-        render_tools(out, tools)?;
+        render_tools(out, tools);
     }
     out.push_str("\n\n# The user's message is: ");
     write_chat_content(out, content)?;
@@ -448,7 +447,7 @@ fn render_assistant_message(
             if index > 0 {
                 out.push('\n');
             }
-            render_tool_call(out, tool_call)?;
+            render_tool_call(out, tool_call);
         }
         out.push_str("\n</｜DSML｜function_calls>");
     }
@@ -460,19 +459,18 @@ fn render_assistant_message(
 }
 
 /// Render one assistant tool call in DSML XML-like format.
-fn render_tool_call(out: &mut String, tool_call: &AssistantToolCall) -> Result<()> {
+fn render_tool_call(out: &mut String, tool_call: &AssistantToolCall) {
     writeln!(out, "<{DSML_TOKEN}invoke name=\"{}\">", tool_call.name)
         .expect("writing to String cannot fail");
-    encode_arguments_to_dsml(out, tool_call)?;
+    encode_arguments_to_dsml(out, tool_call);
     write!(out, "\n</{DSML_TOKEN}invoke>").expect("writing to String cannot fail");
-    Ok(())
 }
 
 /// Convert one assistant tool-call arguments object into DSML parameter form.
 ///
 /// String values are emitted raw with `string="true"`, while all other JSON
 /// values are rendered with JSON syntax and `string="false"`.
-fn encode_arguments_to_dsml(out: &mut String, tool_call: &AssistantToolCall) -> Result<()> {
+fn encode_arguments_to_dsml(out: &mut String, tool_call: &AssistantToolCall) {
     let arguments = tool_call_arguments_or_empty(&tool_call.arguments);
 
     let mut wrote_parameter = false;
@@ -491,18 +489,16 @@ fn encode_arguments_to_dsml(out: &mut String, tool_call: &AssistantToolCall) -> 
 
         match value {
             Value::String(value) => out.push_str(value),
-            value => out.push_str(&json_dumps(value)?),
+            value => out.push_str(&python_json::dumps(value)),
         }
 
         write!(out, "</{DSML_TOKEN}parameter>").expect("writing to String cannot fail");
         wrote_parameter = true;
     }
-
-    Ok(())
 }
 
 /// Render the full tool preamble shown to the model.
-fn render_tools(out: &mut String, tools: &[ChatTool]) -> Result<()> {
+fn render_tools(out: &mut String, tools: &[ChatTool]) {
     out.push_str(
         r#"## Tools
 
@@ -541,23 +537,21 @@ Here are the functions available in JSONSchema format:
         if index > 0 {
             out.push('\n');
         }
-        render_tool_schema(out, tool)?;
+        render_tool_schema(out, tool);
     }
 
     out.push_str("\n</functions>\n");
-    Ok(())
 }
 
 /// Serialize one typed tool schema into the JSON shape embedded inside
 /// `<functions>`.
-fn render_tool_schema(out: &mut String, tool: &ChatTool) -> Result<()> {
-    out.push_str(&json_dumps(&RenderedToolSchema {
+fn render_tool_schema(out: &mut String, tool: &ChatTool) {
+    out.push_str(&python_json::dumps(&RenderedToolSchema {
         name: &tool.name,
         description: tool.description.as_deref(),
         parameters: &tool.parameters,
         strict: tool.strict,
-    })?);
-    Ok(())
+    }));
 }
 
 /// Write chat content directly into the destination buffer without flattening
@@ -604,20 +598,4 @@ fn write_assistant_text(out: &mut String, content: &[AssistantContentBlock]) {
             AssistantContentBlock::Reasoning { .. } | AssistantContentBlock::ToolCall(_) => None,
         }),
     );
-}
-
-/// Compact JSON serialization used by this renderer for exact prompt text.
-fn json_dumps<T: Serialize>(value: &T) -> Result<String> {
-    JsonFormat::new()
-        .comma(", ")
-        .expect("literal comma separator is valid JSON")
-        .colon(": ")
-        .expect("literal colon separator is valid JSON")
-        .ascii(false)
-        .format_to_string(value)
-        .map_err(|error| {
-            Error::ChatTemplate(format!(
-                "failed to serialize DeepSeek V3.2 JSON payload: {error}"
-            ))
-        })
 }

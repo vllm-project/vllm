@@ -67,7 +67,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 
 - A renderer keeps template text and client text apart and chooses how each is encoded per call (design principle 5), so a control-token spelling in user content stays text. Which added tokens client text may still match is a fact of the vocabulary: none at all when control tokens are not flagged special, only the non-special ones when those are ordinary text pieces. Segment boundaries follow the reference encoder.
 - Content the model produced and the client replays, such as malformed tool-call `arguments` in assistant history, is rendered best-effort rather than rejected, even when the model's reference encoder raises on it; a 400 here breaks every later turn of the conversation. Design principle 7 covers unimplemented request options, not replayed content.
-- JSON in prompts uses the template's separators and the workspace's standard serializer; do not emulate Python's float or repr spelling. The HF renderer is the exception: it spells floats as Python does, so that tool-call arguments replayed in history keep the prefix cache.
+- JSON in prompts uses the template's separators and the workspace's standard serializer; do not emulate Python's float or repr spelling. The exception is a renderer whose reference encoder writes floats as Python's `json.dumps` does (`renderer/python_json.rs`; the HF renderer too): it spells them the same way, so that tool-call arguments replayed in history keep the prefix cache.
 - Stop tokens come from the shared EOS resolution over the checkpoint's generation and tokenizer configs; a renderer adds no stop-token enforcement of its own.
 
 ## Parsers
