@@ -291,7 +291,9 @@ def _builtin_chat_template(renderer: "BaseRenderer[Any]") -> str | None:
     model_config = renderer.model_config
     tokenizer = renderer.get_tokenizer()
     model_type = model_config.hf_config.model_type
-    override = get_chat_template_override_path(model_type, tokenizer.name_or_path)
+    override = get_chat_template_override_path(
+        model_type, tokenizer.name_or_path, architecture=model_config.architecture
+    )
     if override is not None:
         return load_chat_template(override)
 

@@ -57,6 +57,44 @@ def test_minicpmo_audio_prompt(model_id):
     )
 
 
+def test_minicpmo5_5_chat_template():
+    """Structured media must render the same markers as the processor."""
+    from vllm.config import ModelConfig
+    from vllm.renderers.hf import (
+        resolve_chat_template_content_format,
+        safe_apply_chat_template,
+    )
+    from vllm.tokenizers.registry import cached_tokenizer_from_config
+
+    config = ModelConfig(
+        model=maybe_model_redirect("openbmb/MiniCPM-o-5_5"), trust_remote_code=True
+    )
+    tokenizer = cached_tokenizer_from_config(config)
+    content_format = resolve_chat_template_content_format(
+        None, None, "auto", tokenizer, model_config=config
+    )
+    assert content_format == "openai"
+    content = [
+        {"type": "audio"},
+        {"type": "text", "text": "Compare"},
+        {"type": "image"},
+        {"type": "video"},
+    ]
+    prompt = safe_apply_chat_template(
+        config,
+        tokenizer,
+        [{"role": "user", "content": content}],
+        tokenize=False,
+        add_generation_prompt=True,
+        use_tts_template=True,
+    )
+    assert prompt == (
+        "<|im_start|>user\n(<audio>./</audio>)\nCompare\n"
+        "<|image_pad|>\n<|video_pad|><|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n<|tts_bos|>"
+    )
+
+
 def test_minicpmo5_5_weight_mapping():
     """Load the vision merger outside the tower and skip the TTS weights."""
     mapper = MiniCPMO5_5.hf_to_vllm_mapper

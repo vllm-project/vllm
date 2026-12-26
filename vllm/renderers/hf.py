@@ -349,6 +349,7 @@ def resolve_chat_template(
     path = get_chat_template_override_path(
         model_type=model_config.hf_config.model_type,
         tokenizer_name_or_path=tokenizer.name_or_path,
+        architecture=model_config.architecture,
     )
     if path is not None:
         return load_chat_template(path)
@@ -695,7 +696,7 @@ def _consolidate_system_messages(
 
 _CONTENT_FORMATS_MAXSIZE = 32
 _CONTENT_FORMATS = dict[
-    tuple[str | None, bool, bool, str, str | None, str | None, bool],
+    tuple[str | None, bool, bool, str, str, str | None, str | None, bool],
     "ChatTemplateContentFormat",
 ]()
 """
@@ -721,6 +722,7 @@ def _resolve_chat_template_content_format(
         isinstance(chat_template, LiteralChatTemplate),
         tools is None,
         tokenizer.name_or_path,
+        model_config.architecture,
         model_config.revision,
         model_config.code_revision,
         model_config.trust_remote_code,
@@ -1260,14 +1262,6 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         return self.tokenizer is not None and self.tokenizer.is_fast
 
     def _resolve_content_format(self, params: ChatParams) -> ChatTemplateContentFormat:
-        # MiniCPM-o 5.5 expects HF to expand structured media. Pass the
-        # placeholders already inserted by vLLM through its string path.
-        if (
-            params.chat_template is None
-            and params.chat_template_content_format == "auto"
-            and self.model_config.architecture == "MiniCPMO5_5"
-        ):
-            return "string"
         return resolve_chat_template_content_format(
             chat_template=params.chat_template,
             tools=params.chat_template_kwargs.get("tools"),
