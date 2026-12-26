@@ -9,12 +9,11 @@ from dataclasses import replace
 import torch
 from torch import nn
 
-from vllm.config import ParallelGroup, VllmConfig
+from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
@@ -386,15 +385,12 @@ class Dots3NoteSlidingAttention(nn.Module):
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
         q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
-        q_group = get_tp_group(ParallelGroup.Q_PROJ)
         q_b_proj = ColumnParallelLinear(
             q_lora_rank,
             num_heads * qk_head_dim,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.q_b_proj",
-            tp_rank=q_group.rank_in_group,
-            tp_size=q_group.world_size,
         )
         kv_a_layernorm = RMSNorm(kv_lora_rank, eps=config.rms_norm_eps)
         kv_b_proj = ColumnParallelLinear(
@@ -474,7 +470,6 @@ class Dots3NoteSlidingAttention(nn.Module):
             q_lora_rank=q_lora_rank,
             kv_lora_rank=kv_lora_rank,
             kv_b_proj=kv_b_proj,
-            dcp_q_replicate=q_group.world_size < tp_size,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
