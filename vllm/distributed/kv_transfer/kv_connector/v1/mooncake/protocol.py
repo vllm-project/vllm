@@ -103,6 +103,8 @@ class MooncakeXferMetadata(
     # Per-request token counts assigned to this connector by D's scheduler.
     # Independent of layout caching; zero means a release-only notification.
     req_num_external_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
+    # Tokens between Mamba checkpoints, or None when backoff is inactive.
+    mamba_checkpoint_alignment: int | None = None
 
     @property
     def worker_key(self) -> WorkerKey:

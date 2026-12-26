@@ -121,6 +121,7 @@ from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -231,6 +232,7 @@ class _TransferLayout:
     splits: list[int] = field(default_factory=list)
     layers: dict[str, TransferRegion] = field(default_factory=dict)
     layer_views: dict[str, dict[str, torch.Tensor]] = field(default_factory=dict)
+    mamba_checkpoint_alignment: int | None = None
 
     @classmethod
     def from_peer(cls, meta: MooncakeXferMetadata) -> "_TransferLayout":
@@ -250,6 +252,7 @@ class _TransferLayout:
             meta.physical_blocks_per_group,
             layers,
             layer_views,
+            meta.mamba_checkpoint_alignment,
         )
 
 
@@ -1875,12 +1878,20 @@ class MooncakeConnectorWorker:
         self.kv_cache_config = kv_cache_config
         self.use_mla = self.model_config.use_mla
         spec = vllm_config.speculative_config
+        checkpoint_alignment = None
+        if (
+            not self._layerwise
+            and connector_config.mamba_checkpoint_backoff
+            and any(map(is_mamba_prefix_caching_group, kv_cache_config.kv_cache_groups))
+        ):
+            checkpoint_alignment = kv_cache_config.cache_hit_alignment_tokens
         self._layout = _TransferLayout(
             (self.tp_size, self.tp_rank),
             self.pp_size,
             requires_draft_context_kv=(
                 spec is not None and spec.speculator_config.projects_context_kv
             ),
+            mamba_checkpoint_alignment=checkpoint_alignment,
         )
 
         self.attn_backends = get_current_attn_backends(vllm_config)
@@ -3510,6 +3521,13 @@ class MooncakeConnectorWorker:
             raise ValueError(
                 "Missing draft context KV. Configure the same drafter on prefill."
             )
+        if producer.mamba_checkpoint_alignment != consumer.mamba_checkpoint_alignment:
+            raise ValueError(
+                "Mamba checkpoint alignment mismatch "
+                f"(prefill={producer.mamba_checkpoint_alignment}, "
+                f"decode={consumer.mamba_checkpoint_alignment}). "
+                "Check mamba_checkpoint_backoff and prefix caching on both peers."
+            )
         src_splits = producer.splits
         dst_splits = consumer.splits
         partial = self._layerwise or producer.pp_size != consumer.pp_size
@@ -3637,6 +3655,9 @@ class MooncakeConnectorWorker:
             regions=self.registered_regions if include_regions else [],
             requires_draft_context_kv=(
                 include_regions and self._layout.requires_draft_context_kv
+            ),
+            mamba_checkpoint_alignment=(
+                self._layout.mamba_checkpoint_alignment if include_regions else None
             ),
             read_lease_timeout_s=read_lease_timeout_s,
         )
