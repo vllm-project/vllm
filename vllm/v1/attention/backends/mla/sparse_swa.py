@@ -403,10 +403,18 @@ class ComputePrefillMetadataKernel(
 
     def get_warmup_keys(self, vllm_config: VllmConfig) -> list[CompileKey]:
         scheduler_config = vllm_config.scheduler_config
+        # PCP partitions each prefill request into two rank-local segments
+        # (DualChunkSwap), so one local batch can hold up to twice as many
+        # prefill rows as there are scheduled requests.
+        pcp_multiplier = (
+            2
+            if int(vllm_config.parallel_config.prefill_context_parallel_size or 1) > 1
+            else 1
+        )
         max_prefills = max(
             1,
             min(
-                scheduler_config.max_num_seqs,
+                scheduler_config.max_num_seqs * pcp_multiplier,
                 scheduler_config.max_num_batched_tokens,
             ),
         )

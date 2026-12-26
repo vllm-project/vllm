@@ -79,6 +79,7 @@ class ErgoTokenizer(TokenizerLike):
         if missing:
             raise ValueError(f"Ergo tokenizer is missing CONTROL pieces: {missing}")
         self.control_ids = {p: self.sp.piece_to_id(p) for p in CONTROL_PIECES}
+        self._max_chars_per_token = max(len(piece) for piece in self._pieces)
 
     def _is_control_piece(self, piece: str) -> bool:
         token_id = self.sp.piece_to_id(piece)
@@ -121,7 +122,7 @@ class ErgoTokenizer(TokenizerLike):
 
     @property
     def max_chars_per_token(self) -> int:
-        return max(len(piece) for piece in self._pieces)
+        return self._max_chars_per_token
 
     @property
     def truncation_side(self) -> str:
@@ -131,7 +132,9 @@ class ErgoTokenizer(TokenizerLike):
         return self.vocab_size
 
     def get_vocab(self) -> dict[str, int]:
-        return dict(self._vocab)
+        # Shared, not copied: parsers call this on every request. Callers must
+        # not modify it, as with `get_cached_tokenizer`.
+        return self._vocab
 
     def get_added_vocab(self) -> dict[str, int]:
         # Nothing is added on top of the SentencePiece model; CONTROL pieces
