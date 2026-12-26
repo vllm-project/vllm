@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,11 +11,13 @@ import pytest
 import torch
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.exceptions import VLLMValidationError
 from vllm.renderers import BaseRenderer
 from vllm.renderers.chat_utils import parse_chat_messages
 from vllm.renderers.registry import RENDERER_REGISTRY
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers.deepseek_v4 import get_deepseek_v4_tokenizer
+from vllm.tokenizers.deepseek_v4_encoding import encode_messages
 from vllm.tokenizers.registry import TokenizerRegistry
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "deepseek_v4"
@@ -190,6 +193,7 @@ def test_deepseek_v4_transitions_from_system_to_assistant(enable_thinking, expec
         tokenize=False,
         enable_thinking=enable_thinking,
         reasoning_effort="low",
+        add_generation_prompt=False,
     )
 
     assert prompt == expected
@@ -428,10 +432,24 @@ def test_deepseek_v4_respects_reasoning_effort_map(effort_map, expected_prefix):
     ],
 )
 def test_deepseek_v4_matches_reference_golden_fixtures(case_id, kwargs):
-    prompt = _render_reference_case(case_id, **kwargs)
-
+    messages, _ = _load_reference_case(case_id)
     expected = (FIXTURES_DIR / f"test_output_{case_id}.txt").read_text()
+
+    # The reference encodes a conversation that ends with an assistant message as
+    # closed history, which is add_generation_prompt=False here.
+    final_assistant = messages[-1]["role"] == "assistant"
+    prompt = _render_reference_case(
+        case_id,
+        add_generation_prompt=not final_assistant,
+        **kwargs,
+    )
     assert prompt == expected
+    if final_assistant:
+        # By default a new assistant turn follows the final assistant message.
+        opener = "<｜Assistant｜>" + (
+            "<think>" if kwargs.get("thinking", True) else "</think>"
+        )
+        assert _render_reference_case(case_id, **kwargs) == expected + opener
 
 
 def test_deepseek_v4_rejects_empty_developer_content():
@@ -648,8 +666,6 @@ def test_deepseek_v4_attaches_request_tools_to_first_system_message_only():
 
 
 def test_deepseek_v4_request_tools_do_not_mutate_caller_messages():
-    import copy
-
     messages = [
         {"role": "system", "content": "You are helpful."},
         {"role": "user", "content": "Weather in Paris?"},
@@ -659,3 +675,243 @@ def test_deepseek_v4_request_tools_do_not_mutate_caller_messages():
     _tokenizer().apply_chat_template(messages, tools=_request_tools(), tokenize=False)
 
     assert messages == snapshot
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("final_role", ["user", "developer", "system", "assistant"])
+def test_deepseek_v4_generation_prompt_only_controls_final_turn(thinking, final_role):
+    messages = [
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second question"},
+        {"role": final_role, "content": "final message"},
+    ]
+    original = copy.deepcopy(messages)
+    closed = _tokenizer().apply_chat_template(
+        messages,
+        tokenize=False,
+        thinking=thinking,
+        reasoning_effort="low",
+        add_generation_prompt=False,
+    )
+    opened = _tokenizer().apply_chat_template(
+        messages,
+        tokenize=False,
+        thinking=thinking,
+        reasoning_effort="low",
+        add_generation_prompt=True,
+    )
+    cue = "<｜Assistant｜>" + ("<think>" if thinking else "</think>")
+
+    assert opened == closed + cue
+    assert "first answer<｜end▁of▁sentence｜>" in closed
+    assert "<｜User｜>first question<｜Assistant｜>" in closed
+    assert messages == original
+
+
+def test_deepseek_v4_generation_prompt_false_after_merged_tool_result():
+    messages = [
+        {"role": "user", "content": "question"},
+        {"role": "tool", "tool_call_id": "call-1", "content": "result"},
+    ]
+    prompt = _tokenizer().apply_chat_template(
+        messages,
+        tokenize=False,
+        thinking=True,
+        reasoning_effort="low",
+        add_generation_prompt=False,
+    )
+
+    assert prompt == (
+        "<｜begin▁of▁sentence｜><｜User｜>question\n\n<tool_result>result</tool_result>"
+    )
+    assert "<｜Assistant｜>" not in prompt
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+def test_deepseek_v4_continue_final_message_preserves_historical_eos(thinking):
+    messages = [
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second question"},
+        {"role": "assistant", "content": "The answer is "},
+    ]
+    original = copy.deepcopy(messages)
+    closed = _tokenizer().apply_chat_template(
+        messages,
+        tokenize=False,
+        thinking=thinking,
+        reasoning_effort="low",
+        add_generation_prompt=False,
+    )
+    continued = _tokenizer().apply_chat_template(
+        messages,
+        tokenize=False,
+        thinking=thinking,
+        reasoning_effort="low",
+        add_generation_prompt=False,
+        continue_final_message=True,
+    )
+    assert closed == continued + "<｜end▁of▁sentence｜>"
+    assert continued.endswith("The answer is ")
+    assert "first answer<｜end▁of▁sentence｜>" in continued
+    assert messages == original
+
+
+def test_deepseek_v4_continue_final_message_through_chat_request():
+    request = ChatCompletionRequest(
+        model="deepseek-ai/DeepSeek-V4-Flash",
+        messages=[
+            {"role": "user", "content": "Finish this sentence."},
+            {"role": "assistant", "content": "The answer is "},
+        ],
+        continue_final_message=True,
+    )
+    kwargs = request.build_chat_params().get_apply_chat_template_kwargs()
+    prompt = _tokenizer().apply_chat_template(
+        request.messages, tokenize=False, **kwargs
+    )
+    assert prompt.endswith("The answer is ")
+    assert not prompt.endswith("<｜end▁of▁sentence｜>")
+
+    with pytest.raises(VLLMValidationError, match="continue_final_message"):
+        ChatCompletionRequest(
+            model="deepseek-ai/DeepSeek-V4-Flash",
+            messages=[
+                {"role": "user", "content": "Finish this sentence."},
+                {"role": "assistant", "content": "The answer is "},
+            ],
+            continue_final_message=True,
+            add_generation_prompt=True,
+        )
+
+
+def test_deepseek_v4_continue_final_reasoning_keeps_thinking_open():
+    messages = [
+        {"role": "user", "content": "Explain your answer."},
+        {"role": "assistant", "content": None, "reasoning": "Let me consider "},
+    ]
+    prompt = _tokenizer().apply_chat_template(
+        messages,
+        tokenize=False,
+        reasoning_effort="low",
+        continue_final_message=True,
+    )
+    assert prompt == (
+        "<｜begin▁of▁sentence｜><｜User｜>Explain your answer."
+        "<｜Assistant｜><think>Let me consider "
+    )
+
+
+def test_deepseek_v4_continue_final_assistant_variants():
+    # Reasoning + content closes thinking and omits EOS.
+    prompt = _tokenizer().apply_chat_template(
+        [
+            {"role": "user", "content": "write"},
+            {
+                "role": "assistant",
+                "reasoning": "plan",
+                "content": "partial",
+            },
+        ],
+        tokenize=False,
+        reasoning_effort="low",
+        continue_final_message=True,
+    )
+    assert prompt == (
+        "<｜begin▁of▁sentence｜><｜User｜>write"
+        "<｜Assistant｜><think>plan</think>partial"
+    )
+
+    # Reasoning + tool_calls without content closes thinking and omits EOS.
+    tc = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "search", "arguments": "{}"},
+    }
+    prompt_tc = _tokenizer().apply_chat_template(
+        [
+            {"role": "user", "content": "find"},
+            {
+                "role": "assistant",
+                "reasoning": "need search",
+                "content": "",
+                "tool_calls": [tc],
+            },
+        ],
+        tokenize=False,
+        reasoning_effort="low",
+        continue_final_message=True,
+    )
+    assert "<think>need search</think>\n\n<｜DSML｜tool_calls>" in prompt_tc
+    assert prompt_tc.endswith("</｜DSML｜tool_calls>")
+
+    # Empty final assistant message in thinking mode closes thinking and omits EOS.
+    prompt_empty = _tokenizer().apply_chat_template(
+        [
+            {"role": "user", "content": "write"},
+            {"role": "assistant", "content": ""},
+        ],
+        tokenize=False,
+        reasoning_effort="low",
+        continue_final_message=True,
+    )
+    assert prompt_empty == (
+        "<｜begin▁of▁sentence｜><｜User｜>write<｜Assistant｜><think></think>"
+    )
+
+
+@pytest.mark.parametrize("thinking_mode", ["chat", "thinking"])
+@pytest.mark.parametrize(
+    "final",
+    [
+        {"content": "The answer is "},
+        {"content": "", "reasoning": "Let me consider "},
+        {"content": "The answer is ", "reasoning": "Let me consider "},
+        {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": "{}"},
+                }
+            ],
+        },
+    ],
+)
+def test_deepseek_v4_open_final_message_gets_no_generation_prompt(thinking_mode, final):
+    # A final assistant message left open with wo_eos is never followed by a
+    # new assistant turn, whatever add_generation_prompt says.
+    messages = [
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "wo_eos": True, **final},
+    ]
+
+    def encode(**kwargs):
+        return encode_messages(
+            copy.deepcopy(messages), thinking_mode=thinking_mode, **kwargs
+        )
+
+    closed = encode(add_generation_prompt=False)
+    assert not closed.endswith("<｜end▁of▁sentence｜>")
+    assert encode() == closed
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [],
+        [{"role": "user", "content": "hello"}],
+        [
+            {"role": "user", "content": "hello"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "res"},
+        ],
+        [{"role": "system", "content": "rules"}],
+    ],
+)
+def test_deepseek_v4_continue_final_message_requires_assistant(messages):
+    with pytest.raises(ValueError, match="final assistant"):
+        _tokenizer().apply_chat_template(
+            messages, tokenize=False, continue_final_message=True
+        )
