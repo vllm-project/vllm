@@ -2002,6 +2002,7 @@ class Scheduler(SchedulerInterface):
         )
         has_uncapped_lone_prefill = (
             single_stage
+            and self.scheduler_config.enable_chunked_prefill
             and self.scheduler_config.long_prefill_token_threshold > 0
             and long_prefill_token_threshold == 0
             and any(

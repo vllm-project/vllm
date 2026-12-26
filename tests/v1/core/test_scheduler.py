@@ -2316,6 +2316,23 @@ def test_long_prefill_threshold_ignored_when_alone():
     assert output.has_uncapped_lone_prefill
 
 
+def test_long_prefill_threshold_ignored_without_chunked_prefill():
+    """The threshold is ignored without chunked prefill, so an uncapped
+    chunk does not hold back schedule-ahead."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        enable_chunked_prefill=False,
+        long_prefill_token_threshold=400,
+    )
+    requests = create_requests(num_requests=2, num_tokens=800)
+    for request in requests:
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[requests[0].request_id] == 800
+    assert not output.has_uncapped_lone_prefill
+
+
 @pytest.mark.parametrize(
     ("pipeline_parallel_size", "data_parallel_size"),
     [(4, 1), (1, 2)],
