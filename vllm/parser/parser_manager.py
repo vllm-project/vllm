@@ -16,6 +16,19 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Reasoning delimiter tokens that are silently stripped by detokenization
+# (`skip_special_tokens=True`) when marked `special=True` in tokenizer config
+# without a `--reasoning-parser` configured.
+_SPECIAL_REASONING_DELIMITERS: tuple[str, ...] = (
+    "<think>",
+    "</think>",
+    "<|thought|>",
+    "<|end_of_thought|>",
+    "[/THINK]",
+    "<|END_OF_THINKING|>",
+    "</thought>",
+)
+
 
 def _unified_parser_cls(
     split_parser_cls: type[ReasoningParser] | type[ToolParser],
@@ -155,7 +168,46 @@ class ParserManager:
                 reasoning_parser_name=reasoning_parser_name,
                 model_name=model_name,
             )
+        has_reasoning_parser = (
+            parser_cls is not None and parser_cls.reasoning_parser_cls is not None
+        )
+        if tokenizer is not None and not has_reasoning_parser:
+            cls._warn_unparsed_special_reasoning_tokens(
+                tokenizer,
+                model_name=model_name,
+            )
         return parser_cls
+
+    @classmethod
+    def _warn_unparsed_special_reasoning_tokens(
+        cls,
+        tokenizer: TokenizerLike,
+        model_name: str | None = None,
+    ) -> None:
+        """Warn once at startup when reasoning delimiters are special tokens
+        and no reasoning parser is enabled."""
+        raw_specials = getattr(tokenizer, "all_special_tokens", None)
+        if not raw_specials:
+            return
+        special_set = {
+            tok if isinstance(tok, str) else getattr(tok, "content", str(tok))
+            for tok in raw_specials
+        }
+        matched = [tok for tok in _SPECIAL_REASONING_DELIMITERS if tok in special_set]
+        if not matched:
+            return
+        model_desc = f" for {model_name!r}" if model_name else ""
+        logger.warning_once(
+            "Tokenizer%s marks reasoning delimiter token(s) %s as special "
+            "tokens, but no --reasoning-parser is configured. With default "
+            "OpenAI serving settings (skip_special_tokens=True), these "
+            "delimiters will be silently stripped and chain-of-thought text "
+            "will merge into message.content without separation. Pass "
+            "--reasoning-parser <parser> if you intend to serve thinking/"
+            "reasoning responses.",
+            model_desc,
+            ", ".join(repr(tok) for tok in matched),
+        )
 
     @classmethod
     def _compose_parser(
