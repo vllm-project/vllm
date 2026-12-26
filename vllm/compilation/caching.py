@@ -438,6 +438,11 @@ def compute_env_and_config_hashes(
     env_factors = envs.compile_factors()
     env_hash = hash_factors(env_factors)
     config_factors = vllm_config.compile_factors()
+    # Not part of `VllmConfig.compile_factors()`, which carries no device
+    # identity; a platform without such factors keeps its cache keys.
+    platform_factors = current_platform.compile_factors()
+    if platform_factors:
+        config_factors["platform"] = platform_factors
     config_hash = hash_factors(config_factors)
     return env_hash, config_hash, env_factors, config_factors
 

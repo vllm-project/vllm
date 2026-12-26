@@ -639,6 +639,13 @@ class Platform:
         raise NotImplementedError
 
     @classmethod
+    def compile_factors(cls) -> dict[str, object]:
+        """Device properties the compiled graph depends on that the torch and
+        vLLM factors do not capture. They are added to the compile cache key.
+        """
+        return {}
+
+    @classmethod
     def get_all_gpu_pci_bus_ids(cls) -> dict[int, str]:
         """Return a mapping of device index to PCI bus ID string.
 
