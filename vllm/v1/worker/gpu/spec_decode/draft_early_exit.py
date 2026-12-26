@@ -71,7 +71,6 @@ class DraftEarlyExit:
         *,
         fused_full_decode_graphs: bool,
         has_acceptance_estimator: bool,
-        advances_draft_positions: bool,
     ) -> None:
         """The loop runs only in FULL CUDA graphs of the fused draft decode."""
         if not fused_full_decode_graphs:
@@ -83,10 +82,6 @@ class DraftEarlyExit:
             raise ValueError(
                 "draft_early_exit needs the acceptance estimator of adaptive "
                 "verification to score each draft."
-            )
-        if not advances_draft_positions:
-            raise ValueError(
-                "draft_early_exit needs draft steps that advance their positions."
             )
 
     def capture_collectives(

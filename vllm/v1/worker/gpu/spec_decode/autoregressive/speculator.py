@@ -68,7 +68,6 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                     and self.decode_cudagraph_manager.needs_capture()
                 ),
                 has_acceptance_estimator=self.acceptance_estimator is not None,
-                advances_draft_positions=self.advance_draft_positions,
             )
 
     @abstractmethod
@@ -360,8 +359,11 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_speculative_steps: int,
     ) -> None:
         if self.early_exit is not None and torch.cuda.is_current_stream_capturing():
-            # Draft early exit requires draft steps that advance their positions,
-            # so every iteration updates the metadata.
+            # Fixed-position drafters read the same target KV at every step.
+            if not self.advance_draft_positions and attn_metadata is not None:
+                self._prepare_decode_metadata(
+                    attn_metadata, num_reqs, num_tokens_padded
+                )
             self.early_exit.capture_loop(
                 functools.partial(
                     self._fused_decode_step,
@@ -372,7 +374,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                     num_tokens_across_dp,
                     cudagraph_runtime_mode,
                     num_speculative_steps,
-                    update_metadata=True,
+                    update_metadata=self.advance_draft_positions,
                 ),
                 current_draft_step=self.current_draft_step,
                 confidences=self.draft_token_confidence_probs,
@@ -396,6 +398,20 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 step=step,
             )
 
+    def _prepare_decode_metadata(
+        self,
+        attn_metadata: dict[str, Any],
+        num_reqs: int,
+        num_tokens_padded: int,
+    ) -> None:
+        self.block_tables.compute_slot_mappings(
+            self.idx_mapping[:num_reqs],
+            self.input_buffers.query_start_loc[: num_reqs + 1],
+            self.input_buffers.positions[:num_reqs],
+            num_tokens_padded,
+        )
+        self._update_draft_decode_metadata(attn_metadata, num_reqs)
+
     def _fused_decode_step(
         self,
         num_reqs: int,
@@ -416,13 +432,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         the GPU instead.
         """
         if attn_metadata is not None and update_metadata:
-            self.block_tables.compute_slot_mappings(
-                self.idx_mapping[:num_reqs],
-                self.input_buffers.query_start_loc[: num_reqs + 1],
-                self.input_buffers.positions[:num_reqs],
-                num_tokens_padded,
-            )
-            self._update_draft_decode_metadata(attn_metadata, num_reqs)
+            self._prepare_decode_metadata(attn_metadata, num_reqs, num_tokens_padded)
 
         if step is not None:
             self.current_draft_step.fill_(step)
