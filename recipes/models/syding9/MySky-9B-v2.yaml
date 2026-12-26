@@ -1,0 +1,184 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: "MySky-9B-v2"
+  slug: "mysky-9b-v2"
+  provider: "MINT-SJTU"
+  description: "Full-duplex 9B local desktop GUI agent adapted from Qwen3.5-9B with native <|silent|>/<|respond|> gating and compact 1-line atomic actions."
+  date_added: 2026-12-25
+  date_updated: 2026-12-25
+  tasks:
+    - multimodal
+  performance_headline: "Single-GPU 9B full-duplex desktop GUI agent — ~186–415 ms/step with prefix caching and native <|silent|> gating"
+  related_recipes:
+    - "Qwen/Qwen3.5-9B"
+
+model:
+  model_id: "syding9/MySky-9B-v2"
+  min_vllm_version: "0.19.0"
+  architecture: dense
+  parameter_count: "9B"
+  active_parameters: "9B"
+  context_length: 262144
+  base_args:
+    - "--trust-remote-code"
+    - "--enable-prefix-caching"
+    - "--max-model-len"
+    - "12288"
+    - "--max-num-seqs"
+    - "2"
+    - "--max-num-batched-tokens"
+    - "4096"
+    - "--limit-mm-per-prompt"
+    - '{"image": 6, "video": 0}'
+  base_env: {}
+
+variants:
+  default:
+    precision: bf16
+    # model.safetensors.index.json total_size = 18.82 GB × 1.2 -> 23 GB.
+    vram_minimum_gb: 23
+    description: "Full BF16 weights (18.82 GB) — single 24 GB+ GPU (~21.3 GiB active VRAM at 12,288 context)"
+  fp8_online:
+    label: "Online FP8 (Per-Tensor)"
+    precision: fp8
+    # Online per-tensor FP8 Marlin W8A16 loads ~11.52 GB weights × 1.2 -> 14 GB.
+    vram_minimum_gb: 14
+    min_vllm_version: "0.35.0"
+    description: "Online per-tensor FP8 weight quantization (~16.5 GiB active VRAM with CUDA graphs) — comfortable headroom on a single 24 GB GPU"
+    extra_args:
+      - "--quantization"
+      - "fp8_per_tensor"
+
+compatible_strategies:
+  - single_node_tp
+
+hardware_overrides: {}
+
+strategy_overrides:
+  single_node_tp:
+    tp: 1
+
+troubleshooting:
+  - title: "assert num_cache_lines >= batch"
+    when: { hardware: [nvidia, amd] }
+    body: |
+      The CUDA graph capture size is larger than the hybrid Mamba cache. Reduce
+      `--max-cudagraph-capture-size` (default 512) or keep `--max-num-seqs 2`;
+      see [vllm#34571](https://github.com/vllm-project/vllm/pull/34571).
+  - title: "Out of memory during warmup on 24 GB GPUs in BF16"
+    when: { variants: [default] }
+    body: |
+      Switch to the `fp8_online` variant (`--quantization fp8_per_tensor`,
+      ~16.5 GiB active VRAM with CUDA graphs) or add `--enforce-eager` when
+      serving BF16 on a tight 24 GB GPU.
+
+guide: |
+  ## Overview
+
+  [MySky-9B-v2](https://huggingface.co/syding9/MySky-9B-v2) is a 9B dense
+  multimodal full-duplex desktop GUI agent adapted from
+  [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B)
+  (`Qwen3_5ForConditionalGeneration`). It predicts compact 1-line atomic desktop
+  actions (`skydive_17`, normalized `[0, 1000]` coordinates) and decides turn by
+  turn whether to stay `<|silent|>` (token ID `248070`) or emit `<|respond|>`
+  followed by an action.
+
+  ## Prerequisites
+
+  - **vLLM version:** `>= 0.19.0` for BF16 (`default`); `>= 0.35.0` for online
+    per-tensor FP8 (`fp8_online`, `--quantization fp8_per_tensor`) or optional
+    offline `compressed-tensors` Selective FP8 / Mixed NVFP4 checkpoints.
+  - **Hardware:** Single 24 GB+ NVIDIA GPU (Ampere `sm_80` or newer, e.g.,
+    RTX 4090 / A100 / A800 / H100) for BF16 or online FP8; single 12–16 GB+
+    GPU when using the optional offline Selective FP8 / NVFP4 exporters below.
+
+  ### Verification Notes
+
+  Tested end-to-end on NVIDIA A100-SXM4-80GB (vLLM `0.35.0`, both full GPU and
+  under a 24 GB VRAM cap), NVIDIA A800-SXM4-80GB (vLLM `0.19.0`, BF16), and
+  consumer RTX 4090 (vLLM `0.35.0`, offline `compressed-tensors` quantization)
+  driving a live desktop over the [MySky](https://github.com/MINT-SJTU/MySky)
+  `vllm_mysky` full-duplex gateway:
+
+  - **Online FP8 (`--quantization fp8_per_tensor`, Marlin W8A16 + CUDA graphs):**
+    `10.73 GiB` loaded weights, `16.46 GiB` active peak VRAM, `106,231` KV cache
+    tokens, `~200–415 ms` per active step, and `~78 ms` per passive `<|silent|>`
+    frame.
+  - **BF16 (CUDA graphs):** `17.57 GiB` loaded weights, `21.30 GiB` active peak
+    VRAM, `60,647` KV cache tokens, `~200 ms` warm multi-turn latency.
+  - **Optional offline quantization for 12–16 GB / 24 GB consumer GPUs:** For
+    tighter VRAM budgets, the MySky repository provides offline
+    `compressed-tensors` exporters (`scripts/export_selective_fp8.py` at
+    `~11.1 GiB` and `scripts/export_selective_fp4.py` at `~9.2 GiB` mixed
+    FP8+NVFP4 / `~8.35 GiB` pure NVFP4) that preserve vision, embedding, and
+    Gated DeltaNet narrow gates in BF16 and run unmodified on vLLM
+    (`186.17 ms` warm 12-token E2E on RTX 4090 in single-frame `Compact1f` mode;
+    see the [Single-GPU Deployment Guide](https://github.com/MINT-SJTU/MySky/blob/main/docs/SINGLE_GPU_DEPLOYMENT.md)).
+  - **Prefix caching & streaming preemption:** Keeping history append-only with
+    batch eviction (retain 6 recent screenshots, evict oldest 3 on overflow) and
+    leaving passive `<|silent|>` turns uncommitted preserves KV prefix reuse
+    across turns; closing the streaming HTTP request cancels in-flight
+    generation immediately on voice barge-in.
+
+  ## Client Usage
+
+  MySky-9B-v2 uses standard OpenAI Chat Completions streaming
+  (`/v1/chat/completions`) with `image_url` frames and non-thinking mode
+  (`enable_thinking: false`).
+
+  - **Active / user-steered turn:** Suppress `<|silent|>` (`248070`) via
+    `logit_bias={"248070": -100}` so the model emits `<|respond|>` followed by
+    a 1-line `skydive_17` action (e.g., `move 594,272` / `click` / `text ...` /
+    `stop`).
+  - **Passive monitoring frame:** Omit `logit_bias` and include `248070` in
+    `stop_token_ids` so idle frames terminate in 1 token on `<|silent|>`.
+
+  ```python
+  import base64
+  from pathlib import Path
+  from openai import OpenAI
+
+  client = OpenAI(api_key="EMPTY", base_url="http://localhost:8000/v1")
+  img_b64 = base64.b64encode(Path("screen.jpg").read_bytes()).decode("ascii")
+
+  stream = client.chat.completions.create(
+      model="syding9/MySky-9B-v2",
+      stream=True,
+      temperature=0.0,
+      max_tokens=128,
+      logit_bias={"248070": -100},  # omit on passive monitoring frames
+      messages=[
+          {
+              "role": "user",
+              "content": [
+                  {
+                      "type": "image_url",
+                      "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"},
+                  },
+                  {"type": "text", "text": "Goal: Click the green Code button."},
+              ],
+          }
+      ],
+      extra_body={
+          "chat_template_kwargs": {"enable_thinking": False},
+          "stop_token_ids": [248070, 248046],
+          "skip_special_tokens": False,
+          "include_stop_str_in_output": True,
+      },
+  )
+  for chunk in stream:
+      delta = chunk.choices[0].delta.content if chunk.choices else None
+      if delta:
+          print(delta, end="", flush=True)
+  ```
+
+  For the full desktop runtime, on-device voice barge-in, and `vllm_mysky`
+  full-duplex gateway, see [MINT-SJTU/MySky](https://github.com/MINT-SJTU/MySky).
+
+  ## References
+
+  - [Model card (`syding9/MySky-9B-v2`)](https://huggingface.co/syding9/MySky-9B-v2)
+  - [MySky repository (desktop runtime & `vllm_mysky` gateway)](https://github.com/MINT-SJTU/MySky)
+  - [Single-GPU selective FP8 / Mixed NVFP4 deployment guide](https://github.com/MINT-SJTU/MySky/blob/main/docs/SINGLE_GPU_DEPLOYMENT.md)
+  - [MySky project page](https://mint-sjtu.github.io/MySky/)
+  - [Base architecture (`Qwen/Qwen3.5-9B`)](https://huggingface.co/Qwen/Qwen3.5-9B)
