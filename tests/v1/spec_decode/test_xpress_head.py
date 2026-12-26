@@ -201,6 +201,174 @@ def test_latent_pass_matches_reference(
     torch.testing.assert_close(lat.float(), expected, atol=2**-6, rtol=1.6e-2)
 
 
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="needs CUDA, ROCm or XPU",
+)
+def test_fused_topc_argmax_nan_and_finite():
+    # C=5 < BLOCK_C=8 exercises padded lanes in _xpress_topc_argmax_to_blk_kernel.
+    n, bm1, c = 5, 1, 5
+    dtype = torch.bfloat16
+    base = torch.zeros((n, bm1, c), device=DEVICE, dtype=dtype)
+    bias = torch.zeros_like(base)
+
+    # Row 0: all NaN; must pick its own candidate and never leak row 1's sentinel.
+    base[0, 0].fill_(float("nan"))
+    # Row 1: mixed NaN + finite with finite max at index 2 (not index 0).
+    base[1, 0] = torch.tensor(
+        [float("nan"), -5.0, 4.0, float("nan"), -1.0], device=DEVICE, dtype=dtype
+    )
+    # Row 2: mixed NaN + finite with NaN placed after the finite max at index 0.
+    base[2, 0] = torch.tensor(
+        [10.0, float("nan"), 1.0, 2.0, float("nan")], device=DEVICE, dtype=dtype
+    )
+    bias[2, 0] = torch.tensor([0.0, 0.0, 3.0, 0.0, 0.0], device=DEVICE, dtype=dtype)
+    # Row 3: all-finite control with a tie between indices 1 and 3 (tie-break left).
+    base[3, 0] = torch.tensor([-2.0, 1.5, 0.5, 2.5, -1.0], device=DEVICE, dtype=dtype)
+    bias[3, 0] = torch.tensor([0.0, 1.5, 0.5, 0.5, 0.0], device=DEVICE, dtype=dtype)
+    # Row 4 (last row): NaN produced by (+inf) + (-inf) at the end of the buffer.
+    base[4, 0].fill_(float("inf"))
+    bias[4, 0].fill_(float("-inf"))
+
+    cand = torch.arange(n * bm1 * c, device=DEVICE, dtype=torch.int64).view(n, bm1, c)
+    sentinel = 999999
+    cand[1, 0, 0] = sentinel
+    anchors = torch.arange(100, 100 + n, device=DEVICE, dtype=torch.int64)
+    blk = torch.full((n, bm1 + 1), -1, device=DEVICE, dtype=torch.int64)
+    blk[:, 0] = anchors
+
+    kernels.fused_topc_argmax_to_blk(base, bias, cand, blk)
+
+    assert torch.equal(blk[:, 0], anchors)
+    assert blk[0, 1].item() == cand[0, 0, 0].item()
+    assert blk[0, 1].item() != sentinel
+    assert blk[1, 1].item() == cand[1, 0, 2].item()
+    assert blk[2, 1].item() == cand[2, 0, 0].item()
+    expected_row3 = cand[3, 0, (base[3, 0] + bias[3, 0]).argmax().item()].item()
+    assert blk[3, 1].item() == expected_row3
+    assert blk[4, 1].item() == cand[4, 0, 0].item()
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="needs CUDA, ROCm or XPU",
+)
+@pytest.mark.parametrize(
+    "v,block_v",
+    [
+        # V % BLOCK_V != 0 and num_v_blocks = 3 < BLOCK_N = 64.
+        (150, 64),
+        # V % BLOCK_V != 0 and num_v_blocks = 66 > BLOCK_N = 64 (multi-block tail).
+        (1050, 16),
+    ],
+)
+def test_fused_add_argmax_nan_and_finite(v: int, block_v: int):
+    set_random_seed(0)
+    n, bm1 = 3, 2
+    rows = n * bm1
+    dtype = torch.bfloat16
+    num_v_blocks = (v + block_v - 1) // block_v
+
+    base = torch.zeros((rows, v), device=DEVICE, dtype=dtype)
+    bias = torch.zeros((rows, v), device=DEVICE, dtype=dtype)
+
+    # Row 0: all NaN across every vocab chunk.
+    base[0].fill_(float("nan"))
+    # Row 1: all NaN except a single finite negative value in the last partial chunk.
+    base[1].fill_(float("nan"))
+    base[1, v - 1] = -100.0
+    # Row 2: finite max in chunk 0 followed by NaN in the rest of the row.
+    base[2].fill_(float("nan"))
+    base[2, 5] = 12.0
+    # Row 3: all-finite random logits control.
+    base[3] = torch.randn(v, device=DEVICE, dtype=dtype)
+    bias[3] = torch.randn(v, device=DEVICE, dtype=dtype)
+    # Row 4: all-finite cross-chunk tie (tie-break left must pick index 3).
+    base[4].fill_(-1.0)
+    base[4, 3] = 5.0
+    base[4, v - 1] = 5.0
+    # Row 5 (last row): all NaN from (+inf) + (-inf).
+    base[5].fill_(float("inf"))
+    bias[5].fill_(float("-inf"))
+
+    out_val = torch.empty((rows, num_v_blocks), device=DEVICE, dtype=torch.float32)
+    out_idx = torch.empty((rows, num_v_blocks), device=DEVICE, dtype=torch.int64)
+    anchors = torch.arange(200, 200 + n, device=DEVICE, dtype=torch.int64)
+    blk = torch.full((n, bm1 + 1), -1, device=DEVICE, dtype=torch.int64)
+    blk[:, 0] = anchors
+
+    kernels.fused_add_argmax_to_blk(base, bias, out_val, out_idx, blk, block_v=block_v)
+
+    assert torch.equal(blk[:, 0], anchors)
+    assert not torch.isnan(out_val).any()
+    assert ((out_idx >= 0) & (out_idx < v)).all()
+
+    got = blk[:, 1:].reshape(rows)
+    assert ((got >= 0) & (got < v)).all()
+    assert got[0].item() == 0
+    assert got[1].item() == v - 1
+    assert got[2].item() == 5
+    assert got[3].item() == (base[3] + bias[3]).argmax().item()
+    assert got[4].item() == 3
+    assert got[5].item() == 0
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="needs CUDA, ROCm or XPU",
+)
+@pytest.mark.parametrize("num_chunks", [5, 67])
+def test_add_argmax_reduce_kernel_direct_nan(num_chunks: int):
+    # Directly feed NaN into _xpress_add_argmax_reduce_to_blk_kernel with
+    # num_chunks % BLOCK_N != 0 (BLOCK_N=64) to verify zero OOB cross-row leak.
+    n, bm1 = 5, 1
+    tail_start = (num_chunks // 64) * 64
+    out_val = torch.full(
+        (n, num_chunks), float("nan"), device=DEVICE, dtype=torch.float32
+    )
+    # Row 0: all NaN (out_idx starts at 1, so zero-init cannot pass by coincidence).
+    # Row 1: finite value before trailing NaNs in the partial tail chunk;
+    # unguarded tl.argmax would read and store row 2's sentinel at out_idx[2, 0].
+    out_val[1, tail_start] = -5.0
+    # Row 2: all NaN except a finite value at the final valid chunk.
+    out_val[2, -1] = -5.0
+    # Row 3: finite winner in iteration 0 followed by raw NaNs (including
+    # iteration 1 when num_chunks=67) so later NaN chunks never clobber it.
+    out_val[3, 0] = 3.0
+    # Row 4 (last row): all NaN at the end of the buffer.
+
+    out_idx = torch.arange(
+        1, 1 + n * num_chunks, device=DEVICE, dtype=torch.int64
+    ).view(n, num_chunks)
+    sentinel = 999999
+    out_idx[1, tail_start] = 42
+    out_idx[2, 0] = sentinel
+    out_idx[2, -1] = 55
+    out_idx[3, 0] = 66
+    out_idx[4, 0] = 77
+
+    blk = torch.full((n, bm1 + 1), -1, device=DEVICE, dtype=torch.int64)
+    kernels._xpress_add_argmax_reduce_to_blk_kernel[(n,)](
+        out_val,
+        out_idx,
+        blk,
+        num_chunks,
+        bm1,
+        out_val.stride(0),
+        out_idx.stride(0),
+        BLOCK_N=64,
+        num_warps=1,
+    )
+
+    assert blk[0, 1].item() == out_idx[0, 0].item()
+    assert blk[0, 1].item() != sentinel
+    assert blk[1, 1].item() == 42
+    assert blk[1, 1].item() != sentinel
+    assert blk[2, 1].item() == 55
+    assert blk[3, 1].item() == 66
+    assert blk[4, 1].item() == 77
+
+
 def _head(
     seed: int = 0,
     device: str | torch.device = "cpu",
