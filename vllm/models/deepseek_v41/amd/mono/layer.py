@@ -32,6 +32,7 @@ from .attention.device import (
     CM_DEV,
     THREADS,
     DualBase,
+    first_task,
     gstore,
     kernel_symbol,
     memrealtime,
@@ -52,6 +53,7 @@ from .attention.plan import (
     on_copy,
 )
 from .common.arch import GFX942, k2_ctas
+from .common.grid import GRID_MAX
 from .common.mx import clamp_fp8
 from .common.ops import (
     bf16_pair,
@@ -63,7 +65,7 @@ from .common.ops import (
     uniform,
     xshfl,
 )
-from .common.plan import FAST_CTAS, first_task, key_tuple
+from .common.plan import FAST_CTAS, key_tuple
 from .common.sync import Mailbox, dense_put, preg, publish, sreg
 from .sources import SOURCES
 from .stages import gemv as stages_gemv
@@ -101,7 +103,8 @@ COUNTER_WORDS = len(COUNTERS) * 256
 # the epoch buffer, in words: the epoch, a mark a CTA (back.EPOCH_MARKS), then on
 # lines of their own the MoE's counters
 EPOCH_COUNTERS = -(-(mb_back.EPOCH_MARKS + BLOCKS) // 64) * 64
-assert mb_back.EPOCH_MARKS + FAST_CTAS <= EPOCH_COUNTERS
+# the fast build (304 CUs) takes the 256-CTA grid's room; an 80-CU grid has none
+assert BLOCKS < GRID_MAX or mb_back.EPOCH_MARKS + FAST_CTAS <= EPOCH_COUNTERS
 EPOCH_WORDS = EPOCH_COUNTERS + COUNTER_WORDS
 # A timeline build of K2 stamps the clock into one record of K2_POINTS i64 a
 # CTA. The attention back uses points 0 .. BACK_POINTS - 1. The FFN seam's
@@ -675,7 +678,9 @@ def _k1_tasks(key: MonoBuild):
         # the gates on CTAs without a wqkv part (past the front's key-table /
         # qkv CTAs) while they fit: on a wqkv CTA a gate holds up its partials
         GATE0 = n_wqkv + s
-    assert GATE0 + s <= BLOCKS
+    # A smaller grid wraps the norm and gate tasks round after the slices: both
+    # wait on the slices only (LIN, PMIX), never on later work.
+    assert GATE0 + s <= BLOCKS or BLOCKS < GRID_MAX
     return NORM0, GATE0
 
 
@@ -1834,7 +1839,7 @@ def build_mono_k2(key: MonoBuild):
     BackM = mb_back.back_lds_members(s, Dims(tp))
     SplitLds, GemvLds = BackM["split"], BackM["gemv"]
     MoeLds = moe.moe_smem(s, rs, False)
-    assert SLICES + 2 * s <= BLOCKS
+    assert BLOCKS < GRID_MAX or SLICES + 2 * s <= BLOCKS
     SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp), _k2_sq(key))
 
     @fx.union
@@ -2112,7 +2117,7 @@ def build_mono_ffn(key: MonoBuild):
     assert rs.experts // 64 in SORT_NETS
     MoeLds = moe.moe_smem(s, rs, False)
     half = peer_half_bytes(tp)
-    assert SLICES + 2 * s <= BLOCKS
+    assert BLOCKS < GRID_MAX or SLICES + 2 * s <= BLOCKS
     SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
 
     @fx.union

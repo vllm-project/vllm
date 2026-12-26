@@ -28,8 +28,8 @@ from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
 from .common.arch import GFX942, k2_ctas
+from .common.grid import BLOCKS
 from .common.numa import numa_k
-from .common.plan import BLOCKS
 from .layer import (
     DUAL_EXTRA,
     EPOCH_WORDS,
