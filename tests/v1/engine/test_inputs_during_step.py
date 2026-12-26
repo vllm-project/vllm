@@ -109,10 +109,17 @@ def test_other_inputs_and_those_after_them_wait_for_step(barrier):
     assert engine.input_queue.empty()
 
 
-def test_executor_failure_raises_while_waiting():
+@pytest.mark.parametrize(
+    "request_type,message",
+    [
+        (EXECUTOR_FAILED, "Executor failed"),
+        (EngineCoreRequestType.INPUT_THREAD_FAILED, "Input socket thread failed"),
+    ],
+)
+def test_failure_raises_while_waiting(request_type, message):
     engine, _ = make_engine(handle=False)
-    engine.input_queue.put((EXECUTOR_FAILED, b""))
-    with pytest.raises(RuntimeError, match="Executor failed"):
+    engine.input_queue.put((request_type, None))
+    with pytest.raises(RuntimeError, match=message):
         engine._wait_for_output(PollableFuture(ready_after=1000))
 
 
