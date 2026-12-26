@@ -3161,6 +3161,35 @@ def test_partial_lookup_defers_only_for_viable_pending_boundary(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("num_tokens", [14, 18])
+@pytest.mark.parametrize(
+    "reply,expected", [(LookupResult.HIT, 12), (LookupResult.MISS, 8)]
+)
+def test_partial_lookup_retries_longer_tail_before_using_shorter_hit(
+    num_tokens, reply, expected
+):
+    """A shorter resident tail must not end an outstanding longer lookup."""
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=num_tokens, block_size=4)
+    scheduler.on_new_request(request)
+    longer = LookupResult.RETRY
+
+    def lookup(key, req_context):
+        end = _end_token(scheduler, request, key)
+        # With a complete attention chunk both tails lie below the anchor.
+        if end == 16 and get_offload_group_idx(key) == 0:
+            return LookupResult.HIT
+        if end == 12:
+            return longer if get_offload_group_idx(key) == 0 else LookupResult.HIT
+        return LookupResult.HIT if end == 8 else LookupResult.MISS
+
+    _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    longer = reply
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (expected, True)
+
+
+@pytest.mark.cpu_test
 def test_deferred_load_keeps_its_plan_live():
     """An accepted async load whose callback the core defers keeps its plan
     live, so the end-of-step hook does not release the pins it will rely on."""
