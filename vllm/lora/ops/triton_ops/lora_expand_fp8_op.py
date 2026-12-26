@@ -296,7 +296,9 @@ def _lora_expand_fp8(
     use_gdc = False  # supports_pdl(inputs.device)
     # Get scale strides
     if a_scale is not None:
-        a_scale_m_stride = a_scale.stride(0) if a_scale.dim() > 1 else 0
+        # 1D scales with more than one element are per-token, shape (num_tokens,)
+        per_token = a_scale.dim() > 1 or a_scale.numel() > 1
+        a_scale_m_stride = a_scale.stride(0) if per_token else 0
         a_scale_k_stride = a_scale.stride(-1) if a_scale.dim() > 1 else 0
     else:
         a_scale_m_stride = 0

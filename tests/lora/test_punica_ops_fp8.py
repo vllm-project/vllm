@@ -958,3 +958,56 @@ def test_lora_expand_fp8(
         group_k=group_k,
         group_n=group_n,
     )
+
+
+@pytest.mark.parametrize("op", ["shrink", "expand"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_lora_fp8_1d_per_token_a_scale(op: str, device: str):
+    """Per-token activation scales of shape (num_tokens,) must give the output of
+    shape (num_tokens, 1), not dequantize every token with the first scale."""
+    torch.set_default_device(device)
+    set_random_seed(0)
+    generate = generate_fp8_shrink_data if op == "shrink" else generate_fp8_expand_data
+    data = generate(4, 512, 4, 16, 8, 1, torch.bfloat16, device, "per_channel")
+    total_tokens = data["total_tokens"]
+    lora_meta = LoRAKernelMeta.make(
+        max_loras=4, max_num_tokens=total_tokens, device=device
+    )
+    lora_meta.prepare_tensors(data["token_lora_mapping"])
+    meta_args = lora_meta.meta_args(
+        token_nums=total_tokens, specialize_active_lora=False
+    )
+    quant = {"use_fp8_w8a8": True, "per_channel_quant": True}
+
+    outputs = []
+    for a_scale in (data["a_scale"], data["a_scale"].squeeze(1)):
+        out = data["out_tensor"].clone()
+        with _dict_lock:
+            if op == "shrink":
+                _LORA_A_PTR_DICT.clear()
+                _SHRINK_LORA_SCALE_PTR_DICT.clear()
+                triton_ops.lora_shrink_fp8(
+                    data["inputs_fp8"],
+                    data["lora_a_fp8"],
+                    out,
+                    *meta_args,
+                    0.5,
+                    data["b_scales"],
+                    a_scale=a_scale,
+                    **quant,
+                )
+            else:
+                _LORA_B_PTR_DICT.clear()
+                _EXPAND_LORA_SCALE_PTR_DICT.clear()
+                triton_ops.lora_expand_fp8(
+                    data["inputs_fp8"],
+                    data["lora_b_fp8"],
+                    out,
+                    *meta_args,
+                    data["b_scales"],
+                    a_scale=a_scale,
+                    **quant,
+                )
+        outputs.append(out)
+
+    torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)

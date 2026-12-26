@@ -334,6 +334,10 @@ def _lora_shrink_fp8(
         if a_scale is not None and a_scale.ndim == 2:
             a_scale_m_stride = a_scale.stride(0)
             a_scale_k_stride = a_scale.stride(1)
+        elif a_scale is not None and a_scale.ndim == 1 and a_scale.numel() > 1:
+            # Per-token scales of shape (num_tokens,)
+            a_scale_m_stride = a_scale.stride(0)
+            a_scale_k_stride = 0
         else:
             a_scale_m_stride = 0
             a_scale_k_stride = 0
