@@ -565,6 +565,7 @@ _MULTIMODAL_MODELS = {
         "MiniMaxM3SparseForConditionalGeneration",
     ),
     "MiniCPMO": ("minicpmo", "MiniCPMO"),
+    "MiniCPMO5_5": ("minicpmo5_5", "MiniCPMO5_5"),
     "MiniCPMOcrForConditionalGeneration": (
         "minicpm_ocr",
         "MiniCPMOcrForConditionalGeneration",

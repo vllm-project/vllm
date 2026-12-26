@@ -326,10 +326,14 @@ class MiniCPMOProcessingInfo(MiniCPMVProcessingInfo):
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {**super().get_supported_mm_limits(), "audio": None}
 
+    def get_audio_chunk_input(self, mm_kwargs: Mapping[str, object]) -> bool:
+        # Non-streaming chat uses one pair of markers per clip from 4.5 on.
+        return bool(mm_kwargs.get("chunk_input", self.get_model_version() < (4, 5)))
+
     def get_audio_placeholder(
         self,
         audio_lens: int,
-        chunk_input: bool = True,
+        chunk_input: bool,
         chunk_length: int = 1,
     ) -> str:
         hf_processor = self.get_hf_processor()
@@ -409,18 +413,6 @@ class MiniCPMODummyInputsBuilder(MiniCPMVDummyInputsBuilder[MiniCPMOProcessingIn
 
 
 class MiniCPMOMultiModalProcessor(MiniCPMVMultiModalProcessor[MiniCPMOProcessingInfo]):
-    def get_audio_prompt_texts(
-        self,
-        audio_lens: int,
-        chunk_input: bool = True,
-        chunk_length: int = 1,
-    ) -> str:
-        return self.info.get_audio_placeholder(
-            audio_lens,
-            chunk_input=chunk_input,
-            chunk_length=chunk_length,
-        )
-
     def process_audios(
         self,
         mm_data: Mapping[str, object],
@@ -440,7 +432,10 @@ class MiniCPMOMultiModalProcessor(MiniCPMVMultiModalProcessor[MiniCPMOProcessing
             audio_inputs = self._call_hf_processor_on_prompts(
                 prompts=[self.info.audio_pattern] * len(parsed_audios),
                 mm_data={"audios": [[audio] for audio in parsed_audios]},
-                mm_kwargs={**mm_kwargs, "chunk_input": True},
+                mm_kwargs={
+                    **mm_kwargs,
+                    "chunk_input": self.info.get_audio_chunk_input(mm_kwargs),
+                },
                 out_keys={"audio_features", "audio_feature_lens"},
             )
 
@@ -516,10 +511,11 @@ class MiniCPMOMultiModalProcessor(MiniCPMVMultiModalProcessor[MiniCPMOProcessing
             else:
                 audio_len = audios.get_audio_length(item_idx)
 
+            chunk_input = self.info.get_audio_chunk_input(hf_processor_mm_kwargs)
             return PromptUpdateDetails.select_token_ids(
                 cached_encode(
                     tokenizer,
-                    self.get_audio_prompt_texts(audio_len),
+                    self.info.get_audio_placeholder(audio_len, chunk_input=chunk_input),
                     add_special_tokens=False,
                 ),
                 unk_token_ids,
@@ -680,42 +676,13 @@ else:
     _MiniCPMOBaseModelBase = object
 
 
-class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
-    """Base mixin class for MiniCPM-O models with audio support."""
+class MiniCPMOAudioMixin:
+    """Audio tower shared by the legacy and Qwen3.5 vision backbones."""
 
-    # Unlike the vision-only MiniCPM-V models, audio weights are loaded here.
-    hf_to_vllm_mapper = WeightsMapper(orig_to_new_prefix={"tts": None})
-
-    packed_modules_mapping = {
-        "qkv_proj": [
-            "q_proj",
-            "k_proj",
-            "v_proj",
-        ],
-        "gate_up_proj": [
-            "gate_proj",
-            "up_proj",
-        ],
-    }
-
-    @classmethod
-    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-        if modality.startswith("image"):
-            return "(<image>./</image>)"
-        if modality.startswith("video"):
-            return "(<video>./</video>)"
-        if modality.startswith("audio"):
-            return "(<audio>./</audio>)"
-
-        raise ValueError("Only image, video or audio modality is supported")
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-
-        with self._mark_tower_model(vllm_config, "audio"):
-            self.apm = self.init_audio_module(
-                vllm_config=vllm_config, prefix=maybe_prefix(prefix, "apm")
-            )
+    if TYPE_CHECKING:
+        config: Any
+        embed_dim: int
+        apm: MiniCPMWhisperEncoder
 
     def init_audio_module(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # Do not use parameters temporarily
@@ -730,12 +697,6 @@ class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
         )
         self.audio_encoder_layer = -1
         return model
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loader = AutoWeightsLoader(self)
-        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-        self._ensure_resampler_device()
-        return loaded
 
     def subsequent_chunk_mask(
         self,
@@ -895,6 +856,60 @@ class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
             audio_feature_lens=audio_feature_lens,
         )
 
+    def _process_audio_input(
+        self,
+        audio_input: MiniCPMOAudioInputs,
+    ) -> torch.Tensor | list[torch.Tensor]:
+        if audio_input["type"] == "audio_embeds":
+            return audio_input["audio_embeds"]
+
+        assert isinstance(audio_input, MiniCPMOAudioFeatureInputs)
+        return self.get_audio_hidden_states(audio_input)
+
+
+class MiniCPMOBaseModel(MiniCPMOAudioMixin, _MiniCPMOBaseModelBase):
+    """Base mixin class for MiniCPM-O models with audio support."""
+
+    # Unlike the vision-only MiniCPM-V models, audio weights are loaded here.
+    hf_to_vllm_mapper = WeightsMapper(orig_to_new_prefix={"tts": None})
+
+    packed_modules_mapping = {
+        "qkv_proj": [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+        ],
+        "gate_up_proj": [
+            "gate_proj",
+            "up_proj",
+        ],
+    }
+
+    @classmethod
+    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+        if modality.startswith("image"):
+            return "(<image>./</image>)"
+        if modality.startswith("video"):
+            return "(<video>./</video>)"
+        if modality.startswith("audio"):
+            return "(<audio>./</audio>)"
+
+        raise ValueError("Only image, video or audio modality is supported")
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+        with self._mark_tower_model(vllm_config, "audio"):
+            self.apm = self.init_audio_module(
+                vllm_config=vllm_config, prefix=maybe_prefix(prefix, "apm")
+            )
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loader = AutoWeightsLoader(self)
+        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        self._ensure_resampler_device()
+        return loaded
+
     def _parse_and_validate_multimodal_inputs(
         self, **kwargs: object
     ) -> MiniCPMOMultiModalInputs:
@@ -912,16 +927,6 @@ class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
                 modalities["audios"] = self._parse_and_validate_audio_input(**kwargs)
 
         return modalities
-
-    def _process_audio_input(
-        self,
-        audio_input: MiniCPMOAudioInputs,
-    ) -> torch.Tensor | list[torch.Tensor]:
-        if audio_input["type"] == "audio_embeds":
-            return audio_input["audio_embeds"]
-
-        assert isinstance(audio_input, MiniCPMOAudioFeatureInputs)
-        return self.get_audio_hidden_states(audio_input)
 
     def _process_multimodal_inputs(self, modalities: Mapping[str, object]):
         base_modalities: MiniCPMVMultiModalInputs = {}

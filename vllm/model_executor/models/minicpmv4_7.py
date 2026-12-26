@@ -17,7 +17,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalFieldConfig
 from vllm.utils.torch_utils import token_ids_to_tensor
 
-from .minicpmv import MiniCPMVDummyInputsBuilder
+from .minicpmv import _I, MiniCPMVDummyInputsBuilder
 from .minicpmv4_6 import (
     MiniCPMV4_6ForConditionalGeneration,
     MiniCPMV4_6MultiModalProcessor,
@@ -61,7 +61,7 @@ class MiniCPMV4_7ProcessingInfo(MiniCPMV4_6ProcessingInfo):
         return super().get_image_max_slice_num()
 
 
-class MiniCPMV4_7MultiModalProcessor(MiniCPMV4_6MultiModalProcessor):
+class MiniCPMV4_7MultiModalProcessor(MiniCPMV4_6MultiModalProcessor[_I]):
     def _get_mm_fields_config(
         self,
         hf_inputs,
@@ -196,7 +196,7 @@ class MiniCPMV4_7ForConditionalGeneration(MiniCPMV4_6ForConditionalGeneration):
         if (
             not getattr(self, "_uses_canvas_mrope", False)
             or self._canvas_special_ids is None
-            or not mm_features
+            or not any(f.modality in ("image", "video") for f in mm_features)
         ):
             return _sequential_positions(seq_len), 0
 
@@ -565,17 +565,10 @@ def _compute_canvas_packed(
     gap_ok_ids = structural_ids | ({newline_id} if newline_id is not None else set())
 
     def _group_end_pos(g, s_end):
-        """First position after a group's trailing structural tokens.
-
-        Matches the transformers reference, which closes a span over every
-        marker in `markers` -- newlines included. The chat template joins
-        content parts with `\\n`, so an image followed by text always ends with
-        one; leaving it out moves that newline out of the canvas and pushes
-        every later position one step forward.
-        """
+        """Stop before any trailing newline so it gets a text position."""
         le = g["slices"][-1][1] if g["slices"] else g["thumbnail"][1]
         ge = le
-        while ge < s_end and ids_flat[ge].item() in gap_ok_ids:
+        while ge < s_end and ids_flat[ge].item() in structural_ids:
             ge += 1
         return min(ge, s_end)
 
