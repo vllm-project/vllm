@@ -40,7 +40,9 @@ namespace tensorrt_llm {
 
 template <int NRanks>
 struct LamportComm {
-  __device__ __forceinline__ LamportComm(void** workspace, int rank) {
+  __device__ __forceinline__ LamportComm(void** workspace, int rank,
+                                         uint8_t** s_data_bufs)
+      : data_bufs(s_data_bufs) {
     counter_ptr = &reinterpret_cast<int*>(workspace[NRanks * 3])[0];
     flag_ptr = &reinterpret_cast<int*>(workspace[NRanks * 3])[2];
     clear_ptr = &reinterpret_cast<int64_t*>(workspace[NRanks * 3 + 1])[0];
@@ -49,10 +51,12 @@ struct LamportComm {
     clear_size = *clear_ptr;
     int data_offset = flag_value % 3;
     int clear_offset = (flag_value + 2) % 3;
-    for (int r = 0; r < NRanks; ++r) {
+    for (int r = threadIdx.x; r < NRanks; r += blockDim.x) {
       data_bufs[r] = reinterpret_cast<uint8_t*>(workspace[2 * NRanks + r]) +
                      data_offset * comm_size;
     }
+    self_data_buf = reinterpret_cast<uint8_t*>(workspace[2 * NRanks + rank]) +
+                    data_offset * comm_size;
     clear_buf = reinterpret_cast<uint8_t*>(workspace[2 * NRanks + rank]) +
                 clear_offset * comm_size;
     __syncthreads();
@@ -74,7 +78,8 @@ struct LamportComm {
   int* counter_ptr;
   int* flag_ptr;
   int64_t* clear_ptr;
-  uint8_t* data_bufs[NRanks];
+  uint8_t** data_bufs;
+  uint8_t* self_data_buf;
   uint8_t* clear_buf;
   int64_t clear_size;
   int flag_value;
@@ -246,7 +251,9 @@ __global__ void __launch_bounds__(1024)
   int tot_tokens = params.size_q / params.hidden_dim;
   float4 clear_vec = get_neg_zero();
 
-  LamportComm<NRanks> comm(params.workspace, params.rank);
+  __shared__ uint8_t* s_data_bufs[NRanks];
+  __shared__ float s_inv_rms;
+  LamportComm<NRanks> comm(params.workspace, params.rank, s_data_bufs);
   int clear_access = comm.clear_size / kElemsPerAccess<DType>;
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
@@ -269,26 +276,29 @@ __global__ void __launch_bounds__(1024)
       for (int r = 0; r < NRanks; ++r) {
         reinterpret_cast<float*>(
             comm.data_bufs[r])[(params.rank * tot_tokens) + token_id] =
-            (sum_variance);
+            sum_variance;
       }
-    }
 
-    bool done = false;
-    float vars_all_ranks[NRanks];
-    while (!done) {
-      done = true;
+      float total_variance = 0.F;
+      bool done = false;
+      while (!done) {
+        done = true;
+        total_variance = 0.F;
 #pragma unroll
-      for (int r = 0; r < NRanks; ++r) {
-        vars_all_ranks[r] = ld_global_volatile(&reinterpret_cast<float*>(
-            comm.data_bufs[params.rank])[(r * tot_tokens) + token_id]);
-        done &= !is_neg_zero(vars_all_ranks[r]);
+        for (int r = 0; r < NRanks; ++r) {
+          float v = ld_global_volatile(&reinterpret_cast<float*>(
+              comm.self_data_buf)[(r * tot_tokens) + token_id]);
+          done &= !is_neg_zero(v);
+          total_variance += v;
+        }
       }
+      s_inv_rms =
+          rsqrtf((total_variance / static_cast<float>(params.hidden_dim) /
+                  NRanks) +
+                 params.rms_eps);
     }
-    sum_variance = 0.F;
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      sum_variance += vars_all_ranks[r];
-    }
+    __syncthreads();
+    const float inv_rms = s_inv_rms;
 
     DType norm_weight[kElemsPerAccess<DType>];
     *reinterpret_cast<typename ElemsPerAccess<DType>::vec_type*>(norm_weight) =
@@ -297,12 +307,8 @@ __global__ void __launch_bounds__(1024)
 
 #pragma unroll
     for (int i = 0; i < kElemsPerAccess<DType>; ++i) {
-      vals[i] = static_cast<DType>(
-          static_cast<float>(vals[i]) *
-          rsqrtf(
-              (sum_variance / static_cast<float>(params.hidden_dim) / NRanks) +
-              params.rms_eps) *
-          static_cast<float>(norm_weight[i]));
+      vals[i] = static_cast<DType>(static_cast<float>(vals[i]) * inv_rms *
+                                   static_cast<float>(norm_weight[i]));
     }
 
     reinterpret_cast<float4*>(params.rms_norm_out)[idx] =
@@ -379,8 +385,9 @@ __global__ void __launch_bounds__(1024)
   __shared__ float block_reduce_sum[4][MINIMAX_REDUCE_RMS_WARP_SIZE + 1];
   __shared__ float global_scale_q[4];
   __shared__ float global_scale_k[4];
+  __shared__ uint8_t* s_data_bufs[NRanks];
 
-  LamportComm<NRanks> comm(params.workspace, params.rank);
+  LamportComm<NRanks> comm(params.workspace, params.rank, s_data_bufs);
 
   DType norm_weight[kElemsPerAccess<DType>]{};
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
@@ -487,7 +494,7 @@ __global__ void __launch_bounds__(1024)
         while (!done) {
           done = true;
           var_all_ranks = ld_global_volatile(&reinterpret_cast<float4*>(
-              comm.data_bufs[params.rank])[(tid * tot_groups * 2) + (2 * g)]);
+              comm.self_data_buf)[(tid * tot_groups * 2) + (2 * g)]);
           done &= !is_neg_zero(var_all_ranks);
         }
 
@@ -534,8 +541,8 @@ __global__ void __launch_bounds__(1024)
         while (!done) {
           done = true;
           var_all_ranks = ld_global_volatile(&reinterpret_cast<float4*>(
-              comm.data_bufs[params.rank])[(k_thread_idx * tot_groups * 2) +
-                                           (2 * g + 1)]);
+              comm.self_data_buf)[(k_thread_idx * tot_groups * 2) +
+                                  (2 * g + 1)]);
           done &= !is_neg_zero(var_all_ranks);
         }
 
