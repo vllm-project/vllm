@@ -282,7 +282,17 @@ def _as_audio_embedding_list(audio_embeds: object) -> list[torch.Tensor]:
 
 def _get_required_token_id(tokenizer: Any, token: str) -> int:
     token_id = tokenizer.convert_tokens_to_ids(token)
-    if token_id is None or (isinstance(token_id, int) and token_id < 0):
+    unk_token = getattr(tokenizer, "unk_token", None)
+    unk_token_id = getattr(tokenizer, "unk_token_id", None)
+    if (
+        token_id is None
+        or (isinstance(token_id, int) and token_id < 0)
+        or (
+            unk_token_id is not None
+            and token_id == unk_token_id
+            and token != unk_token
+        )
+    ):
         raise ValueError(f"Tokenizer is missing required token {token!r}.")
     return int(token_id)
 
