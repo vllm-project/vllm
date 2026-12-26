@@ -477,13 +477,20 @@ class InputProcessingContext:
         kwargs: Mapping[str, object],
         *,
         scope: Literal["images_kwargs", "videos_kwargs", "audio_kwargs"],
+        merge_config: bool = True,
     ) -> dict[str, Any]:
-        """Resolve the kwargs the Hugging Face processor passes to a modality."""
+        """Resolve the kwargs the Hugging Face processor passes to a modality.
+
+        Set `merge_config=False` when `kwargs` were already merged with the
+        configured `mm_processor_kwargs`.
+        """
+        if merge_config:
+            kwargs = self.get_merged_mm_kwargs(kwargs)
         try:
             return hf_processor._merge_kwargs(
                 hf_processor.valid_processor_kwargs,
                 tokenizer_init_kwargs=hf_processor.tokenizer.init_kwargs,
-                **self.get_merged_mm_kwargs(kwargs),
+                **kwargs,
             )[scope]
         except (AttributeError, TypeError, StrictDataclassError) as exc:
             raise ValueError("Invalid multimodal processor kwargs.") from exc
@@ -493,13 +500,20 @@ class InputProcessingContext:
         hf_processor: Callable[..., BatchFeature] | ProcessorMixin,
         data: Mapping[str, object],
         kwargs: Mapping[str, object] = {},
+        *,
+        merge_config: bool = True,
     ) -> BatchFeature:
         """Call `hf_processor` on the prompt `data`
         (text, image, audio...) with configurable options `kwargs`.
+
+        Set `merge_config=False` when `kwargs` were already merged with the
+        configured `mm_processor_kwargs`.
         """
         assert callable(hf_processor)
 
-        merged_kwargs = self.get_merged_mm_kwargs(kwargs)
+        merged_kwargs = (
+            self.get_merged_mm_kwargs(kwargs) if merge_config else dict(kwargs)
+        )
 
         allowed_kwargs = get_allowed_kwarg_only_overrides(
             hf_processor,

@@ -1348,7 +1348,10 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 hf_processor = self.info.get_hf_processor(**video_mm_kwargs)
                 video_processor = hf_processor.video_processor
                 video_kwargs = self.info.ctx.get_hf_processor_kwargs(
-                    hf_processor, video_mm_kwargs, scope="videos_kwargs"
+                    hf_processor,
+                    video_mm_kwargs,
+                    scope="videos_kwargs",
+                    merge_config=False,
                 )
                 patch_size = video_kwargs.get("patch_size", video_processor.patch_size)
                 merge_size = video_kwargs.get("merge_size", video_processor.merge_size)
@@ -1396,6 +1399,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                     hf_processor,
                     dict(text=self._get_hf_mm_text({"video": 1}), **video_mm_data),
                     video_mm_kwargs,
+                    merge_config=False,
                 )
 
                 video_pixels = video_outputs["pixel_values_videos"]
@@ -1421,9 +1425,6 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             non_video_scoped_kwargs = dict(non_video_mm_kwargs["videos_kwargs"])
             non_video_scoped_kwargs.pop("fps", None)
             non_video_scoped_kwargs.pop("num_frames", None)
-            # The context merges model defaults again when calling HF.
-            for key in self._get_per_video_lists(self._resolve_per_video_kwargs({})):
-                non_video_scoped_kwargs[key] = None
             non_video_mm_kwargs["videos_kwargs"] = non_video_scoped_kwargs
         # Videos were processed above, so drop their placeholders from the text.
         if videos and "text" in hf_data:
@@ -1435,6 +1436,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 self.info.get_hf_processor(**non_video_mm_kwargs),
                 hf_data,
                 non_video_mm_kwargs,
+                merge_config=False,
             )
         else:
             processed_data = BatchFeature()
