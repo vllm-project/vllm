@@ -24,7 +24,16 @@ ROUTER_WEIGHT_SCALE = 0.053
 
 def _requires_gfx950():
     if not rocm_bf16x3.platform_supported():
-        pytest.skip("ROCm bf16x3 router GEMM requires gfx950")
+        pytest.skip("ROCm bf16x3 router GEMM requires gfx950 or gfx1250")
+
+
+@pytest.fixture
+def on_gfx950(monkeypatch):
+    """The torch.mm path is gfx950 only; the is_supported checks below are
+    about its inputs, so they run as gfx950 on any host."""
+    import vllm.platforms.rocm as rocm_platform
+
+    monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: True)
 
 
 def _inputs(num_tokens, hidden_size, num_experts, seed=42, device="cuda"):
@@ -80,7 +89,7 @@ def test_split_does_not_mutate_input():
     assert torch.equal(w, original)
 
 
-def test_is_supported_rejects_ineligible_inputs():
+def test_is_supported_rejects_ineligible_inputs(on_gfx950):
     meta = torch.device("meta")
     x = torch.zeros(8192, 6144, dtype=torch.bfloat16, device=meta)
     w = torch.zeros(128, 6144, dtype=torch.float32, device=meta)
@@ -93,14 +102,66 @@ def test_is_supported_rejects_ineligible_inputs():
     assert not rocm_bf16x3.is_supported(x.T.contiguous().T, w)
 
 
-def test_is_supported_rejects_mismatched_devices():
+def test_is_supported_rejects_mismatched_devices(on_gfx950):
     """The weight can be offloaded while the activations are not."""
     x = torch.zeros(8192, 6144, dtype=torch.bfloat16, device="meta")
     w = torch.zeros(128, 6144, dtype=torch.float32)
     assert not rocm_bf16x3.is_supported(x, w)
 
 
-def test_is_supported_accepts_odd_expert_counts():
+def test_is_supported_is_gfx950_only(monkeypatch):
+    """gfx1250 sends every token count to AITER's gemm_a16w32."""
+    import vllm.platforms.rocm as rocm_platform
+
+    monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: False)
+    meta = torch.device("meta")
+    x = torch.zeros(8192, 6144, dtype=torch.bfloat16, device=meta)
+    w = torch.zeros(128, 6144, dtype=torch.float32, device=meta)
+    assert not rocm_bf16x3.is_supported(x, w)
+
+
+@pytest.mark.parametrize(
+    ("gfx950", "gfx1250", "supported"),
+    [(True, False, True), (False, True, True), (False, False, False)],
+)
+def test_platform_supported(monkeypatch, gfx950, gfx1250, supported):
+    import vllm.platforms.rocm as rocm_platform
+
+    monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: gfx950)
+    monkeypatch.setattr(rocm_platform, "on_gfx1250", lambda: gfx1250)
+    assert rocm_bf16x3.platform_supported() == supported
+
+
+def test_shape_supported_off_gfx1250_is_true(monkeypatch):
+    import vllm.platforms.rocm as rocm_platform
+
+    monkeypatch.setattr(rocm_platform, "on_gfx1250", lambda: False)
+    assert rocm_bf16x3.shape_supported(64, 2048)
+
+
+@pytest.mark.parametrize("tuned", [True, False])
+def test_shape_supported_on_gfx1250_follows_aiter_configs(monkeypatch, tuned):
+    gemm_a16w32 = pytest.importorskip("aiter.ops.triton.gemm.basic.gemm_a16w32")
+    import vllm.platforms.rocm as rocm_platform
+
+    monkeypatch.setattr(rocm_platform, "on_gfx1250", lambda: True)
+    monkeypatch.setattr(gemm_a16w32, "_get_config", lambda m, n, k: ({}, tuned))
+    assert rocm_bf16x3.shape_supported(128, 6144) == tuned
+
+
+def test_shape_supported_on_gfx1250_without_configs(monkeypatch):
+    gemm_a16w32 = pytest.importorskip("aiter.ops.triton.gemm.basic.gemm_a16w32")
+    import vllm.platforms.rocm as rocm_platform
+
+    def missing(m, n, k):
+        raise FileNotFoundError("no gfx1250 gemm_a16w32 configs")
+
+    monkeypatch.setattr(rocm_platform, "on_gfx1250", lambda: True)
+    monkeypatch.setattr(gemm_a16w32, "_get_config", missing)
+    assert not rocm_bf16x3.shape_supported(128, 6144)
+
+
+def test_is_supported_accepts_odd_expert_counts(on_gfx950):
     """Unlike a tl.arange-indexed kernel, torch.mm needs no power-of-two E."""
     meta = torch.device("meta")
     x = torch.zeros(8192, 6144, dtype=torch.bfloat16, device=meta)
