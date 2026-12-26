@@ -547,6 +547,20 @@ def _assert_positions_consistent(req, engine: PipelinedEngine) -> None:
         )
 
 
+def _record_scheduled_steps(scheduler: AsyncScheduler) -> list[set[str]]:
+    """Per step, the request ids that schedule() put in the batch."""
+    steps: list[set[str]] = []
+    schedule = scheduler.schedule
+
+    def recording_schedule(*args, **kwargs) -> SchedulerOutput:
+        output = schedule(*args, **kwargs)
+        steps.append(set(output.num_scheduled_tokens))
+        return output
+
+    scheduler.schedule = recording_schedule  # type: ignore[method-assign]
+    return steps
+
+
 @pytest.mark.parametrize("max_tokens", [1, 2, 5])
 @pytest.mark.parametrize("queue_size", [2, 3, 4])
 @pytest.mark.parametrize("num_spec", [0, 3])
@@ -639,6 +653,149 @@ def test_kv_pressure_preemption_with_inflight_output(num_spec: int):
         emitted = engine.emitted[req.request_id]
         assert list(req.output_token_ids) == emitted[:max_tokens]
         _assert_positions_consistent(req, engine)
+
+
+def test_self_preemption_waits_for_in_flight_output():
+    """A request that fails allocation does not preempt itself while its
+    previous step is still in flight.
+
+    With async scheduling, step N+1 is scheduled before the output of step N
+    is applied, so a request that finished in step N still holds its blocks
+    at that point. If the only preemption candidate is the request that just
+    failed allocation, preempting it frees blocks that its own allocation
+    cannot use (the request needs more than it holds) and costs it a full
+    prompt recompute, although its next token fits once step N's output is
+    applied. The request is skipped for one step instead.
+
+    Three 7-block prompts fill all but one block of the pool. All are
+    prefilled in step 1, where the first one also produces its only token.
+    When step 2 is scheduled that output has not returned: the first request
+    needs no more steps, the second takes the last block, and the third
+    cannot get a block for its first token.
+    """
+    prompt_tokens = 7 * 16  # block_size is 16
+    scheduler = _create_async_pp_scheduler(num_spec=0, pp_size=1, num_blocks=3 * 7 + 2)
+    (short,) = create_requests(
+        num_requests=1,
+        num_tokens=prompt_tokens,
+        max_tokens=1,
+        ignore_eos=True,
+        req_ids=["short"],
+    )
+    long_reqs = create_requests(
+        num_requests=2,
+        num_tokens=prompt_tokens,
+        max_tokens=16,
+        ignore_eos=True,
+        req_ids=["mid", "last"],
+    )
+    requests = (short, *long_reqs)
+    for request in requests:
+        scheduler.add_request(request)
+
+    steps = _record_scheduled_steps(scheduler)
+    engine = PipelinedEngine(scheduler, queue_size=2)
+    engine.run()
+
+    assert steps[0] == {"short", "mid", "last"}
+    # Step 2 is scheduled before step 1's output (which finishes "short") is
+    # applied: "last" cannot be scheduled and keeps its blocks.
+    assert steps[1] == {"mid"}
+    assert "last" in steps[2]
+
+    assert [request.num_preemptions for request in requests] == [0, 0, 0]
+    for request in requests:
+        assert request.is_finished()
+        # Nothing was preempted: delivered tokens are exactly the sampled ones.
+        assert list(request.output_token_ids) == engine.emitted[request.request_id]
+        _assert_positions_consistent(request, engine)
+    assert short.num_output_tokens == 1
+    assert [request.num_output_tokens for request in long_reqs] == [16, 16]
+
+
+def test_self_preemption_waits_only_while_output_is_in_flight():
+    """Deferring the self-preemption cannot stall the request: once its own
+    in-flight output is applied the request no longer waits, and preempts
+    itself if the allocation still fails.
+
+    Two 7-block prompts fill all but one block of the pool and both decode
+    for 16 tokens. In step 2 the first request takes the last block and the
+    second cannot get a block for its first token. Nothing finishes in step
+    1, so waiting does not help and the second request is preempted in the
+    next step, as before.
+    """
+    prompt_tokens = 7 * 16  # block_size is 16
+    scheduler = _create_async_pp_scheduler(num_spec=0, pp_size=1, num_blocks=2 * 7 + 2)
+    requests = create_requests(
+        num_requests=2,
+        num_tokens=prompt_tokens,
+        max_tokens=16,
+        ignore_eos=True,
+        req_ids=["first", "second"],
+    )
+    for request in requests:
+        scheduler.add_request(request)
+
+    steps = _record_scheduled_steps(scheduler)
+    engine = PipelinedEngine(scheduler, queue_size=2)
+    engine.run()
+
+    assert steps[0] == {"first", "second"}
+    assert steps[1] == {"first"}
+    # Step 3 is scheduled after step 1's output is applied. "second" has no
+    # in-flight tokens left, so it is preempted rather than skipped again.
+    assert steps[2] == {"first"}
+    assert steps[3] == {"first"}
+
+    assert [request.num_preemptions for request in requests] == [0, 1]
+    for request in requests:
+        assert request.is_finished()
+        assert request.num_output_tokens == 16
+        _assert_ordered_subset(
+            list(request.output_token_ids), engine.emitted[request.request_id]
+        )
+        _assert_positions_consistent(request, engine)
+
+
+def test_preempting_another_request_is_not_deferred():
+    """Only a self-preemption is deferred. Preempting the youngest request so
+    that an older one gets its block is unchanged, even though the victim has
+    in-flight output.
+
+    Same pool as test_self_preemption_waits_for_in_flight_output, but all
+    three requests decode for 16 tokens: in step 2 the first takes the last
+    block and the second cannot get a block for its first token. Its
+    preemption candidate is the third request, which holds 7 blocks the
+    allocation can use.
+    """
+    prompt_tokens = 7 * 16  # block_size is 16
+    scheduler = _create_async_pp_scheduler(num_spec=0, pp_size=1, num_blocks=3 * 7 + 2)
+    requests = create_requests(
+        num_requests=3,
+        num_tokens=prompt_tokens,
+        max_tokens=16,
+        ignore_eos=True,
+        req_ids=["first", "second", "third"],
+    )
+    for request in requests:
+        scheduler.add_request(request)
+
+    steps = _record_scheduled_steps(scheduler)
+    engine = PipelinedEngine(scheduler, queue_size=2)
+    engine.run()
+
+    assert steps[0] == {"first", "second", "third"}
+    # "second" preempts "third" and takes one of its blocks in the same step.
+    assert steps[1] == {"first", "second"}
+
+    assert [request.num_preemptions for request in requests] == [0, 0, 1]
+    for request in requests:
+        assert request.is_finished()
+        assert request.num_output_tokens == 16
+        _assert_ordered_subset(
+            list(request.output_token_ids), engine.emitted[request.request_id]
+        )
+        _assert_positions_consistent(request, engine)
 
 
 @pytest.mark.parametrize("pp_size", [1, 3])
