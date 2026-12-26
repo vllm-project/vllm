@@ -45,6 +45,7 @@ pub struct SteadyStateMetrics {
 }
 
 use crate::backends::RequestFuncOutput;
+use crate::metrics::calculator::output_len;
 
 /// Detect the steady-state window over `outputs` under the given target concurrency.
 ///
@@ -192,7 +193,7 @@ pub fn compute(
 
     let mut completed_in_window = 0usize;
     let mut input_tokens_in_window: usize = 0;
-    let mut output_tokens_in_window: usize = 0;
+    let mut output_tokens_in_window: f64 = 0.0;
     let mut ttfts_in_window: Vec<f64> = Vec::new();
     let mut tpots_in_window: Vec<f64> = Vec::new();
 
@@ -223,18 +224,21 @@ pub fn compute(
 
         // Per-token emission attribution (same approach as calculator.rs:98-113).
         // Reconstruct: first token at start_time + ttft, then cumulative itl.
-        if o.output_tokens == 0 && o.itl.is_empty() {
+        if is_pooling {
             continue;
         }
+        // A chunk can carry several tokens (speculative decoding,
+        // --stream-interval), so spread the request's tokens over its chunks.
+        let tokens_per_chunk = output_len(o) as f64 / (1 + o.itl.len()) as f64;
         let first_token_t = o.start_time + o.ttft;
         if first_token_t >= start_abs && first_token_t < end_abs {
-            output_tokens_in_window += 1;
+            output_tokens_in_window += tokens_per_chunk;
         }
         let mut t = first_token_t;
         for &dt in &o.itl {
             t += dt;
             if t >= start_abs && t < end_abs {
-                output_tokens_in_window += 1;
+                output_tokens_in_window += tokens_per_chunk;
             }
             if t >= end_abs {
                 break; // tokens only move forward in time
@@ -244,7 +248,7 @@ pub fn compute(
 
     let request_throughput = completed_in_window as f64 / duration;
     let input_throughput = input_tokens_in_window as f64 / duration;
-    let output_throughput = output_tokens_in_window as f64 / duration;
+    let output_throughput = output_tokens_in_window / duration;
     let total_token_throughput = input_throughput + output_throughput;
 
     let (mean_ttft, median_ttft, pct_ttft) = if is_pooling {
@@ -525,6 +529,20 @@ mod tests {
     }
 
     #[test]
+    fn compute_counts_single_chunk_without_usage() {
+        // No usage and one chunk per request: the full run counts one token
+        // per request, so the window must too. Pooling has no output tokens.
+        let outputs = vec![mk_full(0.0, 10.0, 2.0, Vec::new(), 0); 3];
+        let w = detect_window(&outputs, Some(3), 1.0, 0.1, 10.0).unwrap();
+
+        let m = compute(&outputs, &w, &[99.0], false);
+        assert!((m.output_throughput - 0.3).abs() < 1e-9);
+
+        let m = compute(&outputs, &w, &[99.0], /* is_pooling */ true);
+        assert_eq!(m.output_throughput, 0.0);
+    }
+
+    #[test]
     fn compute_tpot_matches_per_request_definition() {
         // 3 requests, each 10s latency with ttft=2s, 5 output tokens.
         // Per-request TPOT = (10 - 2) / (5 - 1) = 2s = 2000ms.
@@ -595,5 +613,27 @@ mod tests {
         assert_eq!(m.percentiles_ttft_ms.len(), 2);
         assert!((m.percentiles_ttft_ms[0].0 - 50.0).abs() < 1e-9);
         assert!((m.percentiles_ttft_ms[1].0 - 99.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_counts_tokens_not_chunks() {
+        // Same timeline as above, but each of the 5 chunks carries 8 tokens
+        // (e.g. --stream-interval 8). 4 chunks per request land in the window.
+        let itl = vec![2.0, 2.0, 2.0, 2.0];
+        let outputs = vec![
+            mk_full(0.0, 10.0, 2.0, itl.clone(), 40),
+            mk_full(0.0, 10.0, 2.0, itl.clone(), 40),
+            mk_full(0.0, 10.0, 2.0, itl.clone(), 40),
+        ];
+
+        let w = detect_window(&outputs, Some(3), 1.0, 0.1, 10.0).unwrap();
+        let m = compute(&outputs, &w, &[99.0], false);
+
+        // 4 chunks * 8 tokens * 3 requests = 96 tokens over 10s.
+        assert!(
+            (m.output_throughput - 9.6).abs() < 1e-6,
+            "got {}",
+            m.output_throughput
+        );
     }
 }
