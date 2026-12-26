@@ -372,6 +372,13 @@ Generation requests also enforce `VLLM_MAX_STOP_STRINGS` (4),
 `VLLM_MAX_BAD_WORDS_TOTAL_TOKENS` (1024) bounds the combined length of the
 tokenized bad-word sequences.
 
+When you set `truncate_prompt_tokens` and omit `truncation_side`, the Python
+renderer limits each text prompt to the larger of `VLLM_MIN_TRUNCATION_CHAR_LIMIT`
+(65,536 characters by default) and the model's input token limit multiplied by
+the tokenizer's maximum characters per token. The API rejects longer prompts
+with HTTP 400 before tokenization. Set `truncation_side` to `"left"` or
+`"right"` to trim oversized text from that side instead.
+
 ### Recommendations
 
 - **Public-facing deployments:** Consider setting `VLLM_MAX_N_SEQUENCES` to a value appropriate for your workload (e.g., `64` or `128`) to limit the blast radius of a single request.

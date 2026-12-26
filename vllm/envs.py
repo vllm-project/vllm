@@ -122,6 +122,7 @@ if TYPE_CHECKING:
     VLLM_MAX_STOP_STRINGS: int = 4
     VLLM_MAX_STOP_TOKEN_IDS: int = 128
     VLLM_MAX_TOKENIZE_TOKENS: int | None = None
+    VLLM_MIN_TRUNCATION_CHAR_LIMIT: int = 65_536
     VLLM_MAX_NUM_BAD_WORDS: int = 128
     VLLM_MAX_BAD_WORDS_TOTAL_TOKENS: int = 1024
     VLLM_PLUGINS: list[str] | None = None
@@ -1252,6 +1253,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(val)
         if (val := os.environ.get("VLLM_MAX_TOKENIZE_TOKENS", "").strip())
         else None
+    ),
+    # Minimum character limit per prompt for tokenizer-default truncation
+    # in the Python renderer. Larger model-derived limits still apply.
+    "VLLM_MIN_TRUNCATION_CHAR_LIMIT": lambda: int(
+        os.environ.get("VLLM_MIN_TRUNCATION_CHAR_LIMIT", "65536")
     ),
     # Maximum number of bad-word token sequences generated per request.
     "VLLM_MAX_NUM_BAD_WORDS": lambda: int(
@@ -2710,6 +2716,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
         "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
         "VLLM_MAX_TOKENIZE_TOKENS",
+        "VLLM_MIN_TRUNCATION_CHAR_LIMIT",
         "VLLM_POOLING_PREPROCESSING_TIMEOUT_S",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
