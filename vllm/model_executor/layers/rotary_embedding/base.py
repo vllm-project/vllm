@@ -9,7 +9,7 @@ from vllm import ir
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.model_executor.custom_op import CustomOp
 
-from .common import ApplyRotaryEmb
+from .common import ApplyRotaryEmb, compute_cos_sin_cache, rope_phase_dtype
 
 
 # --8<-- [start:rotary_embedding]
@@ -87,7 +87,8 @@ class RotaryEmbeddingBase(CustomOp):
         inv_freq = 1.0 / (
             base
             ** (
-                torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim
+                torch.arange(0, self.rotary_dim, 2, dtype=rope_phase_dtype())
+                / self.rotary_dim
             )
         )
         return inv_freq
@@ -95,13 +96,12 @@ class RotaryEmbeddingBase(CustomOp):
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         """Compute the cos and sin cache."""
         inv_freq = self._compute_inv_freq(self.base)
-        t = torch.arange(self.max_position_embeddings, dtype=torch.float)
-
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cos = freqs.cos()
-        sin = freqs.sin()
-        cache = torch.cat((cos, sin), dim=-1)
-        return cache
+        t = torch.arange(
+            self.max_position_embeddings,
+            device=inv_freq.device,
+            dtype=inv_freq.dtype,
+        )
+        return compute_cos_sin_cache(t, inv_freq)
 
     def _match_cos_sin_cache_dtype(self, query: torch.Tensor) -> torch.Tensor:
         # __setattr__ in nn.Module (called by `self.cos_sin_cache = ...`)

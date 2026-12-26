@@ -8,7 +8,7 @@ import torch.nn as nn
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 
-from .common import rotate_neox
+from .common import compute_cos_sin_cache, rope_phase_dtype, rotate_neox
 
 logger = init_logger(__name__)
 
@@ -95,13 +95,14 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         )
 
     def _compute_inv_freq(self, rescale_factors: list[float]) -> torch.Tensor:
-        rescale_factors = torch.tensor(rescale_factors, dtype=torch.float32)
+        phase_dtype = rope_phase_dtype()
+        rescale_factors_t = torch.tensor(rescale_factors, dtype=phase_dtype)
         inv_freq = 1.0 / (
-            rescale_factors
+            rescale_factors_t
             * (
                 self.base
                 ** (
-                    torch.arange(0, self.rotary_dim, 2, dtype=torch.float)
+                    torch.arange(0, self.rotary_dim, 2, dtype=phase_dtype)
                     / self.rotary_dim
                 )
             )
@@ -115,12 +116,12 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         mscale: float,
     ) -> torch.Tensor:
         inv_freq = self._compute_inv_freq(rescale_factors)
-        t = torch.arange(max_position_embeddings, dtype=torch.float)
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cos = freqs.cos() * mscale
-        sin = freqs.sin() * mscale
-        cache = torch.cat((cos, sin), dim=-1)
-        return cache
+        t = torch.arange(
+            max_position_embeddings,
+            device=inv_freq.device,
+            dtype=inv_freq.dtype,
+        )
+        return compute_cos_sin_cache(t, inv_freq, mscale=mscale)
 
     def forward(
         self,
