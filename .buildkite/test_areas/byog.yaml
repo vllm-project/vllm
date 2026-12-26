@@ -1,0 +1,15 @@
+group: BYOG
+depends_on:
+  - image-build-cpu
+steps:
+- label: ":computer: (CPU) BYOG Harness Unit, Contract & E2E Tests"
+  key: byog-cpu-tests
+  timeout_in_minutes: 15
+  device: cpu-small
+  source_file_dependencies:
+    - tools/byog/
+    - tests/byog/
+    - docker/Dockerfile.byog
+    - .buildkite/test_areas/byog.yaml
+  commands:
+    - PYTHONPATH=/vllm-workspace pytest -v -s --noconftest --ignore=byog/fixtures byog/
