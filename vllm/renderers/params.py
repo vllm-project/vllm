@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
     from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
     from vllm.renderers.types import ChatTemplateConfig
+    from vllm.utils.session_prefix import PrefixContext
 else:
     torch = LazyLoader("torch", globals(), "torch")
 
@@ -283,6 +284,10 @@ class TokenizeParams:
 
     retain_token_offsets: bool = field(default=False, kw_only=True)
     """Retain source offsets internally for completion echoes."""
+
+    session_prefix_context: "PrefixContext | None" = field(
+        default=None, compare=False, repr=False
+    )
 
     @property
     def max_input_tokens(self) -> int | None:
@@ -651,6 +656,8 @@ class TokenizeParams:
             truncate_prompt_tokens=None if at_limit else max_length + 1,
             return_token_offsets=False,
             needs_detokenization=False,
+            # The extra token is only a probe, even when it exceeds the limit.
+            session_prefix_context=None,
         )
 
     def _token_truncation(self, tokenizer: TokenizerLike | None, tokens: _S) -> _S:

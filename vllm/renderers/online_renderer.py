@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
@@ -321,6 +321,7 @@ class OnlineRenderer:
         *,
         skip_mm_cache: bool = False,
         tok_params: TokenizeParams | None = None,
+        session_id: str | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         """Core preprocessing logic for chat requests (no model/engine check).
 
@@ -395,6 +396,7 @@ class OnlineRenderer:
                 tool_dicts=tool_dicts,
                 skip_mm_cache=skip_mm_cache,
                 tok_params=tok_params,
+                session_id=session_id,
             )
         else:
             # For GPT-OSS.
@@ -886,6 +888,7 @@ class OnlineRenderer:
         *,
         skip_mm_cache: bool = False,
         tok_params: TokenizeParams | None = None,
+        session_id: str | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
         chat_params = self._validate_and_resolve_chat_params(request, tool_dicts)
         return await self._preprocess_chat(
@@ -894,6 +897,7 @@ class OnlineRenderer:
             chat_params,
             skip_mm_cache=skip_mm_cache,
             tok_params=tok_params,
+            session_id=session_id,
         )
 
     async def _preprocess_chat(
@@ -903,6 +907,7 @@ class OnlineRenderer:
         chat_params: ChatParams,
         *,
         skip_mm_cache: bool,
+        session_id: str | None = None,
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
         """Render messages and apply parser adjustments to generation requests."""
@@ -910,59 +915,70 @@ class OnlineRenderer:
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
 
-        reuse_ids = _reused_prompt_token_ids(
-            request,
-            renderer,
-            messages,
-            enable_prompt_token_ids=self.enable_prompt_token_ids,
+        context = renderer.session_prefix_context(
+            session_id, getattr(request, "cache_salt", None)
         )
-        cache_salt = getattr(request, "cache_salt", None)
-        if reuse_ids:
-            # Decode-side token reuse: feed the forwarded ids straight to the
-            # engine, skipping templating and tokenization. ``messages`` are not
-            # tokenized, so conversation is empty. The adjust_request tail below
-            # still runs.
-            conversation: list[ConversationMessage] = []
-            engine_input = tokens_input(reuse_ids, cache_salt=cache_salt)
-        else:
-            (conversation,), (engine_input,) = await renderer.render_chat_async(
-                [messages],
-                chat_params,
-                tok_params,
-                prompt_extras=(
-                    {"cache_salt": cache_salt} if cache_salt is not None else None
-                ),
-                skip_mm_cache=skip_mm_cache,
+        try:
+            if context is not None:
+                tok_params = replace(tok_params, session_prefix_context=context)
+            reuse_ids = _reused_prompt_token_ids(
+                request,
+                renderer,
+                messages,
+                enable_prompt_token_ids=self.enable_prompt_token_ids,
             )
-
-        parser = self.parser
-        if parser is not None and isinstance(
-            request, ChatCompletionRequest | ResponsesRequest
-        ):
-            # Mistral's grammar prevents special-token leakage even with no tools.
-            tool_parser = parser.tool_parser_cls
-            is_mistral_grammar_eligible = (
-                tool_parser is not None
-                and is_mistral_tool_parser(tool_parser)
-                and renderer.is_mistral_tokenizer
-                and cast(
-                    "_mt.MistralTokenizer", renderer.get_tokenizer()
-                ).supports_grammar
-            )
-            if (
-                parser.always_adjust_request
-                or parser.reasoning_parser_cls is not None
-                or request.tool_choice != "none"
-                or is_mistral_grammar_eligible
-            ):
-                request_parser = self.make_parser(
-                    request, chat_params.chat_template_kwargs
+            cache_salt = getattr(request, "cache_salt", None)
+            if reuse_ids:
+                # Decode-side token reuse: feed the forwarded ids straight to the
+                # engine, skipping templating and tokenization. ``messages`` are not
+                # tokenized, so conversation is empty. The adjust_request tail below
+                # still runs.
+                conversation: list[ConversationMessage] = []
+                engine_input = tokens_input(reuse_ids, cache_salt=cache_salt)
+            else:
+                (conversation,), (engine_input,) = await renderer.render_chat_async(
+                    [messages],
+                    chat_params,
+                    tok_params,
+                    prompt_extras=(
+                        {"cache_salt": cache_salt} if cache_salt is not None else None
+                    ),
+                    skip_mm_cache=skip_mm_cache,
                 )
-                prompt_token_ids = extract_prompt_components(
-                    self.model_config, engine_input
-                ).token_ids
-                if prompt_token_ids is not None:
-                    request_parser.set_prompt_token_ids(prompt_token_ids)
-                request_parser.adjust_request(request=request)
 
-        return conversation, [engine_input]
+            parser = self.parser
+            if parser is not None and isinstance(
+                request, ChatCompletionRequest | ResponsesRequest
+            ):
+                # Mistral's grammar prevents special-token leakage even with no tools.
+                tool_parser = parser.tool_parser_cls
+                is_mistral_grammar_eligible = (
+                    tool_parser is not None
+                    and is_mistral_tool_parser(tool_parser)
+                    and renderer.is_mistral_tokenizer
+                    and cast(
+                        "_mt.MistralTokenizer", renderer.get_tokenizer()
+                    ).supports_grammar
+                )
+                if (
+                    parser.always_adjust_request
+                    or parser.reasoning_parser_cls is not None
+                    or request.tool_choice != "none"
+                    or is_mistral_grammar_eligible
+                ):
+                    request_parser = self.make_parser(
+                        request, chat_params.chat_template_kwargs
+                    )
+                    prompt_token_ids = extract_prompt_components(
+                        self.model_config, engine_input
+                    ).token_ids
+                    if prompt_token_ids is not None:
+                        request_parser.set_prompt_token_ids(prompt_token_ids)
+                    request_parser.adjust_request(request=request)
+
+            if context is not None:
+                context.finish(publish=True)
+            return conversation, [engine_input]
+        finally:
+            if context is not None:
+                context.finish(publish=False)
