@@ -35,6 +35,8 @@ It can be configured by simply including e.g. `--data-parallel-size=4` in the vl
 
 By contrast, the admission control limits `--max-num-queued-reqs` and `--max-num-queued-tokens` apply to the whole server, not per DP rank: each API server process counts in-flight requests and prefill backlog across all DP ranks it routes to. For example, with `--data-parallel-size=4 --max-num-seqs=256 --max-num-queued-reqs=256`, the deployment rejects new requests once 256 are in-flight in total, even though ranks could jointly run 1024. To keep ranks saturating, size the cap as roughly `data-parallel-size * max-num-seqs` plus the desired queue depth.
 
+With the Rust frontend and gRPC enabled, routers can discover the configured limits through `Control.GetServerInfo`. In the example above, `admission_limits.max_num_queued_reqs` is 256 for the whole frontend, while `max_running_requests` is 256 per rank. The unset `admission_limits.max_num_queued_tokens` means the prefill backlog check is disabled. An explicit zero for either limit rejects all requests. If the entire `admission_limits` message is absent, the server does not report its limits.
+
 Running a single data parallel deployment across multiple nodes requires a different `vllm serve` to be run on each node, specifying which DP ranks should run on that node. In this case, there will still be a single HTTP entrypoint - the API server(s) will run only on one node, but it doesn't necessarily need to be co-located with the DP ranks.
 
 This will run DP=4, TP=2 on a single 8-GPU node:

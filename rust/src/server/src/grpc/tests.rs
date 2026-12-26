@@ -3409,6 +3409,7 @@ async fn control_reports_server_and_model_info() {
     assert_eq!(server.total_kv_blocks, DEFAULT_MOCK_NUM_GPU_BLOCKS);
     assert_eq!(server.max_running_requests, 256);
     assert_eq!(server.max_batched_tokens, 8_192);
+    assert_eq!(server.admission_limits, Some(Default::default()));
     let parallelism = server.parallelism.expect("parallelism metadata");
     assert_eq!(parallelism.tensor_parallel_size, 1);
     assert_eq!(parallelism.pipeline_parallel_size, 1);
@@ -3980,7 +3981,10 @@ async fn control_aggregates_multi_engine_capacity() {
         }
         let client = client_task.await.unwrap().expect("connect multi-engine client");
         let chat = ChatLlm::from_shared_backend(
-            EngineCoreLlm::new(client),
+            EngineCoreLlm::new(client).with_admission_limits(crate::AdmissionLimits {
+                max_num_queued_reqs: Some(37),
+                max_num_queued_tokens: Some(0),
+            }),
             Arc::new(FakeTextBackend::default()) as Arc<dyn ChatTextBackend>,
         );
         let state = AppState::new(vec!["test-model".to_string()], chat);
@@ -3995,6 +3999,9 @@ async fn control_aggregates_multi_engine_capacity() {
         .into_inner();
         assert_eq!(server.max_model_len, 4_096);
         assert_eq!(server.total_kv_blocks, 30);
+        let limits = server.admission_limits.expect("frontend admission limits");
+        assert_eq!(limits.max_num_queued_reqs, Some(37));
+        assert_eq!(limits.max_num_queued_tokens, Some(0));
         assert!(server.effective_attention_block_size.is_none());
         assert!(server.num_hash_lookahead_tokens.is_none());
         let rl = server.rl_capabilities.expect("RL capabilities");

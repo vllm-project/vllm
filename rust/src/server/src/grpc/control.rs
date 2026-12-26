@@ -213,6 +213,7 @@ impl pb::control_server::Control for ControlServiceImpl {
         _request: Request<pb::GetServerInfoRequest>,
     ) -> Result<Response<pb::ServerInfo>, Status> {
         let ready = self.ready();
+        let limits = self.state.engine_core_llm().admission_limits();
         Ok(Response::new(pb::ServerInfo {
             engine_version: ready.vllm_version.clone(),
             api_version: GRPC_API_VERSION.to_string(),
@@ -228,6 +229,10 @@ impl pb::control_server::Control for ControlServiceImpl {
             proto_version: pb::VERSION.to_string(),
             effective_attention_block_size: self.client().effective_attention_block_size(),
             num_hash_lookahead_tokens: self.client().num_hash_lookahead_tokens(),
+            admission_limits: Some(pb::AdmissionLimits {
+                max_num_queued_reqs: limits.max_num_queued_reqs,
+                max_num_queued_tokens: limits.max_num_queued_tokens,
+            }),
         }))
     }
 
