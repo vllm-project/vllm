@@ -6,9 +6,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.parser.engine.conftest import make_mock_tokenizer
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 from vllm.parser.engine.token_id_scanner import (
+    DROP_TERMINAL,
+    LexerInput,
     PreLexedTerminal,
     TextChunk,
     TokenIDScanner,
@@ -1015,3 +1018,119 @@ class TestRebuildFromAnchorsCascadingDeferral:
         assert bare_scanner._deferred_post_text == "more"
         assert len(bare_scanner._deferred_terminals) == 1
         assert bare_scanner._deferred_terminals[0].terminal == "THINK_END"
+
+
+CONTENT_END = "</content>"
+ARG_END = "</arg>"
+TOOL_CALL_END = "</tool>"
+EOS = "<eos>"
+_HOLDBACK_VOCAB = {CONTENT_END: 1000, ARG_END: 1001, TOOL_CALL_END: 1002, EOS: 1003}
+_HOLDBACK_TERMINALS = {
+    1000: "CONTENT_END",
+    1001: "ARG_END",
+    1002: "TOOL_END",
+    1003: DROP_TERMINAL,
+}
+
+
+def _holdback_ids(*pieces: str) -> list[int]:
+    """A tag is its token; any other text is one token per character."""
+    out: list[int] = []
+    for piece in pieces:
+        if piece in _HOLDBACK_VOCAB:
+            out.append(_HOLDBACK_VOCAB[piece])
+        else:
+            out.extend(ord(char) for char in piece)
+    return out
+
+
+def _scan_held_back(
+    pieces: list[str], chunk_sizes: int | list[int], hold: int
+) -> tuple[list[str], list[list[LexerInput]]]:
+    """Scan `pieces` `chunk_sizes` tokens per delta (one size, or one per
+    delta), the text `hold` characters behind the token IDs until the last
+    delta, as the detokenizer does for stop strings.  The text of `EOS`
+    never arrives.
+
+    Returns the lexer inputs, adjacent text merged, each terminal as its
+    name, and the items of each `scan()`.
+    """
+    tokenizer = make_mock_tokenizer(_HOLDBACK_VOCAB)
+    scanner = TokenIDScanner(dict(_HOLDBACK_TERMINALS), tokenizer)
+    token_ids = _holdback_ids(*pieces)
+    if isinstance(chunk_sizes, int):
+        chunk_sizes = [chunk_sizes] * len(token_ids)
+    emitted = 0
+    start = 0
+    per_scan: list[list[LexerInput]] = []
+    for chunk_size in chunk_sizes:
+        if start >= len(token_ids):
+            break
+        end = min(start + chunk_size, len(token_ids))
+        body = [tid for tid in token_ids[:end] if tid != _HOLDBACK_VOCAB[EOS]]
+        full = tokenizer.decode(body)
+        upto = len(full) if end == len(token_ids) else max(emitted, len(full) - hold)
+        per_scan.append(list(scanner.scan(full[emitted:upto], token_ids[start:end])))
+        emitted = upto
+        start = end
+    per_scan.append(scanner.flush_pending())
+
+    inputs: list[str] = []
+    text = ""
+    for item in (item for items in per_scan for item in items):
+        if isinstance(item, TextChunk):
+            text += item.text
+            continue
+        if text:
+            inputs.append(text)
+            text = ""
+        inputs.append(item.terminal)
+    if text:
+        inputs.append(text)
+    return inputs, per_scan
+
+
+class TestRebuildFromAnchorsDuplicateHoldback:
+    """The same special token twice in one delta whose text is held back:
+    each anchor binds in order, and the cut-short copy waits for its text."""
+
+    CALL_END = ["Lisbon", CONTENT_END, ARG_END, CONTENT_END, TOOL_CALL_END]
+    EXPECTED = ["Lisbon", "CONTENT_END", "ARG_END", "CONTENT_END", "TOOL_END"]
+
+    def test_second_copy_cut_short(self):
+        # The second delta holds three tags and stops two characters
+        # short of the end of the third, the second `</content>`.
+        inputs, per_scan = _scan_held_back(self.CALL_END, [6, 3, 1], hold=2)
+
+        assert inputs == self.EXPECTED
+        # The first two tags are emitted; the cut-short third one waits.
+        assert per_scan[1] == [
+            TextChunk("on"),
+            PreLexedTerminal("CONTENT_END", 1000, CONTENT_END),
+            PreLexedTerminal("ARG_END", 1001, ARG_END),
+        ]
+        assert per_scan[2] == [
+            PreLexedTerminal("CONTENT_END", 1000, CONTENT_END),
+            PreLexedTerminal("TOOL_END", 1002, TOOL_CALL_END),
+        ]
+
+    @pytest.mark.parametrize("chunk_size", [1, 2, 3, 4, 5, 6, 7])
+    @pytest.mark.parametrize("hold", [0, 1, 2, 3, 5, 8, 20])
+    def test_any_chunking_and_hold(self, chunk_size, hold):
+        inputs, _ = _scan_held_back(self.CALL_END, chunk_size, hold)
+        assert inputs == self.EXPECTED
+
+    # [19, 3, 1]: the literal, then the three tags in one cut-short delta.
+    @pytest.mark.parametrize("chunk_sizes", [1, 3, 4, 6, 9, [19, 3, 1]])
+    @pytest.mark.parametrize("hold", [0, 2, 3, 5])
+    def test_literal_lookalike_stays_text(self, chunk_sizes, hold):
+        # The first `</content>` is text (character tokens), not the tag.
+        pieces = [f"say {CONTENT_END} then", *self.CALL_END[1:]]
+        inputs, _ = _scan_held_back(pieces, chunk_sizes, hold)
+        assert inputs == [f"say {CONTENT_END} then", *self.EXPECTED[1:]]
+
+    @pytest.mark.parametrize("chunk_size", [1, 2, 3, 6, 7])
+    @pytest.mark.parametrize("hold", [0, 2, 3, 20])
+    def test_drop_anchor_text_never_arrives(self, chunk_size, hold):
+        inputs, _ = _scan_held_back([*self.CALL_END, EOS], chunk_size, hold)
+        assert inputs == [*self.EXPECTED, DROP_TERMINAL]

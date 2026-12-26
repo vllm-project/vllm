@@ -328,11 +328,13 @@ class TokenIDScanner:
         mentioning `<tool_call>` in prose) from stealing the position
         of a real special-token anchor that appears later.
 
-        If the same anchor text appears multiple times as real special
-        tokens (not prose), the rightmost-first binding could misalign.
-        In practice this doesn't happen: each special token ID maps to
-        a distinct PreLexedTerminal, and duplicates in prose are resolved
-        by the token-ID filtering layer above.
+        Each anchor keeps the rightmost binding, with one exception.
+        Text that is held back (e.g. for stop strings) is missing only at
+        the end of `delta_text`, so when a later anchor would bind to the
+        text of an earlier anchor with the same text, and that earlier
+        anchor is left unplaced, the text belongs to the earlier one.
+        The later anchor, and every anchor after it, is then deferred
+        until its text arrives.
         """
         anchors = [item for item in results if isinstance(item, PreLexedTerminal)]
         if not anchors:
@@ -350,13 +352,24 @@ class TokenIDScanner:
 
         # Resolve positions right-to-left: each anchor gets the
         # rightmost occurrence that is still before the next anchor.
-        positions: list[int] = [-1] * len(anchors)
-        search_end = len(delta_text)
-        for i in range(len(anchors) - 1, -1, -1):
-            pos = delta_text.rfind(anchors[i].text, 0, search_end)
-            if pos >= 0:
-                positions[i] = pos
-                search_end = pos
+        # If an anchor is not found but a later anchor with the same
+        # text was placed, that later anchor took the earlier one's
+        # text: retry with fewer anchors, leaving the rest unplaced.
+        for placed in range(len(anchors), -1, -1):
+            positions: list[int] = [-1] * len(anchors)
+            search_end = len(delta_text)
+            placed_texts: set[str] = set()
+            for i in range(placed - 1, -1, -1):
+                text = anchors[i].text
+                pos = delta_text.rfind(text, 0, search_end)
+                if pos >= 0:
+                    positions[i] = pos
+                    search_end = pos
+                    placed_texts.add(text)
+                elif text in placed_texts:
+                    break
+            else:
+                break
 
         # Build results left-to-right using the resolved positions.
         new_results: list[LexerInput] = []
