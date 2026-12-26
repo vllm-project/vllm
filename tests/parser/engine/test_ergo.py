@@ -178,13 +178,16 @@ STRICT_TOOLS = [
 CALL = '{"name":"f","arguments":{"x":1}}'
 
 
-def _constrained(tokenizer: ErgoTokenizer, tools=STRICT_TOOLS, **kwargs):
+def _constrained(
+    tokenizer: ErgoTokenizer, tools=STRICT_TOOLS, tool_strict_level=None, **kwargs
+):
     """The server-adjusted request and the grammar the engine compiles for it."""
     request = _request(tools=tools, **kwargs)
     parser_cls = ParserManager.get_parser(
         tool_parser_name="ergo",
         reasoning_parser_name="ergo",
         enable_auto_tools=True,
+        tool_strict_level=tool_strict_level,
         tokenizer=tokenizer,
     )
     assert parser_cls is not None
@@ -306,6 +309,21 @@ def test_content_can_close_reasoning_again(tokenizer):
     )
     assert (reasoning, content) == ("the quick", "nowbrown")
     assert [(c.name, c.arguments) for c in tool_calls or []] == [("f", '{"x":1}')]
+
+
+def test_parameter_level_refuses_a_broken_key_where_it_breaks(tokenizer):
+    """At `function` an argument key is free text, so a broken closing quote is
+    refused only when the call ends; `parameter` refuses it where it breaks."""
+    broken = _output_ids(tokenizer, 3, '{"name":"f","arguments":{"x\\":1}}')
+    _, function = _constrained(tokenizer, tools=TOOLS, tool_choice="auto")
+    _, parameter = _constrained(
+        tokenizer, tools=TOOLS, tool_choice="auto", tool_strict_level="parameter"
+    )
+    assert function is not None and parameter is not None
+    assert _accepts(function, broken)
+    assert not _accepts(function, broken + _output_ids(tokenizer, 4))
+    assert not _accepts(parameter, broken)
+    assert _accepts(parameter, _output_ids(tokenizer, 3, CALL, 4, 100))
 
 
 @pytest.mark.parametrize("shape", ["member_before_arguments", "many_members"])

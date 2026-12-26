@@ -28,6 +28,7 @@ A full client is in [examples/scale_out/token_generation_client.py](../../../exa
 | `output_mode` | `"tokens"` (default) or `"text"`, see [Output modes](#output-modes). |
 | `stream`, `stream_options` | SSE chunks ending with `data: [DONE]`. |
 | `return_token_ids` | Echo the final prompt IDs as `prompt_token_ids`. |
+| `reasoning_ended`, `reasoning_parser_kwargs` | Set by `/render` to match the structured output constraint in the same reply, including a tool-call grammar; forward the reply unchanged. `reasoning_ended: true` applies the constraint from the first generated token, so that constraint must itself cover any reasoning still to come; `false` applies it after the reasoning ends in the output; when it is absent the engine checks the prompt with its reasoning parser. |
 | `features` / `content_parts` | Multimodal input, mutually exclusive. |
 | `request_id`, `model`, `cache_salt`, `priority`, `kv_transfer_params`, `ec_transfer_params` | Optional. |
 
