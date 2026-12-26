@@ -2373,6 +2373,16 @@ class ModelConfig:
         return self._model_info.supports_replayssm
 
     @property
+    def token_value_names(self) -> tuple[str, ...]:
+        """Column names of the model's per-token values, from the model class's
+        `token_value_names`; empty when the model declares none.
+
+        A declaring model's sampler returns `SamplerOutput.token_values`, and
+        each `CompletionOutput.token_values` holds one row per output token.
+        """
+        return tuple(self._model_info.token_value_names)
+
+    @property
     def use_mla(self) -> bool:
         if envs.VLLM_MLA_DISABLE:
             return False

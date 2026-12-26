@@ -124,6 +124,7 @@ class LLMEngine:
             collect_stats=self.collect_stats,
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
+            num_token_values=len(self.model_config.token_value_names),
         )
 
         # EngineCore (gets EngineCoreRequests and gives EngineCoreOutputs)

@@ -121,6 +121,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        if self.model_config.token_value_names:
+            raise NotImplementedError("token_values is not supported by this runner")
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
         self.lora_config = vllm_config.lora_config

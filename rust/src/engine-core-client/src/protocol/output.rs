@@ -164,6 +164,10 @@ pub struct EngineCoreOutput {
     /// when `--enable-prefill-progress` is on. See [`Self::is_progress_only`].
     #[serde(default)]
     pub remaining_prefill_tokens: Option<u64>,
+    /// Per-token model values `[len(new_token_ids), k]` (float32), set on
+    /// outputs with new tokens when the model declares `k` value names.
+    #[serde(default)]
+    pub new_token_values: Option<Box<WireNdArray>>,
 }
 
 /// One entry of an auxiliary-output object listing: token positions
@@ -275,6 +279,9 @@ impl EngineCoreOutput {
         if let Some(value) = &mut self.pooling_output {
             value.extract_aux_frame(aux_frames, threshold);
         }
+        if let Some(value) = &mut self.new_token_values {
+            value.extract_aux_frame(aux_frames, threshold);
+        }
     }
 
     /// Resolve all wire-format fields in-place by looking up aux frames and
@@ -300,6 +307,11 @@ impl EngineCoreOutput {
             value
                 .resolve_aux_frame(frames)
                 .map_err(|message| ext_value_decode!("pooling_output: {message}"))?;
+        }
+        if let Some(value) = self.new_token_values.as_mut() {
+            value
+                .resolve_aux_frame(frames)
+                .map_err(|message| ext_value_decode!("new_token_values: {message}"))?;
         }
         Ok(())
     }
@@ -732,6 +744,7 @@ mod tests {
                             watermarking: None,
                             aux_objects: None,
                             remaining_prefill_tokens: None,
+                            new_token_values: None,
                         },
                     ],
                     scheduler_stats: None,

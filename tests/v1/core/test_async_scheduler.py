@@ -4,11 +4,13 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
+from vllm.v1.engine import EngineCoreOutput
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
@@ -323,6 +325,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.vllm_config = Mock()
     scheduler.aux_output_connector = None
     scheduler.return_sampling_mask = False
+    scheduler.num_token_values = 0
     scheduler.recompute_kv_load_failures = False
     scheduler.defer_block_free = False
     scheduler.num_spec_tokens = 0
@@ -382,7 +385,10 @@ class PipelinedEngine:
     but not the runner's.
 
     Every sample emits a globally unique token tagged with its sampled
-    position, so tests can assert exact delivery.
+    position, so tests can assert exact delivery. With `token_values`, the
+    runner also reports a `(token, position)` row per sampled token, padded to
+    the step's width, and lists requests in the reverse of the scheduler's
+    order.
     """
 
     def __init__(
@@ -390,10 +396,14 @@ class PipelinedEngine:
         scheduler: AsyncScheduler,
         queue_size: int,
         accept_drafts: Callable[[int, str, int], int] | None = None,
+        token_values: bool = False,
     ):
         self.scheduler = scheduler
         self.queue_size = queue_size
         self.accept_drafts = accept_drafts
+        self.token_values = token_values
+        # Every EngineCoreOutput the scheduler returned, in order.
+        self.outputs: list[EngineCoreOutput] = []
         # In-flight steps: (scheduler_output, new_reqs snapshot) in FIFO order.
         self.queue: deque[tuple[SchedulerOutput, list[tuple[str, int, int]]]] = deque()
         # Runner-side request state: req_id -> [seq_len, num_computed] as the
@@ -464,14 +474,28 @@ class PipelinedEngine:
             view[0] = view[1] + 1
             for offset, token in enumerate(tokens):
                 self.emitted_position[token] = view[0] - len(tokens) + offset
+        token_values = None
+        if self.token_values:
+            req_ids.reverse()
+            sampled_token_ids.reverse()
+            width = max(map(len, sampled_token_ids), default=1) or 1
+            token_values = np.full((len(req_ids), width, 2), -1, dtype=np.float32)
+            for i, tokens in enumerate(sampled_token_ids):
+                for j, token in enumerate(tokens):
+                    token_values[i, j] = (token, self.emitted_position[token])
         model_runner_output = ModelRunnerOutput(
             req_ids=req_ids,
             sampled_token_ids=sampled_token_ids,
             logprobs=None,
             prompt_logprobs_dict={},
             pooler_output=[],
+            token_values=token_values,
         )
-        self.scheduler.update_from_output(scheduler_output, model_runner_output)
+        engine_core_outputs = self.scheduler.update_from_output(
+            scheduler_output, model_runner_output
+        )
+        for client_outputs in engine_core_outputs.values():
+            self.outputs.extend(client_outputs.outputs)
 
     def run(
         self,
@@ -711,6 +735,95 @@ def test_reset_prefix_cache_with_inflight_output_under_kv_pressure(pp_size: int)
         _assert_positions_consistent(req, engine)
         # All stale shares fully drained by the end.
         assert getattr(req, "num_stale_output_tokens", 0) == 0
+
+
+@pytest.mark.parametrize("num_spec", [0, 3])
+@pytest.mark.parametrize("event", ["preempt", "reset", "abort", "undeclared"])
+def test_token_values_follow_delivered_tokens(num_spec: int, event: str):
+    """Each delivered token carries the row the runner wrote for it, and no
+    other row, when output arrives for a preempted request (delivered stale
+    output), after a same-step resume (dropped stale output), after an abort,
+    and in a worker order that differs from the scheduler's. A runner that
+    reports no values yields None on every output."""
+    max_tokens = 24
+    scheduler = _create_async_pp_scheduler(num_spec)
+    requests = create_requests(
+        num_requests=8, num_tokens=8, max_tokens=max_tokens, ignore_eos=True
+    )
+    pending = list(requests)
+    for _ in range(2):
+        scheduler.add_request(pending.pop(0))
+    aborted: set[str] = set()
+
+    # Preemptions with output in flight, by whether that output is dropped.
+    stale_preempts = {False: 0, True: 0}
+    orig_preempt = scheduler._preempt_request
+
+    def counting_preempt(request, timestamp, **kwargs):
+        if request.num_in_flight_tokens:
+            stale_preempts[kwargs.get("drop_stale_output", False)] += 1
+        return orig_preempt(request, timestamp, **kwargs)
+
+    scheduler._preempt_request = counting_preempt  # type: ignore[method-assign]
+
+    def before_step(step: int, engine: PipelinedEngine):
+        if pending:
+            scheduler.add_request(pending.pop(0))
+        if event == "reset" and step in (6, 7, 18, 19):
+            scheduler.reset_prefix_cache(reset_running_requests=True)
+        if event == "abort" and not aborted:
+            for request in scheduler.running:
+                if request.num_in_flight_tokens and request.num_output_tokens:
+                    scheduler.finish_requests(
+                        request.request_id, RequestStatus.FINISHED_ABORTED
+                    )
+                    aborted.add(request.request_id)
+                    break
+
+    engine = PipelinedEngine(
+        scheduler,
+        queue_size=4,
+        accept_drafts=lambda step, req_id, n: (step + int(req_id)) % (n + 1),
+        token_values=event != "undeclared",
+    )
+    engine.run(before_step=before_step)
+
+    if event == "abort":
+        assert aborted, "test did not abort a request with output in flight"
+    elif event == "reset":
+        assert stale_preempts[True], "test did not drop in-flight output"
+    else:
+        assert stale_preempts[False], "test did not deliver stale output"
+    if event == "undeclared":
+        assert engine.outputs
+        assert all(output.new_token_values is None for output in engine.outputs)
+        return
+    positions: dict[str, list[float]] = defaultdict(list)
+    for output in engine.outputs:
+        if not output.new_token_ids:
+            assert output.new_token_values is None
+            continue
+        assert output.new_token_values is not None
+        assert output.new_token_values.shape == (len(output.new_token_ids), 2)
+        assert output.new_token_values[:, 0].tolist() == output.new_token_ids
+        positions[output.request_id].extend(output.new_token_values[:, 1].tolist())
+    for req in requests:
+        assert req.is_finished()
+        assert positions[req.request_id] == [
+            req.num_prompt_tokens + i for i in range(req.num_output_tokens)
+        ]
+
+
+def test_token_values_missing_from_declaring_runner_raises():
+    """A runner that returns tokens but no values for a declaring model fails
+    the step instead of delivering tokens without rows."""
+    scheduler = _create_async_pp_scheduler(num_spec=0)
+    scheduler.num_token_values = 2
+    for request in create_requests(num_requests=2, num_tokens=8, max_tokens=4):
+        scheduler.add_request(request)
+
+    with pytest.raises(RuntimeError, match="token_values is missing"):
+        PipelinedEngine(scheduler, queue_size=2).run()
 
 
 def test_requires_kv_delivery_defaults_to_producer_role():

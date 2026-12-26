@@ -4188,6 +4188,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let sampling_mask_output =
         &decoded_sampling_mask_outputs.as_request_batch().unwrap().outputs[0];
     assert!(sampling_mask_output.mm_cache_miss_hashes.is_none());
+    assert!(sampling_mask_output.new_token_values.is_none());
     assert_eq!(
         sampling_mask_output.new_sampling_mask.as_ref().unwrap().rows,
         vec![vec![2, 12, 16, 17, 18]]
@@ -4268,6 +4269,21 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                         ),
                         remaining_prefill_tokens: Some(
                             4,
+                        ),
+                        new_token_values: Some(
+                            WireArray {
+                                dtype: NumpyDtype {
+                                    scalar: F32,
+                                    endianness: Little,
+                                },
+                                shape: [
+                                    2,
+                                    2,
+                                ],
+                                data: RawView(
+                                    b"\0\0\0?\0\0@@\0\0\x80>\0\0\xe0@",
+                                ),
+                            },
                         ),
                     },
                 ],
