@@ -149,9 +149,28 @@ void dynamic_scaled_int8_quant_impl(const scalar_t* input, int8_t* output,
       float max_scalar = max_value.reduce_max();
       float min_scalar = min_value.reduce_min();
       scale_val = (max_scalar - min_scalar) / 255.0f;
-      azp_val = std::nearbyint(-128.0f - min_scalar / scale_val);
+      if (scale_val > 0.0f) {
+        azp_val = std::nearbyint(-128.0f - min_scalar / scale_val);
+      }
+      // INT32_MAX rounds up to 2^31 in FP32. Only the lower bound is inclusive.
+      constexpr float azp_min = std::numeric_limits<int32_t>::min();
+      if (scale_val == 0.0f || !(azp_val >= azp_min && azp_val < -azp_min)) {
+        const float absmax =
+            std::max(std::fabs(min_scalar), std::fabs(max_scalar));
+        scale_val = absmax == 0.0f ? 1.0f : absmax;
+        azp_val = 0.0f;
+      }
       azp[i] = azp_val;
       scale[i] = scale_val;
+      // Divide directly when the reciprocal would overflow FP32.
+      if (scale_val <= 1.0f / std::numeric_limits<float>::max()) {
+        for (int64_t j = 0; j < hidden_size; ++j) {
+          const float x = input[i * input_stride + j];
+          const float q = std::nearbyint(x / scale_val + azp_val);
+          output[i * hidden_size + j] = std::clamp(q, i8_min, i8_max);
+        }
+        continue;
+      }
     } else {
       scale_val = max_value.reduce_max() / 127.0f;
       scale[i] = scale_val;
