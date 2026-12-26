@@ -25,7 +25,22 @@ if TYPE_CHECKING:
 
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 
+logger = init_logger(__name__)
+
 _PKG = "vllm.v1.worker.gpu.spec_decode"
+
+
+def _get_default_num_speculative_tokens(hf_config: "PreTrainedConfig") -> int | None:
+    for attribute in ("n_predict", "num_lookahead_tokens"):
+        value = getattr(hf_config, attribute, None)
+        if value is not None:
+            logger.info(
+                "Defaulting num_speculative_tokens to %s from draft config %s.",
+                value,
+                attribute,
+            )
+            return value
+    return None
 
 
 class SpeculatorConfig:
@@ -368,14 +383,14 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
     @classmethod
     def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
         """Default or validate `num_speculative_tokens` from the checkpoint."""
-        n_predict = getattr(spec.draft_model_config.hf_config, "n_predict", None)
-        if n_predict is None:
-            return
+        hf_config = spec.draft_model_config.hf_config
         if spec.num_speculative_tokens is None:
-            # Default to max value defined in draft model config.
-            spec.num_speculative_tokens = n_predict
-        elif (
-            spec.num_speculative_tokens > n_predict
+            spec.num_speculative_tokens = _get_default_num_speculative_tokens(hf_config)
+        n_predict = getattr(hf_config, "n_predict", None)
+        if (
+            n_predict is not None
+            and spec.num_speculative_tokens is not None
+            and spec.num_speculative_tokens > n_predict
             and spec.num_speculative_tokens % n_predict != 0
         ):
             # Ensure divisibility for MTP module reuse.
