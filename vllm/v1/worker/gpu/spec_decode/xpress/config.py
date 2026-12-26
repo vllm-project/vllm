@@ -14,6 +14,11 @@ class XPressSpeculatorConfig(DFlashSpeculatorConfig):
     # so it cannot run in another one.
     runs_bf16_draft_with_fp16_target = False
 
+    @property
+    def logits_per_request(self) -> int:
+        # The Jacobi refiner scores the anchor as well as the draft slots.
+        return self.num_speculative_tokens + 1
+
     @classmethod
     def apply_options(cls, spec: SpeculativeConfig) -> None:
         hf_config = spec.draft_model_config.hf_config

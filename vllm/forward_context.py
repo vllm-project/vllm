@@ -14,7 +14,7 @@ from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionMetadata
-from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
+from vllm.v1.worker.dp_utils import coordinate_batch_across_dp, dp_group_capacity
 from vllm.v1.worker.ubatch_utils import UBatchSlices
 
 logger = init_logger(__name__)
@@ -79,6 +79,10 @@ class DPMetadata:
 
     # NOTE: local_sizes should only be set by the chunked_sizes context manager
     local_sizes: list[int] | None = None
+
+    def max_tokens(self, dp_rank: int, group_size: int) -> int:
+        """Return the padded token capacity for the local DP subgroup."""
+        return dp_group_capacity(self.num_tokens_across_dp_cpu, dp_rank, group_size)
 
     @staticmethod
     def make(

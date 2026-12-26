@@ -207,7 +207,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         decode_batch_sync, num_batch_tokens = None, num_reqs
         if dp_sync_state is not None:
             # Padded dummy batches can exceed the requests the DP sync covers.
-            num_reqs = min(num_reqs, dp_sync_state.num_reqs)
+            num_reqs = min(num_reqs, dp_sync_state.draft_num_reqs)
             decode_batch_sync, num_batch_tokens = self._build_uniform_batch_dp_sync(
                 dp_sync_state, num_reqs
             )

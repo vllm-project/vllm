@@ -61,7 +61,7 @@ from .model import ModelConfig
 from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig, ParallelGroup
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -2427,6 +2427,7 @@ class VllmConfig:
         self._resolve_extensible_kv_cache()
 
         self._validate_profiler_config()
+        self.validate_fine_grained_tp()
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
         self._validate_kv_checksum()
@@ -3805,6 +3806,68 @@ class VllmConfig:
             raise ValueError(
                 "KV checksums (enable_kv_checksum) need Triton on CUDA, ROCm or XPU."
             )
+
+    def validate_fine_grained_tp(self) -> None:
+        """Check per-layer TP after the platform has resolved its overrides."""
+        pc = self.parallel_config
+        sizes = pc.tensor_parallel_group_sizes
+        if not sizes:
+            return
+        pc.validate_tp_group_sizes()
+        tp = pc.tensor_parallel_size
+        embed = sizes.get(ParallelGroup.EMBED_TOKENS, tp)
+        head = sizes.get(ParallelGroup.LM_HEAD, tp)
+        if max(sizes.values()) <= tp:
+            return
+        if self.load_config.load_format in ("sharded_state", "runai_streamer_sharded"):
+            raise ValueError(
+                f"load_format={self.load_config.load_format!r} cannot identify "
+                "per-layer TP shards across PCP or DP ranks. Load the original "
+                "checkpoint instead."
+            )
+        if (
+            self.lora_config is not None
+            or pc.enable_batch_sharded_sampling
+            or pc.use_ubatching
+            or pc.enable_elastic_ep
+            or pc.enable_fault_tolerance
+        ):
+            raise ValueError(
+                "Per-layer TP does not support LoRA, batch-sharded sampling, "
+                "microbatching, elastic EP, or fault tolerance."
+            )
+        model = self.model_config
+        if model is not None:
+            if pc.has_cross_dp_tp and not model.is_moe:
+                raise ValueError("Cross-DP layer sharding requires a MoE model.")
+            if head > tp and model.runner_type == "pooling":
+                raise ValueError("tp.lm_head is not supported with the pooling runner.")
+            if (
+                getattr(model.hf_text_config, "tie_word_embeddings", False)
+                and embed != head
+            ):
+                raise ValueError(
+                    "Tied word embeddings need tp.embed_tokens == tp.lm_head."
+                )
+        spec = self.speculative_config
+        if spec is not None:
+            if pc.embedding_dp_size > 1 and spec.method in (
+                "single_forward",
+                "double_forward",
+            ):
+                raise ValueError(
+                    f"{spec.method} adds canvas rows after DP synchronization "
+                    "and cannot use tp.embed_tokens across DP ranks."
+                )
+            if spec.draft_tensor_parallel_size not in (None, tp):
+                raise ValueError("Sharded vocabulary requires matching draft TP.")
+            draft_config = getattr(spec.draft_model_config, "hf_config", None)
+            if spec.use_multi_module_mtp() or (
+                getattr(draft_config, "model_type", None) == "gemma4_mtp"
+            ):
+                raise ValueError(
+                    "Sharded vocabulary does not support multi-module or Gemma4 MTP."
+                )
 
     def _validate_batch_sharded_sampling(self) -> None:
         """Validate `enable_batch_sharded_sampling` against the rest of the config."""

@@ -19,6 +19,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     CudaGraphManager,
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.vocab_parallel import vocab_capacity_context
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -113,17 +114,21 @@ class DFlashCudaGraphManager(CudaGraphManager):
                 causal=causal,
             )
             attn_metadata, slot_mappings = attn_state
+            spec = self.vllm_config.speculative_config
+            assert spec is not None
+            logits = num_reqs * spec.speculator_config.logits_per_request
 
             def forward(cg_mode: CUDAGraphMode) -> None:
-                prepare_forward(num_reqs, attn_metadata)
-                forward_fn(
-                    num_reqs,
-                    num_tokens,
-                    attn_metadata,
-                    slot_mappings,
-                    num_tokens_across_dp,
-                    cg_mode,
-                )
+                with vocab_capacity_context(num_tokens, logits, graph=True):
+                    prepare_forward(num_reqs, attn_metadata)
+                    forward_fn(
+                        num_reqs,
+                        num_tokens,
+                        attn_metadata,
+                        slot_mappings,
+                        num_tokens_across_dp,
+                        cg_mode,
+                    )
 
             return forward
 

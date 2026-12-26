@@ -3,7 +3,7 @@
 import gc
 import time
 from collections.abc import Iterable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from typing import Any, NamedTuple
 
@@ -17,11 +17,15 @@ from vllm.config.compilation import CompilationMode
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.logits_processor import lmhead_step_capacity_context
 from vllm.model_executor.layers.mamba.checkpoint import (
     align_mamba_prefill_checkpoints,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    embedding_step_capacity_context,
 )
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
@@ -81,7 +85,12 @@ from vllm.v1.worker.cpu.sampler import (
 from vllm.v1.worker.cpu.states import CPURequestState
 from vllm.v1.worker.cpu.structured_outputs import CPUStructuredOutputsWorker
 from vllm.v1.worker.cpu.utils import CPUKVBlockZeroer, free_before_shutdown
-from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
+from vllm.v1.worker.dp_utils import (
+    _get_device_and_group,
+    coordinate_batch_across_dp,
+    dp_group_capacity,
+    should_skip_dp_coordination,
+)
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     clear_layer_kv_caches,
@@ -98,6 +107,7 @@ class ExecuteModelState(NamedTuple):
     hidden_states: torch.Tensor | None
     finished_req_ids: set[str]
     ec_connector_output: ECConnectorOutput | None
+    lmhead_capacity: int | None = None
 
 
 def sort_batch_req_ids(
@@ -456,6 +466,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
         allow_skip_drafts: bool = False,
+        join_dp_sampling: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
             raise ValueError(
@@ -526,9 +537,13 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         assert self.execute_model_state is not None
         input_batch = self.execute_model_state.input_batch
         hidden_states = self.execute_model_state.hidden_states
+        capacity = self.execute_model_state.lmhead_capacity
         self.execute_model_state = None
 
         assert hidden_states is not None  # Last PP rank always has hidden_states
+        if join_dp_sampling and capacity is not None and self.pooling_runner is None:
+            with lmhead_step_capacity_context(capacity):
+                self.model.compute_logits(hidden_states[:0])
         sample_hidden_states = hidden_states[input_batch.logits_indices]
         return hidden_states, sample_hidden_states
 
@@ -998,6 +1013,29 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
+    def _coordinate_dp_batch(
+        self, num_tokens: int, num_reqs: int
+    ) -> tuple[torch.Tensor | None, int | None]:
+        size = self.parallel_config.lm_head_dp_size
+        if size == 1 or should_skip_dp_coordination():
+            _, tokens, _ = coordinate_batch_across_dp(
+                num_tokens_unpadded=num_tokens,
+                num_tokens_padded=num_tokens,
+                allow_microbatching=False,
+                parallel_config=self.parallel_config,
+                cudagraph_mode=0,
+            )
+            return tokens, None if size == 1 else max(1, num_reqs)
+
+        # This runner has no graphs, microbatches or drafts. Use the same DP
+        # all-reduce for forward tokens and one score per real request.
+        device, group = _get_device_and_group(self.parallel_config)
+        counts = torch.zeros((2, self.dp_size), dtype=torch.int32, device=device)
+        counts[0, self.dp_rank] = num_tokens
+        counts[1, self.dp_rank] = num_reqs
+        torch.distributed.all_reduce(counts, group=group)
+        return counts[0], dp_group_capacity(counts[1], self.dp_rank, size)
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -1028,12 +1066,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
         num_reqs = len(scheduler_output.num_scheduled_tokens)
         num_tokens = scheduler_output.total_num_scheduled_tokens
-        _, num_tokens_across_dp, _ = coordinate_batch_across_dp(
-            num_tokens_unpadded=num_tokens,
-            num_tokens_padded=num_tokens,
-            allow_microbatching=False,
-            parallel_config=self.parallel_config,
-            cudagraph_mode=0,
+        num_tokens_across_dp, lmhead_capacity = self._coordinate_dp_batch(
+            num_tokens, 0 if dummy_run else num_reqs
         )
         num_active_loras = 0
         if dummy_run:
@@ -1097,18 +1131,31 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         inputs_embeds = None
         ec_connector_output = None
         if self.uses_inputs_embeds and self.is_first_pp_rank:
-            if dummy_run:
-                inputs_embeds = self.model_state.dummy_inputs_embeds(
-                    input_batch.num_tokens_after_padding
-                )
-            else:
-                scheduled_encoder_inputs = scheduler_output.scheduled_encoder_inputs
-                with self.ec_connector.maybe_get_output(
-                    scheduler_output
-                ) as ec_connector_output:
-                    inputs_embeds = self.model_state.prepare_inputs_embeds(
-                        scheduled_encoder_inputs, input_batch, self.req_states
+            size = self.parallel_config.embedding_dp_size
+            capacity = None
+            if size > 1:
+                assert num_tokens_across_dp is not None
+                capacity = dp_group_capacity(num_tokens_across_dp, self.dp_rank, size)
+            with (
+                embedding_step_capacity_context(capacity)
+                if capacity is not None
+                else nullcontext()
+            ):
+                if dummy_run:
+                    inputs_embeds = self.model_state.dummy_inputs_embeds(
+                        input_batch.num_tokens_after_padding
                     )
+                    if capacity is not None and inputs_embeds is not None:
+                        # Active peers embed multimodal inputs before forward.
+                        inputs_embeds = self.model.embed_input_ids(input_ids)
+                else:
+                    scheduled_encoder_inputs = scheduler_output.scheduled_encoder_inputs
+                    with self.ec_connector.maybe_get_output(
+                        scheduler_output
+                    ) as ec_connector_output:
+                        inputs_embeds = self.model_state.prepare_inputs_embeds(
+                            scheduled_encoder_inputs, input_batch, self.req_states
+                        )
             if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
                 input_ids = None
 
@@ -1171,6 +1218,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             hidden_states=hidden_states,
             finished_req_ids=scheduler_output.finished_req_ids,
             ec_connector_output=ec_connector_output,
+            lmhead_capacity=lmhead_capacity,
         )
 
         return output_intermediate_tensors
@@ -1184,6 +1232,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
         input_batch = self.execute_model_state.input_batch
         hidden_states = self.execute_model_state.hidden_states
+        capacity = self.execute_model_state.lmhead_capacity
         finished_req_ids = self.execute_model_state.finished_req_ids
         ec_connector_output = self.execute_model_state.ec_connector_output
         self.execute_model_state = None
@@ -1198,9 +1247,14 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
 
         assert hidden_states is not None
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
-        )
+        with (
+            lmhead_step_capacity_context(capacity)
+            if capacity is not None
+            else nullcontext()
+        ):
+            sampler_output, num_sampled, num_rejected = self.sample(
+                hidden_states, input_batch, grammar_output
+            )
 
         if self.pp_handler is not None:
             self.pp_handler.broadcast(

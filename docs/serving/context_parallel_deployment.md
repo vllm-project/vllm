@@ -161,6 +161,84 @@ The flags below control context-parallel sizing, KV interleaving, and DCP commun
 !!! tip
     Check the `GPU KV cache size` and `Maximum concurrency` lines in the `vllm serve` startup logs (see [Parallelism and Scaling](parallelism_scaling.md)) against a `DCP = 1` baseline to confirm that KV cache capacity increased as expected.
 
+## Vocabulary parallelism
+
+Use `-tp.<group> N` (or `--tensor-parallel-size.<group> N`) to set the
+**total number of weight shards** for selected layers. These groups reuse
+workers in the existing topology. Unspecified groups inherit the model TP
+size. Check the resolved sizes and any warnings about unused groups in the
+startup log.
+
+| Group | Layers | Example |
+| ----- | ------ | ------- |
+| `embed_tokens` | The token embedding. Its TP size can span the PCP ranks and then a divisor of the DP ranks, which exchange their tokens' IDs and partial embeddings. | `-tp 1 -pcp 4 -dp 2 -tp.embed_tokens 8` holds an eighth of the embedding per rank instead of all of it. |
+| `lm_head` | The LM head. Its TP size can span the PCP ranks and then a divisor of the DP ranks. | `-tp 2 -pcp 2 -dp 2 -tp.lm_head 8` holds an eighth of the LM head per rank instead of half. |
+
+Both sizes must equal `tp_size` or `tp_size * pcp_size * d`, where `d`
+divides `dp_size`. Tied input and output weights require matching sizes.
+With pipeline parallelism, each group stays within its PP stage. The first
+stage shards the input embedding and the last stage shards the LM head.
+The PP size does not count toward either vocabulary group size.
+
+For example, this eight-worker deployment splits both matrices eight ways.
+
+```bash
+vllm serve Qwen/Qwen3-30B-A3B -tp 2 -pcp 2 -dp 2 \
+    --enable-expert-parallel -tp.embed_tokens 8 -tp.lm_head 8
+```
+
+Embedding gathers token IDs across the participating PCP and DP ranks.
+Its eager padding uses the largest token count in the participating DP
+subgroup. The LM head gathers hidden states across its DP subgroup. It sizes
+the exchange from the largest number of sampling rows in that subgroup,
+including scheduled draft verification rows. The existing DP synchronization
+carries these counts before PCP partitions the requests. Idle replicas
+participate in the same collectives and discard their padding. Graph replay
+uses the agreed capture bucket for operations inside the graph.
+
+When the return would require two collectives, each rank uses the same
+inclusive byte limits across all vocabulary group sizes. The input gather
+is separate.
+
+| Layer | Single collective | Bytes measured per rank | Eager limit | Graph limit |
+| --- | --- | --- | --- | --- |
+| Embedding | All-reduce | Padded input | 48 MiB | 2 MiB |
+| LM head | All-gather | Full gathered output including all padded DP replicas | 64 MiB | 15 MiB |
+
+Above these limits, embedding uses reduce-scatter followed by TP all-reduce.
+The LM head uses DP all-to-all followed by PCP × TP all-gather.
+With TP size one, embedding only needs reduce-scatter. The LM head only
+needs all-gather within a single DP replica or all-to-all when sharded
+across DP alone.
+
+For large two-stage logits exchanges in eager mode, align each destination
+block of at least 8 MiB to 128 bytes before the DP all-to-all. The second
+collective can keep that alignment on full replicas. Short replicas
+discard unused rows before gathering within PCP × TP.
+
+Greedy and top-k selection account for all vocabulary shards. An LM head
+spanning multiple DP ranks supports pipeline parallelism with asynchronous
+scheduling. Sharding the LM head across DP disables prompt logprobs.
+Sharding only the embedding preserves them. Speculative decoding requires
+matching draft and target TP sizes. Multi-module and Gemma 4 MTP are
+unsupported with sharded vocabulary weights.
+
+Groups that span DP require an MoE model whose replicas step together.
+Per-layer sharding is incompatible with LoRA, batch-sharded sampling,
+microbatching, elastic EP and fault tolerance.
+
+Load the original checkpoint when layer groups span PCP or DP.
+The `sharded_state` and `runai_streamer_sharded` formats identify shards
+only by PP and TP rank. Saving sharded state is also unsupported.
+
+ZAYA's `single_forward` and `double_forward` drafting methods add rows
+after DP synchronization. Keep the embedding within a single DP replica
+when using these methods.
+
+When reloading weights with online quantization, reload all members of a
+sharding group together. A scale reduction can block if only a subset of
+the DP replicas enters the reload.
+
 ## Compatibility and limitations
 
 Support depends on the combination of model architecture, attention backend, hardware platform, and KV cache dtype. Verify all four before deploying.

@@ -54,6 +54,9 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.layers.logits_processor import (
+    lmhead_step_capacity_context,
+)
 from vllm.model_executor.layers.mamba.checkpoint import (
     align_mamba_prefill_checkpoints,
 )
@@ -62,6 +65,9 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
 )
 from vllm.model_executor.layers.quantization.online.lm_head import (
     refresh_quantized_lm_heads,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    embedding_step_capacity_context,
 )
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
@@ -212,6 +218,11 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchState,
     maybe_build_ubatch_runner,
 )
+from vllm.v1.worker.gpu.vocab_parallel import (
+    draft_vocab_context,
+    embedding_capacity,
+    needs_extra_dp_counts,
+)
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
@@ -313,6 +324,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 
         self.num_speculative_steps = vllm_config.num_speculative_tokens
+        self._sync_vocab_counts = needs_extra_dp_counts(
+            self.parallel_config, self.num_speculative_steps
+        )
+        self._draft_logits_per_request = (
+            self.speculative_config.speculator_config.logits_per_request
+            if self.speculative_config is not None
+            else 1
+        )
         num_prefill_lookahead = max(1, vllm_config.num_prefill_lookahead_tokens)
         use_dense_all_token_ids = (
             self.speculative_config is not None
@@ -666,6 +685,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         with use_workspace_lane(self._draft_workspace_lane), single_pp_stage():
             yield
 
+    def _draft_vocab_context(self, sync: DPSyncState | None):
+        return draft_vocab_context(
+            self.parallel_config,
+            sync,
+            self._draft_logits_per_request,
+            getattr(self.speculator, "num_query_per_req", 1),
+        )
+
     def on_target_weights_replaced(self) -> None:
         # Called whenever the target's weights are replaced (reload, weight
         # transfer), so draft weights derived from them must follow.
@@ -984,6 +1011,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
         allow_skip_drafts: bool = False,
+        join_dp_sampling: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -1099,6 +1127,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
+        # Active peers score the target before any draft collectives.
+        assert hidden_states is not None
+        if join_dp_sampling and self.pooling_runner is None:
+            step_capacity = self._get_lmhead_dp_step_capacity(dp_sync_state)
+            if step_capacity is not None:
+                with lmhead_step_capacity_context(step_capacity):
+                    self.model_state.compute_sample_logits(hidden_states[:0])
+
         # dummy run the eagle speculator's propose to ensure DP/EP sync.
         if self.speculator is not None:
             assert self.sampler is not None
@@ -1117,7 +1153,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
-            with self.draft_context():
+            with self.draft_context(), self._draft_vocab_context(dp_sync_state):
                 self.speculator.propose(
                     input_batch=input_batch,
                     attn_metadata=attn_metadata,
@@ -1143,9 +1179,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             self.step_timing.drafter_end()
 
-        assert hidden_states is not None  # Last PP rank always has hidden_states
-        sample_hidden_states = hidden_states[input_batch.logits_indices]
-        return hidden_states, sample_hidden_states
+        return hidden_states, hidden_states[input_batch.logits_indices]
+
+    def _get_lmhead_dp_step_capacity(
+        self, dp_sync_state: DPSyncState | None
+    ) -> int | None:
+        group_size = self.parallel_config.lm_head_dp_size
+        if group_size <= 1:
+            return None
+        if dp_sync_state is None:
+            return max(1, self.max_num_reqs * self.decode_query_len)
+        rows = dp_sync_state.max_logits(
+            self.parallel_config.data_parallel_rank, group_size
+        )
+        if rows is not None:
+            return rows
+        return max(1, dp_sync_state.num_reqs * self.decode_query_len)
 
     @torch.inference_mode()
     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
@@ -2033,6 +2082,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        # Count the rows before a platform dispatch can shard decode requests
+        # over PCP. The target samples after restore_for_sampling().
+        vocab_reqs = vocab_logits = None
+        if self._sync_vocab_counts:
+            vocab_reqs = num_reqs
+            # An idle replica executes a dummy forward but scores no real
+            # target rows. Peers must be able to trim the same padding.
+            vocab_logits = (
+                0
+                if dummy_run
+                else num_reqs * self.model_state.num_new_sampled_tokens_per_step
+            )
+            if (
+                batch_req_state is not None
+                and batch_req_state.num_draft_tokens_np is not None
+            ):
+                vocab_logits += int(batch_req_state.num_draft_tokens_np.sum())
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2049,6 +2116,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            vocab_num_reqs=vocab_reqs,
+            vocab_num_logits=vocab_logits,
         )
 
         if batch_desc.num_tokens == 0:
@@ -2235,30 +2304,36 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.uses_inputs_embeds and self.is_first_pp_rank:
             # Prepare inputs_embeds (MM encoder outputs and/or prompt_embeds
             # overlay). Only first PP rank prepares them.
-            if dummy_run:
-                # Obtain embeddings of correct shape for compiled model. The
-                # model reads these instead of input_ids, so embed the random ids.
-                inputs_embeds = self.model_state.dummy_inputs_embeds(
-                    input_batch.num_tokens_after_padding,
-                    input_ids if randomize_inputs else None,
-                )
-            else:
-                scheduled_encoder_inputs = scheduler_output.scheduled_encoder_inputs
-                if self.supports_mm_inputs and self.lora_config is not None:
-                    set_active_mm_loras(
-                        model=self.model,
-                        lora_manager=self.lora_manager,
-                        encoder_cache=self.encoder_cache,
-                        req_id_to_index=self.req_states.req_id_to_index,
-                        lora_state=self.lora_state,
-                        scheduled_encoder_inputs=scheduled_encoder_inputs,
+            capacity = embedding_capacity(
+                self.parallel_config,
+                dp_sync_state,
+                input_batch.num_tokens_after_padding,
+            )
+            with embedding_step_capacity_context(capacity):
+                if dummy_run:
+                    # Obtain embeddings of correct shape for compiled model. The
+                    # model reads these instead of input_ids, so embed the random ids.
+                    inputs_embeds = self.model_state.dummy_inputs_embeds(
+                        input_batch.num_tokens_after_padding,
+                        input_ids if randomize_inputs or capacity is not None else None,
                     )
-                with self.ec_connector.maybe_get_output(
-                    scheduler_output
-                ) as ec_connector_output:
-                    inputs_embeds = self.model_state.prepare_inputs_embeds(
-                        scheduled_encoder_inputs, input_batch, self.req_states
-                    )
+                else:
+                    scheduled_encoder_inputs = scheduler_output.scheduled_encoder_inputs
+                    if self.supports_mm_inputs and self.lora_config is not None:
+                        set_active_mm_loras(
+                            model=self.model,
+                            lora_manager=self.lora_manager,
+                            encoder_cache=self.encoder_cache,
+                            req_id_to_index=self.req_states.req_id_to_index,
+                            lora_state=self.lora_state,
+                            scheduled_encoder_inputs=scheduled_encoder_inputs,
+                        )
+                    with self.ec_connector.maybe_get_output(
+                        scheduler_output
+                    ) as ec_connector_output:
+                        inputs_embeds = self.model_state.prepare_inputs_embeds(
+                            scheduled_encoder_inputs, input_batch, self.req_states
+                        )
             if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
                 input_ids = None
 
@@ -2469,9 +2544,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
-        )
+        with lmhead_step_capacity_context(
+            self._get_lmhead_dp_step_capacity(dp_sync_state)
+        ):
+            sampler_output, num_sampled, num_rejected = self.sample(
+                hidden_states, input_batch, grammar_output
+            )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2577,7 +2655,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
-            with self.draft_context():
+            with self.draft_context(), self._draft_vocab_context(dp_sync_state):
                 draft_tokens = self.speculator.propose(
                     input_batch,
                     attn_metadata,

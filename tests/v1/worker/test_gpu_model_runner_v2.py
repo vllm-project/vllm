@@ -56,6 +56,7 @@ from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bound):
     """A decode-eligible prompt tail must not lose its varlen graph bound."""
     runner = Mock(
+        _sync_vocab_counts=False,
         lora_config=None,
         aux_output_connector=None,
         encoder_cache=None,
@@ -86,6 +87,7 @@ def _build_dummy_batch(
     monkeypatch, batch_desc, tokens_per_req, max_model_len, max_num_reqs, **kwargs
 ):
     runner = Mock(
+        _sync_vocab_counts=False,
         lora_config=None,
         is_encoder_decoder=False,
         pcp_manager=None,
