@@ -41,6 +41,7 @@ from tests.utils import wait_for_gpu_memory_to_clear
 from vllm import SamplingParams
 from vllm.config import set_current_vllm_config
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.lora.request import LoRARequest
 from vllm.model_executor.model_loader.reload.direct import direct_reload_active
 from vllm.model_executor.model_loader.weight_checksum import _tensors
 from vllm.model_executor.model_loader.weight_utils import (
@@ -59,6 +60,9 @@ MAX_DEPTH = 8  # attribute hops from a registered module
 # compile state and paths, a memo filled by cold-start backend selection)
 NOT_COMPARED = (
     ".kv_cache",
+    ".supported_lora_modules",  # set order, varies with the hash seed
+    ".lora_manager._registered_adapters._hits",  # cumulative cache traffic
+    ".lora_manager._registered_adapters._total",
     ".expert_load_view",
     ".num_unpadded_tokens_tensors",
     "._ckpt_",
@@ -356,15 +360,17 @@ async def _last(stream):
 
 async def _generate(engine: AsyncLLM, case: "RefitCase") -> list:
     """Greedy tokens and top logprobs for every prompt on every DP rank,
-    one request at a time."""
+    one request at a time; with an adapter, on the base model and then on it."""
     dp = case.dp
     params = SamplingParams(max_tokens=8, temperature=0, logprobs=5)
+    loras = [None] + ([LoRARequest("adapter", 1, case.adapter)] if case.adapter else [])
     outputs = []
-    for rank, prompt in itertools.product(range(dp), PROMPTS):
+    for rank, lora, prompt in itertools.product(range(dp), loras, PROMPTS):
         stream = engine.generate(
             prompt,
             params,
             request_id=uuid.uuid4().hex,
+            lora_request=lora,
             data_parallel_rank=rank if dp > 1 else None,
         )
         out = await asyncio.wait_for(_last(stream), TIMEOUT_S)
@@ -389,6 +395,7 @@ class RefitCase:
     # level-2 sleep before each reload, waking weights before and the KV
     # cache after it, as RL colocated with training does
     sleep: bool = False
+    adapter: str | None = None  # a LoRA adapter every prompt is also decoded on
 
     @property
     def tp(self) -> int:
@@ -405,7 +412,13 @@ class RefitCase:
     @property
     def reference_key(self) -> tuple:
         """Cases that differ only in sleep share a fresh-B reference."""
-        return (self.model, self.model_b, repr(self.parallel), repr(self.engine))
+        return (
+            self.model,
+            self.model_b,
+            repr(self.parallel),
+            repr(self.engine),
+            self.adapter,
+        )
 
     @property
     def id(self) -> str:
@@ -435,6 +448,21 @@ TRTLLM_MOE = dict(kernel_config={**KERNEL_CONFIG, "moe_backend": "flashinfer_trt
 REFIT_CASES = [
     # one GPU
     RefitCase("qwen3", "bf16", "Qwen/Qwen3-0.6B", marks=NIGHTLY),
+    # an update unwraps the LoRA layers, the tied embeddings' included, and
+    # so writes the names cold start loaded
+    RefitCase(
+        "qwen3-lora",
+        "bf16",
+        "Qwen/Qwen3-0.6B",
+        engine=dict(
+            enable_lora=True,
+            enable_lora_embedding_modules=True,
+            # a fixed summation order: reloaded A reproduces its logprobs
+            lora_split_k_reduction="kernel",
+        ),
+        adapter="vllm/Qwen3-0.6B-Meow-LoRA",
+        marks=NIGHTLY,
+    ),
     RefitCase("qwen3", "fp8-block", "inference-optimization/Qwen3-0.6B-FP8_BLOCK"),
     RefitCase(
         "qwen3", "w4a16", "inference-optimization/Qwen3-0.6B-W4A16-G128", marks=NIGHTLY
@@ -524,6 +552,9 @@ async def test_refit_equals_fresh(
     # the default mode: direct with weight updates
     async with _engine(folder_a, case, "auto", monkeypatch) as engine:
         cold_a_tokens = await _generate(engine, case)
+        if case.adapter:  # it must change what the base model decodes
+            n = len(PROMPTS)
+            assert cold_a_tokens[:n] != cold_a_tokens[n : 2 * n]
         cold_a, ptrs, walked = zip(*await _rpc(engine, _inspect, True))
         result["walk_found_off_registry"] = list(walked)
         # each reload changes every tensor that differs between A and B, and
