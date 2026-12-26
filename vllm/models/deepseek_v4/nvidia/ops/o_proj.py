@@ -99,11 +99,27 @@ def deep_gemm_fp8_o_proj(
         )
     else:
         grouped_weight = wo_a.weight.view(n_groups, o_lora_rank, -1)
-        torch.bmm(
-            o_proj_input.transpose(0, 1),
-            grouped_weight.transpose(1, 2),
-            out=z.transpose(0, 1),
-        )
+        # cuBLAS's batched heuristic picks a slow kernel at small batch sizes
+        # on SM120; one matmul per group avoids it and writes straight into
+        # z's strided group slices.
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and 2 <= o_proj_input.shape[0] <= 64
+            and n_groups <= 4
+        ):
+            for g in range(n_groups):
+                torch.mm(
+                    o_proj_input[:, g, :],
+                    grouped_weight[g].t(),
+                    out=z[:, g, :],
+                )
+        else:
+            torch.bmm(
+                o_proj_input.transpose(0, 1),
+                grouped_weight.transpose(1, 2),
+                out=z.transpose(0, 1),
+            )
     return wo_b(z.flatten(1))
 
 
