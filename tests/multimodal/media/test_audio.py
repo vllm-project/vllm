@@ -413,6 +413,176 @@ def test_load_audio_pyav_deinterleaves_packed_stereo():
     np.testing.assert_allclose(channels[1], -0.25, atol=1e-4)
 
 
+@pytest.mark.parametrize(
+    "subtype,sr,mono",
+    [
+        ("PCM_16", None, True),
+        ("PCM_16", None, False),
+        ("PCM_16", 16000, True),
+        ("PCM_U8", None, True),
+        ("PCM_U8", 16000, False),
+    ],
+)
+def test_load_audio_pyav_normalizes_native_pcm(subtype, sr, mono):
+    """Native-rate integer PCM must be normalized to float32 before averaging."""
+    samples = np.array(
+        [[-0.5, 0.25], [0.0, -0.5], [0.5, 0.0], [0.25, 0.5]],
+        dtype=np.float32,
+    )
+    buf = BytesIO()
+    sf.write(buf, samples, 16000, format="WAV", subtype=subtype)
+    buf.seek(0)
+
+    audio, sample_rate = load_audio(buf, sr=sr, mono=mono, backend="pyav")
+
+    expected = samples.mean(axis=1) if mono else samples.T
+    assert sample_rate == 16000
+    assert audio.dtype == np.float32
+    assert audio.shape == expected.shape
+    np.testing.assert_allclose(audio, expected, atol=1e-7)
+
+
+def test_audio_media_io_pyav_normalizes_unsigned_pcm():
+    """AudioMediaIO(audio_backend='pyav') must preserve unsigned PCM silence."""
+    samples = np.array([-0.5, 0.0, 0.5], dtype=np.float32)
+    buf = BytesIO()
+    sf.write(buf, samples, 16000, format="WAV", subtype="PCM_U8")
+
+    audio, sample_rate = AudioMediaIO(audio_backend="pyav").load_bytes(buf.getvalue())
+
+    assert sample_rate == 16000
+    assert audio.dtype == np.float32
+    assert audio.shape == samples.shape
+    np.testing.assert_allclose(audio, samples, atol=1e-7)
+
+
+def test_load_audio_pyav_normalizes_8ch_pcm16():
+    """Packed 8-channel PCM16 must preserve per-channel amplitudes and mono mean."""
+    frames = 64
+    channel_levels = np.array(
+        [-0.75, -0.5, -0.25, -0.125, 0.125, 0.25, 0.5, 0.625],
+        dtype=np.float32,
+    )
+    ramp = np.linspace(0.5, 1.0, frames, dtype=np.float32)[:, None]
+    samples = ramp * channel_levels[None, :]
+    buf = BytesIO()
+    sf.write(buf, samples, 16000, format="WAV", subtype="PCM_16")
+    raw = buf.getvalue()
+
+    ref_multi, ref_sr = load_audio_soundfile(BytesIO(raw), sr=None, mono=False)
+    av_multi, av_sr = load_audio_pyav(BytesIO(raw), sr=None, mono=False)
+    assert av_sr == ref_sr == 16000
+    assert av_multi.dtype == np.float32
+    assert av_multi.shape == (8, frames)
+    np.testing.assert_allclose(av_multi, ref_multi, atol=1e-6)
+
+    ref_mono, _ = load_audio_soundfile(BytesIO(raw), sr=None, mono=True)
+    av_mono, _ = load_audio_pyav(BytesIO(raw), sr=None, mono=True)
+    assert av_mono.dtype == np.float32
+    assert av_mono.shape == (frames,)
+    np.testing.assert_allclose(av_mono, ref_mono, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "fmt,subtype",
+    [
+        ("WAV", "PCM_24"),
+        ("WAV", "PCM_32"),
+        ("WAV", "FLOAT"),
+        ("WAV", "DOUBLE"),
+        ("FLAC", "PCM_16"),
+        ("FLAC", "PCM_24"),
+    ],
+)
+def test_load_audio_pyav_matches_soundfile_across_pcm_formats(fmt, subtype):
+    """PyAV native-rate decoding must match soundfile across PCM and float formats."""
+    samples = np.array(
+        [[-0.75, 0.25], [-0.25, -0.5], [0.0, 0.125], [0.5, 0.75]],
+        dtype=np.float32,
+    )
+    buf = BytesIO()
+    sf.write(buf, samples, 16000, format=fmt, subtype=subtype)
+    raw = buf.getvalue()
+
+    ref_multi, ref_sr = load_audio_soundfile(BytesIO(raw), sr=None, mono=False)
+    av_multi, av_sr = load_audio_pyav(BytesIO(raw), sr=None, mono=False)
+    assert av_sr == ref_sr == 16000
+    assert av_multi.dtype == np.float32
+    assert av_multi.shape == ref_multi.shape
+    np.testing.assert_allclose(av_multi, ref_multi, atol=1e-6)
+
+    ref_mono, _ = load_audio_soundfile(BytesIO(raw), sr=None, mono=True)
+    av_mono, _ = load_audio_pyav(BytesIO(raw), sr=None, mono=True)
+    assert av_mono.dtype == np.float32
+    assert av_mono.shape == ref_mono.shape
+    np.testing.assert_allclose(av_mono, ref_mono, atol=1e-6)
+
+
+@pytest.mark.parametrize("sample_fmt", ["s16p", "s32p"])
+def test_load_audio_pyav_normalizes_planar_pcm(sample_fmt):
+    """Planar integer frames (e.g. ALAC s16p/s32p) must also be normalized."""
+    av = pytest.importorskip("av")
+    expected = np.array(
+        [[0.5, -0.5, 0.0, 0.25], [-0.25, 0.5, 0.0, -0.5]],
+        dtype=np.float32,
+    )
+    int_samples = (expected * (1 << 15)).astype(np.int16)
+    if sample_fmt == "s32p":
+        int_samples = int_samples.astype(np.int32) << 16
+
+    buf = BytesIO()
+    with av.open(buf, mode="w", format="ipod") as out_container:
+        stream = out_container.add_stream("alac", rate=16000)
+        stream.codec_context.format = sample_fmt
+        stream.codec_context.layout = "stereo"
+        frame = av.AudioFrame.from_ndarray(
+            int_samples, format=sample_fmt, layout="stereo"
+        )
+        frame.sample_rate = 16000
+        for packet in stream.encode(frame):
+            out_container.mux(packet)
+        for packet in stream.encode(None):
+            out_container.mux(packet)
+
+    audio, sr = load_audio_pyav(BytesIO(buf.getvalue()), sr=None, mono=False)
+    assert sr == 16000
+    assert audio.dtype == np.float32
+    assert audio.shape == expected.shape
+    np.testing.assert_allclose(audio, expected, atol=1e-7)
+
+
+def test_load_audio_pyav_pcm_decode_budget():
+    """Decode budget must account for normalized float32 PCM before downmixing."""
+    # 64 frames * 2 channels: 256 bytes raw int16, 512 bytes normalized float32.
+    samples = np.full((64, 2), 0.25, dtype=np.float32)
+    buf = BytesIO()
+    sf.write(buf, samples, 16000, format="WAV", subtype="PCM_16")
+    raw = buf.getvalue()
+
+    for mono in (False, True):
+        with pytest.raises(ValueError, match="VLLM_MAX_AUDIO_DECODE_BYTES"):
+            load_audio_pyav(BytesIO(raw), sr=None, mono=mono, max_decode_bytes=511)
+
+        audio, sr = load_audio_pyav(
+            BytesIO(raw), sr=None, mono=mono, max_decode_bytes=512
+        )
+        assert sr == 16000
+        assert audio.dtype == np.float32
+        np.testing.assert_allclose(audio, 0.25, atol=1e-6)
+
+    audio, _ = load_audio_pyav(BytesIO(raw), sr=None, mono=True, max_decode_bytes=0)
+    assert audio.shape == (64,)
+
+    budget = MediaDecodedBudget()
+    audio, sr = AudioMediaIO(audio_backend="pyav", decoded_budget=budget).load_bytes(
+        raw
+    )
+    assert sr == 16000
+    assert audio.shape == (64,)
+    assert budget.used == 512
+    np.testing.assert_allclose(audio, 0.25, atol=1e-6)
+
+
 def test_load_audio_default_preserves_vorbis_length(dummy_audio_bytes):
     """Default decoding must not append Vorbis padding to the speech waveform."""
     expected, expected_sr = load_audio_soundfile(BytesIO(dummy_audio_bytes), sr=None)
