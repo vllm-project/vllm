@@ -286,3 +286,52 @@ def test_static_fp8_quant_1d_scale(
     torch.testing.assert_close(ref_out.float(), ops_out.float(), rtol=0.12, atol=0.0)
 
     opcheck_fp8_quant(ops_out, x, scale=scale_1d, group_shape=group_shape)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_scaled_fp8_quant_empty_batch(dtype: torch.dtype) -> None:
+    """Empty (0-token) batches must not launch zero-sized grids or poison CUDA."""
+    x = torch.empty((0, 128), dtype=dtype, device="cuda")
+
+    # Dynamic per-tensor (contiguous flat path, strided path, and scale zeroing)
+    out, scale = ops.scaled_fp8_quant(x)
+    assert out.shape == (0, 128)
+    assert out.dtype == FP8_DTYPE
+    assert scale.shape == (1,)
+    assert torch.equal(scale, torch.zeros_like(scale))
+
+    dirty_scale = torch.full((1,), 42.0, dtype=torch.float32, device="cuda")
+    torch.ops._C.dynamic_scaled_fp8_quant(out, x, dirty_scale)
+    assert torch.equal(dirty_scale, torch.zeros_like(dirty_scale))
+
+    strided_buf = torch.empty((0, 144), dtype=dtype, device="cuda")
+    x_strided = strided_buf[:, :128]
+    out_s, scale_s = ops.scaled_fp8_quant(x_strided)
+    assert out_s.shape == (0, 128)
+    assert torch.equal(scale_s, torch.zeros_like(scale_s))
+
+    # Dynamic per-token (with and without scale_ub)
+    scale_ub = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    for ub in (None, scale_ub):
+        out_pt, scales_pt = ops.scaled_fp8_quant(
+            x, scale_ub=ub, use_per_token_if_dynamic=True
+        )
+        assert out_pt.shape == (0, 128)
+        assert scales_pt.shape == (0, 1)
+
+    # Static per-tensor, 1D per-token, 1D per-channel, and 2D group scales
+    static_cases = [
+        (torch.tensor([1.0], dtype=torch.float32, device="cuda"), None),
+        (torch.empty((0,), dtype=torch.float32, device="cuda"), (1, -1)),
+        (torch.ones((128,), dtype=torch.float32, device="cuda"), (-1, 1)),
+        (torch.empty((0, 1), dtype=torch.float32, device="cuda"), (1, 128)),
+    ]
+    for s, group_shape in static_cases:
+        out_st, _ = ops.scaled_fp8_quant(x, scale=s, group_shape=group_shape)
+        assert out_st.shape == (0, 128)
+        assert out_st.dtype == FP8_DTYPE
+
+    # Verify the CUDA stream is not poisoned by a zero-grid launch.
+    torch.randn((4, 4), device="cuda")
+    torch.accelerator.synchronize()

@@ -272,6 +272,13 @@ void static_scaled_fp8_quant(
   STD_TORCH_CHECK(out.stride(-1) == 1,
                   "last dimension of output must be contiguous");
 
+  STD_TORCH_CHECK(scale.dim() <= 2,
+                  "scale must be 0D, 1D, or 2D tensor, but got ", scale.dim(),
+                  "D");
+  if (input.numel() == 0) {
+    return;
+  }
+
   const int hidden_size = input.size(-1);              // N (columns)
   const int num_tokens = input.numel() / hidden_size;  // M (rows)
 
@@ -412,6 +419,7 @@ void static_scaled_fp8_quant(
               });
             });
       });
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
@@ -423,6 +431,20 @@ void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
   STD_TORCH_CHECK(out.stride(-1) == 1,
                   "last dimension of output must be contiguous");
 
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      input.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+
+  // scale tensor should be initialised to <=0 before reduction
+  if (scale.numel() > 0) {
+    STD_CUDA_CHECK(cudaMemsetAsync(scale.mutable_data_ptr<float>(), 0,
+                                   sizeof(float), stream));
+  }
+
+  if (input.numel() == 0) {
+    return;
+  }
+
   const int hidden_size = input.size(-1);
   const int num_tokens = input.numel() / hidden_size;
   const int block_size = vllm::kFp8QuantBlockSize;
@@ -431,14 +453,6 @@ void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
 
   const int64_t in_row_stride = input.stride(-2);
   const int64_t out_row_stride = out.stride(-2);
-
-  const torch::stable::accelerator::DeviceGuard device_guard(
-      input.get_device_index());
-  const cudaStream_t stream = get_current_cuda_stream();
-
-  // scale tensor should be initialised to <=0 before reduction
-  STD_CUDA_CHECK(cudaMemsetAsync(scale.mutable_data_ptr<float>(), 0,
-                                 sizeof(float), stream));
 
   VLLM_STABLE_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "scaled_fp8_quant_kernel_scalar_type", [&] {
@@ -467,6 +481,7 @@ void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
                         scale.mutable_data_ptr<float>(), in_ptr, hidden_size,
                         in_row_stride, static_cast<int64_t>(num_tokens));
               }
+              STD_CUDA_KERNEL_LAUNCH_CHECK();
 
               vllm::scaled_fp8_quant_kernel_strided_dynamic<scalar_t, fp8_t>
                   <<<grid, block, 0, stream>>>(out.mutable_data_ptr<fp8_t>(),
@@ -474,6 +489,7 @@ void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,          // [..., d]
                                                scale.const_data_ptr<float>(),
                                                hidden_size, in_row_stride,
                                                out_row_stride);
+              STD_CUDA_KERNEL_LAUNCH_CHECK();
             });
       });
 }
@@ -487,6 +503,10 @@ void dynamic_per_token_scaled_fp8_quant(
                   "last dimension of input must be contiguous");
   STD_TORCH_CHECK(out.stride(-1) == 1,
                   "last dimension of output must be contiguous");
+
+  if (input.numel() == 0) {
+    return;
+  }
 
   const int hidden_size = input.size(-1);
   const int num_tokens = input.numel() / hidden_size;
@@ -517,4 +537,5 @@ void dynamic_per_token_scaled_fp8_quant(
                       hidden_size, in_row_stride, out_row_stride);
             });
       });
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
