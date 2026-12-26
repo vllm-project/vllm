@@ -1365,6 +1365,11 @@ async fn scripted_worker_app(
 
 /// The worker's prompt frame for "hello", then one frame with the token "h".
 fn prompt_and_h_frames() -> Vec<Result<pb::GenerateResponse, Status>> {
+    let sequence = pb::SequenceOutput {
+        num_tokens: 1,
+        token_ids: vec![u32::from(b'h')],
+        ..Default::default()
+    };
     vec![
         Ok(pb::GenerateResponse {
             prompt_info: Some(pb::PromptInfo {
@@ -1373,15 +1378,13 @@ fn prompt_and_h_frames() -> Vec<Result<pb::GenerateResponse, Status>> {
                 ..Default::default()
             }),
             outputs: None,
+            sequences: vec![],
             prefill_progress: None,
         }),
         Ok(pb::GenerateResponse {
             prompt_info: None,
-            outputs: Some(pb::SequenceOutput {
-                num_tokens: 1,
-                token_ids: vec![u32::from(b'h')],
-                ..Default::default()
-            }),
+            outputs: Some(sequence.clone()),
+            sequences: vec![sequence],
             prefill_progress: None,
         }),
     ]
