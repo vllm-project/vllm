@@ -42,6 +42,21 @@ def _frame_nbytes(frames: DecodedFrames) -> int:
     return frames[0].nbytes
 
 
+def _repeat_single_frame(
+    frames: DecodedFrames, metadata: dict[str, Any]
+) -> DecodedFrames:
+    """Repeat a lone frame. GLM video processors reject a single frame, which
+    HF's `sample_frames` avoids by returning it twice; vLLM's samplers and
+    decoders return it once. Longer odd-length videos are padded by the
+    processor.
+    """
+    if len(frames) != 1:
+        return frames
+    charge_frame_copies(1, _frame_nbytes(frames))
+    metadata["frames_indices"].append(metadata["frames_indices"][-1])
+    return frames[[0, 0]]
+
+
 class VideoLoaderRegistry(ExtensionManager):
     def __init__(self) -> None:
         super().__init__()
@@ -798,7 +813,7 @@ class DynamicVideoBackend(VideoBackend):
         backend: VideoDecoderBackend = "opencv",
         **kwargs,
     ) -> tuple[npt.NDArray, dict[str, Any]]:
-        return super().load_bytes(
+        frames, metadata = super().load_bytes(
             data,
             num_frames=num_frames,
             fps=fps,
@@ -807,6 +822,7 @@ class DynamicVideoBackend(VideoBackend):
             backend=backend,
             **kwargs,
         )
+        return _repeat_single_frame(frames, metadata), metadata
 
 
 @VIDEO_LOADER_REGISTRY.register(
@@ -923,7 +939,7 @@ class GLM46VVideoBackend(VideoBackend):
         backend: VideoDecoderBackend = "opencv",
         **kwargs,
     ) -> tuple[npt.NDArray, dict[str, Any]]:
-        return super().load_bytes(
+        frames, metadata = super().load_bytes(
             data,
             num_frames=num_frames,
             fps=fps,
@@ -932,6 +948,7 @@ class GLM46VVideoBackend(VideoBackend):
             backend=backend,
             **kwargs,
         )
+        return _repeat_single_frame(frames, metadata), metadata
 
 
 @VIDEO_LOADER_REGISTRY.register(
