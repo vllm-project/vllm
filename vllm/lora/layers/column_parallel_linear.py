@@ -91,10 +91,12 @@ class ColumnParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
 
     def __init__(self, base_layer: ColumnParallelLinear) -> None:
         super().__init__(base_layer)
-        # The base_layer type is ColumnParallelLinear or
-        # MergedColumnParallelLinear, their weight sharding logic is
-        # inconsistent when TP is greater than 1.
-        self.is_merged_col_linear = isinstance(base_layer, MergedColumnParallelLinear)
+        # A single fused output (e.g. Qwen3-Next GDN) is sharded contiguously.
+        # Only two-output layers need a TP slice from each half of LoRA B.
+        self.split_lora_b = (
+            isinstance(base_layer, MergedColumnParallelLinear)
+            and len(base_layer.output_sizes) == 2
+        )
         self.output_size = self.base_layer.output_size_per_partition
         # There is only one LoRA layer
         self.n_slices = 1
@@ -103,9 +105,7 @@ class ColumnParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
         return lora_a
 
     def slice_lora_b(self, lora_b: torch.Tensor) -> torch.Tensor:
-        # Applicable to cases where the base_layer is
-        # MergedColumnParallelLinear.
-        if self.is_merged_col_linear:
+        if self.split_lora_b:
             shard_size = self.output_size // 2
             offset = lora_b.shape[0] // 2
 
@@ -118,8 +118,6 @@ class ColumnParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
                 :,
             ]
             lora_b = torch.cat([left_weight, right_weight], dim=0)
-        # Applicable to cases where the base_layer is
-        # ColumnParallelLinear.
         else:
             shard_size = self.output_size
             start_idx = self.tp_rank * shard_size
@@ -172,7 +170,7 @@ class ColumnParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
                 return False
             # Exclude layers with 3+ output sizes - those are handled by
             # MergedColumnParallelLinearVariableSliceWithLoRA since this
-            # class's slice_lora_b assumes exactly 2 slices.
+            # class's slice_lora_b handles at most 2 slices.
             return not (
                 hasattr(source_layer, "output_sizes")
                 and len(source_layer.output_sizes) >= 3
