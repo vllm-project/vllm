@@ -28,6 +28,8 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.request import Request, RequestStatus
 
 from .utils import (
@@ -38,6 +40,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
+    make_kv_cache_group,
 )
 
 
@@ -1020,6 +1023,234 @@ def test_sync_load_bad_blocks_skip_earlier_recurrent_state_checkpoints(dcp, expe
     )
 
     assert KVCacheManager.get_block_ids_from_token(manager, "req", 32) == expected
+
+
+def _mamba_hybrid_sync_load_scheduler(
+    *,
+    policy: str = "recompute",
+    async_scheduling: bool = False,
+    max_num_batched_tokens: int = 128,
+    mamba_block_size: int = 64,
+    num_prefill_checkpoint_blocks: int = 1,
+    req_matches: dict[str, int],
+) -> Scheduler:
+    """Two-group hybrid scheduler (full attention + Mamba with prefix caching)."""
+    vllm_config = create_vllm_config(
+        kv_load_failure_policy=policy,
+        max_num_batched_tokens=max_num_batched_tokens,
+        block_size=16,
+    )
+    vllm_config.scheduler_config.async_scheduling = async_scheduling
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1000,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["attn"],
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            make_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=mamba_block_size,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                ),
+                manager_config=MambaManager.config(
+                    enable_prefix_caching=True,
+                    num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
+                    prefill_checkpoint_alignment=(
+                        16 if num_prefill_checkpoint_blocks else None
+                    ),
+                ),
+            ),
+        ],
+    )
+    scheduler = create_scheduler(
+        vllm_config,
+        num_blocks=1000,
+        kv_cache_config=kv_cache_config,
+        hash_block_size=16,
+        scheduler_block_size=mamba_block_size,
+    )
+    scheduler.connector = _HMAMockConnector()
+    scheduler.connector.get_external_cache_hit_sources.side_effect = (
+        create_mock_connector().get_external_cache_hit_sources.side_effect
+    )
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(req_matches, async_load=False)
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+    return scheduler
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_failed_sync_load_evicts_mamba_prefill_checkpoint(policy: str):
+    """A detached Mamba prefill checkpoint written in a failed sync-load step
+    is not in req_to_blocks and must still be evicted, without affecting an
+    unrelated request's checkpoint."""
+    failed = create_request(num_tokens=80)
+    other = create_request(num_tokens=80)
+    scheduler = _mamba_hybrid_sync_load_scheduler(
+        policy=policy,
+        max_num_batched_tokens=256,
+        req_matches={failed.request_id: 16},
+    )
+    scheduler.add_request(failed)
+    scheduler.add_request(other)
+
+    step = scheduler.schedule()
+    assert step.mamba_prefill_checkpoints is not None
+    _, failed_ckpt_id = step.mamba_prefill_checkpoints[1][failed.request_id]
+    _, other_ckpt_id = step.mamba_prefill_checkpoints[1][other.request_id]
+    assert _cached(scheduler, ([], [failed_ckpt_id]))
+    assert _cached(scheduler, ([], [other_ckpt_id]))
+
+    scheduler.update_from_output(
+        step,
+        create_model_runner_output(
+            [failed, other], failed_sync_recving={failed.request_id}
+        ),
+    )
+
+    assert not _cached(scheduler, ([], [failed_ckpt_id]))
+    assert _cached(scheduler, ([], [other_ckpt_id]))
+    assert other.status == RequestStatus.RUNNING
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_failed_sync_load_evicts_async_sharer_mamba_prefill_checkpoint(policy: str):
+    """Under async scheduling, a request admitted in the next step can share a
+    failed sync load's blocks and allocate a detached Mamba prefill checkpoint
+    computed over them; that checkpoint must be evicted too."""
+    loader = create_request(num_tokens=65, common_prefix_len=64)
+    sharer = create_request(num_tokens=112, common_prefix_len=64)
+    scheduler = _mamba_hybrid_sync_load_scheduler(
+        policy=policy,
+        async_scheduling=True,
+        max_num_batched_tokens=128,
+        req_matches={loader.request_id: 32},
+    )
+    scheduler.add_request(loader)
+    step1 = scheduler.schedule()
+
+    scheduler.add_request(sharer)
+    step2 = scheduler.schedule()
+    assert step2.scheduled_new_reqs[0].num_computed_tokens == 64
+    assert step2.mamba_prefill_checkpoints is not None
+    _, sharer_ckpt_id = step2.mamba_prefill_checkpoints[1][sharer.request_id]
+    assert _cached(scheduler, ([], [sharer_ckpt_id]))
+
+    scheduler.update_from_output(
+        step1,
+        create_model_runner_output([loader], failed_sync_recving={loader.request_id}),
+    )
+
+    assert not _cached(scheduler, ([], [sharer_ckpt_id]))
+    expected = (
+        RequestStatus.PREEMPTED
+        if policy == "recompute"
+        else RequestStatus.FINISHED_ERROR
+    )
+    assert loader.status == sharer.status == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("policy", ["recompute", "fail"])
+def test_failed_sync_load_evicts_async_mamba_cow_copy(policy: str):
+    """Under async scheduling, a running Mamba request that cached a partial
+    tail in its sync-load step moves that hash to a detached CoW block on the
+    next step, and a sharer hitting that partial block via _apply_cow copies
+    into its own private CoW block; failing the sync load must evict both even
+    if the sharer is aborted before the failure report arrives."""
+    loader = create_request(num_tokens=49, common_prefix_len=48)
+    sharer = create_request(num_tokens=65, common_prefix_len=48)
+    scheduler = _mamba_hybrid_sync_load_scheduler(
+        policy=policy,
+        async_scheduling=True,
+        max_num_batched_tokens=32,
+        mamba_block_size=64,
+        num_prefill_checkpoint_blocks=0,
+        req_matches={loader.request_id: 16},
+    )
+    scheduler.add_request(loader)
+    step1 = scheduler.schedule()
+    (mamba_src_id,) = scheduler.kv_cache_manager.get_block_ids(loader.request_id)[1]
+
+    scheduler.add_request(sharer)
+    step2 = scheduler.schedule()
+    assert step2.kv_cache_block_copies is not None
+    (loader_cow,) = [
+        c for c in step2.kv_cache_block_copies if c.src_block_id == mamba_src_id
+    ]
+    cow_dst_id = loader_cow.dst_block_id
+    assert not _cached(scheduler, ([], [mamba_src_id]))
+    assert _cached(scheduler, ([], [cow_dst_id]))
+
+    step3 = scheduler.schedule()
+    assert step3.kv_cache_block_copies is not None
+    (sharer_cow,) = [
+        c for c in step3.kv_cache_block_copies if c.src_block_id == cow_dst_id
+    ]
+    sharer_cow_id = sharer_cow.dst_block_id
+    assert _cached(scheduler, ([], [sharer_cow_id]))
+
+    # Abort sharer before step1's failure arrives so neither cow_dst_id nor
+    # sharer_cow_id is held by any active request.
+    scheduler.finish_requests([sharer.request_id], RequestStatus.FINISHED_ABORTED)
+
+    scheduler.update_from_output(
+        step1,
+        create_model_runner_output([loader], failed_sync_recving={loader.request_id}),
+    )
+
+    assert not _cached(scheduler, ([], [cow_dst_id]))
+    assert not _cached(scheduler, ([], [sharer_cow_id]))
+
+
+@pytest.mark.cpu_test
+def test_failed_sync_load_overlapping_steps_preserve_inflight_checkpoint_tracking():
+    """Retiring an earlier healthy sync load under async scheduling must not
+    drop detached-checkpoint tracking for a later sync load still in flight."""
+    req1 = create_request(num_tokens=80)
+    req2 = create_request(num_tokens=80)
+    scheduler = _mamba_hybrid_sync_load_scheduler(
+        policy="recompute",
+        async_scheduling=True,
+        max_num_batched_tokens=128,
+        req_matches={req1.request_id: 16, req2.request_id: 16},
+    )
+    scheduler.add_request(req1)
+    step1 = scheduler.schedule()
+    scheduler.add_request(req2)
+    step2 = scheduler.schedule()
+
+    assert step1.mamba_prefill_checkpoints is not None
+    assert step2.mamba_prefill_checkpoints is not None
+    _, req1_ckpt_id = step1.mamba_prefill_checkpoints[1][req1.request_id]
+    _, req2_ckpt_id = step2.mamba_prefill_checkpoints[1][req2.request_id]
+    assert _cached(scheduler, ([], [req1_ckpt_id]))
+    assert _cached(scheduler, ([], [req2_ckpt_id]))
+
+    # Step 1 succeeds and retires req1 while step 2 (req2) is still in flight.
+    scheduler.update_from_output(step1, create_model_runner_output([req1]))
+    assert _cached(scheduler, ([], [req1_ckpt_id]))
+
+    # Step 2 then reports a failed sync load for req2.
+    scheduler.update_from_output(
+        step2,
+        create_model_runner_output([req1, req2], failed_sync_recving={req2.request_id}),
+    )
+    assert _cached(scheduler, ([], [req1_ckpt_id]))
+    assert not _cached(scheduler, ([], [req2_ckpt_id]))
 
 
 @dataclass

@@ -65,6 +65,7 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.sync_kv_load_tracker import SyncKVLoadTracker
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -294,9 +295,9 @@ class Scheduler(SchedulerInterface):
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
-        # Blocks each KV cache group loads synchronously for a request, until
-        # the output of the step that loaded them is processed.
-        self._sync_kv_load_blocks: dict[str, tuple[list[int], ...]] = {}
+        # Tracks in-flight synchronous KV loads and any detached checkpoints
+        # or CoW copies created while they are pending.
+        self._sync_kv_load_tracker = SyncKVLoadTracker()
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -1792,10 +1793,13 @@ class Scheduler(SchedulerInterface):
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
-                    self._sync_kv_load_blocks[request.request_id] = (
+                    self._sync_kv_load_tracker.record_load(
+                        request.request_id,
+                        self.current_step,
+                        request.num_preemptions,
                         self.kv_cache_manager.get_block_ids_from_token(
                             request.request_id, num_new_local_computed_tokens
-                        )
+                        ),
                     )
                 if self.collect_stats:
                     request.record_event(
@@ -1964,15 +1968,24 @@ class Scheduler(SchedulerInterface):
                 req_ids=block_state_req_ids,
                 resolve_block_ids=self.kv_cache_manager.get_block_ids,
                 boundary_state_offloads=boundary_state_offloads,
-                has_inflight_sync_kv_loads=bool(self._sync_kv_load_blocks),
+                has_inflight_sync_kv_loads=bool(self._sync_kv_load_tracker),
             )
 
-        kv_cache_block_copies, cow_retained_blocks = (
-            self.kv_cache_manager.take_kv_cache_block_copies()
+        kv_cache_block_copies_by_group, cow_retained_blocks = (
+            self.kv_cache_manager.take_kv_cache_block_copies_by_group()
         )
         mamba_prefill_checkpoints, checkpoint_retained_blocks = (
             self.kv_cache_manager.take_mamba_prefill_checkpoints()
         )
+        if self._sync_kv_load_tracker and (
+            mamba_prefill_checkpoints or kv_cache_block_copies_by_group
+        ):
+            self._sync_kv_load_tracker.record_step_blocks(
+                self.current_step,
+                self.requests,
+                mamba_prefill_checkpoints,
+                kv_cache_block_copies_by_group,
+            )
         step_retained_blocks = cow_retained_blocks + checkpoint_retained_blocks
         if step_retained_blocks:
             # The copies and checkpoints run with this step's execution; the
@@ -1982,7 +1995,15 @@ class Scheduler(SchedulerInterface):
             self._free_cow_retained_blocks(
                 step_retained_blocks, self.sched_step_seq + 1
             )
-        pending_kv_cache_block_copies = kv_cache_block_copies or None
+        pending_kv_cache_block_copies = (
+            [
+                copy
+                for copies in kv_cache_block_copies_by_group.values()
+                for copy in copies
+            ]
+            if kv_cache_block_copies_by_group
+            else None
+        )
         pending_mamba_prefill_checkpoints = mamba_prefill_checkpoints or None
 
         # Dynamic speculative decoding: compute optimal K
@@ -2744,11 +2765,8 @@ class Scheduler(SchedulerInterface):
                     kv_connector_output.failed_sync_recving
                 )
             )
-        if self.connector is not None and self._sync_kv_load_blocks:
-            for req_id in [
-                r for r in self._sync_kv_load_blocks if r in num_scheduled_tokens
-            ]:
-                del self._sync_kv_load_blocks[req_id]
+        if self.connector is not None and self._sync_kv_load_tracker:
+            self._sync_kv_load_tracker.prune(num_scheduled_tokens)
         if kv_connector_output and kv_connector_output.invalid_block_ids:
             # These blocks contain externally computed tokens that failed to
             # load. Identify affected requests and adjust their computed token
@@ -3871,6 +3889,8 @@ class Scheduler(SchedulerInterface):
         if reset_connector:
             reset_successful = self.reset_connector_cache() and reset_successful
 
+        if reset_successful:
+            self._sync_kv_load_tracker.clear()
         if reset_successful and self.aux_output_connector is not None:
             self.aux_output_connector.reset(clear_dropped=self.connector is None)
 
@@ -4368,10 +4388,11 @@ class Scheduler(SchedulerInterface):
         The step's forward already ran on incomplete KV, so every block the
         load wrote is bad, in every KV cache group. Those blocks are evicted
         from the prefix cache, whatever the request's state now, together with
-        the blocks any request holds from them on, and requests that already
-        share them are handled too. Under the recompute policy the requests
-        are preempted and recomputed from scratch, as recurrent state cannot
-        resume from a partial prefix; otherwise they fail.
+        the blocks any request holds from them on, any detached Mamba prefill
+        checkpoints and CoW copies derived from them, and requests that
+        already share them are handled too. Under the recompute policy the
+        requests are preempted and recomputed from scratch, as recurrent state
+        cannot resume from a partial prefix; otherwise they fail.
 
         Returns:
             IDs of affected requests whose output this step must be skipped.
@@ -4381,16 +4402,21 @@ class Scheduler(SchedulerInterface):
             set() for _ in self.kv_cache_config.kv_cache_groups
         ]
         failed: dict[str, Request] = {}
+        tainted_req_epochs: set[tuple[str, int]] = set()
+        min_failed_step: int | None = None
         for req_id in failed_req_ids:
-            block_ids = self._sync_kv_load_blocks.get(req_id)
-            if block_ids is None:
+            load = self._sync_kv_load_tracker.get_load(req_id)
+            if load is None:
                 logger.warning(
                     "Ignoring a synchronous KV load failure for request %s, "
                     "which did not load synchronously in this step.",
                     req_id,
                 )
                 continue
-            for group_bad, ids in zip(bad_block_ids, block_ids):
+            if min_failed_step is None or load.step < min_failed_step:
+                min_failed_step = load.step
+            tainted_req_epochs.add((req_id, load.num_preemptions))
+            for group_bad, ids in zip(bad_block_ids, load.block_ids):
                 group_bad.update(ids)
             request = self.requests.get(req_id)
             if request is not None and not request.is_finished():
@@ -4406,28 +4432,43 @@ class Scheduler(SchedulerInterface):
         # Preempted, or restarted and resumed, before this output arrived.
         preempted_early = set(failed) - affected
         async_affected: set[str] = set()
-        blocks_to_evict = [set(ids) for ids in bad_block_ids]
-        for request in self.requests.values():
-            if request.status not in (
-                RequestStatus.RUNNING,
-                RequestStatus.WAITING_FOR_REMOTE_KVS,
-            ):
-                continue
-            # Everything a request holds from its first bad block on was
-            # computed over incomplete KV, including blocks of later steps.
-            block_ids = self.kv_cache_manager.get_block_ids_from_first_of(
-                request.request_id, bad_block_ids
+        while True:
+            changed = (
+                min_failed_step is not None
+                and self._sync_kv_load_tracker.propagate(
+                    bad_block_ids, tainted_req_epochs, min_failed_step
+                )
             )
-            if block_ids is None:
-                continue
-            for group_evict, ids in zip(blocks_to_evict, block_ids):
-                group_evict.update(ids)
-            if request.status == RequestStatus.RUNNING:
-                affected.add(request.request_id)
-            elif request.request_id not in failed:
-                async_affected.add(request.request_id)
+            for request in self.requests.values():
+                if request.status not in (
+                    RequestStatus.RUNNING,
+                    RequestStatus.WAITING_FOR_REMOTE_KVS,
+                ):
+                    continue
+                # Everything a request holds from its first bad block on was
+                # computed over incomplete KV, including blocks of later steps.
+                block_ids = self.kv_cache_manager.get_block_ids_from_first_of(
+                    request.request_id, bad_block_ids
+                )
+                if block_ids is None:
+                    continue
+                for group_bad, ids in zip(bad_block_ids, block_ids):
+                    prev_len = len(group_bad)
+                    group_bad.update(ids)
+                    if len(group_bad) > prev_len:
+                        changed = True
+                epoch = (request.request_id, request.num_preemptions)
+                if epoch not in tainted_req_epochs:
+                    tainted_req_epochs.add(epoch)
+                    changed = True
+                if request.status == RequestStatus.RUNNING:
+                    affected.add(request.request_id)
+                elif request.request_id not in failed:
+                    async_affected.add(request.request_id)
+            if not changed:
+                break
 
-        self.kv_cache_manager.evict_blocks_by_group(blocks_to_evict)
+        self.kv_cache_manager.evict_blocks_by_group(bad_block_ids)
         failed_async = self._handle_failed_recving(async_affected)
 
         if not self.recompute_kv_load_failures:
