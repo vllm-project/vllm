@@ -130,6 +130,64 @@ fn bench_serve_args_parse_without_managed_engine_repartition() {
     assert!(args.request_rate.is_infinite());
 }
 
+#[test]
+fn bench_serve_expands_unambiguous_long_flag_prefixes() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "bench",
+        "serve",
+        "--num-promp",
+        "5",
+        "--request-rat=10",
+        "--profile",
+        "--multi-turn",
+        "--tokenizer",
+        "org/tok",
+    ])
+    .unwrap();
+
+    let Command::Bench(BenchCommand::Serve(args)) = cli.command else {
+        panic!("expected bench serve args");
+    };
+    assert_eq!(args.num_prompts, 5);
+    assert_eq!(args.request_rate, 10.0);
+    assert!(args.profile);
+    assert!(args.multi_turn);
+    assert_eq!(args.tokenizer.as_deref(), Some("org/tok"));
+}
+
+#[test]
+fn bench_serve_rejects_ambiguous_long_flag_prefix() {
+    let err = Cli::try_parse_from(["vllm-rs", "bench", "serve", "--random-"]).unwrap_err();
+    assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ambiguous option: --random- could match"),
+        "unexpected error message: {msg}"
+    );
+    assert!(
+        msg.contains("--random-input-len"),
+        "missing candidate: {msg}"
+    );
+    assert!(
+        msg.contains("--random-output-len"),
+        "missing candidate: {msg}"
+    );
+}
+
+#[test]
+fn non_bench_serve_subcommands_do_not_infer_long_args() {
+    let err = Cli::try_parse_from(["vllm-rs", "render", "org/model", "--por", "8080"]).unwrap_err();
+    assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+
+    let cli = Cli::try_parse_from(["vllm-rs", "serve", "org/model", "--por", "8080"]).unwrap();
+    let Command::Serve(serve) = cli.command else {
+        panic!("expected serve args");
+    };
+    assert_eq!(serve.port, 8000);
+    assert_eq!(serve.managed_engine.python_args, vec!["--por", "8080"]);
+}
+
 /// `--dtype` takes vLLM's choices, including the `half` and `float` aliases.
 #[test]
 fn render_dtype_accepts_vllm_choices() {
