@@ -37,6 +37,35 @@ def set_eagle3_aux_hidden_state_layers(
         verify_supports_aux_hidden_states_over_pp(model, spec_config.method)
 
 
+def configure_aux_hidden_state_layers(
+    model: nn.Module,
+    layers: tuple[int, ...],
+    *,
+    num_hidden_layers: int | None = None,
+    spec_config: SpeculativeConfig | None = None,
+) -> None:
+    """Configure model layer taps without overriding an active drafter layout."""
+    if not supports_eagle3(model):
+        raise ValueError("Nonnegative hidden_state_layer_ids require SupportsEagle3.")
+    decoder = get_eagle_decoder(model)
+    end_layer = getattr(decoder, "end_layer", None)
+    limit = end_layer if isinstance(end_layer, int) else num_hidden_layers
+    if isinstance(limit, int) and layers[-1] > limit:
+        raise ValueError("hidden_state_layer_ids exceed the model's layer count.")
+    if spec_config is not None and spec_config.uses_aux_hidden_states:
+        drafter_layers = (
+            getattr(decoder, "aux_hidden_state_layers", None)
+            or get_eagle3_aux_layers_from_config(spec_config)
+            or model.get_eagle3_default_aux_hidden_state_layers()
+        )
+        if layers != tuple(drafter_layers):
+            raise ValueError(
+                "hidden_state_layer_ids must match the drafter's auxiliary layers."
+            )
+    else:
+        model.set_aux_hidden_state_layers(layers)
+
+
 def verify_supports_aux_hidden_states_over_pp(model: nn.Module, method: str) -> None:
     decoder = get_eagle_decoder(model)
     if decoder is None or not decoder.supports_aux_hidden_states_over_pp:

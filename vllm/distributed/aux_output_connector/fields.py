@@ -44,65 +44,6 @@ def _unpack_hidden_states(
     return ctx.hidden_states, None
 
 
-def _resolve_aux_layer_limit(
-    model: torch.nn.Module, vllm_config: VllmConfig
-) -> int | None:
-    from vllm.model_executor.models.interfaces import get_eagle_decoder
-
-    decoder = get_eagle_decoder(model)
-    end_layer = getattr(decoder, "end_layer", None)
-    if isinstance(end_layer, int):
-        return end_layer
-    model_cfg = getattr(vllm_config, "model_config", None)
-    hf_text_cfg = getattr(model_cfg, "hf_text_config", None)
-    num_layers = getattr(hf_text_cfg, "num_hidden_layers", None)
-    return num_layers if isinstance(num_layers, int) else None
-
-
-def configure_hidden_state_layer_export(
-    model: torch.nn.Module, vllm_config: VllmConfig
-) -> bool:
-    """Configure model layer taps without changing a drafter's layer layout."""
-    layers = getattr(
-        vllm_config.aux_output_config, "intermediate_hidden_state_layers", ()
-    )
-    if not layers:
-        return False
-    from vllm.model_executor.models.interfaces import (
-        get_eagle_decoder,
-        supports_eagle3,
-    )
-
-    parallel_cfg = getattr(vllm_config, "parallel_config", None)
-    if getattr(parallel_cfg, "pipeline_parallel_size", 1) != 1:
-        raise ValueError("Nonnegative hidden_state_layer_ids require PP=1.")
-    if not supports_eagle3(model):
-        raise ValueError("Nonnegative hidden_state_layer_ids require SupportsEagle3.")
-    layer_limit = _resolve_aux_layer_limit(model, vllm_config)
-    if layer_limit is not None and layers[-1] > layer_limit:
-        raise ValueError("hidden_state_layer_ids exceed the model's layer count.")
-    spec = getattr(vllm_config, "speculative_config", None)
-    if spec is not None and spec.uses_aux_hidden_states:
-        from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
-            get_eagle3_aux_layers_from_config,
-        )
-
-        decoder = get_eagle_decoder(model)
-        drafter_layers = getattr(decoder, "aux_hidden_state_layers", None)
-        if not drafter_layers:
-            drafter_layers = (
-                get_eagle3_aux_layers_from_config(spec)
-                or model.get_eagle3_default_aux_hidden_state_layers()
-            )
-        if layers != tuple(drafter_layers):
-            raise ValueError(
-                "hidden_state_layer_ids must match the drafter's auxiliary layers."
-            )
-    else:
-        model.set_aux_hidden_state_layers(layers)
-    return True
-
-
 FieldSnapshot = Callable[
     [int, FieldCaptureContext], tuple[dict[str, torch.Tensor], dict[str, str]]
 ]

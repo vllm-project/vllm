@@ -27,7 +27,6 @@ from vllm.distributed.aux_output_connector.fields import (
     TOPK_TOKEN_IDS,
     AuxFieldCapturer,
     FieldCaptureContext,
-    configure_hidden_state_layer_export,
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjectWriter,
@@ -43,6 +42,9 @@ from vllm.distributed.aux_output_connector.worker import (
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+    configure_aux_hidden_state_layers,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -694,55 +696,34 @@ def test_hidden_state_layer_export_validation_and_eagle3_compat():
             hidden_state_layer_ids=[-1], object_key_prefix="aux"
         )
     )
-    assert (
-        configure_hidden_state_layer_export(torch.nn.Linear(4, 4), final_cfg) is False
+    worker = ObjectAuxOutputWorkerConnector(
+        vllm_config=final_cfg, model=torch.nn.Linear(4, 4)
     )
+    assert worker.uses_aux_hidden_states is False
 
-    config = create_test_vllm_config(
-        aux_output_config=AuxOutputConfig(
-            hidden_state_layer_ids=[1], object_key_prefix="aux"
-        )
-    )
     with pytest.raises(ValueError, match="SupportsEagle3"):
-        configure_hidden_state_layer_export(torch.nn.Linear(4, 4), config)
+        configure_aux_hidden_state_layers(torch.nn.Linear(4, 4), (1,))
 
-    # SupportsEagle3 without EagleModelMixin works and honors hf num_hidden_layers.
+    # SupportsEagle3 without EagleModelMixin works and honors num_hidden_layers.
     model = _FakeEagle3Model(default_layers=(1, 2))
-    cfg = SimpleNamespace(
-        aux_output_config=AuxOutputConfig(
-            hidden_state_layer_ids=[1, 2, -1], object_key_prefix="aux"
-        ),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(num_hidden_layers=4)
-        ),
-        speculative_config=None,
-    )
-    assert configure_hidden_state_layer_export(model, cfg) is True
+    configure_aux_hidden_state_layers(model, (1, 2), num_hidden_layers=4)
     assert model.configured_layers == (1, 2)
 
-    cfg.aux_output_config = AuxOutputConfig(
-        hidden_state_layer_ids=[5], object_key_prefix="aux"
-    )
     with pytest.raises(ValueError, match="exceed the model's layer count"):
-        configure_hidden_state_layer_export(model, cfg)
+        configure_aux_hidden_state_layers(model, (5,), num_hidden_layers=4)
 
     # Matching EAGLE3 drafter layers are accepted without mutating taps; mismatch fails.
     model.configured_layers = ()
-    cfg.aux_output_config = AuxOutputConfig(
-        hidden_state_layer_ids=[1, 2, -1], object_key_prefix="aux"
+    spec = SimpleNamespace(uses_aux_hidden_states=True, draft_model_config=None)
+    configure_aux_hidden_state_layers(
+        model, (1, 2), num_hidden_layers=4, spec_config=spec
     )
-    cfg.speculative_config = SimpleNamespace(
-        uses_aux_hidden_states=True, draft_model_config=None
-    )
-    assert configure_hidden_state_layer_export(model, cfg) is True
     assert model.configured_layers == ()
 
-    cfg.aux_output_config = AuxOutputConfig(
-        hidden_state_layer_ids=[1, 3], object_key_prefix="aux"
-    )
     with pytest.raises(ValueError, match="must match the drafter's auxiliary layers"):
-        configure_hidden_state_layer_export(model, cfg)
+        configure_aux_hidden_state_layers(
+            model, (1, 3), num_hidden_layers=4, spec_config=spec
+        )
 
 
 def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():

@@ -26,7 +26,6 @@ from vllm.distributed.aux_output_connector.connector import (
 from vllm.distributed.aux_output_connector.fields import (
     AuxFieldCapturer,
     FieldCaptureContext,
-    configure_hidden_state_layer_export,
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjects,
@@ -348,9 +347,22 @@ class AuxOutputWorkerConnector(ABC):
             if aux_cfg.compact_layers:
                 capturer.set_capture_layers(layer_ids)
             self._capturer = capturer
-        self._uses_aux_hidden_states = configure_hidden_state_layer_export(
-            model, vllm_config
-        )
+        tap_layers = getattr(aux_cfg, "intermediate_hidden_state_layers", ())
+        if tap_layers:
+            from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+                configure_aux_hidden_state_layers,
+            )
+
+            hf_text_cfg = getattr(
+                getattr(vllm_config, "model_config", None), "hf_text_config", None
+            )
+            configure_aux_hidden_state_layers(
+                model,
+                tap_layers,
+                num_hidden_layers=getattr(hf_text_cfg, "num_hidden_layers", None),
+                spec_config=getattr(vllm_config, "speculative_config", None),
+            )
+            self._uses_aux_hidden_states = True
         # Field binders are bound on the owning output rank in
         # `initialize_output_storage` so non-last PP / non-zero TP ranks stay
         # free of capture hooks.
