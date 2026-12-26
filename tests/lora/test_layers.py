@@ -1346,6 +1346,37 @@ def test_merged_column_parallel_variable_slice(
         torch.testing.assert_close(lora_result, expected_result, rtol=rtol, atol=atol)
 
 
+@pytest.mark.parametrize("tp_rank", [0, 1])
+@pytest.mark.parametrize("fully_sharded", [False, True])
+@pytest.mark.parametrize("output_sizes", [[16], [8, 8]])
+def test_merged_lora_b_matches_base_shard(
+    default_vllm_config, dist_init, tp_rank, fully_sharded, output_sizes
+):
+    """A fused adapter must follow the base layer's output partitions under TP."""
+    with (
+        patch(
+            "vllm.model_executor.layers.linear.get_tensor_model_parallel_rank",
+            return_value=tp_rank,
+        ),
+        patch(
+            "vllm.model_executor.layers.linear.get_tensor_model_parallel_world_size",
+            return_value=2,
+        ),
+        torch.device("cpu"),
+    ):
+        base = MergedColumnParallelLinear(8, output_sizes, bias=False)
+        config = LoRAConfig(
+            max_lora_rank=8, lora_dtype=torch.float32, fully_sharded_loras=fully_sharded
+        )
+        layer = from_layer(base, 1, config, ["in_proj_ba"])
+        # With A = I, the same global weight must give the same local rows.
+        b = torch.arange(16 * 8, dtype=torch.float32).reshape(16, 8)
+        base.weight.weight_loader(base.weight, b)
+        layer.set_lora(0, torch.eye(8), b)
+
+    assert torch.equal(layer.lora_b_stacked[0][0, 0], base.weight)
+
+
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
 @pytest.mark.parametrize("replicated", [False, True])
 @pytest.mark.parametrize("partial_adapter", [False, True])
