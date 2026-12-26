@@ -2071,7 +2071,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
             cudagraph_stats = make_cudagraph_stats(
-                batch_desc, num_toks, batch_req_state.decode_graph_eligible
+                batch_desc,
+                num_toks,
+                batch_req_state.decode_graph_eligible,
+                self.cudagraph_manager.max_prefill_tokens
+                if self.cudagraph_manager is not None
+                else 0,
             )
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras

@@ -1534,3 +1534,11 @@ def test_cudagraph_candidates_skip_sizes_exceeding_max_model_len(monkeypatch):
     all_descs = [desc for descs in manager._capture_descs.values() for desc in descs]
     assert all(desc.num_tokens <= 448 for desc in all_descs)
     assert any(desc.num_tokens == 8 for desc in all_descs)
+    assert manager.max_prefill_tokens == 8
+    stat = gpu_cudagraph_utils.make_cudagraph_stats(
+        BatchExecutionDescriptor(CUDAGraphMode.NONE, 16, 1),
+        16,
+        is_decode=False,
+        max_prefill_tokens=manager.max_prefill_tokens,
+    )
+    assert stat.max_prefill_tokens == 8
