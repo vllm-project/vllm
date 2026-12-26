@@ -168,7 +168,22 @@ class QSAIndexer(nn.Module):
         self.indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(
             "bf16"
         )
-        if self.indexer_kv_dtype == "fp8":
+        packed = self.indexer_kv_dtype == "nvfp4"
+        if packed:
+            if not (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability_family(120)
+                and self.use_fused_pre_indexer
+                and self.compress_ratio == 4
+                and self.index_n_heads == 4
+            ):
+                raise NotImplementedError(
+                    "NVFP4 QSA index requires SM12x, fused prepare, 4 heads, "
+                    "128 dimensions and compression ratio 4."
+                )
+            # Only complete pooled keys are packed. Keep the query in E4M3.
+            indexer_dtype = torch.float8_e4m3fn
+        elif self.indexer_kv_dtype == "fp8":
             # The indexer's Triton kernels use e4m3 (fp8e4nv), which needs SM89+.
             if not current_platform.supports_fp8():
                 raise ValueError(
@@ -181,7 +196,7 @@ class QSAIndexer(nn.Module):
         else:
             raise NotImplementedError(
                 f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
-                "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
+                "by the Qwen4Exp QSA indexer ('bf16', 'fp8' or 'nvfp4')."
             )
         self.indexer_dtype = indexer_dtype
         self.raw_key_cache = QSARawKeyCache(
@@ -194,8 +209,8 @@ class QSAIndexer(nn.Module):
             vllm_config=vllm_config,
         )
         self.compressed_key_cache = QSACompressedKeyCache(
-            head_size=self.index_head_dim,
-            dtype=indexer_dtype,
+            head_size=72 if packed else self.index_head_dim,
+            dtype=torch.uint8 if packed else indexer_dtype,
             compress_ratio=self.compress_ratio,
             prefix=f"{cache_prefix}compressed_key_cache",
             cache_config=cache_config,
@@ -332,6 +347,8 @@ class QSAIndexer(nn.Module):
                 main_nvfp4=attn.kv_cache_dtype == "nvfp4",
             )
         else:
+            if self.indexer_kv_dtype == "nvfp4":
+                raise NotImplementedError("NVFP4 QSA index requires fused QSA prepare")
             # Unfused reference path
             q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
             q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
