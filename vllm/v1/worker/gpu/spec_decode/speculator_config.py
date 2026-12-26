@@ -64,6 +64,8 @@ class SpeculatorConfig:
     draft_has_own_vocab: ClassVar[bool] = False
     # Runs the draft steps after the first as one-token decodes, with FULL graphs.
     one_token_draft_decodes: ClassVar[bool] = False
+    # Whether this speculator produces draft logits for probabilistic draft sampling.
+    supports_probabilistic_drafting: ClassVar[bool] = False
 
     supports_watermarking: ClassVar[bool] = False
     # Prefill context parallelism.
@@ -205,6 +207,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
     # max_position_embeddings is raised to the target's max_model_len where its
     # RoPE type allows.
     shares_target_positions: ClassVar[bool] = True
+    supports_probabilistic_drafting: ClassVar[bool] = True
 
     @property
     def max_model_len(self) -> int | None:

@@ -82,8 +82,8 @@ request). Checkpoints whose `dflash_config` (or speculators config) sets
 `sample_from_anchor: true` use the anchor-first layout instead: the anchor
 query predicts the first draft token, so `K` drafts take `K` queries. vLLM
 reads the layout from the checkpoint; no extra flag is needed.
-Draft sampling defaults to `greedy`; set `draft_sample_method` to
-`probabilistic` for probabilistic proposals.
+Draft sampling defaults to `probabilistic`; set `draft_sample_method` to
+`greedy` for argmax proposals without caching draft logits (lower GPU memory usage).
 Set `enable_adaptive_verification` to `true` in the speculative config to
 enable [adaptive verification](adaptive_verification.md).
 
@@ -197,8 +197,8 @@ only apply to model-based methods such as `draft_model`, `mtp`, `eagle3`, and
 | `draft_enable_eplb` | `boolean` | `true` | Enable EPLB for the draft when target EPLB is enabled. Set to `false` to disable EPLB for the draft. |
 | `max_model_len` | `integer >= 1` | `None` | Maximum context length for the draft model. A draft limit below the target's may also lower the engine's `max_model_len`. |
 | `parallel_drafting` | `boolean` | `null` | Deprecated and has no effect. `dflash` and `dspark` always draft in parallel, and no other method supports it. |
-| `rejection_sample_method` | `string` | `standard` | `standard`, `synthetic`, `block`, or the lossy `fly` verifier. |
-| `draft_sample_method` | `string` | `greedy` | `greedy` uses target-only acceptance for random requests; `probabilistic` retains the full draft distribution for probability-ratio acceptance. |
+| `rejection_sample_method` | `string` | `block` | `standard`, `synthetic`, `block`, or the lossy `fly` verifier. |
+| `draft_sample_method` | `string` | `probabilistic` | `greedy` uses target-only acceptance for random requests; `probabilistic` retains the full draft distribution for probability-ratio acceptance. |
 | `draft_temperature_scale` | `float >= 0` | `None` | Scale each request's target temperature for model-based draft proposals: `T_draft = scale * T_target`, with a minimum of `0.01` for positive draft temperatures. Positive scales require `draft_sample_method="probabilistic"`; zero selects greedy drafting. Unset preserves existing behavior. |
 | `synthetic_acceptance_rates` | `list[float]` | `None` | Per-position unconditional acceptance rates for `synthetic` rejection sampling. Each entry in `[0, 1]`; length must equal `num_speculative_tokens`; must be non-increasing. |
 | `synthetic_acceptance_length` | `float` | `None` | Target mean acceptance length for `synthetic`; in `[1, num_speculative_tokens + 1]`. Mutually exclusive with `synthetic_acceptance_rates`. |

@@ -621,14 +621,15 @@ class SpeculativeConfig:
     """Load config for the draft model. If not specified, will use the load
     config from the target model."""
 
-    rejection_sample_method: RejectionSampleMethod = "standard"
-    """The rejection sampling method to use. 'standard' uses probabilistic
-    rejection sampling (with or without cached draft logits, controlled by
-    draft_sample_method). 'synthetic' accepts draft tokens with a decaying
-    probability calibrated to synthetic_acceptance_rate. 'block' uses block
-    verification (Sun et al.), which jointly verifies the draft tokens as a
-    block instead of one at a time. 'fly' applies FLy's lossy, entropy-gated
-    deferred window to the native per-token acceptance decisions."""
+    rejection_sample_method: RejectionSampleMethod | None = None
+    """The rejection sampling method to use. Defaults to 'block' (or 'standard'
+    for DFly).
+    'standard' uses probabilistic rejection sampling (with or without cached 
+    draft logits, controlled by draft_sample_method). 'synthetic' accepts draft 
+    tokens with a decaying probability calibrated to synthetic_acceptance_rate. 
+    'block' uses block verification (Sun et al.), which jointly verifies the 
+    draft tokens as a block instead of one at a time. 'fly' applies FLy's lossy, 
+    entropy-gated deferred window to the native per-token acceptance decisions."""
 
     synthetic_acceptance_rates: list[float] | None = None
     """Per-position *unconditional* acceptance rates for synthetic rejection
@@ -721,11 +722,12 @@ class SpeculativeConfig:
             )
         return SpeculativeConfig._acceptance_length_to_rates(length, n)
 
-    draft_sample_method: DraftSampleMethod = "greedy"
-    """How the draft model samples tokens. 'greedy' always picks the argmax
-    token, and the draft probabilities are treated as one-hot during rejection
-    sampling. 'probabilistic' samples stochastically from the draft
-    distribution and uses the full draft logits for the probability ratio test
+    draft_sample_method: DraftSampleMethod | None = None
+    """How the draft model samples tokens. Defaults to 'probabilistic' (or 'greedy' for
+    non-logit/greedy-only methods). 
+    'greedy' always picks the argmax token, and the draft probabilities are treated as 
+    one-hot during rejection sampling. 'probabilistic' samples stochastically from the 
+    draft distribution and uses the full draft logits for the probability ratio test
     during rejection sampling. This comes at the cost of additional GPU memory
     usage."""
 
@@ -1532,22 +1534,6 @@ class SpeculativeConfig:
         return None
 
     def __post_init__(self):
-        if self.draft_temperature_scale == 0.0:
-            if self.draft_sample_method == "probabilistic":
-                logger.info(
-                    "draft_temperature_scale=0 selects greedy drafting; "
-                    "overriding draft_sample_method='probabilistic'."
-                )
-            self.draft_sample_method = "greedy"
-        elif (
-            self.draft_temperature_scale is not None
-            and self.draft_sample_method != "probabilistic"
-        ):
-            raise ValueError(
-                "A positive draft_temperature_scale requires "
-                "draft_sample_method='probabilistic'."
-            )
-
         # Note: "method" is a new parameter that helps to extend the
         # configuration of non-model-based proposers, and the "model" parameter
         # will be used to set the draft model, eagle head, or additional weight
@@ -1629,6 +1615,45 @@ class SpeculativeConfig:
             )
             self.enable_adaptive_verification = False
             self.num_speculative_tokens_per_batch_size = None
+
+        if self.use_local_argmax_reduction:
+            if self.draft_sample_method is None:
+                self.draft_sample_method = "greedy"
+            elif self.draft_sample_method == "probabilistic":
+                raise ValueError(
+                    "use_local_argmax_reduction is not compatible with "
+                    "draft_sample_method='probabilistic'."
+                )
+
+        if not config_cls.supports_probabilistic_drafting:
+            if self.draft_sample_method is None:
+                self.draft_sample_method = "greedy"
+            elif self.draft_sample_method == "probabilistic":
+                raise ValueError(
+                    f"draft_sample_method='probabilistic' is not supported with "
+                    f"speculative method {self.custom_method or self.method!r}."
+                )
+
+        if self.rejection_sample_method is None:
+            self.rejection_sample_method = "block"
+        if self.draft_sample_method is None:
+            self.draft_sample_method = "probabilistic"
+
+        if self.draft_temperature_scale == 0.0:
+            if self.draft_sample_method == "probabilistic":
+                logger.info(
+                    "draft_temperature_scale=0 selects greedy drafting; "
+                    "overriding draft_sample_method='probabilistic'."
+                )
+            self.draft_sample_method = "greedy"
+        elif (
+            self.draft_temperature_scale is not None
+            and self.draft_sample_method != "probabilistic"
+        ):
+            raise ValueError(
+                "A positive draft_temperature_scale requires "
+                "draft_sample_method='probabilistic'."
+            )
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
