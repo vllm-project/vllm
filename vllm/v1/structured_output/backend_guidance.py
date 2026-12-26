@@ -12,7 +12,6 @@ from transformers import TokenizersBackend
 
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.sampling_params import SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.import_utils import LazyLoader
 from vllm.utils.mistral import is_mistral_tokenizer
@@ -21,7 +20,6 @@ from vllm.v1.structured_output.backend_types import (
     StructuredOutputGrammar,
     StructuredOutputOptions,
 )
-from vllm.v1.structured_output.request import get_structured_output_key
 from vllm.v1.structured_output.utils import strip_speculative_padding
 
 if TYPE_CHECKING:
@@ -88,32 +86,6 @@ def _walk_json_for_additional_properties(data: object):
         for item in data:
             if isinstance(item, dict):
                 _walk_json_for_additional_properties(item)
-
-
-def has_guidance_unsupported_json_features(schema: dict[str, Any]) -> bool:
-    """Check if JSON schema contains features unsupported by guidance/llguidance."""
-
-    def check_object(obj: dict[str, Any]) -> bool:
-        if not isinstance(obj, dict):
-            return False
-
-        # patternProperties is not supported by llguidance
-        if "patternProperties" in obj:
-            return True
-
-        # Recursively check all nested objects and arrays
-        for value in obj.values():
-            if isinstance(value, dict):
-                if check_object(value):
-                    return True
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, dict) and check_object(item):
-                        return True
-
-        return False
-
-    return check_object(schema)
 
 
 def process_for_additional_properties(
@@ -387,26 +359,7 @@ def serialize_guidance_grammar(
                 )
             return llguidance.StructTag.to_grammar(tags)
         else:
-            logger.error(
-                "Validation should have already occurred. Please file an issue."
-            )
             raise ValueError(
                 f"grammar is not of valid supported types. ({request_type!s})"
             )
         return llguidance.grammar_from(tp, grammar_spec)
-
-
-def validate_guidance_grammar(
-    sampling_params: SamplingParams, tokenizer: llguidance.LLTokenizer | None = None
-) -> None:
-    # if structured output is not enabled, there is nothing to validate
-    if sampling_params.structured_outputs is None:
-        return
-    tp, grm = get_structured_output_key(sampling_params.structured_outputs)
-    try:
-        guidance_grm = serialize_guidance_grammar(tp, grm)
-    except (ValueError, KeyError, TypeError) as e:
-        raise VLLMValidationError(f"Invalid grammar specification: {e}") from e
-    err = llguidance.LLMatcher.validate_grammar(guidance_grm, tokenizer)
-    if err:
-        raise VLLMValidationError(f"Grammar error: {err}")

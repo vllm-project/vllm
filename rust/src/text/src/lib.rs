@@ -60,7 +60,7 @@ pub struct TextRequestProcessor {
     max_model_len: u32,
     /// Maximum number of top log probabilities accepted by this text facade.
     max_logprobs: i32,
-    /// Backend that compiles every structured-output constraint.
+    /// Configured structured-output backend.
     structured_outputs_backend: StructuredOutputBackend,
 }
 
@@ -83,13 +83,13 @@ impl TextRequestProcessor {
         self
     }
 
-    /// Override the structured-output backend, xgrammar by default.
+    /// Override the structured-output backend, `auto` by default.
     pub fn with_structured_outputs_backend(mut self, backend: StructuredOutputBackend) -> Self {
         self.structured_outputs_backend = backend;
         self
     }
 
-    /// Return the backend that compiles every structured-output constraint.
+    /// Return the configured structured-output backend.
     pub fn structured_outputs_backend(&self) -> StructuredOutputBackend {
         self.structured_outputs_backend
     }
@@ -200,7 +200,6 @@ impl TextRequestProcessor {
             prompt_token_ids,
             sampling_hints,
             sampling_limits,
-            self.structured_outputs_backend,
             tokenizer.as_ref(),
         )
     }
@@ -261,7 +260,7 @@ impl TextLlm {
         self
     }
 
-    /// Override the structured-output backend, xgrammar by default.
+    /// Override the structured-output backend, `auto` by default.
     pub fn with_structured_outputs_backend(mut self, backend: StructuredOutputBackend) -> Self {
         self.processor = self.processor.with_structured_outputs_backend(backend);
         self

@@ -11,6 +11,7 @@ from vllm.config import StructuredOutputsConfig, VllmConfig
 from vllm.config.model import ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tokenizers import get_tokenizer
 from vllm.v1.request import Request
@@ -137,7 +138,6 @@ def test_grammar_bitmask_with_specdec():
                 json='{"type": "object"}',
             ),
         )
-        sampling_params.structured_outputs._backend = "guidance"  # type: ignore[union-attr]
         sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
 
         my_req_id = f"my_req_id_{i}"
@@ -205,7 +205,6 @@ def test_grammar_init_async_and_sync(async_grammar):
             json='{"type": "object"}',
         ),
     )
-    sampling_params.structured_outputs._backend = "guidance"  # type: ignore[union-attr]
     sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
 
     request = Request(
@@ -361,3 +360,24 @@ def test_disable_additional_properties_accepts_literal_with_properties_key(
 
     assert grammar.validate_tokens(valid_tokens) == valid_tokens
     assert grammar.validate_tokens(rewritten_tokens) != rewritten_tokens
+
+
+# ================================================
+# Unsupported constraints are rejected
+# ================================================
+
+
+@pytest.mark.parametrize(
+    "structured_outputs",
+    [
+        pytest.param(
+            {"json": {"type": "object", "properties": {"name": {"type": "str"}}}},
+            id="invalid-json-schema",
+        ),
+        pytest.param({"grammar": "not a grammar"}, id="invalid-grammar"),
+        pytest.param({"structural_tag": '{"nope": 1}'}, id="invalid-structural-tag"),
+    ],
+)
+def test_compile_rejects_unsupported_constraint(compile_request, structured_outputs):
+    with pytest.raises(VLLMValidationError):
+        compile_request(StructuredOutputsParams(**structured_outputs), "guidance")

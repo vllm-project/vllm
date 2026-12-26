@@ -56,6 +56,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.exceptions import VLLMValidationError
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
@@ -5813,6 +5814,8 @@ def test_schedule_skip_tokenizer_init_structured_output_request():
 def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
     scheduler = create_scheduler()
     manager = scheduler.structured_output_manager
+    # Explicit selection, so the failure is not masked by an auto fallback.
+    manager.vllm_config.structured_outputs_config.backend = "xgrammar"
     manager.backends["xgrammar"] = Mock()
     manager.backends["xgrammar"].compile_grammar.side_effect = RuntimeError(  # type: ignore[attr-defined]
         "forced FSM compilation error"
@@ -5820,7 +5823,6 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
     manager._use_async_grammar_compilation = async_grammar
 
     structured_outputs = StructuredOutputsParams(json='{"type": "object"}')
-    structured_outputs._backend = "xgrammar"
     sampling_params = SamplingParams(
         max_tokens=16, structured_outputs=structured_outputs
     )
@@ -5836,7 +5838,7 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
     assert request.structured_output_request is not None
     grammar_future = request.structured_output_request._grammar
     assert isinstance(grammar_future, Future)
-    assert isinstance(grammar_future.exception(timeout=5), RuntimeError)
+    assert isinstance(grammar_future.exception(timeout=5), VLLMValidationError)
 
     scheduler.add_request(request)
     scheduler_output = scheduler.schedule()
@@ -5855,7 +5857,11 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
     assert output.stop_reason is None
     assert output.error == RequestError(
         code="validation_error",
-        message="Invalid structured outputs: forced FSM compilation error",
+        message=(
+            "Invalid structured outputs: Failed to compile the structured "
+            "output constraint with the 'xgrammar' backend: forced FSM "
+            "compilation error"
+        ),
     )
 
     healthy_request = create_requests(num_requests=1, req_ids=["healthy-request"])[0]

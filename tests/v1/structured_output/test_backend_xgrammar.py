@@ -10,6 +10,7 @@ from xgrammar import Grammar
 from xgrammar.testing import _is_grammar_accept_string
 
 from vllm.config import StructuredOutputsConfig, VllmConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 from vllm.v1.structured_output.backend_xgrammar import (
@@ -511,17 +512,47 @@ class TestIsGrammarAcceptString:
             assert not _is_grammar_accept_string(grammar, other)
             assert not _is_grammar_accept_string(grammar, choice + "extra")
 
-        def test_validate_xgrammar_preserves_multiline_choice(self):
-            structured_outputs = StructuredOutputsParams(choice=["yes", "no\nplease"])
-            validate_xgrammar_grammar(
-                SamplingParams(structured_outputs=structured_outputs)
-            )
+        def test_choice_as_grammar_preserves_multiline_choices(self):
+            grammar = Grammar.from_ebnf(choice_as_grammar(["yes", "no\nplease"]))
 
-            assert structured_outputs.choice is None
-            grammar = Grammar.from_ebnf(structured_outputs.grammar)
             assert _is_grammar_accept_string(grammar, "yes")
             assert _is_grammar_accept_string(grammar, "no\nplease")
             assert not _is_grammar_accept_string(grammar, r"no\nplease")
+
+
+# ================================================
+# Unsupported constraints are rejected
+# ================================================
+
+
+@pytest.mark.parametrize(
+    "structured_outputs",
+    [
+        pytest.param(
+            {"json": {"type": "integer", "multipleOf": 2}},
+            id="unsupported-json-feature",
+        ),
+        pytest.param(
+            {"json": {"type": "object", "properties": {"name": {"type": "str"}}}},
+            id="invalid-json-schema",
+        ),
+        pytest.param({"grammar": "not a grammar"}, id="invalid-grammar"),
+        pytest.param({"regex": "("}, id="invalid-regex"),
+    ],
+)
+def test_compile_rejects_unsupported_constraint(compile_request, structured_outputs):
+    with pytest.raises(VLLMValidationError):
+        compile_request(StructuredOutputsParams(**structured_outputs), "xgrammar")
+
+
+def test_validation_rejects_nul_regex():
+    """The validator used by parser paths rejects a NUL byte before it reaches
+    xgrammar's native regex converter."""
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(regex="[0-9]\x00")
+    )
+    with pytest.raises(ValueError, match="NUL"):
+        validate_xgrammar_grammar(params)
 
 
 # ================================================

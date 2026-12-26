@@ -3,10 +3,13 @@
 
 //! Applies parser-built xgrammar structural-tag constraints.
 
+use std::sync::Once;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tracing::warn;
 use vllm_engine_core_client::protocol::structured_outputs::{
-    StructuredOutputBackend, StructuredOutputConstraint, StructuredOutputsParams,
+    StructuredOutputConstraint, StructuredOutputsParams, check_xgrammar_supported,
 };
 use vllm_parser::output_grammar::{BuiltOutputGrammar, GrammarCoverage};
 use vllm_text::TextRequest;
@@ -14,6 +17,8 @@ use xgrammar_structural_tag::StructuralTag;
 use xgrammar_structural_tag::format::{Format, GrammarSyntax, TagFormat};
 
 use crate::{Error, Result};
+
+static ANSWER_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
 
 /// Normalize the user's structured-output constraint to the answer format a
 /// parser may compose into its output grammar.
@@ -103,20 +108,39 @@ fn structural_tag_format(tag: &str) -> Option<Format> {
 /// The parser has already composed the user's answer constraint into the
 /// grammar where its protocol allows, so the grammar replaces the request's
 /// structured outputs. `None` leaves the request untouched.
+///
+/// `skip_if_xgrammar_unsupported` is set when EngineCore resolves `auto`: a
+/// constraint xgrammar cannot enforce stays on the request and the grammar is
+/// skipped, leaving backend selection to EngineCore. Otherwise such a
+/// constraint is rejected.
 pub(crate) fn apply_output_grammar(
     request: &mut TextRequest,
     built: Option<BuiltOutputGrammar>,
+    skip_if_xgrammar_unsupported: bool,
 ) -> Result<()> {
     let Some(built) = built else {
         return Ok(());
     };
-    // Lowering checks only the final constraint, so check the user's one before
-    // the grammar replaces it. Output grammars run only on xgrammar, and a
-    // composed schema must be rejected as it is on its own wire field.
+    // Lowering checks only the final constraint shape, so check the user's
+    // one before the grammar replaces it. Output grammars are xgrammar
+    // structural tags, and a composed schema must be rejected as it is when it
+    // is compiled on its own.
     if let Some(params) = &request.sampling_params.structured_outputs {
-        StructuredOutputBackend::Xgrammar
-            .check_supported(&params.constraint)
-            .map_err(vllm_text::Error::from)?;
+        if skip_if_xgrammar_unsupported {
+            if check_xgrammar_supported(&params.constraint).is_err() {
+                ANSWER_GRAMMAR_SKIPPED_ONCE.call_once(|| {
+                    // Auto treats a constraint xgrammar cannot enforce like a
+                    // non-xgrammar backend: the grammar is not applied.
+                    warn!(
+                        "auto cannot enforce this request's constraint with xgrammar; \
+                         tool calls and composed response formats are not constrained"
+                    );
+                });
+                return Ok(());
+            }
+        } else {
+            check_xgrammar_supported(&params.constraint).map_err(vllm_text::Error::from)?;
+        }
     }
     let structural_tag = StructuralTag::new(built.format).to_json_string().map_err(|error| {
         Error::OutputGrammar {
@@ -248,7 +272,7 @@ mod tests {
             Some(StructuredOutputsParams::json(json!({ "type": "object" })));
 
         let built = BuiltOutputGrammar::from_token_zero(Format::const_string("answer"));
-        apply_output_grammar(&mut request, Some(built)).unwrap();
+        apply_output_grammar(&mut request, Some(built), false).unwrap();
 
         assert_eq!(request.reasoning_ended, Some(true));
         let params = request.sampling_params.structured_outputs.unwrap();

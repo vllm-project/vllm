@@ -38,8 +38,6 @@ def _make_manager_and_request(
     sampling_params = SamplingParams(
         structured_outputs=StructuredOutputsParams(json='{"type": "object"}'),
     )
-    assert sampling_params.structured_outputs is not None
-    sampling_params.structured_outputs._backend = backend
     sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
 
     request = Request(

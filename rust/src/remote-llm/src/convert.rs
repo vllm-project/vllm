@@ -81,7 +81,7 @@ pub(crate) fn to_grpc_request(
             // The worker compiles the constraint with its own configured backend.
             structured_output: sampling_params
                 .structured_outputs
-                .map(|outputs| structured_output_to_proto(outputs.params.constraint)),
+                .map(|outputs| structured_output_to_proto(outputs.constraint)),
             ..Default::default()
         }),
         stopping: Some(pb::StoppingCriteria {

@@ -6265,14 +6265,31 @@ async fn openai_bad_words_reach_engine_core_as_token_ids() {
     }
 }
 
+/// The configured backend decides whether the parser's grammar replaces the
+/// request's constraint. Xgrammar and auto do; other backends keep the
+/// request's constraint, as auto does when xgrammar cannot enforce it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn chat_structured_outputs_use_configured_backend() {
     use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 
-    for backend in [
-        StructuredOutputBackend::Xgrammar,
-        StructuredOutputBackend::Guidance,
+    let supported = json!({"type": "object"});
+    let unsupported = json!({"type": "array", "uniqueItems": true});
+    // `None` expects the parser's structural tag; `Some` expects the request's
+    // own JSON schema.
+    for (backend, schema, expected_json) in [
+        (StructuredOutputBackend::Xgrammar, supported.clone(), None),
+        (StructuredOutputBackend::Auto, supported.clone(), None),
+        (
+            StructuredOutputBackend::Guidance,
+            supported.clone(),
+            Some(supported.clone()),
+        ),
+        (
+            StructuredOutputBackend::Auto,
+            unsupported.clone(),
+            Some(unsupported.clone()),
+        ),
     ] {
         let chat_backend = Arc::new(FakeChatBackend::new().with_parser_selections(
             ParserSelection::Explicit("qwen3_coder".to_string()),
@@ -6286,17 +6303,13 @@ async fn chat_structured_outputs_use_configured_backend() {
             },
             move |request| {
                 let params = request.sampling_params.as_ref().expect("sampling params");
-                let structured_outputs =
-                    params.structured_outputs.as_ref().expect("structured outputs");
-                assert_eq!(structured_outputs.backend, backend);
-                // Only xgrammar compiles the parser's grammar of the answer or a
-                // call; other backends keep the request's own constraint.
-                let constraint = &structured_outputs.params.constraint;
-                match backend {
-                    StructuredOutputBackend::Xgrammar => {
-                        assert!(constraint.as_structural_tag().is_some(), "{constraint:?}");
+                let constraint =
+                    &params.structured_outputs.as_ref().expect("structured outputs").constraint;
+                match &expected_json {
+                    None => assert!(constraint.as_structural_tag().is_some(), "{constraint:?}"),
+                    Some(expected) => {
+                        assert_eq!(constraint.as_json(), Some(expected), "{constraint:?}");
                     }
-                    _ => assert!(constraint.as_json().is_some(), "{constraint:?}"),
                 }
             },
         )
@@ -6323,7 +6336,7 @@ async fn chat_structured_outputs_use_configured_backend() {
                             }],
                             "response_format": {
                                 "type": "json_schema",
-                                "json_schema": {"name": "answer", "schema": {"type": "object"}},
+                                "json_schema": {"name": "answer", "schema": schema.clone()},
                             },
                         })
                         .to_string(),
@@ -6332,33 +6345,35 @@ async fn chat_structured_outputs_use_configured_backend() {
             )
             .await
             .expect("call app");
-        assert_eq!(response.status(), StatusCode::OK, "{backend:?}");
+        assert_eq!(response.status(), StatusCode::OK, "{backend:?} {schema}");
         to_bytes(response.into_body(), usize::MAX).await.expect("drain response");
         engine_task.await.expect("mock engine task");
     }
 }
 
-/// A JSON schema xgrammar would enforce only in part is rejected with the same
-/// error whether it stays on its own field (no tools) or a parser composes it
-/// into the output grammar (with tools).
+/// A JSON schema xgrammar would enforce only in part reaches EngineCore when it
+/// stays on its own field (no tools), but is rejected locally with the xgrammar
+/// backend when a parser composes it into an output grammar (with tools).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn chat_rejects_unsupported_json_schema_composed_into_output_grammar() {
-    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
-        b"engine-composed-schema-check",
-        default_stream_output_specs(),
-        Arc::new(FakeChatBackend::new().with_parser_selections(
-            ParserSelection::Explicit("qwen3_coder".to_string()),
-            ParserSelection::Auto,
-        )),
+    use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
+
+    let chat_backend = Arc::new(FakeChatBackend::new().with_parser_selections(
+        ParserSelection::Explicit("qwen3_coder".to_string()),
+        ParserSelection::Auto,
+    ));
+    let (mut app, _engine_task) = test_app_with_chat_and_engine_request_check(
+        |llm| {
+            let text = TextLlm::new(llm, chat_backend.clone())
+                .with_structured_outputs_backend(StructuredOutputBackend::Xgrammar);
+            ChatLlm::new(text, chat_backend)
+        },
+        |_| {},
     )
     .await;
-    let mut app = build_router(Arc::new(AppState::new(
-        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-        chat,
-    )));
 
-    let mut errors = Vec::new();
+    let mut error = None;
     for with_tools in [false, true] {
         let mut body = json!({
             "model": "Qwen/Qwen1.5-0.5B-Chat",
@@ -6379,21 +6394,20 @@ async fn chat_rejects_unsupported_json_schema_composed_into_output_grammar() {
             }]);
         }
         let (status, json) = post_json(&mut app, "/v1/chat/completions", body).await;
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "with_tools={with_tools}: {json}"
-        );
-        errors.push(json["error"].clone());
+        if with_tools {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+            error = Some(json["error"].clone());
+        } else {
+            assert_eq!(status, StatusCode::OK, "{json}");
+        }
     }
-    assert_eq!(errors[0], errors[1]);
     expect_test::expect![[r#"
         {
           "message": "invalid structured outputs params: The provided JSON schema contains features not supported by xgrammar.",
           "type": "BadRequestError",
           "param": "structured_outputs",
           "code": 400
-        }"#]].assert_eq(&serde_json::to_string_pretty(&errors[0]).unwrap());
+        }"#]].assert_eq(&serde_json::to_string_pretty(&error.unwrap()).unwrap());
 }
 
 /// An answer constraint that must sit next to tool calls is a 400 when the
@@ -6473,11 +6487,8 @@ async fn chat_allowed_tools_restrict_the_call_grammar() {
                     let params = request.sampling_params.as_ref().expect("sampling params");
                     let structured_outputs =
                         params.structured_outputs.as_ref().expect("structured outputs");
-                    let tag = structured_outputs
-                        .params
-                        .constraint
-                        .as_structural_tag()
-                        .expect("structural tag");
+                    let tag =
+                        structured_outputs.constraint.as_structural_tag().expect("structural tag");
                     for name in ["get_weather", "get_time"] {
                         let grammar_name = format!("<function={name}>");
                         assert_eq!(
