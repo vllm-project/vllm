@@ -180,17 +180,31 @@ def _validate_apply_chat_template_args(
 
 
 def validate_request_params(request: "ChatCompletionRequest"):
-    if request.chat_template is not None or request.chat_template_kwargs is not None:
+    chat_template_kwargs = request.chat_template_kwargs or {}
+    if (
+        request.chat_template is not None
+        or chat_template_kwargs.get("chat_template") is not None
+    ):
         raise VLLMValidationError(
             "chat_template is not supported for Mistral tokenizers.",
             parameter="chat_template",
         )
 
-    if request.reasoning_effort and request.reasoning_effort not in list(
-        ReasoningEffort
-    ):
+    reasoning_effort = request.reasoning_effort
+    nested_effort = chat_template_kwargs.get("reasoning_effort")
+    if nested_effort is not None:
+        if reasoning_effort is None:
+            reasoning_effort = request.reasoning_effort = nested_effort
+        elif reasoning_effort != nested_effort:
+            raise VLLMValidationError(
+                f"reasoning_effort={reasoning_effort!r} conflicts with "
+                f"chat_template_kwargs.reasoning_effort={nested_effort!r}.",
+                parameter="reasoning_effort",
+            )
+
+    if reasoning_effort is not None and reasoning_effort not in list(ReasoningEffort):
         raise VLLMValidationError(
-            f"reasoning_effort={request.reasoning_effort} is not supported by "
+            f"reasoning_effort={reasoning_effort} is not supported by "
             "Mistral models. Supported values are: "
             f"{[e.value for e in ReasoningEffort]}.",
             parameter="reasoning_effort",
@@ -225,7 +239,54 @@ def tekken_convert_tokens_to_string(
 
 # Chat-template kwargs that vLLM injects for HF/Cohere templates. They are not
 # mistral-common request fields, so don't forward them to `from_openai`.
-_TEMPLATE_ONLY_KWARGS = ("cohere_format", "enable_thinking")
+_TEMPLATE_ONLY_KWARGS = ("cohere_format",)
+
+# Chat-template kwargs that reach `ChatCompletionRequest.from_openai` unchanged.
+_MISTRAL_REQUEST_KWARGS = frozenset(MistralChatCompletionRequest.model_fields) | {
+    "chat_template",
+    "seed",
+}
+
+_REASONING_EFFORT_ORDER = tuple(e.value for e in ReasoningEffort)
+
+
+def _resolve_enable_thinking(
+    enable_thinking: object,
+    reasoning_effort: object,
+    effort_builder: Any,
+) -> str | None:
+    """Translate an HF-style `enable_thinking` flag to a Mistral effort."""
+    if not isinstance(enable_thinking, bool):
+        raise ValueError("enable_thinking must be a boolean or null")
+    if reasoning_effort is not None:
+        return None
+    if effort_builder is None or not effort_builder.values:
+        logger.warning(
+            "Ignoring enable_thinking=%s: this Mistral model does not "
+            "support reasoning_effort.",
+            enable_thinking,
+        )
+        return None
+
+    effort_rank = {effort: rank for rank, effort in enumerate(_REASONING_EFFORT_ORDER)}
+    efforts = sorted(
+        (getattr(effort, "value", effort) for effort in effort_builder.values),
+        key=lambda effort: effort_rank.get(effort, len(effort_rank)),
+    )
+    if not enable_thinking:
+        return efforts[0]
+
+    default = getattr(effort_builder.default, "value", effort_builder.default)
+    if default not in (None, "none"):
+        return None
+    enabled = [effort for effort in efforts if effort != "none"]
+    if not enabled:
+        logger.warning(
+            "Ignoring enable_thinking=True: this Mistral model only accepts "
+            "reasoning_effort=none."
+        )
+        return None
+    return enabled[0]
 
 
 class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
@@ -423,15 +484,34 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
         max_length = kwargs.pop("max_length", None)
         kwargs.pop("return_tensors", None)
         kwargs.pop("return_dict", None)
+        enable_thinking = kwargs.pop("enable_thinking", None)
         for key in _TEMPLATE_ONLY_KWARGS:
             kwargs.pop(key, None)
+
+        if enable_thinking is not None:
+            model_settings_builder = getattr(
+                self.tokenizer, "model_settings_builder", None
+            )
+            effort_builder = getattr(model_settings_builder, "reasoning_effort", None)
+            effort = _resolve_enable_thinking(
+                enable_thinking, kwargs.get("reasoning_effort"), effort_builder
+            )
+            if effort is not None:
+                kwargs["reasoning_effort"] = effort
+
+        unsupported = sorted(set(kwargs) - _MISTRAL_REQUEST_KWARGS)
+        if unsupported:
+            logger.warning(
+                "Ignoring unsupported chat_template_kwargs for Mistral tokenizers: %s",
+                ", ".join(unsupported),
+            )
+            for key in unsupported:
+                kwargs.pop(key)
 
         _validate_apply_chat_template_args(
             messages, continue_final_message, add_generation_prompt
         )
 
-        # Remaining kwargs (e.g. reasoning_effort, response_format) reach
-        # ChatCompletionRequest.from_openai, which drops unknown fields.
         return self.transformers_tokenizer.apply_chat_template(
             conversation=_image_pil_parts_to_urls(messages),
             tools=tools,

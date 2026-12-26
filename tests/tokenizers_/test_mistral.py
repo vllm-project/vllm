@@ -2311,6 +2311,62 @@ def test_validate_request_params_rejects_chat_template() -> None:
     assert exc_info.value.parameter == "chat_template"
 
 
+def test_validate_request_params_rejects_nested_chat_template() -> None:
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        chat_template_kwargs={"chat_template": "{{ messages }}"},
+    )
+    with pytest.raises(VLLMValidationError, match="chat_template") as exc_info:
+        validate_request_params(request)
+    assert exc_info.value.parameter == "chat_template"
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"enable_thinking": True}])
+def test_validate_request_params_accepts_chat_template_kwargs(
+    kwargs: dict[str, Any],
+) -> None:
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        chat_template_kwargs=kwargs,
+    )
+    assert validate_request_params(request) is None
+
+
+def test_validate_request_params_maps_nested_reasoning_effort() -> None:
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        chat_template_kwargs={"reasoning_effort": "high"},
+    )
+    assert validate_request_params(request) is None
+    assert request.reasoning_effort == "high"
+
+
+def test_validate_request_params_rejects_conflicting_reasoning_effort() -> None:
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        reasoning_effort="low",
+        chat_template_kwargs={"reasoning_effort": "high"},
+    )
+    with pytest.raises(VLLMValidationError, match="reasoning_effort") as exc_info:
+        validate_request_params(request)
+    assert exc_info.value.parameter == "reasoning_effort"
+
+
+def test_validate_request_params_rejects_invalid_nested_reasoning_effort() -> None:
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        chat_template_kwargs={"reasoning_effort": "extreme"},
+    )
+    with pytest.raises(VLLMValidationError, match="reasoning_effort") as exc_info:
+        validate_request_params(request)
+    assert exc_info.value.parameter == "reasoning_effort"
+
+
 # ---------------------------------------------------------------------------
 # apply_chat_template reasoning_effort passthrough (v15 tokenizer)
 # ---------------------------------------------------------------------------
@@ -2386,6 +2442,87 @@ def test_apply_chat_template_drops_template_only_kwargs(
     assert "cohere_format" not in captured_kwargs[-1]
     assert "enable_thinking" not in captured_kwargs[-1]
     assert captured_kwargs[-1]["reasoning_effort"] == "high"
+
+
+@pytest.mark.parametrize(
+    ("enable_thinking", "expected_effort"),
+    [(False, "none"), (True, "high")],
+)
+def test_apply_chat_template_maps_enable_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+    v15_mistral_tokenizer: MistralTokenizer,
+    enable_thinking: bool,
+    expected_effort: str,
+) -> None:
+    """Mistral-Small-4-119B-2603 accepts `none`/`high` with default `none`."""
+    captured_kwargs: list[dict] = []
+
+    def fake_apply_chat_template(**kwargs):
+        captured_kwargs.append(kwargs)
+        return [0]
+
+    monkeypatch.setattr(
+        v15_mistral_tokenizer.transformers_tokenizer,
+        "apply_chat_template",
+        fake_apply_chat_template,
+    )
+
+    v15_mistral_tokenizer.apply_chat_template(
+        messages=_PASSTHROUGH_MESSAGES,
+        enable_thinking=enable_thinking,
+    )
+
+    assert captured_kwargs[-1]["reasoning_effort"] == expected_effort
+    assert "enable_thinking" not in captured_kwargs[-1]
+
+
+def test_apply_chat_template_prefers_explicit_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+    v15_mistral_tokenizer: MistralTokenizer,
+) -> None:
+    captured_kwargs: list[dict] = []
+
+    def fake_apply_chat_template(**kwargs):
+        captured_kwargs.append(kwargs)
+        return [0]
+
+    monkeypatch.setattr(
+        v15_mistral_tokenizer.transformers_tokenizer,
+        "apply_chat_template",
+        fake_apply_chat_template,
+    )
+
+    v15_mistral_tokenizer.apply_chat_template(
+        messages=_PASSTHROUGH_MESSAGES,
+        enable_thinking=False,
+        reasoning_effort="high",
+    )
+
+    assert captured_kwargs[-1]["reasoning_effort"] == "high"
+
+
+def test_apply_chat_template_drops_unsupported_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+    v15_mistral_tokenizer: MistralTokenizer,
+) -> None:
+    captured_kwargs: list[dict] = []
+
+    def fake_apply_chat_template(**kwargs):
+        captured_kwargs.append(kwargs)
+        return [0]
+
+    monkeypatch.setattr(
+        v15_mistral_tokenizer.transformers_tokenizer,
+        "apply_chat_template",
+        fake_apply_chat_template,
+    )
+
+    v15_mistral_tokenizer.apply_chat_template(
+        messages=_PASSTHROUGH_MESSAGES,
+        unsupported_option=True,
+    )
+
+    assert "unsupported_option" not in captured_kwargs[-1]
 
 
 def test_apply_chat_template_accepts_renderer_kwargs(
