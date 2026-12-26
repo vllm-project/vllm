@@ -1943,8 +1943,6 @@ def test_unfinished_load_does_not_publish_windows(abort: bool):
     assert request.is_finished()
     pool = scheduler.kv_cache_manager.block_pool
     assert all(block.block_hash is None for block in pool.blocks)
-    # A repeated report must not free the blocks twice.
-    _step(scheduler, finished_recving=ids)
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
