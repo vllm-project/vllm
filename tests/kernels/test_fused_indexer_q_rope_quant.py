@@ -10,7 +10,8 @@ the DeepseekV4 indexer in model_tracking:
     q_fp8, q_scale = per_token_group_quant_fp8(q_rot, head_dim, use_ue8m0=True)
     weights_out = weights * q_scale * softmax_scale * head_scale
 
-Expects bit-exact equality on both q_fp8 and weights_out.
+Expects bit-exact equality on both q_fp8 and weights_out. On ROCm, a q_fp8 byte
+may differ if a one-ulp change in the RoPE output explains it.
 """
 
 import contextlib
@@ -87,16 +88,9 @@ def quantize_to_mxfp4(
     return packed, scales
 
 
-def _reference(
-    positions: torch.Tensor,
-    q: torch.Tensor,
-    cos_sin_cache: torch.Tensor,
-    weights: torch.Tensor,
-    softmax_scale: float,
-    head_scale: float,
-    n_head: int,
-    use_fp4: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _rope_reference(
+    positions: torch.Tensor, q: torch.Tensor, cos_sin_cache: torch.Tensor
+) -> torch.Tensor:
     q_rot = q.clone()
     ops.rotary_embedding(
         positions,
@@ -108,6 +102,20 @@ def _reference(
         HEAD_DIM - ROPE_DIM,  # rope_dim_offset → rotate the tail
         False,
     )
+    return q_rot
+
+
+def _reference(
+    positions: torch.Tensor,
+    q: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    weights: torch.Tensor,
+    softmax_scale: float,
+    head_scale: float,
+    n_head: int,
+    use_fp4: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    q_rot = _rope_reference(positions, q, cos_sin_cache)
 
     if use_fp4:
         q_packed, ue8m0 = quantize_to_mxfp4(q_rot.view(-1, n_head, HEAD_DIM))
@@ -219,12 +227,23 @@ def test_fused_indexer_q_rope_quant_matches_unfused(
     assert isinstance(q_quant_fused, torch.Tensor)
     ref_bits = q_quant_ref.view(torch.int8)
     fused_bits = q_quant_fused.view(torch.int8)
+    if current_platform.is_rocm():
+        # On ROCm the reference and fused RoPE may round a value one bf16 ulp apart,
+        # so also accept a byte that quantizes a bf16 neighbor of the reference.
+        q_rot = _rope_reference(positions, q, cos_sin_cache).view(-1, HEAD_DIM)
+        _, q_scale = per_token_group_quant_fp8(q_rot, HEAD_DIM, use_ue8m0=True)
+        for end in (-torch.inf, torch.inf):
+            neighbor = torch.nextafter(q_rot, q_rot.new_tensor(end)).float() / q_scale
+            bits = neighbor.to(q_quant_ref.dtype).view(torch.int8).view_as(ref_bits)
+            ref_bits = torch.where(bits == fused_bits, fused_bits, ref_bits)
     assert torch.equal(ref_bits, fused_bits), (
         f"q_quant_fused mismatch: "
         f"{(ref_bits != fused_bits).sum().item()} / {ref_bits.numel()} bytes differ"
     )
 
-    assert weights_fused.dtype == torch.float32
+    assert weights_fused.dtype == torch.float32, (
+        f"The weights dtype is {weights_fused.dtype}, but torch.float32 was expected."
+    )
     assert torch.equal(weights_ref, weights_fused), (
         f"weights mismatch: max abs diff "
         f"{(weights_ref - weights_fused).abs().max().item()}"

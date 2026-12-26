@@ -521,8 +521,8 @@ class TestMultiModalDataParserChannelNormalization:
         assert len(audio_item) == 16000
         np.testing.assert_array_equal(audio_item, mono_audio)
 
-    def test_parser_with_target_channels_2(self):
-        """Parser should reduce 6-channel to 2-channel when target_channels=2."""
+    def test_parser_rejects_reduction_to_target_channels_2(self):
+        """Reducing 6 channels to 2 must raise instead of silently slicing."""
         from vllm.multimodal.parse import MultiModalDataParser
 
         # Create parser with stereo target
@@ -534,14 +534,8 @@ class TestMultiModalDataParserChannelNormalization:
         # Create 6-channel audio (5.1 surround)
         surround_audio = np.random.randn(6, 1000).astype(np.float32)
 
-        # Parse audio data
-        result = parser._parse_audio_data((surround_audio, 16000))
-
-        # Check that result is stereo (2 channels)
-        assert result is not None
-        audio_item = result.get(0)
-        assert audio_item.ndim == 2
-        assert audio_item.shape[0] == 2  # 2 channels
+        with pytest.raises(ValueError, match="Cannot reduce 6 channels to 2"):
+            parser._parse_audio_data((surround_audio, 16000))
 
 
 # ============================================================

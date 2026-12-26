@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
+use fs_err as fs;
 use hf_hub::api::tokio::{Api, ApiBuilder, ApiError, ApiRepo, Progress};
 use hf_hub::{Cache, Repo, RepoType};
 use serde::Serialize;
@@ -210,17 +212,31 @@ fn materialize_config(
     path: Option<&Path>,
     overrides: &HfOverrides,
 ) -> anyhow::Result<tempfile::TempPath> {
-    let mut config: serde_json::Value = match path {
-        Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+    let mut config = match path {
+        Some(path) => {
+            let config: serde_json::Value = serde_json::from_slice(&fs::read(path)?)
+                .with_context(|| format!("failed to parse {}", path.display()))?;
+            anyhow::ensure!(
+                config.is_object(),
+                "HF model config {} must be a JSON object",
+                path.display()
+            );
+            config
+        }
         None => serde_json::json!({}),
     };
-    anyhow::ensure!(config.is_object(), "HF model config must be a JSON object");
     overrides.apply(&mut config);
     let file = tempfile::Builder::new()
         .prefix("vllm-rs-hf-config-")
         .suffix(".json")
-        .tempfile()?;
-    serde_json::to_writer(file.as_file(), &config)?;
+        .tempfile()
+        .context("failed to create the patched HF model config")?;
+    serde_json::to_writer(file.as_file(), &config).with_context(|| {
+        format!(
+            "failed to write the patched HF model config {}",
+            file.path().display()
+        )
+    })?;
     Ok(file.into_temp_path())
 }
 
@@ -485,8 +501,9 @@ impl HubFiles {
             let error = match self.download(listing, filename).await {
                 Ok(path) => return Ok(Some(path)),
                 Err(error) => Error::Tokenizer(format!(
-                    "failed to download '{filename}' for model '{}': {}",
+                    "failed to download '{filename}' for model '{}' at commit '{}': {}",
                     self.model_id,
+                    listing.commit,
                     error.as_report()
                 )),
             };
@@ -502,7 +519,7 @@ impl HubFiles {
         // Like `huggingface_hub`, cache the absence so later loads skip the listing.
         let dir = self.no_exist_dir(&listing.commit);
         if let Err(error) =
-            std::fs::create_dir_all(&dir).and_then(|()| std::fs::File::create(dir.join(filename)))
+            fs::create_dir_all(&dir).and_then(|()| fs::File::create(dir.join(filename)))
         {
             warn!(
                 "failed to record that model '{}' has no '{filename}' in the HF cache, \
@@ -544,8 +561,13 @@ impl HubFiles {
     async fn listing(&self) -> Result<Option<&RepoListing>> {
         self.listing
             .get_or_try_init(|| async {
-                let api = build_api(&self.cache, self.hf_token.as_ref())
-                    .map_err(|error| Error::Tokenizer(error.to_report_string()))?;
+                let api = build_api(&self.cache, self.hf_token.as_ref()).map_err(|error| {
+                    Error::Tokenizer(format!(
+                        "failed to set up the Hugging Face Hub client for model '{}': {}",
+                        self.model_id,
+                        error.as_report()
+                    ))
+                })?;
                 let repo = api.repo(self.repo.clone());
                 let info = if self.snapshot.is_some() {
                     // The hf-hub client sets no response timeout. Bound the request so a
@@ -571,8 +593,9 @@ impl HubFiles {
                     }
                     Err(error) => {
                         return Err(Error::Tokenizer(format!(
-                            "failed to fetch model '{}': {}",
+                            "failed to fetch model '{}' at revision '{}': {}",
                             self.model_id,
+                            self.repo.revision(),
                             error.as_report()
                         )));
                     }

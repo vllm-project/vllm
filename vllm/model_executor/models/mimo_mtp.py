@@ -100,6 +100,7 @@ class MiMoMultiTokenPredictor(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
         self.mtp_layers = torch.nn.ModuleDict(

@@ -30,7 +30,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
-from vllm.model_executor.models.interfaces import SupportsHCSP, SupportsPP
+from vllm.model_executor.models.interfaces import (
+    SupportsHCSP,
+    SupportsPP,
+    SupportsReplaySSM,
+)
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -384,10 +388,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         return loader.load_weights(weights, mapper=mapper)
 
 
-class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
-    # Declared so the target keeps its input embedding on the last PP rank,
-    # where the draft runs (see `spec_decode_needs_target_embed`).
-    has_own_embed_tokens = False
+class Qwen4ExpMTP(
+    nn.Module,
+    SupportsHCSP,
+    SupportsPP,
+    SupportsReplaySSM,
+    Qwen4ExpMixtureOfExperts,
+):
+    # The MTP layer has no recurrent state; ReplaySSM applies to the target
+    # model, whose config the draft config re-validates.
+
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -451,14 +461,19 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         )
         return self.logits_processor(self.lm_head, hidden_states)
 
+    @classmethod
+    def is_unused_checkpoint_weight(cls, name: str) -> bool:
+        # lm_head and embed_tokens are shared from the target model.
+        remapped_name = _remap_mtp_weight_name(name)
+        return remapped_name is None or remapped_name.startswith(
+            ("lm_head.", "model.embed_tokens.")
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names():
             for name, weight in weights:
-                remapped_name = _remap_mtp_weight_name(name)
-                if remapped_name is not None and not remapped_name.startswith(
-                    ("lm_head.", "model.embed_tokens.")
-                ):
-                    yield remapped_name, weight
+                if not self.is_unused_checkpoint_weight(name):
+                    yield _remap_mtp_weight_name(name), weight
 
         mapper = WeightsMapper(
             orig_to_new_substr={"hyper_connection_mixer.block_inject_weight": None}

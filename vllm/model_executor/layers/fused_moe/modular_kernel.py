@@ -759,6 +759,8 @@ class FusedMoEExperts(ABC):
             return False, _make_reason("batch invariance")
         elif moe_config.is_lora_enabled and not cls.supports_lora():
             return False, _make_reason("LoRA")
+        elif moe_config.has_bias and not cls._supports_expert_bias():
+            return False, _make_reason("expert bias")
         elif reason := check_activation_quant_fallback(
             cls.__name__, activation_key, executed_key
         ):
@@ -876,6 +878,11 @@ class FusedMoEExperts(ABC):
         has specific shape requirements.
         """
         return True
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        """Whether the kernel applies the experts' w13/w2 biases."""
+        return False
 
     @staticmethod
     def _supports_batch_invariance() -> bool:

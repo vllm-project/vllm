@@ -13,6 +13,7 @@ their output; the norms, residual mixes and MoE layers run on the shard. With
 """
 
 from collections.abc import Iterable
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -20,6 +21,7 @@ from torch import nn
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -46,6 +48,7 @@ from .attention import ErgoAttention
 from .mega_moe import ErgoMegaMoE, trtllm_max_tokens
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
+from .ops.allreduce_norm import ErgoAllReduceWorkspace, allreduce_residual_norm
 from .ops.norm import residual_norm
 from .specialized_decode import specialized_decode_config
 
@@ -72,8 +75,8 @@ class ErgoDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         layer_id: int,
         prefix: str,
-        sequence_parallel: bool,
         gemm_rs: bool,
+        allreduce_workspace: ErgoAllReduceWorkspace | None,
     ) -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
@@ -88,7 +91,6 @@ class ErgoDecoderLayer(nn.Module):
             vllm_config.cache_config,
             linear_quant_config,
             prefix=f"{prefix}.attention",
-            sequence_parallel=sequence_parallel,
             gemm_rs=gemm_rs,
         )
         self.post_attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
@@ -102,7 +104,6 @@ class ErgoDecoderLayer(nn.Module):
                 config,
                 linear_quant_config,
                 prefix=f"{prefix}.feed_forward",
-                sequence_parallel=sequence_parallel,
             )
         elif vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe":
             self.feed_forward = ErgoMoE(
@@ -116,6 +117,18 @@ class ErgoDecoderLayer(nn.Module):
             )
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
+        # Reduces a TP-partial branch at the boundary.
+        self.reduce_boundary = partial(
+            allreduce_residual_norm, workspace=allreduce_workspace
+        )
+        # Replicated hybrid MoE steps take their MXFP8 input from it.
+        ffn = self.feed_forward
+        mxfp8 = isinstance(ffn, ErgoMegaMoE) and ffn.use_hybrid_moe
+        self.reduce_attention_boundary = partial(
+            self.reduce_boundary,
+            mxfp8=mxfp8,
+            mxfp8_swizzled=mxfp8 and ffn.mxfp8_shared_expert,
+        )
 
     def forward(
         self,
@@ -128,8 +141,8 @@ class ErgoDecoderLayer(nn.Module):
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head); all
         three are token shards under sequence parallelism."""
-        residual, ffn_input = residual_norm(
-            self.attention(positions, attention_input, sequence_parallel),
+        attention_output = self.attention(positions, attention_input, sequence_parallel)
+        args = (
             residual,
             self.post_attention_norm.weight,
             self.post_attention_residual.branch_coefficient,
@@ -137,27 +150,45 @@ class ErgoDecoderLayer(nn.Module):
             self.ffn_norm.weight,
             self.post_attention_norm.variance_epsilon,
         )
+        ffn_input_mxfp8 = None
+        if sequence_parallel:
+            residual, ffn_input = residual_norm(attention_output, *args)
+        else:
+            residual, ffn_input, ffn_input_mxfp8 = self.reduce_attention_boundary(
+                attention_output, *args
+            )
         shared = shared_scale = None
         if isinstance(self.feed_forward, ErgoMoE):
             ffn_output, shared = self.feed_forward(ffn_input)
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
+            partial_outputs = self.feed_forward.partial_outputs
         elif isinstance(self.feed_forward, ErgoMegaMoE):
-            ffn_output, shared = self.feed_forward(ffn_input, sequence_parallel)
-            if shared is not None:
+            ffn_output, shared = self.feed_forward(
+                ffn_input, sequence_parallel, ffn_input_mxfp8
+            )
+            # Only its TRT-LLM steps leave partial rows, the shared expert's too.
+            partial_outputs = shared is not None
+            if partial_outputs:
                 shared_scale = self.feed_forward.experts.shared_post_expert_norm_scale
         else:
             ffn_output = self.feed_forward(ffn_input, sequence_parallel)
-        return residual_norm(
-            ffn_output,
+            partial_outputs = not sequence_parallel
+        args = (
             residual,
             self.post_ffn_norm.weight,
             self.post_ffn_residual.branch_coefficient,
             self.post_ffn_residual.residual_coefficient,
             next_norm.weight,
             self.post_ffn_norm.variance_epsilon,
-            shared=shared,
-            shared_scale=shared_scale,
         )
+        if not partial_outputs:
+            return residual_norm(
+                ffn_output, *args, shared=shared, shared_scale=shared_scale
+            )
+        residual, next_input, _ = self.reduce_boundary(
+            ffn_output, *args, shared=shared, shared_scale=shared_scale
+        )
+        return residual, next_input
 
 
 class ErgoModel(nn.Module, EagleModelMixin):
@@ -181,6 +212,18 @@ class ErgoModel(nn.Module, EagleModelMixin):
             gemm_rs = maybe_init_gemm_rs_ar(
                 vllm_config, N=config.hidden_size, all_reduce=False
             )
+        # Collective: replicated steps reduce their boundaries through it.
+        self.allreduce_workspace = (
+            ErgoAllReduceWorkspace.create(
+                get_tp_group().cpu_group,
+                config.hidden_size,
+                self.sp_min_tokens - 1
+                if self.sequence_parallel
+                else vllm_config.scheduler_config.max_num_batched_tokens,
+            )
+            if get_tensor_model_parallel_world_size() > 1
+            else None
+        )
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -192,8 +235,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 vllm_config,
                 layer_id,
                 prefix=f"{prefix}.layers.{layer_id}",
-                sequence_parallel=self.sequence_parallel,
                 gemm_rs=gemm_rs,
+                allreduce_workspace=self.allreduce_workspace,
             )
             for layer_id in range(config.num_hidden_layers)
         )

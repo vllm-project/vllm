@@ -413,6 +413,9 @@ def _rocm_aiter_fused_moe_impl(
 
     activation = ActivationType(activation_method)
     quant_type = QuantType(quant_method)
+    moe_sorting_dispatch_policy = (
+        0 if moe_sorting_dispatch_policy is None else moe_sorting_dispatch_policy
+    )
 
     extra_kwargs: dict = {}
     if gate_mode and rocm_aiter_ops.fused_moe_supports_gate_mode():
@@ -2267,24 +2270,6 @@ def _rocm_aiter_fp8_attn_impl(
     return output.to(output_dtype).reshape(batch_size, q_len, *output.shape[1:])
 
 
-def _rocm_aiter_fp8_attn_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q_descale: torch.Tensor,
-    k_descale: torch.Tensor,
-    v_descale: torch.Tensor,
-    batch_size: int,
-    output_dtype: torch.dtype,
-    scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return torch.empty(
-        (*q.shape[:-1], v.shape[-1]), device=q.device, dtype=output_dtype
-    )
-
-
 def _mhc_delayed_pre_tail(
     gemm_out: torch.Tensor,
     sqrsum: torch.Tensor,
@@ -2512,9 +2497,14 @@ class rocm_aiter_ops:
     _MOE_DISPATCH_POLICY: int | None = None
 
     @classmethod
-    @if_aiter_supported
+    def _is_fused_moe_supported_on_current_arch(cls) -> bool:
+        return is_aiter_found_and_supported() or is_aiter_found_and_supported_on_rdna()
+
+    @classmethod
     def get_moe_dispatch_policy(cls) -> int:
         """Cached MoE sorting dispatch policy."""
+        if not cls._is_fused_moe_supported_on_current_arch():
+            return 0
         if cls._MOE_DISPATCH_POLICY is None:
             import vllm.envs as envs
 
@@ -2613,6 +2603,7 @@ class rocm_aiter_ops:
             "gelu": ActivationType.Gelu,
             "swiglu": ActivationType.Swiglu,
             "situ": getattr(ActivationType, "Situv2", None),
+            "relu2": getattr(ActivationType, "Relu2", None),
         }
         return mapping.get(name)
 
@@ -2655,9 +2646,22 @@ class rocm_aiter_ops:
         return cls.is_linear_enabled()
 
     @classmethod
-    @if_aiter_supported
+    def _is_cdna_fused_moe_enabled(cls) -> bool:
+        return (
+            is_aiter_found_and_supported() and cls._AITER_ENABLED and cls._FMOE_ENABLED
+        )
+
+    @classmethod
+    def _is_rdna_fused_moe_enabled(cls) -> bool:
+        return (
+            cls.is_rdna_aiter_enabled()
+            and cls._FMOE_ENABLED
+            and envs.is_set("VLLM_ROCM_USE_AITER_MOE")
+        )
+
+    @classmethod
     def is_fused_moe_enabled(cls) -> bool:
-        return cls._AITER_ENABLED and cls._FMOE_ENABLED
+        return cls._is_cdna_fused_moe_enabled() or cls._is_rdna_fused_moe_enabled()
 
     @classmethod
     @if_aiter_supported
@@ -3364,7 +3368,6 @@ class rocm_aiter_ops:
         return cls.is_rdna_aiter_enabled() and cls._gdn_triton_kernels_importable()
 
     @classmethod
-    @if_aiter_supported
     @functools.cache
     def fused_moe_supports_gate_mode(cls) -> bool:
         """Probe whether the installed aiter.fused_moe accepts `gate_mode`.
@@ -3372,6 +3375,8 @@ class rocm_aiter_ops:
         Added in https://github.com/ROCm/aiter/pull/3123 (>=0.1.14).
         Builds with older AITER must omit this argument.
         """
+        if not cls._is_fused_moe_supported_on_current_arch():
+            return False
         import inspect
 
         from aiter.fused_moe import fused_moe
@@ -3400,6 +3405,23 @@ class rocm_aiter_ops:
             QuantType.per_Tensor,
         }
         return fp8_quant_types.issubset(RUNTIME_SILU_LIMIT_QUANT_TYPES)
+
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
+    def pa_gluon_splits_support_kv_row_size(cls) -> bool:
+        """Probe whether AITER's gluon `get_recommended_splits` accepts
+        `head_size` and `kv_cache_dtype`.
+
+        Added in https://github.com/ROCm/aiter/pull/6434 (unreleased). With them
+        the split count follows the kernel's occupancy for the KV row size.
+        """
+        import inspect
+
+        from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
+
+        params = inspect.signature(get_recommended_splits).parameters
+        return "head_size" in params and "kv_cache_dtype" in params
 
     @staticmethod
     def _probe_dsv4_i384_fhmoe_capability(num_tokens: int) -> bool:
@@ -3870,14 +3892,6 @@ class rocm_aiter_ops:
             )
 
             direct_register_custom_op(
-                op_name="aiter_fp8_attn_wrapper",
-                op_func=_rocm_aiter_fp8_attn_impl,
-                mutates_args=[],
-                fake_impl=_rocm_aiter_fp8_attn_fake,
-                dispatch_key=current_platform.dispatch_key,
-            )
-
-            direct_register_custom_op(
                 op_name="rocm_aiter_gemm_a8wfp4",
                 op_func=_rocm_aiter_gemm_a8wfp4_impl,
                 mutates_args=[],
@@ -4130,6 +4144,69 @@ class rocm_aiter_ops:
         output_dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
         return torch.ops.vllm.rocm_aiter_hipb_mm_fp8(A, B, As, Bs, bias, output_dtype)
+
+    @classmethod
+    def is_linear_hipb_w4a16_enabled(cls) -> bool:
+        """AITER's linear ops are enabled and the installed AITER has the
+        hipBLASLt W4A16 GEMM. Whether hipBLASLt has kernels for a layer on
+        this GPU is `hipb_w4a16_is_supported`'s question."""
+        return cls._AITER_ENABLED and cls._LINEAR_ENABLED and cls.has_hipb_w4a16()
+
+    @staticmethod
+    @functools.cache
+    def has_hipb_w4a16() -> bool:
+        """Whether the installed AITER exposes hipBLASLt's W4A16 GEMM."""
+        if not (current_platform.is_rocm() and IS_AITER_FOUND):
+            return False
+        import aiter
+
+        return hasattr(aiter, "hipb_w4a16_mm")
+
+    @staticmethod
+    def hipb_w4a16_is_supported(
+        dtype: torch.dtype,
+        n: int,
+        k: int,
+        group_size: int,
+        has_zp: bool,
+        lda: int,
+        batch_sizes: tuple[int, ...],
+    ) -> bool:
+        """Whether AITER has a W4A16 kernel on this GPU for an [N, K] int4
+        weight with row stride `lda` (in int4 elements) at every batch size in
+        `batch_sizes`."""
+        import aiter
+
+        _ensure_hipb_mm_extension_initialized()
+        return aiter.hipb_w4a16_is_supported(
+            dtype, n, k, group_size, has_zp, lda=lda, batch_sizes=batch_sizes
+        )
+
+    @staticmethod
+    def hipb_w4a16_scale_buffer(
+        w_s: torch.Tensor, w_zp: torch.Tensor | None
+    ) -> torch.Tensor:
+        """The scale argument of `hipb_w4a16_mm`: `w_s` [N, K//G] when
+        symmetric, else one uint8 buffer holding `w_s` and, at the next 256 B
+        boundary, the [ceil(N/8), K//G] int32 zero-points."""
+        from aiter import hipb_w4a16_scale_buffer
+
+        return hipb_w4a16_scale_buffer(w_s, w_zp)
+
+    @staticmethod
+    def hipb_w4a16_mm(
+        x: torch.Tensor,
+        w_q: torch.Tensor,
+        scale: torch.Tensor,
+        group_size: int,
+        has_zp: bool,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`x @ dequant(w_q).T + bias` for [N, K//2] int4 weights in K order."""
+        from aiter import hipb_w4a16_mm
+
+        _ensure_hipb_mm_extension_initialized()
+        return hipb_w4a16_mm(x, w_q, scale, group_size, has_zp, bias=bias)
 
     @staticmethod
     def triton_gemm_a8w8_blockscale(
@@ -5261,6 +5338,77 @@ class rocm_aiter_ops:
             return False
 
     @staticmethod
+    def fused_bf16_bmm_rope_cat_quant_pad_cache_mla(
+        q_nope: torch.Tensor,
+        w_uk_t: torch.Tensor,
+        q_pe: torch.Tensor,
+        q_scale: torch.Tensor,
+        kv_c: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        k_scale: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        is_neox: bool,
+        num_padded_heads: int,
+    ) -> torch.Tensor:
+        """fused_bf16_bmm_cat_quant_pad_mla on the unroped q_pe (B, N, R), plus
+        what concat_and_cache_mla_rope_fused does for B decode tokens: RoPE of
+        q_pe and k_pe (B, R) and the fp8 write of [kv_c | k_pe] / k_scale to
+        kv_cache (num_blocks, block_size, L + R). Bit-exact to that op."""
+        from aiter.ops.triton.fusions.fused_bf16_bmm_cat_quant_pad_mla import (
+            fused_bf16_bmm_rope_cat_quant_pad_cache_mla,
+        )
+
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            get_fp8_min_max,
+        )
+
+        out = torch.empty(
+            (q_pe.shape[0], num_padded_heads, w_uk_t.shape[-1] + q_pe.shape[-1]),
+            dtype=current_platform.fp8_dtype(),
+            device=q_pe.device,
+        )
+        return fused_bf16_bmm_rope_cat_quant_pad_cache_mla(
+            q_nope,
+            w_uk_t,
+            q_pe,
+            q_scale,
+            kv_c,
+            k_pe,
+            kv_cache,
+            slot_mapping,
+            k_scale,
+            positions,
+            cos_sin_cache,
+            is_neox,
+            num_padded_heads,
+            out=out,
+            fp8_max=get_fp8_min_max()[1],
+        )
+
+    @staticmethod
+    @functools.cache
+    def is_fused_bf16_bmm_rope_cat_quant_pad_cache_mla_tuned(
+        B: int, N: int, K: int
+    ) -> bool:
+        """Whether AITER ships fused_bf16_bmm_rope_cat_quant_pad_cache_mla with a
+        tuned config for B heads, kv_lora_rank N and qk_nope_head_dim K."""
+        if not current_platform.is_rocm():
+            return False
+        try:
+            import aiter.ops.triton.fusions.fused_bf16_bmm_cat_quant_pad_mla as fused
+
+            if not hasattr(fused, "fused_bf16_bmm_rope_cat_quant_pad_cache_mla"):
+                return False
+            return _triton_gemm_config_is_tuned(
+                "FUSED-BF16-BMM-ROPE-CAT-QUANT-PAD-CACHE-MLA", N, K, B=B
+            )
+        except (AssertionError, ImportError, KeyError, OSError, TypeError):
+            return False
+
+    @staticmethod
     def triton_fp8_bmm(
         X: torch.Tensor,
         WQ: torch.Tensor,
@@ -5624,7 +5772,7 @@ class rocm_aiter_ops:
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return torch.ops.vllm.aiter_fp8_attn_wrapper(
+        return _rocm_aiter_fp8_attn_impl(
             q,
             k,
             v,

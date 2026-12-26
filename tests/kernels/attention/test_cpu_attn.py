@@ -20,7 +20,7 @@ from vllm.platforms import CpuArchEnum, current_platform
 from vllm.platforms.cpu import CpuPlatform
 from vllm.utils.torch_utils import set_default_torch_num_threads, set_random_seed
 from vllm.v1.attention.backend import AttentionType
-from vllm.v1.attention.backends.cpu_attn import _get_attn_isa
+from vllm.v1.attention.backends.cpu_attn import _get_attn_isa, _split_kv_cache
 from vllm.v1.attention.backends.zentorch_sdpa import (
     should_use_zentorch_sdpa,
     zentorch_sdpa_attn,
@@ -170,7 +170,7 @@ def ref_paged_attn(
 
         k = key_cache[block_indices].view(-1, num_kv_heads, head_size)
         k = k[:kv_len].float()
-        v = value_cache[block_indices].view(-1, num_kv_heads, head_size)
+        v = value_cache[block_indices].view(-1, num_kv_heads, value_cache.shape[-1])
         v = v[:kv_len].float()
 
         if q.shape[1] != k.shape[1]:
@@ -470,8 +470,10 @@ def varlen_with_paged_kv(
     v_scale: float = 1.0,
     dynamic_causal: list[bool] | None = None,
     s_aux_dtype: torch.dtype = torch.bfloat16,
+    head_size_v: int | None = None,
 ) -> None:
     set_random_seed(0)
+    head_size_v = head_size_v or head_size
     num_seqs = len(seq_lens)
     query_lens = [x[0] for x in seq_lens]
     kv_lens = [x[1] for x in seq_lens]
@@ -508,32 +510,34 @@ def varlen_with_paged_kv(
     )
 
     key_value = tensor_cache(
-        elem_num=2 * num_blocks * num_kv_heads * block_size * head_size,
+        elem_num=num_blocks * num_kv_heads * block_size * (head_size + head_size_v),
         dtype=dtype,
     )
     key_value = key_value.view(
-        2,
         num_blocks,
         block_size,
         num_kv_heads,
-        head_size,
+        head_size + head_size_v,
     )
     if is_fp8:
         # Clamp KV to [-1, 1] so FP8 quantization error (<=12.5% for E4M3,
         # <=25% for E5M2) stays within the test tolerances regardless of
         # which tensor_cache values happen to be in use.
         key_value = key_value.clamp(-1, 1)
-    key_cache, value_cache = key_value.unbind(0)
+    key_cache, value_cache = key_value.split([head_size, head_size_v], dim=-1)
 
     # KV cache for CPU attention
     cache_dtype = torch.uint8 if is_fp8 else dtype
-    packed_key_value_cache = torch.empty(
-        num_blocks, num_kv_heads, block_size, head_size * 2, dtype=cache_dtype
+    packed_key_cache, packed_value_cache = _split_kv_cache(
+        torch.empty(
+            num_blocks,
+            num_kv_heads,
+            block_size,
+            head_size + head_size_v,
+            dtype=cache_dtype,
+        ),
+        head_size,
     )
-    packed_key_value_cache = packed_key_value_cache.view(
-        (num_blocks, num_kv_heads, block_size * 2, -1)
-    )
-    packed_key_cache, packed_value_cache = packed_key_value_cache.chunk(2, dim=2)
 
     cu_query_lens = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
         dim=0, dtype=torch.int32
@@ -553,7 +557,7 @@ def varlen_with_paged_kv(
     )
     cpu_attn_reshape_and_cache(
         key=key_cache.view(-1, num_kv_heads, head_size),
-        value=value_cache.view(-1, num_kv_heads, head_size),
+        value=value_cache.view(-1, num_kv_heads, head_size_v),
         key_cache=packed_key_cache,
         value_cache=packed_value_cache,
         slot_mapping=slot_mapping,
@@ -575,9 +579,10 @@ def varlen_with_paged_kv(
         enable_kv_split=False,
         dynamic_causal=dynamic_causal_tensor,
         kv_cache_dtype=kv_cache_dtype,
+        head_dim_v=head_size_v,
     )
 
-    out_without_split = torch.empty_like(query)
+    out_without_split = query.new_empty(token_num, num_query_heads, head_size_v)
     if s_aux is not None and s_aux.dtype != torch.bfloat16:
         s_aux = s_aux.to(torch.float32)
     cpu_attention_with_kv_cache(
@@ -613,9 +618,10 @@ def varlen_with_paged_kv(
         enable_kv_split=True,
         dynamic_causal=dynamic_causal_tensor,
         kv_cache_dtype=kv_cache_dtype,
+        head_dim_v=head_size_v,
     )
 
-    out_with_split = torch.empty_like(query)
+    out_with_split = torch.empty_like(out_without_split)
     cpu_attention_with_kv_cache(
         query=query,
         key_cache=packed_key_cache,
@@ -638,13 +644,19 @@ def varlen_with_paged_kv(
     if is_fp8:
         # Build a float KV cache via the non-FP8 path and run float attention
         # to use as the reference.
-        ref_key_cache = torch.empty(
-            num_blocks, num_kv_heads, block_size, head_size, dtype=dtype
+        ref_key_cache, ref_value_cache = _split_kv_cache(
+            torch.empty(
+                num_blocks,
+                num_kv_heads,
+                block_size,
+                head_size + head_size_v,
+                dtype=dtype,
+            ),
+            head_size,
         )
-        ref_value_cache = torch.empty_like(ref_key_cache)
         cpu_attn_reshape_and_cache(
             key=key_cache.view(-1, num_kv_heads, head_size),
-            value=value_cache.view(-1, num_kv_heads, head_size),
+            value=value_cache.view(-1, num_kv_heads, head_size_v),
             key_cache=ref_key_cache,
             value_cache=ref_value_cache,
             slot_mapping=slot_mapping,
@@ -664,8 +676,9 @@ def varlen_with_paged_kv(
             enable_kv_split=True,
             dynamic_causal=dynamic_causal_tensor,
             kv_cache_dtype="auto",
+            head_dim_v=head_size_v,
         )
-        ref_output = torch.empty_like(query)
+        ref_output = torch.empty_like(out_without_split)
         cpu_attention_with_kv_cache(
             query=query,
             key_cache=ref_key_cache,
@@ -1551,6 +1564,44 @@ def _amx_fp8_available() -> bool:
     """Return True iff the runtime reports AMX_FP8 capability."""
     return torch.cpu._is_amx_tile_supported() and torch.ops._C.cpu_attn_has_isa(
         "amx_fp8"
+    )
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8_e4m3"])
+@pytest.mark.parametrize("seq_lens", SEQ_LENS)
+@pytest.mark.parametrize("sliding_window", [None, 128])
+@pytest.mark.parametrize("isa", ["vec", "vec16", "amx", "amx_fp8"])
+@pytest.mark.skipif(
+    current_platform.get_cpu_architecture() != CpuArchEnum.X86,
+    reason="head_size != head_size_v is only compiled for x86",
+)
+def test_varlen_with_paged_kv_head_size_v(
+    seq_lens: list[tuple[int, int]],
+    sliding_window: int | None,
+    isa: str,
+    kv_cache_dtype: str,
+) -> None:
+    """V head size differs from Q/K's (MiMo-V2: 192 / 128, GQA 16, sinks)."""
+    if isa == "amx" and not torch.cpu._is_amx_tile_supported():
+        pytest.skip("no AMX support.")
+    if isa == "amx_fp8" and (kv_cache_dtype == "auto" or not _amx_fp8_available()):
+        pytest.skip("no AMX_FP8 support (requires Diamond Rapids).")
+    if isa == "vec16" and kv_cache_dtype != "auto":
+        pytest.skip("VEC16 has no FP8 KV cache.")
+    varlen_with_paged_kv(
+        seq_lens=seq_lens,
+        num_heads=(32, 2),
+        head_size=192,
+        head_size_v=128,
+        sliding_window=sliding_window,
+        dtype=torch.bfloat16,
+        block_size=64 if isa == "amx_fp8" else 32 if isa != "vec16" else 16,
+        soft_cap=None,
+        num_blocks=NUM_BLOCKS[0],
+        use_alibi=False,
+        use_sink=True,
+        isa=isa,
+        kv_cache_dtype=kv_cache_dtype,
     )
 
 

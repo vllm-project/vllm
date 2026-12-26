@@ -278,6 +278,8 @@ fn chat_request(
         session_id: None,
         lora_request: options.lora_request.clone(),
         return_prompt_text: false,
+        attach_logprobs_to_blocks: false,
+        label_commentary: false,
     }
 }
 

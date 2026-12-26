@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+mod python_literal;
+
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Number, Value};
 
-use crate::schema::{JsonType, OptionSource, SchemaRoot};
+use self::python_literal::parse_python_literal;
+use crate::schema::{JsonType, ObjectSchema, OptionSource, SchemaRoot};
 use crate::tool::Tool;
 
 /// Normalized parameter schemas for all tools in one request.
@@ -73,8 +76,7 @@ enum JsonParamType<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ObjectType<'a> {
     root: SchemaRoot<'a>,
-    properties: Option<&'a Map<String, Value>>,
-    additional_properties: Option<&'a Value>,
+    object: ObjectSchema<'a>,
 }
 
 /// An array type whose item type is normalized on access.
@@ -146,6 +148,19 @@ impl ToolSchemas {
         let tool_schema = self.tools.get(function_name).unwrap_or(ToolSchema::empty());
         tool_schema.param_type(name) == Some(JsonParamType::String)
     }
+
+    /// Whether the schema of the named parameter admits an array, also by not
+    /// constraining its type.
+    pub(crate) fn admits_array(&self, function_name: &str, name: &str) -> bool {
+        let tool_schema = self.tools.get(function_name).unwrap_or(ToolSchema::empty());
+        match tool_schema.param_type(name) {
+            None | Some(JsonParamType::Array(_)) => true,
+            Some(JsonParamType::OneOf(types)) => {
+                types.iter().any(|param_type| matches!(param_type, JsonParamType::Array(_)))
+            }
+            Some(_) => false,
+        }
+    }
 }
 
 impl ToolSchema {
@@ -172,14 +187,12 @@ impl ToolSchema {
         convert_with_optional_schema(self.param_type(name).as_ref(), &input)
     }
 
-    /// The normalized type of the parameter named `name`, or `None` when the
-    /// schema does not constrain it.
+    /// The normalized type of the parameter named `name`, from its declared
+    /// schema or the additional properties' schema, or `None` when the schema
+    /// does not constrain it.
     fn param_type(&self, name: &str) -> Option<JsonParamType<'_>> {
         let root = SchemaRoot::new(&self.parameters);
-        root.resolved()
-            .get("properties")
-            .and_then(|properties| properties.get(name))
-            .and_then(|schema| JsonParamType::from_schema(&root, schema))
+        JsonParamType::from_schema(&root, root.object().property(name)?)
     }
 }
 
@@ -210,12 +223,7 @@ impl<'a> JsonParamType<'a> {
                 JsonType::Null => Self::Null,
                 JsonType::Object => Self::Object(ObjectType {
                     root: *root,
-                    properties: schema
-                        .and_then(|schema| schema.get("properties"))
-                        .and_then(Value::as_object),
-                    additional_properties: schema
-                        .and_then(|schema| schema.get("additionalProperties"))
-                        .filter(|schema| schema.is_object()),
+                    object: schema.map(ObjectSchema::new).unwrap_or_default(),
                 }),
                 JsonType::Array => Self::Array(ArrayType {
                     root: *root,
@@ -241,11 +249,7 @@ impl<'a> ObjectType<'a> {
     /// The type of the field named `name`, from its declared schema or the
     /// additional properties' schema.
     fn field(&self, name: &str) -> Option<JsonParamType<'a>> {
-        let schema = self
-            .properties
-            .and_then(|properties| properties.get(name))
-            .or(self.additional_properties)?;
-        JsonParamType::from_schema(&self.root, schema)
+        JsonParamType::from_schema(&self.root, self.object.property(name)?)
     }
 }
 
@@ -310,24 +314,30 @@ fn try_convert_value(param_type: &JsonParamType<'_>, input: &ParamInput) -> Opti
 fn try_convert_text_value(param_type: &JsonParamType<'_>, value: &str) -> Option<Value> {
     match param_type {
         JsonParamType::String => Some(Value::String(value.to_string())),
-        JsonParamType::Integer => {
-            convert_integer_text(value).or_else(|| convert_whole_number_text(value))
+        JsonParamType::Integer if value.contains(['.', 'e', 'E']) => {
+            convert_integral_float_text(value)
         }
+        JsonParamType::Integer => convert_integer_text(value),
         JsonParamType::Number => convert_number_text(value),
         JsonParamType::Boolean => try_convert_boolean(value),
         JsonParamType::Object(_) if value.trim().is_empty() => Some(Value::Object(Map::new())),
         JsonParamType::Array(_) if value.trim().is_empty() => Some(Value::Array(Vec::new())),
-        // For composite types with string input, interpret the string as JSON of that type.
-        JsonParamType::Object(_) => serde_json::from_str(value).ok().filter(Value::is_object),
-        JsonParamType::Array(_) => serde_json::from_str(value).ok().filter(Value::is_array),
+        // For composite types with string input, interpret the string as a value of that type.
+        JsonParamType::Object(_) => parse_json_or_python(value).filter(Value::is_object),
+        JsonParamType::Array(_) => parse_json_or_python(value).filter(Value::is_array),
         JsonParamType::Null => is_null_literal(value).then_some(Value::Null),
-        JsonParamType::Literal(literal) => serde_json::from_str::<Value>(value.trim())
-            .ok()
-            .filter(|value| value == *literal),
+        JsonParamType::Literal(literal) => {
+            parse_json_or_python(value).filter(|value| value == *literal)
+        }
         JsonParamType::OneOf(types) => {
             types.iter().find_map(|param_type| try_convert_text_value(param_type, value))
         }
     }
+}
+
+/// Parse text that spells a JSON value, as JSON or the way Python prints it.
+fn parse_json_or_python(value: &str) -> Option<Value> {
+    serde_json::from_str(value).ok().or_else(|| parse_python_literal(value))
 }
 
 /// Convert one structured parameter input to a normalized JSON type.
@@ -413,15 +423,15 @@ fn without_digit_separators(value: &str) -> Option<std::borrow::Cow<'_, str>> {
 /// Convert raw text to a JSON integer, as for an `integer` parameter.
 pub(crate) fn convert_integer_text(value: &str) -> Option<Value> {
     without_digit_separators(value.trim())?
-        .parse::<i64>()
+        .parse::<i128>()
         .ok()
-        .map(Number::from)
+        .and_then(Number::from_i128)
         .map(Value::Number)
 }
 
-/// Convert a whole number written as a float (`3.0`) to a JSON integer, since JSON Schema
+/// Convert a float spelling with an integral value (`3.0`) to a JSON integer, since JSON Schema
 /// counts any number with a zero fractional part as an `integer`.
-fn convert_whole_number_text(value: &str) -> Option<Value> {
+fn convert_integral_float_text(value: &str) -> Option<Value> {
     let number = without_digit_separators(value.trim())?.parse::<f64>().ok()?;
     let in_range = number >= i64::MIN as f64 && number < i64::MAX as f64;
     (number.fract() == 0.0 && in_range).then(|| Value::Number(Number::from(number as i64)))
@@ -489,6 +499,71 @@ mod tests {
         assert_eq!(params.convert("unknown_schema", text("42")), json!("42"));
         assert_eq!(params.convert("unknown_type", text("42")), json!("42"));
         assert_eq!(params.convert("known", text("42")), json!(42));
+    }
+
+    #[test]
+    fn undeclared_keys_take_the_additional_properties_schema() {
+        let params = ToolSchema::from_schema(json!({
+            "type": "object",
+            "properties": {
+                "label": { "type": "string" },
+                "note": {}
+            },
+            "additionalProperties": { "type": "integer" }
+        }));
+
+        assert_eq!(params.convert("count", text("2")), json!(2));
+        // Declared keys keep their own schema, even one that accepts any value.
+        assert_eq!(params.convert("label", text("2")), json!("2"));
+        assert_eq!(params.convert("note", text("2")), json!("2"));
+    }
+
+    #[test]
+    fn additional_properties_resolve_through_a_root_reference() {
+        let params = ToolSchema::from_schema(json!({
+            "$ref": "#/$defs/counts",
+            "$defs": {
+                "counts": {
+                    "type": "object",
+                    "additionalProperties": { "$ref": "#/$defs/count" }
+                },
+                "count": { "type": "integer" }
+            }
+        }));
+
+        assert_eq!(params.convert("apples", text("3")), json!(3));
+    }
+
+    #[test]
+    fn undeclared_keys_without_an_additional_properties_schema_stay_text() {
+        for schema in [
+            json!({ "type": "object", "properties": { "label": { "type": "string" } } }),
+            json!({ "type": "object" }),
+            json!({ "type": "object", "additionalProperties": true }),
+            json!({ "type": "object", "additionalProperties": false }),
+        ] {
+            let params = ToolSchema::from_schema(schema.clone());
+            assert_eq!(params.convert("count", text("2")), json!("2"), "{schema}");
+        }
+    }
+
+    #[test]
+    fn undeclared_keys_stream_verbatim_under_a_string_additional_schema() {
+        let tools = ToolSchemas::from_tools(&[
+            test_tool(
+                "strings",
+                json!({ "type": "object", "additionalProperties": { "type": "string" } }),
+            ),
+            test_tool(
+                "counts",
+                json!({ "type": "object", "additionalProperties": { "type": "integer" } }),
+            ),
+            test_tool("open", json!({ "type": "object" })),
+        ]);
+
+        assert!(tools.is_verbatim_string("strings", "note"));
+        assert!(!tools.is_verbatim_string("counts", "note"));
+        assert!(!tools.is_verbatim_string("open", "note"));
     }
 
     #[test]
@@ -618,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn integers_accept_whole_number_floats() {
+    fn integers_accept_integral_floats() {
         let params = ToolSchema::from_schema(json!({
             "type": "object",
             "properties": {
@@ -633,6 +708,25 @@ mod tests {
         assert_eq!(params.convert("either", text("3.5")), json!(3.5));
         for invalid in ["3.5", "inf", "NaN", "1e300"] {
             assert_eq!(params.convert("count", text(invalid)), json!(invalid));
+        }
+    }
+
+    #[test]
+    fn integers_outside_i64_are_preserved() {
+        let params = ToolSchema::from_schema(json!({
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer" }
+            }
+        }));
+
+        assert_eq!(
+            params.convert("count", text("9223372036854775809")),
+            json!(9223372036854775809_u64)
+        );
+        // Beyond `i64::MIN` and `u64::MAX`, `Number` cannot hold the value, so the text stays.
+        for text_value in ["-9223372036854775809", "18446744073709551616"] {
+            assert_eq!(params.convert("count", text(text_value)), json!(text_value));
         }
     }
 
@@ -841,7 +935,8 @@ mod tests {
             "type": "object",
             "properties": {
                 "mode": { "enum": ["fast", 1] },
-                "flag": { "enum": ["auto", true] }
+                "flag": { "enum": ["auto", true] },
+                "sides": { "enum": ["auto", ["left", "right"]] }
             }
         }));
 
@@ -851,7 +946,13 @@ mod tests {
         // string first.
         assert_eq!(params.convert("mode", text("2")), json!("2"));
         assert_eq!(params.convert("flag", text("true")), json!(true));
+        assert_eq!(params.convert("flag", text("True")), json!(true));
         assert_eq!(params.convert("flag", text("auto")), json!("auto"));
+        assert_eq!(
+            params.convert("sides", text("['left', 'right']")),
+            json!(["left", "right"])
+        );
+        assert_eq!(params.convert("sides", text("['left']")), json!("['left']"));
     }
 
     #[test]
@@ -942,6 +1043,30 @@ mod tests {
         assert_eq!(converted.get("items"), Some(&json!("not-json")));
         assert_eq!(converted.get("missing_type"), Some(&json!("42")));
         assert_eq!(converted.get("unknown_param"), Some(&json!("42")));
+    }
+
+    #[test]
+    fn composite_params_accept_python_spelling() {
+        let params = ToolSchema::from_schema(json!({
+            "type": "object",
+            "properties": {
+                "items": { "type": "array" },
+                "payload": { "type": "object" },
+                "name": { "type": "string" }
+            }
+        }));
+
+        assert_eq!(
+            params.convert("items", text("['a', None]")),
+            json!(["a", null])
+        );
+        assert_eq!(
+            params.convert("payload", text("{'a': True}")),
+            json!({"a": true})
+        );
+        // A value of another type than the schema's stays text.
+        assert_eq!(params.convert("payload", text("['a']")), json!("['a']"));
+        assert_eq!(params.convert("name", text("['a']")), json!("['a']"));
     }
 
     #[test]

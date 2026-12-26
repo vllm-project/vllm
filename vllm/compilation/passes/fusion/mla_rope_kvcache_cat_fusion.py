@@ -35,8 +35,16 @@ def fused_rope_unified_mla_kv_cache_update_impl(
     attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
         layer_name
     )
+    assert isinstance(attn_layer, MLAAttention)
     attn_layer.prepare_kv_cache_update(attn_metadata)
-    if layer_slot_mapping is not None:
+    if layer_slot_mapping is not None and not attn_layer.defer_rope_kv_cache_update(
+        attn_metadata,
+        positions,
+        cos_sin_cache,
+        is_neox,
+        layer_slot_mapping,
+        kv_cache_scale,
+    ):
         ops.concat_and_cache_mla_rope_fused(
             positions,
             q_pe,
@@ -247,6 +255,10 @@ class MLARoPEKVCacheCatFusionPass(VllmFusionPatternMatcherPass):
         attn_layers = get_layers_from_vllm_config(config, MLAAttention)
 
         for _, layer in attn_layers.items():
+            if layer.kv_cache_dtype in ("nvfp4", "fp8_ds_mla", "nvfp4_ds_mla"):
+                # concat_and_cache_mla_rope_fused only writes the plain
+                # per-element layout, not these packed per-token formats.
+                continue
             for is_neox in [False, True]:
                 for use_deepseek_scaling in [False, True]:
                     if RotaryEmbedding.enabled():

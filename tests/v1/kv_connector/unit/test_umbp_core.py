@@ -9,7 +9,7 @@ import pytest
 import torch
 from transformers import PreTrainedConfig
 
-from tests.v1.core.utils import new_kv_cache_group
+from tests.v1.core.utils import new_kv_cache_group, uniform_spec
 from tests.v1.kv_connector.umbp_test_utils import (
     MemoryRuntime,
     _CancellableWorkerHandle,
@@ -24,17 +24,27 @@ from tests.v1.kv_connector.umbp_test_utils import (
     _WorkerHandle,
     handshake,
     install_memory_runtime,
+    make_kv_cache_manager,
     make_kv_caches,
     make_request,
     make_scheduler_output,
 )
-from tests.v1.kv_connector.unit.utils import create_vllm_config, set_mtp_config
+from tests.v1.kv_connector.unit.utils import (
+    as_pipeline_stage,
+    as_single_stage,
+    create_vllm_config,
+    make_stage_configs,
+    set_mtp_config,
+)
 from vllm import SamplingParams
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorRole,
+    KVLoadRange,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
     connector as umbp_connector,
 )
@@ -75,11 +85,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
 from vllm.platforms import current_platform
 from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
 from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
     get_request_block_hasher,
     init_none_hash,
 )
@@ -130,8 +137,11 @@ def test_lookahead_finish_saves_only_computed_kv(scheduled_compute, preempted):
         _SchedulerHandle({}),
         BlockIdentityCodec(UMBPNamespace("lookahead")),
     )
-    pool = BlockPool(8, True, 16, enable_kv_cache_events=False)
-    scheduler.bind_gpu_block_pool(pool)
+    kv_cache_manager = make_kv_cache_manager(
+        kv_config, num_gpu_blocks=8, hash_block_size=16, enable_kv_cache_events=False
+    )
+    pool = kv_cache_manager.block_pool
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
     blocks = pool.get_new_blocks(2)
     block_ids = ([block.block_id for block in blocks],)
     init_none_hash(sha256)
@@ -181,7 +191,7 @@ def test_external_hit_uses_the_same_lookahead_policy_as_core():
     # Force the hybrid coordinator path with a second group.
     group = kv_config.kv_cache_groups[0]
     kv_config.kv_cache_groups.append(
-        replace(group, kv_cache_specs={"draft": group.distinct_specs[0]})
+        replace(group, kv_cache_specs={"draft": uniform_spec(group)})
     )
     codec = BlockIdentityCodec(UMBPNamespace("lookahead-hit"))
     init_none_hash(sha256)
@@ -501,9 +511,7 @@ def test_scheduler_uses_worker_namespace_for_uniform_type_groups(monkeypatch):
     worker_config = _uniform_type_kv_cache_config(block_stride=192)
     vllm_config = _vllm_config({"mode": "embedded"})
     scheduler = UMBPStoreConnector(
-        vllm_config,
-        KVConnectorRole.SCHEDULER,
-        generate_scheduler_kv_cache_config([worker_config]),
+        vllm_config, KVConnectorRole.SCHEDULER, worker_config
     )
     worker = UMBPStoreConnector(vllm_config, KVConnectorRole.WORKER, worker_config)
     try:
@@ -781,17 +789,15 @@ def test_pp_handshake_uses_global_cacheable_group_specs(
         inactive = {"other_stage": CircularBufferManager.layer_config(replicated)}
         global_groups.append(KVCacheGroup.from_layers(inactive))
         stage_layers[1].update(inactive)
-    stage_configs = [
-        KVCacheConfig(
-            num_blocks=8,
-            kv_cache_tensors=[],
-            kv_cache_groups=_project_kv_cache_groups_to_worker(global_groups, layers),
-        )
-        for layers in stage_layers
-    ]
+    scheduler_config = as_pipeline_stage(
+        KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=global_groups),
+        global_groups,
+        stage_layers,
+    )
+    stage_configs = make_stage_configs(scheduler_config)
     workers = []
     scheduler = UMBPStoreConnector(
-        _pp_connector_config(0), KVConnectorRole.SCHEDULER, stage_configs[0]
+        _pp_connector_config(0), KVConnectorRole.SCHEDULER, scheduler_config
     )
     try:
         for rank in range(4):
@@ -832,7 +838,7 @@ def test_pp_handshake_uses_global_cacheable_group_specs(
 
 
 def test_pp_load_async_override_reads_every_stages_specs():
-    """The scheduler's config is stage 0's projection; indexer layers held
+    """The scheduler's config holds every stage's layers; indexer layers held
     only by a later stage must still force asynchronous loads."""
     layer_configs = {
         "layer0": FullAttentionManager.layer_config(_LAYER1_SPEC),
@@ -840,18 +846,15 @@ def test_pp_load_async_override_reads_every_stages_specs():
             replace(_LAYER1_SPEC, cache_role=SparseCacheRole.INDEXER)
         ),
     }
-    stage0 = KVCacheConfig(
-        num_blocks=8,
-        kv_cache_tensors=[],
-        kv_cache_groups=_project_kv_cache_groups_to_worker(
-            [KVCacheGroup.from_layers(layer_configs)],
-            {"layer0": layer_configs["layer0"]},
-        ),
+    group = KVCacheGroup.from_layers(layer_configs)
+    scheduler_config = as_pipeline_stage(
+        KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=[group]),
+        [group],
+        [["layer0"], ["layer1"]],
     )
-    assert stage0.kv_cache_groups[0].layer_names == ["layer0"]
     scheduler = UMBPStoreConnectorScheduler(
         _pp_vllm_config({"mode": "standalone", "load_async": False}),
-        stage0,
+        scheduler_config,
         _SchedulerHandle({}),
         BlockIdentityCodec(UMBPNamespace("pp-indexer")),
     )
@@ -1447,15 +1450,9 @@ def test_store_event_owns_refs_until_all_ranks_finish():
         BlockIdentityCodec(UMBPNamespace("store-refs")),
         RankTopology(tp_size=2),
     )
-    block = SimpleNamespace(block_id=4)
-    freed = []
-    scheduler.bind_gpu_block_pool(
-        SimpleNamespace(
-            blocks=[None, None, None, None, block],
-            touch=lambda blocks: None,
-            free_blocks=lambda blocks: freed.extend(blocks),
-        )
-    )
+    kv_cache_manager = make_kv_cache_manager(num_gpu_blocks=8)
+    block = kv_cache_manager.block_pool.blocks[4]
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
     request = make_request(
         "store-refs",
         num_tokens=16,
@@ -1468,6 +1465,7 @@ def test_store_event_owns_refs_until_all_ranks_finish():
     metadata = scheduler.build_connector_meta(
         make_scheduler_output(new_reqs=[request], scheduled_tokens={request.req_id: 16})
     )
+    assert block.ref_cnt == 1
     one_rank = SimpleNamespace(
         kv_connector_worker_meta=UMBPConnectorWorkerMetadata(
             store_events={metadata.store_event: StoreEventResult(1)}
@@ -1475,17 +1473,17 @@ def test_store_event_owns_refs_until_all_ranks_finish():
     )
 
     scheduler.update_connector_output(one_rank)
-    assert freed == []
+    assert block.ref_cnt == 1
     assert scheduler.has_pending_push_work()
     assert not scheduler.reset_store()
 
     scheduler.update_connector_output(one_rank)
-    assert freed == [block]
+    assert block.ref_cnt == 0
     assert not scheduler.has_pending_push_work()
     assert scheduler.reset_store()
     # A late report for a finished event releases nothing twice.
     scheduler.update_connector_output(one_rank)
-    assert freed == [block]
+    assert block.ref_cnt == 0
 
 
 def test_store_events_deduplicate_in_flight_shared_prefix_objects():
@@ -1495,14 +1493,9 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
         _SchedulerHandle([]),
         BlockIdentityCodec(UMBPNamespace("event-refs")),
     )
-    pinned, freed = [], []
-    scheduler.bind_gpu_block_pool(
-        SimpleNamespace(
-            blocks=list(range(8)),
-            touch=lambda blocks: pinned.extend(blocks),
-            free_blocks=lambda blocks: freed.extend(blocks),
-        )
-    )
+    kv_cache_manager = make_kv_cache_manager(num_gpu_blocks=8)
+    block = kv_cache_manager.block_pool.blocks[4]
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
     events = []
     for request_id in ("first", "second"):
         request = make_request(
@@ -1520,7 +1513,7 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
             make_scheduler_output(new_reqs=[request], scheduled_tokens={request_id: 16})
         )
         events.append(metadata.store_event)
-    assert pinned == [4]
+    assert block.ref_cnt == 1
     assert events == [0, -1]
 
     for event_id in (-1, 0):
@@ -1531,7 +1524,7 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
                 ),
             )
         )
-        assert len(freed) == (1 if event_id == 0 else 0)
+        assert block.ref_cnt == (0 if event_id == 0 else 1)
         assert scheduler.has_pending_push_work() == (event_id != 0)
 
 
@@ -2428,17 +2421,19 @@ def test_worker_submits_stores_once(grouped):
 def _replicated_kv_cache_config() -> KVCacheConfig:
     """Group 0 is replicated across TP (`max_tp_shards=1`); group 1 is not."""
     replicated = replace(_LAYER1_SPEC, max_tp_shards=1)
-    return KVCacheConfig(
-        num_blocks=8,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroup.from_layers(
-                {"mla": FullAttentionManager.layer_config(replicated)}
-            ),
-            KVCacheGroup.from_layers(
-                {"gqa": FullAttentionManager.layer_config(_LAYER2_SPEC)}
-            ),
-        ],
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroup.from_layers(
+                    {"mla": FullAttentionManager.layer_config(replicated)}
+                ),
+                KVCacheGroup.from_layers(
+                    {"gqa": FullAttentionManager.layer_config(_LAYER2_SPEC)}
+                ),
+            ],
+        )
     )
 
 
@@ -2584,3 +2579,36 @@ def test_only_derived_umbp_namespaces_restore_canonical_kv(config, expected):
     connector_cls = KVConnectorFactory.get_connector_class(config)
 
     assert connector_cls.only_restores_canonical_kv(config) is expected
+
+
+@pytest.mark.parametrize(
+    "end_token",
+    [
+        32,
+        # The scheduler shortened the range: load block 1's whole object.
+        20,
+    ],
+)
+def test_scheduler_loads_only_the_assigned_range(end_token):
+    """An earlier connector covers the first block of the hit."""
+    codec = BlockIdentityCodec(UMBPNamespace("range"))
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"mode": "embedded", "load_async": True}),
+        _kv_cache_config(),
+        _SchedulerHandle([True, True]),
+        codec,
+    )
+    request = make_request("range", num_tokens=48, block_hashes=[b"a", b"b", b"c"])
+    blocks = SimpleNamespace(get_block_ids=lambda group_ids: ([7, 8, 9],))
+    try:
+        assert scheduler.supports_load_range
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+        scheduler.update_state_after_alloc_for_range(
+            request, blocks, KVLoadRange(16, end_token)
+        )
+        metadata = scheduler.build_connector_meta(make_scheduler_output())
+        assert [(p.key, p.block_id) for p in metadata.load_requests["range"]] == [
+            (codec.key(b"b", group_id=0), 8)
+        ]
+    finally:
+        scheduler.close()

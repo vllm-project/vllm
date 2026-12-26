@@ -33,6 +33,7 @@ VLLM_DIR = REPO_ROOT / "vllm"
 QUANT_DIR = VLLM_DIR / "model_executor" / "layers" / "quantization"
 
 QUANT_CONFIG_FILE = VLLM_DIR / "config" / "quantization.py"
+KERNEL_CONFIG_FILE = VLLM_DIR / "config" / "kernel.py"
 QUANT_UTILS_FILE = QUANT_DIR / "utils" / "quant_utils.py"
 QUANT_METHODS_FILE = QUANT_DIR / "__init__.py"
 ONLINE_METHODS_FILE = QUANT_DIR / "online" / "base.py"
@@ -789,20 +790,42 @@ def parse_linear_families() -> tuple[list[LinearFamily], dict[str, list[str]]]:
     if not registries:
         raise source.error("no kernel registry keyed by PlatformEnum found")
 
-    backends = {
-        backend: source.elements(f"_LINEAR_BACKEND_KERNEL_MAP[{backend!r}]", kernels)
-        for backend, kernels in source.dict_items(
-            "_LINEAR_BACKEND_KERNEL_MAP", source.require("_LINEAR_BACKEND_KERNEL_MAP")
-        )
-    }
-
     quant_keys = _per_quant_keys(source.tree, set(registries))
     families = [
         LinearFamily(name, quant_keys.get(name, []), kernels)
         for name, kernels in registries.items()
         if kernels
     ]
-    return families, backends
+    return families, parse_linear_backends()
+
+
+def parse_linear_backends() -> dict[str, list[str]]:
+    """Map each `--linear-backend` value, in `LinearBackend` order, to the kernel
+    classes declaring it as their `backend`, directly or through a base class."""
+    classes: dict[str, tuple[list[str], ast.expr | None]] = {}
+    for path in sorted(LINEAR_KERNELS_FILE.parent.rglob("*.py")):
+        for node in Source(path).tree.body:
+            if isinstance(node, ast.ClassDef):
+                backend = _assignments(node.body).get("backend")
+                classes[node.name] = ([_short(base) for base in node.bases], backend)
+
+    def backend_of(name: str) -> str | None:
+        bases, backend = classes.get(name, ([], None))
+        if backend is not None:
+            return None if _is_none(backend) else _short(backend)
+        return next(filter(None, map(backend_of, bases)), None)
+
+    config = Source(KERNEL_CONFIG_FILE)
+    literal = config.require("LinearBackend")
+    if not isinstance(literal, ast.Subscript):
+        raise config.error("LinearBackend is not a Literal")
+    backends: dict[str, list[str]] = {
+        name: [] for name in config.strings("LinearBackend", literal.slice)
+    }
+    for name in classes:
+        if backend := backend_of(name):
+            backends.setdefault(backend, []).append(name)
+    return {backend: kernels for backend, kernels in backends.items() if kernels}
 
 
 def render_linear_backends(

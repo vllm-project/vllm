@@ -9,7 +9,7 @@ M2N runtime and multiple GPUs, so it is exercised separately.
 
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property, partial
@@ -742,7 +742,7 @@ class TestWireTypes:
 
         reshard = Mock()
         monkeypatch.setattr(engine, "_reshard", reshard)
-        monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+        monkeypatch.setattr(torch.accelerator, "current_stream", Mock())
         monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
         engine.start_weight_update()
         update = M2NWeightTransferUpdateInfo(names=["w"])
@@ -870,7 +870,7 @@ class TestWireTypes:
 
         monkeypatch.setattr(engine, "_reshard", reshard)
         stream = Mock()
-        monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+        monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
         monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
         monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
         event = Mock()
@@ -1087,6 +1087,7 @@ class TestTrainerSourceContract:
                     engine._sync_trainer_init_outcome,
                     engine._metadata_group,
                     init_result,
+                    ExitStack(),
                 )
                 if failure == "init"
                 else executor.submit(engine.send_weights)
@@ -1258,6 +1259,15 @@ class _NoopClient:
 
     def finish_weight_update(self, weight_version=None):
         pass
+
+    def pause_generation(self, mode="keep", clear_cache=True):
+        pass
+
+    def resume_generation(self):
+        pass
+
+    def is_paused(self):
+        return False
 
 
 @ray.remote(num_gpus=1)

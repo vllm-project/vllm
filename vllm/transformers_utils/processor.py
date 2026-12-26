@@ -213,11 +213,26 @@ def get_video_processor_cls_name_from_config(
     config_file = [
         "video_preprocessor_config.json",
         "preprocessor_config.json",
+        "processor_config.json",
     ]
     for file in config_file:
         config = get_hf_file_to_dict(file, processor_name, revision=revision)
-        if config and "video_processor_type" in config:
+        if not config:
+            continue
+        if isinstance(video_cfg := config.get("video_processor"), dict):
+            config = video_cfg
+        if "video_processor_type" in config:
             return config["video_processor_type"]
+
+    proc_config = get_hf_file_to_dict(
+        "processor_config.json", processor_name, revision=revision
+    )
+    if (
+        proc_config
+        and isinstance(vp_cfg := proc_config.get("video_processor"), dict)
+        and "video_processor_type" in vp_cfg
+    ):
+        return vp_cfg["video_processor_type"]
 
     # Some models ship no explicit ``video_processor_type`` in their
     # preprocessor config. Fall back to transformers' ``model_type`` -> video

@@ -282,6 +282,8 @@ class AllReduceDualNorm(LLColumnGather):
             self.state.contribution_mailbox.multicast_address
         )
         self._stage_state = to_cute(self.state.stage_state, 4)
+        # Read by LLColumnGather._publish(), no push_plane in mailbox mode.
+        self._half_elements = Int64(0)  # unref: ignore[unused-attribute]
         self._publisher = compile_shared_only_publish(
             hidden=hidden_size,
             tp=tp_size,

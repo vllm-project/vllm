@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import cast
 
 import torch
@@ -24,13 +24,13 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
-    DCP_GATHER_PAGE_BYTES,
     SDSA_CORE_HEAD_SIZE,
     SdsaAttentionBackend,
     SdsaAttentionImpl,
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
     SdsaPagesMetadata,
+    dcp_gather_page_bytes,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     MAX_EXCHANGE_ROWS,
@@ -72,7 +72,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 
 E4M3 = torch.float8_e4m3fn
@@ -127,6 +127,14 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
         super().__init__(key_bytes, torch.uint8, prefix, cache_config)
         self.sdsa_config = sdsa_config
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        # The MTP cache config can predate the worker's hybrid block alignment.
+        layer_config = super().get_kv_cache_config(vllm_config)
+        spec = layer_config.spec.copy_with_new_block_size(
+            vllm_config.cache_config.block_size
+        )
+        return dataclasses.replace(layer_config, spec=spec)
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         return SdsaIndexerBackend
 
@@ -139,6 +147,27 @@ SDSA_INDEXER_OP = "vllm::nemotron_shortcut_sdsa_indexer"
 # fit this budget: one FP32 row of max_model_len scores per decode row of every
 # request a step can hold would take GiBs at long max_model_len.
 _DECODE_SCORE_BYTES = 2 << 30
+# When it is the only decode selector, its chunks also hold at most this many
+# requests: its score buffer is part of the workspace the KV cache is sized
+# around, and larger chunks gain little.
+_DECODE_CHUNK_REQUESTS = 160
+
+
+def decode_chunks(count: int, per: int) -> list[tuple[int, int]]:
+    """[begin, end) ranges of `count` (at least one) decode requests in even
+    chunks of at most `per`, the first ones one longer when they do not divide.
+
+    >>> decode_chunks(7, 3)
+    [(0, 3), (3, 5), (5, 7)]
+    """
+    chunks = cdiv(count, per)
+    size, extra = divmod(count, chunks)
+    ranges, begin = [], 0
+    for chunk in range(chunks):
+        end = begin + size + (chunk < extra)
+        ranges.append((begin, end))
+        begin = end
+    return ranges
 
 
 @eager_break_during_capture
@@ -177,7 +206,7 @@ def nemotron_shortcut_sdsa_indexer(
     # runtime skipping when compile guards are disabled.
     if hidden_states is not None:
         assert layer.indexer_projections is not None
-        q_proj, k_proj = layer.indexer_projections
+        q_proj, k_proj = layer.indexer_projections()
         query, _ = q_proj(hidden_states)
         key, _ = k_proj(hidden_states)
     assert query is not None and key is not None
@@ -276,7 +305,7 @@ class SdsaAttention(nn.Module):
         super().__init__()
         if sdsa_config.indexer_dtype not in INDEXER_FORMATS:
             raise ValueError(
-                "SdsaAttention needs the k cache dtype, nvfp4 or bf16, got "
+                "SdsaAttention needs the k cache dtype, nvfp4, fp8 or bf16, got "
                 f"{sdsa_config.indexer_dtype!r}"
             )
         self.sdsa_config = sdsa_config
@@ -294,7 +323,9 @@ class SdsaAttention(nn.Module):
         self.register_buffer("topk_indices", buffers.topk_indices, persistent=False)
         self.register_buffer("prefill_topk_indices", None, persistent=False)
         self.skip_topk = False
-        self.indexer_projections: tuple[nn.Module, nn.Module] | None = None
+        self.indexer_projections: Callable[[], tuple[nn.Module, nn.Module]] | None = (
+            None
+        )
         self.register_buffer(
             "valid_counts",
             torch.empty(max_tokens, dtype=torch.int32),
@@ -302,9 +333,14 @@ class SdsaAttention(nn.Module):
         )
         # A chunk of a TP rank's decode score rows, each padded to a multiple of
         # 4 floats because gvr_2 loads them as float4: whole requests' rows, at
-        # most _DECODE_SCORE_BYTES and at most the rank's rows of a step.
+        # most _DECODE_SCORE_BYTES and at most the rank's rows of a step (with
+        # the dense decode selector alone, _DECODE_CHUNK_REQUESTS requests').
         width = round_up(self.max_model_len, 4)
-        rows = cdiv(scheduler.max_num_seqs, tp) * self.decode_rows
+        requests = cdiv(scheduler.max_num_seqs, tp)
+        self.dense_decode_only = sdsa_config.fused("decode") is False
+        if self.dense_decode_only:
+            requests = min(requests, _DECODE_CHUNK_REQUESTS)
+        rows = requests * self.decode_rows
         chunk = min(rows, _DECODE_SCORE_BYTES // (4 * width))
         chunk = max(self.decode_rows, chunk - chunk % self.decode_rows)
         self.decode_scores = ((chunk, width), torch.float32)
@@ -329,8 +365,11 @@ class SdsaAttention(nn.Module):
                 num_heads,
                 SDSA_CORE_HEAD_SIZE,
             )
+            self.dcp_gather_page_bytes = dcp_gather_page_bytes(
+                vllm_config.cache_config.cache_dtype
+            )
             self.dcp_gather_capacity = prefill_gather_capacity(
-                self.max_model_len, DCP_GATHER_PAGE_BYTES, self.dcp_world
+                self.max_model_len, self.dcp_gather_page_bytes, self.dcp_world
             )
         self.layer_name = f"{prefix}{SDSA_INDEXER_SUFFIX}"
         context = vllm_config.compilation_config.static_forward_context
@@ -461,7 +500,7 @@ class SdsaAttention(nn.Module):
         gather_buffer = None
         if self.dcp_world > 1:  # the prefill gather's, counted when profiling
             gather_buffer = prefill_gather_buffer(
-                self.dcp_gather_capacity, DCP_GATHER_PAGE_BYTES, self.dcp_world
+                self.dcp_gather_capacity, self.dcp_gather_page_bytes, self.dcp_world
             )
         if attn_metadata is None and self.dcp_world > 1:
             # DCP: every decode row its own Top-K length, in panels of up to the
@@ -486,8 +525,13 @@ class SdsaAttention(nn.Module):
                     out = top[: count * rows]
                     _top_k(scores[: len(out)], lengths, out, topk_workspace, rows)
         if attn_metadata is None:
+            # Without the fused decode selector only prefill requests, at most
+            # max_num_seqs a step, take the arena's samples.
+            max_requests = len(self.decode_requests)
+            if self.dense_decode_only:
+                max_requests //= self.decode_rows
             reserve(
-                len(self.decode_requests),
+                max_requests,
                 len(self.valid_counts),
                 self.max_model_len,
                 topk_workspace,
@@ -519,12 +563,14 @@ class SdsaAttention(nn.Module):
             num_query_rows += len(prefill.query_rows)
         # Prefill tiles' padding rows hold no query; zeroed, their scores are 0.
         new_rows = key.new_empty if prefill is None else key.new_zeros
-        if key_scales is None:  # BF16, as it is
-            packed_query = new_rows(num_query_rows, key_cache.shape[2])
+        if key_scales is None:  # BF16 as it is, or FP8
+            packed_query = new_rows(
+                num_query_rows, key_cache.shape[2], dtype=key_cache.dtype
+            )
             write_index_qk(
                 key[:num_keys],
                 slots,
-                key_cache.flatten(0, 1),
+                key_cache,
                 query,
                 query_slots,
                 packed_query,
@@ -575,11 +621,11 @@ class SdsaAttention(nn.Module):
             out = self.topk_indices[rows]
             count = mine.stop - first
             if count > 0 and metadata.dense_lens is not None:
-                # Score and select whole requests' rows, a chunk at a time.
+                # Score and select whole requests' rows, in even chunks (a
+                # row's scores do not depend on its chunk).
                 buffer = manager.get_simultaneous(self.decode_scores)[0]
                 per_chunk = max(1, len(buffer) // rows_per_decode)
-                for begin in range(0, count, per_chunk):
-                    end = min(begin + per_chunk, count)
+                for begin, end in decode_chunks(count, per_chunk):
                     requests = slice(first + begin, first + end)
                     chunk = slice(
                         rows.start + begin * rows_per_decode,
@@ -690,7 +736,7 @@ class SdsaAttention(nn.Module):
                     valid_counts=self.valid_counts[first:],
                     topk_workspace=topk_workspace,
                     core_table=plan.block_table,  # both caches paged alike
-                    keep_positions=False,  # BF16 K/V under DCP
+                    keep_positions=self.core.kv_cache_dtype == "nvfp4",
                 )
                 union_row += cdiv(plan.unions.numel(), self.sdsa_config.top_k)
         if num_decode_rows == 0:

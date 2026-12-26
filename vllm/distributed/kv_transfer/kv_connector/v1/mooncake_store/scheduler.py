@@ -26,8 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     is_mamba_group,
     is_mamba_prefix_caching_group,
@@ -179,7 +178,7 @@ class MooncakeStoreScheduler:
             )
             self.enable_partial_hash_hits = self._store_coord.enable_partial_hash_hits
 
-        self._gpu_block_pool: BlockPool | None = None
+        self._kv_cache_manager: KVCacheManager | None = None
         self._num_workers = vllm_config.parallel_config.world_size
         self._next_store_job_id = 0
         # store_job_id -> (referenced block ids, ranks yet to report completion)
@@ -198,8 +197,8 @@ class MooncakeStoreScheduler:
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
 
-    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
-        self._gpu_block_pool = gpu_block_pool
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        self._kv_cache_manager = kv_cache_manager
 
     def _lookup_align(self) -> int:
         # Fine-grained hits may land on a hash boundary inside a block; without
@@ -233,7 +232,11 @@ class MooncakeStoreScheduler:
         Returns `(None, False)` when an async lookup is still in flight,
         signaling the scheduler to retry this request on a later step.
         """
-        if not self.enable_lookup or request.request_id in self._load_failed_req_ids:
+        if (
+            not self.enable_lookup
+            or request.skip_reading_external_kv
+            or request.request_id in self._load_failed_req_ids
+        ):
             return 0, False
 
         if request.num_tokens < self._lookup_align():
@@ -540,15 +543,15 @@ class MooncakeStoreScheduler:
         so a reference keeps them out of the free queue even once the request
         itself is freed, until every rank reports the job done.
         """
-        pool = self._gpu_block_pool
+        kv_cache_manager = self._kv_cache_manager
         coord = self._store_coord
         assert coord is not None
         block_sizes = [g.block_size for g in coord.kv_cache_groups]
         for req_meta in requests:
             if not req_meta.can_save:
                 continue
-            assert pool is not None, (
-                "GPU block pool must be bound before any store job is emitted"
+            assert kv_cache_manager is not None, (
+                "KVCacheManager must be bound before any store job is emitted"
             )
             if req_meta.store_job_id is not None:
                 assert req_meta.store_job_id in self._pinned_saves
@@ -593,7 +596,7 @@ class MooncakeStoreScheduler:
             if not block_ids:
                 continue
             self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
-            pool.touch([pool.blocks[block_id] for block_id in block_ids])
+            kv_cache_manager.touch_block_ids(block_ids)
 
     def register_finished_lookahead_save(
         self,
@@ -699,15 +702,15 @@ class MooncakeStoreScheduler:
             dict.fromkeys(put.block_id for put in req_meta.boundary_puts)
         )
 
-        pool = self._gpu_block_pool
-        assert pool is not None, (
-            "GPU block pool must be bound before a finish-time handoff"
+        kv_cache_manager = self._kv_cache_manager
+        assert kv_cache_manager is not None, (
+            "KVCacheManager must be bound before a finish-time handoff"
         )
         assert request.request_id not in self._finished_partial_tail_metas
         store_job_id = self._next_store_job_id
         self._next_store_job_id += 1
         self._pinned_saves[store_job_id] = (pinned_block_ids, self._num_workers)
-        pool.touch([pool.blocks[block_id] for block_id in pinned_block_ids])
+        kv_cache_manager.touch_block_ids(pinned_block_ids)
 
         req_meta.store_job_id = store_job_id
         self._finished_partial_tail_metas[request.request_id] = req_meta
@@ -790,8 +793,8 @@ class MooncakeStoreScheduler:
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
             return
-        pool = self._gpu_block_pool
-        assert pool is not None
+        kv_cache_manager = self._kv_cache_manager
+        assert kv_cache_manager is not None
         for store_job_id, count in meta.completed_saves.items():
             pinned = self._pinned_saves.get(store_job_id)
             if pinned is None:
@@ -807,7 +810,7 @@ class MooncakeStoreScheduler:
             )
             del self._pinned_saves[store_job_id]
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
-            pool.free_blocks(pool.blocks[bid] for bid in reversed(block_ids))
+            kv_cache_manager.free_block_ids(reversed(block_ids))
 
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping while any store job still holds block refs.

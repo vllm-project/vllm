@@ -25,15 +25,9 @@ def _gather_prefill_cache_inputs(
     assert all(tensor.shape[0] == local_num_tokens for tensor in tensors)
     assert 0 <= num_decode_tokens <= local_num_tokens
 
-    # Replicated draft decodes use unexpanded slot mappings, even with DP padding.
-    if slot_mapping.shape[0] <= local_num_tokens:
-        return (
-            tuple(tensor[:num_decode_tokens] for tensor in tensors),
-            slot_mapping[:num_decode_tokens],
-        )
-
     pcp_group = get_pcp_group()
     pcp_size = pcp_group.world_size
+    assert slot_mapping.shape[0] >= pcp_size * local_num_tokens
     gathered_slot_mapping = slot_mapping[: pcp_size * local_num_tokens]
     if shard_decode_requests:
         gathered_inputs = tuple(
@@ -70,10 +64,18 @@ def maybe_gather_mla_latent_cache_inputs(
     k_pe: torch.Tensor,
     slot_mapping: torch.Tensor | None,
     num_decode_tokens: int | None,
-    use_pcp: bool,
+    pcp_partitioned: bool,
     pcp_shard_decode_requests: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    if not use_pcp or num_decode_tokens is None:
+    """Return the MLA KV-cache inputs of one forward.
+
+    `pcp_partitioned` indicates whether this forward's tokens and slot mapping
+    are partitioned across PCP ranks.
+    """
+    if not pcp_partitioned or num_decode_tokens is None:
+        if slot_mapping is not None and kv_c_normed.shape[0] > slot_mapping.shape[0]:
+            num_slots = slot_mapping.shape[0]
+            return kv_c_normed[:num_slots], k_pe[:num_slots], slot_mapping
         return kv_c_normed, k_pe, slot_mapping
     assert slot_mapping is not None
     num_tokens = kv_c_normed.shape[0]
@@ -92,13 +94,19 @@ def maybe_gather_indexer_k(
     k: torch.Tensor,
     slot_mapping: torch.Tensor,
     num_decode_tokens: int,
-    use_pcp: bool,
+    pcp_partitioned: bool,
     pcp_shard_decode_requests: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if not use_pcp:
+    """Return the indexer K-cache inputs of one forward."""
+    if not pcp_partitioned:
+        if k.shape[0] > slot_mapping.shape[0]:
+            k = k[: slot_mapping.shape[0]]
         return k, slot_mapping
     (cache_k,), cache_slot_mapping = _gather_prefill_cache_inputs(
-        (k,), slot_mapping, num_decode_tokens, pcp_shard_decode_requests
+        (k,),
+        slot_mapping,
+        num_decode_tokens,
+        pcp_shard_decode_requests,
     )
     return cache_k, cache_slot_mapping
 

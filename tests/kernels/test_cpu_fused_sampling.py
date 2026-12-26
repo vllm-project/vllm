@@ -9,7 +9,8 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
 
 if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)
@@ -22,27 +23,58 @@ PLACEHOLDER = -1
 
 
 def reference_greedy_sample(logits: torch.Tensor) -> torch.Tensor:
-    return logits.argmax(dim=-1).view(-1)
+    return logits.masked_fill(logits.isnan(), float("-inf")).argmax(dim=-1)
 
 
 class TestGreedyArgmax:
-    @pytest.mark.parametrize("vocab_size", VOCAB_SIZES)
-    @pytest.mark.parametrize("batch_size", BATCH_SIZES)
-    def test_exact_match(self, vocab_size: int, batch_size: int):
-        logits = torch.randn(batch_size, vocab_size, dtype=torch.float32)
-        expected = reference_greedy_sample(logits)
-        result = torch.ops._C.greedy_argmax(logits)
-        torch.testing.assert_close(result, expected)
+    """`greedy_argmax` on CPU splits rows into vocabulary ranges across threads;
+    it must match a NaN-as-minus-inf argmax with first-index ties exactly."""
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.half])
+    @pytest.mark.parametrize("vocab_size", VOCAB_SIZES + [248320, 248321])
+    @pytest.mark.parametrize("batch_size", [0] + BATCH_SIZES)
+    def test_exact_match(self, dtype: torch.dtype, vocab_size: int, batch_size: int):
+        logits = torch.randn(batch_size, vocab_size).to(dtype)
+        torch.testing.assert_close(
+            greedy_argmax(logits), reference_greedy_sample(logits)
+        )
+
+    def test_ties_take_first_index_across_ranges(self):
+        logits = torch.zeros(2, 248321)
+        logits[0, [200000, 7, 248320]] = 5.0
+        logits[1, [248320, 130000]] = 5.0
+        assert greedy_argmax(logits).tolist() == [7, 130000]
+
+    def test_nan_and_masked_rows(self):
+        logits = torch.randn(4, 248320)
+        logits[0, 10] = float("nan")
+        logits[1, :] = float("nan")
+        logits[1, 99] = 0.0
+        logits[2, :] = float("-inf")
+        logits[3, :] = float("nan")
+        assert greedy_argmax(logits)[1:].tolist() == [99, 0, 0]
+        torch.testing.assert_close(
+            greedy_argmax(logits), reference_greedy_sample(logits)
+        )
+
+    def test_non_contiguous(self):
+        logits = torch.randn(4, 2 * 32000)
+        torch.testing.assert_close(
+            greedy_argmax(logits[:, ::2]), reference_greedy_sample(logits[:, ::2])
+        )
+        torch.testing.assert_close(
+            greedy_argmax(logits[:, :32000]), reference_greedy_sample(logits[:, :32000])
+        )
 
     def test_single_dominant(self):
         logits = torch.full((1, 50000), -1e9, dtype=torch.float32)
         logits[0, 42] = 100.0
-        assert torch.ops._C.greedy_argmax(logits).item() == 42
+        assert greedy_argmax(logits).item() == 42
 
     def test_negative_logits(self):
         logits = torch.randn(8, 32000, dtype=torch.float32) - 10.0
         expected = reference_greedy_sample(logits)
-        result = torch.ops._C.greedy_argmax(logits)
+        result = greedy_argmax(logits)
         torch.testing.assert_close(result, expected)
 
 

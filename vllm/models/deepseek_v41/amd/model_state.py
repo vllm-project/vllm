@@ -78,6 +78,28 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
             return self._zero_replay_start[:num_reqs]
         return super()._upload_replay_start(values, num_reqs)
 
+    # -- mono step glue of the draft and the FULL graphs --------------------
+    def full_graph_returns_outputs(self) -> bool:
+        return step_glue_on() or super().full_graph_returns_outputs()
+
+    def update_draft_decode_metadata(
+        self, attn_groups: Any, attn_metadata: dict[str, Any]
+    ) -> bool:
+        if not step_glue_on():
+            return super().update_draft_decode_metadata(attn_groups, attn_metadata)
+        from vllm.models.deepseek_v41.amd.mono import draft_swa_meta
+
+        return draft_swa_meta.update_groups(attn_groups, attn_metadata)
+
+    def prepare_draft_inputs(
+        self, shared: dict[str, Any], groups: list[dict[str, Any]]
+    ) -> bool:
+        if not step_glue_on():
+            return super().prepare_draft_inputs(shared, groups)
+        from vllm.models.deepseek_v41.amd.mono import draft_prepare
+
+        return draft_prepare.prepare_groups(shared, groups)
+
     # -- fused LM head / sampling / verify (mono/lm_head) ------------------
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         if not self._mono_head_supported():
@@ -158,6 +180,26 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         if lp is None or lp.scale != 1.0 or lp.soft_cap is not None:
             return "logits are scaled or soft-capped"
         return None
+
+    def select_sample_hidden_states(
+        self, hidden_states: torch.Tensor, input_batch: Any
+    ) -> torch.Tensor:
+        if (
+            self._mono_head is not None
+            and input_batch.logits_indices.shape[0] == input_batch.num_tokens
+        ):
+            # Every token is a logits row, so logits_indices is arange(n): a
+            # view instead of a gather launch.
+            return hidden_states[: input_batch.num_tokens]
+        return super().select_sample_hidden_states(hidden_states, input_batch)
+
+    def take_draft_counts(self, input_batch: Any) -> Any:
+        head = self._mono_head
+        return head.take_draft_counts(input_batch) if head is not None else None
+
+    def post_update_done(self, sampled_tokens: torch.Tensor) -> bool:
+        head = self._mono_head
+        return head is not None and head.post_update_done(sampled_tokens)
 
     def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         head, batch, self._step_batch = self._mono_head, self._step_batch, None

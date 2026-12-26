@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
+import functools
 from abc import abstractmethod
 from typing import Any
 
@@ -15,6 +17,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
+from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -33,6 +36,14 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         self.prefill_cudagraph_manager: SpeculatorCudaGraphManager | None = None
         self.decode_cudagraph_manager: SpeculatorCudaGraphManager | None = None
 
+        # Draft early exit: the captured decode graph runs draft steps 1..k-1 in a
+        # CUDA graph WHILE node, which stops once one more draft position is
+        # expected to add fewer accepted tokens than it costs.
+        if self.speculative_config.draft_early_exit:
+            self.early_exit = DraftEarlyExit(
+                self.max_num_reqs, self.num_speculative_steps, device
+            )
+
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # Subclasses create prefill_cudagraph_manager before calling this.
         # PIECEWISE cudagraphs are not supported for draft decodes.
@@ -50,6 +61,15 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 self.vllm_config.get_draft_decode_cudagraph_request_sizes()
             ),
         )
+        if self.early_exit is not None:
+            DraftEarlyExit.validate(
+                fused_full_decode_graphs=(
+                    self.supports_decode_metadata_update
+                    and self.decode_cudagraph_manager.needs_capture()
+                ),
+                has_acceptance_estimator=self.acceptance_estimator is not None,
+                advances_draft_positions=self.advance_draft_positions,
+            )
 
     @abstractmethod
     def _prefill(
@@ -152,17 +172,25 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             if self.supports_decode_metadata_update
             else self._decode
         )
-        self.decode_cudagraph_manager.capture(
-            decode_fn,
-            self.model_state,
-            self.input_buffers,
-            self.block_tables,
-            self.attn_groups,
-            self.kv_cache_config,
-            progress_bar_desc="Capturing decode CUDA graphs",
-            specialize_spec_tokens=self.supports_decode_metadata_update
-            and self.speculative_config.uses_dynamic_speculative_decoding(),
+        collectives = (
+            self.early_exit.capture_collectives(
+                self.model, self.vllm_config, self.vocab_size
+            )
+            if self.early_exit is not None
+            else contextlib.nullcontext()
         )
+        with collectives:
+            self.decode_cudagraph_manager.capture(
+                decode_fn,
+                self.model_state,
+                self.input_buffers,
+                self.block_tables,
+                self.attn_groups,
+                self.kv_cache_config,
+                progress_bar_desc="Capturing decode CUDA graphs",
+                specialize_spec_tokens=self.supports_decode_metadata_update
+                and self.speculative_config.uses_dynamic_speculative_decoding(),
+            )
         self.on_multi_step_decode_end(self.max_num_reqs)
 
     def _run_multi_step_decode(
@@ -209,6 +237,8 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             else None
         )
 
+        if self.early_exit is not None:
+            self.early_exit.begin_propose(num_speculative_steps)
         self.on_multi_step_decode_begin(num_reqs)
         multi_step_decode_fn = (
             self._run_fused_multi_step_decode
@@ -329,24 +359,32 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode,
         num_speculative_steps: int,
     ) -> None:
-        idx_mapping = self.idx_mapping[:num_reqs]
-        positions = self.input_buffers.positions[:num_reqs]
-        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+        if self.early_exit is not None and torch.cuda.is_current_stream_capturing():
+            # Draft early exit requires draft steps that advance their positions,
+            # so every iteration updates the metadata.
+            self.early_exit.capture_loop(
+                functools.partial(
+                    self._fused_decode_step,
+                    num_reqs,
+                    num_tokens_padded,
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp,
+                    cudagraph_runtime_mode,
+                    num_speculative_steps,
+                    update_metadata=True,
+                ),
+                current_draft_step=self.current_draft_step,
+                confidences=self.draft_token_confidence_probs,
+                draft_tokens=self.draft_tokens,
+                idx_mapping=self.idx_mapping,
+                num_reqs=num_reqs,
+                num_speculative_steps=num_speculative_steps,
+            )
+            return
 
         for step in range(1, num_speculative_steps):
-            if attn_metadata is not None and (
-                self.advance_draft_positions or step == 1
-            ):
-                self.block_tables.compute_slot_mappings(
-                    idx_mapping,
-                    query_start_loc,
-                    positions,
-                    num_tokens_padded,
-                )
-                self._update_draft_decode_metadata(attn_metadata, num_reqs)
-
-            self.current_draft_step.fill_(step)
-            self._decode(
+            self._fused_decode_step(
                 num_reqs,
                 num_tokens_padded,
                 attn_metadata,
@@ -354,4 +392,46 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 num_tokens_across_dp,
                 cudagraph_runtime_mode,
                 num_speculative_steps,
+                update_metadata=self.advance_draft_positions or step == 1,
+                step=step,
             )
+
+    def _fused_decode_step(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode,
+        num_speculative_steps: int,
+        update_metadata: bool,
+        step: int | None = None,
+    ) -> None:
+        """One draft step of the fused decode for the whole batch.
+
+        With `update_metadata`, the slot mappings and draft decode metadata are
+        first recomputed for the current positions. `step`, if given, is written
+        to current_draft_step before the forward; the WHILE node advances it on
+        the GPU instead.
+        """
+        if attn_metadata is not None and update_metadata:
+            self.block_tables.compute_slot_mappings(
+                self.idx_mapping[:num_reqs],
+                self.input_buffers.query_start_loc[: num_reqs + 1],
+                self.input_buffers.positions[:num_reqs],
+                num_tokens_padded,
+            )
+            self._update_draft_decode_metadata(attn_metadata, num_reqs)
+
+        if step is not None:
+            self.current_draft_step.fill_(step)
+        self._decode(
+            num_reqs,
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+            num_speculative_steps,
+        )

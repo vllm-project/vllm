@@ -29,12 +29,17 @@ use axum::response::{IntoResponse, Response};
 use futures::{Stream, StreamExt as _, pin_mut};
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, error, info, trace};
-use vllm_chat::{ChatEvent, ChatEventStream, ChatEventStreamTrait, ChatTokenUsage, FinishReason};
+use vllm_chat::{
+    AssistantBlockKind, ChatEvent, ChatEventStream, ChatEventStreamTrait, ChatTokenUsage,
+    FinishReason,
+};
 use vllm_llm::RequestTimestamps;
 
 pub(crate) use self::convert::prepare_responses_request;
 use self::convert::{build_response, build_usage};
-use self::streaming::{OutputItemStreamer, ResponseStreamEvent, SequencedEvent};
+use self::streaming::{
+    OutputItemStreamer, OutputTextLogprobs, ResponseStreamEvent, SequencedEvent,
+};
 use self::types::{
     IncompleteDetails, ResponseError, ResponseItemStatus, ResponseOutputItem, ResponsesRequest,
     ResponsesResponse,
@@ -43,7 +48,9 @@ use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, engine_error, server_error};
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::validate_max_output_tokens;
-use crate::routes::output_log::{LoggedOutput, StreamDeltaLog, assistant_output_text};
+use crate::routes::output_log::{
+    LoggedOutput, StreamDeltaLog, UpdateOutput, assistant_output_text,
+};
 use crate::state::AppState;
 use crate::utils::{
     EventExt as _, InstrumentStreamExt as _, Json, resolve_request_context, sse_response,
@@ -91,7 +98,14 @@ pub async fn create_responses(
         created_at,
     );
 
-    let items = OutputItemStreamer::new(prepared.include_reasoning, prepared.tool_names);
+    let items = OutputItemStreamer::new(
+        prepared.include_reasoning,
+        prepared.output_text_top_logprobs.map(|top_logprobs| OutputTextLogprobs {
+            top_logprobs,
+            return_tokens_as_token_ids: api_server_options.default_return_tokens_as_token_ids,
+        }),
+        prepared.tool_names,
+    );
     if stream_requested {
         let event_stream = responses_event_stream(chat_stream, response, items, api_server_options);
         let sse_stream = responses_sse_stream(event_stream).instrument_stream(request_span);
@@ -340,18 +354,6 @@ async fn responses_event_stream(
         match next {
             Ok(event) => {
                 match &event {
-                    ChatEvent::BlockDelta { kind, delta, .. } => {
-                        if let Some(delta_log) = delta_log.as_mut()
-                            && items.shows_block_delta(*kind)
-                        {
-                            delta_log.current.push_block_delta(*kind, delta);
-                        }
-                    }
-                    ChatEvent::ToolCallArgumentsDelta { delta, .. } => {
-                        if let Some(delta_log) = delta_log.as_mut() {
-                            delta_log.current.tool_arguments.push_str(delta);
-                        }
-                    }
                     ChatEvent::LogprobsDelta { token_ids, .. } => {
                         if let Some(delta_log) = delta_log.as_mut() {
                             delta_log.end_update(token_ids);
@@ -377,6 +379,12 @@ async fn responses_event_stream(
                     _ => {}
                 }
                 for event in items.on_event(&event) {
+                    // Record each delta as its frame is yielded to the
+                    // response body: one chat event can become several frames,
+                    // and a stream dropped between them never yields the rest.
+                    if let Some(delta_log) = delta_log.as_mut() {
+                        record_sent_output(&mut delta_log.current, &event);
+                    }
                     y.yield_ok(event).await;
                 }
                 if let Some(output) = TerminalOutput::from_event(event, true) {
@@ -433,6 +441,22 @@ async fn responses_event_stream(
     };
     y.yield_ok(terminal_event(Arc::new(final_response))).await;
     Ok(())
+}
+
+/// Record the output text one Responses frame sends to the client.
+fn record_sent_output(output: &mut UpdateOutput, event: &ResponseStreamEvent) {
+    match event {
+        ResponseStreamEvent::OutputTextDelta { delta, .. } => {
+            output.push_block_delta(AssistantBlockKind::Text { phase: None }, delta);
+        }
+        ResponseStreamEvent::ReasoningTextDelta { delta, .. } => {
+            output.push_block_delta(AssistantBlockKind::Reasoning, delta);
+        }
+        ResponseStreamEvent::FunctionCallArgumentsDelta { delta, .. } => {
+            output.tool_arguments.push_str(delta);
+        }
+        _ => {}
+    }
 }
 
 /// Build the Responses lifecycle event that carries one terminal response.

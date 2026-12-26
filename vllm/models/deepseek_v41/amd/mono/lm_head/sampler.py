@@ -48,9 +48,9 @@ class MonoRejectionSampler(RejectionSampler):
         self.__dict__ = base.__dict__
         self.mono_head: MonoLmHead | None = None
 
-    def __call__(self, logits, input_batch, draft_logits=None):
+    def __call__(self, logits, input_batch, draft_logits=None, num_drafts=None):
         head = self.mono_head
         served = head.take(input_batch) if head is not None else None
         if served is None:
-            return super().__call__(logits, input_batch, draft_logits)
+            return super().__call__(logits, input_batch, draft_logits, num_drafts)
         return _output(served)

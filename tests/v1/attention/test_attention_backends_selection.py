@@ -38,6 +38,9 @@ def test_replayssm_does_not_reserve_speculative_state_blocks(
         use_flashinfer_replayssm=False,
     )
     layer.get_kv_cache_spec = partial(MambaBase.get_kv_cache_spec, layer)
+    layer.get_prefill_chunk_alignment = partial(
+        MambaBase.get_prefill_chunk_alignment, layer
+    )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
             mamba_block_size=1,

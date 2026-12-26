@@ -184,6 +184,34 @@ def test_deepgemm_moe_permute_initializes_padding_scales(workspace_init):
     )
 
 
+@pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
+def test_deepgemm_moe_permute_fused_quant():
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_device_capability_family(100):
+        pytest.skip("Requires SM10.x")
+
+    x = torch.randn(3, 8, 128, device="cuda")
+    x *= torch.arange(8, device="cuda").float().exp2()[:, None]
+    x = x.flatten(1).bfloat16()
+    ref, scales = per_token_group_quant_fp8(x, 128, use_ue8m0=True)
+    ids = torch.tensor([[0, 2], [1, -1], [3, 1]], device="cuda", dtype=torch.int32)
+    expert_map = torch.tensor([2, -1, 0, 1], device="cuda", dtype=torch.int32)
+    q, packed, ends, inv, align = deepgemm_moe_permute(
+        x, None, ids, 3, expert_map, None, use_psum_layout=True, pack_fp32_ue8m0=True
+    )
+
+    # One hit per local expert, in source-token order 0, 2, 0.
+    rows = [0, align, 2 * align]
+    assert ends.tolist() == [1, align + 1, 2 * align + 1]
+    assert inv[[0, 2, 0], [1, 0, 0]].tolist() == rows
+    assert torch.equal(q.view(torch.uint8)[rows], ref.view(torch.uint8)[[0, 2, 0]])
+    assert packed.dtype == torch.int32 and packed.stride() == (1, len(q))
+    expected = torch.zeros((len(q), 8), device="cuda", dtype=torch.uint8)
+    expected[rows] = (scales.view(torch.int32) >> 23).byte()[[0, 2, 0]]
+    assert torch.equal(packed.contiguous().view(torch.uint8), expected)
+
+
 def make_block_quant_fp8_weights(
     e: int,
     n: int,
@@ -377,7 +405,7 @@ def test_deepgemm_prefix_sum_leaves_unused_capacity_untouched(n, k):
             assert torch.all(output[[0, 128]] != 91)
 
 
-def run_single_case(m, n, k, topk, num_experts, block_size):
+def run_single_case(m, n, k, topk, num_experts, block_size, *, provide_a1_scale=True):
     """Run one (M,N,K) configuration on a single GPU and assert DeepGEMM ==
     Triton baseline within tolerance.
     """
@@ -386,7 +414,9 @@ def run_single_case(m, n, k, topk, num_experts, block_size):
         .clamp_min_(-1)
         .clamp_max_(1)
     )
-    _, a1_scale = per_token_group_quant_fp8(tokens_bf16, block_size[1])
+    a1_scale = None
+    if provide_a1_scale:
+        _, a1_scale = per_token_group_quant_fp8(tokens_bf16, block_size[1])
 
     # expert weight tensors
     w1, w2, w1_s, w2_s = make_block_quant_fp8_weights(num_experts, n, k, block_size)
@@ -440,6 +470,37 @@ def run_single_case(m, n, k, topk, num_experts, block_size):
     )
     diff = calc_diff(out_deepgemm, out_triton)
     assert diff < 0.001, f"Diff exceeded 1%: {diff}"
+
+
+def test_deepgemm_deferred_input_quant(workspace_init):
+    from unittest.mock import patch
+
+    import vllm.model_executor.layers.fused_moe.deep_gemm_utils as dg
+    from vllm.platforms import current_platform
+    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
+
+    if not (
+        current_platform.is_device_capability_family(100) and is_deep_gemm_e8m0_used()
+    ):
+        pytest.skip("Requires SM10.x with DeepGEMM E8M0")
+
+    torch.manual_seed(0)
+    with patch.object(dg, "ep_scatter", wraps=dg.ep_scatter) as scatter:
+        run_single_case(128, 1024, 512, 2, 8, BLOCK_SIZE, provide_a1_scale=False)
+
+    scatter.assert_called_once()
+    kwargs = scatter.call_args.kwargs
+    assert kwargs["recv_x"].dtype == torch.bfloat16
+    assert kwargs["recv_x_scale"] is None
+    assert kwargs["pack_fp32_ue8m0"]
+
+
+@pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
+def test_deepgemm_triton_fallback_workspace(disable_deepgemm_ue8m0, workspace_init):
+    # The gated w1 width is 1024, but w2's width of 512 selects Triton.
+    # DeepGEMM's FP8 scratch is too small for the BF16 activation.
+    torch.manual_seed(0)
+    run_single_case(1025, 512, 512, 2, 16, BLOCK_SIZE)
 
 
 # Note: N <= 512 will disable the deepgemm path due to performance issues.

@@ -20,6 +20,10 @@ from transformers.models.cosmos3_edge.image_processing_cosmos3_edge import (
 
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    IdentityInputNorm,
+    build_mm_input_norm,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -245,12 +249,15 @@ class Cosmos3EdgeVisionModel(nn.Module):
         self,
         config: Cosmos3EdgeConfig,
         quant_config=None,
+        input_norm: nn.Module | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
         vision_config = config.vision_config
         self.spatial_merge_size = vision_config.spatial_merge_size
+        self.num_channels = vision_config.num_channels
         self.out_hidden_size = config.text_config.hidden_size
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
 
         self.encoder = Cosmos3EdgeVisionEncoder(
             vision_config,
@@ -275,11 +282,15 @@ class Cosmos3EdgeVisionModel(nn.Module):
         pixel_values: torch.Tensor,
         grid_thw: torch.Tensor | list[list[int]],
     ) -> torch.Tensor:
+        # Patches are channel-last, so normalize per pixel.
+        pixel_values = self.input_norm(
+            pixel_values.reshape(-1, self.num_channels), self.dtype
+        ).view(pixel_values.shape)
         grid_thw = torch.as_tensor(grid_thw, dtype=torch.int64, device="cpu")
         pixel_values = _merge_windows_to_raster(
             pixel_values, grid_thw, self.spatial_merge_size
         )
-        image_embeds = self.encoder.encode(pixel_values.type(self.dtype), grid_thw)
+        image_embeds = self.encoder.encode(pixel_values, grid_thw)
         image_embeds = patch_merging_by_param(
             image_embeds,
             grid_thw,
@@ -636,6 +647,7 @@ class Cosmos3EdgeForConditionalGeneration(
     allow_patterns_overrides = ["[tv]*er/*.safetensors"]
 
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -661,6 +673,7 @@ class Cosmos3EdgeForConditionalGeneration(
             self.visual = Cosmos3EdgeVisionModel(
                 config,
                 quant_config=quant_config,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
             )
 
@@ -750,7 +763,7 @@ class Cosmos3EdgeForConditionalGeneration(
             sizes = (grid_thw.prod(-1) // merge_size // merge_size).tolist()
             return image_embeds.split(sizes)
 
-        pixel_values = image_input["pixel_values"].type(self.visual.dtype)
+        pixel_values = image_input["pixel_values"]
         if self.use_data_parallel:
             return run_dp_sharded_mrope_vision_model(
                 self.visual, pixel_values, grid_thw.tolist(), rope_type="rope_3d"
@@ -769,7 +782,7 @@ class Cosmos3EdgeForConditionalGeneration(
             sizes = (grid_thw.prod(-1) // merge_size // merge_size).tolist()
             return video_embeds.split(sizes)
 
-        pixel_values_videos = video_input["pixel_values_videos"].type(self.visual.dtype)
+        pixel_values_videos = video_input["pixel_values_videos"]
         if self.use_data_parallel:
             return run_dp_sharded_mrope_vision_model(
                 self.visual, pixel_values_videos, grid_thw.tolist(), rope_type="rope_3d"

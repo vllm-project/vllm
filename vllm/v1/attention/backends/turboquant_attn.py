@@ -123,7 +123,6 @@ def _build_hadamard_cached(d: int, device_str: str) -> torch.Tensor:
 class TurboQuantAttentionBackend(AttentionBackend):
     """Attention backend using TurboQuant KV-cache compression."""
 
-    accept_output_buffer: bool = True
     forward_includes_kv_cache_update: bool = False
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [
@@ -1149,6 +1148,8 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                 and self.head_size == 128
                 and flydsl_gqa_ok
                 and kv_cache.shape[1] in (16, 32)
+                # FlyDSL assumes dense pages; padded ones take SoA Triton.
+                and kv_cache.is_contiguous()
                 and self.sinks is None
                 and not (self.sliding_window and self.sliding_window > 0)
             )

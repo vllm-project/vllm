@@ -2,44 +2,63 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Connector-agnostic checksums of KV cache blocks.
 
-A checksum covers one block position of one KV cache group, over the
-unsharded model (all layers of the group, all KV heads):
+One checksum covers one logical block in one KV cache group. For attention,
+a *slice* holds one KV head's keys and values for the block's valid tokens
+in one layer. The checksum combines all slices in the group. For example,
+8 layers with 4 KV heads each contribute 32 slices per block. Shared caches
+count once and drafter layers are excluded.
 
-1. A slice is the KV of one layer and one KV head in the block: the K and V
-   of the block's tokens for that head. Laid out token by token and split
-   into little-endian 8-byte pieces, its checksum is::
+For one layer and head, split each token's KV into 8-byte *pieces*.
+`pieces_per_token` is the size of that KV in bytes divided by 8. For
+example, if K and V each have 8 BF16 elements (2 bytes each), they occupy
+`(8 + 8) * 2 = 32` bytes, or 4 pieces.
 
-       s = sum_j x_j * (2 * j + 1)  mod 2**64
+- `token_id` counts tokens from zero at the start of the request, regardless
+  of block boundaries. It is independent of the token's vocabulary ID.
+- `piece_id` counts pieces from zero within each token's KV. Piece 0 covers
+  bytes 0–7, piece 1 covers bytes 8–15, and so on.
 
-   where piece `x_j` is piece `p` of the token at position `t` in the
-   request, `j = t * P + p` with `P` pieces per token.
+Start `checksum` at zero for each block. Read each piece in every slice as
+an unsigned little-endian integer `value` and add its weighted contribution.
 
-2. The block's checksum adds up the slices of every layer and head, each
-   times its own odd factor::
+```python
+position = token_id * pieces_per_token + piece_id
+slice_id = layer * MAX_KV_HEADS_PER_LAYER + head
+checksum += value * (2 * position + 1) * (2 * slice_id + 1)
+checksum %= 2**64
+```
 
-       c = sum_{layer, head} m * s  mod 2**64,  m = 2 * (layer * H + head) + 1
+In the example, bytes 16–23 of the 17th token have `token_id = 16` and
+`piece_id = 2`, so their position is `16 * 4 + 2 = 66`.
 
-   where `H = MAX_KV_HEADS_PER_LAYER`, a fixed bound on any layer's KV
-   heads, so that `m` does not depend on the model or how it is split.
-   Layers are numbered by the layer number in their names and heads
-   globally across TP; several caches of one layer (e.g. an attention's KV
-   and its indexer's) number their heads consecutively, in layer name order.
+`layer` is the number in the layer name. `head` is global across TP ranks.
+`MAX_KV_HEADS_PER_LAYER` reserves a separate range of slice IDs for each
+layer so every `(layer, head)` pair has a unique ID.
+If a layer has several caches (e.g. attention and indexer), number their
+heads consecutively in layer name order.
 
-Odd factors make any change to a single piece change `c`, and distinct
-factors make misplaced data (swapped tokens, blocks, heads or layers) change
-it too. Numbering pieces from the request's start makes the checksums of
-consecutive blocks add up to that of the tokens they hold, so a producer and
-a consumer with different block sizes compare sums over the same tokens.
+Both weights are odd, so changing any single piece changes the checksum.
+The weights help detect swaps, but changes to multiple pieces can cancel.
 
-A slice always lies whole on one TP rank, and each worker weighs its slices
-by their global layer and head, whatever its shard or memory layout. The
-parts from all TP ranks and PP stages therefore sum to `c`, and a producer
-and a consumer can compare one value per (group, block position) regardless
-of their TP sizes, PP sizes or KV cache layouts.
+Since positions carry across block boundaries, the checksums of two adjacent
+16-token blocks sum to the checksum of one 32-token block covering the same
+tokens. Global slice IDs and token positions let the scheduler sum partial
+checksums across TP and PCP ranks and PP stages even when the producer
+and consumer use different sharding or KV cache layouts.
 
-Replicated KV (MLA, or GQA with more TP ranks than KV heads) is tracked per
-replica: a partial checksum is keyed by `(replicas, replica_index)` of the
-layers it covers, so each consumer replica can be checked on its own.
+For a DCP-sharded group, each block spans `block_size * dcp_size` tokens.
+Each rank uses the global `token_id` for its interleaved tokens, so the shard
+checksums sum to the checksum of the whole block.
+
+Replicated KV (MLA, GQA with more TP ranks than KV heads, or replicated PCP)
+is tracked per replica. A partial checksum is keyed by `(replicas, replica_index)`
+of the layers it covers, so each consumer replica can be checked on its own.
+
+Mamba state is not per token: a group's block is the request's state slot, at
+position 0. Each global head of each of a layer's `MambaSpec.components` is one
+slice, with unsigned 2- or 4-byte elements as pieces. A state that the layer
+does not declare how to split counts as one head per TP shard, so only equal TP
+sizes can compare it.
 """
 
 from dataclasses import dataclass, field
@@ -54,8 +73,13 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 MAX_KV_HEADS_PER_LAYER = 1 << 16
-"""`H` in the slice factor; groups with more KV heads per layer are not
-checksummed."""
+"""The stride between layers' slice IDs (`H` in the slice factor).
+Groups with more KV heads per layer are skipped."""
+
+WorkerRank = tuple[int, int, int]
+"""`(pp_rank, pcp_rank, tp_rank)` identifies a worker. DCP groups existing
+workers, and the kernel uses `DCPLayout.rank` to map local token indices to
+global positions."""
 
 ReplicaKey = tuple[int, int]
 """`(replicas, replica_index)` of the layers a partial checksum covers."""
@@ -99,8 +123,7 @@ class KVChecksumGroup:
 class KVChecksumRecord:
     """One worker's checksums for one step."""
 
-    pp_rank: int
-    tp_rank: int
+    rank: WorkerRank
     # Partial checksums per request and group. Every request the worker
     # processed this step has an entry, empty if none of its groups is here.
     checksums: dict[str, dict[int, KVChecksumGroup]]

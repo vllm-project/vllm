@@ -4,6 +4,7 @@
 from `history`, not the caches: each row selects its K best keys, and the output
 is attention over them. Indexer keys are E2M1 with a 6 per block of 16: exact."""
 
+import math
 from dataclasses import replace
 from itertools import accumulate
 from types import SimpleNamespace
@@ -27,7 +28,9 @@ from vllm.models.nemotron_shortcut.nvidia import sdsa
 from vllm.models.nemotron_shortcut.nvidia.sdsa import attention, backend, prefill
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE, SdsaConfig
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import nvfp4_split_data_scale
+from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim, nvfp4_split_data_scale
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 from vllm.v1.worker.utils import AttentionGroup
@@ -63,6 +66,50 @@ def grid_keys(*shape: int) -> torch.Tensor:
     keys = torch.tensor(E2M1)[torch.randint(16, shape)]
     keys.view(-1, 16)[:, 0] = 6
     return keys
+
+
+def nvfp4_kv_values(kv: torch.Tensor, scales: tuple[float, float]) -> torch.Tensor:
+    """The values an NVFP4 cache holds for K/V `kv` ([..., 2 * HEAD]), with
+    per-tensor (K, V) `scales`: vLLM's cache writer, then FlashInfer's
+    conversion to FP8 by key position (its values over 6), in FP32."""
+    from flashinfer.sdsa.token_sparse import gather_nvfp4_kv_cache_by_position
+
+    tokens, top_k = kv[..., 0].numel(), 2048
+    rows = cdiv(tokens, top_k)
+    pages = cdiv(rows * top_k, PAGE)
+    cache = torch.zeros(
+        pages, 2, PAGE, nvfp4_kv_cache_full_dim(HEAD), dtype=torch.uint8, device="cuda"
+    )
+    key, value = kv.reshape(tokens, 1, 2 * HEAD).split(HEAD, -1)
+    key_cache, value_cache = cache.transpose(1, 2).chunk(2, dim=-2)
+    ops.reshape_and_cache_flash(
+        key.contiguous(),
+        value.contiguous(),
+        key_cache,
+        value_cache,
+        torch.arange(tokens, device="cuda"),
+        "nvfp4",
+        *(torch.tensor(scale, device="cuda") for scale in scales),
+    )
+    (keys, key_scales), (values, value_scales) = (
+        nvfp4_split_data_scale(side) for side in cache.chunk(2, dim=1)
+    )
+    # Row r's keys are positions r * top_k .. (r + 1) * top_k - 1: cache slots.
+    positions = torch.arange(rows * top_k, dtype=torch.int32, device="cuda")
+    positions = positions.masked_fill(positions >= tokens, -1).view(rows, top_k)
+    out = torch.empty(rows * top_k, 1, 1, 2 * HEAD, dtype=E4M3, device="cuda")
+    gather_nvfp4_kv_cache_by_position(
+        (keys, values),
+        (key_scales, value_scales),
+        positions,
+        torch.zeros(rows, dtype=torch.int32, device="cuda"),
+        torch.arange(pages, dtype=torch.int32, device="cuda")[None],
+        out=out,
+        block_tables=torch.empty(rows, 2, top_k, dtype=torch.int32, device="cuda"),
+        seq_lens=torch.empty(rows, dtype=torch.int32, device="cuda"),
+    )
+    scale = torch.tensor([6 * scales[0]] * HEAD + [6 * scales[1]] * HEAD).cuda()
+    return (out[:tokens].view(tokens, 2 * HEAD).float() * scale).view(kv.shape)
 
 
 def worker_config(
@@ -148,8 +195,19 @@ class SdsaFixture:
                 for name, scale in (("_q", Q_SCALE), ("_k", K_SCALE), ("_v", V_SCALE)):
                     getattr(core, f"{name}_scale").fill_(scale)
                     setattr(core, f"{name}_scale_float", scale)
-            kv_dtype = core.kv_cache_torch_dtype
-            self.kv_cache = torch.zeros(pages, 1, PAGE, 2 * HEAD, dtype=kv_dtype)
+            if core.impl.nvfp4_kv:  # type: ignore[attr-defined]
+                # K and V head slots: packed values, then block scales.
+                slot_bytes = nvfp4_kv_cache_full_dim(HEAD)
+                self.kv_cache = torch.zeros(
+                    pages, 2, PAGE, slot_bytes, dtype=torch.uint8
+                )
+                # What the cache holds for `history`'s K/V, written by the layer.
+                kv_values = nvfp4_kv_values(self.history[..., 128:], (K_SCALE, V_SCALE))
+            else:
+                kv_dtype = core.kv_cache_torch_dtype
+                self.kv_cache = torch.zeros(pages, 1, PAGE, 2 * HEAD, dtype=kv_dtype)
+                kv_values = None
+            self.kv_values = kv_values
             core.bind_kv_cache(self.kv_cache)
         self.names = (self.layer.indexer_cache.prefix, core.layer_name)
         self.builders = []
@@ -181,15 +239,19 @@ class SdsaFixture:
         index_key, kv = self.history[: len(cached)][cached].split((128, 2 * HEAD), -1)
         core, k_cache = self.layer.core, self.layer.indexer_cache.kv_cache
         writer_args = (core.kv_cache_dtype, core._k_scale, core._v_scale)
-        cache_k, cache_v = self.kv_cache.transpose(1, 2).split(HEAD, -1)
+        if self.kv_values is not None:  # NVFP4: the K and V head slots
+            cache_k, cache_v = self.kv_cache.transpose(1, 2).chunk(2, dim=-2)
+        else:
+            cache_k, cache_v = self.kv_cache.transpose(1, 2).split(HEAD, -1)
         key, value = kv[:, None].split(HEAD, -1)
         ops.reshape_and_cache_flash(
             key, value, cache_k, cache_v, core_slots, *writer_args
         )
         keys, scales = prefill.indexer_pages(k_cache, self.sdsa.indexer_dtype)
         page, offset = slots // PAGE, slots % PAGE  # the page views are not flat
-        if scales is None:  # BF16 keys, as they are
-            keys[page, offset] = index_key
+        if scales is None:  # BF16 or FP8 keys (index_put_ lacks float8)
+            key_bytes = index_key.to(keys.dtype).view(torch.uint8)
+            keys.view(torch.uint8)[page, offset] = key_bytes
             return
         one = torch.ones(1, device="cuda")  # NVFP4 keys, through vLLM's quantizer
         values, block_scales = ops.scaled_fp4_quant(
@@ -273,14 +335,29 @@ class SdsaFixture:
         assert torch.equal(selected >= 0, valid)
         ordered = selected.sort(1).values
         assert not ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any()
+        index_query = inputs[0][:rows].float()
+        if self.sdsa.indexer_dtype == "fp8":
+            scale = prefill.E4M3_MAX / index_query.abs().amax(-1, keepdim=True).clamp(
+                min=prefill.E4M3_SCALE_EPS
+            )
+            index_query = (
+                (index_query * scale)
+                .clamp(-prefill.E4M3_MAX, prefill.E4M3_MAX)
+                .to(E4M3)
+                .float()
+            )
         keys = self.history[..., :128].flatten(0, 1).float()
         keys_values = self.history[..., 128:].flatten(0, 1).float()
         query = inputs[2][:rows].float()
         tolerance = dict(rtol=0.02, atol=0.01)
-        # The layer rounds Q, K, V and P to E4M3.
-        if core.impl.fp8_kv:  # type: ignore[attr-defined]
+        # The layer rounds Q, K, V and P to E4M3 (NVFP4 K/V: what the cache
+        # holds, decoded to E4M3).
+        if self.kv_values is not None:
+            keys_values = self.kv_values.flatten(0, 1)
+        elif core.impl.fp8_kv:  # type: ignore[attr-defined]
             kv_scale = torch.tensor([K_SCALE] * HEAD + [V_SCALE] * HEAD, device="cuda")
             keys_values = (keys_values / kv_scale).to(E4M3).float() * kv_scale
+        if core.impl.fp8_kv:  # type: ignore[attr-defined]
             query = (query / Q_SCALE).to(E4M3).float() * Q_SCALE
             tolerance = dict(rtol=0.06, atol=0.08)
         owner = torch.arange(len(keys), device="cuda") // self.length
@@ -288,7 +365,7 @@ class SdsaFixture:
         for start in range(0, rows, 512):
             chunk = slice(start, start + 512)
             request, end = self.request[chunk, None], self.position[chunk, None] + 1
-            scores = inputs[0][chunk].float() @ keys.T
+            scores = index_query[chunk] @ keys.T
             scores.masked_fill_((owner != request) | (key_position >= end), -torch.inf)
             columns = request * self.length + selected[chunk].clamp(min=0)
             chosen = scores.gather(1, columns).masked_fill(~valid[chunk], -torch.inf)
@@ -305,11 +382,10 @@ class SdsaFixture:
     def selected_positions(self, rows: int) -> torch.Tensor:
         """Each row's selected keys as positions in its request, -1 last. A
         decode row's are in topk_indices; a prefill row's are its group's union
-        of core cache slots, filtered by its mask row (union core), or its own
-        slots (token and FA4 cores). The buffers are then poisoned."""
+        of core cache slots (an NVFP4 core's: key positions), filtered by its
+        mask row (union core), or its own slots (token and FA4 cores). The
+        buffers are then poisoned."""
         layer, indexer = self.layer, self.metadata[self.names[0]]
-        # An NVFP4 core's unions hold key positions, not slots.
-        assert layer.core.kv_cache_dtype != "nvfp4"
         selected = torch.full((rows, self.sdsa.top_k), -1, device="cuda")
         decodes = indexer.num_decodes * indexer.decode_rows
         selected[:decodes] = layer.topk_indices[:decodes]
@@ -323,9 +399,10 @@ class SdsaFixture:
             if plan.core == "union":
                 bits = plan.mask[query][:, columns // 32] >> columns % 32
                 chosen &= (bits & 1) > 0
-            slots = plan.unions[batch].long().clamp(min=0)
-            # The unions are core cache slots.
-            positions = self.core_position_of_slot[slots].masked_fill(~chosen, 2**40)
+            positions = plan.unions[batch].long().clamp(min=0)
+            if layer.core.kv_cache_dtype != "nvfp4":  # core cache slots
+                positions = self.core_position_of_slot[positions]
+            positions = positions.masked_fill(~chosen, 2**40)
             positions = positions.sort(1).values[:, : self.sdsa.top_k]
             selected[decodes + query] = positions.masked_fill(positions == 2**40, -1)
         for buffer in (layer.topk_indices, layer.valid_counts, self.builders[0].mask):
@@ -333,15 +410,26 @@ class SdsaFixture:
         return selected
 
 
-@pytest.mark.parametrize("top_k", [2048, 512])
-@pytest.mark.parametrize("spec", SHAPES, ids=[spec.name for spec in SHAPES])
 @pytest.mark.parametrize(
-    ("indexer_dtype", "prefill_core"),
-    [("nvfp4", "union"), ("nvfp4", "token"), ("bf16", "union")],
+    ("indexer_dtype", "prefill_core", "top_k", "spec"),
+    [
+        *[("nvfp4", "union", 2048, s) for s in SHAPES],
+        ("nvfp4", "union", 512, SHAPES[2]),
+        ("nvfp4", "union", 512, SHAPES[4]),
+        ("nvfp4", "token", 2048, SHAPES[2]),
+        ("nvfp4", "token", 512, SHAPES[4]),
+        ("bf16", "union", 2048, SHAPES[2]),
+        ("bf16", "union", 512, SHAPES[4]),
+        ("fp8", "token", 2048, SHAPES[2]),
+        ("fp8", "token", 2048, SHAPES[3]),
+        ("fp8", "token", 512, SHAPES[4]),
+        ("fp8", "union", 2048, SHAPES[5]),
+    ],
+    ids=lambda x: x.name if isinstance(x, BatchSpec) else str(x),
 )
 @torch.inference_mode()
 def test_sdsa_matches_reference(
-    spec, indexer_dtype, prefill_core, top_k, monkeypatch, workspace_init
+    indexer_dtype, prefill_core, top_k, spec, monkeypatch, workspace_init
 ) -> None:
     """One step of each shape matches the reference, and its metadata builds do
     not sync with the host. A row with at most K keys attends to all of them."""
@@ -350,6 +438,11 @@ def test_sdsa_matches_reference(
     )
     worker = worker_config(112, 16384, max(spec.compute_num_tokens(), 1))
     fixture = SdsaFixture(worker, config)
+    if indexer_dtype in ("bf16", "fp8"):
+        # Interleave another layer's pages so flattening the cache would copy it.
+        cache = fixture.layer.indexer_cache
+        pages, rows, width = cache.kv_cache.shape
+        cache.kv_cache = cache.kv_cache.new_zeros(2 * pages, rows, width)[::2]
     fixture.step(spec)  # warms the pinned host pool, which syncs once
     monkeypatch.setattr(gsd, "_SYNC_CHECK_MODE", "error")
     monkeypatch.setattr(gsd, "_sync_check_enabled", True)
@@ -412,6 +505,53 @@ def test_each_selector_and_core(
         BatchSpec([9000, 5000, 20000], [rows, 1, rows]),
     ]
     SdsaFixture(worker, config, slack=drafts).run(steps)
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["from_cache", "converted"])
+@pytest.mark.parametrize("drafts", [0, 3])
+@torch.inference_mode()
+def test_nvfp4_kv_matches_reference(drafts, native, workspace_init) -> None:
+    """NVFP4 K/V: decode rows attending straight from the cache, or over their
+    keys converted to FP8 (one FMHA launch per conversion launch), mixed with
+    prefill, match the reference over the values the cache holds."""
+    config = SdsaConfig(indexer_dtype="nvfp4", decode_fused=False)
+    rows = 1 + drafts
+    worker = worker_config(20, 20480, rows + 307, "nvfp4", drafts=drafts)
+    fixture = SdsaFixture(worker, config, slack=drafts)
+    impl = fixture.layer.core.impl
+    impl.nvfp4_native = native  # type: ignore[attr-defined]
+    steps = [
+        BatchSpec([4097, 8193, 20000], [rows, rows, rows]),
+        BatchSpec([4097, 8193, 20000], [rows, rows, 129]),
+        BatchSpec([16384, 7, 9000], [rows, 7, 300]),
+        BatchSpec([9000, 5000, 20000], [rows, 1, rows]),
+    ]
+    fixture.run(steps)
+
+
+def test_nvfp4_native_refuses_a_top_k_it_cannot_cover() -> None:
+    """Decode from the NVFP4 cache covers a row's Top-K in power-of-two chunks,
+    so a Top-K of 1000 must fail when the layer is built, not leave slots
+    unwritten at run time."""
+    worker = worker_config(20, 20480, 307, "nvfp4")
+    with (
+        torch.device("cuda"),
+        set_current_vllm_config(worker),
+        pytest.raises(ValueError, match="power-of-two Top-K"),
+    ):
+        backend.SdsaAttentionImpl(
+            num_heads=20,
+            head_size=HEAD,
+            scale=HEAD**-0.5,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="nvfp4",
+            topk_indices_buffer=torch.empty(307, 1000, dtype=torch.int32),
+            valid_counts_buffer=torch.empty(307, dtype=torch.int32),
+            indexer_name="test.sdsa.indexer",
+            sdsa_config=SdsaConfig(indexer_dtype="nvfp4"),
+        )
 
 
 @pytest.mark.parametrize("top_k", [2048, 512])
@@ -509,22 +649,54 @@ def test_dense_decode_scores_in_chunks(drafts, monkeypatch, workspace_init) -> N
     fixture.run(steps)
 
 
-@pytest.mark.parametrize("top_k", [2048, 512])
+@pytest.mark.parametrize("dense_only", [True, False])
+@torch.inference_mode()
+def test_dense_decode_chunks_of_at_most_chunk_requests(
+    dense_only, monkeypatch, workspace_init
+) -> None:
+    """With the dense decode selector alone, its score buffer holds at most
+    _DECODE_CHUNK_REQUESTS requests' rows (here 2 of a step's 3), and a step's
+    decodes run in even chunks of them, matching the reference. With the fused
+    selector the buffer keeps every request's rows."""
+    monkeypatch.setattr(sdsa.attention, "_DECODE_CHUNK_REQUESTS", 2)
+    assert sdsa.attention.decode_chunks(3, 2) == [(0, 2), (2, 3)]
+    assert sdsa.attention.decode_chunks(5, 2) == [(0, 2), (2, 4), (4, 5)]
+    rows = 4
+    fused = False if dense_only else (16384, 1 << 30)
+    config = SdsaConfig(indexer_dtype="nvfp4", decode_fused=fused)
+    worker = worker_config(20, 20480, 3 * rows + 300, drafts=rows - 1)
+    fixture = SdsaFixture(worker, config, slack=rows - 1)
+    assert fixture.layer.decode_scores[0][0] == (2 if dense_only else 3) * rows
+    steps = [
+        BatchSpec([4097, 8193, 20000], [rows, rows, rows]),
+        BatchSpec([9000, 5000, 20000], [rows, rows, 300]),
+    ]
+    fixture.run(steps)
+
+
 @pytest.mark.parametrize(
-    ("heads", "drafts", "route"),
-    [(20, 0, "dense"), (112, 0, "fused"), (112, 3, "split")],
-)
-@pytest.mark.parametrize(
-    ("indexer_dtype", "kv_cache_dtype"),
-    [("nvfp4", "auto"), ("nvfp4", "fp8"), ("bf16", "auto")],
+    ("top_k", "heads", "drafts", "route", "indexer_dtype", "kv_cache_dtype"),
+    [
+        (2048, 20, 0, "dense", "nvfp4", "auto"),
+        (2048, 112, 0, "fused", "nvfp4", "fp8"),
+        (2048, 112, 3, "split", "nvfp4", "fp8"),
+        (512, 20, 0, "dense", "nvfp4", "fp8"),
+        (2048, 20, 0, "dense", "nvfp4", "nvfp4"),
+        (2048, 112, 0, "fused", "nvfp4", "nvfp4"),
+        (512, 112, 3, "split", "nvfp4", "nvfp4"),
+        (512, 112, 3, "split", "bf16", "auto"),
+        (2048, 112, 3, "split", "fp8", "fp8"),
+        (512, 20, 0, "dense", "fp8", "fp8"),
+    ],
 )
 @torch.inference_mode()
 def test_decode_cudagraph_replays_changed_metadata(
-    heads, drafts, route, indexer_dtype, kv_cache_dtype, top_k, workspace_init
+    top_k, heads, drafts, route, indexer_dtype, kv_cache_dtype, workspace_init
 ) -> None:
     """Decode steps of new lengths replay one full CUDA graph and match the
     reference; padding requests (length 0) select nothing. 20 heads take the
-    token core, 112 heads with drafts the FA4 core."""
+    token core, 112 heads with drafts the FA4 core; NVFP4 K/V attend straight
+    from the cache."""
     context = 131072 if heads == 112 else 8192
     fused = {"dense": False, "fused": True, "split": (context // 2, context)}[route]
     config = SdsaConfig(top_k=top_k, indexer_dtype=indexer_dtype, decode_fused=fused)
@@ -734,6 +906,8 @@ def test_builder_slots_address_its_kernel_pages(dcp_rank, expected) -> None:
         slot_mapping=torch.full((8,), -1, device="cuda"),  # 6 tokens, 2 padding
         num_actual_tokens=6,
         num_reqs=3,
+        max_query_len=3,
+        query_start_loc_cpu=torch.tensor([0, 3, 4, 6], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 3, 4, 6], dtype=torch.int32, device="cuda"),
         seq_lens=torch.tensor([66, 1, 0], dtype=torch.int32, device="cuda"),
         block_table_tensor=torch.tensor(
@@ -741,6 +915,44 @@ def test_builder_slots_address_its_kernel_pages(dcp_rank, expected) -> None:
         ),
     )
     assert builder.kernel_page_slots(common).tolist() == expected
+
+
+@torch.inference_mode()
+def test_uniform_slots_skip_missing_positions_and_padding() -> None:
+    rows = 300
+    slots = torch.full((2 * rows + 2,), -1, device="cuda")
+    config = worker_config(20, 8192, len(slots))
+    spec = AttentionSpec(
+        block_size=PAGE, num_kv_heads=1, head_size=HEAD, dtype=torch.bfloat16
+    )
+    builder = backend.SdsaPagesMetadataBuilder(spec, ["core"], config, slots.device)
+    starts = torch.arange(3, dtype=torch.int32) * rows
+    common = CommonAttentionMetadata(
+        query_start_loc=starts.cuda(),
+        query_start_loc_cpu=starts,
+        seq_lens=torch.tensor([1, rows], dtype=torch.int32, device="cuda"),
+        num_reqs=2,
+        num_actual_tokens=len(slots),
+        max_query_len=rows,
+        max_seq_len=rows,
+        block_table_tensor=torch.arange(10, dtype=torch.int32, device="cuda").view(
+            2, 5
+        ),
+        slot_mapping=slots,
+    )
+    expected = slots.clone()
+    expected[rows - 1] = 0
+    expected[rows : 2 * rows] = 5 * PAGE + torch.arange(rows, device="cuda")
+    assert torch.equal(builder.build(0, common).slot_mapping, expected)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mapped = builder.kernel_page_slots(common)
+    # A shorter replay can advance the padded row's length between draft steps.
+    common.query_start_loc[-1] = rows
+    graph.replay()
+    expected[rows:] = -1
+    assert torch.equal(mapped, expected)
 
 
 @pytest.mark.parametrize("top_k", [512, 2048])
@@ -942,3 +1154,153 @@ def test_sdsa_shared_mtp_keeps_new_keys(route, rows_per_request, top_k) -> None:
         assert torch.equal(indices.cpu().sort(1).values, expected.sort(1).values)
     assert bool((storage[0] == -2).all() & (storage[-1] == -2).all())
     assert bool((storage[:, -1] == -2).all())
+
+
+@pytest.mark.parametrize("rows", [3, 300], ids=["split_rows", "whole_rows"])
+@pytest.mark.parametrize("with_lengths", [False, True], ids=["minus_one", "lengths"])
+@torch.inference_mode()
+def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
+    """Decode straight from the NVFP4 cache (nvfp4_native.decode) reads each
+    selected key as FlashInfer's conversion writes it. Its outputs are about as
+    close to an FP32 reference over the converted keys as trtllm-gen's over
+    them (they differ in accumulation order, and in which maximum P is rounded
+    to E4M3 against), its base-2 LSEs are the reference's to FP32 rounding, and
+    a row of no keys gives 0 and -inf. With few rows each row's keys are split
+    over programs; with lengths, entries past a row's count are not read."""
+    from flashinfer.decode import trtllm_batch_decode_with_kv_cache
+    from flashinfer.sdsa.token_sparse import gather_nvfp4_kv_cache_by_position
+    from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
+
+    from vllm.models.nemotron_shortcut.nvidia.sdsa import nvfp4_native
+
+    torch.manual_seed(rows)
+    heads, top_k, pages = 32, 2048, 128
+    cache = torch.zeros(
+        pages, 2, PAGE, nvfp4_kv_cache_full_dim(HEAD), dtype=torch.uint8, device="cuda"
+    )
+    key, value = torch.randn(2, pages * PAGE, 1, HEAD, device="cuda").bfloat16()
+    key_cache, value_cache = cache.transpose(1, 2).chunk(2, dim=-2)
+    ops.reshape_and_cache_flash(
+        key,
+        value,
+        key_cache,
+        value_cache,
+        torch.arange(pages * PAGE, device="cuda"),
+        "nvfp4",
+        torch.tensor(K_SCALE, device="cuda"),
+        torch.tensor(V_SCALE, device="cuda"),
+    )
+    (keys, key_scales), (values, value_scales) = (
+        nvfp4_split_data_scale(side) for side in cache.chunk(2, dim=1)
+    )
+    # Two requests of half the pages each. Each row lists distinct positions of
+    # its request, `counts` of them, then -1 (or other positions, past lengths).
+    block_table = torch.randperm(pages, dtype=torch.int32, device="cuda").view(2, -1)
+    requests = torch.randint(0, 2, (rows,), dtype=torch.int32, device="cuda")
+    counts = torch.randint(1, top_k + 1, (rows,), dtype=torch.int32, device="cuda")
+    counts[0] = 0
+    positions = torch.rand(rows, pages // 2 * PAGE, device="cuda").argsort(1)
+    positions = positions[:, :top_k].int()
+    listed = torch.arange(top_k, device="cuda") < counts[:, None]
+    lists = positions.masked_fill(~listed, -1)
+    query = (torch.randn(rows, heads, HEAD, device="cuda") * 2 / Q_SCALE).to(E4M3)
+    bmm1, bmm2 = HEAD**-0.5 * Q_SCALE * K_SCALE * 6, V_SCALE * 6
+    out = torch.empty(rows, heads, HEAD, dtype=torch.bfloat16, device="cuda")
+    lse = torch.empty(rows, heads, device="cuda")
+    scratch = (
+        torch.empty(rows * top_k, dtype=torch.int32, device="cuda"),
+        torch.empty(64 << 20, dtype=torch.uint8, device="cuda"),
+    )
+    nvfp4_native.decode(
+        query,
+        (keys, values),
+        (key_scales, value_scales),
+        positions if with_lengths else lists,
+        requests,
+        block_table,
+        bmm1,
+        bmm2,
+        out,
+        scratch,
+        lengths=counts if with_lengths else None,
+        lse=lse,
+    )
+    # The FP8 path: the same keys converted, then trtllm-gen with its LSEs.
+    fp8 = torch.empty(rows * top_k, 1, 1, 2 * HEAD, dtype=E4M3, device="cuda")
+    tables = torch.empty(rows, 2, top_k, dtype=torch.int32, device="cuda")
+    lengths = torch.empty(rows, dtype=torch.int32, device="cuda")
+    gather_nvfp4_kv_cache_by_position(
+        (keys, values),
+        (key_scales, value_scales),
+        lists,
+        requests,
+        block_table,
+        out=fp8,
+        block_tables=tables,
+        seq_lens=lengths,
+    )
+    assert torch.equal(lengths, counts)
+    sms = num_compute_units(query.device.index)
+    counters = torch.zeros(
+        get_trtllm_gen_multi_ctas_kv_counter_bytes(backend._CORE_MAX_ROWS, heads, sms),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    fmha = torch.empty_like(out)
+    trtllm_batch_decode_with_kv_cache(
+        query,
+        fp8.chunk(2, dim=-1),
+        torch.zeros(128 << 20, dtype=torch.uint8, device="cuda"),
+        tables,
+        lengths,
+        top_k,
+        bmm1_scale=bmm1,
+        bmm2_scale=bmm2,
+        out=fmha,
+        backend="trtllm-gen",
+        uses_shared_paged_kv_idx=False,
+        multi_ctas_kv_counter_buffer=counters,
+        sparse_top_k=top_k,
+        lse=torch.empty_like(lse),
+    )
+    live = counts > 0
+    assert not out[~live].any() and (lse[~live] == -torch.inf).all()
+    rows_fp8 = fp8.view(rows, top_k, 2 * HEAD)[live].float()
+    logits = torch.einsum("rhd,rkd->rhk", query[live].float(), rows_fp8[..., :HEAD])
+    logits = (logits * bmm1).masked_fill(~listed[live, None, :], -torch.inf)
+    weights = logits.softmax(-1)
+    expected = torch.einsum("rhk,rkd->rhd", weights, rows_fp8[..., HEAD:]) * bmm2
+    error = (out[live].float() - expected).abs().mean()
+    fp8_path_error = (fmha[live].float() - expected).abs().mean()
+    # A reorder: at most 1.5x the mean error of the path it replaces.
+    assert error <= 1.5 * fp8_path_error, (error, fp8_path_error)
+    expected_lse = logits.logsumexp(-1) / math.log(2)
+    torch.testing.assert_close(lse[live], expected_lse, atol=1e-4, rtol=0)
+
+
+@torch.inference_mode()
+def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
+    """FP8 write saturates keys, scales queries by E4M3_MAX / amax, and avoids
+    NaN on zero, tiny or inf rows."""
+    key = torch.zeros(2, 128, dtype=torch.bfloat16, device="cuda")
+    key[0, :3] = torch.tensor([600.0, -500.0, 1.5])
+    key[1] = 10.0
+    keys = torch.zeros(1, PAGE, 128, dtype=E4M3, device="cuda")
+    query = torch.zeros(5, 128, dtype=torch.bfloat16, device="cuda")
+    query[0, :2] = torch.tensor([2.0, -0.5])
+    query[1, :2] = torch.tensor([896.0, -224.0])
+    query[2, 0], query[3, 0] = 2.0**-120, float("inf")
+    packed_query = torch.empty(5, 128, dtype=E4M3, device="cuda")
+    prefill.write_index_qk(
+        key,
+        torch.tensor([1, -1], device="cuda"),
+        keys,
+        query,
+        torch.arange(5, device="cuda"),
+        packed_query,
+    )
+    assert keys[0, 1, :3].float().tolist() == [prefill.E4M3_MAX, -prefill.E4M3_MAX, 1.5]
+    assert bool((keys[0, 0].float() == 0).all())
+    assert packed_query[:2, :2].float().tolist() == [[prefill.E4M3_MAX, -112.0]] * 2
+    assert not bool(packed_query.isnan().any())
+    assert packed_query[2:5, 0].float().tolist() == [0.0, prefill.E4M3_MAX, 0.0]

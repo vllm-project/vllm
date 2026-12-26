@@ -13,6 +13,7 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
     DFlashSpeculator,
+    _concat_columns,
     _prepare_dflash_inputs_kernel,
 )
 
@@ -103,6 +104,7 @@ def _run_prepare(
         seeds=seeds,
         hidden_states=torch.zeros(4, 1, device=device),
         prepare_context_anchor=lambda *args: None,
+        model_state=SimpleNamespace(prepare_draft_inputs=lambda shared, groups: False),
         query_cudagraph_manager=None,
         dp_size=1,
         dp_rank=0,
@@ -283,3 +285,19 @@ def test_prepare_dflash_inputs_compiles_once_for_all_query_lengths():
     warmed = compiled_variants()
     _run_prepare(**kwargs, num_scheduled_tokens=300)
     assert compiled_variants() == warmed
+
+
+def test_concat_columns_is_a_view_only_for_adjacent_columns():
+    """DSpark aux hidden states staged as column slices of one buffer are
+    concatenated without a copy; other inputs match `torch.cat`."""
+    buf = torch.arange(40.0).reshape(4, 10)
+    parts = [buf[:3, 0:3], buf[:3, 3:6], buf[:3, 6:9]]
+    merged = _concat_columns(parts)
+    assert merged.data_ptr() == buf.data_ptr()
+    assert torch.equal(merged, torch.cat(parts, dim=-1))
+    gap = [buf[:, 0:3], buf[:, 4:7]]
+    out = _concat_columns(gap)
+    assert out.data_ptr() != buf.data_ptr()
+    assert torch.equal(out, torch.cat(gap, dim=-1))
+    loose = [torch.ones(2, 3), torch.zeros(2, 3)]
+    assert torch.equal(_concat_columns(loose), torch.cat(loose, dim=-1))
