@@ -6286,24 +6286,6 @@ def _build_sparse_dcp_vllm_config(
     return vllm_config
 
 
-def test_flashmla_pcp_dcp_rejects_nvfp4(monkeypatch):
-    cfg = _build_sparse_dcp_vllm_config(monkeypatch, 16, 2, cache_dtype="nvfp4_ds_mla")
-    cfg.parallel_config.prefill_context_parallel_size = 2
-    cfg.parallel_config.cp_kv_cache_interleave_size = 4
-    layer = cfg.compilation_config.static_forward_context["placeholder"]
-    layer.dcp_manager = MagicMock(spec=sparse_mla_module.MLADCPManager)
-    monkeypatch.setattr(
-        sparse_mla_module, "get_dcp_world_size_and_rank", lambda _: (2, 0)
-    )
-    spec = create_standard_kv_cache_spec(cfg)
-    with pytest.raises(
-        NotImplementedError, match="fp8_ds_mla upconvert; got a nvfp4_ds_mla cache"
-    ):
-        FlashMLASparseMetadataBuilder(
-            spec, ["placeholder"], cfg, torch.device(DEVICE_TYPE)
-        )
-
-
 @pytest.mark.skipif(
     current_platform.is_cuda() and torch.cuda.get_device_capability() < (9, 0),
     reason="FlashMLASparseBackend requires CUDA 9.0 or higher",

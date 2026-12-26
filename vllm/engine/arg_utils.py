@@ -3146,17 +3146,9 @@ class EngineArgs:
             or self.prefill_context_parallel_group_sizes
             or self.decode_context_parallel_group_sizes
         ):
-            groups = {
-                group: parallel_config.for_group(group) for group in ParallelGroup
-            }
             logger.info(
                 "Parallelism groups: %s",
-                ", ".join(
-                    f"{group}: tp={sizes.tensor_parallel_size} "
-                    f"pcp={sizes.prefill_context_parallel_size} "
-                    f"dcp={sizes.decode_context_parallel_size}"
-                    for group, sizes in groups.items()
-                ),
+                {str(g): parallel_config.for_group(g) for g in ParallelGroup},
             )
 
         return config
