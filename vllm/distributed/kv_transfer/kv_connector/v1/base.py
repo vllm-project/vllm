@@ -996,6 +996,16 @@ class KVConnectorBase_V1(ABC):
         """
         return None
 
+    def on_kv_cache_discard(self) -> None:
+        """Forget the GPU blocks that are not stored yet.
+
+        Called on the scheduler side when the engine gives up the contents of
+        the KV cache, for example before a sleep releases its memory. All
+        running requests are already preempted. Blocks that the connector has
+        stored stay valid.
+        """
+        return
+
     def reset_cache(self) -> bool | None:
         """Reset the connector's internal cache.
 

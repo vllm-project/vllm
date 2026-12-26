@@ -301,6 +301,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
             self.connector_scheduler.bind_cached_block_ids(cached_block_ids)
 
+    def on_kv_cache_discard(self) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_kv_cache_discard()
+
     def reset_cache(self) -> bool | None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.reset_cache()

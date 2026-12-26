@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
     KeyChunk,
     add_store_job,
 )
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -600,6 +601,39 @@ def test_reset_running_requests_readmit_spills_on_next_preemption(request_runner
     free_q.num_free_blocks = saved_free
     assert scheduler.reset_prefix_cache()
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=blocks)
+
+
+@pytest.mark.parametrize(
+    ("discard", "abort"), [(True, False), (True, True), (False, False)]
+)
+def test_kv_cache_discard_drops_pending_stores(request_runner, discard, abort):
+    """A discarded KV cache is not stored; one that only was reset still is."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    _attach_cpu_manager(runner)
+    sched = runner.scheduler
+    for i in range(2):
+        runner.new_request(token_ids=[i + 1] * 16, req_id=f"req{i}")
+    _complete_step(sched, sched.schedule(), token_id=10)
+
+    assert sched.reset_prefix_cache(reset_running_requests=True)
+    if discard:
+        sched.get_kv_connector().on_kv_cache_discard()
+    if abort:
+        # A client that leaves makes the paused engine step.
+        sched.set_pause_state(PauseState.PAUSED_ALL)
+        sched.finish_requests("req0", RequestStatus.FINISHED_ABORTED)
+    else:
+        # The next step has room for req0 only.
+        sched.max_num_scheduled_tokens = 17
+    out = sched.schedule()
+    assert list(out.num_scheduled_tokens) == ([] if abort else ["req0"])
+    stores = out.kv_connector_metadata.store_jobs.values()
+    assert [job.req_id for job in stores] == ([] if discard else ["req1"])
 
 
 @pytest.mark.parametrize(

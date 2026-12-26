@@ -781,6 +781,60 @@ def test_sleep_keeps_offloaded_blocks_unless_reset(
         del llm
 
 
+def test_sleep_does_not_store_running_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sleep that keeps the running requests and the connector's cache does
+    not store their KV after its GPU memory is released."""
+    # In process, so that both requests are running when the sleep comes.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    prompts = [
+        TokensPrompt(prompt_token_ids=list(range(start, start + 768)))
+        for start in (1000, 2000)
+    ]
+    first_token = SamplingParams(temperature=0, max_tokens=1)
+    llm = LLM(
+        model="Qwen/Qwen3-0.6B",
+        max_model_len=2048,
+        # Less than a prompt: the step after the wake-up admits one request.
+        max_num_batched_tokens=512,
+        gpu_memory_utilization=0.2,
+        enable_sleep_mode=True,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "cpu_bytes_to_use": 1 << 30,
+                "store_trigger": "on_preemption",
+            },
+        ),
+    )
+    try:
+        expected = llm.generate(prompts, first_token, use_tqdm=False)
+        _wait_for_prefix_cache_reset(llm)
+
+        engine = llm.llm_engine
+        params = SamplingParams(temperature=0, max_tokens=64, ignore_eos=True)
+        for i, prompt in enumerate(prompts):
+            engine.add_request(str(i), prompt, params)
+        deadline = time.monotonic() + 60
+        answering: set[str] = set()
+        while len(answering) < len(prompts):
+            assert time.monotonic() < deadline
+            answering.update(output.request_id for output in engine.step())
+        llm.sleep(level=1, mode="keep", reset_connector=False)
+        llm.wake_up()
+        while engine.has_unfinished_requests():
+            assert time.monotonic() < deadline
+            engine.step()
+
+        _wait_for_prefix_cache_reset(llm)
+        outputs = llm.generate(prompts, first_token, use_tqdm=False)
+        assert [output.num_cached_tokens for output in outputs] == [0, 0]
+        for output, reference in zip(outputs, expected, strict=True):
+            assert output.outputs[0].token_ids == reference.outputs[0].token_ids
+    finally:
+        del llm
+
+
 def test_tiering_offloading(reserve_ports) -> None:
     """Tests OffloadingConnector with TieringOffloadingSpec."""
     extra_config: dict = {
