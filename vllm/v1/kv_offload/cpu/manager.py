@@ -118,6 +118,9 @@ class CPUOffloadingManager(OffloadingManager):
         # Chunks a fatal store may still write to. They are out of the pool and
         # never reused; a cache reset must not recycle their ids.
         self._quarantined_chunk_ids: set[int] = set()
+        # Chunks of transfers still in flight at a cache reset. They stay off
+        # the free list until on_reset_flushed() returns them to the pool.
+        self._reset_held_chunk_ids: set[int] = set()
 
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
@@ -818,14 +821,21 @@ class CPUOffloadingManager(OffloadingManager):
         return False
 
     @override
-    def reset_cache(self) -> None:
+    def reset_cache(self, flushed_keys: Collection[OffloadKey] = ()) -> None:
         """Clear all cached chunks. Keep `counts`: it is admission history
         keyed by content, which a reset does not invalidate."""
+        # Hold chunks of transfers still in flight at the reset off the free
+        # list until on_reset_flushed(), so neither new stores nor promotions
+        # reuse them while workers may still read or write them. Keep any
+        # chunks already held from an earlier unflushed or fatal reset.
+        for key in flushed_keys:
+            chunk = self._policy.get(key)
+            assert chunk is not None, f"Flushed chunk {key!r} not found"
+            self._reset_held_chunk_ids.add(chunk.chunk_id)
+
         # Clear ALL chunks unconditionally. The scheduler's _stale_job_threshold
         # guarantees that complete_load / complete_store are never called for
-        # pre-reset jobs, so no lazy cleanup is needed. The scheduler also
-        # flushes in-flight load job IDs to the workers before any new stores
-        # can begin, preventing a cross-direction data race on reused offload chunk IDs.
+        # pre-reset jobs, so no lazy cleanup is needed.
         self._policy.clear()
         self._request_accesses = {
             req_id: _RequestCacheAccess(
@@ -841,12 +851,23 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
 
-        # Quarantined chunks stay allocated: a failed write may still touch them.
+        # Quarantined and reset-held chunks stay out of the pool until safe.
+        held = self._quarantined_chunk_ids | self._reset_held_chunk_ids
         self._free_list = [
             chunk_id
             for chunk_id in reversed(range(self._num_allocated_chunks))
-            if chunk_id not in self._quarantined_chunk_ids
+            if chunk_id not in held
         ]
+
+    @override
+    def on_reset_flushed(self, *, fatal: bool = False) -> None:
+        if not self._reset_held_chunk_ids:
+            return
+        if fatal:
+            self._quarantined_chunk_ids.update(self._reset_held_chunk_ids)
+        else:
+            self._free_list.extend(sorted(self._reset_held_chunk_ids, reverse=True))
+        self._reset_held_chunk_ids.clear()
 
     def quarantine_store(self, keys: Collection[OffloadKey]) -> None:
         """Fail pending writes without returning their chunks to the pool.
@@ -918,6 +939,7 @@ class CPUOffloadingManager(OffloadingManager):
             self._num_allocated_chunks
             - len(self._free_list)
             - len(self._quarantined_chunk_ids)
+            - len(self._reset_held_chunk_ids)
         )
         # Compute cache usage.
         num_used = resident - self._num_evictable_cache_chunks

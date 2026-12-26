@@ -281,7 +281,7 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
         primary_kv_view=primary.get_kv_memoryview(),
         lock=manager_lock,
     )
-    keys = to_keys([100])
+    keys = to_keys([100, 101])
     manager = create(tier)
     with manager.lock:
         manager.on_new_request(_CTX)
@@ -291,7 +291,7 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
         assert output is not None and list(output.keys_to_store) == keys
         manager.on_request_finished(_CTX)
         if not ready_before_reset:
-            manager.reset_cache()
+            manager.reset_cache(keys)
         manager.on_workers_ready()
     tier._finish_background_init()
     with manager.lock:
@@ -301,22 +301,24 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
             TieringTransferJob(
                 0,
                 seed,
-                keys,
+                keys[:1],
                 kind=JobKind.STORE,
                 chunk_ids=np.array([0], dtype=np.int32),
             )
         )
         assert list(tier.get_finished_jobs())[0].success
         if ready_before_reset:
-            manager.reset_cache()
+            manager.reset_cache(keys)
         assert _CTX.req_id not in manager._req_state
         new = ReqContext(req_id="after-reset")
         manager.on_new_request(new)
-        assert manager.lookup([keys[0]], new)[0] is LookupResult.MISS
         assert primary.lookup([keys[0]], new)[0] is LookupResult.MISS
+        # All primary chunks are held for the flushed stores, so promotion
+        # cannot claim a slot until on_reset_flushed().
+        assert manager.commit_hits(keys[:1], positions_for(keys[:1]), new) is None
         manager.on_reset_flushed()
         assert manager.lookup([keys[0]], new)[0] is LookupResult.HIT_PENDING
-        assert manager.commit_hits(keys, positions_for(keys), new) is not None
+        assert manager.commit_hits(keys[:1], positions_for(keys[:1]), new) is not None
         for _ in range(2):
             manager.on_schedule_end(
                 ScheduleEndContext(
@@ -2245,32 +2247,53 @@ class TestTieringOffloadingManager:
         tier1_submit_store.assert_not_called()
         tier2_submit_store.assert_not_called()
 
-    def test_held_promotions_keep_primary_hits(self, manager_setup):
-        chunks = to_keys(range(2))
+    def _hold_primary_chunks(self, count: int) -> set[int]:
+        """Leave `count` stores in flight and reset_cache() to hold their slots."""
+        flushed = to_keys(range(count))
         self._start_request()
-        self.manager.prepare_store(
-            chunks[:1], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        store = self.manager.prepare_store(
+            flushed, positions_for(flushed), _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
-        self.manager.complete_store(
-            chunks[:1], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
-        )
-        self.secondary_tier1.chunks[chunks[1]] = True
+        assert store is not None and isinstance(store.store_spec, CPULoadStoreSpec)
+        held_ids = set(store.store_spec.chunk_ids.tolist())
+        assert len(held_ids) == count
+        self.manager.reset_cache(flushed)
+        return held_ids
 
-        self.manager._promotions_held = True
+    def test_reset_held_chunks_keep_promotions_off_held_slots(self, manager_setup):
+        held_ids = self._hold_primary_chunks(4)
+        secondary = to_keys([10, 11])
+        for key in secondary:
+            self.secondary_tier1.chunks[key] = True
 
-        assert self.manager.lookup([chunks[0]], _CTX)[0] is LookupResult.HIT
-        assert self.manager.lookup([chunks[1]], _CTX)[0] is LookupResult.MISS
+        # Only 1 of 5 primary slots is unheld: 2 promotions are refused, 1 fits.
+        assert self.manager.commit_hits(secondary, [16, 32], _CTX) is None
+        assert self.manager.commit_hits(secondary[:1], [16], _CTX) is not None
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        promoted_chunk = self.primary_tier._policy.get(secondary[0])
+        assert promoted_chunk is not None and promoted_chunk.is_ready
+        assert promoted_chunk.chunk_id not in held_ids
 
-    def test_reset_holds_promotions_until_flushed(self, manager_setup):
-        chunk = to_keys(range(1))[0]
-        self._start_request()
-        self.secondary_tier1.chunks[chunk] = True
+        # Once flushed, held slots return and both chunks promote.
+        self.manager.on_reset_flushed()
+        assert self.manager.commit_hits(secondary, [16, 32], _CTX) is not None
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert self.manager.lookup(secondary, _CTX) == [
+            LookupResult.HIT,
+            LookupResult.HIT,
+        ]
 
-        self.manager.reset_cache()
-        assert self.manager.lookup([chunk], _CTX)[0] is LookupResult.MISS
+    def test_reset_holds_all_flushed_slots_until_flushed(self, manager_setup):
+        self._hold_primary_chunks(self.primary_tier._num_chunks)
+        secondary = to_keys([99])[0]
+        self.secondary_tier1.chunks[secondary] = True
+
+        assert self.manager.commit_hits([secondary], [16], _CTX) is None
 
         self.manager.on_reset_flushed()
-        assert self.manager.lookup([chunk], _CTX)[0] is not LookupResult.MISS
+        assert self.manager.commit_hits([secondary], [16], _CTX) is not None
 
     def test_commit_batches_submit_load_per_request(self, manager_setup, monkeypatch):
         """commit_hits() defers submit_load until on_schedule_end(), one per request.
@@ -2347,19 +2370,22 @@ class TestTieringOffloadingManager:
         assert list(job_metadata.keys) == [shared_chunk]
         assert job_metadata.req_context is ctx_a
 
-    def test_commit_accepts_residents_while_promotions_held(self, manager_setup):
+    def test_commit_accepts_residents_when_remaining_slots_reset_held(
+        self, manager_setup
+    ):
+        self._hold_primary_chunks(self.primary_tier._num_chunks - 1)
         resident, secondary = to_keys([45, 46])
-        self._start_request()
         assert self.primary_tier.prepare_write([resident], {}, _CTX) is not None
         self.primary_tier.complete_write([resident], {}, _CTX, success=True)
         self.secondary_tier1.chunks[secondary] = True
-        self.manager._promotions_held = True
 
+        # Pinning resident consumes the only non-held slot; secondary cannot
+        # promote alongside it while the rest are reset-held.
         sources = self.manager.commit_hits([resident], [16], _CTX).sources
 
         assert sources == {resident: CacheHitSource.HOST}
         assert resident in self.manager._req_state[_CTX.req_id].commit_pins
-        assert self.manager.commit_hits([secondary], [16], _CTX) is None
+        assert self.manager.commit_hits([resident, secondary], [16, 32], _CTX) is None
 
     def test_recommit_repins_readable_keys(self, manager_setup):
         chunk = to_keys([47])[0]
@@ -3030,13 +3056,15 @@ class TestTieringOffloadingManager:
         assert k1_chunk.ref_cnt == 0
         assert not self.manager._jobs
 
-    def test_claim_serves_residents_while_promotions_held(self, manager_setup):
+    def test_claim_serves_residents_when_remaining_slots_reset_held(
+        self, manager_setup
+    ):
+        self._hold_primary_chunks(self.primary_tier._num_chunks - 1)
         resident, secondary = to_keys([40, 41])
-        self._start_request()
         assert self.primary_tier.prepare_write([resident], {}, _CTX) is not None
         self.primary_tier.complete_write([resident], {}, _CTX, success=True)
-        self.secondary_tier1.chunks[secondary] = True
-        self.manager._promotions_held = True
+        # _claim excludes tier_idx=0; place the secondary-only key on tier 2.
+        self.secondary_tier2.chunks[secondary] = True
 
         claim = self.manager._claim(
             [resident, secondary], {}, _CTX, 0, kind=JobKind.SERVE
@@ -3044,7 +3072,7 @@ class TestTieringOffloadingManager:
 
         assert claim.job is not None
         assert list(claim.job.keys) == [resident]
-        assert claim.missing_keys == [secondary]
+        assert claim.rejected_keys == [secondary]
         resident_chunk = self.primary_tier._policy.get(resident)
         assert resident_chunk is not None
         assert resident_chunk.ref_cnt == 1

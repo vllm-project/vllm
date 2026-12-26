@@ -1078,9 +1078,9 @@ def _num_fs_tier_files(root_dir) -> int:
 def test_tiering_cache_reset_resumes_promotions_on_idle_engine(
     tmp_path, monkeypatch
 ) -> None:
-    """A cache reset that flushes in-flight stores holds promotions until the
-    workers report those stores. The engine must keep stepping to collect the
-    reports even with no request left, or secondary-tier hits stay misses."""
+    """A cache reset that flushes in-flight stores holds their primary slots
+    until workers report those stores. The engine must keep stepping to collect
+    the reports even with no request left so those slots return to the pool."""
     # The engine core and its worker run in this process, so the test can
     # withhold the worker's reports and step the engine itself.
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -1100,13 +1100,13 @@ def test_tiering_cache_reset_resumes_promotions_on_idle_engine(
     reset_cache = TieringOffloadingManager.reset_cache
     on_reset_flushed = TieringOffloadingManager.on_reset_flushed
 
-    def record_reset(self) -> None:
-        reset_cache(self)
+    def record_reset(self, flushed_keys=()) -> None:
+        reset_cache(self, flushed_keys)
         held.set()
 
-    def record_flushed(self) -> None:
+    def record_flushed(self, *, fatal: bool = False) -> None:
         released.set()
-        on_reset_flushed(self)
+        on_reset_flushed(self, fatal=fatal)
 
     monkeypatch.setattr(TieringOffloadingManager, "reset_cache", record_reset)
     monkeypatch.setattr(TieringOffloadingManager, "on_reset_flushed", record_flushed)

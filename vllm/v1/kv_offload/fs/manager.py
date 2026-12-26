@@ -210,7 +210,7 @@ class FSOffloadingManager(OffloadingManager):
         self._fs_lookup.cleanup(req_context.req_id)
 
     @override
-    def reset_cache(self) -> None:
+    def reset_cache(self, flushed_keys: Collection[OffloadKey] = ()) -> None:
         # Pre-reset jobs never reach complete_store, so drop them here too.
         self._index.clear()
         self._storing.clear()

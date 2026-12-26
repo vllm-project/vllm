@@ -428,9 +428,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # active jobs.
         self._stale_job_threshold: int = 0
         # Jobs flushed by a cache reset -> worker reports still due. Their
-        # chunks are released at once, but a worker may still write them (a
-        # late DMA) until it reports; the manager learns through
-        # on_reset_flushed() once every one has.
+        # chunks stay off the manager's free list while workers may still read
+        # or write them; the manager releases them in on_reset_flushed() once
+        # every one has reported.
         self._reset_fence: dict[int, int] = {}
         self._reset_fence_since = 0.0
         self._reset_store_fatal = False
@@ -2655,6 +2655,33 @@ class OffloadingConnectorScheduler(OffloadingParent):
         with self._manager_locked():
             self._update_connector_output(connector_output)
 
+    def _report_reset_job(self, job_id: int, count: int, *, fatal: bool) -> None:
+        remaining = self._reset_fence.get(job_id)
+        if remaining is None:
+            return
+        assert count <= remaining
+        self._reset_store_fatal |= fatal
+        if count < remaining:
+            self._reset_fence[job_id] = remaining - count
+            return
+        del self._reset_fence[job_id]
+        if self._reset_fence:
+            return
+        fence_fatal = self._reset_store_fatal
+        self._reset_store_fatal = False
+        if fence_fatal:
+            logger.warning_once(
+                "KV offloading: a store flushed by a cache reset failed "
+                "fatally; quarantining all chunks held by the reset fence"
+            )
+        else:
+            logger.info(
+                "KV offloading: workers reported every job the cache reset flushed"
+            )
+        self.manager.on_reset_flushed(fatal=fence_fatal)
+        if self._draining_req_ids:
+            self._retry_drains = True
+
     def _update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, OffloadingWorkerMetadata):
@@ -2704,23 +2731,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for job_id, count in meta.completed_jobs.items():
             assert count > 0
             if job_id < self._stale_job_threshold:
-                if job_id in self._reset_fence:
-                    self._reset_store_fatal |= job_id in meta.fatal_jobs
-                    self._reset_fence[job_id] -= count
-                    if self._reset_fence[job_id] <= 0:
-                        del self._reset_fence[job_id]
-                        if not self._reset_fence and self._reset_store_fatal:
-                            logger.warning_once(
-                                "KV offloading: a store flushed by a cache reset "
-                                "failed fatally and may still write freed chunks; "
-                                "restart the engine to recover"
-                            )
-                        elif not self._reset_fence:
-                            self.manager.on_reset_flushed()
-                            logger.info(
-                                "KV offloading: workers reported every job "
-                                "the cache reset flushed"
-                            )
+                self._report_reset_job(job_id, count, fatal=job_id in meta.fatal_jobs)
                 logger.debug(
                     "Skipping stale completed job %d (pre-reset counter: %d)",
                     job_id,
@@ -2979,8 +2990,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     self.manager.on_request_finished(status.make_req_context())
                 self._remove_request(req_id)
 
-        # Reset offloading manager cache
-        self.manager.reset_cache()
+        # Reset offloading manager cache, holding chunks of in-flight jobs off
+        # the free list until workers report them.
+        flushed_keys = [key for job in self._job_statuses.values() for key in job.keys]
+        self.manager.reset_cache(flushed_keys)
 
         for req_id, status in self._req_status.items():
             status.transfer_jobs.clear()
@@ -3008,6 +3021,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Discard jobs and save job_counter to be able to discard worker responses
         self._stale_job_threshold = self._job_counter
         if self._job_statuses:
+            if not self._reset_fence:
+                self._reset_fence_since = time.monotonic()
             self._reset_fence.update(
                 (job_id, job.pending_count)
                 for job_id, job in self._job_statuses.items()
@@ -3015,13 +3030,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._reset_store_fatal |= any(
                 job.fatal for job in self._job_statuses.values()
             )
-            self._reset_fence_since = time.monotonic()
             logger.info(
                 "KV offloading: waiting for workers to report %d jobs "
                 "flushed by the cache reset",
                 len(self._reset_fence),
             )
-        elif not self._reset_fence and not self._reset_store_fatal:
+        elif not self._reset_fence:
             self.manager.on_reset_flushed()
         self._job_statuses.clear()
         self._block_id_to_pending_jobs.clear()

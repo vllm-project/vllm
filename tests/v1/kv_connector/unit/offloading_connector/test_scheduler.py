@@ -3708,19 +3708,32 @@ def _make_tiering_engine_scheduler(
     return scheduler, connector.connector_scheduler.manager
 
 
-def _store_in_flight(scheduler) -> set[int]:
+def _pending_store_jobs(
+    scheduler, *, request_id: int | None = None, common_prefix_len: int = 0
+) -> dict[int, TransferJob]:
     """Finish a request whose store jobs no worker has reported yet."""
-    request = create_request(num_tokens=16, block_size=4, max_tokens=1)
+    req_kwargs = {} if request_id is None else {"request_id": request_id}
+    request = create_request(
+        **req_kwargs,
+        num_tokens=16,
+        common_prefix_len=common_prefix_len,
+        block_size=4,
+        max_tokens=1,
+    )
     scheduler.add_request(request)
-    store_jobs: set[int] = set()
+    store_jobs: dict[int, TransferJob] = {}
     for reqs in ([request], []):
         output = scheduler.schedule()
         meta = output.kv_connector_metadata
         assert isinstance(meta, OffloadingConnectorMetadata)
-        store_jobs |= meta.store_jobs.keys()
+        store_jobs.update(meta.store_jobs)
         scheduler.update_from_output(output, create_model_runner_output(reqs))
     assert store_jobs and not scheduler.has_unfinished_requests()
     return store_jobs
+
+
+def _store_in_flight(scheduler) -> set[int]:
+    return set(_pending_store_jobs(scheduler))
 
 
 def _report_raw_events(manager: MagicMock, raw_events: list[OffloadingEvent]) -> None:
@@ -4009,10 +4022,12 @@ def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("promotes", [True, False])
 def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
-    # A flushed job may still write its released chunk until every worker
-    # reports it (a late DMA), so the manager promotes into no chunk meanwhile.
+    # A flushed job may still touch its chunk until every worker reports it
+    # (a late DMA), so the manager keeps those chunks off its free list and
+    # no promotion may claim one meanwhile.
     scheduler, manager = _make_tiering_engine_scheduler(
-        [{"type": "example"}] if promotes else []
+        [{"type": "example"}] if promotes else [],
+        cpu_bytes_to_use=4 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
     )
     try:
         flushed = _store_in_flight(scheduler)
@@ -4029,7 +4044,9 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
         # The engine must keep stepping until the flushed jobs report, even
         # with no request left: the flush still has to reach the workers.
         assert scheduler.has_requests()
-        assert manager.lookup([key], ctx)[0] is LookupResult.MISS
+        # All 4 primary chunks are held for the flushed stores, so promoting
+        # from the secondary tier cannot allocate a primary slot yet.
+        assert manager.commit_hits([key], [4], ctx) is None
         output = scheduler.schedule()
         meta = output.kv_connector_metadata
         assert isinstance(meta, OffloadingConnectorMetadata)
@@ -4037,7 +4054,7 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
         _report_jobs(scheduler, output, flushed)
 
         assert not scheduler.has_requests()
-        promoted = manager.lookup([key], ctx)[0] is not LookupResult.MISS
+        promoted = manager.commit_hits([key], [4], ctx) is not None
         assert promoted is promotes
         manager.on_request_finished(ctx)
     finally:
@@ -4045,11 +4062,13 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
 
 
 @pytest.mark.parametrize("fatal_before_reset", [False, True])
-def test_cache_reset_never_promotes_after_a_flushed_job_fails_fatally(
+def test_cache_reset_quarantines_fatal_chunks_from_promotions(
     fatal_before_reset: bool,
 ):
     scheduler, manager = _make_tiering_engine_scheduler(
-        [{"type": "example"}], num_workers=2
+        [{"type": "example"}],
+        num_workers=2,
+        cpu_bytes_to_use=4 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
     )
     try:
         flushed = _store_in_flight(scheduler)
@@ -4069,10 +4088,10 @@ def test_cache_reset_never_promotes_after_a_flushed_job_fails_fatally(
         _report_jobs(scheduler, scheduler.schedule(), flushed)
 
         assert not scheduler.has_requests()
-        assert manager.lookup([key], ctx)[0] is LookupResult.MISS
+        assert manager.commit_hits([key], [4], ctx) is None
         assert scheduler.reset_prefix_cache(reset_connector=True)
         assert not scheduler.has_requests()
-        assert manager.lookup([key], ctx)[0] is LookupResult.MISS
+        assert manager.commit_hits([key], [4], ctx) is None
         manager.on_request_finished(ctx)
     finally:
         scheduler.shutdown()
@@ -4250,6 +4269,270 @@ def test_cache_reset_fence_held_too_long_warns_on_idle_steps(monkeypatch):
         logger.warning_once.assert_called_once()
     finally:
         scheduler.shutdown()
+
+
+def _cpu_chunk_ids(jobs: dict[int, TransferJob], *, is_load: bool) -> list[int]:
+    ids: list[int] = []
+    for job in jobs.values():
+        spec = job.src_spec if is_load else job.dst_spec
+        assert isinstance(spec, CPULoadStoreSpec)
+        ids.extend(spec.block_ids.tolist())
+    return ids
+
+
+def test_cache_reset_holds_stores_until_flushed_jobs_report():
+    """Stores must not reuse CPU chunks held by a cache reset until every
+    worker reports the flushed transfers; running requests resume afterwards."""
+    scheduler, _ = _make_tiering_engine_scheduler(
+        [],
+        num_workers=2,
+        cpu_bytes_to_use=4 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+    )
+    try:
+        stored = _pending_store_jobs(scheduler, request_id=1, common_prefix_len=16)
+        for _ in range(2):
+            _report_jobs(scheduler, scheduler.schedule(), set(stored))
+
+        # Start an async load of all 4 CPU chunks and leave it in flight.
+        assert scheduler.reset_prefix_cache(reset_connector=False)
+        req2 = create_request(
+            request_id=2,
+            num_tokens=16,
+            common_prefix_len=16,
+            block_size=4,
+            max_tokens=1,
+        )
+        scheduler.add_request(req2)
+        out = scheduler.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata) and meta.load_jobs
+        flushed = set(meta.load_jobs)
+        flushed_ids = sorted(_cpu_chunk_ids(meta.load_jobs, is_load=True))
+        assert len(flushed_ids) == 4
+        scheduler.update_from_output(out, create_model_runner_output([]))
+
+        scheduler.finish_requests([req2.request_id], RequestStatus.FINISHED_ABORTED)
+        scheduler.reset_prefix_cache(reset_connector=True)
+
+        # While the 2 workers report one by one, no store may reuse the held ids.
+        req3 = create_request(request_id=3, num_tokens=16, block_size=4, max_tokens=3)
+        scheduler.add_request(req3)
+        for step_idx in range(2):
+            out = scheduler.schedule()
+            meta = out.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            if step_idx == 0:
+                assert meta.jobs_to_flush == flushed
+            assert not meta.store_jobs
+            scheduler.update_from_output(
+                out,
+                create_model_runner_output(
+                    [req3],
+                    finished_recving={req2.request_id} if step_idx == 1 else None,
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(flushed, 1)
+                    ),
+                ),
+            )
+
+        # Both workers reported; the running request resumes storing.
+        out = scheduler.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata) and meta.store_jobs
+        assert sorted(_cpu_chunk_ids(meta.store_jobs, is_load=False)) == flushed_ids
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("fatal_before_reset", [False, True])
+def test_cache_reset_quarantines_fatal_chunks_without_poisoning_later_resets(
+    fatal_before_reset: bool,
+):
+    scheduler, manager = _make_tiering_engine_scheduler(
+        [],
+        num_workers=2,
+        cpu_bytes_to_use=8 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+    )
+    try:
+        jobs_a = _pending_store_jobs(scheduler, request_id=0)
+        flushed_a = set(jobs_a)
+        ids_a = set(_cpu_chunk_ids(jobs_a, is_load=False))
+        assert len(ids_a) == 4
+
+        if fatal_before_reset:
+            _report_jobs(scheduler, scheduler.schedule(), flushed_a, fatal=True)
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+        if not fatal_before_reset:
+            _report_jobs(scheduler, scheduler.schedule(), flushed_a, fatal=True)
+        assert scheduler.has_requests()
+        _report_jobs(scheduler, scheduler.schedule(), flushed_a)
+        assert not scheduler.has_requests()
+        assert manager.primary_tier.get_num_available_chunks() == 4
+
+        # An independent later reset that flushes healthy stores must return
+        # those chunks once reported while keeping the fatal chunks quarantined.
+        jobs_b = _pending_store_jobs(scheduler, request_id=1)
+        flushed_b = set(jobs_b)
+        ids_b = set(_cpu_chunk_ids(jobs_b, is_load=False))
+        assert len(ids_b) == 4 and ids_b.isdisjoint(ids_a)
+
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+        assert manager.primary_tier.get_num_available_chunks() == 0
+        for _ in range(2):
+            _report_jobs(scheduler, scheduler.schedule(), flushed_b)
+        assert not scheduler.has_requests()
+        assert manager.primary_tier.get_num_available_chunks() == 4
+        assert manager.primary_tier._quarantined_chunk_ids == ids_a
+    finally:
+        scheduler.shutdown()
+
+
+def test_cache_reset_overlapping_resets_hold_both_sets_until_all_report():
+    """A second reset while the first fence is open adds its flushed chunks
+    to the held set; completing the second job first must not release either
+    set until the first job also reports."""
+    scheduler, manager = _make_tiering_engine_scheduler(
+        [],
+        cpu_bytes_to_use=8 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+    )
+    try:
+        jobs_a = _pending_store_jobs(scheduler, request_id=1, common_prefix_len=16)
+        ids_a = set(_cpu_chunk_ids(jobs_a, is_load=False))
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+
+        # Same prompt allocates into the 4 unheld slots before A reports.
+        jobs_b = _pending_store_jobs(scheduler, request_id=2, common_prefix_len=16)
+        ids_b = set(_cpu_chunk_ids(jobs_b, is_load=False))
+        assert len(ids_b) == 4 and ids_b.isdisjoint(ids_a)
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+        assert manager.primary_tier.get_num_available_chunks() == 0
+
+        # Report B first: A is still in flight, so all 8 chunks stay held.
+        _report_jobs(scheduler, scheduler.schedule(), set(jobs_b))
+        assert scheduler.has_requests()
+        assert manager.primary_tier.get_num_available_chunks() == 0
+
+        # Once A also reports, all 8 chunks return to the free pool.
+        _report_jobs(scheduler, scheduler.schedule(), set(jobs_a))
+        assert not scheduler.has_requests()
+        assert manager.primary_tier.get_num_available_chunks() == 8
+    finally:
+        scheduler.shutdown()
+
+
+def test_cache_reset_preserves_finished_tail_drain_while_fence_held():
+    """A request that finishes while all CPU chunks are reset-held drains its
+    tail once workers report the flushed jobs, even when the engine is idle."""
+    scheduler, _ = _make_tiering_engine_scheduler(
+        [],
+        cpu_bytes_to_use=4 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+    )
+    try:
+        flushed = _store_in_flight(scheduler)
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+
+        req = create_request(request_id=2, num_tokens=16, block_size=4, max_tokens=1)
+        scheduler.add_request(req)
+        out = scheduler.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        assert meta.jobs_to_flush == flushed and not meta.store_jobs
+        scheduler.update_from_output(out, create_model_runner_output([req]))
+        assert req.is_finished()
+
+        # Report the flushed job on an idle engine while req is draining.
+        out = scheduler.schedule()
+        assert isinstance(out.kv_connector_metadata, OffloadingConnectorMetadata)
+        assert not out.kv_connector_metadata.store_jobs
+        _report_jobs(scheduler, out, flushed)
+
+        # The drain wakes the idle engine on the next step and stores the tail.
+        assert scheduler.has_requests()
+        out = scheduler.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata) and meta.store_jobs
+        assert sorted(_cpu_chunk_ids(meta.store_jobs, is_load=False)) == [0, 1, 2, 3]
+        _report_jobs(scheduler, out, set(meta.store_jobs))
+        assert not scheduler.has_requests()
+    finally:
+        scheduler.shutdown()
+
+
+def test_cache_reset_allows_preemption_spills_on_unheld_chunks():
+    """ON_PREEMPTION spills still run while a reset fence is active and allocate
+    only chunks outside the reset-held set."""
+    scheduler, _ = _make_tiering_engine_scheduler(
+        [],
+        num_blocks=16,
+        cpu_bytes_to_use=8 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+        store_trigger="on_preemption",
+    )
+    pool = scheduler.kv_cache_manager.block_pool
+
+    def spill(req, *, expected_flush: set[int] | None = None) -> dict[int, TransferJob]:
+        scheduler.add_request(req)
+        out = scheduler.schedule()
+        if expected_flush is not None:
+            meta = out.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            assert meta.jobs_to_flush == expected_flush
+        scheduler.update_from_output(out, create_model_runner_output([req]))
+        held_gpu = pool.get_new_blocks(pool.get_num_free_blocks())
+        try:
+            out = scheduler.schedule()
+            assert out.preempted_req_ids == {req.request_id}
+            meta = out.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata) and meta.store_jobs
+            scheduler.update_from_output(out, create_model_runner_output([]))
+            return meta.store_jobs
+        finally:
+            pool.free_blocks(held_gpu)
+
+    try:
+        req1 = create_request(request_id=1, num_tokens=16, block_size=4, max_tokens=2)
+        flushed_jobs = spill(req1)
+        flushed_ids = set(_cpu_chunk_ids(flushed_jobs, is_load=False))
+        assert len(flushed_ids) == 4
+        scheduler.finish_requests([req1.request_id], RequestStatus.FINISHED_ABORTED)
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+
+        # 5 chunks requested against 4 unheld slots: must spill only into unheld.
+        req2 = create_request(request_id=2, num_tokens=20, block_size=4, max_tokens=2)
+        spill_jobs = spill(req2, expected_flush=set(flushed_jobs))
+        spill_ids = set(_cpu_chunk_ids(spill_jobs, is_load=False))
+        assert len(spill_ids) == 4 and spill_ids.isdisjoint(flushed_ids)
+    finally:
+        scheduler.shutdown()
+
+
+def test_cache_reset_allows_handoff_stores_on_unheld_chunks():
+    """ON_HANDOFF stores still run while a reset fence is active and allocate
+    only chunks outside the reset-held set."""
+    manager = CPUOffloadingManager(num_chunks=2)
+    scheduler = _make_partial_tail_scheduler(manager=manager)
+    scheduler.bind_core_block_ids(lambda _req_id: ([11, 12], [0, 21]))
+
+    def handoff(req_id: str, block_id: int) -> set[int]:
+        req = _make_real_partial_tail_request(scheduler, request_id=req_id)
+        req.num_computed_tokens = 16
+        step = SchedulerOutput.make_empty()
+        step.kv_connector_block_state = KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids={}.__getitem__,
+            boundary_state_offloads={req_id: [(1, block_id, 16)]},
+        )
+        meta = scheduler.build_connector_meta(step)
+        assert isinstance(meta, OffloadingConnectorMetadata) and meta.store_jobs
+        return set(_cpu_chunk_ids(meta.store_jobs, is_load=False))
+
+    flushed_ids = handoff("req1", 98)
+    assert len(flushed_ids) == 1
+
+    scheduler.reset_cache()
+    assert manager.get_num_available_chunks() == 1
+
+    handoff_ids = handoff("req2", 99)
+    assert len(handoff_ids) == 1 and handoff_ids.isdisjoint(flushed_ids)
 
 
 def test_scheduler_reports_allocation_failure(request_runner):
@@ -9013,8 +9296,9 @@ def test_reset_cache(request_runner, async_scheduling: bool):
     # Reset the cache
     runner.scheduler_connector.reset_cache()
 
-    # manager.reset_cache() must be called exactly once.
+    # manager.reset_cache() must be called once with the flushed jobs' keys.
     runner.manager.reset_cache.assert_called_once()
+    assert runner.manager.reset_cache.call_args.args[0]
 
     # In-flight load jobs must be queued for flushing to prevent CUDA stream
     # races between old loads and new post-reset stores.

@@ -35,7 +35,7 @@ from vllm.v1.kv_offload.base import (
     ScheduleEndContext,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.base import (
@@ -3722,11 +3722,14 @@ class TestReconnectBackoff:
 
 
 # ---------------------------------------------------------------------------
-# Serving a peer while a cache reset holds promotions
+# Serving a peer while a cache reset holds primary chunks
 # ---------------------------------------------------------------------------
 
 
-def test_held_promotions_answer_peer_lookups_with_miss(monkeypatch, manager_lock):
+@pytest.mark.parametrize("num_held", [4, 3])
+def test_reset_held_chunks_protect_peer_promotions(
+    monkeypatch, manager_lock, num_held: int
+):
     consumer, server = _build_paired_managers(manager_lock)
     region = _mock_mmap_region(4)
     example = ExampleSecondaryTierManager(
@@ -3772,19 +3775,47 @@ def test_held_promotions_answer_peer_lookups_with_miss(monkeypatch, manager_lock
         return consumer.lookup([key], ctx)[0]
 
     try:
-        tiering.reset_cache()
-        assert peer_lookup("req-held") is LookupResult.MISS
-        assert promotions == []
+        local_ctx = ReqContext(req_id="local-store")
+        flushed = [OffloadKey(f"flushed-{i}".encode()) for i in range(num_held)]
+        tiering.on_new_request(local_ctx)
+        store = tiering.prepare_store(
+            flushed,
+            positions_for(flushed),
+            local_ctx,
+            trigger=StoreTrigger.ON_COMPUTE,
+        )
+        assert store is not None and isinstance(store.store_spec, CPULoadStoreSpec)
+        held_ids = set(store.store_spec.chunk_ids.tolist())
+        tiering.reset_cache(flushed)
 
-        tiering.on_reset_flushed()
-        assert peer_lookup("req-released") is LookupResult.HIT
-        assert promotions == []
-        params = _remote_kv_source_kv_params("B", 2, "req-released")
-        consumer.submit_load(_job_metadata(7, [key], [0], params))
+        assert peer_lookup("req-held") is LookupResult.HIT
+        held_params = _remote_kv_source_kv_params("B", 2, "req-held")
+        consumer.submit_load(
+            _job_metadata(6, [key], [0], held_params, req_id="req-held")
+        )
         tiering.on_schedule_end(step_end)
-        assert [job.keys for job in promotions] == [[key]]
-        tiering.on_schedule_end(step_end)
-        assert list(consumer.get_finished_jobs()) == [JobResult(7, True)]
+        if num_held == 4:
+            # All slots held: fetch fails cleanly with no promotion, then
+            # succeeds for a fresh request after on_reset_flushed().
+            assert list(consumer.get_finished_jobs()) == [JobResult(6, False)]
+            assert promotions == []
+
+            tiering.on_reset_flushed()
+            assert peer_lookup("req-released") is LookupResult.HIT
+            params = _remote_kv_source_kv_params("B", 2, "req-released")
+            consumer.submit_load(
+                _job_metadata(7, [key], [0], params, req_id="req-released")
+            )
+            tiering.on_schedule_end(step_end)
+            assert [job.keys for job in promotions] == [[key]]
+            tiering.on_schedule_end(step_end)
+            assert list(consumer.get_finished_jobs()) == [JobResult(7, True)]
+        else:
+            # Spare slot available: peer promotion uses only the unheld chunk.
+            assert [job.keys for job in promotions] == [[key]]
+            assert set(promotions[0].chunk_ids.tolist()).isdisjoint(held_ids)
+            tiering.on_schedule_end(step_end)
+            assert list(consumer.get_finished_jobs()) == [JobResult(6, True)]
     finally:
         tiering.shutdown()
 
