@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Hopper and B300 sparse attention using FlashInfer and Triton."""
+"""NVIDIA sparse attention using FlashInfer and Triton."""
 
 import functools
 from dataclasses import replace
@@ -68,6 +68,11 @@ def _num_sms(device: torch.device) -> int:
 
 @functools.cache
 def _shared_adapter(device: torch.device):
+    if torch.cuda.get_device_capability(device) == (8, 0):
+        from .sm80_sparse import SM80Sparse
+
+        return SM80Sparse(device)
+
     from .flashinfer_sparse import Step5FlashInferSparse
 
     return Step5FlashInferSparse(device)
@@ -436,6 +441,14 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
             kv_sharing_target_layer_name=self.kv_sharing_target_layer_name,
             sinks=self.sinks,
         )
+        self.sm80 = capability == DeviceCapability(8, 0)
+        if self.sm80:
+            if self.kv_cache_dtype not in (None, "auto", "bfloat16"):
+                raise NotImplementedError("Step5 SM80 DSA requires BF16 KV")
+            if num_kv_heads != 1 or num_heads != 8:
+                raise NotImplementedError(
+                    "Step5 SM80 DSA requires 8 query heads and 1 KV head per rank"
+                )
         self.sparse_topk = sparse_config.topk
         self.indexer_heads = (
             sparse_config.sparse_indexer_num_heads // sparse_config.index_tp_size
@@ -675,6 +688,16 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
             positions = _upload(host_positions, device)
         table = attn_metadata.block_table[:count]
         num_regions = (int(lengths.max()) + 7) // 8
+        if self.sm80:
+            plan = build_prefill_groups(
+                attn_metadata.slot_mapping[:n],
+                positions,
+                owners,
+                attn_metadata.query_start_loc[: count + 1],
+            )
+            # Bucket the score width to bound JIT variants during chunked prefill.
+            capacity = 1 << (num_regions - 1).bit_length()
+            return owners, positions, capacity, plan
         groups, block_size = layout.groups, layout.block_size
         # FP8 and multi-group (strided) caches cannot feed the paged FA2
         # kernels directly; stage live pages into dense BF16 per layer
@@ -777,6 +800,19 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
         n = query.shape[0]
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Step5 prefill requires a breakable CUDA graph")
+        if self.sm80:
+            self.adapter.prefill(
+                self,
+                query,
+                kv_cache,
+                attn_metadata,
+                output[:n],
+                dsa_proxy_query,
+                dsa_proxy_key,
+                dsa_proxy_weights,
+                dsa_proxy_z,
+            )
+            return output
         table = attn_metadata.block_table[: attn_metadata.num_actual_reqs]
         (
             owners,
@@ -1066,6 +1102,10 @@ class Step5DSAAttentionBackend(Step5SplitKVFlashAttentionBackend):
         use_mm_prefix,
         device_capability,
     ):
+        if device_capability == DeviceCapability(8, 0) and (
+            dtype != torch.bfloat16 or kv_cache_dtype not in (None, "auto", "bfloat16")
+        ):
+            return "Step5 SM80 DSA requires BF16 activations and BF16 KV"
         return super().supports_combination(
             head_size,
             dtype,
@@ -1121,6 +1161,7 @@ class Step5DSAAttentionBackend(Step5SplitKVFlashAttentionBackend):
         ):
             return capability in _PRIMS_TS_CAPABILITIES
         return capability in (
+            DeviceCapability(8, 0),
             DeviceCapability(9, 0),
             DeviceCapability(10, 0),
             DeviceCapability(10, 3),
