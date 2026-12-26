@@ -45,9 +45,8 @@ def get_kv_cache_lookup(
     ):
         return None
 
-    reaches: list[int | None] = []
-    draft_windows = []
-    for i, group in enumerate(manager.kv_cache_config.kv_cache_groups):
+    windows: list[tuple[int, bool] | None] = []
+    for group in manager.kv_cache_config.kv_cache_groups:
         if not group.prefix_cacheable or group.prefix_replay_tokens:
             return None
         cls = group.manager_cls
@@ -69,10 +68,8 @@ def get_kv_cache_lookup(
             for spec in group.kv_cache_specs.values()
         ):
             return None
-        if cls is DFlashSlidingWindowManager:
-            draft_windows.append(i)
-        reaches.append(
-            group.sliding_window_reach
+        windows.append(
+            (group.sliding_window_reach, cls is DFlashSlidingWindowManager)
             if issubclass(cls, SlidingWindowManager)
             else None
         )
@@ -94,7 +91,6 @@ def get_kv_cache_lookup(
     return {
         "scheduled_spec_tokens": scheduler.num_spec_tokens,
         "partial_hash_hits": manager.enable_partial_hash_hits,
-        "window_reaches": reaches,
-        "draft_window_groups": draft_windows,
+        "windows": windows,
         "connector_metadata": metadata or None,
     }

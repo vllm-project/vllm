@@ -74,8 +74,8 @@ pub struct KvCacheGroupMetadata {
 pub struct KvCacheLookup {
     pub scheduled_spec_tokens: u32,
     pub partial_hash_hits: bool,
-    pub window_reaches: Vec<Option<u32>>,
-    pub draft_window_groups: Vec<u32>,
+    /// (Reach in tokens, draft-only window) per cache group.
+    pub windows: Vec<Option<(u32, bool)>>,
     pub connector_metadata: Option<serde_json::Value>,
 }
 

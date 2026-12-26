@@ -644,12 +644,18 @@ ready_response = EngineCoreReadyResponse(
         max_queue_size=100_000,
         topic="kv",
     ),
-    kv_cache_groups=[{"group_idx": 0, "kind": "full_attention", "block_size": 16}],
+    kv_cache_groups=[
+        {
+            "group_idx": 0,
+            "kind": "sliding_window",
+            "block_size": 16,
+            "sliding_window": 32,
+        }
+    ],
     kv_cache_lookup={
         "scheduled_spec_tokens": 0,
         "partial_hash_hits": True,
-        "window_reaches": [None],
-        "draft_window_groups": [],
+        "windows": [(31, True)],
         "connector_metadata": None,
     },
     vllm_config={

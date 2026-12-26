@@ -4685,8 +4685,10 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             num_lookahead_tokens: 1,
         })
     );
-    assert_eq!(ready_response.kv_cache_groups[0].kind, "full_attention");
-    assert!(ready_response.kv_cache_lookup.unwrap().partial_hash_hits);
+    assert_eq!(ready_response.kv_cache_groups[0].kind, "sliding_window");
+    let lookup = ready_response.kv_cache_lookup.unwrap();
+    assert!(lookup.partial_hash_hits);
+    assert_eq!(lookup.windows, [Some((31, true))]);
     let kv_events_config = ready_response.kv_events_config.expect("KV events config should decode");
     assert!(kv_events_config.enable_kv_cache_events);
     assert_eq!(kv_events_config.publisher, "zmq");

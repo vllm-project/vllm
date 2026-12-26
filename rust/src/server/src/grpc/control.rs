@@ -596,7 +596,7 @@ pub(super) fn kv_event_discovery(
 
     const MAX_SIZE: usize = 4 * 1024 * 1024;
     let mut response = pb::GetKvEventSourcesResponse {
-        sources: ready.iter().flat_map(|response| kv_event_sources(response)).collect(),
+        sources: ready.iter().copied().flat_map(kv_event_sources).collect(),
         cache_metadata: Some(kv_cache_metadata(ready, true).unwrap_or_default()),
     };
     // Keep required prefill backoff when trimming optional connector data.
@@ -628,14 +628,13 @@ fn kv_cache_metadata(
             || !matches!(prefix.hash_algo.as_str(), "sha256" | "sha256_cbor")
             || prefix.none_hash.0.len() != 32
             || groups.is_empty()
-            || groups.len() != lookup.window_reaches.len()
-            || lookup.draft_window_groups.iter().any(|&id| id as usize >= groups.len())
+            || groups.len() != lookup.windows.len()
         {
             return None;
         }
         let mut metadata = Vec::with_capacity(groups.len());
-        for (index, group) in groups.iter().enumerate() {
-            if group.group_idx as usize != index {
+        for (group, window) in groups.iter().zip(&lookup.windows) {
+            if group.group_idx as usize != metadata.len() {
                 return None;
             }
             metadata.push(pb::KvCacheGroup {
@@ -643,8 +642,8 @@ fn kv_cache_metadata(
                 kind: group.kind.clone(),
                 block_size: group.block_size,
                 sliding_window: group.sliding_window,
-                window_reach: lookup.window_reaches[index],
-                draft_window: lookup.draft_window_groups.contains(&group.group_idx),
+                window_reach: window.map(|(reach, _)| reach),
+                draft_window: window.is_some_and(|(_, draft)| draft),
             });
         }
         ranks.push(pb::KvCacheRank {

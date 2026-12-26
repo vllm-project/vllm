@@ -4015,19 +4015,12 @@ async fn control_aggregates_multi_engine_capacity() {
 #[test]
 fn kv_event_sources_only_include_complete_publisher_bound_layouts() {
     let ready_for_rank = |rank| {
-        let mut ready = default_ready_response();
-        ready.data_parallel_rank = rank;
-        ready.kv_events_config = Some(KvEventsConfig {
-            enable_kv_cache_events: true,
-            publisher: "zmq".to_string(),
-            endpoint: format!("tcp://*:{}", 5557 + rank),
-            replay_endpoint: Some(format!("tcp://*:{}", 6557 + rank)),
-            buffer_steps: 10_000,
-            hwm: 100_000,
-            max_queue_size: 100_000,
-            topic: format!("worker-{rank}"),
-            frontend_endpoint: Some(format!("ipc:///tmp/kv-{rank}")),
-        });
+        let mut ready = kv_event_ready(rank);
+        let config = ready.kv_events_config.as_mut().unwrap();
+        config.enable_kv_cache_events = true;
+        config.publisher = "zmq".to_string();
+        config.topic = format!("worker-{rank}");
+        config.frontend_endpoint = Some(format!("ipc:///tmp/kv-{rank}"));
         ready.prefix_hash_config = Some(PrefixHashConfig {
             hash_algo: "sha256_cbor".into(),
             hash_block_size: 16,
@@ -4043,8 +4036,7 @@ fn kv_event_sources_only_include_complete_publisher_bound_layouts() {
         ready.kv_cache_lookup = Some(KvCacheLookup {
             scheduled_spec_tokens: 2,
             partial_hash_hits: false,
-            window_reaches: vec![Some(33)],
-            draft_window_groups: vec![0],
+            windows: vec![Some((33, true))],
             connector_metadata: None,
         });
         ready
@@ -4094,22 +4086,26 @@ fn kv_event_sources_only_include_complete_publisher_bound_layouts() {
     unavailable(&first);
 }
 
-#[test]
-fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
+fn kv_event_ready(rank: u32) -> EngineCoreReadyResponse {
     let mut ready = default_ready_response();
-    ready.data_parallel_rank = 2;
+    ready.data_parallel_rank = rank;
     ready.kv_events_config = Some(KvEventsConfig {
         enable_kv_cache_events: false,
         publisher: "null".to_string(),
-        endpoint: "tcp://*:5559".to_string(),
-        replay_endpoint: Some("tcp://*:5560".to_string()),
+        endpoint: format!("tcp://*:{}", 5555 + 2 * rank),
+        replay_endpoint: Some(format!("tcp://*:{}", 5556 + 2 * rank)),
         buffer_steps: 10_000,
         hwm: 100_000,
         max_queue_size: 100_000,
         topic: "kv".to_string(),
         frontend_endpoint: None,
     });
+    ready
+}
 
+#[test]
+fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
+    let mut ready = kv_event_ready(2);
     assert!(kv_event_sources(&ready).is_empty());
 
     let config = ready.kv_events_config.as_mut().unwrap();
