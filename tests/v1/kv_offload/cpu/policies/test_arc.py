@@ -401,3 +401,38 @@ def test_arc_manager_store_with_many_retained_chunks_stays_o_k():
     assert wrapped[0][1].yielded == 0
     assert wrapped[1][1].yielded == 0
     assert wrapped[0][0].yielded + wrapped[1][0].yielded == 8
+
+
+def test_arc_insert_batch_matches_per_key_insert():
+    single = ARCCachePolicy(16)
+    batched = ARCCachePolicy(16)
+    ctx = ReqContext(req_id="arc-batch")
+    keys = [_key(i) for i in range(6)]
+    positions = {keys[i]: (i + 1) * 16 for i in range(5)}
+    # Seed ghost lists so both policies exercise b1/b2 removal on insert.
+    for p in (single, batched):
+        p.b1[keys[0]] = None
+        p.b2[keys[1]] = None
+
+    for i, key in enumerate(keys):
+        single.insert(key, ChunkStatus(i), positions.get(key), ctx)
+    batched.insert_batch(keys, [ChunkStatus(i) for i in range(6)], positions, ctx)
+
+    assert list(single.t1) == list(batched.t1)
+    assert single._ranks == batched._ranks
+    assert single._next_rank == batched._next_rank
+    assert single._running == batched._running
+    assert single._running_by_request["arc-batch"].entries == (
+        batched._running_by_request["arc-batch"].entries
+    )
+    assert not batched.b1 and not batched.b2
+    _assert_index_invariant(batched)
+
+    for p in (single, batched):
+        for key in keys:
+            p.t1[key].ref_cnt = 0
+        p.mark_evictable(keys)
+    _assert_index_invariant(batched)
+    assert [k for k, _ in single.evict(6, set()) or []] == [
+        k for k, _ in batched.evict(6, set()) or []
+    ]

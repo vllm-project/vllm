@@ -500,6 +500,70 @@ def test_lru_negative_eviction_count_keeps_entries():
     assert policy.evict(1, set()) == [(key, chunk)]
 
 
+def test_chunk_status_is_not_gc_tracked_and_preserves_defaults():
+    import gc
+
+    chunk = ChunkStatus(42)
+    assert gc.is_tracked(chunk) is False
+    assert chunk.chunk_id == 42
+    assert chunk.ref_cnt == -1
+    assert chunk.lease_cnt == 0
+    assert chunk.ready_time == 0.0
+    assert chunk.last_demand_time == 0.0
+    assert chunk.ever_used is False
+    assert chunk.invalidated is False
+    assert chunk.is_ready is False
+    assert chunk.retained is False
+    chunk.ref_cnt = 0
+    chunk.lease_cnt = 1
+    assert chunk.is_ready is True
+    assert chunk.retained is True
+
+
+def test_lru_insert_batch_matches_per_key_insert():
+    single = LRUCachePolicy(16)
+    batched = LRUCachePolicy(16)
+    ctx = ReqContext(req_id="batch-req")
+    keys = [_key(i) for i in range(6)]
+    positions = {keys[i]: (i + 1) * 16 for i in range(4)}
+
+    for i, key in enumerate(keys):
+        single.insert(key, ChunkStatus(i), positions.get(key), ctx)
+    batched.insert_batch(keys, [ChunkStatus(i) for i in range(6)], positions, ctx)
+
+    assert _state(single) == _state(batched)
+    _assert_index_invariant(batched)
+
+    for p in (single, batched):
+        for key in keys:
+            p.chunks[key].ref_cnt = 0
+        p.mark_evictable(keys)
+
+    assert _state(single) == _state(batched)
+    _assert_index_invariant(batched)
+
+
+def test_lru_mark_evictable_handles_reindex_and_mixed_retention():
+    policy = LRUCachePolicy(16)
+    ctx = ReqContext(req_id="mix")
+    keys = [_key(i) for i in range(5)]
+    positions = {k: (i + 1) * 16 for i, k in enumerate(keys)}
+    for i, key in enumerate(keys):
+        chunk = ChunkStatus(i)
+        chunk.ref_cnt = 0
+        if i in (1, 3):
+            chunk.lease_cnt = 1
+        policy.insert(key, chunk, positions[key], ctx)
+    # Re-indexing already evictable keys alongside duplicate entries must stay valid.
+    policy.mark_evictable([keys[0], keys[1], keys[1], keys[2], keys[3], keys[4]])
+    _assert_index_invariant(policy)
+    evicted = policy.evict(5, set())
+    assert evicted is not None
+    # Unretained tails first (4, 2, 0), then retained tails first (3, 1).
+    assert [k for k, _ in evicted] == [keys[4], keys[2], keys[0], keys[3], keys[1]]
+    _assert_index_invariant(policy)
+
+
 def _ready_chunk(chunk_id: int) -> ChunkStatus:
     chunk = ChunkStatus(chunk_id)
     chunk.ref_cnt = 0

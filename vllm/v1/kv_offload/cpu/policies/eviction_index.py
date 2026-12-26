@@ -3,7 +3,8 @@
 import bisect
 import heapq
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from itertools import chain
 from typing import Generic, TypeAlias, TypeVar
 
 from vllm.v1.kv_offload.base import OffloadKey
@@ -67,6 +68,14 @@ class _SortedEntries(Generic[_RankT]):
 
     def remove(self, entry: _IndexEntry[_RankT]) -> None:
         lists, maxes = self._lists, self._maxes
+        if lists and lists[0][0] == entry:
+            sublist = lists[0]
+            del sublist[0]
+            self._len -= 1
+            if not sublist:
+                del lists[0]
+                del maxes[0]
+            return
         i = bisect.bisect_left(maxes, entry)
         if i == len(maxes):
             raise ValueError(f"{entry!r} not in index")
@@ -109,16 +118,52 @@ class EvictionIndex(Generic[_RankT]):
             if (rank, key) > (tail[last_key], last_key):
                 tail[key] = rank
                 return
-        elif not self.sorted_ranks:
+        elif not self.sorted_ranks or (rank, key) > self.sorted_entries._maxes[-1]:
             tail[key] = rank
             return
         self.sorted_entries.add((rank, key))
         self.sorted_ranks[key] = rank
 
+    def add_sorted(self, entries: Sequence[_IndexEntry[_RankT]]) -> None:
+        """Insert distinct entries already sorted in strictly ascending order."""
+        if not entries:
+            return
+        tail = self.tail
+        if tail:
+            last_key = next(reversed(tail))
+            bound: _IndexEntry[_RankT] | None = (tail[last_key], last_key)
+        elif self.sorted_ranks:
+            bound = self.sorted_entries._maxes[-1]
+        else:
+            bound = None
+
+        if bound is None or entries[0] > bound:
+            for rank, key in entries:
+                tail[key] = rank
+            return
+
+        sorted_add = self.sorted_entries.add
+        sorted_ranks = self.sorted_ranks
+        for i, entry in enumerate(entries):
+            if entry > bound:
+                for rank, key in entries[i:]:
+                    tail[key] = rank
+                return
+            sorted_add(entry)
+            sorted_ranks[entry[1]] = entry[0]
+
     def __iter__(self) -> Iterator[_IndexEntry[_RankT]]:
-        tail_entries = ((rank, key) for key, rank in self.tail.items())
         if not self.sorted_ranks:
-            return tail_entries
+            return ((rank, key) for key, rank in self.tail.items())
+        if not self.tail:
+            return iter(self.sorted_entries)
+        tail_entries = ((rank, key) for key, rank in self.tail.items())
+        first_tail_key = next(iter(self.tail))
+        if self.sorted_entries._maxes[-1] < (
+            self.tail[first_tail_key],
+            first_tail_key,
+        ):
+            return chain(self.sorted_entries, tail_entries)
         return heapq.merge(self.sorted_entries, tail_entries)
 
     def clear(self) -> None:

@@ -535,6 +535,9 @@ class RequestOffloadState:
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
     # Context captured at request_finished() and reused by post-finish calls.
     finished_context: ReqContext | None = None
+    # Cached ReqContext for the request's own load_tier_filter, reused across
+    # same-step manager calls while the request counters remain unchanged.
+    _cached_req_context: ReqContext | None = None
     # Positions of the partial-tail keys selected for a load or a store, without
     # those that end a chunk of their group.
     boundary_keys: dict[OffloadKey, int] = field(default_factory=dict)
@@ -599,18 +602,44 @@ class RequestOffloadState:
         the request's own for this call."""
         if self.finished_context is not None:
             return self.finished_context
+        req = self.req
         if load_tier_filter is None:
-            load_tier_filter = self.load_tier_filter
+            cached = self._cached_req_context
+            if (
+                cached is not None
+                and cached.num_computed_tokens == req.num_computed_tokens
+                and cached.num_in_flight_tokens == req.num_in_flight_tokens
+                and cached.num_tokens == req.num_tokens
+                and cached.num_prompt_tokens == req.num_prompt_tokens
+                and cached.kv_hints is req.kv_hints
+                and cached.kv_transfer_params is req.kv_transfer_params
+                and cached.session_id == req.session_id
+                and cached.load_tier_filter is self.load_tier_filter
+            ):
+                return cached
+            ctx = ReqContext(
+                req_id=req.request_id,
+                kv_transfer_params=req.kv_transfer_params,
+                kv_hints=req.kv_hints,
+                session_id=req.session_id,
+                load_tier_filter=self.load_tier_filter,
+                num_computed_tokens=req.num_computed_tokens,
+                num_in_flight_tokens=req.num_in_flight_tokens,
+                num_prompt_tokens=req.num_prompt_tokens,
+                num_tokens=req.num_tokens,
+            )
+            self._cached_req_context = ctx
+            return ctx
         return ReqContext(
-            req_id=self.req.request_id,
-            kv_transfer_params=self.req.kv_transfer_params,
-            kv_hints=self.req.kv_hints,
-            session_id=self.req.session_id,
+            req_id=req.request_id,
+            kv_transfer_params=req.kv_transfer_params,
+            kv_hints=req.kv_hints,
+            session_id=req.session_id,
             load_tier_filter=load_tier_filter,
-            num_computed_tokens=self.req.num_computed_tokens,
-            num_in_flight_tokens=self.req.num_in_flight_tokens,
-            num_prompt_tokens=self.req.num_prompt_tokens,
-            num_tokens=self.req.num_tokens,
+            num_computed_tokens=req.num_computed_tokens,
+            num_in_flight_tokens=req.num_in_flight_tokens,
+            num_prompt_tokens=req.num_prompt_tokens,
+            num_tokens=req.num_tokens,
         )
 
     def update_block_id_groups(
@@ -635,26 +664,47 @@ class RequestOffloadState:
         num_allocated_chunks = (
             len(group_state.block_ids) // self.config.blocks_per_chunk
         )
-        num_keyed_chunks = len(group_state.offload_keys)
-        return min(num_chunks, num_allocated_chunks, num_keyed_chunks)
+        offload_keys = group_state.offload_keys
+        if type(offload_keys) is _ChunkKeys and offload_keys.indices is None:
+            num_keyed_chunks = len(offload_keys.hashes) // offload_keys.stride
+        else:
+            num_keyed_chunks = len(offload_keys)
+        if num_allocated_chunks < num_chunks:
+            num_chunks = num_allocated_chunks
+        if num_keyed_chunks < num_chunks:
+            return num_keyed_chunks
+        return num_chunks
 
     @property
     def offload_token_limit(self) -> int | None:
         """Tokens at or past this position are never offloaded."""
-        limits = [self.max_offload_tokens]
-        if self.config.offload_prompt_only:
-            limits.append(self.req.num_prompt_tokens)
-        return min((n for n in limits if n is not None), default=None)
+        max_offload = self.max_offload_tokens
+        if not self.config.offload_prompt_only:
+            return max_offload
+        prompt_tokens = self.req.num_prompt_tokens
+        if max_offload is None or prompt_tokens < max_offload:
+            return prompt_tokens
+        return max_offload
 
     def num_offloadable_tokens(self, num_computed_tokens: int) -> int:
         # Only hashed tokens can be keyed; lookahead hashes lag the tokens.
-        num = min(
-            num_computed_tokens,
-            self.req.num_tokens,
-            len(self.req.block_hashes) * self.config.tokens_per_hash,
-        )
-        limit = self.offload_token_limit
-        return num if limit is None else min(num, limit)
+        req = self.req
+        config = self.config
+        num = num_computed_tokens
+        req_tokens = req.num_tokens
+        if req_tokens < num:
+            num = req_tokens
+        hashed_tokens = len(req.block_hashes) * config.tokens_per_hash
+        if hashed_tokens < num:
+            num = hashed_tokens
+        if config.offload_prompt_only:
+            prompt_tokens = req.num_prompt_tokens
+            if prompt_tokens < num:
+                num = prompt_tokens
+        max_offload = self.max_offload_tokens
+        if max_offload is not None and max_offload < num:
+            return max_offload
+        return num
 
     def boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
         hash_idx = boundary_tokens // self.config.tokens_per_hash - 1

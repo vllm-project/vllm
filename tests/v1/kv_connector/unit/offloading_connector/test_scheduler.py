@@ -5481,6 +5481,62 @@ def test_max_offload_tokens_zero_does_not_record_pending_lookups(request_runner)
     assert list(runner.connector_scheduler.take_events()) == []
 
 
+def test_request_offload_state_limits_storable_chunks_and_cached_context(
+    request_runner,
+):
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        extra_config_overrides={"offload_prompt_only": True},
+    )
+    runner.manager.lookup.side_effect = _lookup_all(LookupResult.MISS)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(
+        token_ids=[1] * 12,
+        kv_transfer_params={"max_offload_tokens": 8},
+    )
+    req_id = str(runner.req_id)
+    req_status = runner.connector_scheduler._req_status[req_id]
+
+    assert req_status.offload_token_limit == 8
+    assert req_status.num_offloadable_tokens(12) == 8
+    req_status.max_offload_tokens = 20
+    assert req_status.offload_token_limit == 12
+    assert req_status.num_offloadable_tokens(16) == 12
+
+    # Cached ReqContext is reused while request state is unchanged, and
+    # invalidated immediately when a tracked counter or override changes.
+    ctx1 = req_status.make_req_context()
+    ctx2 = req_status.make_req_context()
+    assert ctx1 is ctx2
+
+    custom_filter = TierFilter(matchers=())
+    ctx_override = req_status.make_req_context(load_tier_filter=custom_filter)
+    assert ctx_override is not ctx1
+    assert ctx_override.load_tier_filter is custom_filter
+
+    req_status.req.num_computed_tokens += 4
+    ctx3 = req_status.make_req_context()
+    assert ctx3 is not ctx1
+    assert ctx3.num_computed_tokens == req_status.req.num_computed_tokens
+
+    # storable_chunks matches len() for both unsliced _ChunkKeys and sliced keys.
+    group_cfg = req_status.config.kv_group_configs[0]
+    group_state = req_status.group_states[0]
+    group_state.block_ids.extend([1, 2, 3])
+    assert req_status.storable_chunks(group_cfg, group_state, 12) == 3
+    group_state.offload_keys = group_state.offload_keys[:1]
+    assert req_status.storable_chunks(group_cfg, group_state, 12) == 1
+
+    req_status.freeze_context()
+    frozen = req_status.make_req_context()
+    req_status.req.num_computed_tokens += 4
+    assert req_status.make_req_context() is frozen
+
+
 def test_abort_before_hit_uses_placeholder_then_later_hit_heals_removal(
     request_runner,
 ):

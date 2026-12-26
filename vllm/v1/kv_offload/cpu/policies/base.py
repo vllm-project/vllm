@@ -1,43 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import ctypes
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
+
+import msgspec
 
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
 
-class ChunkStatus(ctypes.Structure):
+class ChunkStatus(
+    msgspec.Struct,
+    gc=False,  # type: ignore[call-arg]
+):
     """Offloading status for a single chunk of KV data.
     Holds the following information:
 
+    chunk_id - index of the physical CPU buffer slot.
     ref_cnt - the current number of transfers using this chunk as a source.
         A value of -1 indicates the chunk is not yet ready to be read.
     lease_cnt - the number of leases preferring to keep the chunk resident.
-    chunk_id - index of the physical CPU buffer slot.
     ready_time - monotonic time at which the chunk became readable.
     last_demand_time - monotonic time of the last demand, or ready_time
         if there was none.
     ever_used - whether a GPU load or a peer demanded the chunk.
     invalidated - whether an invalidate hint dropped the chunk while it was
         in use; lookups miss it and it is removed once its transfers complete.
+
+    One is kept per cached CPU chunk, so it is untracked by the cyclic GC:
+    keep fields free of tracked containers.
     """
 
-    _fields_ = [
-        ("ref_cnt", ctypes.c_int32),
-        ("lease_cnt", ctypes.c_int32),
-        ("chunk_id", ctypes.c_int64),
-        ("ready_time", ctypes.c_double),
-        ("last_demand_time", ctypes.c_double),
-        ("ever_used", ctypes.c_bool),
-        ("invalidated", ctypes.c_bool),
-    ]
-
-    def __init__(self, chunk_id: int):
-        super().__init__()
-        # initialize chunk as "not ready" (ref_cnt = -1)
-        self.ref_cnt = -1
-        self.chunk_id = chunk_id
+    chunk_id: int
+    ref_cnt: int = -1
+    lease_cnt: int = 0
+    ready_time: float = 0.0
+    last_demand_time: float = 0.0
+    ever_used: bool = False
+    invalidated: bool = False
 
     @property
     def retained(self) -> bool:
@@ -60,6 +60,12 @@ class CachePolicy(ABC):
     def __init__(self, cache_capacity: int) -> None:
         self.cache_capacity = cache_capacity
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # An inherited batch insert would bypass an overridden insert().
+        if "insert" in cls.__dict__ and "insert_batch" not in cls.__dict__:
+            cls.insert_batch = CachePolicy.insert_batch  # type: ignore[method-assign]
+
     @abstractmethod
     def get(self, key: OffloadKey) -> ChunkStatus | None:
         """Find chunk in data structures. Returns None if not present."""
@@ -78,6 +84,17 @@ class CachePolicy(ABC):
 
         For ARC: also removes from ghost lists.
         """
+
+    def insert_batch(
+        self,
+        keys: Sequence[OffloadKey],
+        chunks: Sequence[ChunkStatus],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
+    ) -> None:
+        """Add a batch of newly allocated chunks for one request."""
+        for key, chunk in zip(keys, chunks):
+            self.insert(key, chunk, positions.get(key), req_context)
 
     @abstractmethod
     def remove(self, key: OffloadKey) -> None:
