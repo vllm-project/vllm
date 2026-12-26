@@ -420,3 +420,30 @@ def test_hermes_streaming_content_and_tool_call_in_single_chunk(
     assert tool_parts[0].function.name == "f"
     args_str = "".join(tc.function.arguments or "" for tc in tool_parts)
     assert json.loads(args_str) == {"x": 1}
+
+
+@pytest.mark.parametrize("stream_interval", [1, 3, 9999])
+def test_hermes_streaming_arguments_before_name_with_nested_name(
+    qwen_tokenizer: TokenizerLike,
+    any_chat_request: ChatCompletionRequest,
+    stream_interval: int,
+) -> None:
+    """A nested argument named "name" must not become the tool name.
+
+    When "arguments" precedes the top-level "name", streaming must
+    still emit the real function name and exactly the arguments object.
+    """
+    text = (
+        '<tool_call>{"arguments": {"name": "Alice", "age": 30}, '
+        '"name": "create_user"}</tool_call>'
+    )
+    parser = Hermes2ProToolParser(qwen_tokenizer)
+    deltas = _simulate_streaming(
+        qwen_tokenizer, parser, any_chat_request, text, stream_interval
+    )
+
+    tool_deltas = [tc for d in deltas if d.tool_calls for tc in d.tool_calls]
+    assert tool_deltas, "Expected at least one tool call delta"
+    assert tool_deltas[0].function.name == "create_user"
+    args_str = "".join(tc.function.arguments or "" for tc in tool_deltas)
+    assert json.loads(args_str) == {"name": "Alice", "age": 30}
