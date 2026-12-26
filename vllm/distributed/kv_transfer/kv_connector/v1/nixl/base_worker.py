@@ -59,6 +59,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqMeta,
     TransferHandle,
     compute_nixl_compatibility_hash,
+    diff_nixl_compatibility_factors,
     get_nixl_compatibility_factors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
@@ -1014,6 +1015,7 @@ class NixlBaseConnectorWorker:
 
         # lazy initialized in register_kv_caches
         self.compat_hash: str | None = None
+        self.compat_factors: dict[str, Any] | None = None
         self.transfer_topo: TransferTopology | None = None
 
         # With heterogeneous TP (or DCP), P must wait for all assigned D
@@ -1196,15 +1198,32 @@ class NixlBaseConnectorWorker:
                     self.enforce_compat_hash
                     and handshake_payload.compatibility_hash != self.compat_hash
                 ):
-                    local_factors = get_nixl_compatibility_factors(
-                        self.vllm_config,
-                        self._compat_backend_name(),
-                        transfer_mode=self._TRANSFER_MODE,
+                    factor_diff = ""
+                    if handshake_payload.compatibility_factors is not None:
+                        assert self.compat_factors is not None
+                        differing = diff_nixl_compatibility_factors(
+                            self.compat_factors,
+                            handshake_payload.compatibility_factors,
+                        )
+                        if differing:
+                            factor_diff = (
+                                " Differing factors (local vs remote): "
+                                + "; ".join(differing)
+                                + "."
+                            )
+                    local_factors = (
+                        self.compat_factors
+                        or get_nixl_compatibility_factors(
+                            self.vllm_config,
+                            self._compat_backend_name(),
+                            transfer_mode=self._TRANSFER_MODE,
+                        )
                     )
                     raise RuntimeError(
                         f"NIXL compatibility hash mismatch. "
                         f"Local: {self.compat_hash}, "
-                        f"Remote: {handshake_payload.compatibility_hash}. "
+                        f"Remote: {handshake_payload.compatibility_hash}."
+                        f"{factor_diff} "
                         f"Local factors: {local_factors}. "
                         f"Compare with the remote factors logged at DEBUG. "
                         f"Disable this check using "
@@ -1540,6 +1559,11 @@ class NixlBaseConnectorWorker:
             else None,
             is_mamba=self._has_mamba,
         )
+        self.compat_factors = get_nixl_compatibility_factors(
+            self.vllm_config,
+            self._compat_backend_name(),
+            transfer_mode=self._TRANSFER_MODE,
+        )
         self.compat_hash = compute_nixl_compatibility_hash(
             self.vllm_config,
             self._compat_backend_name(),
@@ -1750,6 +1774,7 @@ class NixlBaseConnectorWorker:
         self.xfer_handshake_metadata = NixlHandshakePayload(
             compatibility_hash=self.compat_hash,
             agent_metadata_bytes=encoder.encode(agent_metadata),
+            compatibility_factors=self.compat_factors,
         )
 
     def unregister_kv_caches(self) -> None:

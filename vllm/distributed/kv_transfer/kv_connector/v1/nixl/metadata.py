@@ -126,6 +126,9 @@ class NixlHandshakePayload(KVConnectorHandshakeMetadata):
 
     compatibility_hash: str
     agent_metadata_bytes: bytes  # NixlAgentMetadata encoded
+    # The hashed factors, so a mismatching peer can name the fields that
+    # disagree. Optional: peers older than its introduction send none.
+    compatibility_factors: dict[str, Any] | None = None
 
 
 def _get_speculative_compatibility_factors(
@@ -166,7 +169,7 @@ def _get_speculative_compatibility_factors(
         "parallel_drafting": speculative_config.parallel_drafting,
         "kv_cache_dtype": str(kv_cache_dtype),
         "auxiliary_layer_ids": (
-            tuple(auxiliary_layer_ids) if auxiliary_layer_ids is not None else None
+            list(auxiliary_layer_ids) if auxiliary_layer_ids is not None else None
         ),
     }
 
@@ -273,6 +276,41 @@ def compute_nixl_compatibility_hash(
     compat_hash = hash_factors(factors)
     logger.debug("NIXL compatibility hash: %s, factors: %s", compat_hash, factors)
     return compat_hash
+
+
+def diff_nixl_compatibility_factors(
+    local: dict[str, Any], remote: dict[str, Any]
+) -> list[str]:
+    """Per-key differences between two compatibility factor dicts.
+
+    Returns entries like "is_hma_enabled: local=True, remote=False", so a
+    handshake mismatch can name the exact configuration that disagrees
+    instead of leaving operators to guess from two bare hashes.
+    """
+    diffs: list[str] = []
+    for key in sorted(set(local) | set(remote)):
+        local_val = local.get(key)
+        remote_val = remote.get(key)
+        if (
+            key == "speculative_config"
+            and isinstance(local_val, dict)
+            and isinstance(remote_val, dict)
+        ):
+            for sub in sorted(set(local_val) | set(remote_val)):
+                if local_val.get(sub) != remote_val.get(sub):
+                    diffs.append(
+                        f"speculative_config.{sub}: "
+                        f"local={local_val.get(sub)!r}, "
+                        f"remote={remote_val.get(sub)!r}"
+                    )
+            continue
+        if key not in local:
+            diffs.append(f"{key}: local=<absent>, remote={remote_val!r}")
+        elif key not in remote:
+            diffs.append(f"{key}: local={local_val!r}, remote=<absent>")
+        elif local_val != remote_val:
+            diffs.append(f"{key}: local={local_val!r}, remote={remote_val!r}")
+    return diffs
 
 
 @dataclass(slots=True)
