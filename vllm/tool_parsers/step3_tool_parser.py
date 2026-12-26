@@ -87,6 +87,8 @@ class Step3ToolParser(ToolParser):
             if tool.function.name == func_name:
                 schema = tool.function.parameters or {}
                 properties = schema.get("properties", {})
+                if not isinstance(properties, dict):
+                    properties = {}
                 for key, value in params.items():
                     if not isinstance(value, str):
                         continue
