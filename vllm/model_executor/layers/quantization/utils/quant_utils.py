@@ -560,8 +560,11 @@ def scaled_dequantize(
 ) -> torch.Tensor:
     x_s = prep_scale_for_group_broadcast(x_s, x_q, group_shape)
     if group_shape is not None:
-        assert x_s.shape[-1] == x_q.shape[-1] // group_shape[1]
-        assert x_s.shape[-2] == x_q.shape[-2] // group_shape[0]
+        rows, cols = _normalize_quant_group_shape(x_q, group_shape)
+        if x_s.ndim < x_q.ndim:
+            x_s = x_s.reshape((1,) * (x_q.ndim - x_s.ndim) + x_s.shape)
+        assert x_s.shape[-2] * rows == x_q.shape[-2]
+        assert x_s.shape[-1] * cols == x_q.shape[-1]
     x_s = group_broadcast(x_s.to(torch.float32), x_q.shape)
     return (x_q.to(torch.float32) * x_s).to(out_dtype)
 
