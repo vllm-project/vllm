@@ -1146,6 +1146,55 @@ def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
     assert torch.all(attention[[0, 3]] == -1.0)
 
 
+def test_decode_bench_connector_fills_only_request_state_rows():
+    """Per-request fills of linear-attention state touch only the request's
+    block rows, not the state of other in-flight requests."""
+    vllm_config = create_vllm_config(
+        block_size=16,
+        max_num_batched_tokens=1000,
+        kv_connector="DecodeBenchConnector",
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=16,
+                    shapes=((4,), (4,)),
+                    dtypes=(torch.float32, torch.float32),
+                ),
+            ),
+        ],
+    )
+    scheduler_connector = DecodeBenchConnector(
+        vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+    )
+    num_external_tokens = 15
+    request = create_request(
+        request_id=1, num_tokens=num_external_tokens + 1, block_size=16
+    )
+    blocks = KVCacheBlocks(([KVCacheBlock(block_id=2)],))
+    scheduler_connector.update_state_after_alloc(request, blocks, num_external_tokens)
+    metadata = scheduler_connector.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(metadata, DecodeBenchConnectorMetadata)
+    assert metadata.reqs_to_fill == {request.request_id: (([2],), num_external_tokens)}
+
+    worker_connector = DecodeBenchConnector(
+        vllm_config, KVConnectorRole.WORKER, kv_cache_config
+    )
+    mamba_states = (torch.full((4, 4), 7.0), torch.full((4, 4), 7.0))
+    worker_connector.register_kv_caches({"mamba": mamba_states})
+    worker_connector.bind_connector_metadata(metadata)
+    worker_connector.start_load_kv(
+        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    )
+    for state in mamba_states:
+        torch.testing.assert_close(state[2], torch.full_like(state[2], 0.015))
+        assert torch.all(state[[0, 1, 3]] == 7.0)
+
+
 def test_decode_bench_connector_startup_fill_skips_per_step_fill():
     """Admitted requests need no per-step fill and leave existing KV intact."""
     block_size = 16
