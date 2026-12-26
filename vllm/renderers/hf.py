@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import inspect
 import itertools
+import json
 import weakref
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast, overload
 
@@ -649,6 +652,369 @@ def _detect_developer_role_support(chat_template: str) -> bool:
     return '"developer"' in chat_template or "'developer'" in chat_template
 
 
+_PART_LIST_MARKERS: Final[tuple[str, ...]] = tuple(
+    f"{q}type{q}:{s}{q}{t}{q}"
+    for q in ("'", '"')
+    for s in (" ", "")
+    for t in ("text", "image", "video", "audio")
+)
+_MEDIA_PART_MODALITIES: Final[dict[str, str]] = {
+    "image_url": "image",
+    "input_image": "image",
+    "image_pil": "image",
+    "image_embeds": "image",
+    "video_url": "video",
+    "video_embeds": "video",
+    "audio_url": "audio",
+    "input_audio": "audio",
+    "audio_embeds": "audio",
+}
+_PROBE_TOOL_DEF: Final[dict[str, Any]] = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the weather for a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    },
+}
+
+_PROBE_RESERVED_KWARGS: Final[frozenset[str]] = frozenset(
+    {
+        "messages",
+        "tools",
+        "documents",
+        "add_generation_prompt",
+        "continue_final_message",
+        "tokenize",
+        "return_dict",
+        "chat_template",
+    }
+)
+
+_ProbeSpecialTokens = tuple[tuple[str, str | tuple[str, ...]], ...]
+_ContentCapabilitiesCacheKey = tuple[str, _ProbeSpecialTokens, str]
+_PROBE_SPECIAL_TOKENS_CACHE: Final[
+    weakref.WeakKeyDictionary[HfTokenizer, _ProbeSpecialTokens]
+] = weakref.WeakKeyDictionary()
+
+
+def _part_modality(part: dict[str, Any]) -> str | None:
+    part_type = part.get("type")
+    if isinstance(part_type, str) and (mod := _MEDIA_PART_MODALITIES.get(part_type)):
+        return mod
+    if part_type is None or part.get("uuid") is not None:
+        for key, mod in _MEDIA_PART_MODALITIES.items():
+            if key in part:
+                return mod
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _ContentCapabilities:
+    """Content shapes a chat template renders cleanly, found by probing."""
+
+    string: bool
+    typed_roles: frozenset[str]
+    typed_media: frozenset[str]
+    supports_developer: bool
+    supports_tool_reference: bool
+
+    def renders_any(self) -> bool:
+        return self.string or "user" in self.typed_roles or bool(self.typed_media)
+
+    def _renders_media(self, content: Any) -> bool | None:
+        if not isinstance(content, (list, tuple)):
+            return None
+        modalities = [
+            mod
+            for part in content
+            if isinstance(part, dict) and (mod := _part_modality(part)) is not None
+        ]
+        return all(m in self.typed_media for m in modalities) if modalities else None
+
+    def _renders_parts(self, message: ChatCompletionMessageParam) -> bool:
+        role = message["role"]
+        content = message.get("content")
+        media = self._renders_media(content)
+        if role == "user":
+            return ("user" in self.typed_roles) if media is None else media
+        if role == "developer" and not self.supports_developer:
+            role = "system"
+        if (
+            role == "tool"
+            and self.supports_tool_reference
+            and isinstance(content, (list, tuple))
+            and any(
+                isinstance(part, dict)
+                and (part.get("type") == "tool_reference" or "tool_reference" in part)
+                for part in content
+            )
+        ):
+            return True
+        return role in self.typed_roles and media is not False
+
+    def content_format_for(
+        self, message: ChatCompletionMessageParam
+    ) -> ChatTemplateContentFormat:
+        if self._renders_parts(message):
+            return "openai"
+        return "string" if (self.string or "user" not in self.typed_roles) else "openai"
+
+
+def _renders_probe_texts(prompt: str, expected: tuple[str, ...]) -> bool:
+    return all(text in prompt for text in expected) and not any(
+        marker in prompt for marker in _PART_LIST_MARKERS
+    )
+
+
+def _extract_probe_special_tokens(tokenizer: HfTokenizer) -> _ProbeSpecialTokens:
+    try:
+        cached = _PROBE_SPECIAL_TOKENS_CACHE.get(tokenizer)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+
+    special_tokens_map = getattr(tokenizer, "special_tokens_map", None)
+    if not isinstance(special_tokens_map, dict):
+        tokens: _ProbeSpecialTokens = ()
+    else:
+        items: list[tuple[str, str | tuple[str, ...]]] = []
+        for key, val in special_tokens_map.items():
+            if not isinstance(key, str):
+                continue
+            if isinstance(val, str):
+                items.append((key, val))
+            elif isinstance(val, list) and all(isinstance(v, str) for v in val):
+                items.append((key, tuple(val)))
+        items.sort(key=lambda item: item[0])
+        tokens = tuple(items)
+
+    with contextlib.suppress(TypeError):
+        _PROBE_SPECIAL_TOKENS_CACHE[tokenizer] = tokens
+    return tokens
+
+
+def _canonicalize_probe_kwargs(
+    default_kwargs: dict[str, Any] | None,
+) -> str:
+    if not default_kwargs:
+        return ""
+    filtered = {
+        key: val
+        for key, val in default_kwargs.items()
+        if isinstance(key, str) and key not in _PROBE_RESERVED_KWARGS
+    }
+    if not filtered:
+        return ""
+    try:
+        return json.dumps(filtered, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError, OverflowError):
+        safe: dict[str, Any] = {}
+        for key, val in filtered.items():
+            try:
+                json.dumps(val, sort_keys=True)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            safe[key] = val
+        return json.dumps(safe, sort_keys=True, separators=(",", ":")) if safe else ""
+
+
+def _probe_content_capabilities(
+    chat_template: str,
+    special_tokens: _ProbeSpecialTokens = (),
+    default_kwargs_json: str = "",
+) -> _ContentCapabilities:
+    import transformers.utils.chat_template_utils as hf_chat_utils
+
+    supports_developer = _detect_developer_role_support(chat_template)
+    supports_tool_reference = "tool_reference" in chat_template
+    try:
+        compiled = hf_chat_utils._compile_jinja_template(chat_template)
+    except Exception:
+        return _ContentCapabilities(
+            False, frozenset(), frozenset(), supports_developer, supports_tool_reference
+        )
+
+    base_ctx: dict[str, Any] = {
+        k: list(v) if isinstance(v, tuple) else v for k, v in special_tokens
+    }
+    if default_kwargs_json:
+        loaded_kwargs = json.loads(default_kwargs_json)
+        if isinstance(loaded_kwargs, dict):
+            base_ctx.update(loaded_kwargs)
+
+    def _render(
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> str | None:
+        ctx: dict[str, Any] = {
+            **base_ctx,
+            "messages": messages,
+            "tools": tools,
+            "documents": None,
+            "add_generation_prompt": True,
+            "continue_final_message": False,
+        }
+        try:
+            rendered = compiled.render(**ctx)
+        except Exception:
+            return None
+        return rendered if isinstance(rendered, str) else None
+
+    def _parts(*texts: str) -> list[dict[str, str]]:
+        return [{"type": "text", "text": text} for text in texts]
+
+    role_probes: tuple[tuple[str, list[dict[str, Any]], tuple[str, ...]], ...] = (
+        (
+            "user",
+            [{"role": "user", "content": _parts("PROBE_USER_1")}],
+            ("PROBE_USER_1",),
+        ),
+        (
+            "system",
+            [
+                {"role": "system", "content": _parts("PROBE_SYSTEM")},
+                {"role": "user", "content": _parts("PROBE_USER_1")},
+            ],
+            ("PROBE_SYSTEM", "PROBE_USER_1"),
+        ),
+        (
+            "developer",
+            [
+                {"role": "developer", "content": _parts("PROBE_DEVELOPER")},
+                {"role": "user", "content": _parts("PROBE_USER_1")},
+            ],
+            ("PROBE_DEVELOPER", "PROBE_USER_1"),
+        ),
+        (
+            "assistant",
+            [
+                {"role": "user", "content": _parts("PROBE_USER_1")},
+                {"role": "assistant", "content": _parts("PROBE_ASSISTANT")},
+                {"role": "user", "content": _parts("PROBE_USER_2")},
+            ],
+            ("PROBE_USER_1", "PROBE_ASSISTANT", "PROBE_USER_2"),
+        ),
+    )
+    tool_prompt = _render(
+        [
+            {"role": "user", "content": _parts("PROBE_USER_1")},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call00000",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": {}},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call00000",
+                "content": _parts("PROBE_TOOL"),
+            },
+        ],
+        [_PROBE_TOOL_DEF],
+    )
+    typed_tool = tool_prompt is not None and _renders_probe_texts(
+        tool_prompt, ("PROBE_USER_1", "PROBE_TOOL")
+    )
+
+    def _probe_with_tools(tools: list[dict[str, Any]] | None) -> _ContentCapabilities:
+        def _passes(msgs: list[dict[str, Any]], exp: tuple[str, ...]) -> bool:
+            prompt = _render(msgs, tools)
+            return prompt is not None and _renders_probe_texts(prompt, exp)
+
+        typed_roles = {role for role, msgs, exp in role_probes if _passes(msgs, exp)}
+        if typed_tool:
+            typed_roles.add("tool")
+
+        text_only = _render(
+            [{"role": "user", "content": _parts("PROBE_USER_1", "PROBE_USER_2")}], tools
+        )
+        media_exp = (
+            ("PROBE_USER_1", "PROBE_USER_2")
+            if text_only is not None
+            and _renders_probe_texts(text_only, ("PROBE_USER_1", "PROBE_USER_2"))
+            else ()
+        )
+        typed_media = frozenset(
+            media_type
+            for media_type in ("image", "video", "audio")
+            if text_only is not None
+            and (
+                prompt := _render(
+                    [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "PROBE_USER_1"},
+                                {"type": media_type},
+                                {"type": "text", "text": "PROBE_USER_2"},
+                            ],
+                        }
+                    ],
+                    tools,
+                )
+            )
+            is not None
+            and _renders_probe_texts(prompt, media_exp)
+            and prompt != text_only
+        )
+        return _ContentCapabilities(
+            string=_passes(
+                [{"role": "user", "content": "PROBE_STRING"}], ("PROBE_STRING",)
+            ),
+            typed_roles=frozenset(typed_roles),
+            typed_media=typed_media,
+            supports_developer=supports_developer,
+            supports_tool_reference=supports_tool_reference,
+        )
+
+    capabilities = _probe_with_tools(None)
+    return (
+        capabilities
+        if capabilities.renders_any()
+        else _probe_with_tools([_PROBE_TOOL_DEF])
+    )
+
+
+_CONTENT_CAPABILITIES: OrderedDict[
+    _ContentCapabilitiesCacheKey, _ContentCapabilities
+] = OrderedDict()
+
+
+def _get_cached_content_capabilities(
+    cache_key: _ContentCapabilitiesCacheKey,
+) -> _ContentCapabilities | None:
+    capabilities = _CONTENT_CAPABILITIES.get(cache_key)
+    if capabilities is not None:
+        with contextlib.suppress(KeyError):
+            _CONTENT_CAPABILITIES.move_to_end(cache_key)
+    return capabilities
+
+
+def _put_cached_content_capabilities(
+    cache_key: _ContentCapabilitiesCacheKey,
+    capabilities: _ContentCapabilities,
+) -> None:
+    _CONTENT_CAPABILITIES[cache_key] = capabilities
+    with contextlib.suppress(KeyError):
+        _CONTENT_CAPABILITIES.move_to_end(cache_key)
+    while len(_CONTENT_CAPABILITIES) > _CONTENT_FORMATS_MAXSIZE:
+        try:
+            _CONTENT_CAPABILITIES.popitem(last=False)
+        except KeyError:
+            break
+
+
 def _convert_developer_to_system(
     conversation: list[ConversationMessage],
 ) -> list[ConversationMessage]:
@@ -1196,6 +1562,7 @@ async def detokenize_prompt_async(
 
 
 _T = TypeVar("_T", bound=TokenizerLike)
+_R = TypeVar("_R")
 
 
 class BaseHfRenderer(BaseRenderer[_T]):
@@ -1271,10 +1638,12 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             self.model_config.renderer_num_workers,
         )
 
-    async def _render_with_timeout(self, *args, **kwargs):
+    async def _submit_with_timeout(
+        self, fn: Callable[..., _R], *args: Any, **kwargs: Any
+    ) -> _R:
         """Keep the queue and execution time under a single deadline."""
         pool = self._executor._inner
-        job = pool.submit(safe_apply_chat_template, *args, **kwargs)
+        job = pool.submit(fn, *args, **kwargs)
         work = asyncio.wrap_future(job)
         timeout = envs.VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT
         if timeout <= 0:
@@ -1300,6 +1669,11 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 f"excessively complex template. Adjust "
                 f"VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT to override."
             ) from None
+
+    async def _render_with_timeout(self, *args, **kwargs):
+        return await self._submit_with_timeout(
+            safe_apply_chat_template, *args, **kwargs
+        )
 
     def _can_produce_offsets(self) -> bool:
         # Only fast tokenizers expose offset_mapping.
@@ -1330,6 +1704,63 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             model_config=self.model_config,
         )
 
+    def _prepare_content_probe(
+        self, params: ChatParams
+    ) -> tuple[ChatTemplateContentFormat, _ContentCapabilitiesCacheKey | None]:
+        resolved = self._resolve_content_format(params)
+        if params.chat_template_content_format != "auto" or resolved == "string":
+            return resolved, None
+        tokenizer = self.get_tokenizer()
+        jinja_text = resolve_chat_template(
+            tokenizer,
+            chat_template=params.chat_template,
+            tools=params.chat_template_kwargs.get("tools"),
+            model_config=self.model_config,
+        )
+        if not isinstance(jinja_text, str):
+            return resolved, None
+        return resolved, (
+            jinja_text,
+            _extract_probe_special_tokens(tokenizer),
+            _canonicalize_probe_kwargs(
+                self.chat_template_config.default_chat_template_kwargs
+            ),
+        )
+
+    def _resolve_message_content_format(
+        self, params: ChatParams
+    ) -> (
+        ChatTemplateContentFormat
+        | Callable[[ChatCompletionMessageParam], ChatTemplateContentFormat]
+    ):
+        resolved, cache_key = self._prepare_content_probe(params)
+        if cache_key is None:
+            return resolved
+        if (capabilities := _get_cached_content_capabilities(cache_key)) is None:
+            capabilities = _probe_content_capabilities(*cache_key)
+            _put_cached_content_capabilities(cache_key, capabilities)
+        return (
+            capabilities.content_format_for if capabilities.renders_any() else resolved
+        )
+
+    async def _resolve_message_content_format_async(
+        self, params: ChatParams
+    ) -> (
+        ChatTemplateContentFormat
+        | Callable[[ChatCompletionMessageParam], ChatTemplateContentFormat]
+    ):
+        resolved, cache_key = self._prepare_content_probe(params)
+        if cache_key is None:
+            return resolved
+        if (capabilities := _get_cached_content_capabilities(cache_key)) is None:
+            capabilities = await self._submit_with_timeout(
+                _probe_content_capabilities, *cache_key
+            )
+            _put_cached_content_capabilities(cache_key, capabilities)
+        return (
+            capabilities.content_format_for if capabilities.renders_any() else resolved
+        )
+
     def render_messages(
         self,
         messages: list[ChatCompletionMessageParam],
@@ -1345,7 +1776,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             )
 
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
-            messages, params, content_format=self._resolve_content_format(params)
+            messages,
+            params,
+            content_format=self._resolve_message_content_format(params),
         )
 
         # prompt_embeds tensors are carried by the tracker through mm_data,
@@ -1459,7 +1892,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             )
 
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
-            messages, params, content_format=self._resolve_content_format(params)
+            messages,
+            params,
+            content_format=await self._resolve_message_content_format_async(params),
         )
 
         prompt_embeds_tensors: list[torch.Tensor] | None = None

@@ -412,7 +412,10 @@ class BaseRenderer(ABC, Generic[_T]):
         messages: list["ChatCompletionMessageParam"],
         params: ChatParams,
         *,
-        content_format: "ChatTemplateContentFormat",
+        content_format: (
+            "ChatTemplateContentFormat"
+            " | Callable[[ChatCompletionMessageParam], ChatTemplateContentFormat]"
+        ),
         normalize_for_jinja: bool = True,
     ) -> tuple[
         list["ConversationMessage"],
@@ -441,7 +444,10 @@ class BaseRenderer(ABC, Generic[_T]):
         messages: list["ChatCompletionMessageParam"],
         params: ChatParams,
         *,
-        content_format: "ChatTemplateContentFormat",
+        content_format: (
+            "ChatTemplateContentFormat"
+            " | Callable[[ChatCompletionMessageParam], ChatTemplateContentFormat]"
+        ),
         normalize_for_jinja: bool = True,
     ) -> tuple[
         list["ConversationMessage"],

@@ -800,7 +800,10 @@ def _postprocess_messages(messages: list[ConversationMessage]) -> None:
 def parse_chat_messages(
     messages: list[ChatCompletionMessageParam],
     model_config: ModelConfig,
-    content_format: ChatTemplateContentFormat,
+    content_format: (
+        ChatTemplateContentFormat
+        | Callable[[ChatCompletionMessageParam], ChatTemplateContentFormat]
+    ),
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
     normalize_for_jinja: bool = True,
@@ -818,12 +821,15 @@ def parse_chat_messages(
     )
 
     for msg in messages:
+        msg_content_format = (
+            content_format(msg) if callable(content_format) else content_format
+        )
         sub_messages = parse_chat_message_content(
             msg,
             mm_tracker,
-            content_format,
+            msg_content_format,
             interleave_strings=(
-                content_format == "string"
+                msg_content_format == "string"
                 and model_config.multimodal_config is not None
                 and model_config.multimodal_config.interleave_mm_strings
             ),
@@ -843,7 +849,10 @@ def parse_chat_messages(
 async def parse_chat_messages_async(
     messages: list[ChatCompletionMessageParam],
     model_config: ModelConfig,
-    content_format: ChatTemplateContentFormat,
+    content_format: (
+        ChatTemplateContentFormat
+        | Callable[[ChatCompletionMessageParam], ChatTemplateContentFormat]
+    ),
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
     normalize_for_jinja: bool = True,
@@ -861,12 +870,15 @@ async def parse_chat_messages_async(
     )
 
     for msg in messages:
+        msg_content_format = (
+            content_format(msg) if callable(content_format) else content_format
+        )
         sub_messages = parse_chat_message_content(
             msg,
             mm_tracker,
-            content_format,
+            msg_content_format,
             interleave_strings=(
-                content_format == "string"
+                msg_content_format == "string"
                 and model_config.multimodal_config is not None
                 and model_config.multimodal_config.interleave_mm_strings
             ),
