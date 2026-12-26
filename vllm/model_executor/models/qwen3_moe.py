@@ -569,9 +569,16 @@ class Qwen3MoeForCausalLM(
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
+        self.packed_modules_mapping = dict(self.packed_modules_mapping)
         # Only perform the following mapping when Qwen3MoeMLP exists
         if getattr(config, "mlp_only_layers", []):
             self.packed_modules_mapping["gate_up_proj"] = ["gate_proj", "up_proj"]
+        if quant_config is not None:
+            quant_config.packed_modules_mapping = {
+                **quant_config.packed_modules_mapping,
+                **self.packed_modules_mapping,
+            }
+
         self.model = Qwen3MoeModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
