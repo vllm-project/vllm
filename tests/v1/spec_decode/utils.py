@@ -28,7 +28,21 @@ def fake_speculative_config(
     that aren't fields are taken from the speculator config, like
     SpeculativeConfig's shortcuts to its properties.
     """
-    spec = _FakeSpeculativeConfig(**{"custom_method": None, **fields})
+    use_gaad = fields.get("grammar_drafter_mode") is not None
+    defaults: dict[str, Any] = {
+        "custom_method": None,
+        "grammar_drafter_mode": None,
+        "drafter_num_speculative_tokens": None,
+        "use_grammar_drafter": use_gaad,
+    }
+    if "num_speculative_tokens" in fields:
+        k_draft = fields.get("drafter_num_speculative_tokens")
+        defaults["resolved_drafter_num_speculative_tokens"] = (
+            min(k_draft, fields["num_speculative_tokens"])
+            if (use_gaad and k_draft is not None)
+            else fields["num_speculative_tokens"]
+        )
+    spec = _FakeSpeculativeConfig(**(defaults | fields))
     if speculator_config_cls is None:
         probe = SimpleNamespace(
             method=fields["method"],

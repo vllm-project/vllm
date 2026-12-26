@@ -849,11 +849,17 @@ class VllmConfig:
         max_num_seqs = self.scheduler_config.max_num_seqs
         speculative_config = self.speculative_config
         num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
-        if (
-            speculative_config is None
-            or not speculative_config.uses_dynamic_speculative_decoding()
-            or num_new_sampled_tokens <= 0
-        ):
+        if speculative_config is None or num_new_sampled_tokens <= 0:
+            return {decode_query_len: max_num_seqs}
+        if speculative_config.use_grammar_drafter:
+            k_draft = speculative_config.resolved_drafter_num_speculative_tokens
+            if k_draft < self.num_speculative_tokens:
+                return {
+                    num_new_sampled_tokens + k_draft: max_num_seqs,
+                    decode_query_len: max_num_seqs,
+                }
+            return {decode_query_len: max_num_seqs}
+        if not speculative_config.uses_dynamic_speculative_decoding():
             return {decode_query_len: max_num_seqs}
         dense_schedule = build_dynamic_sd_schedule_lookup(
             speculative_config.num_speculative_tokens_per_batch_size,
@@ -880,7 +886,7 @@ class VllmConfig:
         if (
             not sizes
             or speculative_config is None
-            or self.num_speculative_tokens < 2
+            or speculative_config.resolved_drafter_num_speculative_tokens < 2
             or not speculative_config.speculator_config.one_token_draft_decodes
         ):
             return []
@@ -1593,6 +1599,58 @@ class VllmConfig:
         if model_config is None or not model_config.enable_trace_replay:
             return
 
+    def _verify_grammar_drafter_config(self) -> None:
+        spec = self.speculative_config
+        if spec is None or not spec.use_grammar_drafter:
+            return
+        if self.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "speculative_config.grammar_drafter_mode is not supported with "
+                "pipeline parallelism (pipeline_parallel_size > 1)."
+            )
+        if self.model_config is not None:
+            if self.model_config.is_diffusion:
+                raise ValueError(
+                    "speculative_config.grammar_drafter_mode is not supported "
+                    "with diffusion models."
+                )
+            if self.model_config.skip_tokenizer_init:
+                raise ValueError(
+                    "speculative_config.grammar_drafter_mode requires a "
+                    "tokenizer (skip_tokenizer_init=False)."
+                )
+            if (
+                spec.grammar_drafter_mode == "fast"
+                and self.model_config.logits_processors
+            ):
+                raise ValueError(
+                    "speculative_config.grammar_drafter_mode='fast' is not "
+                    "supported with custom logits_processors; use "
+                    "grammar_drafter_mode='lossless' instead."
+                )
+            if (
+                spec.grammar_drafter_mode == "fast"
+                and self.model_config.return_sampling_mask
+            ):
+                raise ValueError(
+                    "speculative_config.grammar_drafter_mode='fast' is not "
+                    "supported with return_sampling_mask; use "
+                    "grammar_drafter_mode='lossless' instead."
+                )
+            if (
+                spec.grammar_drafter_mode == "fast"
+                and self.model_config.enable_trace_replay
+            ):
+                raise ValueError(
+                    "speculative_config.grammar_drafter_mode='fast' is not "
+                    "supported with enable_trace_replay."
+                )
+        if self.watermark_config is not None:
+            raise ValueError(
+                "speculative_config.grammar_drafter_mode is not supported with "
+                "watermarking."
+            )
+
     def _verify_prefill_hold(self) -> None:
         # Only the DP engine core feeds the hold; anywhere else it never holds.
         if not self.scheduler_config.enable_prefill_hold:
@@ -1898,6 +1956,7 @@ class VllmConfig:
 
         self._verify_sampling_replay_config()
         self._verify_trace_replay_config()
+        self._verify_grammar_drafter_config()
         self._verify_prefill_hold()
 
         # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
@@ -2000,6 +2059,10 @@ class VllmConfig:
             and self.parallel_config.enable_dbo
             and self.parallel_config.all2all_backend == "deepep_high_throughput"
         )
+        uses_grammar_drafter = (
+            self.speculative_config is not None
+            and self.speculative_config.use_grammar_drafter
+        )
 
         if self.scheduler_config.async_scheduling:
             # Async scheduling explicitly enabled, hard fail any incompatibilities.
@@ -2008,6 +2071,12 @@ class VllmConfig:
                     "Async scheduling is not compatible with ROCm DeepEP "
                     "high-throughput DBO. Please use --no-async-scheduling or "
                     "select a different all2all backend."
+                )
+            if uses_grammar_drafter:
+                raise ValueError(
+                    "Async scheduling is not compatible with "
+                    "speculative_config.grammar_drafter_mode. Please use "
+                    "--no-async-scheduling."
                 )
             if not executor_supports_async_sched:
                 raise ValueError(
@@ -2037,6 +2106,13 @@ class VllmConfig:
                     "Async scheduling is disabled for ROCm DeepEP "
                     "high-throughput DBO because that combination can corrupt "
                     "DP+EP generation accuracy."
+                )
+                self.scheduler_config.async_scheduling = False
+            elif uses_grammar_drafter:
+                logger.warning_once(
+                    "Async scheduling is disabled because "
+                    "speculative_config.grammar_drafter_mode requires "
+                    "committed grammar state from the previous step."
                 )
                 self.scheduler_config.async_scheduling = False
             else:

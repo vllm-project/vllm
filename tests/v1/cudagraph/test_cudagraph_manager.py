@@ -427,6 +427,7 @@ def test_speculator_capture_preserves_decode_query_bounds(
         parallel_config=SimpleNamespace(data_parallel_size=1),
         num_speculative_tokens=3,
         num_spec_tokens_for_verification=3,
+        speculative_config=None,
     )
     buffers = InputBuffers(num_reqs, num_tokens, torch.device("cpu"))
     block_tables = MagicMock()
@@ -728,6 +729,10 @@ def _create_decode_vllm_config(
         speculative_config.uses_dynamic_speculative_decoding.return_value = True
         speculative_config.num_speculative_tokens_per_batch_size = dynamic_spec_schedule
         speculative_config.enable_adaptive_verification = False
+        speculative_config.use_grammar_drafter = False
+        speculative_config.resolved_drafter_num_speculative_tokens = (
+            num_speculative_tokens
+        )
         vllm_config.speculative_config = speculative_config
     _split_capture_sizes(vllm_config, legacy_sizes=decode_sizes is None)
     return vllm_config

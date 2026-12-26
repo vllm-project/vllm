@@ -28,6 +28,7 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
     uses_target_hidden_states = True
     one_token_draft_decodes = True
     supports_watermarking = True
+    supports_grammar_drafter = True
     # Draft KV depends on the tokens the drafter reads ahead.
     draft_kv_depends_on_lookahead = True
 
@@ -52,6 +53,7 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
 
 class Eagle3SpeculatorConfig(EagleSpeculatorConfig):
     base_method = "eagle3"
+    supports_grammar_drafter = True
 
     @classmethod
     def matches(cls, spec: SpeculativeConfig) -> bool:

@@ -68,6 +68,10 @@ class SpeculatorConfig:
     supports_watermarking: ClassVar[bool] = False
     # Prefill context parallelism.
     supports_pcp: ClassVar[bool] = False
+    # Grammar-as-a-Drafter (GaaD) support in GPUModelRunner. Checked on the
+    # concrete subclass itself (not inherited) so custom or model-declared
+    # speculators must opt in explicitly.
+    supports_grammar_drafter: ClassVar[bool] = False
     # Its context KV is projected from the target's hidden states, so it supports
     # `prefill_context_kv_only` and drafts read only its sliding-window tail.
     projects_context_kv: ClassVar[bool] = False

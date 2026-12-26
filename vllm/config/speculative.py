@@ -128,6 +128,7 @@ SpeculativeMethod = Literal[
 ]
 RejectionSampleMethod = Literal["standard", "synthetic", "block", "fly"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
+GrammarDrafterMode = Literal["fast", "lossless"]
 
 _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
@@ -765,6 +766,26 @@ class SpeculativeConfig:
     fly_entropy_top_k: int = Field(default=3, ge=1)
     """Number of largest target probabilities used by FLy's entropy gate."""
 
+    grammar_drafter_mode: GrammarDrafterMode | None = None
+    """Enable Grammar-as-a-Drafter (GaaD) for structured-output speculative
+    decoding (disabled when `None`).
+
+    * `'fast'`: grammar-forced draft slots are accepted unconditionally by
+      restricting each forced slot's grammar bitmask row to its drafted token.
+      Output remains 100% grammar-valid, though canonical tokenization may
+      differ from alternative valid tokenizations.
+    * `'lossless'`: grammar-forced draft slots are verified normally against
+      the target model's full grammar bitmask, preserving token-for-token
+      distribution equivalence.
+    """
+
+    drafter_num_speculative_tokens: int | None = Field(default=None, ge=1)
+    """Optional cap on how many draft tokens the model drafter proposes per
+    step when `grammar_drafter_mode` is enabled (`<= num_speculative_tokens`).
+    Structured requests still verify rows up to `num_speculative_tokens` wide
+    by filling trailing slots with grammar-forced tokens. Defaults to
+    `num_speculative_tokens`."""
+
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
         `ignored_factors` if it does not affect the computation graph.
@@ -814,6 +835,8 @@ class SpeculativeConfig:
             "fly_window_size",
             "fly_entropy_threshold",
             "fly_entropy_top_k",
+            "grammar_drafter_mode",
+            "drafter_num_speculative_tokens",
         }
         factors = get_compile_factors(self, ignored_factors)
         # Eagle3 and extract_hidden_states affect the computation graph because
@@ -2068,6 +2091,15 @@ class SpeculativeConfig:
         aliases = {"fp8": "fp8_per_channel", "nvfp4": "nvfp4_weight_only"}
         return QuantizationConfigArgs(lm_head=aliases.get(value, value)).lm_head
 
+    @field_validator("drafter_num_speculative_tokens", mode="before")
+    @classmethod
+    def _reject_bool_drafter_num_speculative_tokens(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(
+                "drafter_num_speculative_tokens must be an integer >= 1, got bool."
+            )
+        return value
+
     @field_validator("attention_backend", mode="before")
     @classmethod
     def _parse_attention_backend(cls, value: Any) -> Any:
@@ -2185,8 +2217,73 @@ class SpeculativeConfig:
                 f"rejection_sample_method={self.rejection_sample_method!r}."
             )
 
+        self._verify_grammar_drafter()
         self.verify_equal_vocab_size_if_draft_model()
         return self
+
+    def _verify_grammar_drafter(self) -> None:
+        if self.grammar_drafter_mode is None:
+            if self.drafter_num_speculative_tokens is not None:
+                raise ValueError(
+                    "drafter_num_speculative_tokens requires "
+                    "grammar_drafter_mode to be set."
+                )
+            return
+        if not self.speculator_config.proposes_draft_tokens:
+            raise ValueError(
+                f"grammar_drafter_mode is not compatible with "
+                f"method={self.custom_method or self.method!r}, which does not "
+                "propose draft tokens."
+            )
+        if self.draft_sample_method == "probabilistic":
+            raise ValueError(
+                "grammar_drafter_mode does not support "
+                "draft_sample_method='probabilistic': grammar token "
+                "substitution does not update cached draft_logits."
+            )
+        if self.rejection_sample_method != "standard":
+            raise ValueError(
+                "grammar_drafter_mode requires "
+                "rejection_sample_method='standard', got "
+                f"{self.rejection_sample_method!r}."
+            )
+        if self.uses_dynamic_speculative_decoding():
+            raise ValueError(
+                "grammar_drafter_mode does not support "
+                "num_speculative_tokens_per_batch_size; use "
+                "drafter_num_speculative_tokens to cap model drafter steps."
+            )
+        if self.enable_adaptive_verification:
+            raise ValueError(
+                "grammar_drafter_mode does not support enable_adaptive_verification."
+            )
+        if self.prefill_skip_draft_verification or self.prefill_context_kv_only:
+            raise ValueError(
+                "grammar_drafter_mode cannot be combined with "
+                "prefill_skip_draft_verification or prefill_context_kv_only."
+            )
+        if (
+            self.drafter_num_speculative_tokens is not None
+            and self.drafter_num_speculative_tokens > self.num_speculative_tokens
+        ):
+            raise ValueError(
+                f"drafter_num_speculative_tokens "
+                f"({self.drafter_num_speculative_tokens}) must not exceed "
+                f"num_speculative_tokens ({self.num_speculative_tokens})."
+            )
+
+    @property
+    def use_grammar_drafter(self) -> bool:
+        return self.grammar_drafter_mode is not None
+
+    @property
+    def resolved_drafter_num_speculative_tokens(self) -> int:
+        if (
+            self.grammar_drafter_mode is not None
+            and self.drafter_num_speculative_tokens is not None
+        ):
+            return min(self.drafter_num_speculative_tokens, self.num_speculative_tokens)
+        return self.num_speculative_tokens
 
     def verify_equal_vocab_size_if_draft_model(self):
         if (

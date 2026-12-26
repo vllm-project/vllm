@@ -350,6 +350,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
+        # Grammar-as-a-Drafter (GaaD): scheduler plans structured rows up to
+        # num_speculative_steps wide while the model drafter proposes up to
+        # gaad_draft_tokens per step.
+        self.gaad_draft_tokens: int | None = None
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.use_grammar_drafter
+            and self.num_speculative_steps > 0
+        ):
+            self.gaad_draft_tokens = (
+                self.speculative_config.resolved_drafter_num_speculative_tokens
+            )
 
         # Built before memory profiling; block tables are attached at KV init.
         self.pcp_manager = pcp.maybe_build_pcp_manager(
@@ -548,6 +560,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         custom_logits_processors = build_custom_logits_processors(
             self.vllm_config, self.req_states, self.is_pooling_model, config_processors
         )
+        if (
+            custom_logits_processors
+            and self.speculative_config is not None
+            and self.speculative_config.grammar_drafter_mode == "fast"
+        ):
+            raise ValueError(
+                "speculative_config.grammar_drafter_mode='fast' is not "
+                "supported with custom logits processors; use "
+                "grammar_drafter_mode='lossless' instead."
+            )
         if self.is_last_pp_rank and not self.is_pooling_model:
             # Speculative verification and seeded sampling use native top-k/top-p
             # masking even when target-only sampling uses FlashInfer's fused sampler.
@@ -1033,7 +1055,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         dummy_scheduler_output = SchedulerOutput.make_empty()
         dummy_scheduler_output.total_num_scheduled_tokens = num_tokens
         dummy_scheduler_output.num_scheduled_tokens = num_scheduled_tokens
-        dummy_scheduler_output.num_spec_tokens_to_schedule = self.num_speculative_steps
+        dummy_scheduler_output.num_spec_tokens_to_schedule = (
+            self.gaad_draft_tokens
+            if (self.gaad_draft_tokens is not None and not is_profile)
+            else self.num_speculative_steps
+        )
         dummy_scheduler_output.skip_drafts = allow_skip_drafts
 
         # Disable any use of KVConnector for dummy runs.
@@ -1615,6 +1641,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_reqs, dtype=torch.int32, device=self.device
             )
         else:
+            if (
+                self.gaad_draft_tokens is not None
+                and draft_tokens
+                and scheduler_output.scheduled_spec_decode_flags
+            ):
+                self._write_scheduled_draft_tokens(
+                    req_ids,
+                    idx_mapping,
+                    idx_mapping_np,
+                    draft_tokens,
+                    scheduler_output.scheduled_spec_decode_flags,
+                )
             num_draft_tokens_per_req = batch_req_state.num_draft_tokens_np
             if num_draft_tokens_per_req is None:
                 num_draft_tokens_per_req = np.zeros(num_reqs, dtype=np.int32)
@@ -2385,6 +2423,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if dp_sync_state is not None
             else scheduler_output.skip_drafts
         )
+        num_spec_tokens_to_schedule = (
+            0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
+        )
+        if (
+            not is_profile
+            and self.gaad_draft_tokens is not None
+            and num_spec_tokens_to_schedule > self.gaad_draft_tokens
+        ):
+            num_spec_tokens_to_schedule = self.gaad_draft_tokens
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
             attn_metadata=attn_metadata,
@@ -2395,9 +2442,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             finished_req_ids=finished_req_ids,
             ec_connector_output=ec_connector_output,
             cudagraph_stats=cudagraph_stats,
-            num_spec_tokens_to_schedule=(
-                0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
-            ),
+            num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
         )
 
         if not self.is_last_pp_rank:
@@ -2654,6 +2699,93 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
         return num_drafted, num_verified
+
+    def _write_scheduled_draft_tokens(
+        self,
+        req_ids: list[str],
+        idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        scheduled_spec_decode_tokens: dict[str, list[int]],
+        scheduled_spec_decode_flags: dict[str, list[int]] | None = None,
+    ) -> None:
+        """Copy scheduler-materialized GaaD draft rows into `req_states.draft_tokens`.
+
+        Model Runner V2 builds verification inputs from device-resident
+        `req_states.draft_tokens`. With GaaD, the scheduler plans concrete
+        token IDs (up to `num_speculative_steps`) for eligible structured
+        requests (identified by `scheduled_spec_decode_flags`), which must
+        overwrite those rows before `combine_sampled_and_draft_tokens`.
+        Unstructured and non-GaaD requests keep their drafts on-device and are
+        skipped, as are rows consisting solely of `-1` placeholders.
+        """
+        draft_buffer = self.req_states.draft_tokens
+        max_drafts = draft_buffer.shape[1]
+        vocab_size = getattr(self, "vocab_size", None)
+        if not (
+            isinstance(vocab_size, int)
+            and not isinstance(vocab_size, bool)
+            and vocab_size > 0
+        ):
+            vocab_size = None
+        rows_dtype = np.int32 if draft_buffer.dtype == torch.int32 else np.int64
+        rows = np.full((len(req_ids), max_drafts), -1, dtype=rows_dtype)
+        has_row: np.ndarray = np.zeros(len(req_ids), dtype=bool)
+        for i, req_id in enumerate(req_ids):
+            if (
+                scheduled_spec_decode_flags is not None
+                and req_id not in scheduled_spec_decode_flags
+            ):
+                continue
+            tokens = scheduled_spec_decode_tokens.get(req_id)
+            if not tokens or all(
+                not isinstance(t, bool)
+                and isinstance(t, (int, np.integer))
+                and int(t) == -1
+                for t in tokens
+            ):
+                continue
+            if len(tokens) > max_drafts:
+                raise ValueError(
+                    f"Scheduled draft row for request {req_id!r} has length "
+                    f"{len(tokens)} exceeding draft buffer width {max_drafts}."
+                )
+            seen_pad = False
+            for token in tokens:
+                if isinstance(token, bool) or not isinstance(token, (int, np.integer)):
+                    raise ValueError(
+                        f"Invalid draft token {token!r} for request {req_id!r}."
+                    )
+                token_id = int(token)
+                if token_id == -1:
+                    seen_pad = True
+                elif (
+                    seen_pad
+                    or token_id < 0
+                    or (vocab_size is not None and token_id >= vocab_size)
+                ):
+                    raise ValueError(
+                        f"Malformed or out-of-range draft row {tokens!r} for "
+                        f"request {req_id!r} (vocab_size={vocab_size})."
+                    )
+            rows[i, : len(tokens)] = tokens
+            has_row[i] = True
+        if not has_row.any():
+            return
+        if has_row.all():
+            index = idx_mapping
+            values = async_tensor_h2d(
+                rows, device=draft_buffer.device, dtype=draft_buffer.dtype
+            )
+        else:
+            index = async_tensor_h2d(
+                idx_mapping_np[has_row].astype(np.int64, copy=False),
+                device=draft_buffer.device,
+                dtype=torch.int64,
+            )
+            values = async_tensor_h2d(
+                rows[has_row], device=draft_buffer.device, dtype=draft_buffer.dtype
+            )
+        draft_buffer[index] = values
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.draft_tokens_handler.get_draft_tokens()

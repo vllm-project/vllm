@@ -96,6 +96,7 @@ from vllm.v1.metrics.stats import (
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.structured_output.grammar_drafter import GrammarDrafter
 from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
@@ -382,6 +383,34 @@ class Scheduler(SchedulerInterface):
                 speculative_config.num_speculative_tokens_per_batch_size,
                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                 vllm_num_speculative_tokens=self.num_spec_tokens,
+            )
+        self.grammar_drafter: GrammarDrafter | None = None
+        self.drafter_num_spec_tokens = self.num_spec_tokens
+        if (
+            speculative_config is not None
+            and speculative_config.use_grammar_drafter
+            and self.num_spec_tokens > 0
+        ):
+            if self.scheduler_config.async_scheduling:
+                raise ValueError(
+                    "speculative_config.grammar_drafter_mode requires "
+                    "async_scheduling=False."
+                )
+            self.grammar_drafter = GrammarDrafter(
+                num_speculative_tokens=self.num_spec_tokens,
+                fast=speculative_config.grammar_drafter_mode == "fast",
+                structured_output_manager=self.structured_output_manager,
+            )
+            self.drafter_num_spec_tokens = min(
+                self.num_spec_tokens,
+                speculative_config.resolved_drafter_num_speculative_tokens,
+            )
+            logger.info(
+                "Grammar-as-a-Drafter enabled: mode=%s, row_width=%d, "
+                "drafter_num_speculative_tokens=%d.",
+                speculative_config.grammar_drafter_mode,
+                self.num_spec_tokens,
+                self.drafter_num_spec_tokens,
             )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
@@ -1991,6 +2020,17 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+        elif self.grammar_drafter is not None:
+            num_spec_tokens_to_schedule = self.drafter_num_spec_tokens
+
+        scheduled_spec_decode_flags = (
+            self.grammar_drafter.consume_scheduled_flags(
+                scheduled_spec_decode_tokens,
+                consumed_req_ids=num_scheduled_tokens.keys(),
+            )
+            if self.grammar_drafter is not None
+            else None
+        )
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -1998,6 +2038,7 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens=num_scheduled_tokens,
             total_num_scheduled_tokens=total_num_scheduled_tokens,
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+            scheduled_spec_decode_flags=scheduled_spec_decode_flags,
             scheduled_encoder_inputs=scheduled_encoder_inputs,
             iteration_details=iteration_details,
             preempted_req_ids=self.reset_preempted_req_ids,
@@ -2115,6 +2156,8 @@ class Scheduler(SchedulerInterface):
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
+        if self.grammar_drafter is not None:
+            self.grammar_drafter.discard(request.request_id)
         # Async scheduling: mark all in-flight output as stale. Its tokens are
         # still delivered on return (dropping them would perturb spec-decode
         # acceptance) but must not mutate the reset counters; each step drains
@@ -2676,6 +2719,17 @@ class Scheduler(SchedulerInterface):
             structured_output_request_ids,
             scheduler_output.scheduled_spec_decode_tokens,
         )
+        if (
+            self.grammar_drafter is not None
+            and self.grammar_drafter.fast
+            and bitmask is not None
+        ):
+            self.grammar_drafter.force_grammar_slots(
+                bitmask,
+                structured_output_request_ids,
+                scheduler_output.scheduled_spec_decode_tokens,
+                scheduled_spec_decode_flags=scheduler_output.scheduled_spec_decode_flags,
+            )
         return GrammarOutput(structured_output_request_ids, bitmask)
 
     def update_from_output(
@@ -3336,6 +3390,8 @@ class Scheduler(SchedulerInterface):
         assert safe_frontier >= 0
         request.num_computed_tokens = safe_frontier
         request.spec_token_ids = []
+        if self.grammar_drafter is not None:
+            self.grammar_drafter.discard(request.request_id)
         request.drop_stale_output = True
         request.num_stale_output_tokens = request.num_in_flight_tokens
         request.num_output_placeholders = 0
@@ -3460,6 +3516,7 @@ class Scheduler(SchedulerInterface):
             self.ec_connector.update_state_after_free(request, input_id)
 
     def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
+        grammar_drafter = self.grammar_drafter
         for req_id, spec_token_ids in zip(
             draft_token_ids.req_ids,
             draft_token_ids.draft_token_ids,
@@ -3467,13 +3524,30 @@ class Scheduler(SchedulerInterface):
             request = self.requests.get(req_id)
             if request is None or request.is_finished():
                 # The request may have been finished. Skip.
+                if grammar_drafter is not None:
+                    grammar_drafter.discard(req_id)
                 continue
 
             if request.is_prefill_chunk:
                 # Ignore draft tokens for prefill chunks.
                 if request.spec_token_ids:
                     request.spec_token_ids = []
+                if grammar_drafter is not None:
+                    grammar_drafter.discard(req_id)
                 continue
+
+            if grammar_drafter is not None:
+                if request.status != RequestStatus.RUNNING:
+                    grammar_drafter.discard(req_id)
+                    if request.spec_token_ids:
+                        request.spec_token_ids = []
+                    continue
+                if request.use_structured_output:
+                    request.spec_token_ids = spec_token_ids
+                    if grammar_drafter.plan(request):
+                        continue
+                else:
+                    grammar_drafter.discard(req_id)
 
             # Add newly generated spec token ids to the request.
             request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
@@ -3659,6 +3733,8 @@ class Scheduler(SchedulerInterface):
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
+        if self.grammar_drafter is not None:
+            self.grammar_drafter.discard(request.request_id)
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
