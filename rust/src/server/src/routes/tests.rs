@@ -1376,7 +1376,7 @@ async fn dev_routes_follow_api_server_options() {
     for (server_dev_mode, expected) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
         let (chat, engine_task) = test_chat_with_engine_handle().await;
         let app = build_router(Arc::new(
-            (AppState::new(vec!["model".to_string()], chat).with_engine_core_client())
+            (AppState::new(vec!["model".to_string()], chat).with_test_engine_core(|_| {}))
                 .with_api_server_options(ApiServerOptions {
                     server_dev_mode,
                     ..Default::default()
@@ -1403,10 +1403,10 @@ async fn dev_routes_follow_api_server_options() {
 }
 
 /// `VLLM_ALLOW_RUNTIME_LORA_UPDATING` reaches the router through
-/// `ApiServerOptions`.
+/// `EngineCoreConfig`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn lora_routes_follow_api_server_options() {
+async fn lora_routes_follow_engine_core_config() {
     // A registered POST-only route answers GET with 405.
     for (allow_runtime_lora_updating, expected) in [
         (false, StatusCode::NOT_FOUND),
@@ -1414,11 +1414,9 @@ async fn lora_routes_follow_api_server_options() {
     ] {
         let (chat, engine_task) = test_chat_with_engine_handle().await;
         let app = build_router(Arc::new(
-            (AppState::new(vec!["model".to_string()], chat).with_engine_core_client())
-                .with_api_server_options(ApiServerOptions {
-                    allow_runtime_lora_updating,
-                    ..Default::default()
-                }),
+            AppState::new(vec!["model".to_string()], chat).with_test_engine_core(|config| {
+                config.allow_runtime_lora_updating = allow_runtime_lora_updating;
+            }),
         ));
 
         for uri in ["/v1/load_lora_adapter", "/v1/unload_lora_adapter"] {
@@ -2138,7 +2136,7 @@ pub(super) async fn test_dev_mode_app_with_ready(
     let app = build_router_with_gates(
         Arc::new(
             AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
-                .with_engine_core_client(),
+                .with_test_engine_core(|_| {}),
         ),
         RouteGates {
             dev_mode: true,
@@ -2373,7 +2371,7 @@ where
     (
         Arc::new(configure(
             AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
-                .with_engine_core_client(),
+                .with_test_engine_core(|_| {}),
         )),
         engine_task,
     )
@@ -5199,23 +5197,6 @@ async fn load_lora_adapter_registers_model_and_forwards_lora_request() {
 
     drop(app);
     engine_task.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn server_info_endpoint_returns_not_found_without_snapshot() {
-    let (mut app, _engine_task) = test_app_with_dev_mode(true).await;
-    let response = app
-        .call(
-            Request::builder()
-                .uri("/server_info")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12636,7 +12617,7 @@ async fn openai_non_stream_responses_report_orca_load_metrics() {
                 ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
             let mut state = AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat);
             if case.engine_core_client {
-                state = state.with_engine_core_client();
+                state = state.with_test_engine_core(|_| {});
             }
             let mut app = build_router(Arc::new(state));
 
@@ -15945,6 +15926,7 @@ async fn llm_without_engine_core_serves_generation_routes_only() {
         ("POST", "/reset_prefix_cache"),
         ("POST", "/v1/load_lora_adapter"),
         ("GET", "/kv_event_sources"),
+        ("GET", "/server_info"),
     ] {
         let response = app
             .clone()
@@ -16030,20 +16012,28 @@ async fn provided_engine_core_llm_is_opaque() {
         Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
         RouteGates {
             dev_mode: true,
+            runtime_lora_updating: true,
             ..RouteGates::default()
         },
     );
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/reset_prefix_cache")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    for uri in [
+        "/reset_prefix_cache",
+        "/v1/load_lora_adapter",
+        "/start_profile",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
 
     engine_task.abort_and_join().await;
 }
@@ -17154,7 +17144,7 @@ where
     (
         build_router(Arc::new(
             AppState::new(vec!["test-model".to_string()], chat)
-                .with_profiler(Some("torch".to_string())),
+                .with_test_engine_core(|config| config.profiler = Some("torch".to_string())),
         )),
         engine_task,
     )

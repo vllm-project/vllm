@@ -71,7 +71,7 @@ use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
 use crate::routes::build_router;
 use crate::routes::decisions::NextTokenReads;
 use crate::server_info::ServerInfoSnapshot;
-use crate::state::AppState;
+use crate::state::{AppState, EngineCoreState};
 use crate::tls::ServerTls;
 
 /// How often the server PINGs an idle gRPC connection to reap a dead peer;
@@ -219,7 +219,10 @@ async fn build_state(
             .await?;
             (
                 Box::new(llm) as Box<dyn Llm>,
-                Some((engine_core, server_info)),
+                Some(EngineCoreState {
+                    config: engine_core,
+                    server_info,
+                }),
             )
         }
         LlmSource::Provided(llm) => {
@@ -265,23 +268,22 @@ async fn build_state(
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
         .with_decisions(decisions);
-    if let Some((engine_core, server_info)) = &engine_core {
-        state = (state.with_engine_core_client())
-            .with_server_info(server_info.clone())
-            .with_profiler(engine_core.profiler.clone())
+    if let Some(engine_core) = engine_core {
+        state = state
             .with_default_mm_lora_modalities(
-                engine_core.default_mm_loras.keys().copied().collect(),
-            );
+                engine_core.config.default_mm_loras.keys().copied().collect(),
+            )
+            .with_engine_core(engine_core);
     }
     let state = Arc::new(state);
 
-    if let Some((engine_core, _)) = &engine_core {
+    if let Some(engine_core) = state.engine_core() {
         // Load operator-configured static LoRA adapters before serving, failing
         // startup on any error like Python's `init_static_loras` does.
         lora::load_static_loras(
             &state,
-            &engine_core.lora_modules,
-            &engine_core.default_mm_loras,
+            &engine_core.config.lora_modules,
+            &engine_core.config.default_mm_loras,
         )
         .await?;
     }
@@ -452,9 +454,6 @@ async fn serve(
     shutdown: CancellationToken,
     extend_router: RouterExtension,
 ) -> Result<()> {
-    let manages_engine =
-        matches!(&llm, LlmSource::EngineCore(engine_core) if engine_core.manages_engine);
-
     // Also check shutdown during the (potentially long) model loading, startup
     // handshake and static LoRA loading.
     let (server_tls, state) = tokio::select! {
@@ -493,15 +492,16 @@ async fn serve(
         let (health_reporter, health_service) = health_reporter();
         // Control and KvEvents drive the engine-core client directly, so they
         // are only served over an `EngineCoreLlm`.
-        let has_engine_core = state.has_engine_core_client();
-        let control_service = has_engine_core.then(|| {
+        let engine_core = state.engine_core();
+        let control_service = engine_core.map(|engine_core| {
+            let manages_engine = engine_core.config.manages_engine;
             grpc::ControlGrpcService::new(
                 grpc::ControlServiceImpl::new(state.clone())
                     .with_engine_shutdown(manages_engine.then(|| shutdown.clone())),
             )
             .max_decoding_message_size(message_limit)
         });
-        let kv_events_service = has_engine_core.then(|| {
+        let kv_events_service = engine_core.map(|_| {
             grpc::KvEventsGrpcService::new(grpc::KvEventsServiceImpl::new(
                 state.clone(),
                 server_shutdown.clone(),
@@ -509,7 +509,8 @@ async fn serve(
         });
         let engine_health = grpc::EngineHealth::subscribe(state.llm());
         let health_monitor =
-            grpc::HealthMonitor::register(health_reporter, engine_health, has_engine_core).await;
+            grpc::HealthMonitor::register(health_reporter, engine_health, engine_core.is_some())
+                .await;
         let inference_service =
             grpc::InferenceGrpcService::new(grpc::InferenceServiceImpl::new(state.clone()))
                 .max_decoding_message_size(message_limit);
