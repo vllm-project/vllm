@@ -4052,6 +4052,77 @@ def test_finalize_rejects_partially_loaded_requantization_source(
         assert processed == [layer]
 
 
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_finalize_allows_w4a16_nvfp4_without_input_scale(
+    default_vllm_config, monkeypatch
+) -> None:
+    """W4A16 NVFP4 checkpoints (such as Flint GGUF) omit input_scale; layerwise
+    online requantization must finalize once all serialized tensors load."""
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+    from vllm.model_executor.model_loader.reload import layerwise
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+
+    processed = []
+    monkeypatch.setattr(
+        layerwise, "_layerwise_process", lambda layer, info: processed.append(layer)
+    )
+
+    online_cfg = OnlineQuantizationConfig(
+        QuantizationConfigArgs(linear="mxfp8", moe="mxfp8")
+    )
+    source_cfg = ModelOptNvFp4Config(
+        quant_method="W4A16_NVFP4",
+        is_checkpoint_nvfp4_serialized=True,
+        group_size=16,
+    )
+    source_cfg.online_quantization_config = online_cfg
+
+    default_vllm_config.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, quantization=None, quantization_config=None
+    )
+    linear = ReplicatedLinear(
+        128, 128, bias=False, quant_config=source_cfg, prefix="model.layers.0.linear"
+    )
+    moe = FusedMoEFactory(
+        num_experts=2,
+        top_k=1,
+        hidden_size=128,
+        intermediate_size=128,
+        quant_config=source_cfg,
+        prefix="model.layers.0.experts",
+    )
+    routed = moe.routed_experts
+    assert getattr(linear.quant_method, "requantization_source", None) is not None
+    assert getattr(routed.quant_method, "requantization_source", None) is not None
+
+    model = torch.nn.ModuleList([linear, moe])
+    record_metadata_for_reloading(model)
+    initialize_layerwise_reload(model, defer_processing=True)
+
+    # Simulate loading every serialized W4A16 tensor except input_scale.
+    for layer, omitted in (
+        (linear, {"input_scale"}),
+        (routed, {"w13_input_scale", "w2_input_scale"}),
+    ):
+        info = get_layerwise_info(layer)
+        loaded_numel = sum(
+            param.numel()
+            for name, param in layer._parameters.items()
+            if param is not None and name not in omitted
+        )
+        assert loaded_numel > 0
+        info.load_numel = loaded_numel
+        info.defer_processing = True
+
+    finalize_layerwise_processing(model, SimpleNamespace())
+    assert linear in processed
+    assert routed in processed
+
+
 def _naive_block_fp8_dequant(
     weight: torch.Tensor, scale_inv: torch.Tensor, block: list[int]
 ) -> torch.Tensor:
