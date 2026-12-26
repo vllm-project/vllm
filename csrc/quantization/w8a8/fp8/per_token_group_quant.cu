@@ -106,14 +106,15 @@ template <typename T, typename DST_DTYPE, bool IS_COLUMN_MAJOR = false,
 __global__ void per_token_group_quant_8bit_kernel(
     const T* __restrict__ input, void* __restrict__ output_q,
     scale_packed_t* __restrict__ output_s, const int group_size,
-    const int num_groups, const int groups_per_block, const float eps,
+    const int64_t num_groups, const int groups_per_block, const float eps,
     const float min_8bit, const float max_8bit, const int scale_num_rows = 0,
     const int scale_stride = 0) {
   const int threads_per_group = 16;
   const int64_t local_group_id = threadIdx.x / threads_per_group;
   const int lane_id = threadIdx.x % threads_per_group;
 
-  const int64_t block_group_id = blockIdx.x * groups_per_block;
+  const int64_t block_group_id =
+      static_cast<int64_t>(blockIdx.x) * groups_per_block;
   const int64_t global_group_id = block_group_id + local_group_id;
   const int64_t block_group_offset = global_group_id * group_size;
 
@@ -135,13 +136,14 @@ __global__ void per_token_group_quant_8bit_kernel(
     scale_element_t* scale_output;
 
     if constexpr (IS_COLUMN_MAJOR) {
-      const int num_elems_per_pack =
-          static_cast<int>(sizeof(scale_packed_t) / sizeof(scale_element_t));
-      const int scale_num_rows_element = scale_num_rows * num_elems_per_pack;
-      const int row_idx = global_group_id / scale_num_rows_element;
-      const int col_idx_raw = global_group_id % scale_num_rows_element;
-      const int col_idx = col_idx_raw / num_elems_per_pack;
-      const int pack_idx = col_idx_raw % num_elems_per_pack;
+      const int64_t num_elems_per_pack = static_cast<int64_t>(
+          sizeof(scale_packed_t) / sizeof(scale_element_t));
+      const int64_t scale_num_rows_element =
+          static_cast<int64_t>(scale_num_rows) * num_elems_per_pack;
+      const int64_t row_idx = global_group_id / scale_num_rows_element;
+      const int64_t col_idx_raw = global_group_id % scale_num_rows_element;
+      const int64_t col_idx = col_idx_raw / num_elems_per_pack;
+      const int64_t pack_idx = col_idx_raw % num_elems_per_pack;
       scale_output = reinterpret_cast<scale_element_t*>(output_s) +
                      (col_idx * scale_stride * num_elems_per_pack +
                       row_idx * num_elems_per_pack + pack_idx);
@@ -359,7 +361,7 @@ static void per_token_group_quant_8bit(const torch::stable::Tensor& input,
   STD_TORCH_CHECK(input.is_contiguous());
   STD_TORCH_CHECK(output_q.is_contiguous());
 
-  const int num_groups = input.numel() / group_size;
+  const int64_t num_groups = input.numel() / group_size;
 
   STD_TORCH_CHECK(input.numel() % group_size == 0);
   STD_TORCH_CHECK(output_s.dim() == 2);
@@ -383,7 +385,8 @@ static void per_token_group_quant_8bit(const torch::stable::Tensor& input,
   const bool needs_bounds_check = num_groups % groups_per_block != 0;
 
   auto dst_type = output_q.scalar_type();
-  const int num_blocks = (num_groups + groups_per_block - 1) / groups_per_block;
+  const int num_blocks =
+      static_cast<int>((num_groups + groups_per_block - 1) / groups_per_block);
   const int num_threads = groups_per_block * THREADS_PER_GROUP;
 
   const bool is_column_major = output_s.stride(0) < output_s.stride(1);
@@ -635,7 +638,8 @@ __global__ void per_token_group_quant_8bit_packed_register_kernel(
   if (lane_id == 0) {
     const int sf_k_pack_idx = sf_k_idx / 4;
     const int pos = sf_k_idx % 4;
-    const int out_idx = sf_k_pack_idx * tma_aligned_mn + mn_idx;
+    const int64_t out_idx =
+        static_cast<int64_t>(sf_k_pack_idx) * tma_aligned_mn + mn_idx;
     if (is_valid_group) {
       reinterpret_cast<uint8_t*>(output_s_packed)[out_idx * 4 + pos] = exp_byte;
     } else if (out_idx < num_scale_elems) {
