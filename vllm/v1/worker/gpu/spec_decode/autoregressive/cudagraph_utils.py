@@ -66,13 +66,22 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 vllm_max_batch_size=self.max_num_reqs,
                 vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
             )
-            # K follows the unpadded scheduled request count, so one graph
-            # size can need several widths.
+            # K follows the running batch size (the scheduler looks the tier
+            # up by len(self.running)), so a descriptor replayed for d
+            # scheduled requests can need any K the schedule assigns to a
+            # running count >= d: capture the union over that suffix.
+            suffix_k: list[set[int]] = []
+            ks: set[int] = set()
+            for k in reversed(dense_schedule):
+                if k > 1:
+                    ks = {k, *ks}
+                suffix_k.append(ks)
+            suffix_k.reverse()
             reachable = {
                 (desc, k)
                 for table in self._decode_descs.values()
-                for desc, k in zip(table, dense_schedule)
-                if k > 1
+                for i, desc in enumerate(table)
+                for k in suffix_k[i]
             }
             widths = sorted(set(dense_schedule), reverse=True)
             self._capture_descs = {

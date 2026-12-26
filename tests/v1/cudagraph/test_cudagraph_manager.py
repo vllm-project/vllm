@@ -1444,17 +1444,19 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
         MagicMock(),
         specialize_spec_tokens=specialize,
     )
-    # Batch 2 pads to 4, so that graph needs both K=4 and K=2. Batches
-    # padding to 8 only use K=0 or K=1 and never enter multi-step decode.
+    # Batch 2 pads to 4, so that graph needs both K=4 and K=2. K follows the
+    # running batch, so batch 1 can run at K=4 (running 1-2) or K=2 (running
+    # 3-4). Batches padding to 8 only see K=0 or K=1 in their suffix and never
+    # enter multi-step decode.
     captured = [
         (c.args[0], c.kwargs["num_speculative_steps"]) for c in forward.call_args_list
     ]
     if specialize:
-        assert captured == [(4, 4), (4, 2), (1, 4)]
+        assert captured == [(4, 4), (4, 2), (1, 4), (1, 2)]
     else:
         assert captured == [(8, 4), (4, 4), (1, 4)]
 
-    for n, k in [(3, 2), (2, 4), (4, 2), (3, 3)]:
+    for n, k in [(3, 2), (2, 4), (4, 2), (3, 3), (1, 2)]:
         desc, _ = dispatch_cg_and_sync_dp(
             manager,
             num_reqs=n,
@@ -1465,9 +1467,10 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
         )
         desc = manager.specialize_spec_tokens(desc, k)
         captured_k = k if specialize else 4
-        if (4, captured_k) in captured:
+        padded = 1 if n == 1 else 4
+        if (padded, captured_k) in captured:
             assert desc.cg_mode == CUDAGraphMode.FULL
-            assert desc.num_tokens == 4
+            assert desc.num_tokens == padded
             manager.run_fullgraph(desc)
             assert replayed_widths[-1] == captured_k
         else:
