@@ -11,13 +11,21 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from vllm.config import ParallelConfig, VllmConfig
-from vllm.entrypoints.cli.serve import _supports_direct_launch, run_headless
+from vllm.entrypoints.cli.serve import (
+    ServeSubcommand,
+    _supports_direct_launch,
+    run_headless,
+)
 from vllm.entrypoints.common.cli_args import make_arg_parser
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.executor import UniProcExecutor
 
 
 class _StopAfterEngineConfig(Exception):
+    pass
+
+
+class _ReachedTarget(Exception):
     pass
 
 
@@ -220,3 +228,78 @@ else:
         timeout=90,
     )
     assert result.returncode == 0, result.stderr
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("--api-server-count", "2"),
+        ("--data-parallel-size", "2"),
+        (
+            "--data-parallel-size",
+            "4",
+            "--data-parallel-size-local",
+            "2",
+            "--data-parallel-hybrid-lb",
+        ),
+    ],
+)
+def test_responses_api_store_rejected_with_multiple_api_servers(
+    serve_parser: FlexibleArgumentParser,
+    monkeypatch: pytest.MonkeyPatch,
+    argv: tuple[str, ...],
+):
+    """Responses API store is process-local and must fail fast when >1 API server."""
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "0")
+    monkeypatch.setenv("VLLM_ENABLE_RESPONSES_API_STORE", "1")
+    args = serve_parser.parse_args(list(argv))
+
+    with (
+        patch(
+            "vllm.entrypoints.cli.serve.setup_multiprocess_prometheus",
+            side_effect=AssertionError("should fail before prometheus setup"),
+        ),
+        patch(
+            "vllm.entrypoints.cli.serve.setup_server",
+            side_effect=AssertionError("should fail before binding sockets"),
+        ),
+        pytest.raises(
+            ValueError,
+            match=(
+                r"VLLM_ENABLE_RESPONSES_API_STORE.*api_server_count > 1"
+                r".*--api-server-count 1"
+            ),
+        ),
+    ):
+        ServeSubcommand.cmd(args)
+
+
+@pytest.mark.parametrize(
+    ("argv", "store_env", "target"),
+    [
+        (("--data-parallel-size", "2", "--api-server-count", "1"), "1", "run_server"),
+        (("--data-parallel-size", "2", "--headless"), "1", "run_headless"),
+        (("--data-parallel-size", "2"), "0", "setup_multiprocess_prometheus"),
+    ],
+)
+def test_responses_api_store_allowed_without_multiple_api_servers(
+    serve_parser: FlexibleArgumentParser,
+    monkeypatch: pytest.MonkeyPatch,
+    argv: tuple[str, ...],
+    store_env: str,
+    target: str,
+):
+    """Single API server, headless mode, or disabled store is not rejected."""
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "0")
+    monkeypatch.setenv("VLLM_ENABLE_RESPONSES_API_STORE", store_env)
+    args = serve_parser.parse_args(list(argv))
+
+    with (
+        patch(
+            f"vllm.entrypoints.cli.serve.{target}",
+            side_effect=_ReachedTarget,
+        ),
+        pytest.raises(_ReachedTarget),
+    ):
+        ServeSubcommand.cmd(args)

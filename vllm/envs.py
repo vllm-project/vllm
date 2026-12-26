@@ -2203,6 +2203,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #    lost when the vLLM server shuts down.
     # 2. Enabling this option will cause a memory leak, as stored messages are
     #    never removed from memory until the server terminates.
+    # 3. Not supported with multiple API server processes
+    #    (`--api-server-count > 1`, including the default when
+    #    `--data-parallel-size > 1`; pass `--api-server-count 1`).
     "VLLM_ENABLE_RESPONSES_API_STORE": lambda: bool(
         int(os.getenv("VLLM_ENABLE_RESPONSES_API_STORE", "0"))
     ),
