@@ -4,6 +4,7 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from enum import Enum, auto
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple
 
@@ -143,6 +144,17 @@ class GroupShape(_GroupShape):
 GroupShape.PER_TENSOR = GroupShape(-1, -1)
 GroupShape.PER_TOKEN = GroupShape(1, -1)
 GroupShape.PER_CHANNEL = GroupShape(-1, 1)
+
+
+class ScaleLayout(Enum):
+    """How block scales are laid out in memory.
+
+    Deliberately not part of ScaleDesc/QuantKey, which describe the
+    numerics: one quantization scheme can be stored in several layouts.
+    """
+
+    # (M, K // group_size), contiguous.
+    ROW_MAJOR = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +326,8 @@ kInt8StaticTensorAsym = QuantKey(torch.int8, kStaticTensorScale, symmetric=False
 kInt8DynamicTensorAsym = QuantKey(torch.int8, kDynamicTensorScale, symmetric=False)
 kDynamic32Scale = ScaleDesc(torch.float32, False, GroupShape(1, 32))
 kInt8Dynamic32Sym = QuantKey(torch.int8, kDynamic32Scale, symmetric=True)
+kStatic32Scale = ScaleDesc(torch.float32, True, GroupShape(1, 32))
+kInt8Static32Sym = QuantKey(torch.int8, kStatic32Scale, symmetric=True)
 
 # LUT-B: 3-bit indices into an E4M3 codebook per 8x64 weight tile (Rubin).
 kLutBStaticCodebook = ScaleDesc(torch.float8_e4m3fn, True, GroupShape(8, 64))

@@ -45,6 +45,11 @@ from vllm.model_executor.layers.activation import QuickGELU
 from vllm.model_executor.layers.attention import (
     MMEncoderAttention,
 )
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+    build_mm_input_norm,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -100,25 +105,6 @@ logger = init_logger(__name__)
 # === Vision Transformer === #
 
 
-def all_gather_interleave(local_tensor, hidden_size: int, tp_size: int):
-    """All-gather the input tensor interleavely across model parallel group."""
-    import torch.distributed as dist
-
-    gathered_tensors = [torch.zeros_like(local_tensor) for _ in range(tp_size)]
-    dist.all_gather(
-        gathered_tensors, local_tensor, group=parallel_state.get_tp_group().device_group
-    )
-
-    gathered_tensors_split = [
-        torch.split(tensor, hidden_size // tp_size, -1) for tensor in gathered_tensors
-    ]
-    ordered_tensors = [
-        tensor for pair in zip(*gathered_tensors_split) for tensor in pair
-    ]
-    result_tensor = torch.cat(ordered_tensors, dim=-1)
-    return result_tensor
-
-
 class Ernie4_5_VisionAttention(nn.Module):
     """VisionAttention using VLLM framework APIs."""
 
@@ -172,20 +158,9 @@ class Ernie4_5_VisionAttention(nn.Module):
     def split_qkv(self, qkv: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # [s, b, 3 * head * head_dim]
         seq_len, bs, _ = qkv.shape
-        if self.tp_size > 1:
-            qkv = all_gather_interleave(qkv, self.qkv.hidden_size, self.tp_size)
 
         # [s, b, 3 * head * head_dim] -> 3 * [s, b, head * head_dim]
         q, k, v = qkv.chunk(3, dim=2)
-
-        # 3 * [s, b, head * head_dim]
-        if self.tp_size > 1:
-            splitter = partial(
-                dist_utils.split_tensor_along_last_dim, num_partitions=self.tp_size
-            )
-            q = splitter(q)[self.tp_rank]
-            k = splitter(k)[self.tp_rank]
-            v = splitter(v)[self.tp_rank]
 
         # 3 * [s, b, head * head_dim] -> 3 * [s, b, head, head_dim]
         new_shape = (
@@ -367,8 +342,10 @@ class Ernie4_5_VisionTransformer(nn.Module):
         norm_eps: float = 1e-6,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        input_norm: FusedMMInputNorm | IdentityInputNorm | None = None,
     ) -> None:
         super().__init__()
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         patch_size = vision_config.patch_size
         spatial_merge_size = vision_config.spatial_merge_size
         in_channels = vision_config.in_channels
@@ -556,6 +533,9 @@ class Ernie4_5_VisionTransformer(nn.Module):
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        hidden_states = self.input_norm(
+            hidden_states.to(device=self.device), self.dtype
+        )
         hidden_states = self.patch_embed(hidden_states)
 
         if encoder_metadata is None:
@@ -1205,7 +1185,10 @@ class Ernie4_5VLMultiModalProcessor(BaseMultiModalProcessor[Ernie4_5_VLProcessin
 
         # Divide the processor_output into two modalities: image and video.
         pixel_values = processed_data["images"]
-        if pixel_values is not None:
+        if (
+            pixel_values is not None
+            and not self.info.ctx.get_mm_config().mm_device_do_normalize
+        ):
             processed_data["images"] = self._pixel_values_norm(
                 pixel_values, hf_processor_mm_kwargs
             )
@@ -1404,6 +1387,8 @@ class Ernie4_5_VLMoeForConditionalGeneration(
     SupportsMRoPE,
     SupportsEncoderCudaGraph,
 ):
+    supports_mm_device_do_normalize = True
+
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
@@ -1460,6 +1445,7 @@ class Ernie4_5_VLMoeForConditionalGeneration(
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "vision_model"),
+                input_norm=build_mm_input_norm(vllm_config.model_config),
             )
             self.resampler_model = VariableResolutionResamplerModel(
                 self.config.pixel_hidden_size,
@@ -1727,8 +1713,11 @@ class Ernie4_5_VLMoeForConditionalGeneration(
         patch_size = patch_embed.patch_size
         total_patches = sum(t * h * w for t, h, w in grid_config)
         flattened_patch_size = in_channels * patch_size * patch_size
-        dummy_pixel_values = torch.randn(
-            total_patches, flattened_patch_size, device=device, dtype=dtype
+        dummy_pixel_values = torch.zeros(
+            total_patches,
+            flattened_patch_size,
+            device=device,
+            dtype=self.vision_model.input_norm.input_dtype or dtype,
         )
 
         # max_seqlen is baked at capture: worst case is one item consuming the
@@ -1772,12 +1761,10 @@ class Ernie4_5_VLMoeForConditionalGeneration(
         self, mm_kwargs: dict[str, Any], path: str = "default"
     ) -> torch.Tensor:
         # ViT only, like the graph: postprocess_encoder_output runs the
-        # resampler on both outputs.
-        pixel_values = mm_kwargs["pixel_values"].type(self.vision_model.dtype)
-        grid_thw = async_tensor_h2d(
-            mm_kwargs["image_grid_thw"], self.vision_model.device
-        )
-        return self.vision_model(pixel_values, grid_thw)
+        # resampler on both outputs. The grids stay on the host, where
+        # prepare_encoder_metadata reads them.
+        pixel_values = mm_kwargs["pixel_values"]
+        return self.vision_model(pixel_values, mm_kwargs["image_grid_thw"])
 
     def postprocess_encoder_output(
         self,
@@ -1810,9 +1797,8 @@ class Ernie4_5_VLMoeForConditionalGeneration(
         grid_thw = image_input["image_grid_thw"]
         assert grid_thw.ndim == 2
 
-        pixel_values = image_input["pixel_values"].type(self.vision_model.dtype)
         image_features = self._vision_forward(
-            pixel_values=pixel_values, grid_thw=grid_thw
+            pixel_values=image_input["pixel_values"], grid_thw=grid_thw
         )
         image_embeds = self.resampler_model(image_features, grid_thw)
 
@@ -1827,11 +1813,8 @@ class Ernie4_5_VLMoeForConditionalGeneration(
         grid_thw = video_input["video_grid_thw"]
         assert grid_thw.ndim == 2
 
-        pixel_values_videos = video_input["pixel_values_videos"].type(
-            self.vision_model.dtype
-        )
         video_features = self._vision_forward(
-            pixel_values=pixel_values_videos, grid_thw=grid_thw
+            pixel_values=video_input["pixel_values_videos"], grid_thw=grid_thw
         )
         video_embeds = self.resampler_model(video_features, grid_thw)
 

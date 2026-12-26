@@ -130,3 +130,25 @@ raise SystemExit(1 if hung else proc.exitcode)
     env = os.environ | {"VLLM_WORKER_MULTIPROC_METHOD": "fork"}
     result = subprocess.run([sys.executable, "-c", script], env=env, timeout=120)
     assert result.returncode == 0
+
+
+def test_forked_test_can_use_openmp_after_parent_did():
+    """The test wrapper forks before the engine calls get_mp_context()."""
+    script = """
+import signal
+import torch
+from tests.utils import fork_new_process_for_each_test
+from vllm.utils.system_utils import get_mp_context
+
+@fork_new_process_for_each_test
+def run():
+    signal.alarm(30)
+    get_mp_context()
+    assert torch.ones(1024, 1024).sum().item() == 1024**2
+
+torch.set_num_threads(4)
+torch.ones(1024, 1024)
+run()
+"""
+    env = os.environ | {"VLLM_WORKER_MULTIPROC_METHOD": "fork"}
+    subprocess.run([sys.executable, "-c", script], env=env, timeout=120, check=True)

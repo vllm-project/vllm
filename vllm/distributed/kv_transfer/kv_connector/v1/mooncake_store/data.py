@@ -17,7 +17,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     KeyMetadata,
-    RankLocalStoreLayout,
     StoreLayout,
 )
 from vllm.logger import init_logger
@@ -101,31 +100,17 @@ class ChunkedTokenDatabase:
         self,
         metadata: KeyMetadata,
         chunk_size: int,
-        hash_block_size: int | None = None,
-        store_layout: StoreLayout | None = None,
+        store_layout: StoreLayout,
     ):
         self.metadata = metadata
         self.chunk_size = chunk_size
-        self.hash_block_size = hash_block_size or chunk_size
+        self.hash_block_size = store_layout.hash_block_size
         if self.chunk_size % self.hash_block_size != 0:
             raise ValueError(
                 f"chunk_size ({self.chunk_size}) must be a multiple of "
                 f"hash_block_size ({self.hash_block_size})"
             )
-        self.store_layout = store_layout or RankLocalStoreLayout(
-            metadata, chunk_size, self.hash_block_size
-        )
-
-    def _rank_local_layout(self) -> RankLocalStoreLayout:
-        if not isinstance(self.store_layout, RankLocalStoreLayout):
-            raise RuntimeError("This operation requires a rank-local Store layout")
-        return self.store_layout
-
-    def set_kv_caches_base_addr(self, kv_caches_base_addr: list[int]):
-        self._rank_local_layout().set_kv_caches_base_addr(kv_caches_base_addr)
-
-    def set_block_len(self, block_len: list[int]):
-        self._rank_local_layout().set_block_len(block_len)
+        self.store_layout = store_layout
 
     def process_tokens(
         self,
@@ -211,15 +196,11 @@ class MooncakeLookupResult:
         tail_key_boundaries: Hash boundary used to store each cache group's
             tail block when `hit_length` does not identify its store key.
             There is one entry per group for every nonzero hit.
-        older_tail_boundaries: Stored partial tails of the prompt that end
-            before the loaded tail of their group. Filled only when superseded
-            tails are removed with the loaded tail kept.
 
     """
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
-    older_tail_boundaries: tuple[TailKeyBoundary, ...] = ()
 
 
 @dataclass(slots=True)
@@ -231,9 +212,6 @@ class LoadSpec:
     can_load: bool
     token_len: int = 0
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
-    older_tail_boundaries: tuple[TailKeyBoundary, ...] = ()
-    # Request length the lookup used; the load mask must use the same.
-    num_request_tokens: int | None = None
 
 
 @dataclass(slots=True)
@@ -252,9 +230,6 @@ class RequestTracker:
     prefill_end_tokens: int = 0
     partial_tail_sent: bool = False
     max_offload_tokens: int | None = None
-    # Per store group, the first block the request may store; see
-    # `MooncakeStoreCoordinator.first_storable_block`.
-    first_storable_blocks: tuple[int, ...] = ()
 
     def update(
         self,
@@ -306,11 +281,6 @@ class ReqMeta:
     # serve that purpose: it is reused once a preempted request resumes, so it
     # would release the wrong job's blocks.
     store_job_id: int | None = None
-    # Identifies a load in its early completion reports (load_done.py).
-    load_seq: int | None = None
-    # start_loads_early (load_start.py): the step whose fence this load waits
-    # for; None for the fence of the step that carries it.
-    fence_step_seq: int | None = None
     # Blocks stored under an explicit prefix hash rather than by position:
     # core-provided mamba states (a block-aligned entry is a committed
     # snapshot, a non-aligned one the sub-block CoW prompt tail) and the
@@ -324,19 +294,6 @@ class ReqMeta:
     # Set on the save that first covers the whole prompt, so the scheduler
     # publishes the prompt's partial tail once rather than on every save.
     publish_partial_tail: bool = False
-    # (group_id, boundary_tokens) of partial-tail keys this request loaded and
-    # this job's boundary puts supersede. Each rank removes its own copies once
-    # those puts succeed.
-    remove_tail_keys: list[tuple[int, int]] | None = None
-    # Per store group, the first block the request may store; see
-    # `MooncakeStoreCoordinator.first_storable_block`. Empty: 0 for every group.
-    first_storable_blocks: tuple[int, ...] = ()
-
-    def first_storable_block(self, group_id: int) -> int:
-        """First block of store group `group_id` this request may store."""
-        if not self.first_storable_blocks:
-            return 0
-        return self.first_storable_blocks[group_id]
 
     @staticmethod
     def from_request_tracker(
@@ -425,7 +382,6 @@ class ReqMeta:
             completed_token_len=input_token_len,
             publish_partial_tail=publish_tail and not skip_save,
             max_offload_tokens=tracker.max_offload_tokens,
-            first_storable_blocks=tracker.first_storable_blocks,
         )
 
 
@@ -457,8 +413,6 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self.requests: list[ReqMeta] = []
         self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids
-        # start_loads_early (load_start.py): this step's sequence number.
-        self.step_seq: int | None = None
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)

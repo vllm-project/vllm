@@ -42,13 +42,15 @@ def _enable_breakable_cudagraph(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("use_breakable", [False, True])
 def test_piecewise_capture_rebuilds_metadata_only_for_breakable_graphs(use_breakable):
-    from vllm.config import CUDAGraphMode
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import (
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
 
     manager = CudaGraphManager.__new__(CudaGraphManager)
+    manager.compilation_config = CompilationConfig(mode=CompilationMode.NONE)
+    manager.max_num_reqs = 8
     desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 8, None)
     manager.device = torch.device("cpu")
     manager._capture_descs = {CUDAGraphMode.PIECEWISE: [desc]}
@@ -209,7 +211,7 @@ def test_mla_pcp_gather_replays_with_step_split(monkeypatch, cuda_capture_stream
     layer.layer_name = "layer"
     layer.use_pcp = True
     layer.pcp_shard_decode_requests = False
-    step = {"metadata": SimpleNamespace(num_decode_tokens=2)}
+    step = {"metadata": SimpleNamespace(num_decode_tokens=2, pcp_partitioned=True)}
     monkeypatch.setattr(
         mla_attention,
         "get_attention_context",
@@ -234,7 +236,7 @@ def test_mla_pcp_gather_replays_with_step_split(monkeypatch, cuda_capture_stream
         cache.index_copy_(0, rows, out_kv_c)
     assert cap.num_eager_breaks == 1
 
-    step["metadata"] = SimpleNamespace(num_decode_tokens=1)
+    step["metadata"] = SimpleNamespace(num_decode_tokens=1, pcp_partitioned=True)
     kv_c.copy_(torch.tensor([[5.0], [6.0]]))
     cache.zero_()
     cap.replay()

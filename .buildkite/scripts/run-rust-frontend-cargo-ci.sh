@@ -122,6 +122,10 @@ run_tests() {
   install_cargo_nextest
 
   log_section "Running cargo nextest"
+  # `grammar_replay` installs its uv script environment during the test run. On
+  # the EBS root volume, just after the build, that install alone takes ~80s;
+  # on the tmpfs /tmp it takes seconds.
+  export UV_CACHE_DIR=/tmp/uv-cache
   cargo nextest run \
     --manifest-path rust/Cargo.toml \
     --workspace \

@@ -89,6 +89,26 @@ vllm serve <model> --ec-transfer-config '{
 4. A `NACK_NOT_READY` means the producer announced the encoding but its GPU→mmap save has not landed yet. The consumer releases the in-flight entry without recording a failure and re-requests the read on a later step, so a save that lands a few steps late costs latency rather than a recompute.
 5. On any other NACK (`NACK_MISSING`, `NACK_INCOMPAT`, `NACK_VERSION`, `NACK_INTERNAL`), ack timeout, read timeout, or peer disconnect, the consumer discards the in-flight entry and falls back to local encoding for that `mm_hash` — a P2P failure never blocks the request indefinitely.
 
+Before starting READs, the consumer reserves space for a request's remaining
+remote encodings, counting each shared encoding once. A request starts its
+remote transfer timeout after its first reservation. If it later needs to
+reacquire capacity, the consumer handles terminal READ failures and expired
+transfer budgets before trying to reserve again. Ready encodings in a reservation
+stay protected while the request needs them. If the required encodings exceed the
+entire CPU region, the consumer falls back when local input is available or fails
+the request when it only has placeholder metadata.
+
+Capacity waiters keep their FIFO positions. A waiting request can pass an earlier
+waiter when the scheduler's current LoRA slots prevent that waiter from running
+or its external KV lookup is pending. If capacity is insufficient, an eligible
+waiting request can reclaim reservations from non-running owners blocked for
+either reason. Reclaimed owners rejoin the capacity queue and may need to
+refetch an evicted encoding.
+
+A running request that loses a GPU encoder-cache hit can reclaim reservations from
+waiting requests. In-flight READs and H2D copies retain their blocks until their
+existing completion paths release them.
+
 ### Protocol
 
 - **Control plane**: ZMQ. By default, each producer binds a `ROUTER` socket on the local IP returned by vLLM's `get_ip()` with an OS-assigned port and advertises the bound port through `ec_transfer_params.peer_port`. Optional host and port overrides are listed below. Each consumer opens one `DEALER` connection per producer peer, with ZMQ heartbeating (2s interval, 4s timeout, 8s TTL) to detect a dead peer. `XferReq`/`XferAck` are `msgspec` msgpack structs, versioned by `EC_CONNECTOR_VERSION` (currently `1`) — a version mismatch is NACKed.
@@ -97,6 +117,19 @@ vllm serve <model> --ec-transfer-config '{
 - **Data plane**: NIXL (`UCX` backend) or MoRI-IO (RDMA backend), chosen by `ec_transport`; consumer-initiated `READ` either way — the consumer pulls bytes directly out of the producer's registered mmap region; the producer never pushes. MoRI-IO has no per-transfer notification equivalent to NIXL's, so the MoRI-IO transport tells the producer a READ finished over a ZMQ `PUSH`→`PULL` pair; the producer's `PULL` endpoint travels in its agent metadata.
 - **Producer restart recovery**: the `XferAck` carries the producer's NIXL agent metadata, so a consumer can recover a READ against a restarted producer without a fresh handshake round-trip.
 - **Timeouts**: consumer XferAck wait 2s; NIXL read 20s (then quarantined — not evicted — for up to 60s to let an unabortable DMA settle); the producer releases an unclaimed pinned grant after a 30s pin lease.
+
+A dedicated encoder-only `ECCPUConnector` P2P producer can reuse a ready CPU entry
+when the same encoding has been evicted from its GPU cache. It publishes the
+existing entry without running the encoder or copying the embedding back to the
+GPU. The producer pins the entry through descriptor construction unless saving
+another embedding needs the space. This includes saves from the GPU encoder
+cache. If the entry is evicted, the producer leaves the original media available
+for the consumer. Its row count still applies to UUID validation for outstanding
+requests that reused the entry. A remote READ is protected by its own grant.
+
+An encoder-cache reset invalidates existing CPU entries and releases publication
+pins. In-flight transfers retain their blocks until completion. A fresh
+encoding can be reused after its CPU save completes.
 
 ## Configuration
 
@@ -128,10 +161,45 @@ The control address uses vLLM's standard IP discovery. Set `VLLM_HOST_IP` to sel
 
 For fixed ports, assign non-overlapping ranges to independent instances sharing a host. Consumers use the advertised address and do not need matching port configuration.
 
+## Monitoring
+
+Scrape `/metrics` on both the encoder and the consumer with stats logging enabled.
+The `vllm:ec_cpu_encoder_forward_seconds` histogram measures GPU time for each
+scheduled multimodal encoder batch on the save rank. Completed events are
+reported on a subsequent poll without synchronizing the GPU. The save and
+load byte counters measure copies between the GPU and the local CPU region.
+
+On the consumer, use the following PromQL query to calculate the fraction
+of terminal remote reads that succeeded over five minutes.
+
+```promql
+sum by (model_name) (rate(vllm:ec_cpu_remote_hits_total[5m]))
+/
+(
+  sum by (model_name) (rate(vllm:ec_cpu_remote_hits_total[5m]))
+  + sum by (model_name) (rate(vllm:ec_cpu_remote_failures_total[5m]))
+)
+```
+
+A shared read counts once regardless of how many requests await it.
+Connection and transfer startup failures count as terminal failures.
+Local cache hits bypass the remote read. Retryable responses increment
+`vllm:ec_cpu_remote_retries_total` separately. A window with no terminal
+reads has no defined hit rate.
+
+A failed read can still yield a successful response. Compare these counters
+to distinguish the outcomes.
+
+| Consumer metric | What increments it |
+| --- | --- |
+| `vllm:ec_cpu_local_fallbacks_total` | An unavailable remote item falls back to local input, including supplied embeddings. |
+| `vllm:ec_cpu_local_recomputes_total` | The scheduler commits a local encode after fallback, excluding passthrough embeddings. |
+| `vllm:ec_cpu_unavailable_requests_total` | A request has no usable local input after a remote item becomes unavailable. |
+
 ## Limitations
 
 - No mechanism to notify an orchestrator or peer instance when an encoding is evicted from the CPU tier before it's consumed. A consumer only discovers a miss when its `XferReq` is NACKed (`NACK_MISSING`) and falls back to local recompute.
 - At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually.
 - `NixlDataTransport` hardcodes the `UCX` backend.
 - A retried read releases its destination blocks and re-allocates them on the next step, so a producer whose save is slow to land makes the consumer evict ready entries to win the same blocks back, once per engine step.
-- Falling back to local encoding requires the media to still be on the request. Announcing an encoding only when it can be served keeps an orchestrator from rewriting the media away for one that cannot, but an encoding lost *after* it was announced — evicted between the announcement and the consumer's read — leaves a rewritten request with nothing to embed, and it fails in the worker's `sanity_check_mm_encoder_outputs`. `ensure_cache_available()` can only defer a request, not fail it, so reporting this cleanly needs a scheduler-side failure path.
+- If a remote encoding becomes unavailable after the orchestrator has replaced the media with metadata, the scheduler fails the affected request unless another local input is available.

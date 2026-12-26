@@ -940,12 +940,8 @@ class SiglipEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
             )
 
         with self._mark_tower_model(vllm_config, "image"):
-            self.vision_model = SiglipVisionTransformer(
-                vision_config,
-                quant_config=quant_config,
-                prefix=maybe_prefix(prefix, "vision_model"),
-                use_head=None,  # Allows potential pooling head
-                input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
+            self.vision_model = self._init_vision_model(
+                vllm_config, prefix=maybe_prefix(prefix, "vision_model")
             )
 
         pooler_config = vllm_config.model_config.pooler_config
@@ -957,6 +953,15 @@ class SiglipEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
         # Set in embed_input_ids; consumed by forward.
         self._has_text_tokens = True
         self._mm_token_mask: torch.Tensor | None = None
+
+    def _init_vision_model(self, vllm_config: VllmConfig, prefix: str) -> nn.Module:
+        return SiglipVisionTransformer(
+            self.config.vision_config,
+            quant_config=vllm_config.quant_config,
+            prefix=prefix,
+            use_head=None,  # Allows potential pooling head
+            input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
+        )
 
     def get_text_features(
         self,

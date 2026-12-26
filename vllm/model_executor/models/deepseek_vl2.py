@@ -20,6 +20,7 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict, MultiModalHashes
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.transformers.utils import replace_linear_class
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -352,6 +353,8 @@ class DeepseekVL2MultiModalProcessor(
 class DeepseekVLV2ForCausalLM(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsEncoderCudaGraph
 ):
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "language.": "language_model.",
@@ -384,6 +387,9 @@ class DeepseekVLV2ForCausalLM(
         self.image_token_id: int = tokenizer.vocab[_IMAGE_TOKEN]
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             self.vision = self._init_vision_module(
                 self.vision_config, quant_config, maybe_prefix(prefix, "vision")
             )
@@ -477,8 +483,6 @@ class DeepseekVLV2ForCausalLM(
                 "vit_so400m_patch14_siglip_384.webli",
                 pretrained=False,
                 num_classes=0,
-                dynamic_img_size=True,
-                dynamic_img_pad=True,
             )
         if on_meta:
             model = model.to("meta")
@@ -524,6 +528,7 @@ class DeepseekVLV2ForCausalLM(
         pixel_values: torch.Tensor,
         images_spatial_crop: torch.Tensor,
     ) -> list[torch.Tensor]:
+        pixel_values = self.input_norm(pixel_values, self.model_config.dtype)
         # [batch_all_tiles, vit_seq_len, c]
         images_feature = self.vision.forward_features(pixel_values)
 
@@ -720,13 +725,13 @@ class DeepseekVLV2ForCausalLM(
         # Each tile contributes at least h*w output tokens (before newlines).
         # Using h*w (not h*(w+1)) guarantees we never under-allocate.
         max_tiles = (token_budget + h * w - 1) // (h * w)
-        dummy_pixel_values = torch.randn(
+        dummy_pixel_values = torch.zeros(
             max_tiles,
             3,
             self.vision_config.image_size,
             self.vision_config.image_size,
             device=device,
-            dtype=dtype,
+            dtype=self.input_norm.input_dtype or dtype,
         )
         return EncoderCudaGraphCaptureInputs(
             values={"pixel_values": dummy_pixel_values}
@@ -748,7 +753,7 @@ class DeepseekVLV2ForCausalLM(
     def encoder_cudagraph_forward(
         self, values: dict[str, torch.Tensor], path: str = "default"
     ) -> torch.Tensor:
-        pixel_values = values["pixel_values"]
+        pixel_values = self.input_norm(values["pixel_values"], self.model_config.dtype)
         features = self.vision.forward_features(pixel_values)
         return self.projector(features)
 

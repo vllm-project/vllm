@@ -273,3 +273,65 @@ class TestHYV3ExtractToolCallsStreaming:
         tc = _collect_streaming_tool_calls(results)
         assert len(tc) == 1 and tc[0]["name"] == "get_current_date"
         assert json.loads(tc[0]["arguments"]) == {}
+
+
+def _malformed_properties_request(properties) -> ChatCompletionRequest:
+    request = Mock(spec=ChatCompletionRequest)
+    request.tools = [
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="get_weather",
+                parameters={"type": "object", "properties": properties},
+            ),
+        ),
+    ]
+    request.tool_choice = "auto"
+    return request
+
+
+class TestHYV3MalformedProperties:
+    """Non-dict tool properties must not crash the parser (#71015).
+
+    Before the fix, a tool whose `parameters.properties` is not a JSON
+    object raised `AttributeError` in `_get_arg_schema` on both parse
+    paths, failing the request. The tool call must instead survive with
+    its argument text uncoerced, as for a tool with no properties.
+    """
+
+    @pytest.mark.parametrize("properties", [[], None, "not-a-dict"])
+    def test_extract_tool_calls(self, hy_v3_tool_parser, properties):
+        request = _malformed_properties_request(properties)
+        out = (
+            "<tool_calls><tool_call>get_weather<tool_sep><arg_key>city</arg_key><arg_value>Beijing"
+            "</arg_value><arg_key>date</arg_key><arg_value>2026-03-30</arg_value></tool_call></tool_calls>"
+        )
+        r = hy_v3_tool_parser.extract_tool_calls(out, request=request)
+        assert r.tools_called
+        assert r.tool_calls[0].function.name == "get_weather"
+        assert json.loads(r.tool_calls[0].function.arguments) == {
+            "city": "Beijing",
+            "date": "2026-03-30",
+        }
+
+    @pytest.mark.parametrize("properties", [[], None, "not-a-dict"])
+    def test_extract_tool_calls_streaming(self, hy_v3_tool_parser, properties):
+        request = _malformed_properties_request(properties)
+        deltas = [
+            "<tool_calls>",
+            "\n<tool_call>",
+            "get_weather",
+            "<tool_sep>",
+            "\n<arg_key>city</arg_key>",
+            "\n<arg_value>Beijing</arg_value>",
+            "\n<arg_key>date</arg_key>",
+            "\n<arg_value>2026-03-30</arg_value>",
+            "\n</tool_call>",
+            "\n</tool_calls>",
+        ]
+        results = _simulate_streaming(hy_v3_tool_parser, deltas, request)
+        tc = _collect_streaming_tool_calls(results)
+        assert len(tc) == 1 and tc[0]["name"] == "get_weather"
+        assert json.loads(tc[0]["arguments"]) == {
+            "city": "Beijing",
+            "date": "2026-03-30",
+        }

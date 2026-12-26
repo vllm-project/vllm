@@ -750,6 +750,7 @@ def test_mnnvl_multimem_reduce_scatter_warns_on_rendezvous_failure(monkeypatch):
     communicator.disabled = True
     communicator._ptr = 0
     communicator.group = type("Group", (), {"group_name": "test"})()
+    communicator.symm_mem_group = communicator.group
     communicator.device = torch.device("cuda:0")
     communicator.max_mnnvl_multimem_reduce_scatter_size = 64 * 1024 * 1024
     communicator.mnnvl_multimem_rs_supported = True
@@ -807,6 +808,7 @@ def test_mnnvl_multimem_reduce_scatter_initializes_signals(monkeypatch):
     communicator.disabled = True
     communicator._ptr = 0
     communicator.group = type("Group", (), {"group_name": "test"})()
+    communicator.symm_mem_group = communicator.group
     communicator.device = torch.device("cpu")
     communicator.max_mnnvl_multimem_reduce_scatter_size = 129
     communicator.mnnvl_multimem_rs_supported = True

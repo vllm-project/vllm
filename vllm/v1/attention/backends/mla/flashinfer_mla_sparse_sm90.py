@@ -680,7 +680,7 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             decode_rows = split.num_decode_tokens
             local = split.attn_metadata
             assert isinstance(local, FlashInferMLASparseSM90Metadata)
-            local.state = self.shardq_state
+            local.state = local.prefill_state = self.shardq_state
             cpu_rows = torch.from_numpy(split.local_token_ids_cpu)
             local_lens = kv_lens[decode_rows:][cpu_rows]
             self.shardq_state.plan(
@@ -809,7 +809,7 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
             prefill_cache = hot_cache
             if (
                 num_decode_tokens == num_tokens
-                or index_group.cache(self.index_group_index).all_context_pages_resident
+                or index_group.cache(self.index_group_index).all_context_pages_on_device
             ):
                 topk_slots, _ = index_group.convert_logical_to_physical_topk(
                     self.index_group_index,

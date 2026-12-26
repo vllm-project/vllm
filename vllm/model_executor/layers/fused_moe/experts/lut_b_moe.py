@@ -57,6 +57,10 @@ class _LutBExpertsBase(TritonExperts):
     quantizes them to MXFP8 itself."""
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return False
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,

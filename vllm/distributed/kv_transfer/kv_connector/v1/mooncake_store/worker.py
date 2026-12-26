@@ -12,13 +12,14 @@ and MooncakeDistributedStore integration.
 
 import dataclasses
 import functools
+import itertools
 import math
 import os
 import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -38,8 +39,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_events import BlockStored
-from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
-from vllm.distributed.kv_transfer.kv_connector.v1 import step_fence
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    CircuitBreaker,
+    draft_layer_names,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
@@ -65,22 +68,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     ATTENTION_STORE_LAYOUTS,
     AttentionStoreLayout,
     KeyMetadata,
+    LayerRangeObjects,
     MambaStoreLayout,
     PoolKey,
     RankLocalStoreLayout,
     StoreLayout,
     StoreShardId,
     TokenMajorStoreLayout,
-    group_compact_kernel_blocks,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done import (  # noqa: E501
-    LoadDoneNotifier,
-    reports_loads_early,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_start import (  # noqa: E501
-    EarlyLoadStarter,
-    sends_loads_at_schedule,
-    starts_loads_early,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LOOKUP_MSG,
@@ -97,10 +91,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service i
     MooncakeStoreService,
 )
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
+from vllm.distributed.utils import get_default_pp_partition, get_pp_indices
 from vllm.logger import init_logger
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_socket
-from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -120,34 +115,6 @@ from vllm.v1.kv_cache_interface import (
 from .metrics import MooncakeStoreConnectorStats
 
 logger = init_logger(__name__)
-
-
-# Store retention for low-value boundary keys (opt-in, all off by default). The
-# connector's kv_connector_extra_config keys `short_tail_ttl_s` and
-# `aligned_state_ttl_s` set the two delays (else the env vars below).
-# Each rank removes, after a delay, only keys it put itself; reads stay exact
-# prefix hits, so a removed key only means recomputation.
-#  - Short-prompt tails: a prompt below VLLM_MOONCAKE_SHORT_TAIL_MAX_TOKENS has
-#    no block-aligned Mamba state, and its prompt-tail state (one full state per
-#    Mamba group, independent of prompt length) is rarely read after a minute.
-#    Its tail keys (Mamba tail state, other groups' final partial chunk) are
-#    removed VLLM_MOONCAKE_SHORT_TAIL_TTL_S seconds after the put. Full chunks
-#    stay: they also name prefixes of longer prompts.
-#  - Block-aligned Mamba states at or beyond
-#    VLLM_MOONCAKE_ALIGNED_STATE_TTL_MIN_BLOCKS blocks are removed
-#    VLLM_MOONCAKE_ALIGNED_STATE_TTL_S seconds after the put. A continuing
-#    prompt reads its tail state instead; only branches inside the block need
-#    them. Attention chunks are never removed here.
-_K31_SHORT_TAIL_TTL_S = float(os.environ.get("VLLM_MOONCAKE_SHORT_TAIL_TTL_S", "0"))
-_K31_SHORT_TAIL_MAX_TOKENS = int(
-    os.environ.get("VLLM_MOONCAKE_SHORT_TAIL_MAX_TOKENS", "16384")
-)
-_K31_ALIGNED_STATE_TTL_S = float(
-    os.environ.get("VLLM_MOONCAKE_ALIGNED_STATE_TTL_S", "0")
-)
-_K31_ALIGNED_STATE_TTL_MIN_BLOCKS = int(
-    os.environ.get("VLLM_MOONCAKE_ALIGNED_STATE_TTL_MIN_BLOCKS", "3")
-)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
 _T = TypeVar("_T")
@@ -178,8 +145,98 @@ def _store_spec_family(spec: KVCacheSpec) -> Literal["attention", "mamba"] | Non
     return None
 
 
+def _is_mla_group(group: KVCacheGroup) -> bool:
+    return bool(group.kv_cache_specs) and all(
+        isinstance(spec, MLAAttentionSpec) for spec in group.kv_cache_specs.values()
+    )
+
+
 def _group_layer_specs(group: KVCacheGroup) -> tuple[KVCacheSpec, ...]:
     return tuple(group.kv_cache_specs[name] for name in group.layer_names)
+
+
+def _decoder_layer_index(layer_name: str) -> int:
+    """Decoder layer index of `layer_name`, e.g. 7 for LongCat-Flash's
+    `model.layers.7.self_attn.1.attn`."""
+    parts = layer_name.split(".")
+    for part, index in zip(parts, parts[1:]):
+        if part == "layers" and index.isdigit():
+            return int(index)
+    return extract_layer_index(layer_name)
+
+
+def _layer_range_index(layer_ranges: Sequence[tuple[int, int]], layer: int) -> int:
+    """Index of the range holding `layer`."""
+    for index, (start, end) in enumerate(layer_ranges):
+        if start <= layer < end:
+            return index
+    raise ValueError(f"Layer {layer} is not in the Store layer ranges {layer_ranges}")
+
+
+def _group_range_objects(
+    metadata: KeyMetadata,
+    group: KVCacheGroup,
+    layer_ranges: Sequence[tuple[int, int]],
+    draft_layers: frozenset[str],
+    range_namespace: Callable[[Sequence[KVCacheSpec]], str] | None = None,
+) -> LayerRangeObjects:
+    """One Store object per layer range holding some of the group's layers
+    (none if the group has no layers on this stage).
+
+    Draft layers belong to the last range. Within an object, layers are
+    ordered by KV cache spec in order of first appearance, then in group
+    order. `range_namespace` maps a range's layer specs to its namespace; by
+    default every range uses `metadata`'s.
+    """
+    specs = group.kv_cache_specs
+    last_range = len(layer_ranges) - 1
+    range_layers: dict[int, dict[KVCacheSpec, list[str]]] = {}
+    for name in group.layer_names:
+        range_index = (
+            last_range
+            if last_range == 0 or name in draft_layers
+            else _layer_range_index(layer_ranges, _decoder_layer_index(name))
+        )
+        spec_layers = range_layers.setdefault(range_index, {})
+        spec_layers.setdefault(specs[name], []).append(name)
+    range_metadata: list[KeyMetadata] = []
+    layers: dict[str, tuple[int, int]] = {}
+    for range_index in sorted(range_layers):
+        names = list(itertools.chain.from_iterable(range_layers[range_index].values()))
+        for name in names:
+            layers[name] = (len(range_metadata), len(layers))
+        range_metadata.append(
+            replace(
+                metadata,
+                layer_range=layer_ranges[range_index],
+                store_namespace=(
+                    range_namespace([specs[name] for name in names])
+                    if range_namespace is not None
+                    else metadata.store_namespace
+                ),
+            )
+        )
+    return LayerRangeObjects(tuple(range_metadata), layers)
+
+
+def _store_pp_partition(store_pp_size: object, num_layers: int) -> list[int]:
+    """Layer count of each Store layer range: a PP size uses its default
+    partition, a list gives the count of each range."""
+    partition: list[int] = []
+    if type(store_pp_size) is int and store_pp_size > 0:
+        partition = get_default_pp_partition(num_layers, store_pp_size)
+    elif isinstance(store_pp_size, list):
+        partition = store_pp_size
+    if not (
+        all(type(count) is int and count > 0 for count in partition)
+        and sum(partition) == num_layers
+    ):
+        raise ValueError(
+            f"store_pp_size must be a PP size of at most {num_layers} or a list "
+            f"of per-stage layer counts summing to {num_layers}, got "
+            f"{store_pp_size!r}"
+        )
+    return partition
 
 
 def resolve_store_tp_size(extra_config: dict[str, Any]) -> int | None:
@@ -242,16 +299,6 @@ def _resolve_attention_store_chunk(
     if store_chunk_size is None or store_chunk_size % hash_block_size:
         return None
     return attention_specs, logical_tp_size, store_shard_count, store_chunk_size
-
-
-def _stand_in_group(group: KVCacheGroup) -> KVCacheGroup | None:
-    """A one-layer stand-in for a group with no layers on this PP stage, so
-    the stage plans the group's Store geometry as the stages holding it do.
-    None when the group has no spec to stand in."""
-    specs = group.distinct_specs
-    if not specs:
-        return None
-    return replace(group, kv_cache_specs={"no_local_layers": specs[0]})
 
 
 def _rotate_list(values: list[_T], offset: int) -> list[_T]:
@@ -572,103 +619,6 @@ class KVTransferThread(threading.Thread):
         return events
 
 
-class _ConsumedTailCollector:
-    """Removes superseded partial-tail keys after a delay.
-
-    The delay outlasts the master's KV lease TTL, so readers that leased a key
-    while it was live finish first. Removal is never forced: the master refuses
-    a key that is still leased, and such keys are retried later.
-    """
-
-    RETRY_INTERVAL_S = 30.0
-    MAX_ATTEMPTS = 4
-    POLL_INTERVAL_S = 1.0
-
-    def __init__(
-        self,
-        store_service: MooncakeStoreService,
-        record_operation: Callable[..., None],
-        delay_s: float,
-        operation: str = "tail_remove",
-    ):
-        self.store_service = store_service
-        self._record_operation = record_operation
-        self.delay_s = delay_s
-        self.operation = operation
-        self._lock = threading.Lock()
-        # (due time, key, attempts made)
-        self._pending: list[tuple[float, str, int]] = []
-        self._thread: threading.Thread | None = None
-        self._stop = threading.Event()
-
-    def add(self, keys: list[str], delay_s: float | None = None) -> None:
-        due = time.monotonic() + (self.delay_s if delay_s is None else delay_s)
-        with self._lock:
-            if self._stop.is_set():
-                return
-            self._pending.extend((due, key, 0) for key in keys)
-            if self._thread is None:
-                self._thread = threading.Thread(
-                    target=self._run, daemon=True, name="MooncakeTailCollector"
-                )
-                self._thread.start()
-
-    def close(self) -> None:
-        """Stop before the store closes; pending keys are left to eviction."""
-        with self._lock:
-            self._stop.set()
-            self._pending.clear()
-            thread = self._thread
-        if thread is not None:
-            thread.join(timeout=5.0)
-
-    def _run(self) -> None:
-        while not self._stop.wait(self.POLL_INTERVAL_S):
-            try:
-                self.remove_due(time.monotonic())
-            except Exception:
-                logger.exception("Mooncake tail collector sweep failed")
-
-    def remove_due(self, now: float) -> None:
-        """Remove every key due by ``now``; requeue failures for a retry."""
-        with self._lock:
-            due = [entry for entry in self._pending if entry[0] <= now]
-            if not due:
-                return
-            self._pending = [entry for entry in self._pending if entry[0] > now]
-        attempts: dict[str, int] = {}
-        for _, key, made in due:
-            attempts[key] = max(attempts.get(key, 0), made + 1)
-        keys = list(attempts)
-        status = "ok"
-        start = time.perf_counter()
-        try:
-            results = self.store_service.remove(keys)
-        except Exception as e:
-            logger.warning("Failed to remove superseded tail keys: %s", e)
-            results = [-1] * len(keys)
-            status = "error"
-        failed = [key for key, res in zip(keys, results) if res != 0]
-        if failed and status == "ok":
-            status = "partial_failure"
-        self._record_operation(
-            self.operation,
-            start,
-            len(keys),
-            status=status,
-            num_failed_keys=len(failed),
-        )
-        retry_at = now + self.RETRY_INTERVAL_S
-        retry = [
-            (retry_at, key, attempts[key])
-            for key in failed
-            if attempts[key] < self.MAX_ATTEMPTS
-        ]
-        if retry:
-            with self._lock:
-                self._pending.extend(retry)
-
-
 class KVCacheStoreSendingThread(KVTransferThread):
     """Background thread for storing KV cache blocks to the store."""
 
@@ -688,10 +638,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         supports_group_ids: bool = False,
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
-        store_ttls: tuple[float, float] = (
-            _K31_SHORT_TAIL_TTL_S,
-            _K31_ALIGNED_STATE_TTL_S,
-        ),
+        group_put_writer_indices: Sequence[int] | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -706,6 +653,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self.store_service = store_service
         # Only ranks with identical group bytes may stripe PUTs (e.g., MLA).
         self.group_put_steps = group_put_steps
+        self.group_put_writer_indices = (
+            list(group_put_writer_indices)
+            if group_put_writer_indices is not None
+            else [tp_rank] * len(token_databases)
+        )
         self.coord = coord
         self.kv_role = kv_role
         self.group_participates = (
@@ -739,18 +691,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # Retained only after a failed store so retry events can recover the
         # token suffix without full snapshots on the normal path.
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
-        self._tail_collector = _ConsumedTailCollector(
-            store_service, self._record_operation, envs.VLLM_MOONCAKE_TAIL_GC_DELAY_S
-        )
-        # (short-prompt tail, block-aligned Mamba state) delays in seconds.
-        self._short_tail_ttl_s, self._aligned_state_ttl_s = store_ttls
-        self._ttl_collector = (
-            _ConsumedTailCollector(
-                store_service, self._record_operation, 0.0, "ttl_remove"
-            )
-            if self._short_tail_ttl_s > 0 or self._aligned_state_ttl_s > 0
-            else None
-        )
+
+    def _put_stride_and_phase(self, group_id: int) -> tuple[int, int]:
+        stride = self.group_put_steps[group_id]
+        phase = (self.group_put_writer_indices[group_id] + group_id) % stride
+        return stride, phase
 
     def add_request(self, request: ReqMeta) -> None:
         # Register before enqueueing so a job is never picked up unledgered.
@@ -862,32 +807,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._skip_store_requests.clear()
         return True
 
-    def _boundary_chunks(
-        self, group_id: int, num_tokens: int, block_hashes: Sequence[BlockHash]
-    ) -> Iterator[tuple[int, int, int, BlockHash]]:
-        """Yield ``(block_start, start, end, key_hash)`` for each Store chunk
-        this rank writes for the group's block ending at ``num_tokens``."""
-        if not self.group_participates[group_id] or num_tokens == 0:
-            return
-        hash_block_size = self.coord.hash_block_size
-        assert num_tokens % hash_block_size == 0, (
-            f"Boundary put at {num_tokens} tokens is not a multiple of the "
-            f"hash block size {hash_block_size}"
-        )
-        if num_tokens // hash_block_size > len(block_hashes):
-            return
-        db = self.token_databases[group_id]
-        # Distribute across ranks by the same rule as normal chunks.
-        put_step = self.group_put_steps[group_id]
-        put_step_rank = (self.tp_rank + group_id) % put_step
-        block_size = db.store_layout.block_size
-        block_start = (cdiv(num_tokens, block_size) - 1) * block_size
-        for start in range(block_start, num_tokens, db.chunk_size):
-            if start // db.chunk_size % put_step != put_step_rank:
-                continue
-            end = min(start + db.chunk_size, num_tokens)
-            yield block_start, start, end, block_hashes[end // hash_block_size - 1]
-
     def _boundary_puts(
         self, req_meta: ReqMeta
     ) -> list[tuple[str, list[int], list[int], KeyMetadata]]:
@@ -896,15 +815,33 @@ class KVCacheStoreSendingThread(KVTransferThread):
         Attention pages may contain several chunks. Mamba entries retain the
         exact handed-off state block under its checkpoint hash.
         """
+        hash_block_size = self.coord.hash_block_size
         puts: list[tuple[str, list[int], list[int], KeyMetadata]] = []
         for group_id, block_id, num_tokens in req_meta.boundary_puts or []:
-            if block_id == NULL_BLOCK_ID:
+            if (
+                not self.group_participates[group_id]
+                or num_tokens == 0
+                or block_id == NULL_BLOCK_ID
+            ):
+                continue
+            assert num_tokens % hash_block_size == 0, (
+                f"Boundary put at {num_tokens} tokens is not a multiple of the "
+                f"hash block size {hash_block_size}"
+            )
+            hash_idx = num_tokens // hash_block_size - 1
+            if hash_idx >= len(req_meta.block_hashes):
                 continue
             db = self.token_databases[group_id]
+            # Distribute across ranks by the same rule as normal chunks.
+            put_step, put_step_rank = self._put_stride_and_phase(group_id)
             shard_ids = db.store_layout.local_shard_ids
-            for block_start, start, end, key_hash in self._boundary_chunks(
-                group_id, num_tokens, req_meta.block_hashes
-            ):
+            block_size = db.store_layout.block_size
+            block_start = (cdiv(num_tokens, block_size) - 1) * block_size
+            for start in range(block_start, num_tokens, db.chunk_size):
+                if start // db.chunk_size % put_step != put_step_rank:
+                    continue
+                end = min(start + db.chunk_size, num_tokens)
+                key_hash = req_meta.block_hashes[end // hash_block_size - 1]
                 addrs, sizes, _ = db.store_layout.prepare_values(
                     [(start - block_start, end - block_start)] * len(shard_ids),
                     [block_id],
@@ -956,31 +893,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
             )
             return None
         return results
-
-    def _superseded_tail_keys(self, req_meta: ReqMeta) -> list[str]:
-        """This rank's Store keys of the tails listed in ``remove_tail_keys``.
-
-        Keys are built as ``_boundary_puts`` built them. Only a tail's final
-        chunk qualifies, and only when it ends off a chunk boundary: any other
-        chunk key also names a full chunk of every longer prefix.
-        """
-        if not req_meta.remove_tail_keys:
-            return []
-        hash_block_size = self.coord.hash_block_size
-        keys: list[str] = []
-        for group_id, num_tokens in req_meta.remove_tail_keys:
-            db = self.token_databases[group_id]
-            if num_tokens % hash_block_size or num_tokens % db.chunk_size == 0:
-                continue
-            for _, _, end, key_hash in self._boundary_chunks(
-                group_id, num_tokens, req_meta.block_hashes
-            ):
-                if end == num_tokens:
-                    keys.extend(
-                        db.store_layout.key_for(shard_id, key_hash)
-                        for shard_id in db.store_layout.local_shard_ids
-                    )
-        return keys
 
     def _maybe_offload_boundary_states(self, req_meta: ReqMeta) -> bool:
         """Persist this job's boundary puts, deduped against the store.
@@ -1075,82 +987,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 "Mooncake CPU/disk offloading pressure cleared after a "
                 "successful boundary-state batch"
             )
-        if self._ttl_collector is not None:
-            self._schedule_ttl_removals(req_meta, keys, sizes)
         return True
-
-    def _ttl_delays(self, req_meta: ReqMeta) -> dict[str, float]:
-        """Retention delay of each boundary key this job may put (see the store
-        retention rules above `_K31_SHORT_TAIL_TTL_S`)."""
-        delays: dict[str, float] = {}
-        num_prompt = req_meta.num_prompt_tokens
-        hash_block_size = self.coord.hash_block_size
-        tail_boundary = (
-            (num_prompt - 1) // hash_block_size * hash_block_size
-            if num_prompt
-            else None
-        )
-        short = (
-            self._short_tail_ttl_s > 0
-            and num_prompt is not None
-            and num_prompt < _K31_SHORT_TAIL_MAX_TOKENS
-        )
-        for group_id, block_id, num_tokens in req_meta.boundary_puts or []:
-            if block_id == NULL_BLOCK_ID:
-                continue
-            db = self.token_databases[group_id]
-            is_mamba = group_id in self.coord.mamba_group_ids
-            block_aligned = num_tokens % db.store_layout.block_size == 0
-            delay: float | None = None
-            if is_mamba and block_aligned and num_tokens != tail_boundary:
-                if self._aligned_state_ttl_s > 0 and num_tokens >= (
-                    _K31_ALIGNED_STATE_TTL_MIN_BLOCKS * db.store_layout.block_size
-                ):
-                    delay = self._aligned_state_ttl_s
-            elif short and num_tokens == tail_boundary:
-                delay = self._short_tail_ttl_s
-            if delay is None:
-                continue
-            for _, _, end, key_hash in self._boundary_chunks(
-                group_id, num_tokens, req_meta.block_hashes
-            ):
-                # A non-Mamba chunk that ends on a chunk boundary also names a
-                # full chunk of every longer prefix: keep it.
-                if not is_mamba and (
-                    end != num_tokens or num_tokens % db.chunk_size == 0
-                ):
-                    continue
-                for shard_id in db.store_layout.local_shard_ids:
-                    delays[db.store_layout.key_for(shard_id, key_hash)] = delay
-        return delays
-
-    def _schedule_ttl_removals(
-        self, req_meta: ReqMeta, put_keys: list[str], put_sizes: list[list[int]]
-    ) -> None:
-        """Queue the delayed removal of the keys this rank just put."""
-        delays = self._ttl_delays(req_meta)
-        if not delays:
-            return
-        start = time.perf_counter()
-        by_delay: dict[float, list[str]] = {}
-        num_bytes = 0
-        for key, size in zip(put_keys, put_sizes):
-            delay = delays.get(key)
-            if delay is None:
-                continue
-            by_delay.setdefault(delay, []).append(key)
-            num_bytes += sum(size)
-        if not by_delay:
-            return
-        assert self._ttl_collector is not None
-        for delay, keys in by_delay.items():
-            self._ttl_collector.add(keys, delay)
-        self._record_operation(
-            "ttl_schedule",
-            start,
-            sum(len(keys) for keys in by_delay.values()),
-            num_bytes=num_bytes,
-        )
 
     def _handle_request(self, req_meta: ReqMeta):
         # The single `finally` is the only way out, so the scheduler releases
@@ -1193,8 +1030,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
             # normal positional save, which may be skipped this step).
             if not self._maybe_offload_boundary_states(req_meta):
                 return
-            if tail_keys := self._superseded_tail_keys(req_meta):
-                self._tail_collector.add(tail_keys)
 
             save_start = self._saved_offset.get(req_id, 0)
             if checkpoint_len <= save_start:
@@ -1229,11 +1064,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 if not self.group_participates[g_idx]:
                     continue
                 # Rotate the stride phase per group to balance load across ranks.
-                put_step = self.group_put_steps[g_idx]
-                put_step_rank = (self.tp_rank + g_idx) % put_step
+                put_step, put_step_rank = self._put_stride_and_phase(g_idx)
                 store_mask = store_masks[g_idx]
                 group_blocks = block_ids_per_group[g_idx]
-                first_block = req_meta.first_storable_block(g_idx)
                 for start, end, block_hash in db.process_tokens(
                     checkpoint_len,
                     req_meta.block_hashes,
@@ -1242,8 +1075,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     put_step_rank=put_step_rank,
                 ):
                     block_idx = start // db.store_layout.block_size
-                    if block_idx < first_block:
-                        continue
                     if store_mask is not None:
                         mask_idx = block_idx - cdiv(
                             save_start, db.store_layout.block_size
@@ -1514,8 +1345,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
-        load_done: LoadDoneNotifier | None = None,
-        time_fence_waits: bool = False,
     ):
         super().__init__(
             store_service.store,
@@ -1549,10 +1378,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         )
         self.coord = coord
         self.store_service = store_service
-        self._load_done = load_done
-        # Record each load's step-fence wait as "load_fence" (start_loads_early).
-        self._time_fence_waits = time_fence_waits
-        self._load_failed = False
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
         with self._invalid_block_ids_lock:
@@ -1569,7 +1394,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         return failed
 
     def _report_load_error(self, req_id: str, block_ids: list[int]) -> None:
-        self._load_failed = True
         # Request-level failure survives cross-rank aggregation until every
         # transfer is drained, including layouts with globally unique block IDs.
         self.set_failed_request(req_id)
@@ -1583,22 +1407,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         return invalid_block_ids
 
     def _handle_request(self, req_meta: ReqMeta):
-        self._load_failed = False
         try:
-            if req_meta.current_event is not None:
-                if self._time_fence_waits:
-                    fence_start = time.perf_counter()
-                    req_meta.current_event.synchronize()
-                    self._record_operation("load_fence", fence_start, 0)
-                else:
-                    req_meta.current_event.synchronize()
             self._load_request(req_meta)
-            if (
-                self._load_done is not None
-                and req_meta.load_seq is not None
-                and not self._load_failed
-            ):
-                self._load_done.notify(req_meta.req_id, req_meta.load_seq)
         except Exception:
             self._report_load_error(
                 req_meta.req_id,
@@ -1625,11 +1435,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
 
         # Skip chunks the consumer's per-group spec wouldn't populate
         # locally (e.g. SWA pre-window) even if the producer stored them.
-        load_mask_per_group = self.coord.load_mask(
-            req_meta.block_hashes,
-            token_len,
-            req_meta.load_spec.num_request_tokens,  # type: ignore[union-attr]
-        )
+        load_mask_per_group = self.coord.load_mask(req_meta.block_hashes, token_len)
         tail_key_boundaries = {
             boundary.group_id: boundary.num_tokens
             for boundary in (
@@ -1828,13 +1634,32 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
     return shared
 
 
+KVCacheMapping = Mapping[str, torch.Tensor | Sequence[torch.Tensor]]
+
+
+def _component_views(
+    components: Sequence[torch.Tensor], num_blocks: int
+) -> list[torch.Tensor]:
+    """Keep gaps between kernel blocks out of a component's payload."""
+    views: list[torch.Tensor] = []
+    for component in components:
+        if not component.numel():
+            continue
+        if component.shape[0] != num_blocks and not component.is_contiguous():
+            # Another component can occupy the gaps between kernel blocks.
+            views.extend(group_kernel_blocks(component, num_blocks).unbind(1))
+        else:
+            views.append(component)
+    if not views:
+        raise ValueError("Expected at least one non-empty KV cache component")
+    return views
+
+
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
     # Bare workers built with __new__ in tests read this default.
     _reuse_pd_transfer_engine: bool = False
-
-    _keep_loaded_tail = False
 
     @staticmethod
     def _create_mem_pool(
@@ -1879,7 +1704,7 @@ class MooncakeStoreWorker:
         # Resolve before connecting so a missing build identity fails fast.
         cache_prefix = _resolve_cache_prefix(vllm_config)
         try:
-            from mooncake.store import (  # type: ignore
+            from mooncake.store import (
                 MooncakeDistributedStore,
                 ReplicateConfig,
             )
@@ -1906,6 +1731,9 @@ class MooncakeStoreWorker:
         ) % self.pp_size
         self.dcp_size = get_dcp_group().world_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
+        # Writer copies follow TP x PCP chunk order, not DCP rank order.
+        self._tp_pcp_rank = self.tp_rank * self.pcp_size + self.pcp_rank
+        self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
 
         assert vllm_config.kv_transfer_config is not None
         kv_role = vllm_config.kv_transfer_config.kv_role
@@ -1913,39 +1741,15 @@ class MooncakeStoreWorker:
         self.kv_role = kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
-        self._store_ttls = (
-            float(extra_config.get("short_tail_ttl_s", _K31_SHORT_TAIL_TTL_S)),
-            float(extra_config.get("aligned_state_ttl_s", _K31_ALIGNED_STATE_TTL_S)),
-        )
         self.can_put = (
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         )
         self.load_async = extra_config.get("load_async", True)
-        self._load_done = (
-            LoadDoneNotifier(vllm_config) if reports_loads_early(extra_config) else None
-        )
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
             self.kv_role == "kv_consumer"
             and not extra_config.get("enable_lookup", True)
             and not self.can_put
-        )
-        # start_loads_early (load_start.py).
-        self._early_loads: EarlyLoadStarter | None = None
-        if (
-            self._load_done is not None
-            and not self._capacity_only
-            and starts_loads_early(vllm_config, kv_role, extra_config)
-        ):
-            self._early_loads = EarlyLoadStarter(
-                vllm_config,
-                self._queue_load,
-                listen=sends_loads_at_schedule(vllm_config),
-                record_lead=self._record_load_start_lead,
-            )
-        self._keep_loaded_tail = (
-            envs.VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS
-            and envs.VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL
         )
         self.cache_config = vllm_config.cache_config
         self._is_hma_required = len(kv_cache_config.kv_cache_groups) > 1
@@ -1966,27 +1770,9 @@ class MooncakeStoreWorker:
         self._reuse_pd_transfer_engine = (
             extra_config.get("reuse_pd_transfer_engine") is True
         )
-        shared_engine: Any | None = None
-        if self._reuse_pd_transfer_engine:
-            shared = _reused_transfer_engine()
-            shared_engine = shared.engine.get_engine()
-            local_hostname = f"{shared.hostname}:{shared.rpc_port}"
-            store_config = replace(
-                store_config, metadata_server="", protocol=shared.protocol
-            )
-            logger.info(
-                "Mooncake store reusing MooncakeConnector TransferEngine at %s (%s)",
-                local_hostname,
-                shared.protocol,
-            )
-        else:
-            local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
-
         self.store = MooncakeDistributedStore()
+        self._setup_store(store_config)
         self.store_service = MooncakeStoreService(self.store)
-        setup_mooncake_store(
-            self.store, store_config, local_hostname, engine=shared_engine
-        )
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment
@@ -2084,30 +1870,51 @@ class MooncakeStoreWorker:
             and kv_cache_config.has_mamba_layers
             and kv_cache_config.prefix_cache_retention_interval == 0
         ):
-            kv_cache_config.prefix_cache_retention_interval = self.block_size
+            kv_cache_config.prefix_cache_retention_interval = None
         self.coord = MooncakeStoreCoordinator.from_kv_cache_config(
             kv_cache_config, vllm_config, self.block_size, self.hash_block_size
         )
         self._kv_cache_groups = self.coord.kv_cache_groups
-        # Under PP, a stage without layers of a cache group plans the group's
-        # Store geometry as the stages holding it do (see _agree_pp_store_layout).
-        self._pp_uniform_store = self.pp_size > 1
         self._group_tp_replication_factors = (
             self._compute_group_tp_replication_factors()
         )
-        self.store_tp_size, store_namespace, store_group_plans = (
+        self.store_tp_size, rank_local_format, store_group_plans = (
             self._select_store_layout(extra_config)
+        )
+        num_layers = model_config.get_total_num_hidden_layers()
+        stages = [
+            get_pp_indices(num_layers, rank, self.pp_size)
+            for rank in range(self.pp_size)
+        ]
+        store_layer_ranges = self._resolve_store_layer_ranges(
+            extra_config, num_layers, stages, store_group_plans
         )
         metadata = KeyMetadata(
             model_name=model_config.model.rstrip("/").split("/")[-1],
             tp_rank=self.tp_rank,
             pcp_rank=self.pcp_rank,
             dcp_rank=self.dcp_rank,
-            pp_rank=self.pp_rank,
+            layer_range=stages[self.pp_rank],
             cache_prefix=cache_prefix,
-            store_namespace=store_namespace,
+            store_namespace=(
+                self._store_namespace(rank_local_format) if rank_local_format else ""
+            ),
         )
-        self.token_dbs = self._build_token_databases(metadata, store_group_plans)
+        self.token_dbs = self._build_token_databases(
+            metadata,
+            store_group_plans,
+            store_layer_ranges,
+            draft_layer_names(vllm_config),
+        )
+        if store_layer_ranges is not None:
+            # Every object costs a Store operation per save, load and lookup.
+            logger.info(
+                "Mooncake store writes %d objects per block on this rank for "
+                "layer ranges %s (store_pp_size=%s)",
+                sum(len(db.store_layout.local_shard_ids) for db in self.token_dbs),
+                store_layer_ranges,
+                extra_config.get("store_pp_size"),
+            )
         self._init_lookup_key_prefixes()
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
             self._selective_lease = SelectiveLookupLease(
@@ -2117,6 +1924,24 @@ class MooncakeStoreWorker:
                 self._lookup_key_prefixes,
                 self._record_kv_connector_operation,
             )
+
+    def _setup_store(self, config: MooncakeStoreConfig) -> None:
+        """Initialize this worker's Store transport."""
+        shared_engine: Any | None = None
+        if self._reuse_pd_transfer_engine:
+            shared = _reused_transfer_engine()
+            shared_engine = shared.engine.get_engine()
+            local_hostname = f"{shared.hostname}:{shared.rpc_port}"
+            config = replace(config, metadata_server="", protocol=shared.protocol)
+            logger.info(
+                "Mooncake store reusing MooncakeConnector TransferEngine at %s (%s)",
+                local_hostname,
+                shared.protocol,
+            )
+        else:
+            local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
+
+        setup_mooncake_store(self.store, config, local_hostname, engine=shared_engine)
 
     def _select_store_layout(
         self, extra_config: dict[str, Any]
@@ -2147,10 +1972,6 @@ class MooncakeStoreWorker:
         fallback_reason: str | None = None
         if requested_store_tp_size is None:
             fallback_reason = "invalid Store TP configuration"
-        elif self._kv_cache_config.hisparse_host_num_blocks is not None:
-            fallback_reason = (
-                "HiSparse host cache registration requires rank-local layout"
-            )
         elif hybrid_store_requested and prefix_match_unit is None:
             fallback_reason = "Hybrid Store TP sharing requires prefix_match_unit"
         elif store_chunk_requested and self.requested_store_chunk_size is None:
@@ -2189,21 +2010,11 @@ class MooncakeStoreWorker:
                 if not group.prefix_cacheable:
                     plans.append(None)
                     continue
-                plan_group = (
-                    _stand_in_group(group)
-                    if getattr(self, "_pp_uniform_store", False)
-                    and not group.layer_names
-                    else group
-                )
-                plan = (
-                    None
-                    if plan_group is None
-                    else self._make_store_group_plan(
-                        plan_group,
-                        requested_store_tp_size,
-                        store_layout_cls,
-                        replication_factor,
-                    )
+                plan = self._make_store_group_plan(
+                    group,
+                    requested_store_tp_size,
+                    store_layout_cls,
+                    replication_factor,
                 )
                 if plan is None:
                     fallback_reason = (
@@ -2211,9 +2022,6 @@ class MooncakeStoreWorker:
                     )
                     break
                 plans.append(plan)
-
-        if getattr(self, "_pp_uniform_store", False):
-            fallback_reason = self._agree_pp_store_layout(fallback_reason, plans)
 
         if fallback_reason is None:
             if store_layout_cls is TokenMajorStoreLayout:
@@ -2225,10 +2033,7 @@ class MooncakeStoreWorker:
                 )
             return requested_store_tp_size, "", tuple(plans)
 
-        store_namespace = (
-            f"@store_pp:{self.pp_size}@store_format:"
-            f"rank_local_tp{self.tp_size}_layout_{cache_layout.name}"
-        )
+        rank_local_format = f"rank_local_tp{self.tp_size}_layout_{cache_layout.name}"
         requested_topology = (
             extra_config.get("prefill_tp_sizes")
             if lcm_store_tp_enabled
@@ -2236,78 +2041,143 @@ class MooncakeStoreWorker:
         )
         logger.warning(
             "Store TP configuration %r with KV layout %s falls back because %s; "
-            "using namespace %s",
+            "using Store format %s",
             requested_topology,
             cache_layout,
             fallback_reason,
-            store_namespace,
+            rank_local_format,
         )
-        return None, store_namespace, None
+        return None, rank_local_format, None
 
-    def _agree_pp_store_layout(
-        self,
-        local_reason: str | None,
-        plans: Sequence[_StoreGroupPlan | None],
-    ) -> str | None:
-        """Every PP stage keeps the Store layout only if all stages
-        plan every group with the same chunk geometry; otherwise all fall back
-        to the rank-local namespace together (whose chunk is the group's block
-        on every stage). Collective over the PP group; every stage calls it."""
-        geometry = (
-            None
-            if local_reason is not None
-            else tuple(
-                None
-                if plan is None
-                else (
-                    plan.layout_cls.__name__,
-                    plan.store_chunk_size or plan.local_block_size,
-                    plan.local_block_size,
-                )
-                for plan in plans
-            )
+    @staticmethod
+    def _store_namespace(
+        store_format: str,
+        *,
+        store_tp_size: int | None = None,
+        schema: str | None = None,
+    ) -> str:
+        """Namespace of keys with an opt-in Store payload format."""
+        return (
+            (f"@store_tp:{store_tp_size}" if store_tp_size is not None else "")
+            + f"@store_format:{store_format}"
+            + (f"@store_schema:{schema}" if schema is not None else "")
         )
-        gathered: list[Any] = [None] * self.pp_size
-        torch.distributed.all_gather_object(
-            gathered,
-            (local_reason, geometry),
-            group=get_pp_group().cpu_group,
-        )
-        for stage, (reason, _) in enumerate(gathered):
-            if reason is not None:
-                return local_reason or (
-                    f"PP-uniform Store layout: PP stage {stage} falls back ({reason})"
-                )
-        if len({stage_geometry for _, stage_geometry in gathered}) > 1:
-            return "PP-uniform Store layout: PP stages disagree on chunk geometry"
-        logger.info(
-            "Mooncake store PP-uniform layout: PP stage %d keeps the Store layout "
-            "for %d groups (%d without local layers, not stored by this stage)",
-            self.pp_rank,
-            sum(plan is not None for plan in plans),
-            sum(
-                1
-                for group in self._kv_cache_groups
-                if group.prefix_cacheable and not group.layer_names
+
+    def _store_tp_range_namespace(
+        self, plan: _StoreGroupPlan, specs: Sequence[KVCacheSpec]
+    ) -> str:
+        """Namespace of Store TP keys that name a layer range. It fingerprints
+        the specs of the layers the range's object holds."""
+        assert plan.store_chunk_size is not None
+        return self._store_namespace(
+            plan.layout_cls.store_format,
+            store_tp_size=self.store_tp_size,
+            schema=AttentionStoreLayout.schema_fingerprint(
+                cast(tuple[AttentionSpec, ...], tuple(specs)),
+                plan.logical_tp_size,
+                plan.store_shard_count,
+                plan.store_chunk_size,
             ),
         )
-        return None
 
-    def _group_store_participates(self) -> list[bool]:
-        """Groups this rank stores and loads: prefix-cacheable, and under PP
-        also holding layers on this stage (a stage without them would store
-        whole unused rows under the group, and its keys would not match the
-        stages that hold the group)."""
-        pp_uniform = getattr(self, "_pp_uniform_store", False)
-        return [
-            group.prefix_cacheable and (not pp_uniform or bool(group.layer_names))
-            for group in self._kv_cache_groups
-        ]
+    def _resolve_store_layer_ranges(
+        self,
+        extra_config: dict[str, Any],
+        num_layers: int,
+        stages: Sequence[tuple[int, int]],
+        plans: tuple[_StoreGroupPlan | None, ...] | None,
+    ) -> tuple[tuple[int, int], ...] | None:
+        """Layer ranges this PP stage stores as separate objects: those of
+        `store_pp_size`, by default the stage's own layers. None when the
+        Store TP layout keeps one object per group, keyed by the stage's layers.
+        """
+        store_pp_size = extra_config.get("store_pp_size")
+        boundaries = (
+            [start for start, _ in stages] + [num_layers]
+            if store_pp_size is None
+            else [
+                0,
+                *itertools.accumulate(_store_pp_partition(store_pp_size, num_layers)),
+            ]
+        )
+        plan = plans[0] if plans else None
+        fallback_reason: str | None = None
+        if plans is not None and len(self._kv_cache_groups) != 1:
+            fallback_reason = "Store TP sharing has several KV cache groups"
+        elif plan is not None and not issubclass(plan.layout_cls, AttentionStoreLayout):
+            fallback_reason = "the Store TP layout is not an attention layout"
+        elif plan is not None and any(
+            spec != plan.layer_specs[0] for spec in plan.layer_specs
+        ):
+            fallback_reason = "the Store TP layout has layers with different specs"
+        if fallback_reason is not None:
+            if store_pp_size is not None:
+                logger.warning(
+                    "Mooncake store ignores store_pp_size=%s because %s",
+                    store_pp_size,
+                    fallback_reason,
+                )
+            return None
+        # Every stage checks every stage boundary, so all stages fail together.
+        misaligned = [start for start, _ in stages if start not in boundaries]
+        if misaligned:
+            raise ValueError(
+                f"PP stage boundaries {misaligned} are not layer range boundaries "
+                f"{boundaries} of store_pp_size={store_pp_size!r}; align "
+                "VLLM_PP_LAYER_PARTITION or store_pp_size"
+            )
+        start, end = stages[self.pp_rank]
+        return tuple(
+            layer_range
+            for layer_range in itertools.pairwise(boundaries)
+            if start <= layer_range[0] < end
+        )
+
+    def _group_metadata(
+        self, metadata: KeyMetadata, group_id: int, group: KVCacheGroup
+    ) -> KeyMetadata:
+        if not self._shares_mla_keys(group):
+            return dataclasses.replace(
+                metadata,
+                group_id=group_id,
+                tp_rank=self.tp_rank // self._group_tp_replication_factors[group_id],
+            )
+        layer_specs = cast(tuple[AttentionSpec, ...], _group_layer_specs(group))
+        schema = hash_factors(
+            {
+                "layers": group.layer_names,
+                "layout": self.cache_config.get_resolved_kv_cache_layout().name,
+                "manager": group.manager_cls.__name__,
+                "policy": dataclasses.asdict(group.manager_config.params),
+                "payload": AttentionStoreLayout.schema_fingerprint(
+                    layer_specs,
+                    local_tp_size=1,
+                    store_shard_count=1,
+                    store_chunk_size=group.block_size,
+                ),
+            }
+        )
+        rank_namespace = (
+            f"@mla_dcp:{self.dcp_size}"
+            f"@dcp_interleave:{self.cp_kv_cache_interleave_size}"
+            if group.dcp_sharded
+            else "@mla_replicated"
+        )
+        return dataclasses.replace(
+            metadata,
+            group_id=group_id,
+            tp_rank=0,
+            pcp_rank=0,
+            dcp_rank=self.dcp_rank if group.dcp_sharded else 0,
+            store_namespace=f"{rank_namespace}@store_schema:{schema}",
+        )
 
     def _build_token_databases(
         self,
         metadata: KeyMetadata,
         plans: tuple[_StoreGroupPlan | None, ...] | None,
+        layer_ranges: tuple[tuple[int, int], ...] | None = None,
+        draft_layers: frozenset[str] = frozenset(),
     ) -> list[ChunkedTokenDatabase]:
         """Construct token databases and their Store layouts."""
         token_dbs: list[ChunkedTokenDatabase] = []
@@ -2317,27 +2187,37 @@ class MooncakeStoreWorker:
             )
             plan = plans[group_idx] if plans is not None else None
             if plan is None:
+                group_metadata = self._group_metadata(metadata, group_idx, group)
+                range_objects = _group_range_objects(
+                    group_metadata,
+                    group,
+                    layer_ranges or (metadata.layer_range,),
+                    draft_layers,
+                )
                 token_dbs.append(
                     ChunkedTokenDatabase(
-                        dataclasses.replace(
-                            metadata,
-                            group_id=group_idx,
-                            tp_rank=(
-                                self.tp_rank
-                                // self._group_tp_replication_factors[group_idx]
-                            ),
-                        ),
+                        group_metadata,
                         group.block_size,
-                        hash_block_size=hash_block_size,
+                        store_layout=RankLocalStoreLayout(
+                            group.block_size, hash_block_size, range_objects
+                        ),
                     )
                 )
                 continue
             assert self.store_tp_size is not None
-            group_namespace = (
-                f"@store_tp:{self.store_tp_size}@store_pp:{self.pp_size}"
-                f"@store_format:{plan.layout_cls.store_format}"
-                f"@store_schema:{plan.schema_fingerprint}"
-            )
+            if layer_ranges is None:
+                group_namespace = self._store_namespace(
+                    plan.layout_cls.store_format,
+                    store_tp_size=self.store_tp_size,
+                    schema=plan.schema_fingerprint,
+                )
+            else:
+                # Mooncake group ids use this namespace: the schema of one
+                # layer, which every range shares at every PP size. Each
+                # range's keys use the schema of the layers they hold.
+                group_namespace = self._store_tp_range_namespace(
+                    plan, plan.layer_specs[:1]
+                )
             group_metadata = dataclasses.replace(
                 metadata,
                 group_id=group_idx,
@@ -2345,7 +2225,7 @@ class MooncakeStoreWorker:
                 store_namespace=group_namespace,
             )
             if issubclass(plan.layout_cls, AttentionStoreLayout):
-                attention_layout_cls = cast(type[AttentionStoreLayout], plan.layout_cls)
+                attention_layout_cls = plan.layout_cls
                 store_layout: StoreLayout = attention_layout_cls(
                     group_metadata,
                     plan.local_block_size,
@@ -2355,6 +2235,17 @@ class MooncakeStoreWorker:
                     tp_rank=plan.tp_rank,
                     layer_specs=cast(tuple[AttentionSpec, ...], plan.layer_specs),
                     store_chunk_size=plan.store_chunk_size,
+                    range_objects=(
+                        _group_range_objects(
+                            group_metadata,
+                            group,
+                            layer_ranges,
+                            draft_layers,
+                            functools.partial(self._store_tp_range_namespace, plan),
+                        )
+                        if layer_ranges is not None
+                        else None
+                    ),
                 )
             else:
                 store_layout = MambaStoreLayout(
@@ -2370,7 +2261,6 @@ class MooncakeStoreWorker:
                 ChunkedTokenDatabase(
                     group_metadata,
                     plan.store_chunk_size or plan.local_block_size,
-                    hash_block_size=hash_block_size,
                     store_layout=store_layout,
                 )
             )
@@ -2445,10 +2335,19 @@ class MooncakeStoreWorker:
             return None
         return torch.cuda.use_mem_pool(self._mem_pool)
 
+    def _shares_mla_keys(self, group: KVCacheGroup) -> bool:
+        return self.dcp_size > 1 and _is_mla_group(group)
+
     def _group_tp_replication_factor(self, group: KVCacheGroup) -> int:
+        if self._shares_mla_keys(group):
+            tp_pcp_size = self.tp_size * self.pcp_size
+            assert tp_pcp_size % self.dcp_size == 0, (
+                f"TP*PCP={tp_pcp_size} must be divisible by DCP={self.dcp_size}"
+            )
+            return tp_pcp_size // self.dcp_size if group.dcp_sharded else tp_pcp_size
         if self.dcp_size > 1:
             return 1
-        inner_specs = group.distinct_specs
+        inner_specs = group.kv_cache_specs.values()
         if any(isinstance(inner, MambaSpec) for inner in inner_specs):
             return 1
         factors = [
@@ -2462,33 +2361,69 @@ class MooncakeStoreWorker:
         return min(factors, default=1)
 
     def _compute_group_tp_replication_factors(self) -> tuple[int, ...]:
+        # The whole model's groups, so every stage keys a group alike.
+        groups = self._kv_cache_config.global_kv_cache_groups
         return tuple(
-            self._group_tp_replication_factor(group) for group in self._kv_cache_groups
+            self._group_tp_replication_factor(groups[group_id])
+            for group_id in self._kv_cache_config.prefix_cacheable_group_ids
         )
 
+    def _compute_group_put_writer_indices(self) -> tuple[int, ...]:
+        indices = []
+        for group in self._kv_cache_groups:
+            writer_index = self.tp_rank
+            if self._shares_mla_keys(group):
+                writer_index = self._tp_pcp_rank
+                if group.dcp_sharded:
+                    writer_index //= self.dcp_size
+            indices.append(writer_index)
+        return tuple(indices)
+
     def _init_lookup_key_prefixes(self) -> None:
-        def rank_namespaces(factor: int) -> tuple[tuple[int, int, int, int], ...]:
+        def rank_namespaces(
+            group: KVCacheGroup, factor: int
+        ) -> tuple[tuple[int, int, int], ...]:
+            if self._shares_mla_keys(group):
+                return (
+                    tuple((0, 0, rank) for rank in range(self.dcp_size))
+                    if group.dcp_sharded
+                    else ((0, 0, 0),)
+                )
             if self.dcp_size > 1:
-                # DCP is a TP subdivision: dcp_rank == tp_rank % dcp_size.
+                # Match initialize_model_parallel: chunk TP x PCP, then sort.
+                rank_order = [
+                    pcp_rank * self.tp_size + tp_rank
+                    for tp_rank in range(self.tp_size)
+                    for pcp_rank in range(self.pcp_size)
+                ]
+                dcp_ranks = {}
+                for start in range(0, len(rank_order), self.dcp_size):
+                    group_ranks = sorted(rank_order[start : start + self.dcp_size])
+                    dcp_ranks.update(
+                        (rank, dcp_rank) for dcp_rank, rank in enumerate(group_ranks)
+                    )
                 return tuple(
-                    (tp_rank, pcp_rank, tp_rank % self.dcp_size, self.pp_rank)
+                    (
+                        tp_rank,
+                        pcp_rank,
+                        dcp_ranks[pcp_rank * self.tp_size + tp_rank],
+                    )
                     for pcp_rank in range(self.pcp_size)
                     for tp_rank in range(self.tp_size)
                 )
             return tuple(
-                (shard_rank, pcp_rank, 0, self.pp_rank)
+                (shard_rank, pcp_rank, 0)
                 for pcp_rank in range(self.pcp_size)
                 for shard_rank in range(self.tp_size // factor)
             )
 
-        participates = self._group_store_participates()
         self._lookup_key_prefixes = tuple(
             db.store_layout.lookup_key_prefixes(
-                rank_namespaces(self._group_tp_replication_factors[g_idx])
+                rank_namespaces(
+                    self._kv_cache_groups[g_idx],
+                    self._group_tp_replication_factors[g_idx],
+                )
             )
-            # A group this stage never stores adds no keys to a hit.
-            if participates[g_idx] or not getattr(self, "_pp_uniform_store", False)
-            else ()
             for g_idx, db in enumerate(self.token_dbs)
         )
         if self.pp_size > 1:
@@ -2506,7 +2441,7 @@ class MooncakeStoreWorker:
 
     def register_kv_caches(
         self,
-        kv_caches: dict[str, torch.Tensor],
+        kv_caches: KVCacheMapping,
     ) -> None:
         """Register KV cache tensors and start transfer threads."""
         if self._capacity_only:
@@ -2515,14 +2450,6 @@ class MooncakeStoreWorker:
             logger.warning("No KV caches to offload.")
             return
 
-        # A layer's cache is one tensor, or a list of state tensors that share
-        # one raw storage (Mamba).
-        def _layer_views(v: torch.Tensor | list[torch.Tensor]) -> list[torch.Tensor]:
-            assert isinstance(v, torch.Tensor | list)
-            return [v] if isinstance(v, torch.Tensor) else v
-
-        self.num_blocks = self._kv_cache_config.num_blocks
-        use_group_regions = self._kv_cache_config.hisparse_host_num_blocks is not None
         register_kv = not self._reuse_pd_transfer_engine
         if not register_kv:
             logger.info(
@@ -2530,175 +2457,49 @@ class MooncakeStoreWorker:
                 "MooncakeConnector already registered the device buffers."
             )
 
-        if not use_group_regions:
-            store_layer_names = {
-                layer_name
-                for group in self._kv_cache_groups
-                for layer_name in group.layer_names
-            }
-            seen_storage_ptrs: set[int] = set()
-            # Kernel-block views: RankLocalStoreLayout groups them itself,
-            # after checking that each manager block is one gapless byte run.
-            cache_by_layer = {
-                layer_name: _layer_views(cache)
-                for layer_name, cache in kv_caches.items()
-                if layer_name in store_layer_names
-            }
-            cache_tensors = [
-                cache for views in cache_by_layer.values() for cache in views
-            ]
-            for cache in cache_tensors:
-                cache_storage = cache.untyped_storage()
-                base_addr = cache_storage.data_ptr()
-                if base_addr in seen_storage_ptrs:
-                    continue
-                seen_storage_ptrs.add(base_addr)
-                region_len = cache_storage.nbytes()
-                if register_kv:
-                    ret = self.store.register_buffer(base_addr, region_len)
-                    if ret != 0:
-                        logger.error(
-                            "register_buffer failed for addr %#x len %d: %d",
-                            base_addr,
-                            region_len,
-                            ret,
-                        )
-                    else:
-                        self._device_regions[base_addr] = region_len
-            participates = self._group_store_participates()
-            for group_id, (group, db) in enumerate(
-                zip(self._kv_cache_groups, self.token_dbs, strict=True)
-            ):
-                if (
-                    getattr(self, "_pp_uniform_store", False)
-                    and not participates[group_id]
-                ):
-                    # No local layers: this stage never moves the group.
-                    continue
-                group_views = [
-                    cache_by_layer[name]
-                    for name in group.layer_names
-                    if name in cache_by_layer
-                ]
-                if self.store_tp_size is not None:
-                    if len(group_views) != len(group.layer_names):
-                        raise ValueError(
-                            "Missing KV cache tensors for TP-shared cache group "
-                            f"{group_id}"
-                        )
-                    group_tensors = [views[0] for views in group_views]
-                else:
-                    group_tensors = [cache for views in group_views for cache in views]
-                group_tensors = group_tensors or cache_tensors
-                if not isinstance(db.store_layout, RankLocalStoreLayout):
-                    group_tensors = [
-                        group_kernel_blocks(cache, self.num_blocks)
-                        for cache in group_tensors
-                    ]
-                db.store_layout.register_kv_caches(group_tensors, self.num_blocks)
-
-        registered_buffers: dict[int, int] = {}
-        num_host_segments = 0
-        num_device_segments = 0
-
+        assert self.store is not None
+        # Address of each registered region -> whether it is host memory.
+        regions: dict[int, bool] = {}
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
-            if not use_group_regions:
-                continue
-            missing_layers = [
-                layer_name
-                for layer_name in group.layer_names
-                if layer_name not in kv_caches
-            ]
-            if missing_layers:
-                raise ValueError(
-                    f"Missing transferable KV caches for layers: {missing_layers}"
-                )
-            group_caches = [
-                (layer_name, kv_caches[layer_name]) for layer_name in group.layer_names
-            ]
-
-            seen_group_ptrs: set[int] = set()
-            addrs: list[int] = []
-            block_lens: list[int] = []
-            for layer_name, value in group_caches:
-                cache = _layer_views(value)[0]
-                is_host_resident = group.host_resident
-                if is_host_resident:
-                    num_blocks = self._kv_cache_config.hisparse_host_num_blocks
-                    assert num_blocks is not None
-                else:
-                    num_blocks = self._kv_cache_config.num_blocks
-                cache, block_compact = group_compact_kernel_blocks(cache, num_blocks)
-                cache_storage = cache.untyped_storage()
-                if is_host_resident:
-                    base_addr = cache.data_ptr()
-                    region_len = cache.nbytes
-                else:
-                    base_addr = cache_storage.data_ptr()
-                    region_len = cache_storage.nbytes()
-                if region_len % num_blocks != 0:
+            num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
+            layer_names: list[str] = []
+            group_tensors: list[torch.Tensor] = []
+            for name in group.layer_names:
+                cache = kv_caches[name]
+                if isinstance(cache, torch.Tensor):
+                    layer_names.append(name)
+                    group_tensors.append(cache)
+                    continue
+                if not isinstance(db.store_layout, RankLocalStoreLayout):
                     raise ValueError(
-                        f"KV cache region for {layer_name} has size {region_len}, "
-                        f"which is not divisible by its {num_blocks} blocks."
+                        "Multi-component KV caches require rank-local Store"
                     )
-
-                registered_len = registered_buffers.get(base_addr)
-                if registered_len is None:
-                    if register_kv:
-                        ret = self.store.register_buffer(base_addr, region_len)
-                        if ret != 0:
-                            mem_kind = "host" if is_host_resident else "device"
-                            raise RuntimeError(
-                                "Mooncake register_buffer failed for addr "
-                                f"{base_addr:#x} len {region_len} ({mem_kind}): {ret}"
-                            )
-                        if not is_host_resident:
-                            self._device_regions[base_addr] = region_len
-                    registered_buffers[base_addr] = region_len
-                elif registered_len != region_len:
-                    raise ValueError(
-                        f"KV cache views at {base_addr:#x} expose inconsistent "
-                        f"region sizes: {registered_len} and {region_len}."
+                views = _component_views(cache, num_blocks)
+                layer_names.extend([name] * len(views))
+                group_tensors.extend(views)
+            for cache in group_tensors:
+                storage = cache.untyped_storage()
+                addr, length = storage.data_ptr(), storage.nbytes()
+                if addr in regions:
+                    continue
+                regions[addr] = group.host_resident
+                if not register_kv:
+                    continue
+                if (ret := self.store.register_buffer(addr, length)) != 0:
+                    raise RuntimeError(
+                        f"Mooncake register_buffer failed for {addr:#x} "
+                        f"len {length}: {ret}"
                     )
-
-                regions: list[tuple[int, int]] = []
-                if not block_compact:
-                    for head_idx in range(cache.shape[1]):
-                        head_cache = cache[:, head_idx]
-                        assert is_non_overlapping_and_dense(head_cache[0])
-                        regions.append(
-                            (
-                                head_cache.data_ptr(),
-                                head_cache.stride(0) * head_cache.element_size(),
-                            )
-                        )
-                elif cache.stride(0) * cache.element_size() * num_blocks == region_len:
-                    regions.append((base_addr, region_len // num_blocks))
-                else:
-                    regions.append(
-                        (cache.data_ptr(), cache.stride(0) * cache.element_size())
-                    )
-
-                for region_addr, block_len in regions:
-                    if region_addr in seen_group_ptrs:
-                        continue
-                    seen_group_ptrs.add(region_addr)
-                    addrs.append(region_addr)
-                    block_lens.append(block_len)
-                    if is_host_resident:
-                        num_host_segments += 1
-                    else:
-                        num_device_segments += 1
-
-            db.set_kv_caches_base_addr(addrs)
-            db.set_block_len(block_lens)
-
+                if not group.host_resident:
+                    self._device_regions[addr] = length
+            db.store_layout.register_kv_caches(
+                group_tensors, num_blocks, layer_names=layer_names
+            )
         logger.info(
-            "Registered KV caches: num_groups=%d, num_segments=%d (host=%d, device=%d)",
+            "Registered KV caches: num_groups=%d, num_regions=%d (host=%d)",
             len(self.token_dbs),
-            num_host_segments + num_device_segments,
-            num_host_segments,
-            num_device_segments,
+            len(regions),
+            sum(regions.values()),
         )
 
         # Start transfer threads
@@ -2718,8 +2519,10 @@ class MooncakeStoreWorker:
                 enable_group_semantics=self.enable_group_semantics,
                 supports_group_ids=self._supports_group_ids,
                 record_operation=self._record_kv_connector_operation,
-                group_participates=self._group_store_participates(),
-                store_ttls=self._store_ttls,
+                group_participates=[
+                    group.prefix_cacheable for group in self._kv_cache_groups
+                ],
+                group_put_writer_indices=self._compute_group_put_writer_indices(),
             )
             self.kv_send_thread.start()
 
@@ -2732,14 +2535,14 @@ class MooncakeStoreWorker:
                 self.coord,
                 self.token_dbs,
                 self.block_size,
-                self.tp_rank,
+                self._tp_pcp_rank,
                 ready_event_recving,
                 disk_offload_buffer_budget_bytes=self.disk_offload_buffer_budget_bytes,
                 record_operation=self._record_kv_connector_operation,
-                group_participates=self._group_store_participates(),
+                group_participates=[
+                    group.prefix_cacheable for group in self._kv_cache_groups
+                ],
                 is_hma_required=self._is_hma_required,
-                load_done=self._load_done,
-                time_fence_waits=self._early_loads is not None,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -2765,24 +2568,6 @@ class MooncakeStoreWorker:
                 raise RuntimeError(f"Mooncake register_buffer failed for {addr:#x}")
             self._released_regions.discard(addr)
 
-    def record_step(self, metadata: MooncakeStoreConnectorMetadata) -> None:
-        """Note the fence of the step starting now (start_loads_early)."""
-        if self._early_loads is not None:
-            self._early_loads.record_step(metadata.step_seq)
-
-    def _queue_load(self, request: ReqMeta, fence: torch.cuda.Event | None) -> None:
-        load_spec = request.load_spec
-        assert load_spec is not None
-        load_spec.token_len = load_spec.kvpool_cached_tokens
-        request.current_event = fence
-        self.store_service.load_queue.put(request)
-
-    def _record_load_start_lead(self, sent_at: float) -> None:
-        # From the scheduler sending a step's loads to this rank starting them.
-        self._record_kv_connector_operation(
-            "load_start_lead", time.monotonic() - sent_at, 0
-        )
-
     def start_load_kv(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async loads.
 
@@ -2793,17 +2578,13 @@ class MooncakeStoreWorker:
         if self._capacity_only:
             return
 
-        early = self._early_loads
         for request in metadata.requests:
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:
                 continue
 
-            if early is None:
-                # The load lands in newly allocated blocks (step_fence).
-                self._queue_load(request, step_fence.current_event())
-            elif early.claim(request):
-                self._queue_load(request, early.fence(request.fence_step_seq))
+            load_spec.token_len = load_spec.kvpool_cached_tokens
+            self.store_service.load_queue.put(request)
 
         assert self.load_async, "load_async must be True for better performance."
 
@@ -2974,7 +2755,6 @@ class MooncakeStoreWorker:
         candidate_meta: list[tuple[int, bytes, int]] = []
         fine_grained = self.coord.enable_partial_hash_hits
         lookup_masks = None if fine_grained else self.coord.lookup_mask(token_len)
-        start_blocks = self.coord.lookup_start_blocks(num_tokens)
         for g_idx, db in enumerate(self.token_dbs):
             if not self._kv_cache_groups[g_idx].prefix_cacheable:
                 continue
@@ -2987,8 +2767,6 @@ class MooncakeStoreWorker:
             )
             for unit_id in range(max_units):
                 block_id = unit_id * unit_size // spec_block_size
-                if block_id < start_blocks[g_idx]:
-                    continue
                 if lookup_mask is not None and (
                     block_id >= len(lookup_mask) or not lookup_mask[block_id]
                 ):
@@ -3044,7 +2822,6 @@ class MooncakeStoreWorker:
         # loaded has it (per-group count: sharded groups need every rank's
         # shard, replicated groups one namespace per unique KV head).
         exists_set = set()
-        present_tails: list[tuple[int, int]] = []
         pos = 0
         previous_page = None
         preceding_chunks_present = True
@@ -3061,44 +2838,19 @@ class MooncakeStoreWorker:
                 exists_set.add((g_idx, hash_bytes))
             if end_token % self.token_dbs[g_idx].chunk_size == 0:
                 preceding_chunks_present &= present
-            elif present and self._keep_loaded_tail:
-                present_tails.append((g_idx, end_token))
             pos += count
 
         hit, load_masks = self._longest_hit(
             num_tokens, token_len, block_hashes, exists_set
         )
-        if self._selective_lease is not None:
-            hit = self._selective_lease.lease_hit(
-                block_hashes,
-                hit,
-                load_masks,
-                exists_set,
-                functools.partial(
-                    self._longest_hit, num_tokens, token_len, block_hashes
-                ),
-            )
-        if present_tails and hit.hit_length > 0:
-            hit = dataclasses.replace(
-                hit,
-                older_tail_boundaries=self._older_tail_boundaries(hit, present_tails),
-            )
-        return hit
-
-    @staticmethod
-    def _older_tail_boundaries(
-        hit: MooncakeLookupResult, present_tails: list[tuple[int, int]]
-    ) -> tuple[TailKeyBoundary, ...]:
-        """Stored partial tails of this prompt that end before the loaded tail.
-
-        Each earlier turn of a conversation leaves one such tail. The loaded
-        tail itself is kept, so a later prompt that branches from it still hits.
-        """
-        loaded = {b.group_id: b.num_tokens for b in hit.tail_key_boundaries}
-        return tuple(
-            TailKeyBoundary(g_idx, end_token)
-            for g_idx, end_token in present_tails
-            if end_token < loaded.get(g_idx, hit.hit_length)
+        if self._selective_lease is None:
+            return hit
+        return self._selective_lease.lease_hit(
+            block_hashes,
+            hit,
+            load_masks,
+            exists_set,
+            functools.partial(self._longest_hit, num_tokens, token_len, block_hashes),
         )
 
     def _longest_hit(
@@ -3112,13 +2864,11 @@ class MooncakeStoreWorker:
         cached_block_pool = ExternalCachedBlockPool(
             self.hash_block_size,
             exists_set,
-            num_hash_lookahead_tokens=self.coord.num_hash_lookahead_tokens,
         )
         load_masks, hit_length = self.coord.find_longest_cache_hit(
             block_hashes,
             token_len,
             cached_block_pool,
-            num_request_tokens=num_tokens,
         )
         if hit_length >= num_tokens:
             usable_length = self.coord.align_lookup_length(num_tokens - 1)
@@ -3128,7 +2878,6 @@ class MooncakeStoreWorker:
                 block_hashes,
                 usable_length,
                 cached_block_pool,
-                num_request_tokens=num_tokens,
             )
         return (
             MooncakeLookupResult(
@@ -3212,12 +2961,6 @@ class MooncakeStoreWorker:
         if store is None:
             return
         self.store = None
-        tail_collector = getattr(self.kv_send_thread, "_tail_collector", None)
-        if tail_collector is not None:
-            tail_collector.close()
-        ttl_collector = getattr(self.kv_send_thread, "_ttl_collector", None)
-        if ttl_collector is not None:
-            ttl_collector.close()
         deadline = time.monotonic() + 5.0
         for thread in (self.kv_send_thread, *self.kv_recv_threads):
             if thread is None:
@@ -3235,10 +2978,6 @@ class MooncakeStoreWorker:
             store.close()
         except Exception as e:
             logger.warning("Error closing MooncakeDistributedStore: %s", e)
-        if self._early_loads is not None:
-            self._early_loads.close()
-        if self._load_done is not None:
-            self._load_done.close()
 
 
 # ============================================================
@@ -3423,8 +3162,13 @@ class LookupKeyClient:
     def _request(self, frames: Sequence[bytes], deadline: float) -> bytes:
         self._wait_for_socket(zmq.POLLOUT, deadline)
         self.socket.send_multipart(frames, copy=False, flags=zmq.NOBLOCK)
-        self._wait_for_socket(zmq.POLLIN, deadline)
-        return self.socket.recv(flags=zmq.NOBLOCK)
+        while True:
+            self._wait_for_socket(zmq.POLLIN, deadline)
+            try:
+                return self.socket.recv(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                # REQ_CORRELATE can discard a late reply after POLLIN.
+                continue
 
     def _lookup(
         self, num_tokens: int, block_hashes: list[BlockHash], deadline: float
@@ -3523,17 +3267,6 @@ class LookupKeyClient:
             deadline=deadline,
         )
         return True
-
-    def peek(self, req_id: str) -> int | None:
-        """Hit length of a finished lookup for `req_id`, or None while none has
-        finished. Never blocks or sends a request."""
-        state = self._lookups.get(req_id)
-        if state is not None and state.result is not None:
-            return state.result.hit_length
-        future = None if state is None else state.future
-        if future is None or not future.done() or future.cancelled():
-            return None
-        return None if future.exception() else future.result().hit_length
 
     def discard(self, req_id: str) -> None:
         """Drop any cached/in-flight lookup for `req_id` (e.g. on abort)."""

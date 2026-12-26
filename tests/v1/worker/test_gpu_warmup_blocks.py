@@ -124,6 +124,7 @@ def _make_runner(
         kv_block_zeroer=None,
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
         extensible_kv_cache=None,
+        block_tables=SimpleNamespace(redirect_writes_to_null_block=False),
     )
 
 
@@ -716,13 +717,101 @@ def test_sizing_warmup_fills_token_budget_beyond_max_model_len(
         runner, outputs.append, lambda grammar_output: None
     )
 
-    step = max(outputs, key=lambda o: o.total_num_scheduled_tokens)
+    # The step whose prompts run up to max_model_len - 1.
+    step = max(
+        outputs,
+        key=lambda o: max(
+            (len(r.prompt_token_ids) for r in o.scheduled_new_reqs), default=0
+        ),
+    )
     prefill_lens = [len(r.prompt_token_ids) for r in step.scheduled_new_reqs]
     assert prefill_lens == expected_prefill_lens
     num_decode_reqs = len(step.scheduled_cached_reqs.req_ids)
     assert num_decode_reqs == (1 if max_num_reqs > 2 else 0)
     assert step.total_num_scheduled_tokens == num_decode_reqs + sum(prefill_lens)
     assert step.total_num_scheduled_tokens == sum(step.num_scheduled_tokens.values())
+
+
+@pytest.mark.parametrize(
+    "max_num_reqs, max_model_len, num_draft_slots, expected_step",
+    [
+        # A prompt in each of the 4 slots, the rest of the 2048-token budget
+        # on the first ones, up to max_model_len - 1 each.
+        (4, MAX_MODEL_LEN, 0, ([1023, 1023, 1, 1], 0)),
+        # Each request also takes its draft slots from the budget.
+        (4, MAX_MODEL_LEN, 3, ([1023, 1011, 1, 1], 0)),
+        # Draft slots leave room for 510 one-token prompts next to the decode
+        # request, as the scheduler would admit; the last token goes first.
+        (1024, MAX_MODEL_LEN, 3, ([2] + [1] * 509, 1)),
+        # The full-budget step already holds a prompt in every slot.
+        (4, 514, 0, None),
+    ],
+)
+def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
+    monkeypatch,
+    max_num_reqs,
+    max_model_len,
+    num_draft_slots,
+    expected_step,
+):
+    """Per-sequence or per-chunk state peaks with a prompt in every request
+    slot, so the sizing warmup also measures a step of as many prompts
+    as the scheduler could admit, the rest of the budget on the first ones,
+    unless the full-budget step holds as many already."""
+    runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
+    runner.model_config = SimpleNamespace(
+        get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
+    )
+    runner.max_num_reqs = max_num_reqs
+    runner.max_model_len = max_model_len
+    runner.speculative_config.max_num_new_slots_for_drafting = num_draft_slots
+    measuring = False
+
+    @contextlib.contextmanager
+    def measure_sizing_step(runner):
+        nonlocal measuring
+        measuring = True
+        yield
+        measuring = False
+
+    monkeypatch.setattr(warmup, "_measure_sizing_step", measure_sizing_step)
+    measured_steps: list[SchedulerOutput] = []
+
+    def execute_model(scheduler_output) -> None:
+        if measuring:
+            measured_steps.append(scheduler_output)
+
+    warmup.run_kv_cache_sizing_warmup(
+        runner,
+        execute_model,
+        lambda grammar_output: None,
+    )
+
+    if expected_step is None:
+        assert len(measured_steps) == 1
+        return
+    assert len(measured_steps) == 2
+    step = measured_steps[-1]
+    prefill_lens, num_decodes = expected_step
+    assert [len(r.prompt_token_ids) for r in step.scheduled_new_reqs] == prefill_lens
+    assert len(step.scheduled_cached_reqs.req_ids) == num_decodes
+
+
+def test_pack_prefill_lens_fewest_prompts_matches_full_length_split():
+    """With the fewest prompts that hold the tokens, packing gives the
+    full-length prompts and then the remainder, as the mixed warmup always
+    split them."""
+    for max_len in range(1, 40):
+        for num_tokens in range(1, 300):
+            expected = [
+                min(max_len, num_tokens - i) for i in range(0, num_tokens, max_len)
+            ]
+            assert (
+                warmup._pack_prefill_lens(
+                    num_tokens, cdiv(num_tokens, max_len), max_len
+                )
+                == expected
+            )
 
 
 def _host_group(block_size: int = BLOCK_SIZE) -> KVCacheGroup:
@@ -790,28 +879,42 @@ def test_warmup_block_ids_stay_in_their_pool(
     assert min(pool0_ids) > 0 and max(pool0_ids) < 1024
 
 
-def test_kernel_warmup_wraps_block_ids_in_pools_too_small_for_a_request(
-    monkeypatch,
+# 2 blocks fit no kernel warmup request; 9 fit one.
+@pytest.mark.parametrize("num_committable_blocks", [2, 9])
+def test_kernel_warmup_never_shares_a_block_between_groups_of_a_pool(
+    num_committable_blocks, monkeypatch
 ):
-    """Kernel warmup runs one request even when no pool can hold it; its IDs
-    must wrap within each pool, and it must commit only the committable blocks."""
-    device_group = new_kv_cache_group(
-        ["layer"],
-        AttentionSpec(block_size=1, num_kv_heads=1, head_size=1, dtype=torch.float32),
-    )
+    """Groups in one pool share KV tensors, so must not share a block."""
     runner = _make_runner(
-        [device_group, _host_group(block_size=1)], num_lookahead_tokens=0
+        [_attention_group(), _mamba_group(enable_prefix_caching=False)],
+        NUM_SPEC_STEPS,
     )
-    runner.kv_cache_config.hisparse_host_num_blocks = 3
-    cache = _StubExtensibleCache(4)
+    runner.extensible_kv_cache = _StubExtensibleCache(num_committable_blocks)
+    outputs: list[SchedulerOutput] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
+
+    block_ids = sum(_block_ids_per_group(outputs, num_groups=2), [])
+    assert len(set(block_ids)) == len(block_ids)
+    assert all(0 < i < num_committable_blocks for i in block_ids)
+    assert bool(block_ids) == (num_committable_blocks == 9)
+
+
+def test_kernel_warmup_uses_the_null_block_while_writes_go_there(monkeypatch):
+    """With writes on the null block, kernel warmup runs max_num_seqs requests
+    there and commits nothing, however few blocks each pool holds."""
+    runner = _make_runner([_attention_group(), _host_group()], num_lookahead_tokens=0)
+    runner.kv_cache_config.hisparse_host_num_blocks = 2
+    runner.block_tables.redirect_writes_to_null_block = True
+    cache = _StubExtensibleCache(2)
     runner.extensible_kv_cache = cache
     outputs: list[SchedulerOutput] = []
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
     warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
 
-    assert {len(o.scheduled_new_reqs) for o in outputs if o.scheduled_new_reqs} == {1}
+    assert len(outputs[0].scheduled_new_reqs) == runner.scheduler_config.max_num_seqs
     device_ids, host_ids = _block_ids_per_group(outputs, num_groups=2)
-    assert len(device_ids) > 3 and set(device_ids) == {1, 2, 3}
-    assert len(host_ids) > 2 and set(host_ids) == {1, 2}
-    assert cache.commits == [4]
+    assert device_ids and host_ids and set(device_ids + host_ids) == {0}
+    assert cache.commits == []

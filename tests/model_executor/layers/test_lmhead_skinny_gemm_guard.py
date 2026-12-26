@@ -10,7 +10,8 @@ decode step) hit this collapse. The guard keeps every weight above
 VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES on the generic GEMM fall-through at
 0 < n <= 5; the default cap is the memory-side cache size, read once
 from the hardware (256 MiB on MI355X, 128 MiB on MI300X-class parts),
-with a 256 MiB fallback where that cannot be read. The swap is NOT
+with a 256 MiB fallback where that cannot be read. Hardware without a
+memory-side cache has no automatic cap. The swap is NOT
 bit-exact (different GEMM kernel, different accumulation order) -- these
 tests check the decision table, dispatch selection, cap tuning and
 hardware-derivation, and numerical agreement within bf16 GEMM tolerance.
@@ -62,6 +63,10 @@ def _clean_env(monkeypatch):
     monkeypatch.delenv(_MAX_BYTES_VAR, raising=False)
     monkeypatch.setenv("VLLM_ROCM_USE_SKINNY_GEMM", "1")
     monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.utils._amd_l3_cache_bytes",
+        lambda cache_info=None: 128 * 1024 * 1024,
+    )
     _skinny_guard_warned.clear()
     envs.disable_envs_cache()
     _skinny_gemm_max_weight_bytes.cache_clear()
@@ -83,8 +88,9 @@ def _x(n, k, seed=1):
 
 def _set_cap(max_bytes):
     # None -> the hardware-derived default (memory-side cache size, with
-    # the 256 MiB fallback); an int -> that exact cap. The accessor caches
-    # its one evaluation, so clear it after every change.
+    # the 256 MiB fallback or no cap when that cache is absent); an int ->
+    # that exact cap. The accessor caches its one evaluation, so clear it
+    # after every change.
     if max_bytes is None:
         os.environ.pop(_MAX_BYTES_VAR, None)
     else:
@@ -137,6 +143,23 @@ def test_guard_decision():
     assert not lmhead_skinny_guard_permits(big, 5), "auto cap must gate"
 
 
+def test_no_memory_side_cache_disables_automatic_cap(monkeypatch):
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.utils._amd_l3_cache_bytes",
+        lambda cache_info=None: 0,
+    )
+    _skinny_gemm_max_weight_bytes.cache_clear()
+    assert _skinny_gemm_max_weight_bytes() is None
+
+    big = torch.zeros(BIG_SHAPE, dtype=torch.bfloat16)
+    for n in (1, 2, 3, 4, 5):
+        assert lmhead_skinny_guard_permits(big, n)
+
+    _set_cap(128 * 1024 * 1024)
+    for n in (2, 3, 4, 5):
+        assert not lmhead_skinny_guard_permits(big, n)
+
+
 # Canned amdsmi cache lists (amdsmi_get_gpu_cache_info(...)["cache"]),
 # trimmed to the fields the parse keys on; sizes are KB as amdsmi
 # reports them.
@@ -176,12 +199,12 @@ def test_l3_parse_selects_level3_data_cache():
     assert _amd_l3_cache_bytes(_AMD_SMI_MI355X) == 256 * 1024 * 1024
     assert _amd_l3_cache_bytes(_AMD_SMI_MI300X_CLASS) == 128 * 1024 * 1024
     # Empty list, or instruction caches only: no L3 to key on.
-    assert _amd_l3_cache_bytes([]) is None
+    assert _amd_l3_cache_bytes([]) == 0
     assert (
         _amd_l3_cache_bytes(
             [{"cache_properties": ["INST_CACHE"], "cache_level": 3, "cache_size": 64}]
         )
-        is None
+        == 0
     )
 
 
@@ -203,6 +226,13 @@ def test_cap_env_hardware_fallback_precedence(monkeypatch):
     )
     _skinny_gemm_max_weight_bytes.cache_clear()
     assert _skinny_gemm_max_weight_bytes() == 256 * 1024 * 1024
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.utils._amd_l3_cache_bytes",
+        lambda cache_info=None: 0,
+    )
+    _skinny_gemm_max_weight_bytes.cache_clear()
+    assert _skinny_gemm_max_weight_bytes() is None
 
     _set_cap(1024 * 1024 * 1024)
     assert _skinny_gemm_max_weight_bytes() == 1024 * 1024 * 1024

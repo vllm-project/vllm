@@ -188,10 +188,7 @@ def test_completion_uses_executor_timing_instead_of_pool_wrapper(tmp_path, monke
 
     class WrapperTimingPool(DualQueueThreadPool):
         def get_finished(self):
-            return [
-                (job_id, success, 999.0)
-                for job_id, success, _ in super().get_finished()
-            ]
+            return [f._replace(transfer_time=999.0) for f in super().get_finished()]
 
     monkeypatch.setattr(module, "DualQueueThreadPool", WrapperTimingPool)
     executor = ECFileIOExecutor(1, 1)
