@@ -101,7 +101,6 @@ class VoxtralProcessingInfo(BaseProcessingInfo):
 
         return MultiModalDataParser(
             target_sr=feature_extractor.sampling_rate,
-            target_channels=1,
             expected_hidden_size=self._get_expected_hidden_size(),
         )
 

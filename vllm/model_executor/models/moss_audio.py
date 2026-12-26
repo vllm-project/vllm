@@ -1315,7 +1315,6 @@ class MossAudioProcessingInfo(BaseProcessingInfo):
         processor = self.get_hf_processor()
         return MossAudioMultiModalDataParser(
             target_sr=processor.mel_config["mel_sr"],
-            target_channels=1,
             expected_hidden_size=self._get_expected_hidden_size(),
         )
 
