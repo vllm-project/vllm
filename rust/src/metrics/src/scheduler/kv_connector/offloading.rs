@@ -394,6 +394,13 @@ const DEFINITIONS: &[Definition] = &[
         kind: Kind::Gauge,
     },
     Definition {
+        name: "vllm:kv_offload_tiering_plan_pinned_chunks",
+        help: "Number of primary-tier chunks held for requests whose load has not started, for \
+               example while they wait for a promotion",
+        labels: &[],
+        kind: Kind::Gauge,
+    },
+    Definition {
         name: "vllm:kv_offload_tiering_deferred_release_chunks",
         help: "Number of primary-tier chunks of failed promotions whose release to the free \
                pool is deferred until the tier confirms its I/O can no longer write to them, \

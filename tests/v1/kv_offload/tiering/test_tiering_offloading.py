@@ -5038,6 +5038,59 @@ def test_promotion_preserves_prefix_under_pressure():
     assert out.evicted_keys == [tail]
 
 
+@pytest.mark.parametrize("reset", [False, True])
+def test_plan_pinned_chunks_counts_chunks_held_for_waiting_loads(reset):
+    """The gauge counts the CPU chunks that requests hold while they wait for a
+    promotion: a chunk two requests share once, and no chunk after they are done.
+    """
+    mgr, sec = _make_hint_tiering(4)
+    shared, *own = to_keys([1, 2, 3])
+
+    def pinned() -> float:
+        stats = mgr.get_stats()
+        assert stats is not None
+        return stats.data["data"][TieringOffloadingMetrics.PLAN_PINNED_CHUNKS][()]
+
+    step = ScheduleEndContext((), (), ())
+    writer = ReqContext("writer")
+    mgr.on_new_request(writer)
+    mgr.prepare_store([shared], [16], writer, trigger=StoreTrigger.ON_COMPUTE)
+    mgr.complete_store([shared], [16], writer, trigger=StoreTrigger.ON_COMPUTE)
+    (cascade,) = sec.submitted_stores
+    sec.finished_jobs = [JobResult(cascade.job_id, success=True)]
+    mgr.on_schedule_end(step)
+    assert pinned() == 0
+
+    sec.lookup_result = LookupResult.HIT
+    readers = [ReqContext("a"), ReqContext("b")]
+    for ctx, key in zip(readers, own):
+        mgr.on_new_request(ctx)
+        assert mgr.commit_hits([shared, key], [16, 32], ctx) is not None
+    mgr.on_schedule_end(step)
+    jobs = list(sec.submitted_loads)
+    assert all(job.materialize() for job in jobs)
+    assert pinned() == 1
+
+    if reset:
+        sec.finished_jobs = [JobResult(job.job_id, success=False) for job in jobs]
+        mgr.reset_cache()
+        assert pinned() == 0
+        return
+
+    sec.finished_jobs = [JobResult(job.job_id, success=True) for job in jobs]
+    mgr.on_schedule_end(step)
+    for ctx, key in zip(readers, own):
+        committed = mgr.commit_hits([shared, key], [16, 32], ctx)
+        assert committed is not None and committed.readable
+    assert pinned() == 3
+
+    # A load that starts pins its chunks itself, and a finished request holds none.
+    mgr.prepare_load([shared, own[0]], [16, 32], readers[0])
+    assert pinned() == 2
+    mgr.on_request_finished(readers[1])
+    assert pinned() == 0
+
+
 def test_tiering_request_invalidate_keeps_promoted_keys():
     mgr, sec = _make_hint_tiering(2)
     step = ScheduleEndContext(
