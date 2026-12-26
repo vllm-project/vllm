@@ -714,8 +714,9 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         """Which dimension of a field holds the rows belonging to each item.
 
         Some processors (e.g., Idefics3) return image fields with a leading batch
-        dimension, putting the rows one dimension further in. In any other field that
-        dimension holds channels or features (e.g., Molmo2's grids).
+        dimension, putting the rows one dimension further in. In other fields that
+        dimension holds padded patches (LLaVA-NeXT), channels or features (e.g.,
+        Molmo2's grids).
         """
         pixels = hf_inputs.get("pixel_values")
         is_nested = (
