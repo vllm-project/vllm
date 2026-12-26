@@ -1015,3 +1015,42 @@ def test_pp_microbatch_cap_progress(unchunked: str | None):
         steps.append(scheduler.schedule().total_num_scheduled_tokens)
     assert sum(steps) == 400 and 0 not in steps
     assert not unchunked or steps == [400]
+
+
+def test_dynamic_sd_dp_reserves_shared_draft_width():
+    """A rank with one request must reserve the tier chosen for two."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+
+    from torch.distributed import HashStore, PrefixStore
+
+    from vllm.distributed.utils import init_gloo_process_group
+
+    schedulers = [
+        create_scheduler(
+            async_scheduling=True,
+            speculative_method="ngram_gpu",
+            num_speculative_tokens=3,
+            num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 16, 1)],
+        )
+        for _ in range(2)
+    ]
+    store = PrefixStore("draft", HashStore())
+
+    def run(rank: int):
+        scheduler = schedulers[rank]
+        assert isinstance(scheduler, AsyncScheduler)
+        requests = create_requests(num_requests=rank + 1)
+        for request in requests:
+            scheduler.add_request(request)
+        group = init_gloo_process_group(store, rank, 2, timedelta(seconds=15))
+        try:
+            scheduler.draft_dp_group = group
+            output = scheduler.schedule()
+            assert output.num_spec_tokens_to_schedule == 1
+            assert all(request.spec_token_ids == [-1] for request in requests)
+        finally:
+            group.shutdown()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run, range(2)))
