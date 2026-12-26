@@ -39,6 +39,10 @@ METRICS = [
     "ttft_p50",
     "ttft_p95",
     "ttft_p99",
+    "itl_mean",
+    "itl_p50",
+    "itl_p95",
+    "itl_p99",
 ]
 
 
@@ -601,10 +605,11 @@ class GuideLLM(BenchDriver):
             raise RuntimeError(f"Invalid GuideLLM request totals in {json_path}")
 
         def successful(field: str) -> dict:
-            return metrics.get(field, {}).get("successful") or {}
+            stats = (metrics.get(field) or {}).get("successful") or {}
+            return {} if stats.get("count") == 0 else stats
 
         def percentile(field: str, p: str) -> float | None:
-            return successful(field).get("percentiles", {}).get(p)
+            return (successful(field).get("percentiles") or {}).get(p)
 
         result = {
             "request_totals": request_totals,
@@ -619,10 +624,14 @@ class GuideLLM(BenchDriver):
             "ttft_p50": percentile("time_to_first_token_ms", "p50"),
             "ttft_p95": percentile("time_to_first_token_ms", "p95"),
             "ttft_p99": percentile("time_to_first_token_ms", "p99"),
+            "itl_mean": successful("inter_token_latency_ms").get("mean"),
+            "itl_p50": percentile("inter_token_latency_ms", "p50"),
+            "itl_p95": percentile("inter_token_latency_ms", "p95"),
+            "itl_p99": percentile("inter_token_latency_ms", "p99"),
         }
         benchmark.pop("requests", None)
         json_path.write_text(json.dumps(report, indent=2))
-        return {k: v for k, v in result.items() if v is not None}
+        return result
 
 
 def compare(
@@ -631,9 +640,29 @@ def compare(
     *,
     with_vllm_metrics: bool = False,
 ) -> None:
-    def load(d: Path) -> tuple[str, dict]:
-        data = json.loads((d / "results.json").read_text())
-        return data["mode"], {r["name"]: r for r in data["results"]}
+    def connector_config(session: Path, path: str | None) -> dict | None:
+        # An omitted config has no overrides. A broken reference is unavailable.
+        if not path:
+            return {}
+        try:
+            config = (session / path).resolve()
+            if not config.is_relative_to(session.resolve()):
+                return None
+            extra = json.loads(config.read_text())["kv_connector_extra_config"]
+            return extra if isinstance(extra, dict) else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def load(session: Path) -> tuple[str, dict | None, dict]:
+        data = json.loads((session / "results.json").read_text())
+        runs = {r["name"]: r for r in data["results"]}
+        if data["mode"] == "gpu":
+            return data["mode"], None, runs
+        configs = {
+            name: connector_config(session, run.get("config_path"))
+            for name, run in runs.items()
+        }
+        return data["mode"], configs, runs
 
     def counters(run: dict) -> dict:
         return {
@@ -651,17 +680,32 @@ def compare(
                 return f"{value / scale:.2f}{suffix}"
         return f"{value:.2f}"
 
-    mode_a, a = load(session_a)
-    mode_b, b = load(session_b)
+    mode_a, configs_a, a = load(session_a)
+    mode_b, configs_b, b = load(session_b)
     names = sorted(a.keys() & b.keys())
-    print(f"A = {session_a.name}")
-    print(f"  Mode: {mode_a}")
-    print(f"  Scenarios: {', '.join(sorted(a)) or 'None'}")
-    print(f"B = {session_b.name}")
-    print(f"  Mode: {mode_b}")
-    print(f"  Scenarios: {', '.join(sorted(b)) or 'None'}")
+    sessions = (("A", session_a, mode_a, a), ("B", session_b, mode_b, b))
+    for label, session, mode, runs in sessions:
+        print(f"{label} = {session.name}")
+        print(f"  Mode: {mode}")
+        print(f"  Scenarios: {', '.join(sorted(runs)) or 'None'}")
     for name in names:
         print(f"\n{name}")
+        budgets = []
+        for label, configs, runs in (("A", configs_a, a), ("B", configs_b, b)):
+            if configs is None:
+                continue
+            config = configs[name]
+            budget = (
+                "unavailable"
+                if config is None
+                else config.get("sync_load_budget_bytes")
+            )
+            budgets.append((label, runs[name], budget))
+        if any(budget is not None for _, _, budget in budgets):
+            for label, run, budget in budgets:
+                value = budget if budget is not None else "unspecified"
+                print(f"  {label}: {run.get('status', 'unknown')}")
+                print(f"    sync_load_budget_bytes: {value}")
         print(f"{'source':<8}  {'A':>14}  {'B':>14}  {'change':>9}  metric")
         for metric in METRICS:
             va, vb = a[name].get(metric), b[name].get(metric)
