@@ -138,7 +138,10 @@ def unsupported(vllm_config) -> str | None:
             parallel.tensor_parallel_size not in ((1, 4, 8, 16) if ep else (1, 8, 16)),
             "TP other than 1/8/16 (1/4/8/16 with expert parallelism)",
         ),
-        (parallel.pipeline_parallel_size != 1, "pipeline parallelism"),
+        (
+            parallel.pipeline_parallel_size != 1 and (ep or tp1),
+            "pipeline parallelism with expert parallelism or TP1",
+        ),
         # Expert parallel: DEP (TP1 attention per DP rank: runtime.dep) or the hybrid
         # (TP-G attention groups, routed experts EP over every rank: runtime.hybrid),
         # both over MegaMoE; TP8 / TP16 without EP run their TP-sharded MoE providers.
