@@ -402,6 +402,9 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "mtp": _builtin("mtp.config", "MTPSpeculatorConfig"),
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
+    "mamba_attn_hybrid": _builtin(
+        "mamba_attn_hybrid.config", "MambaAttnHybridSpeculatorConfig"
+    ),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
     "single_forward": _builtin(
         "single_forward.config", "SingleForwardSpeculatorConfig"
