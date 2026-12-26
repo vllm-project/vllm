@@ -1874,6 +1874,14 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             ),
         )
 
+        if inputs.cache is not None:
+            # These items bypass the sender cache, so they must bypass the
+            # receiver cache too (see `MultiModalFieldElem.skip_mm_cache`).
+            for items in mm_kwargs.values():
+                for item in items:
+                    for elem in item.values():
+                        elem.skip_mm_cache = True
+
         # Use overrides if provided; fallback to data-dependent hashing.
         with timing_ctx.record("get_mm_hashes"):
             mm_hashes = inputs.mm_hashes_override or self._get_mm_hashes(inputs)
