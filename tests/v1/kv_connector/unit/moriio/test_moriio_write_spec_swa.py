@@ -215,34 +215,43 @@ def test_write_spec_admits_sliding_window_mla_without_mamba():
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
-@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])
-def test_write_spec_swa_still_rejected_with_mamba(kv_role):
-    # The Mamba hybrid path keeps its own clamp, which the sliding-window
-    # prompt span does not cover: WRITE + spec + sliding-window still fails
-    # closed there.
-    config = _v41_kv_cache_config()
-    mamba = moriio_connector.MambaSpec(
-        block_size=16, shapes=((1, 1), (1, 1)), dtypes=(torch.float32,) * 2
-    )
-    groups = [
-        config.kv_cache_groups[FA],
-        config.kv_cache_groups[SWA],
-        KVCacheGroup.from_layers(
-            {"mamba": MambaManager.layer_config(mamba, num_speculative_blocks=2)}
-        ),
-    ]
-    config.kv_cache_groups = groups
-    config.transfer_groups = tuple(groups)
-    with pytest.raises(NotImplementedError, match="Mamba hybrid"):
-        moriio_connector.MoRIIOConnectorScheduler(
-            _vllm_config(
-                kv_role=kv_role,
-                lookahead=6,
-                prefill_context_kv_only=True,
+@pytest.mark.parametrize("n", [2, 33, 129, 159, 160, 161, 257, 4097])
+def test_write_spec_swa_with_mamba_pairs_by_position(n):
+    # The Mamba hybrid path selects sliding-window groups at the computed
+    # prefix: the prefill computes N - 1 tokens of its truncated request and
+    # the decode loads N - 1, so both lists cover the same positions.
+    def scheduler(kv_role):
+        config = _v41_kv_cache_config()
+        mamba = moriio_connector.MambaSpec(
+            block_size=16, shapes=((1, 1), (1, 1)), dtypes=(torch.float32,) * 2
+        )
+        groups = [
+            config.kv_cache_groups[FA],
+            config.kv_cache_groups[SWA],
+            KVCacheGroup.from_layers(
+                {"mamba": MambaManager.layer_config(mamba, num_speculative_blocks=2)}
             ),
+        ]
+        config.kv_cache_groups = groups
+        config.transfer_groups = tuple(groups)
+        return moriio_connector.MoRIIOConnectorScheduler(
+            _vllm_config(kv_role=kv_role, lookahead=6, prefill_context_kv_only=True),
             "engine",
             config,
         )
+
+    producer, consumer = scheduler("kv_producer"), scheduler("kv_consumer")
+    # The third group is Mamba here: one state block per side.
+    p_tables, _ = _prefill_tables(n - 1, 6, 0)
+    d_tables = _decode_tables(n - 1)
+    save = producer._clamp_to_prompt_blocks(
+        SimpleNamespace(num_prompt_tokens=n - 1), p_tables
+    )
+    notify = consumer._clamp_to_prompt_blocks(
+        SimpleNamespace(num_prompt_tokens=n), d_tables
+    )
+    assert NULL not in save[SWA] and NULL not in notify[SWA]
+    assert [_pos(b) for b in save[SWA]] == [_pos(b) for b in notify[SWA]]
 
 
 @pytest.mark.usefixtures("restore_moriio_role")

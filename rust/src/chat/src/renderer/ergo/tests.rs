@@ -18,7 +18,9 @@ use super::{
     DEFAULT_SYSTEM_PROMPT, ErgoChatRenderer, FUNCTION_END, FUNCTION_START, INTERACTION_END,
     INTERACTION_START, REASONING_END, REASONING_START,
 };
-use crate::renderer::test_utils::tool_search_request;
+use crate::renderer::test_utils::{
+    assert_tool_declaration_lists_tools_up_front, tool_search_request,
+};
 use crate::request::{
     ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
 };
@@ -87,6 +89,7 @@ fn reference_conversation_token_sequence() {
             },
             AssistantContentBlock::Text {
                 text: "now".to_string(),
+                phase: None,
             },
             tool_call("a", "f", r#"{"x": 1}"#),
             tool_call("b", "g", "{}"),
@@ -199,11 +202,16 @@ fn tools_join_the_first_system_turn() {
     .assert_eq(&render_text(&request));
 }
 
-/// A developer message that only declares tools writes no turn, so the prompt
-/// is the one for the same tools on the request: the default system prompt
-/// carries the tool block, and the tool results stay one run in call order.
 #[test]
-fn tools_only_developer_message_writes_no_turn() {
+fn tool_declaration_text_renders_as_its_message() {
+    assert_tool_declaration_lists_tools_up_front(render_text);
+}
+
+/// A tool declaration without text writes no turn, so the prompt is the one
+/// for the same tools on the request: the default system prompt carries the
+/// tool block, and the tool results stay one run in call order.
+#[test]
+fn tool_declaration_without_text_writes_no_turn() {
     let tools = || {
         vec![ChatTool {
             name: "now".to_string(),
@@ -227,10 +235,7 @@ fn tools_only_developer_message_writes_no_turn() {
         messages
     };
 
-    let mut declared = request(conversation(Some(ChatMessage::developer(
-        "",
-        Some(tools()),
-    ))));
+    let mut declared = request(conversation(Some(ChatMessage::tool_declaration(tools()))));
     declared.tool_context =
         ResolvedToolContext::new(&declared.messages, Vec::new(), None, true).unwrap();
     let mut listed = request(conversation(None));
@@ -342,9 +347,11 @@ fn text_parts_render_as_plain_strings() {
         ChatMessage::assistant_blocks(vec![
             AssistantContentBlock::Text {
                 text: "the quick".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " no".to_string(),
+                phase: None,
             },
         ]),
         ChatMessage::user(vec![

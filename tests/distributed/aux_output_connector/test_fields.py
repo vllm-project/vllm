@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.distributed.aux_output_connector.utils import (
     DictObjectStore,
     wait_for_writer,
@@ -36,7 +38,11 @@ from vllm.distributed.aux_output_connector.object_store import (
 )
 from vllm.distributed.aux_output_connector.worker import (
     ObjectAuxOutputWorkerConnector,
+    configure_hidden_state_layers,
 )
+from vllm.model_executor.models.interfaces import SupportsEagle3
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 pytestmark = pytest.mark.cpu_test
 
@@ -158,12 +164,17 @@ def test_field_binders_snapshot_bfloat16_and_extensibility(monkeypatch):
 def test_topk_logprobs_binder_chunking_tp_scaling_and_validation(
     monkeypatch, vlm_wrapper
 ):
+    import vllm.distributed.aux_output_connector.fields as aux_fields
     import vllm.v1.worker.gpu.sample.prompt_logprob as plp
 
-    monkeypatch.setattr(plp, "CHUNK_SIZE", 2)
+    monkeypatch.setattr(
+        aux_fields,
+        "_TOPK_LOGITS_BUDGET_BYTES",
+        2 * 32 * aux_fields._TOPK_LOGITS_BYTES_PER_ELEM,
+    )
     monkeypatch.setattr(plp, "TOPK_MAX_ELEMENTS", 1024)
 
-    # tp_size=2 scales chunk size from 2 -> 4, so 9 rows execute in [4, 4, 1].
+    # vocab_per_rank=16 (tp_size=2) doubles rows from 2 -> 4, so 9 rows run [4, 4, 1].
     model, lp, lm_head = _make_lm_model(
         hidden_dim=8, vocab_size=32, tp_size=2, with_bias=True, vlm_wrapper=vlm_wrapper
     )
@@ -580,3 +591,180 @@ def test_read_aux_tensors_generic_field_preallocated_out_and_fp16():
     assert torch.equal(got, fp16)
     verify_aux_rows(tids, np.arange(8), got_tids, got_pos)
     writer.close()
+
+
+class _FakeEagle3Model(torch.nn.Module, SupportsEagle3):
+    """Minimal SupportsEagle3 model without EagleModelMixin (e.g. DeepSeek-V3)."""
+
+    def __init__(self, default_layers: tuple[int, ...] = (1, 2)) -> None:
+        super().__init__()
+        self.configured_layers: tuple[int, ...] = ()
+        self._default_layers = default_layers
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.configured_layers = layers
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self._default_layers
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("layer_ids", [[0, 2], [0, 2, -1]])
+def test_hidden_state_layers_preserve_order_and_snapshot_storage(
+    dist_init, dtype, layer_ids
+):
+    """Layer-scoped hidden_states survives source reuse and preserves layer order."""
+    config = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=layer_ids,
+            object_key_prefix="aux",
+            object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+        ),
+    )
+    model = _FakeEagle3Model()
+    worker = ObjectAuxOutputWorkerConnector(vllm_config=config, model=model)
+    assert worker.uses_aux_hidden_states
+    assert model.configured_layers == (0, 2)
+    worker.initialize_output_storage(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    batch = InputBatch.make_dummy(1, 8, InputBuffers(1, 8, torch.device("cpu")))
+    states = [torch.full((8, 4), i, dtype=dtype) for i in (1, 2)]
+    final_hidden = torch.full((8, 4), 9, dtype=dtype)
+    expected_list = states + ([final_hidden] if layer_ids[-1] == -1 else [])
+    expected = torch.stack(expected_list, dim=1)
+    span = ("aux/@none/tail-test", 0, 8)
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0, {}, {}, (), object_runs=batch.req_ids, object_block_size=8
+        )
+    )
+    try:
+        pending = worker.prepare_output(
+            batch, FieldCaptureContext(hidden_states=(final_hidden, states))
+        )
+        assert pending is not None
+        assert json.loads(pending.extra_metadata["hidden_state_layer_ids"]) == layer_ids
+        for state in states:
+            state.zero_()
+        final_hidden.zero_()
+        pending.enqueue_cpu_copy(
+            np.ones(1, dtype=np.int32), np.zeros(1, dtype=np.int32)
+        )
+        pending.process_output()
+        worker.begin_step(
+            AuxOutputConnectorMetadata(
+                0,
+                {},
+                {},
+                tuple(batch.req_ids),
+                object_writes={batch.req_ids[0]: [span]},
+            )
+        )
+        store = DictObjectStore.created[-1]
+        got, token_ids, positions = read_aux_tensors(
+            store, [span], HIDDEN_STATES, timeout_s=5
+        )
+        assert got.dtype == dtype
+        assert torch.equal(got, expected)
+        np.testing.assert_array_equal(token_ids, batch.input_ids.numpy())
+        np.testing.assert_array_equal(positions, np.arange(8))
+    finally:
+        worker.close()
+
+
+def test_hidden_state_layers_snapshot_rejects_missing_layers_and_short_rows():
+    config = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=[0, 2], object_key_prefix="aux"
+        )
+    )
+    capturer = AuxFieldCapturer(_FakeEagle3Model(), config)
+    states = [torch.zeros(3, 4), torch.zeros(3, 4)]
+    with pytest.raises(ValueError, match="configured layer IDs"):
+        capturer.snapshot(3, FieldCaptureContext(hidden_states=(None, states[:1])))
+    with pytest.raises(ValueError, match="scheduled rows"):
+        capturer.snapshot(4, FieldCaptureContext(hidden_states=(None, states)))
+
+
+def test_hidden_state_layer_export_validation_and_eagle3_compat():
+    # Final-only [-1] does not require SupportsEagle3 or model taps.
+    final_cfg = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=[-1], object_key_prefix="aux"
+        )
+    )
+    worker = ObjectAuxOutputWorkerConnector(
+        vllm_config=final_cfg, model=torch.nn.Linear(4, 4)
+    )
+    assert worker.uses_aux_hidden_states is False
+
+    with pytest.raises(ValueError, match="SupportsEagle3"):
+        configure_hidden_state_layers(torch.nn.Linear(4, 4), (1,))
+
+    # SupportsEagle3 without EagleModelMixin works and honors num_hidden_layers.
+    model = _FakeEagle3Model(default_layers=(1, 2))
+    configure_hidden_state_layers(model, (1, 2), num_hidden_layers=4)
+    assert model.configured_layers == (1, 2)
+
+    with pytest.raises(ValueError, match="exceed the model's layer count"):
+        configure_hidden_state_layers(model, (5,), num_hidden_layers=4)
+
+    # Matching EAGLE3 drafter layers are accepted without mutating taps; mismatch fails.
+    model.configured_layers = ()
+    spec = SimpleNamespace(uses_aux_hidden_states=True, draft_model_config=None)
+    configure_hidden_state_layers(model, (1, 2), num_hidden_layers=4, spec_config=spec)
+    assert model.configured_layers == ()
+
+    with pytest.raises(ValueError, match="must match the drafter's auxiliary layers"):
+        configure_hidden_state_layers(
+            model, (1, 3), num_hidden_layers=4, spec_config=spec
+        )
+
+
+def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():
+    """Large per-rank vocabularies (e.g. 248k vocab) must cap top-k chunk size
+    so per-rank logits + fp32 workspace stays <= 512 MiB."""
+    call_row_counts: list[int] = []
+
+    class _RecordingLP:
+        org_vocab_size = 248_320
+        logits_as_input = False
+
+        def get_top_k_tokens(
+            self,
+            lm_head,
+            hidden_states: torch.Tensor,
+            k: int,
+            embedding_bias=None,
+            *,
+            return_log_probs: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            call_row_counts.append(len(hidden_states))
+            return (
+                torch.zeros((len(hidden_states), k), dtype=torch.int64),
+                torch.zeros((len(hidden_states), k), dtype=torch.float32),
+            )
+
+    model = SimpleNamespace(
+        logits_processor=_RecordingLP(),
+        lm_head=SimpleNamespace(
+            bias=None,
+            tp_size=8,
+            num_embeddings_per_partition=248_320,
+        ),
+    )
+    cfg = _make_vllm_config(
+        AuxOutputConfig(
+            return_topk_logprobs=32,
+            object_key_prefix="large-vocab",
+        )
+    )
+    capturer = AuxFieldCapturer(model, cfg)  # type: ignore[arg-type]
+    hs = torch.zeros((1000, 8), dtype=torch.bfloat16)
+    tensors, _ = capturer.snapshot(1000, FieldCaptureContext(hidden_states=hs))
+    expected_cap = (512 * 1024 * 1024) // (248_320 * 6)
+    assert expected_cap == 360
+    assert call_row_counts == [360, 360, 280]
+    assert tensors[TOPK_TOKEN_IDS].shape == (1000, 32)
+    assert tensors[TOPK_LOGPROBS].shape == (1000, 32)

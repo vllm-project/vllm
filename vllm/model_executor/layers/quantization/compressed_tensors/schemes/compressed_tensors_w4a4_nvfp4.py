@@ -12,6 +12,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsScheme,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
 from vllm.model_executor.parameter import (
     GroupQuantScaleParameter,
     ModelWeightParameter,
@@ -28,7 +29,9 @@ __all__ = ["CompressedTensorsW4A4Fp4"]
 class CompressedTensorsW4A4Fp4(CompressedTensorsScheme):
     def __init__(self, use_a16: bool = False):
         self.use_a16 = use_a16
-        self.kernel = init_nvfp4_linear_kernel(use_a16=use_a16)
+        self.kernel = init_nvfp4_linear_kernel(
+            activation_quant_key=None if use_a16 else kNvfp4Dynamic
+        )
         self.group_size = 16
 
     @classmethod

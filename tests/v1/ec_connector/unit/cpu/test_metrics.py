@@ -29,6 +29,7 @@ class _FakeMetric:
         self.kwargs = kwargs
         self.observed: list[int | float] = []
         self.increments: list[int | float] = []
+        self.values: list[int | float] = []
         self.labelvalues: tuple[object, ...] = ()
 
     def labels(self, *labelvalues):
@@ -41,6 +42,9 @@ class _FakeMetric:
 
     def inc(self, value):
         self.increments.append(value)
+
+    def set(self, value):
+        self.values.append(value)
 
 
 def _make_prom(per_engine_labelvalues=None):
@@ -144,3 +148,66 @@ def test_prom_routes_to_correct_engine():
 
     assert prom._bound[(0, SAVE_BYTES)].increments == []
     assert prom._bound[(1, SAVE_BYTES)].increments == [100]
+
+
+def test_gauges_omitted_from_reduce_and_periodic_logging():
+    from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorLogging
+
+    stats = ECCPUConnectorStats()
+    stats.set_gauge("vllm:ec_fs_pending_write_jobs", 2)
+    assert not stats.is_empty()
+    assert stats.reduce() == {}
+
+    ec_logging = ECConnectorLogging(ec_transfer_config=None)
+    ec_logging.transfer_stats_accumulator = stats
+    logged: list[tuple] = []
+    ec_logging.log(log_fn=lambda *args: logged.append(args))
+    assert logged == []
+    assert ec_logging.transfer_stats_accumulator is None
+
+    stats_with_failure = ECCPUConnectorStats()
+    stats_with_failure.set_gauge("vllm:ec_fs_pending_write_jobs", 0)
+    stats_with_failure.increase_counter("vllm:ec_fs_write_failures", 1)
+    assert stats_with_failure.reduce() == {"vllm:ec_fs_write_failures": 1}
+
+
+def test_tiering_prom_registration_engine_isolation_and_failure_deltas():
+    from vllm.distributed.ec_transfer.ec_connector.tiering.connector import (
+        ECTieringConnector,
+    )
+
+    no_fs_config = Mock()
+    no_fs_config.ec_transfer_config.get_from_extra_config.return_value = []
+    prom_no_fs = ECTieringConnector.build_prom_metrics(
+        vllm_config=no_fs_config,
+        metric_types={Gauge: _FakeMetric, Counter: _FakeMetric, Histogram: _FakeMetric},
+        labelnames=["model_name", "engine"],
+        per_engine_labelvalues={0: ["model", "0"]},
+    )
+    assert not any(name.startswith("vllm:ec_fs_") for _, name in prom_no_fs._bound)
+
+    fs_config = Mock()
+    fs_config.ec_transfer_config.get_from_extra_config.return_value = [{"type": "fs"}]
+    prom = ECTieringConnector.build_prom_metrics(
+        vllm_config=fs_config,
+        metric_types={Gauge: _FakeMetric, Counter: _FakeMetric, Histogram: _FakeMetric},
+        labelnames=["model_name", "engine"],
+        per_engine_labelvalues={0: ["model", "0"], 1: ["model", "1"]},
+    )
+    fs_names = {name for _, name in prom._bound if name.startswith("vllm:ec_fs_")}
+    assert len(fs_names) == 12
+
+    snap1 = ECCPUConnectorStats()
+    snap1.set_gauge("vllm:ec_fs_pending_write_jobs", 3)
+    snap1.increase_counter("vllm:ec_fs_write_failures", 1)
+    prom.observe(snap1.data, engine_idx=1)
+
+    snap2 = ECCPUConnectorStats()
+    snap2.set_gauge("vllm:ec_fs_pending_write_jobs", 0)
+    snap2.increase_counter("vllm:ec_fs_write_failures", 2)
+    prom.observe(snap2.data, engine_idx=1)
+
+    assert prom._bound[(0, "vllm:ec_fs_pending_write_jobs")].values == []
+    assert prom._bound[(0, "vllm:ec_fs_write_failures")].increments == []
+    assert prom._bound[(1, "vllm:ec_fs_pending_write_jobs")].values == [3, 0]
+    assert prom._bound[(1, "vllm:ec_fs_write_failures")].increments == [1, 2]

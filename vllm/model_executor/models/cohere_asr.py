@@ -2940,7 +2940,10 @@ class CohereASRProcessingInfo(BaseProcessingInfo):
 
     def get_data_parser(self) -> MultiModalDataParser:
         feature_extractor = self.get_feature_extractor()
-        return MultiModalDataParser(target_sr=feature_extractor.sampling_rate)
+        return MultiModalDataParser(
+            target_sr=feature_extractor.sampling_rate,
+            target_channels=1,
+        )
 
     def get_feature_extractor(self, **kwargs: object) -> CohereASRFeatureExtractor:
         hf_processor = self.get_hf_processor(**kwargs)

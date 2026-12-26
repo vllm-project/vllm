@@ -43,3 +43,21 @@ def test_reads_keep_chat_image_cached():
             assert response.status_code == 200, response.text
         response = requests.post(url, json=chat, timeout=60)
         assert response.status_code == 200, response.text
+
+
+@pytest.mark.skip_rust_frontend("Clef requires the pooling endpoint")
+def test_clef_flash_reuses_image_after_rejected_request():
+    model = "Cloudflare/clef-flash"
+    args = ["--max-model-len=4096", "--enforce-eager"]
+    body = {"model": model, "state": "Look at the image.", "images": [image(255)]}
+    with RemoteOpenAIServer(model, args) as server:
+        url = server.url_for("v1/systemone")
+        oversized = {"q": {"type": "noul", "instructions": "word " * 4096}}
+        response = requests.post(url, json={**body, "questions": oversized}, timeout=60)
+        assert response.status_code == 400
+        assert "questions take" in response.json()["error"]["message"]
+
+        question = {"q": {"type": "noul", "instructions": "Is the image red?"}}
+        response = requests.post(url, json={**body, "questions": question}, timeout=60)
+        assert response.status_code == 200, response.text
+        assert response.json()["answers"]["q"]["noul"] > 0.5

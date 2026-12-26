@@ -21,6 +21,8 @@ _MXFP4_GROUP_SIZE = 32
 class FlashInferMxFp4LinearKernel(MxFp4LinearKernel):
     """MXFP4 W4A4 GEMM via FlashInfer CUTLASS (SM100+)."""
 
+    backend = "flashinfer_cutlass"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None

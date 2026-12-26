@@ -54,13 +54,18 @@ class CPUActions:
         self.outcomes[key] = self.outcomes.get(key, 0) + 1
 
 
-def parse_cpu_actions(envelope: KvHintsEnvelope, session_id: str | None) -> CPUActions:
+def parse_cpu_actions(
+    envelope: KvHintsEnvelope,
+    session_id: str | None,
+    default_ttl_s: float = DEFAULT_RETENTION_TTL_S,
+) -> CPUActions:
     """Parse the `cpu.*` actions of an envelope; invalid actions are skipped.
 
     A `cpu.retain` or `cpu.release` without a `lease_id` in its payload falls
-    back to `session_id`, and is skipped when neither names a lease. An
-    invalidate still needs an explicit `lease_id` or `scope`. A release or
-    invalidate drops earlier retains of its lease.
+    back to `session_id`, and is skipped when neither names a lease. A
+    `cpu.retain` without `ttl_s` gets `default_ttl_s`. An invalidate still
+    needs an explicit `lease_id` or `scope`. A release or invalidate drops
+    earlier retains of its lease.
     """
     actions = CPUActions()
     if envelope.protocol_version != KV_HINTS_PROTOCOL_VERSION:
@@ -114,7 +119,7 @@ def parse_cpu_actions(envelope: KvHintsEnvelope, session_id: str | None) -> CPUA
             continue
         ttl_s = action.payload.get("ttl_s")
         if ttl_s is None:
-            ttl_s = DEFAULT_RETENTION_TTL_S
+            ttl_s = default_ttl_s
         if (
             isinstance(ttl_s, bool)
             or not isinstance(ttl_s, (int, float))

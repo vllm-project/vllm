@@ -44,6 +44,11 @@ class TritonOrDeepGemmExperts(FallbackExperts):
     ]:
         return (DeepGemmExperts, TritonExperts)
 
+    @property
+    def expects_unquantized_inputs(self) -> bool:
+        # Only E8M0 guarantees that no shape falls back to Triton.
+        return is_deep_gemm_e8m0_used() and self.experts.expects_unquantized_inputs
+
     def workspace_shapes(
         self,
         M: int,

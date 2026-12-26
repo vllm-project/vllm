@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import ClassVar, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
@@ -36,7 +37,8 @@ class StoreJobSink(Protocol):
 
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         drain: bool = False,
@@ -45,6 +47,7 @@ class StoreJobSink(Protocol):
 
         Args:
             keys: the chunks to store.
+            positions: each key's end-token position.
             req_context: per-request context.
             drain: whether this offer continues a finished request's tail.
 
@@ -63,6 +66,11 @@ class StoreJobSink(Protocol):
         room for a declined drain."""
         ...
 
+    @property
+    def write_candidate_block_ids(self) -> AbstractSet[int]:
+        """GPU block IDs that this step may overwrite."""
+        ...
+
     def record_allocation_failure(self) -> None:
         """Count a store attempt whose keys are not offered again."""
         ...
@@ -74,14 +82,14 @@ class StoreJobSink(Protocol):
     def add_job(
         self,
         req_id: ReqId,
-        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         src_spec: GPULoadStoreSpec,
         dst_spec: LoadStoreSpec,
         *,
         fenced_block_ids: list[int] | None = None,
         deferred_fence_block_ids: list[int] | None = None,
     ) -> None:
-        """Make a store job, and let the scheduler track it."""
+        """Track the accepted keys and their positions in transfer order."""
         ...
 
 
@@ -142,6 +150,15 @@ class StoreTriggerHandler(ABC):
         """
         return
 
+    def on_load_failed(self, req_status: RequestOffloadState) -> None:
+        """Called when a load fails after Core has updated computed tokens.
+
+        Args:
+            req_status: the request whose load failed.
+
+        """
+        return
+
     def reset(self) -> None:
         """Called when the scheduler resets the cache, after it clears the jobs."""
         return
@@ -162,8 +179,8 @@ class StoreTriggerHandler(ABC):
         """The first chunk of a group whose GPU block ids this handler may
         still read.
 
-        The scheduler zeroes stale sliding-window block ids only from the
-        lowest of these chunks on.
+        The scheduler zeroes stale block ids of groups that free running
+        blocks only from the lowest of these chunks on.
 
         Args:
             req_status: the request that holds the group.

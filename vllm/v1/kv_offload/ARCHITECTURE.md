@@ -73,13 +73,18 @@ Native offload core
 4. **Ownership.** `RequestOffloadState` is the adapter scheduler's per-request
    record. `ReqContext` is the frozen manager-facing context the adapter builds
    for each call: token counts (fixed once the request finishes), transfer
-   params, hints, the session id, the tier filter, and key positions.
+   params, hints, the session id, and the tier filter. Calls that insert or
+   rank chunks also take each key's position with the keys. The adapter
+   reports the keys a request gains through `on_request_keys`, before the
+   commit or store that first passes them, and the tiering manager forwards
+   them to its tiers.
    `RequestOffloadingContext` is the manager's `on_new_request` return: the
    offload policy it applies to that request, not stored state. Managers and
    tiers key their own per-request state by `req_id`.
    Each layer uses the other's public accessors, never its private fields. Hit
    and admission policy live in the manager; per-tier policy is enforced by the
-   tiering manager.
+   tiering manager. Splitting one admitted store into independent jobs requires
+   a selectable destination spec (`SupportsChunkSelection`).
 5. **Failure.** A tier that is not ready returns MISS or skips the store.
    Expected tier and I/O failures become events at the connector; invariant
    violations still assert. See CODE_PRINCIPLES **Failure** for the boundary.
@@ -88,9 +93,7 @@ Native offload core
    vLLM KV-cache spec classes. Group layout and sharding stay in the adapter.
 7. **API stability.** Target: the `OffloadingManager` boundary is small and
    serializable, plain values only, with no vLLM objects, locks, tensors, or
-   callbacks. Today `ReqContext` still carries the request's key positions, so
-   this is directional. The beta-API policy and the
-   wire-protocol exception are in
+   callbacks. The beta-API policy and the wire-protocol exception are in
    [CODE_PRINCIPLES](CODE_PRINCIPLES.md#api-stability).
 
 ## Maintaining this map
@@ -111,11 +114,16 @@ search for `from vllm` under the package and fix the one you touch.
    adapter builds a load spec of destination block ids.
 4. `build_connector_meta` packs load/store jobs and calls
    `manager.on_schedule_end`.
-5. The model-runner hook `pre_forward` binds metadata for the connector worker,
-   which calls `start_load_kv`. Stores are queued by `prepare_store_kv` and
-   submitted by `start_kv_transfers` at the start of the next step. An async
-   load makes the request wait for `finished_recving`; a sync load runs in the
-   same step.
+5. `handle_preemptions` submits stores that must complete before block reuse
+   and fences compute on their completion, then drains previously queued
+   `ON_COMPUTE` stores and any remaining background `ON_PREEMPTION` stores
+   (whose source KV is already computed). The model-runner hook `pre_forward`
+   binds metadata for the connector worker and calls `start_load_kv` when a
+   step has sync loads (otherwise after forward). `ON_COMPUTE` stores are
+   queued by `prepare_store_kv` for the next step (or drained in
+   `start_kv_transfers` if `handle_preemptions` did not run). An async load
+   makes the request wait for `finished_recving`; a sync load runs in the same
+   step.
 6. Completions flow back through the worker metadata, the output aggregator, and
    `update_connector_output` → `manager.on_step_end`; events and stats are
    drained from the connector.
