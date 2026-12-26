@@ -62,7 +62,6 @@ _PROBE_LEN: int = 1
 _PROBE_DEV_ID: int = 0
 _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES = 4 * 1024 * 1024 * 1024 - 64 * 1024
 
-# How long shutdown() waits for in-flight transfers before it raises.
 _SHUTDOWN_DRAIN_TIMEOUT_S = 3.0
 
 # Object store client -> store_config schema.

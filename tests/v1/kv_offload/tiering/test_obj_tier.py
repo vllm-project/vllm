@@ -965,7 +965,6 @@ class TestMockObjTierFailures:
 
 class TestMockObjTierShutdown:
     def test_shutdown_waits_for_in_flight_transfers(self, make_tier):
-        """A store that is still running when shutdown() starts is not lost."""
         tier, agent = make_tier(num_blocks=4)
         finish = agent.check_xfer_state
         states = iter(["PROC", "PROC"])
