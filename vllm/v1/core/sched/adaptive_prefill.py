@@ -258,7 +258,17 @@ class AdaptivePrefillController:
             drain_only=drain_only,
             drain_grant_tokens=drain_grant_tokens,
             calibration_cap=(
-                _SCALED_DRAIN_PROBE_TOKENS if len(self._prefill_costs) < 3 else None
+                (
+                    # A second differently-sized probe while the first is
+                    # still unused: pick a size that can't match it, so the
+                    # two-point slope below gets real variation to measure
+                    # rather than two identical, uninformative samples.
+                    _SCALED_DRAIN_PROBE_TOKENS // 2
+                    if not self._has_step_baseline and self._prefill_sample is not None
+                    else _SCALED_DRAIN_PROBE_TOKENS
+                )
+                if len(self._prefill_costs) < 3
+                else None
             ),
         )
 
@@ -307,34 +317,32 @@ class AdaptivePrefillController:
         elif device_ms < self.target_ms * 0.8:
             self.scale = min(1.0, self.scale + 0.1)
         if step.units:
-            if not step.decode_reqs:
-                if self._has_step_baseline:
+            # Net out decode's share so a mixed (prefill+decode) step and an
+            # isolated prefill-only step (decode_reqs == 0, net_ms ==
+            # device_ms) can share one two-point fit below. One sample alone
+            # can't separate fixed step overhead from per-token cost - e.g.
+            # solving for step_ms using this call's own, still-unverified
+            # token_ms would just reproduce that same guess as "measured"
+            # from a later sample at the same units, never actually
+            # learning anything. A second, differently-sized sample (see
+            # calibration_cap above) resolves both by slope instead.
+            net_ms = device_ms - self.decode_ms * step.decode_reqs
+            if self._has_step_baseline:
+                if not step.decode_reqs:
                     self.step_ms = min(self.step_ms, device_ms)
-                elif self._prefill_sample is not None:
-                    units, elapsed = self._prefill_sample
-                    delta = step.units - units
-                    if abs(delta) >= 1:
-                        slope = (device_ms - elapsed) / delta
-                        overhead = device_ms - slope * step.units
-                        if slope > 0 and overhead >= 0:
-                            self.step_ms = overhead
-                            self._has_step_baseline = True
+            elif self._prefill_sample is not None:
+                units, elapsed = self._prefill_sample
+                delta = step.units - units
+                if abs(delta) >= 1:
+                    slope = (net_ms - elapsed) / delta
+                    overhead = net_ms - slope * step.units
+                    if slope > 0 and overhead >= 0:
+                        self.step_ms = overhead
+                        self._has_step_baseline = True
+            if not self._has_step_baseline:
+                self._prefill_sample = (step.units, net_ms)
+            elif not step.decode_reqs:
                 self._prefill_sample = (step.units, device_ms)
-            elif not self._has_step_baseline:
-                # No isolated prefill-only or decode-only step has set a
-                # baseline yet (e.g. every step since startup has mixed
-                # both). Without one, _prefill_costs never accumulates and
-                # calibration_cap never lifts. Bootstrap step_ms from this
-                # mixed sample using the current decode_ms/token_ms
-                # estimates; it's approximate, but later isolated or
-                # varying samples refine it the same way they always did.
-                self.step_ms = max(
-                    0.0,
-                    device_ms
-                    - self.decode_ms * step.decode_reqs
-                    - self.token_ms * step.units,
-                )
-                self._has_step_baseline = True
             # One timing cannot distinguish fixed overhead from per-token cost.
             # Keep the bootstrap until a decode baseline or varying prefill sizes
             # identify overhead, and use a short median to reject isolated spikes.

@@ -298,14 +298,49 @@ class TestAdaptivePrefill(unittest.TestCase):
         # If every step since startup mixes prefill and decode, no isolated
         # prefill-only or decode-only sample ever arrives to set
         # _has_step_baseline, so _prefill_costs never accumulates and
-        # calibration_cap never lifts. A mixed sample must be able to
-        # bootstrap the baseline too, using the current estimates.
+        # calibration_cap never lifts. A single mixed sample can't resolve
+        # fixed overhead from per-token cost - solving for step_ms with
+        # this step's own unverified token_ms would just reproduce that
+        # same guess as "measured" later, never actually learning it (see
+        # test_repeated_capped_mixed_steps_do_not_lift_calibration). Two
+        # differently-sized mixed samples can, by slope, the same way two
+        # isolated prefill-only samples already do.
         c = AdaptivePrefillController()
         self.assertFalse(c._has_step_baseline)
         b = c.begin(0, 1, 1000, {"a"})
         c.commit(0, b, {"a": 100}, {"a": 0}, 1, 0)
         c.complete(0, 25.0)
+        self.assertFalse(c._has_step_baseline)
+        b = c.begin(1, 1, 1000, {"a"})
+        c.commit(1, b, {"a": 200}, {"a": 0}, 1, 1)
+        c.complete(1, 35.0)
         self.assertTrue(c._has_step_baseline)
+
+    def test_repeated_capped_mixed_steps_do_not_lift_calibration_on_faith(self):
+        # Reviewer-reported (lkhun9311, PR #67811): with default settings and
+        # a single long request stuck at calibration_cap for every step, the
+        # old single-sample mixed bootstrap baked its own unverified
+        # token_ms into step_ms, so later same-size samples reproduced that
+        # same stale value as "measured" rather than a real one - three
+        # such repeats lifted calibration_cap on faith, admitting a grant
+        # ~8x too large the moment it lifted. The fix must neither repeat
+        # that (grant stays bounded near target) nor regress to never
+        # lifting calibration for this, the common, single-long-request
+        # shape (grant must still rise well past the probe cap eventually).
+        c = AdaptivePrefillController(target_ms=40, token_ms=0.02)
+        now = 0.0
+        grants = []
+        for step in range(6):
+            b = c.begin(now, 4, 2048, {"long"}, running_prefill_ids={"long"})
+            grant = b.limit("long", 100000, 0)
+            grants.append(grant)
+            b.admit("long", grant, 0)
+            c.commit(step, b, {"long": grant}, {"long": 0}, 4, now)
+            device_ms = 5.0 + 4 * 1.0 + 0.1 * grant  # true cost: 0.1 ms/token
+            c.complete(step, device_ms)
+            now += device_ms / 1000
+            self.assertLess(device_ms, 65.0, f"step {step} overshot target too far")
+        self.assertGreater(max(grants), 128, "calibration never lifted")
 
     def test_decode_batch_overhead_is_not_multiplied_by_population(self):
         c = AdaptivePrefillController()
