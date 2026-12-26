@@ -106,10 +106,15 @@ class HierarchicalLMHead(nn.Module):
         return output.scatter_(-1, indices, logits)
 
     def get_top_tokens(
-        self, hidden_states: torch.Tensor, lm_head_weight: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        suppress_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return vocabulary argmax IDs without allocating full logits."""
         logits, indices = self._select_and_score(hidden_states, lm_head_weight)
+        if suppress_mask is not None:
+            logits = logits.masked_fill(suppress_mask[indices], -float("inf"))
         return indices.gather(-1, logits.argmax(-1, keepdim=True)).squeeze(-1)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
