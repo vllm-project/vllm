@@ -6,10 +6,15 @@
 #include <cuda_fp16.h>
 #include <math_constants.h>
 #include <torch/csrc/stable/library.h>
+#include <torch/csrc/stable/ops.h>
 #include <torch/headeronly/core/ScalarType.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
+#include <thread>
 #include <type_traits>
 
 #include "dcp_direct_common.cuh"
@@ -19,8 +24,46 @@ namespace {
 using vllm::direct_dcp::check_cuda_launch;
 using vllm::direct_dcp::get_peer_ptr;
 using vllm::direct_dcp::increment_epoch_kernel;
+using vllm::direct_dcp::PeerWait;
 using vllm::direct_dcp::store_release_system;
-using vllm::direct_dcp::wait_for_epoch;
+
+// A native thread can report a stalled graph replay even with the GIL held.
+torch::stable::Tensor init_direct_dcp_timeout(
+    const torch::stable::Tensor& epoch, int64_t rank, std::string operation,
+    int64_t timeout_ns) {
+  using namespace std::chrono_literals;
+  STD_TORCH_CHECK(timeout_ns > 0, "direct DCP timeout must be positive");
+  const torch::stable::accelerator::DeviceGuard guard(epoch.get_device_index());
+  auto buffer = torch::stable::new_zeros(
+      epoch, {1}, torch::headeronly::ScalarType::Long, std::nullopt,
+      torch::stable::Device(torch::headeronly::DeviceType::CPU), true);
+  void* device_ptr = nullptr;
+  auto err =
+      cudaHostGetDevicePointer(&device_ptr, buffer.mutable_data_ptr(), 0);
+  STD_TORCH_CHECK(err == cudaSuccess, "Cannot map direct DCP timeout buffer: ",
+                  cudaGetErrorString(err));
+  auto monitor = [=](std::stop_token stop) {
+    std::atomic_ref<int64_t> status(*buffer.mutable_data_ptr<int64_t>());
+    for (;;) {
+      if (uint64_t failure = status.load(std::memory_order_acquire)) {
+        std::fprintf(stderr,
+                     "direct DCP %s timeout rank=%lld source=%u epoch=%u "
+                     "after %.3f s; terminating worker\n",
+                     operation.c_str(), static_cast<long long>(rank),
+                     static_cast<uint32_t>(failure >> 32) - 1,
+                     static_cast<uint32_t>(failure), timeout_ns / 1e9);
+        std::fflush(stderr);
+        std::_Exit(EXIT_FAILURE);
+      }
+      if (stop.stop_requested()) return;
+      std::this_thread::sleep_for(10ms);
+    }
+  };
+  // Destroying the view joins the jthread, which owns the pinned buffer.
+  return torch::stable::from_blob(device_ptr, {1}, {1}, epoch.device(),
+                                  buffer.scalar_type(),
+                                  [watcher = std::jthread(monitor)](void*) {});
+}
 
 __device__ __forceinline__ int64_t find_sequence(const int32_t* query_start_loc,
                                                  int64_t token_idx,
@@ -141,7 +184,7 @@ __global__ void wait_lse_combine_kernel(
     const uint32_t* received_signal, const int64_t* epoch_ptr,
     scalar_t* combined_output, int64_t world_size, int64_t num_tokens,
     int64_t max_num_tokens, int64_t heads_per_rank, int64_t head_dim,
-    bool is_lse_base_on_e) {
+    bool is_lse_base_on_e, PeerWait wait) {
   extern __shared__ float weights[];
 
   int64_t item = static_cast<int64_t>(blockIdx.x);
@@ -151,22 +194,13 @@ __global__ void wait_lse_combine_kernel(
   int64_t parity = static_cast<int64_t>(epoch & 1u);
 
   if (threadIdx.x == 0) {
+    wait.wait_all(received_signal, epoch, world_size);
     float lse_max = -CUDART_INF_F;
     for (int64_t source_rank = 0; source_rank < world_size; ++source_rank) {
       int64_t source_item =
           ((parity * world_size + source_rank) * max_num_tokens + token_idx) *
               heads_per_rank +
           head_idx;
-      int64_t signal_item = parity * world_size + source_rank;
-      if (!wait_for_epoch(received_signal + signal_item, epoch)) {
-        printf(
-            "direct DCP A2A timeout source=%lld token=%lld head=%lld "
-            "epoch=%u\n",
-            static_cast<long long>(source_rank),
-            static_cast<long long>(token_idx), static_cast<long long>(head_idx),
-            epoch);
-        asm volatile("trap;");
-      }
       float value = received_lse[source_item];
       if (isnan(value) || value == CUDART_INF_F) {
         value = -CUDART_INF_F;
@@ -225,7 +259,8 @@ void direct_dcp_a2a_lse_reduce(
     torch::stable::Tensor& received_output, torch::stable::Tensor& received_lse,
     torch::stable::Tensor& received_signal, torch::stable::Tensor& epoch,
     torch::stable::Tensor& combined_output, int64_t world_size, int64_t rank,
-    int64_t max_num_tokens, bool is_lse_base_on_e) {
+    int64_t max_num_tokens, bool is_lse_base_on_e, int64_t timeout_ns,
+    torch::stable::Tensor& error) {
   STD_TORCH_CHECK(partial_output.is_cuda() && partial_lse.is_cuda(),
                   "partial output and LSE must be CUDA tensors");
   auto output_dtype = partial_output.scalar_type();
@@ -307,6 +342,7 @@ void direct_dcp_a2a_lse_reduce(
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       partial_output.get_device_index());
+  const PeerWait wait(timeout_ns, error, partial_output.get_device_index());
   cudaStream_t stream = get_current_cuda_stream();
   constexpr int kExchangeThreads = 256;
   constexpr int kCombineThreads = 128;
@@ -354,7 +390,7 @@ void direct_dcp_a2a_lse_reduce(
             epoch.const_data_ptr<int64_t>(),
             reinterpret_cast<scalar_t*>(combined_output.mutable_data_ptr()),
             world_size, num_tokens, max_num_tokens, heads_per_rank, head_dim,
-            is_lse_base_on_e);
+            is_lse_base_on_e, wait);
   };
   if (output_dtype == torch::headeronly::ScalarType::BFloat16) {
     launch_combine.operator()<__nv_bfloat16>();
@@ -368,16 +404,22 @@ void direct_dcp_a2a_lse_reduce(
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_a2a_ops) {
   direct_dcp_a2a_ops.def(
+      "init_direct_dcp_timeout(Tensor epoch, int rank, str operation, "
+      "int timeout_ns) -> Tensor");
+  direct_dcp_a2a_ops.def(
       "direct_dcp_a2a_lse_reduce("
       "Tensor partial_output, Tensor partial_lse, Tensor? seq_lens, "
       "Tensor? query_start_loc, Tensor peer_output_ptrs, "
       "Tensor peer_lse_ptrs, Tensor peer_signal_ptrs, Tensor! received_output, "
       "Tensor! received_lse, Tensor! received_signal, Tensor! epoch, "
       "Tensor! combined_output, int world_size, int rank, "
-      "int max_num_tokens, bool is_lse_base_on_e) -> ()");
+      "int max_num_tokens, bool is_lse_base_on_e, "
+      "int timeout_ns, Tensor! error) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, direct_dcp_a2a_ops) {
+  direct_dcp_a2a_ops.impl("init_direct_dcp_timeout",
+                          TORCH_BOX(&init_direct_dcp_timeout));
   direct_dcp_a2a_ops.impl("direct_dcp_a2a_lse_reduce",
                           TORCH_BOX(&direct_dcp_a2a_lse_reduce));
 }

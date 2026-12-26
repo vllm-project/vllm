@@ -3,6 +3,7 @@
 """Tests for direct symmetric-memory DCP collectives."""
 
 import functools
+from datetime import timedelta
 from unittest.mock import MagicMock
 
 import multiprocess as mp
@@ -138,6 +139,21 @@ class _FakeProcessGroup:
 
     def rank(self) -> int:
         return 0
+
+
+def test_direct_dcp_timeout_override(monkeypatch):
+    timeout = timedelta(seconds=713)
+    monkeypatch.delenv("VLLM_DIRECT_DCP_TIMEOUT_SECONDS", raising=False)
+    assert dcp._direct_dcp_timeout_ns(timeout) == 713_000_000_000
+    monkeypatch.setenv("VLLM_DIRECT_DCP_TIMEOUT_SECONDS", "1200")
+    assert dcp._direct_dcp_timeout_ns(timeout) == 1_200_000_000_000
+
+
+@pytest.mark.parametrize("seconds", ["0", "-1", "9223372037"])
+def test_direct_dcp_timeout_rejects_invalid_limit(monkeypatch, seconds):
+    monkeypatch.setenv("VLLM_DIRECT_DCP_TIMEOUT_SECONDS", seconds)
+    with pytest.raises(ValueError, match="Direct DCP timeout"):
+        dcp._direct_dcp_timeout_ns(None)
 
 
 class TestDirectDCPGating:
@@ -868,6 +884,11 @@ class _SimulatedA2ARanks:
         self.received_lse = zeros(*shape, dtype=torch.float32)
         self.received_signal = zeros(2, world_size, dtype=torch.int32)
         self.epoch = zeros(1, dtype=torch.int64)
+        self.timeout_ns = dcp._direct_dcp_timeout_ns(None)
+        self.timeout_errors = [
+            torch.ops._C.init_direct_dcp_timeout(epoch, rank, "A2A", self.timeout_ns)
+            for rank, epoch in enumerate(self.epoch)
+        ]
         self.counters = zeros(world_size + 1, dtype=torch.int32)
 
         def table(buffers: list[torch.Tensor]) -> torch.Tensor:
@@ -927,6 +948,8 @@ class _SimulatedA2ARanks:
                 world_size=self.world_size,
                 max_num_tokens=_A2A_MAX_NUM_TOKENS,
                 lse_scale=kernels._LOG2_E if base_e else 1.0,
+                timeout_ns=self.timeout_ns,
+                timeout_error=self.timeout_errors[rank],
             )
 
     def cuda(
@@ -958,6 +981,8 @@ class _SimulatedA2ARanks:
                     rank,
                     _A2A_MAX_NUM_TOKENS,
                     base_e,
+                    self.timeout_ns,
+                    self.timeout_errors[rank],
                 )
         for stream in streams:
             current.wait_stream(stream)
@@ -999,6 +1024,55 @@ def _a2a_inputs(
         partial_outputs.append(output)
         partial_lses.append(lse)
     return partial_outputs, partial_lses
+
+
+@pytest.mark.skipif(not dcp.current_platform.is_cuda(), reason="CUDA direct DCP")
+def test_direct_dcp_timeout_opcheck():
+    epoch = torch.zeros(1, dtype=torch.int64, device="cuda")
+    torch.library.opcheck(
+        torch.ops._C.init_direct_dcp_timeout, (epoch, 0, "A2A", 10**9)
+    )
+
+
+def _direct_dcp_timeout_worker(impl: str) -> None:
+    # Mismatched epochs leave both ranks waiting for an unpublished slot.
+    ranks = _SimulatedA2ARanks(2, 1)
+    outputs = ranks.outputs(1)
+    partials, lses = _a2a_inputs(2, 1, 1, torch.float32, False, False, 42)
+    run = ranks.cuda if impl == "cuda" else ranks.cutedsl
+    run(outputs, partials, lses, True)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(outputs, partials, lses, True)
+    ranks.epoch[0].add_(1)
+    graph.replay()
+    torch.accelerator.synchronize()
+
+
+@pytest.mark.skipif(not dcp.current_platform.is_cuda(), reason="CUDA direct DCP")
+@pytest.mark.parametrize(
+    "impl", ["cuda", pytest.param("cutedsl", marks=_requires_cutedsl_a2a)]
+)
+def test_direct_dcp_timeout_on_graph_replay(impl, monkeypatch, capfd):
+    """The worker must report a missing peer without releasing stale output."""
+    monkeypatch.setenv("VLLM_DIRECT_DCP_TIMEOUT_SECONDS", "1")
+    worker = mp.Process(target=_direct_dcp_timeout_worker, args=(impl,))
+    worker.start()
+    try:
+        worker.join(timeout=90)
+    finally:
+        if worker.is_alive():
+            worker.kill()
+            worker.join()
+    stderr = capfd.readouterr().err
+    assert worker.exitcode == 1, stderr
+    assert (
+        "direct DCP A2A timeout rank=0 source=1 epoch=3" in stderr
+        or "direct DCP A2A timeout rank=1 source=0 epoch=2" in stderr
+    )
+    assert "after 1.000 s" in stderr
+    assert "cudaErrorLaunchFailure" not in stderr
 
 
 @_requires_cutedsl_a2a
