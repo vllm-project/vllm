@@ -121,10 +121,14 @@ class Fp8Config(QuantizationConfig):
         )
         self.store_dtype = store_dtype
         if weight_block_size is not None:
-            if len(weight_block_size) != 2:
+            if (
+                not isinstance(weight_block_size, (list, tuple))
+                or len(weight_block_size) != 2
+                or any(type(dim) is not int or dim <= 0 for dim in weight_block_size)
+            ):
                 raise ValueError(
-                    "The quantization block size of weight must have 2 "
-                    f"dimensions, but got {len(weight_block_size)} dimensions"
+                    "weight_block_size must contain two positive integers, "
+                    f"got {weight_block_size!r}"
                 )
             if activation_scheme != "dynamic":
                 raise ValueError(
