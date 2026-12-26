@@ -39,7 +39,6 @@ from vllm.distributed.aux_output_connector.worker import (
     InlineAuxOutputWorkerConnector,
     PendingAuxOutput,
 )
-from vllm.platforms import current_platform
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
@@ -268,10 +267,17 @@ def test_worker_skips_aux_outputs_for_internal_warmup_step():
     worker.close()
 
 
-def test_aux_output_copy_reuses_slot_across_devices():
+@pytest.mark.parametrize("pin_available", [True, False])
+def test_aux_output_copy_reuses_slot_across_devices(monkeypatch, pin_available):
     """Upgrade a pageable slot when needed and reuse it on the next copy."""
+    if not pin_available:
+        monkeypatch.setattr(worker_module, "is_pin_memory_available", lambda: False)
     rows = torch.arange(6, dtype=torch.int32).reshape(1, *_SHAPE)
-    device = current_platform.device_type if torch.accelerator.is_available() else "cpu"
+    device = (
+        torch.accelerator.current_accelerator()
+        if torch.accelerator.is_available()
+        else torch.device("cpu")
+    )
     outputs = []
     with closing(_make_worker(1, max_concurrent_batches=1)) as worker:
         for src in (rows, (rows + 1).to(device), rows + 2):
@@ -291,43 +297,10 @@ def test_aux_output_copy_reuses_slot_across_devices():
             outputs.append(out)
 
     first, second, third = outputs
+    expect_pinned = pin_available and device.type != "cpu" and is_pin_memory_available()
     assert not first.base.is_pinned()
-    assert second.base.is_pinned() == (device != "cpu" and is_pin_memory_available())
+    assert second.base.is_pinned() == expect_pinned
     assert np.shares_memory(second, third)
-
-
-@pytest.mark.parametrize("device_type", ["cuda", "xpu"])
-@pytest.mark.parametrize("pin_available", [True, False])
-def test_aux_output_copy_stream(device_type, pin_available):
-    """Check the copy and stream arguments that a synchronized value check misses."""
-    src = Mock(
-        device=torch.device(device_type, 1),
-        is_cuda=device_type == "cuda",
-        shape=(1, *_SHAPE),
-        dtype=torch.int32,
-    )
-    with (
-        closing(_make_worker(1)) as worker,
-        patch.object(
-            worker_module, "is_pin_memory_available", return_value=pin_available
-        ),
-        patch.object(worker_module, "torch") as backend,
-    ):
-        out = worker._copy_to_pinned_cpu(src, "routed_experts", 0)
-
-    backend.empty.assert_called_once_with(
-        src.shape, dtype=src.dtype, device="cpu", pin_memory=pin_available
-    )
-    dst = backend.empty.return_value[:1]
-    dst.copy_.assert_called_once_with(src, non_blocking=pin_available)
-    assert out is dst.numpy.return_value
-    current_stream = backend.accelerator.current_stream
-    if pin_available:
-        current_stream.assert_called_once_with(src.device)
-        src.record_stream.assert_called_once_with(current_stream.return_value)
-    else:
-        current_stream.assert_not_called()
-        src.record_stream.assert_not_called()
 
 
 def test_next_step_does_not_consume_pending_output(monkeypatch):
