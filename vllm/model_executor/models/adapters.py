@@ -416,7 +416,10 @@ def as_seq_cls_model(cls: type[_T]) -> type[_T]:
             )
             method = getattr(hf_config, "method", getattr(text_config, "method", None))
 
+            score_bias_loaded = False
+
             def auto_set_score_bias(weights):
+                nonlocal score_bias_loaded
                 for name, weight in weights:
                     if name == "score.bias":
                         device = self.score.weight.device
@@ -424,16 +427,21 @@ def as_seq_cls_model(cls: type[_T]) -> type[_T]:
                         bias = weight.to(device).to(dtype)
                         self.score.bias = torch.nn.Parameter(bias)
                         self.score.skip_bias_add = False
+                        score_bias_loaded = True
                     else:
                         yield name, weight
 
             weights = auto_set_score_bias(weights)
             if tokens is None and method is None:
-                return super().load_weights(weights)
+                loaded_weights = super().load_weights(weights)
             else:
                 # Online convert ForCausalLM into
                 # ForSequenceClassification model.
-                return seq_cls_model_loader(self, weights)
+                loaded_weights = seq_cls_model_loader(self, weights)
+
+            if score_bias_loaded and loaded_weights is not None:
+                loaded_weights.add("score.bias")
+            return loaded_weights
 
     ModelForSequenceClassification.__name__ = _get_pooling_model_name(
         cls.__name__, "ForSequenceClassification"
