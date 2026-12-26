@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
@@ -12,9 +13,13 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.prefix_lm_scheduler import (
     PREFIX_LM_LEN,
+    PREFIX_LM_SET,
     PrefixLMAsyncScheduler,
+    PrefixLMMediaAsyncScheduler,
+    PrefixLMMediaScheduler,
     PrefixLMScheduler,
     prefix_lm_salt,
+    prefix_lm_set,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -22,7 +27,12 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, MambaS
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
-from .utils import EOS_TOKEN_ID, create_scheduler, sliding_window_layer
+from .utils import (
+    EOS_TOKEN_ID,
+    create_requests,
+    create_scheduler,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -196,3 +206,105 @@ def test_async_scheduling_builds_the_async_twin(monkeypatch, async_scheduling):
     )
     assert isinstance(scheduler, PrefixLMScheduler)
     assert isinstance(scheduler, AsyncScheduler) == async_scheduling
+
+
+def image_request(prefix_len: int) -> Request:
+    """A 40-token prompt holding a 10-token image, read whole both ways."""
+    (request,) = create_requests(
+        1,
+        num_tokens=40,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=5, length=10)]],
+        sampling_params=SamplingParams(
+            max_tokens=1, extra_args={PREFIX_LM_LEN: prefix_len}
+        ),
+    )
+    return request
+
+
+@pytest.mark.parametrize(
+    "cls,kept",
+    [
+        (PrefixLMScheduler, False),
+        (PrefixLMMediaScheduler, True),
+        (PrefixLMMediaAsyncScheduler, True),
+    ],
+)
+def test_media_requests_keep_their_prefix_only_where_the_model_reads_them(cls, kept):
+    """A model that reads image prompts both ways must get their prefix length;
+    others read them causally."""
+    request = image_request(40)
+    make_scheduler(cls=cls).add_request(request)
+    assert request.sampling_params is not None
+    assert (PREFIX_LM_LEN in (request.sampling_params.extra_args or {})) == kept
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_async_scheduling_builds_the_media_async_twin(monkeypatch, async_scheduling):
+    monkeypatch.setattr(
+        type(current_platform), "check_and_update_config", classmethod(lambda *_: None)
+    )
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        skip_tokenizer_init=True,
+        mamba_layer_config=MAMBA,
+        scheduler_cls=PrefixLMMediaScheduler,
+        async_scheduling=async_scheduling,
+    )
+    assert isinstance(scheduler, PrefixLMMediaScheduler)
+    assert isinstance(scheduler, AsyncScheduler) == async_scheduling
+
+
+def test_a_pack_is_dropped_with_its_prefix_length():
+    request = image_request(40)
+    assert request.sampling_params is not None
+    request.sampling_params.extra_args = {
+        PREFIX_LM_LEN: 40,
+        PREFIX_LM_SET: {"state_len": 20, "questions": [[20, 39]]},
+    }
+    make_scheduler().add_request(request)
+    assert request.sampling_params.extra_args == {}
+
+
+def test_a_pack_gets_its_own_cache_salt():
+    """KV computed under a pack's mask must not serve a request read
+    otherwise."""
+    prompt = list(range(70))
+    lone = make_request("lone", prompt, 70)
+    packed = make_request("packed", prompt, 70)
+    assert packed.sampling_params is not None
+    packed.sampling_params.extra_args = {
+        PREFIX_LM_LEN: 70,
+        PREFIX_LM_SET: {"state_len": 30, "questions": [[30, 49], [50, 69]]},
+    }
+    scheduler = make_scheduler(cls=PrefixLMMediaScheduler)
+    scheduler.add_request(lone)
+    scheduler.add_request(packed)
+    assert lone.cache_salt != packed.cache_salt
+
+
+@pytest.mark.parametrize("count,valid", [(128, True), (129, False)])
+def test_a_pack_holds_at_most_128_questions(count, valid):
+    questions = [[1 + 2 * i, 2 + 2 * i] for i in range(count)]
+    params = SamplingParams(
+        extra_args={PREFIX_LM_SET: {"state_len": 1, "questions": questions}}
+    )
+    assert (prefix_lm_set(params, list(range(1 + 2 * count))) is not None) == valid
+
+
+def test_a_callers_salt_cannot_reach_a_packs_cache():
+    prompt = list(range(70))
+    question_set = {"state_len": 30, "questions": [[30, 49], [50, 69]]}
+    packed = make_request("packed", prompt, 70, salt=None)
+    assert packed.sampling_params is not None
+    packed.sampling_params.extra_args = {
+        PREFIX_LM_LEN: 70,
+        PREFIX_LM_SET: question_set,
+    }
+    scheduler = make_scheduler(cls=PrefixLMMediaScheduler)
+    scheduler.add_request(packed)
+    assert packed.cache_salt is not None
+    tail = packed.cache_salt.removeprefix(prefix_lm_salt(prompt, None) + ":")
+    forged = make_request("forged", prompt, 70, salt=tail)
+    scheduler.add_request(forged)
+    assert forged.cache_salt != packed.cache_salt
