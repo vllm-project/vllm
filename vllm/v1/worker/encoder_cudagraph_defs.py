@@ -111,6 +111,9 @@ class EncoderCudaGraphConfig:
     """Opt in to skip full-fallback staging when eager accepts unsorted inputs.
     Oversized output views are compacted in a batch."""
 
+    max_output_tokens_per_item: int | None = None
+    """Bound on one item's output length for trimming automatic budgets."""
+
 
 @dataclass(slots=True)
 class EncoderCudaGraphCaptureInputs:

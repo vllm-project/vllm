@@ -1070,11 +1070,14 @@ class Qwen2AudioForConditionalGeneration(
             and not isinstance(self.multi_modal_projector, StageMissingLayer)
             and self.audio_tower.attn_backend in _AUDIO_CUDAGRAPH_BACKENDS
         )
+        max_positions = self.config.audio_config.max_source_positions
         return EncoderCudaGraphConfig(
             modalities=["audio"] if supported else [],
             buffer_keys=["hidden_states", "cu_seqlens", "max_seqlen"],
             out_hidden_size=self.config.text_config.hidden_size,
             eager_fallback_fast_path=True,
+            # Stride-2 pooling follows the audio encoder.
+            max_output_tokens_per_item=max_positions // 2,
         )
 
     def get_encoder_cudagraph_budget_range(

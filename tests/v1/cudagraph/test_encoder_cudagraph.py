@@ -2540,6 +2540,37 @@ class TestQwen2AudioEncoderCudaGraph:
             atol=0,
         )
 
+    @pytest.mark.parametrize(
+        "max_clips, cap, budgets, expected_max",
+        [
+            (1, None, [], 768),
+            (2, None, [], 1536),
+            (1, 700, [], 700),
+            (1, 700, [1024, 2048], None),
+        ],
+    )
+    def test_omit_unreachable_auto_budgets(self, max_clips, cap, budgets, expected_max):
+        from tests.config_utils import create_test_vllm_config
+        from vllm.config import CompilationConfig
+
+        config = create_test_vllm_config(
+            hf_config={
+                "model_type": "qwen2_audio",
+                "architectures": ["Qwen2AudioForConditionalGeneration"],
+            },
+            compilation_config=CompilationConfig(
+                encoder_cudagraph_token_budgets=budgets,
+                encoder_cudagraph_max_token_budget=cap,
+                encoder_cudagraph_max_vision_items_per_batch=max_clips,
+            ),
+        )
+        mgr = EncoderCudaGraphManager(
+            config, torch.device("cpu"), torch.float32, self.host
+        )
+        # Keep every bucket through the first one covering 750 tokens per clip.
+        expected = budgets or mgr._generate_budgets(64, expected_max)
+        assert mgr.path_token_budgets["default"] == expected
+
     @pytest.mark.parametrize("token_budget", [64, 512, 2048])
     def test_capture_buffers_cover_any_replay(self, token_budget):
         max_batch_size = 8

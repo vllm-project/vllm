@@ -60,6 +60,8 @@ For these audio towers, the convolutional frontend runs eagerly before each repl
 
 Qwen2-Audio showed the most consistent gains in time to first token (TTFT) on long clips (30 s in testing). Short clips and batches with multiple clips can be slower with graphs. A smaller clip limit (`encoder_cudagraph_max_vision_items_per_batch`) can reduce padding without improving TTFT. Batches above the limit run eagerly.
 
+Qwen2-Audio skips automatic budgets above the first one that fits a full batch of maximum-length clips. For example, a 30-second clip produces at most 750 tokens. With a one-clip limit and the default budget grid, vLLM keeps the 768-token graph and skips larger graphs. Smaller budget caps and explicit budget lists are unchanged.
+
 Audio frontend optimizations also apply when encoder graphs are disabled.
 
 !!! note
