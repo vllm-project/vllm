@@ -72,3 +72,37 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'pytest -v -s tests/models/language/pooling/test_auto_prefix_cache_support.py'
+
+- label: ":intel: (BMG) Flint"
+  key: flint-xpu
+  timeout_in_minutes: 20
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/models/flint/__init__.py
+  - vllm/models/flint/configs.py
+  - vllm/models/flint/xpu/
+  - vllm/_xpu_ops.py
+  - vllm/forward_context.py
+  - vllm/model_executor/layers/attention/attention.py
+  - vllm/model_executor/layers/fused_moe/experts/xpu_moe.py
+  - vllm/model_executor/layers/fused_moe/layer.py
+  - vllm/model_executor/layers/fused_moe/oracle/unquantized.py
+  - vllm/model_executor/layers/rotary_embedding/
+  - vllm/model_executor/model_loader/weight_utils.py
+  - vllm/transformers_utils/repo_utils.py
+  - vllm/triton_utils/
+  - vllm/v1/attention/backends/fa_utils.py
+  - vllm/v1/attention/backends/flash_attn.py
+  - vllm/platforms/xpu.py
+  - tests/models/flint/xpu/
+  - tests/models/test_registry.py
+  commands:
+    - >-
+      pytest -v -s
+      tests/models/flint/xpu
+      'tests/models/test_registry.py::test_registry_imports[FlintForCausalLM]'
