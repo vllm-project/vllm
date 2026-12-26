@@ -366,15 +366,23 @@ events. Only the worker serving lookups returns a snapshot. The scheduler,
 other ranks and workers with lookup disabled return `None`. Reading the snapshot
 does not query the Store or start a collective.
 
-Each entry in `layout.groups` gives the original engine `group_idx`, the Store
-`chunk_tokens` and the complete `object_prefixes` across shards and pipeline
-stages. Group IDs can have gaps. To check a chunk, append its hex hash directly
-to each prefix, which already includes the separator. Every resulting key must
-be present. A local cache block can span multiple Store chunks.
+Each entry in `layout.groups` gives the original engine `group_idx`, the chunk
+size used by the lookup worker (`chunk_tokens`) and all `object_prefixes` across
+shards and pipeline stages. Engine group IDs can have gaps where the Store
+skips a group. Match events by the supplied prefixes because Store keys use
+compact group numbers. Append the hex hash directly to each prefix, which
+already includes the separator. Every resulting key must be present.
 
-The snapshot also reports the configured `master_server_address`, `tenant_id`,
-`hash_block_size`, whether lookups accept partial hashes (`partial_hash_hits`),
-and whether objects can be read across RAM and disk (`allow_mixed_media`).
+A local cache block can span several Store chunks. When `partial_hash_hits`
+is true, lookup probes every `hash_block_size` tokens, even within a chunk.
+The snapshot describes the keys to check. Estimating reusable tokens also
+requires the engine's cache policy and evidence of object residency.
+
+`master_server_address` and `tenant_id` are the values configured at startup.
+Check how the event publisher identifies this Store before matching events.
+`allow_mixed_media` indicates that the client provides the batch read API
+that resolves each key independently. It does not guarantee that disk
+offloading is enabled or that an object is readable.
 
 ### Disk Offloading
 

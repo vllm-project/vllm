@@ -41,7 +41,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
     gdn_spec,
 )
-from vllm.config import KVTransferConfig, set_current_vllm_config
+from vllm.config import CacheConfig, KVTransferConfig, set_current_vllm_config
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -3066,32 +3066,41 @@ def _p2p_store_config(**overrides: object) -> dict[str, object]:
     return config
 
 
-@pytest.mark.parametrize("enable_lookup", [True, False])
+@pytest.mark.parametrize(
+    ("enable_lookup", "selective_lease"), [(True, False), (True, True), (False, False)]
+)
 def test_store_lookup_layout_matches_probed_keys(
-    tmp_path, monkeypatch, dist_init, enable_lookup
+    tmp_path, monkeypatch, dist_init, enable_lookup, selective_lease
 ):
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", str(selective_lease))
     store = MagicMock()
     store.setup.return_value = 0
-    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    probe = store.batch_probe_key if selective_lease else store.batch_is_exist
+    probe.side_effect = lambda keys: [0] * len(keys)
     _install_fake_mooncake(monkeypatch, store)
     config = _p2p_store_config(protocol="tcp", tenant_id="tenant-a")
     monkeypatch.setenv("MOONCAKE_CONFIG_PATH", _write_mooncake_config(tmp_path, config))
     monkeypatch.delenv("MOONCAKE_MASTER", raising=False)
     vllm_config = create_test_vllm_config(
+        cache_config=CacheConfig(prefix_match_unit=400),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MooncakeStoreConnector",
             kv_role="kv_both",
             kv_connector_extra_config={"enable_lookup": enable_lookup},
         ),
     )
+    kv_config = replace(
+        _make_qsa_hybrid_kv_cache_config(), cache_hit_alignment_tokens=400
+    )
     with set_current_vllm_config(vllm_config), patch.object(worker, "LookupKeyServer"):
         connector = store_connector.MooncakeStoreConnector(
-            vllm_config, KVConnectorRole.WORKER, _make_qsa_hybrid_kv_cache_config()
+            vllm_config, KVConnectorRole.WORKER, kv_config
         )
 
     monkeypatch.delenv("MOONCAKE_CONFIG_PATH")
     layout = connector.get_store_lookup_layout()
     store.batch_is_exist.assert_not_called()
+    store.batch_probe_key.assert_not_called()
     if not enable_lookup:
         assert layout is None
         return
@@ -3104,15 +3113,18 @@ def test_store_lookup_layout_matches_probed_keys(
         (0, 800),
         (2, 800),
     ]
-    assert layout.hash_block_size == 800
-    assert not layout.partial_hash_hits
+    assert layout.hash_block_size == 400
+    assert layout.partial_hash_hits
     assert layout.allow_mixed_media
-    digest = b"x" * 32
+    hashes = _hashes(b"x" * 32, b"y" * 32)
     assert connector.connector_worker is not None
-    connector.connector_worker.lookup(800, _hashes(digest))
-    keys = store.batch_is_exist.call_args.args[0]
-    assert keys == [
-        prefix + digest.hex() for g in layout.groups for prefix in g.object_prefixes
+    connector.connector_worker.lookup(800, hashes)
+    probe.assert_called_once()
+    assert probe.call_args.args[0] == [
+        prefix + digest.hex()
+        for group in layout.groups
+        for digest in hashes
+        for prefix in group.object_prefixes
     ]
 
 
@@ -3362,6 +3374,11 @@ def test_hybrid_gdn_workers_share_group_aware_store_tp_namespace(
         assert store_worker.token_dbs[0].chunk_size == 16
         assert len(store_worker._lookup_key_prefixes[0]) == 2
         assert len(store_worker._lookup_key_prefixes[1]) == 4
+        layout = store_worker.get_store_lookup_layout()
+        assert layout is not None
+        assert not layout.partial_hash_hits
+        assert layout.groups[0].chunk_tokens == 16
+        assert len(layout.groups[0].object_prefixes) == 2
         workers.append(store_worker)
 
     full_key_tp2 = workers[0].token_dbs[0].store_layout.key_for(0, BlockHash(b"h"))
@@ -3920,6 +3937,10 @@ def test_every_pp_stage_looks_up_the_last_stage_with_its_draft_layers(
     exchange_pp_prefixes(stages)
     for stage in stages:
         assert stage._lookup_key_prefixes == pp1._lookup_key_prefixes
+    layout = stages[0].get_store_lookup_layout()
+    assert layout is not None
+    assert layout == pp1.get_store_lookup_layout()
+    assert stages[1].get_store_lookup_layout() is None
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
