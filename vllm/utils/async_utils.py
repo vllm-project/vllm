@@ -11,7 +11,7 @@ from asyncio import FIRST_COMPLETED, AbstractEventLoop, Future, Task
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
 from functools import partial
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from typing_extensions import ParamSpec
 
@@ -130,6 +130,70 @@ async def merge_async_iterators(
         for f, (_, it) in awaits.items():
             with contextlib.suppress(BaseException):
                 f.cancel()
+                await it.aclose()
+
+
+async def ordered_merge_async_iterators(
+    *iterators: AsyncGenerator[T, None],
+) -> AsyncGenerator[tuple[int, T], None]:
+    """Run multiple async iterators concurrently while yielding in iterator order.
+
+    All iterators are started upfront so their underlying work (e.g., engine
+    requests for multi-clip audio) is submitted and batched concurrently, while
+    items are yielded for iterator 0 first, then iterator 1, and so on.
+    """
+    if not iterators:
+        return
+    if len(iterators) == 1:
+        iterator: AsyncGenerator[T, None] | None = iterators[0]
+        try:
+            async for item in iterator:
+                yield 0, item
+            iterator = None
+        finally:
+            if iterator is not None:
+                with contextlib.suppress(BaseException):
+                    await iterator.aclose()
+        return
+
+    sentinel = object()
+    queues: list[asyncio.Queue[tuple[bool, object]]] = [
+        asyncio.Queue() for _ in iterators
+    ]
+
+    async def _drain(
+        it: AsyncGenerator[T, None],
+        queue: asyncio.Queue[tuple[bool, object]],
+    ) -> None:
+        try:
+            async for item in it:
+                queue.put_nowait((True, item))
+        except BaseException as exc:
+            queue.put_nowait((False, exc))
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+        finally:
+            queue.put_nowait((True, sentinel))
+
+    tasks = [asyncio.create_task(_drain(it, q)) for it, q in zip(iterators, queues)]
+    try:
+        for idx, queue in enumerate(queues):
+            while True:
+                ok, payload = await queue.get()
+                if not ok:
+                    assert isinstance(payload, BaseException)
+                    raise payload
+                if payload is sentinel:
+                    break
+                yield idx, cast(T, payload)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for it in iterators:
+            with contextlib.suppress(BaseException):
                 await it.aclose()
 
 

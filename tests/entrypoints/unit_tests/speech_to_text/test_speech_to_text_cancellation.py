@@ -7,8 +7,15 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.speech_to_text.base.serving import SpeechToTextBaseServing
-from vllm.entrypoints.speech_to_text.transcription.protocol import TranscriptionResponse
+from vllm.entrypoints.speech_to_text.transcription.protocol import (
+    TranscriptionResponse,
+    TranscriptionResponseStreamChoice,
+    TranscriptionStreamResponse,
+)
+from vllm.model_executor.models.interfaces import StreamingTranscriptionPostProcessor
+from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
 
 
@@ -304,3 +311,76 @@ async def test_temperature_fallback_preserves_data_parallel_rank(monkeypatch):
     engine_client.generate.assert_called_once()
     assert engine_client.generate.call_args.args[2] == "transcribe-outer-request"
     assert engine_client.generate.call_args.kwargs["data_parallel_rank"] == 2
+
+
+@pytest.mark.asyncio
+async def test_streaming_starts_all_chunks_concurrently_and_closes_on_disconnect():
+    chunk1_started = asyncio.Event()
+    closed_chunks: list[int] = []
+
+    def _make_output(text: str, finish_reason: str | None = None) -> RequestOutput:
+        return RequestOutput(
+            request_id="req",
+            prompt=None,
+            prompt_token_ids=[1],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text=text,
+                    token_ids=[1],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                    finish_reason=finish_reason,
+                )
+            ],
+            finished=finish_reason is not None,
+        )
+
+    async def chunk0():
+        try:
+            # Fails if chunks are iterated sequentially instead of concurrently.
+            await asyncio.wait_for(chunk1_started.wait(), timeout=0.5)
+            yield _make_output("first")
+            await asyncio.Event().wait()
+        finally:
+            closed_chunks.append(0)
+
+    async def chunk1():
+        chunk1_started.set()
+        try:
+            yield _make_output("second", finish_reason="stop")
+            await asyncio.Event().wait()
+        finally:
+            closed_chunks.append(1)
+
+    server = SpeechToTextBaseServing.__new__(SpeechToTextBaseServing)
+    server.task_type = "transcribe"  # type: ignore[misc]
+    server.enable_force_include_usage = False
+    server.streaming_post_processor_cls = StreamingTranscriptionPostProcessor
+    server.asr_config = SimpleNamespace()
+    server.model_config = SimpleNamespace()
+    server.model_cls = SimpleNamespace(get_num_audio_tokens=lambda *_args: 0)
+
+    request = SimpleNamespace(
+        model="audio",
+        stream_include_usage=False,
+        stream_continuous_usage_stats=False,
+    )
+    stream = server._speech_to_text_stream_generator(
+        request=request,
+        list_result_generator=[chunk0(), chunk1()],
+        request_id="transcribe-req",
+        request_metadata=RequestResponseMetadata(request_id="transcribe-req"),
+        audio_duration_s=60.0,
+        chunk_object_type="transcription.chunk",
+        response_stream_choice_class=TranscriptionResponseStreamChoice,
+        stream_response_class=TranscriptionStreamResponse,
+        separator=" ",
+    )
+
+    first_sse = await anext(stream)
+    assert '"content":"first"' in first_sse
+    # Simulate client disconnect while suspended at `yield`.
+    await stream.aclose()
+    assert set(closed_chunks) == {0, 1}

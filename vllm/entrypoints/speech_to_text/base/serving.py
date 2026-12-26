@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import contextlib
 import io
 import math
 import time
@@ -38,7 +39,11 @@ from vllm.renderers.inputs import DictPrompt, EncoderDecoderDictPrompt
 from vllm.renderers.inputs.preprocess import parse_enc_dec_prompt, parse_model_prompt
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import get_tokenizer
-from vllm.utils.async_utils import make_async_with_semaphore, merge_async_iterators
+from vllm.utils.async_utils import (
+    make_async_with_semaphore,
+    merge_async_iterators,
+    ordered_merge_async_iterators,
+)
 
 from ..transcription.protocol import (
     TranscriptionRequest,
@@ -787,10 +792,18 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         )
 
         try:
-            for result_generator in list_result_generator:
-                beginning_of_chunk = True
-                post_processor = self.streaming_post_processor_cls()
-                async for res in result_generator:
+            current_chunk_idx = -1
+            beginning_of_chunk = True
+            post_processor = self.streaming_post_processor_cls()
+            async with contextlib.aclosing(
+                ordered_merge_async_iterators(*list_result_generator)
+            ) as result_generator:
+                async for chunk_idx, res in result_generator:
+                    if chunk_idx != current_chunk_idx:
+                        current_chunk_idx = chunk_idx
+                        beginning_of_chunk = True
+                        post_processor = self.streaming_post_processor_cls()
+
                     # On first result.
                     if res.prompt_token_ids is not None:
                         num_prompt_tokens = len(res.prompt_token_ids)
@@ -812,11 +825,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     )
 
                     # dont add separator to the first chunk
-                    if (
-                        result_generator is not list_result_generator[0]
-                        and beginning_of_chunk
-                        and output_text
-                    ):
+                    if chunk_idx > 0 and beginning_of_chunk and output_text:
                         output_text = separator + output_text
                         beginning_of_chunk = False
 
