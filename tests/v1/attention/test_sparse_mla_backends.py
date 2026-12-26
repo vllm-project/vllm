@@ -6049,16 +6049,20 @@ def test_fp8_flash_mla_kernel_takes_padded_sinks(monkeypatch, arch, kernel_heads
     impl = object.__new__(FlashMLASparseImpl)
     impl.sinks = torch.arange(16.0)
     impl.softmax_scale = 0.1
-    kernel = MagicMock(return_value=(torch.zeros(1, 2, 64, 512), torch.zeros(1, 64, 2)))
+    sinks = []
+
+    def kernel(q, attn_sink, **kwargs):
+        sinks.extend(attn_sink.tolist())
+        return q[..., :512], torch.zeros(1, q.shape[2], 2)
+
     monkeypatch.setattr(
         "vllm.v1.attention.backends.mla.flashmla_sparse.flash_mla_with_kvcache", kernel
     )
+    q, kv, topk = torch.zeros(1, 2, 16, 576), torch.zeros(4, 576), torch.zeros(1, 2, 4)
+    metadata = FlashMLASparseMetadata.FP8KernelMetadata(None, kv, kv)  # type: ignore[arg-type]
+    impl._fp8_flash_mla_kernel(q, kv, topk, metadata)
 
-    q, kv = torch.zeros(1, 2, 16, 576), torch.zeros(4, 576)
-    impl._fp8_flash_mla_kernel(q, kv, torch.zeros(1, 2, 4), MagicMock())
-
-    sinks = kernel.call_args.kwargs["attn_sink"]
-    assert sinks.tolist() == [*range(16)] + [-float("inf")] * (kernel_heads - 16)
+    assert sinks == [*range(16)] + [-float("inf")] * (kernel_heads - 16)
 
 
 def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_init):

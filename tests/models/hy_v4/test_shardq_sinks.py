@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -261,20 +260,20 @@ def test_local_and_shardq_sinks_follow_checkpoint_reload(
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA backend selection")
-def test_sinks_need_a_backend_that_applies_them():
+def test_sinks_need_a_backend_that_applies_them(monkeypatch):
     backend = AttentionBackendEnum.FLASHINFER_MLA_SPARSE
     config = VllmConfig(attention_config=AttentionConfig(backend=backend))
     layer = SimpleNamespace(
         kv_lora_rank=512, qk_rope_head_dim=64, is_sparse=True, num_local_heads=64
     )
+    monkeypatch.setattr(
+        type(current_platform),
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(10, 0)),
+    )
     with (
         set_current_vllm_config(config),
         set_default_torch_dtype(torch.float16),
-        patch.object(
-            type(current_platform),
-            "get_device_capability",
-            return_value=DeviceCapability(10, 0),
-        ),
         pytest.raises(ValueError, match="attention sinks not supported"),
     ):
         HYV4MLAAttention._resolve_sink_backend(layer, "auto")
