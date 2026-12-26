@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from vllm import envs
 from vllm.config import SpeculativeConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.triton_utils import tl, triton
@@ -22,6 +23,11 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
+)
+from vllm.v1.worker.gpu.spec_decode.topk_rejection_sampler import (
+    get_topk_first_n_keep,
+    topk_rejection_sample,
+    topk_workspace_bytes,
 )
 
 # Cap on the FP32 target-logits buffer materialized by apply_sampling_params.
@@ -290,6 +296,30 @@ class RejectionSampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        n_keep = get_topk_first_n_keep(self, logits, draft_logits, idx_mapping_np)
+        if n_keep > 0:
+            states = self.sampler.sampling_states
+            sampled, num_sampled = topk_rejection_sample(
+                logits,
+                draft_sampled,
+                cu_num_logits,
+                pos,
+                idx_mapping,
+                expanded_idx_mapping,
+                states.temperature.gpu,
+                states.top_k.gpu,
+                states.top_p.gpu,
+                states.seeds.gpu,
+                self.num_speculative_steps,
+                n_keep,
+                use_fp64=self.sampler.use_fp64_gumbel,
+            )
+            if self.sampler.trace_replay_state is not None:
+                self.sampler.trace_replay_state.apply_trace_to_verified(
+                    sampled, num_sampled, draft_sampled, cu_num_logits, idx_mapping
+                )
+            return logits, sampled, num_sampled
+
         processed_logits = self.sampler.apply_sampling_params(
             logits,
             expanded_idx_mapping,
@@ -370,7 +400,21 @@ class RejectionSampler:
         use_processed_logits = self.sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES
         num_reqs = input_batch.num_reqs
 
-        if logits.shape[0] <= max_chunk_logits:
+        skip_chunking = False
+        if (
+            logits.shape[0] > max_chunk_logits
+            and not self.enable_adaptive_verification
+            and not (logprobs_dims is not None and envs.VLLM_BATCH_INVARIANT)
+        ):
+            topk_n_keep = get_topk_first_n_keep(
+                self, logits, draft_logits, input_batch.idx_mapping_np
+            )
+            skip_chunking = (
+                topk_n_keep > 0
+                and topk_workspace_bytes(logits.shape[0], logits.shape[1], topk_n_keep)
+                <= max_chunk_logits * logits.shape[1] * _FP32_BYTES
+            )
+        if logits.shape[0] <= max_chunk_logits or skip_chunking:
             # One chunk covers the batch. Adaptive verification compacts the logits
             # without updating cu_num_logits_np (it keeps the pre-compacted layout),
             # so the stale sums must not pick chunk boundaries; its budget cap
