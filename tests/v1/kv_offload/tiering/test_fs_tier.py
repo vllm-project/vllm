@@ -530,6 +530,9 @@ def test_read_access_mode_writes_nothing_and_serves_a_shared_cache(tmp_path):
     try:
         assert not os.path.exists(reader.file_mapper.get_config_file_path())
         assert os.listdir(read_root) == []
+        # Probing root_dir must match the filesystem's O_DIRECT support even
+        # before a writer creates the run subdirectory (no false ENOENT fallback).
+        assert reader._use_o_direct == writer._use_o_direct
     finally:
         reader.shutdown()
 

@@ -149,9 +149,8 @@ class FileSystemTierManager(SecondaryTierManager):
 
         config_path = self.file_mapper.get_config_file_path()
 
-        # Write config file. A read-only tier must not write anything, and may
-        # be backed by a read-only mount (where even mkdir fails), so only a
-        # writable tier touches the directory or creates the file.
+        # Only a writable tier creates the run subdirectory and config file;
+        # `access_mode="read"` configures the tier to not store KV cache blocks.
         if self.access_mode.can_write:
             os.makedirs(os.path.dirname(config_path), exist_ok=True)
             if not os.path.exists(config_path):
@@ -163,9 +162,10 @@ class FileSystemTierManager(SecondaryTierManager):
         # Prefer O_DIRECT to bypass the page cache, but fall back to buffered
         # I/O on filesystems that reject it (e.g. overlayfs, some NFS mounts)
         # rather than failing every block.
-        # This can result in a write as part of the probe even if we are in
-        # read only mode.
-        self._use_o_direct = probe_o_direct(os.path.dirname(config_path))
+        # Probe root_dir (validated to exist) rather than dirname(config_path),
+        # because a read-only tier skips creating the run subdirectory and would
+        # otherwise hit ENOENT and silently disable O_DIRECT before a writer runs.
+        self._use_o_direct = probe_o_direct(root_dir)
         if not self._use_o_direct:
             logger.warning(
                 "O_DIRECT is not supported at '%s'; falling back to buffered "
