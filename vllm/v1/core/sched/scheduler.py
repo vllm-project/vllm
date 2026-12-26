@@ -790,6 +790,15 @@ class Scheduler(SchedulerInterface):
                 allow_drain_recovery=all(
                     request.num_prompt_tokens > 512 for request in self.requests.values()
                 ),
+                # A waiting request can be given escape priority over a
+                # running one only if the waiting-admission loop could
+                # actually reach it this step; with no running slot free it
+                # stops before trying, and the running candidates it bumped
+                # from the escape get nothing in return.
+                has_free_running_slot=(
+                    len(self.running) + self.num_waiting_for_streaming_input
+                    < self.max_num_active_reqs
+                ),
             )
             # Keep decode first; rotate partial prompts by last progress.
             running_for_admission = sorted(

@@ -152,6 +152,7 @@ class AdaptivePrefillController:
         *,
         running_prefill_ids: set[str] | None = None,
         allow_drain_recovery: bool = False,
+        has_free_running_slot: bool = True,
     ) -> PrefillBudget:
         self.last_progress = {
             rid: self.last_progress.get(rid, now) for rid in prefill_ids
@@ -250,7 +251,9 @@ class AdaptivePrefillController:
             allowance / max(1, len(prefill_ids)),
             aged_prefill_ids=aged if len(self.pending) < 2 else frozenset(),
             escape_priority_ids=(
-                aged_waiting if len(self.pending) < 2 else frozenset()
+                aged_waiting
+                if len(self.pending) < 2 and has_free_running_slot
+                else frozenset()
             ),
             drain_only=drain_only,
             drain_grant_tokens=drain_grant_tokens,
@@ -319,6 +322,21 @@ class AdaptivePrefillController:
                             self.step_ms = overhead
                             self._has_step_baseline = True
                 self._prefill_sample = (step.units, device_ms)
+            elif not self._has_step_baseline:
+                # No isolated prefill-only or decode-only step has set a
+                # baseline yet (e.g. every step since startup has mixed
+                # both). Without one, _prefill_costs never accumulates and
+                # calibration_cap never lifts. Bootstrap step_ms from this
+                # mixed sample using the current decode_ms/token_ms
+                # estimates; it's approximate, but later isolated or
+                # varying samples refine it the same way they always did.
+                self.step_ms = max(
+                    0.0,
+                    device_ms
+                    - self.decode_ms * step.decode_reqs
+                    - self.token_ms * step.units,
+                )
+                self._has_step_baseline = True
             # One timing cannot distinguish fixed overhead from per-token cost.
             # Keep the bootstrap until a decode baseline or varying prefill sizes
             # identify overhead, and use a short median to reject isolated spikes.

@@ -257,6 +257,55 @@ class TestAdaptivePrefill(unittest.TestCase):
         )
         self.assertEqual(budget.limit("running", 100, 0), 1)
 
+    def test_escape_priority_does_not_apply_with_no_free_running_slot(self):
+        # A waiting request can only reach adaptive_budget.limit() if the
+        # scheduler's waiting-admission loop gets to it, which it never
+        # does with no running slot free. Giving it escape priority in
+        # that case only costs the running candidates their one-per-step
+        # escape for nothing, since the waiting request never claims it.
+        c = AdaptivePrefillController(max_wait_ms=1)
+        c.begin(0, 1, 1000, {"running"}, running_prefill_ids={"running"})
+        c.record_waiting_grant("waiting", 0, 0)
+        b = c.begin(
+            1,
+            1,
+            1000,
+            {"running", "waiting"},
+            running_prefill_ids={"running"},
+            has_free_running_slot=False,
+        )
+        self.assertEqual(b.escape_priority_ids, frozenset())
+
+    def test_escape_priority_applies_with_a_free_running_slot(self):
+        # Same aging as above, but a running slot is free this step, so the
+        # waiting-admission loop can actually reach the waiter and the
+        # existing priority-over-running-candidates behavior still applies.
+        c = AdaptivePrefillController(max_wait_ms=1)
+        c.begin(0, 1, 1000, {"running"}, running_prefill_ids={"running"})
+        c.record_waiting_grant("waiting", 0, 0)
+        b = c.begin(
+            1,
+            1,
+            1000,
+            {"running", "waiting"},
+            running_prefill_ids={"running"},
+            has_free_running_slot=True,
+        )
+        self.assertEqual(b.escape_priority_ids, frozenset({"waiting"}))
+
+    def test_mixed_steps_still_bootstrap_a_step_baseline(self):
+        # If every step since startup mixes prefill and decode, no isolated
+        # prefill-only or decode-only sample ever arrives to set
+        # _has_step_baseline, so _prefill_costs never accumulates and
+        # calibration_cap never lifts. A mixed sample must be able to
+        # bootstrap the baseline too, using the current estimates.
+        c = AdaptivePrefillController()
+        self.assertFalse(c._has_step_baseline)
+        b = c.begin(0, 1, 1000, {"a"})
+        c.commit(0, b, {"a": 100}, {"a": 0}, 1, 0)
+        c.complete(0, 25.0)
+        self.assertTrue(c._has_step_baseline)
+
     def test_decode_batch_overhead_is_not_multiplied_by_population(self):
         c = AdaptivePrefillController()
         for step, count in enumerate((1, 8, 4)):
