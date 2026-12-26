@@ -255,8 +255,46 @@ def rounded(
     x: Bounded, *, relative: float = F32_ROUNDOFF, absolute: float = 0.0
 ) -> Bounded:
     """One more rounding of a value already computed, such as a float32
-    result being stored to bf16 (`relative=2**-8`)."""
+    result being stored to bf16 (`relative=2**-8`). The rounding is *charged*:
+    see `emulated_rounding` for the same step reproduced instead."""
     return Bounded(x.value, x.error + relative * x.value.abs() + absolute)
+
+
+def nearer(x: Bounded, value: torch.Tensor, quantum: torch.Tensor) -> Bounded:
+    """`x` put through a rounding onto the grid `quantum`, *emulated* into the
+    reference: `value` is this reference's own value rounded, and what is left
+    of the error is only the chance that the kernel's value rounded the other
+    way.
+
+    A rounding is a step function, so it returns the same grid point for the
+    kernel's value as for this one unless the two straddle a tie. The distance
+    from `x.value` to the nearest tie is what is left of the half-step once the
+    rounding has moved it, so where the declared error cannot reach that, the
+    rounding contributes nothing. Where it can, the two grid points are at most
+    `|x_hat - x|` plus a step and a half apart (a half from each rounding, and
+    the step may double across a binade boundary); two steps is that with room.
+
+    An input carrying *no* error is settled whatever the gap, including the gap
+    of zero an exact tie gives: the kernel's value is then this value, and a
+    rounding is a function. Not a corner case. A bf16 operand summed in fp32
+    lands on a bf16 tie about one time in seven, so without this a seam would
+    hand a sixth of its elements a whole step of error, and nothing below an
+    RMSNorm, whose denominator every element shares, could be emulated.
+
+    This is `Bounded.stored` generalized to a value that already carries error.
+    It degrades gracefully: an error already far wider than a step comes out at
+    `error + 2 quantum`, about what bounding the rounding would give."""
+    gap = (quantum / 2 - (x.value - value).abs()).clamp(min=0.0)
+    settled = (x.error < gap) | (x.error == 0)
+    error = torch.where(settled, torch.zeros_like(gap), x.error + 2 * quantum)
+    return Bounded(value, error)
+
+
+def emulated_rounding(x: Bounded, dtype: torch.dtype = torch.bfloat16) -> Bounded:
+    """`x` rounded to `dtype`, emulated. The counterpart of `rounded`, which
+    charges the same step; prefer this wherever the reference can follow the
+    kernel onto the grid, and `rounded` only where it cannot."""
+    return nearer(x, R.round_to(x.value, dtype), R.ulp(x.value, dtype))
 
 
 def exp2(x: Bounded) -> Bounded:

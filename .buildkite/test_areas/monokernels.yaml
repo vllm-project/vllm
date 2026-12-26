@@ -25,7 +25,9 @@ steps:
   dind: false
   device: mi355_4
   num_devices: 4
-  timeout_in_minutes: 40
+  # 60 rather than 40: the DecodeNumerics sweep below adds a measured 14m48s
+  # (29 widths, TP4, MI355X). A timeout is a cap, not a reservation.
+  timeout_in_minutes: 60
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
@@ -45,7 +47,9 @@ steps:
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py
   - tests/models/common/specialized_decode/bounds.py
+  - tests/models/common/specialized_decode/numerics.py
   - tests/models/deepseek_v41/amd/mono/test_primitives.py
+  - tests/models/deepseek_v41/amd/mono/test_decode_numerics.py
   commands:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
@@ -63,6 +67,9 @@ steps:
     "tests/models/test_dsv41_mono_k1_extras.py::test_each_runner_asserts_its_sticky_word[4]"
   # The gfx950 arm of the device helpers. The gfx942 arm is on the MI300 step.
   - pytest -v -s tests/models/deepseek_v41/amd/mono/test_primitives.py
+  # The `DecodeNumerics` adapter: the FFN launch against its declared bounds,
+  # one case a merge width. TP4 is this package's narrowest topology.
+  - pytest -v -s tests/models/deepseek_v41/amd/mono/test_decode_numerics.py
 
 - label: ':amd: (MI355) DeepSeek-V4.1 Mono Decode Numerics TP8'
   key: dsv41-mono-decode-numerics-tp8-amd
@@ -127,7 +134,10 @@ steps:
   dind: false
   device: mi300_4
   num_devices: 4
-  timeout_in_minutes: 40
+  # 60 rather than 40: the DecodeNumerics sweep below adds about a quarter of
+  # an hour (26 widths here, against a measured 14m48s for 29 on an MI355X).
+  # A timeout is a cap, not a reservation.
+  timeout_in_minutes: 60
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
@@ -139,9 +149,17 @@ steps:
   - tests/models/test_dsv41_mono_layers.py
   - tests/kernels/models/amd/dsv41_largestep_reference.py
   - tests/models/common/specialized_decode/reference.py
+  - tests/models/common/specialized_decode/bounds.py
+  - tests/models/common/specialized_decode/numerics.py
+  - tests/models/deepseek_v41/amd/mono/test_decode_numerics.py
   commands:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
+  # The same adapter on gfx942, where the seam is not tuned and so the route
+  # region keeps the plain layout, and the weights are the gfx942 copies.
+  # 26 widths rather than 29: a token tile is 6 rows here, so the shared stage
+  # stops at 42 (`moe_shape.max_shared_rows`).
+  - pytest -v -s tests/models/deepseek_v41/amd/mono/test_decode_numerics.py
 
 - label: ":amd: (MI300) DeepSeek-V4.1 gfx942 Mono Decode Kernels"
   key: dsv41-mono-decode-gfx942-amd
@@ -245,7 +263,15 @@ steps:
   dind: false
   device: mi355_8
   num_devices: 8
-  timeout_in_minutes: 60
+  # 90 rather than 60: the DecodeNumerics sweep below adds 20 widths to a step
+  # that was already sized for what it had, and each width is a Ray cluster,
+  # eight runner builds and a FlyDSL compile of both kernels at that width.
+  # Not measured yet: this is an extrapolation from the DeepSeek-V4.1 step
+  # above, where the same sweep measured 14m48s over 29 widths at TP4, scaled
+  # for 20 widths and twice the ranks a width. A timeout is a cap and not a
+  # reservation, so sizing it high costs nothing until the real number is in;
+  # re-measure and trim once the step has run green.
+  timeout_in_minutes: 90
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
@@ -256,6 +282,10 @@ steps:
   - vllm/models/deepseek_v4/amd/
   - tests/models/test_dsv4_mono_numerics.py
   - tests/models/test_dsv4_mono_layers.py
+  - tests/models/common/specialized_decode/reference.py
+  - tests/models/common/specialized_decode/bounds.py
+  - tests/models/common/specialized_decode/numerics.py
+  - tests/models/deepseek_v4/amd/mono/test_decode_numerics.py
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
   - csrc/attention/dsa/topk/top_k_per_row.cu
   - csrc/layernorm_kernels.cu
@@ -279,6 +309,10 @@ steps:
   commands:
   - pytest -v -s tests/models/test_dsv4_mono_numerics.py
   - pytest -v -s tests/models/test_dsv4_mono_layers.py
+  # The `DecodeNumerics` adapter: the whole layer launched, its FFN seam and
+  # its routing against what they declare, one case a step width. TP8 is the
+  # only topology this package is deployed at, so there is no narrower arm.
+  - pytest -v -s tests/models/deepseek_v4/amd/mono/test_decode_numerics.py
 
 - label: ':amd: (MI355) Ergo MonoKernel'
   key: ergo-monokernel-amd
