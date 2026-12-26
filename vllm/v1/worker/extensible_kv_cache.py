@@ -14,14 +14,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config.kv_transfer import KVCacheAccess
-from vllm.device_allocator.alloc_conf import (
-    EXPANDABLE_SEGMENTS,
-    alloc_conf_from_env,
-    current_alloc_conf,
-    expandable_segments_enabled,
-    set_alloc_conf,
-    with_conf_flag,
-)
+from vllm.device_allocator.alloc_conf import set_rocm_memory_fraction
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
     get_kv_transfer_group,
@@ -97,6 +90,8 @@ class ExtensibleKVCache:
     block stride, possibly padded apart by `pad_kv_cache_segments`), one
     overall for block-outermost. Host-resident tensors live outside it.
     """
+
+    _owned_segment_size_mb: int | None = None
 
     def __init__(
         self,
@@ -378,8 +373,8 @@ class ExtensibleKVCache:
         self.num_committed_blocks = 0
         self.commit(num_blocks)
         if (limit := self._released_torch_memory_limit) is not None:
-            self._released_torch_memory_limit = None
             self.set_torch_memory_limit(limit)
+            self._released_torch_memory_limit = None
 
     def set_torch_memory_limit(self, num_bytes: int | None) -> None:
         """Cap what torch's caching allocator reserves on this device, or lift
@@ -387,39 +382,32 @@ class ExtensibleKVCache:
         rather than taking memory other allocations need.
 
         On ROCm, torch allocates from expandable segments while capped, whose
-        free memory it can release in 20 MiB chunks. Otherwise a small tensor
-        placed in a cached block keeps the rest of the block reserved, and a
+        free memory it can release in chunks (20 MiB by default). Otherwise a
+        small tensor in a cached block keeps the rest of the block reserved, and a
         larger request fails at the cap with that memory free. An
         `expandable_segments` setting in the environment is left alone.
         """
-        self.torch_memory_limit = num_bytes
         total = torch.accelerator.get_memory_info(self.buffer.device)[1]
         fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
         # torch.accelerator has no per-process memory fraction.
         if current_platform.is_xpu():
             torch.xpu.set_per_process_memory_fraction(fraction, self.buffer.device)
+        elif current_platform.is_rocm():
+            self._owned_segment_size_mb = set_rocm_memory_fraction(
+                self.buffer.device,
+                fraction,
+                capped=num_bytes is not None,
+                owned_size_mb=self._owned_segment_size_mb,
+            )
         else:
             torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
-        if current_platform.is_rocm():
-            self._set_expandable_segments(num_bytes is not None)
-
-    @staticmethod
-    def _set_expandable_segments(enabled: bool) -> None:
-        if EXPANDABLE_SEGMENTS in alloc_conf_from_env():
-            return
-        if expandable_segments_enabled() is (not enabled):
-            if not enabled:
-                # Torch does not reuse cached expandable blocks once it is off.
-                torch.accelerator.empty_cache()
-            set_alloc_conf(
-                with_conf_flag(current_alloc_conf(), EXPANDABLE_SEGMENTS, enabled)
-            )
+        self.torch_memory_limit = num_bytes
 
     def free(self) -> None:
         # The process may start another engine, which must not inherit the cap.
-        self._released_torch_memory_limit = None
         if self.torch_memory_limit is not None:
             self.set_torch_memory_limit(None)
+        self._released_torch_memory_limit = None
         self.buffer.free()
         self.num_committed_blocks = 0
 
