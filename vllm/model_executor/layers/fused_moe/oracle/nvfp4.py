@@ -9,6 +9,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.config.kernel import MoEBackend
+from vllm.config.quantization import QuantSpec
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -38,6 +39,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kNvfp4Dynamic,
     kNvfp4DynamicToken,
 )
 from vllm.model_executor.utils import move_parameter, refill_derived
@@ -197,6 +199,29 @@ def map_nvfp4_backend(runner_backend: MoEBackend) -> NvFp4MoeBackend:
         f"moe_backend='{runner_backend}' is not supported for NvFP4 MoE. "
         f"Expected one of {list(mapping.keys())}."
     )
+
+
+def resolve_nvfp4_moe_activation_key(
+    checkpoint_activation_key: QuantKey | None,
+    moe_spec: QuantSpec | None,
+) -> QuantKey | None:
+    """FC1 input scheme of an NVFP4 MoE layer: the checkpoint's, unless
+    quantization_config.moe.activation overrides it. None runs W4A16, which an
+    explicit `activation: null` requests."""
+    if moe_spec is None or "activation" not in moe_spec.fields_set:
+        return checkpoint_activation_key
+    override = moe_spec.activation
+    if override is None:
+        return None
+    if checkpoint_activation_key is None:
+        raise ValueError("NVFP4 activation overrides require a W4A4 checkpoint.")
+    if override not in (kNvfp4Dynamic, kNvfp4DynamicToken):
+        raise ValueError(
+            f"Unsupported NVFP4 MoE activation override: {override}. Use "
+            "quantization_config.moe.activation='nvfp4_per_token' or null, "
+            "or omit the override."
+        )
+    return override
 
 
 def _use_a16(backend: NvFp4MoeBackend, checkpoint_uses_a16: bool) -> bool:
@@ -361,13 +386,15 @@ def convert_to_nvfp4_moe_kernel_format(
     torch.Tensor,
 ]:
     use_a16 = _use_a16(nvfp4_backend, use_a16)
+    if use_a16:
+        # A16 kernels read no activation scales and A16 checkpoints carry none:
+        # give the backend preparation below neutral ones.
+        num_experts = w13.shape[0]
+        a13_scale = torch.ones(num_experts, dtype=torch.float32, device=w13.device)
+        a2_scale = torch.ones(num_experts, dtype=torch.float32, device=w2.device)
     if nvfp4_backend == NvFp4MoeBackend.B12X:
         if a13_scale is None or a2_scale is None:
-            if not use_a16:
-                raise ValueError("b12x NVFP4 MoE requires activation scales")
-            num_experts = w13.shape[0]
-            a13_scale = torch.ones(num_experts, dtype=torch.float32, device=w13.device)
-            a2_scale = torch.ones(num_experts, dtype=torch.float32, device=w2.device)
+            raise ValueError("b12x NVFP4 MoE requires activation scales")
         (
             w13,
             w13_scale,
