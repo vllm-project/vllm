@@ -989,7 +989,7 @@ def get_kv_cache_coordinator(
     prefix_caching_mode: PrefixCachingMode = "block",
 ) -> KVCacheCoordinator:
     coordinator_cls: type[HybridKVCacheCoordinator] = HybridKVCacheCoordinator
-    if enable_caching and prefix_caching_mode != "block":
+    if enable_caching and prefix_caching_mode == "snapshot":
         from vllm.v1.core.snapshot_kv_cache_coordinator import (
             SnapshotKVCacheCoordinator,
             snapshot_layout_error,

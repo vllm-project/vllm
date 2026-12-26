@@ -1372,7 +1372,8 @@ class Scheduler(SchedulerInterface):
                             self.aux_output_connector is not None
                             and ext_tokens > partial_tail
                         ):
-                            # Before the load replaces the local sub-block tail.
+                            # Ask before the load replaces the local sub-block tail:
+                            # without a load, the request still needs it.
                             ext_tokens = self.aux_output_connector.cap_external_hit(
                                 request, block_aligned_local, ext_tokens
                             )

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Publish recovery points as requests compute, load and release KV."""
+"""Commit snapshots as requests compute, load and release KV."""
 
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -132,7 +132,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         )
 
     def _commit_snapshots(self, request: Request, start: int | None = None) -> None:
-        """Commit complete recovery points from a load, prefill or decode after
+        """Commit complete snapshots from a load, prefill or decode after
         `start`, or what is left when the request ends."""
         cache = self.snapshot_cache
         rid = request.request_id
@@ -269,5 +269,4 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))
 
     def _end_request(self, request: Request) -> None:
-        completed = self._completed_turn(request)
-        self.snapshot_cache.finish_request(request, completed)
+        self.snapshot_cache.finish_request(request, self._completed_turn(request))

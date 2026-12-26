@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 class SnapshotLRU:
-    """Evict superseded checkpoints in FIFO order, then the rest by last use.
+    """Evict superseded snapshots in FIFO order, then the rest by last use.
     Only the cache edits the tree or releases blocks."""
 
     def __init__(self) -> None:

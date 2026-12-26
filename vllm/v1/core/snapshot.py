@@ -76,7 +76,7 @@ class Snapshot:
         # The last boundary inside the prompt of that turn.
         self.prompt_end = 0
         self.alive = True
-        # Clock value of the last unpin.
+        # Clock value of the last use.
         self.last_use = 0
         gc_untrack(self)
 

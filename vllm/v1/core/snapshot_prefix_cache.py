@@ -374,7 +374,7 @@ class SnapshotCache:
         ):
             self.remote_state.add(request)
             if num_local_tokens:
-                # A transfer can reuse more KV than the last local recovery point.
+                # A transfer can reuse more KV than the last local snapshot.
                 key = layout.key(request.block_hashes, num_local_tokens)
                 node = self.nodes.get(key, node)
         if sync_load:
@@ -478,7 +478,7 @@ class SnapshotCache:
         return load if load in self.pending_loads else None
 
     def committed_length(self, request: Request) -> int:
-        """A lost checkpoint still marks progress."""
+        """How far the request has committed. A lost snapshot still counts."""
         node = self.tips.get(request)
         return node.position if node is not None else 0
 
@@ -1258,8 +1258,7 @@ class SnapshotCache:
                     users += [c for c in children if c.need[gid] <= last]
                 broken.update(dict.fromkeys(users))
         for node in sorted(broken, key=lambda n: n.position, reverse=True):
-            if node.alive:
-                self._drop(node, keep_keys, dropped_next=broken)
+            self._drop(node, keep_keys, dropped_next=broken)
         # No snapshot held the drafter blocks among them.
         drafts = [pool.blocks[i] for i in lost if pool.blocks[i].cache_ref_cnt]
         self._release({gids[0]: drafts}, keep_keys)

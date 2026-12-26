@@ -1046,7 +1046,7 @@ class BlockPool:
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
 
-    def evict_blocks(self, block_ids: Iterable[int]) -> None:
+    def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
 
         only evicts blocks that are currently cached (have a hash). blocks
@@ -1065,8 +1065,7 @@ class BlockPool:
                 f"only report block IDs that were allocated by the scheduler."
             )
             block = self.blocks[block_id]
-            if self.evicted_keys:
-                self.evicted_keys.pop(block_id, None)
+            self.evicted_keys.pop(block_id, None)
             if self._maybe_evict_cached_block(block) and block.cache_ref_cnt:
                 lost.add(block_id)
         if lost:
@@ -1109,8 +1108,7 @@ class BlockPool:
         self.free_block_queue.reset_cached_head()
         if self.prefix_cache is not None:
             self.prefix_cache.clear()
-            if self.evicted_keys:
-                self.evicted_keys.clear()
+            self.evicted_keys.clear()
             self._deferred_removals.clear()
             idle = self.cached_idle_queue
             self.free_block_queue.prepend_n(idle.popleft_n(idle.num_free_blocks))

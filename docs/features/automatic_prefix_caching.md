@@ -126,7 +126,7 @@ With `--prefix-match-unit`, a request can resume inside a Mamba block, so Replay
 
 ## Snapshot mode
 
-With prefix caching enabled, the engine matches and evicts whole snapshots on supported layouts. A snapshot holds everything the target model needs to resume at one position: the attention KV plus any recurrent state or window. It is unrelated to [initialized snapshots](initialized_snapshots.md).
+With prefix caching enabled, the engine matches and evicts whole snapshots on supported layouts. A snapshot holds everything the target model needs to resume at one position: the attention KV plus any recurrent state or window. With full attention alone, every common block boundary of the cache groups is such a position, and eviction shortens the least recently used prefix from its end. Snapshots are unrelated to [initialized snapshots](initialized_snapshots.md).
 
 Choose the mode with `--prefix-caching-mode`:
 

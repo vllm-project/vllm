@@ -374,11 +374,7 @@ class KVCacheManager:
         that was not reused yet still reports its keys."""
         pool = self.block_pool
         block = pool.blocks[block_id]
-        if (
-            block.block_hash is None
-            and pool.evicted_keys
-            and (evicted := pool.evicted_keys.get(block_id))
-        ):
+        if block.block_hash is None and (evicted := pool.evicted_keys.get(block_id)):
             return BlockHashInfo(block_id, *evicted)
         aliases = pool.cached_block_hashes_by_block.get(block_id)
         return BlockHashInfo(
