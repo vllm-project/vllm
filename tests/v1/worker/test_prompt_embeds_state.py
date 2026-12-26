@@ -153,9 +153,15 @@ def test_overlay_with_prompt_embeds_offset(free_after_prefill: bool):
     """Rows and flags sent from `prompt_embeds_offset` on are read at their
     prompt positions, and dropped after the step computing the prompt's end."""
     state = _make_state(free_after_prefill)
-    embeds = torch.randn(7, HIDDEN, dtype=torch.float32)
+    embeds = torch.randn(7, HIDDEN, dtype=torch.float32, pin_memory=state.use_uva)
     is_token_ids = [False, False, False, False, True, False, False]
     state.add_request(0, _NewReqData("a", embeds[3:], is_token_ids[3:], 3))
+    if state.use_uva:
+        mapped = current_platform.get_accelerator_view_from_cpu_tensor(embeds)
+        assert state.embeds_ptrs.np[0] == mapped.data_ptr()
+        embeds_view, mask_view = state.tensors["a"]
+        assert embeds_view.device.type == DEVICE.type
+        assert mask_view is not None and mask_view.device.type == DEVICE.type
     # Fully computed before it was sent: no rows.
     state.add_request(1, _NewReqData("b", embeds[7:], None, 7))
     state.apply_staged_writes()
