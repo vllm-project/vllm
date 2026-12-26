@@ -649,6 +649,21 @@ def test_compressed_tensors_transforms_perplexity(
         assert perplexity <= exp_perplexity
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Humming and Marlin require CUDA."
+)
+@pytest.mark.parametrize("strategy", ["channel", "tensor"])
+def test_compressed_tensors_w8a16_fp8_with_fp16_activations(vllm_runner, strategy):
+    """Large activations must not overflow FP16 before weight scales are applied."""
+    model = f"nm-testing/TinyLlama-1.1B-Chat-v1.0-FP8A16_{strategy}-e2e"
+    with vllm_runner(model, dtype="float16", enforce_eager=True) as llm:
+        perplexity = llm.generate_prompt_perplexity(
+            ["The capital of France is Paris, and the capital of Italy is Rome."]
+        )[0]
+
+    assert perplexity < 20
+
+
 @pytest.mark.parametrize(
     "linear_backend", ["auto", "marlin"] if current_platform.is_cuda() else ["auto"]
 )

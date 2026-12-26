@@ -18,6 +18,7 @@ from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
     _POSSIBLE_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
+    _POSSIBLE_WFP8A16_KERNELS,
     AiterInt8LinearKernel,
     ChannelWiseTorchFp8LinearKernel,
     CPUInt8LinearKernel,
@@ -28,6 +29,7 @@ from vllm.model_executor.kernels.linear import (
     HummingFp8LinearKernel,
     Int8LinearKernel,
     Int8LinearLayerConfig,
+    MarlinFp8LinearKernel,
     PerTensorTorchFp8LinearKernel,
     RowWiseTorchFp8LinearKernel,
     TritonInt8LinearKernel,
@@ -37,6 +39,7 @@ from vllm.model_executor.kernels.linear import (
     XPUW8A16Fp8LinearKernel,
     _get_linear_backend,
     _resolve_backend_kernels,
+    choose_scaled_mm_linear_kernel,
     init_fp8_linear_kernel,
     init_int8_linear_kernel,
     register_linear_kernel,
@@ -50,6 +53,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
 )
 from vllm.platforms import PlatformEnum, current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.utils.deep_gemm import is_deep_gemm_fp8_linear_requested
 
 pytestmark = pytest.mark.cpu_test
@@ -124,6 +128,57 @@ def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
                 init_kernel()
         else:
             assert type(init_kernel()) is HummingFp8LinearKernel
+
+
+@pytest.mark.parametrize(
+    ("dtype", "weight_quant_key", "humming_version", "sm", "uses_humming"),
+    [
+        (torch.float16, kFp8StaticChannelSym, "0.1.21.post1", 90, False),
+        (torch.float16, kFp8StaticTensorSym, "0.1.21.post1", 90, False),
+        (torch.float16, kFp8Static128BlockSym, "0.1.21.post1", 90, True),
+        (torch.bfloat16, kFp8StaticChannelSym, "0.1.21.post1", 90, True),
+        (torch.bfloat16, kFp8StaticTensorSym, "0.1.21.post1", 90, True),
+        (torch.float16, kFp8StaticChannelSym, "0.1.22", 75, True),
+        (torch.float16, kFp8StaticTensorSym, "0.1.22", 120, True),
+        (torch.float16, kFp8StaticChannelSym, "0.1.22", 103, False),
+        (torch.float16, kFp8StaticTensorSym, "0.1.22", 110, False),
+        (torch.bfloat16, kFp8StaticChannelSym, "0.1.22", 103, True),
+    ],
+)
+@patch.object(MarlinFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch.object(HummingFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.fp8.humming.current_platform")
+@patch("vllm.model_executor.kernels.linear.fp8.humming.version")
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_w8a16_fp8_skips_humming_when_fp16_output_can_overflow(
+    platform_mock,
+    version_mock,
+    device_mock,
+    _humming,
+    _marlin,
+    dtype,
+    weight_quant_key,
+    humming_version,
+    sm,
+    uses_humming,
+):
+    """Skip Humming only where it narrows to FP16 before per-channel scales."""
+    platform_mock._enum = PlatformEnum.CUDA
+    version_mock.return_value = humming_version
+    device_mock.get_device_capability.return_value = DeviceCapability(*divmod(sm, 10))
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=weight_quant_key,
+        activation_quant_key=kFp8DynamicTokenSym,
+        weight_shape=(128, 128),
+        input_dtype=dtype,
+        out_dtype=dtype,
+    )
+
+    kernel = choose_scaled_mm_linear_kernel(
+        config, _POSSIBLE_WFP8A16_KERNELS, quantization="w8a16_fp8"
+    )
+
+    assert kernel is (HummingFp8LinearKernel if uses_humming else MarlinFp8LinearKernel)
 
 
 def test_is_supported_is_abstract():

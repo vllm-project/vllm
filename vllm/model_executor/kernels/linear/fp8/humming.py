@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from importlib.metadata import version
+
 import torch
+from packaging.version import Version
 
 from vllm.model_executor.layers.quantization.utils.humming import (
     convert_linear_layer_to_humming_standard,
@@ -15,6 +18,18 @@ from .base import (
     Fp8LinearKernel,
     Fp8LinearLayerConfig,
 )
+
+
+def _channel_scales_can_overflow_fp16() -> bool:
+    """Whether Humming narrows to FP16 before it applies channel weight scales.
+
+    vllm-project/humming#205 fixed the order after 0.1.21.post1, except in the
+    UMMA kernels that Humming uses on SM10x and SM11x.
+    """
+    if Version(version("humming-kernels")) <= Version("0.1.21.post1"):
+        return True
+    capability = current_platform.get_device_capability()
+    return capability is not None and capability.major in (10, 11)
 
 
 class HummingFp8LinearKernel(Fp8LinearKernel):
@@ -45,6 +60,16 @@ class HummingFp8LinearKernel(Fp8LinearKernel):
 
     @classmethod
     def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        # Layers may expand per-tensor scales to channels after this check.
+        scale_shape = config.weight_quant_key.scale.group_shape
+        has_channel_scale = scale_shape.is_per_channel() or scale_shape.is_per_tensor()
+        if (
+            config.out_dtype == torch.float16
+            and has_channel_scale
+            and _channel_scales_can_overflow_fp16()
+        ):
+            return False, "per-channel FP8 scales can overflow with FP16 outputs"
+
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
