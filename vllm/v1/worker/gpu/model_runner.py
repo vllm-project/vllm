@@ -878,6 +878,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
         )
+        if self.cudagraph_manager is not None:
+            self.release_graphs()
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,
             self.device,
@@ -1242,6 +1244,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Runs before the KV cache exists, outside compile_or_warm_up_model.
         with self.eplb.suppress():
             return _profile_cudagraph_memory(self)
+
+    def release_graphs(self) -> None:
+        """Release graphs owned by the runner and its components.
+
+        Callers must handle compiled PIECEWISE wrappers separately.
+        """
+        torch.accelerator.synchronize()
+        if self.speculator is not None:
+            self.speculator.release_graphs()
+        if self.cudagraph_manager is not None:
+            self.cudagraph_manager.release_graphs()
+        self.model_state.release_inner_cudagraphs()
+        if self.model_state.supports_mm_inputs:
+            self.model_state.encoder_runner.clear()
+        # Live outputs can keep the old pool allocated but unusable for capture.
+        current_platform.reset_global_graph_pool()
 
     def needs_cudagraph_capture(self) -> bool:
         """Whether capture_model() has any CUDA graphs left to capture."""

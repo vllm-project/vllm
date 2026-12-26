@@ -58,6 +58,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         specialize_spec_tokens: bool = False,
         slot_mappings_buffer: torch.Tensor | None = None,
     ) -> None:
+        capture_descs = None
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
             assert speculative_config is not None
@@ -69,20 +70,19 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
             # K follows the unpadded scheduled request count, so one graph
             # size can need several widths.
             reachable = {
-                (desc, k)
-                for table in self._decode_descs.values()
-                for desc, k in zip(table, dense_schedule)
+                (self.plan.match(n, n, uniform_token_count=1, num_active_loras=0), k)
+                for n, k in enumerate(dense_schedule)
                 if k > 1
             }
             widths = sorted(set(dense_schedule), reverse=True)
-            self._capture_descs = {
+            capture_descs = {
                 mode: [
                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)
                     for desc in descs
                     for k in widths
                     if (desc, k) in reachable
                 ]
-                for mode, descs in self._capture_descs.items()
+                for mode, descs in self.plan.capture_descs.items()
             }
 
         def create_forward_fn(
@@ -130,4 +130,6 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 **forward_kwargs,
             )
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        super().capture(
+            create_forward_fn, progress_bar_desc, capture_descs=capture_descs
+        )

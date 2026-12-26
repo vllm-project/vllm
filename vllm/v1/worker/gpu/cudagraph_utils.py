@@ -7,6 +7,7 @@ from collections.abc import Callable, Generator, Hashable, Iterable, Mapping, Se
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from itertools import groupby, product
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -109,36 +110,6 @@ def make_cudagraph_stats(
 CreateForwardFn = Callable[[BatchExecutionDescriptor], Callable[[CUDAGraphMode], None]]
 
 
-def _is_compatible(
-    desc: BatchExecutionDescriptor,
-    num_reqs: int,
-    num_tokens: int,
-    uniform_token_count: int | None,
-    num_active_loras: int,
-    max_query_len: int | None,
-    num_ubatches: int,
-) -> bool:
-    # desc.uniform_token_count=None (PIECEWISE) can handle any uniform_token_count
-    # desc.num_reqs=None means no request padding needed (PIECEWISE)
-    # desc.max_query_len=None means the graph does not constrain query length; a
-    # caller that does not track max_query_len must not match one that does
-    # A graph captured for N microbatches can only serve a batch split N ways.
-    return (
-        (
-            desc.uniform_token_count is None
-            or desc.uniform_token_count == uniform_token_count
-        )
-        and (
-            desc.max_query_len is None
-            or (max_query_len is not None and desc.max_query_len >= max_query_len)
-        )
-        and (desc.num_reqs is None or desc.num_reqs >= num_reqs)
-        and desc.num_tokens >= num_tokens
-        and desc.num_active_loras == num_active_loras
-        and desc.num_ubatches == num_ubatches
-    )
-
-
 def has_compiled_submodule(model: nn.Module) -> bool:
     """Whether any submodule is an active @support_torch_compile module."""
     return any(
@@ -164,6 +135,153 @@ def capture_while_body(pred: torch.Tensor) -> Generator[None]:
     graph.set_conditional_handle_for_current_node(pred)
     graph.end_capture_to_conditional_node()
     torch.cuda.set_stream(torch.cuda.current_stream())
+
+
+class CudaGraphPlan:
+    """Capture order and dispatch indices built from the same descriptors."""
+
+    def __init__(
+        self,
+        decode_descs: Sequence[BatchExecutionDescriptor],
+        token_keyed_descs: Sequence[BatchExecutionDescriptor],
+        lora_capture_cases: Sequence[int],
+    ) -> None:
+        self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map(
+            lora_capture_cases
+        )
+        # (num_tokens, num_active_loras) -> token-keyed descriptors to try.
+        self._candidates: dict[tuple[int, int], list[BatchExecutionDescriptor]] = {}
+        # (query_len, num_active_loras, num_ubatches) -> uniform decode
+        # descriptors indexed by request count: entry n is the smallest graph
+        # that takes n requests.
+        self._decode_descs: dict[
+            tuple[int, int, int], list[BatchExecutionDescriptor]
+        ] = {}
+
+        descs_by_mode: defaultdict[CUDAGraphMode, list[BatchExecutionDescriptor]] = (
+            defaultdict(list)
+        )
+        for desc in itertools.chain(decode_descs, token_keyed_descs):
+            descs_by_mode[desc.cg_mode].append(desc)
+        self.capture_descs = MappingProxyType(
+            {
+                mode: tuple(sorted(descs, key=lambda d: d.num_tokens, reverse=True))
+                for mode, descs in descs_by_mode.items()
+            }
+        )
+
+        # A uniform decode batch looks up its request count among the graphs of
+        # its own query length, so one query length never shadows another.
+        decode_groups: defaultdict[
+            tuple[int, int, int], list[BatchExecutionDescriptor]
+        ] = defaultdict(list)
+        for desc in decode_descs:
+            assert desc.uniform_token_count is not None
+            decode_groups[
+                (desc.uniform_token_count, desc.num_active_loras, desc.num_ubatches)
+            ].append(desc)
+        for decode_key, decode_group in decode_groups.items():
+            table: list[BatchExecutionDescriptor] = []
+            for desc in sorted(decode_group, key=lambda d: d.num_tokens):
+                assert desc.num_reqs is not None
+                table.extend([desc] * (desc.num_reqs + 1 - len(table)))
+            self._decode_descs[decode_key] = table
+
+        for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
+            mode_descs = sorted(
+                (d for d in token_keyed_descs if d.cg_mode == mode),
+                key=lambda d: d.num_tokens,
+            )
+            for num_active_loras in lora_capture_cases:
+                lora_descs = [
+                    d for d in mode_descs if d.num_active_loras == num_active_loras
+                ]
+                current_range_start = 0
+                for num_tokens, group in groupby(lora_descs, lambda d: d.num_tokens):
+                    matching = list(group)
+                    for i in range(current_range_start, num_tokens + 1):
+                        key = (i, num_active_loras)
+                        self._candidates.setdefault(key, []).extend(matching)
+                    current_range_start = num_tokens + 1
+
+    @staticmethod
+    def _build_lora_dispatch_map(
+        lora_capture_cases: Sequence[int],
+    ) -> tuple[dict[int, int], int]:
+        """Precompute the smallest captured case for each active-LoRA count."""
+        captured_with_lora = sorted(c for c in lora_capture_cases if c > 0)
+        if not captured_with_lora:
+            return {}, 0
+        dispatch_map: dict[int, int] = {}
+        case_idx = 0
+        for n in range(1, captured_with_lora[-1] + 1):
+            while captured_with_lora[case_idx] < n:
+                case_idx += 1
+            dispatch_map[n] = captured_with_lora[case_idx]
+        return dispatch_map, captured_with_lora[-1]
+
+    def effective_loras(self, num_active_loras: int) -> int:
+        """Map an actual active-LoRA count to its captured graph case."""
+        if num_active_loras <= 0 or not self._lora_dispatch_map:
+            return num_active_loras
+        # Counts above the largest captured case clamp to it.
+        return self._lora_dispatch_map.get(num_active_loras, self._max_lora_case)
+
+    def match(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        """Match a batch against planned shapes, independent of capture state.
+
+        A uniform decode batch takes the smallest decode graph of its query
+        length that covers `num_tokens`, which may be padded (e.g. to the DP
+        maximum), if that graph holds its requests. Other batches, and decode
+        batches no decode graph takes, take the smallest compatible token-keyed
+        graph.
+        """
+        effective_loras = self.effective_loras(num_active_loras)
+        if num_tokens > 0:
+            candidates = self._candidates.get((num_tokens, effective_loras), ())
+            if uniform_token_count is not None:
+                decode_descs = self._decode_descs.get(
+                    (uniform_token_count, effective_loras, num_ubatches), ()
+                )
+                n = cdiv(num_tokens, uniform_token_count)
+                if n < len(decode_descs):
+                    candidates = [decode_descs[n], *candidates]
+            for desc in candidates:
+                # A missing bound on the graph is unrestricted. A batch
+                # without a known query length cannot use a bounded graph.
+                if (
+                    (
+                        desc.uniform_token_count is None
+                        or desc.uniform_token_count == uniform_token_count
+                    )
+                    and (
+                        desc.max_query_len is None
+                        or (
+                            max_query_len is not None
+                            and desc.max_query_len >= max_query_len
+                        )
+                    )
+                    and (desc.num_reqs is None or desc.num_reqs >= num_reqs)
+                    and desc.num_tokens >= num_tokens
+                    and desc.num_active_loras == effective_loras
+                    and desc.num_ubatches == num_ubatches
+                ):
+                    return desc
+        return BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_active_loras=effective_loras,
+            num_ubatches=num_ubatches,
+        )
 
 
 class CudaGraphManager:
@@ -211,12 +329,8 @@ class CudaGraphManager:
         self.is_first_pp_rank = get_pp_group().is_first_rank
         self.is_last_pp_rank = get_pp_group().is_last_rank
         self.lora_capture_cases = lora_capture_cases or [0]
-        # Precompute actual num_active_loras -> captured case mapping so that
-        # dispatch() is a plain dict lookup instead of a per-call bisect.
-        self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
-        self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
         self.capture_stream: torch.cuda.Stream | None = None
@@ -229,16 +343,6 @@ class CudaGraphManager:
         self._max_full_descs_to_capture: int | None = None
         self._capture_mem_samples: list[int] | None = None
 
-        # (num_tokens, num_active_loras) -> token-keyed descriptors to try.
-        self._candidates: dict[tuple[int, int], list[BatchExecutionDescriptor]] = {}
-        # (query_len, num_active_loras, num_ubatches) -> uniform decode
-        # descriptors indexed by request count: entry n is the smallest graph
-        # that takes n requests.
-        self._decode_descs: dict[
-            tuple[int, int, int], list[BatchExecutionDescriptor]
-        ] = {}
-        self._capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
-
         # Breakable CUDA graph (PW CUDA graph without torch.compile)
         self.use_breakable_cg = (
             is_breakable_cudagraph_enabled(self.compilation_config)
@@ -246,33 +350,7 @@ class CudaGraphManager:
         )
         self.breakable_cg_runner: BreakableCUDAGraphWrapper | None = None
 
-        self._init_candidates()
-
-    def _build_lora_dispatch_map(self) -> tuple[dict[int, int], int]:
-        """Precompute actual num_active_loras -> effective captured case.
-
-        Mirrors the num_tokens candidate expansion in `_init_candidates`:
-        every possible active-LoRA count is mapped ahead of time to the
-        smallest captured case that can serve it, so `dispatch` is a plain
-        dict lookup instead of a per-call bisect.
-        """
-        captured_with_lora = sorted(c for c in self.lora_capture_cases if c > 0)
-        if not captured_with_lora:
-            return {}, 0
-        dispatch_map: dict[int, int] = {}
-        case_idx = 0
-        for n in range(1, captured_with_lora[-1] + 1):
-            while captured_with_lora[case_idx] < n:
-                case_idx += 1
-            dispatch_map[n] = captured_with_lora[case_idx]
-        return dispatch_map, captured_with_lora[-1]
-
-    def _resolve_effective_loras(self, num_active_loras: int) -> int:
-        """Map an actual active-LoRA count to its captured graph case."""
-        if num_active_loras <= 0 or not self._lora_dispatch_map:
-            return num_active_loras
-        # Counts above the largest captured case clamp to it.
-        return self._lora_dispatch_map.get(num_active_loras, self._max_lora_case)
+        self.plan = self._build_plan()
 
     def _maybe_ubatch_twin(
         self, desc: BatchExecutionDescriptor
@@ -308,10 +386,9 @@ class CudaGraphManager:
             desc, num_ubatches=num_ubatches, uniform_token_count=uniform_token_count
         )
 
-    def _init_candidates(self) -> None:
-        """Build the descriptors to capture and the dispatch tables."""
+    def _build_plan(self) -> CudaGraphPlan:
         if self.cudagraph_mode == CUDAGraphMode.NONE:
-            return
+            return CudaGraphPlan([], [], self.lora_capture_cases)
 
         compilation_config = self.compilation_config
         prefill_sizes = sorted(
@@ -407,48 +484,7 @@ class CudaGraphManager:
                 if ubatch_desc is not None:
                     token_keyed_descs.append(ubatch_desc)
 
-        descs_by_mode: defaultdict[CUDAGraphMode, list[BatchExecutionDescriptor]] = (
-            defaultdict(list)
-        )
-        for desc in decode_descs + token_keyed_descs:
-            descs_by_mode[desc.cg_mode].append(desc)
-        for mode, descs in descs_by_mode.items():
-            descs.sort(key=lambda d: d.num_tokens, reverse=True)
-            self._capture_descs[mode] = descs
-
-        # A uniform decode batch looks up its request count among the graphs of
-        # its own query length, so one query length never shadows another.
-        decode_groups: defaultdict[
-            tuple[int, int, int], list[BatchExecutionDescriptor]
-        ] = defaultdict(list)
-        for desc in decode_descs:
-            assert desc.uniform_token_count is not None
-            decode_groups[
-                (desc.uniform_token_count, desc.num_active_loras, desc.num_ubatches)
-            ].append(desc)
-        for decode_key, decode_group in decode_groups.items():
-            table: list[BatchExecutionDescriptor] = []
-            for desc in sorted(decode_group, key=lambda d: d.num_tokens):
-                assert desc.num_reqs is not None
-                table.extend([desc] * (desc.num_reqs + 1 - len(table)))
-            self._decode_descs[decode_key] = table
-
-        for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
-            mode_descs = sorted(
-                (d for d in token_keyed_descs if d.cg_mode == mode),
-                key=lambda d: d.num_tokens,
-            )
-            for num_active_loras in self.lora_capture_cases:
-                lora_descs = [
-                    d for d in mode_descs if d.num_active_loras == num_active_loras
-                ]
-                current_range_start = 0
-                for num_tokens, group in groupby(lora_descs, lambda d: d.num_tokens):
-                    matching = list(group)
-                    for i in range(current_range_start, num_tokens + 1):
-                        key = (i, num_active_loras)
-                        self._candidates.setdefault(key, []).extend(matching)
-                    current_range_start = num_tokens + 1
+        return CudaGraphPlan(decode_descs, token_keyed_descs, self.lora_capture_cases)
 
     @property
     def dp_size(self) -> int:
@@ -456,19 +492,15 @@ class CudaGraphManager:
         return self.vllm_config.parallel_config.data_parallel_size
 
     def release_graphs(self) -> None:
-        """Drop the captured graphs so a later capture() can refill them.
-
-        Elastic EP reallocates the MoE workspace when it grows, which leaves
-        every captured graph holding a stale data pointer. `_capture_descs` is
-        kept, so `needs_capture()` still reports the work to redo.
-        """
+        """Release this manager's recordings, keeping its plan."""
         self.graphs.clear()
         self._graphs_captured = False
+        self.capture_stream = None
         if self.breakable_cg_runner is not None:
-            BreakableCUDAGraphWrapper.clear_all_graphs()
+            self.breakable_cg_runner.clear_graphs()
 
     def needs_capture(self) -> bool:
-        return len(self._capture_descs) > 0
+        return bool(self.plan.capture_descs)
 
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
         """Run the prepared forward eagerly before capturing this descriptor."""
@@ -487,6 +519,9 @@ class CudaGraphManager:
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
         stream: torch.cuda.Stream | None = None,
+        *,
+        capture_descs: Mapping[CUDAGraphMode, Sequence[BatchExecutionDescriptor]]
+        | None = None,
     ) -> None:
         """Capture CUDA graphs.
 
@@ -497,8 +532,11 @@ class CudaGraphManager:
                 attention metadata for capture.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
+            capture_descs: Descriptors specialized for this capture only.
 
         """
+        if capture_descs is None:
+            capture_descs = self.plan.capture_descs
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
             if self.ubatch_runner is not None:
@@ -508,10 +546,10 @@ class CudaGraphManager:
             # than the widest PIECEWISE graph fit in its already allocated
             # buffers in the graph pool.
             for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
-                if mode not in self._capture_descs:
+                if mode not in capture_descs:
                     continue
 
-                descs = self._capture_descs[mode]
+                descs = capture_descs[mode]
                 if (
                     mode == CUDAGraphMode.FULL
                     and self._max_full_descs_to_capture is not None
@@ -554,7 +592,10 @@ class CudaGraphManager:
                             torch.accelerator.synchronize()
                             free_before = torch.accelerator.get_memory_info()[0]
                         with (
-                            capture_pool(self.pool, self.vllm_config) as pool,
+                            capture_pool(
+                                current_platform.get_global_graph_pool(),
+                                self.vllm_config,
+                            ) as pool,
                             torch.cuda.graph(
                                 graph, pool, stream=self._capture_stream(desc)
                             ),
@@ -589,40 +630,21 @@ class CudaGraphManager:
         max_query_len: int | None = None,
         num_ubatches: int = 1,
     ) -> BatchExecutionDescriptor:
-        """Find the graph to run a batch with, else an eager descriptor.
-
-        A uniform decode batch takes the smallest decode graph of its query
-        length that covers `num_tokens`, which may be padded (e.g. to the DP
-        maximum), if that graph holds its requests. Other batches, and decode
-        batches no decode graph takes, take the smallest compatible token-keyed
-        graph.
-        """
-        effective_loras = self._resolve_effective_loras(num_active_loras)
-        if self._graphs_captured and num_tokens > 0:
-            candidates = self._candidates.get((num_tokens, effective_loras), [])
-            if uniform_token_count is not None:
-                decode_descs = self._decode_descs.get(
-                    (uniform_token_count, effective_loras, num_ubatches), []
-                )
-                n = cdiv(num_tokens, uniform_token_count)
-                if n < len(decode_descs):
-                    candidates = [decode_descs[n], *candidates]
-            for desc in candidates:
-                if _is_compatible(
-                    desc,
-                    num_reqs,
-                    num_tokens,
-                    uniform_token_count,
-                    effective_loras,
-                    max_query_len,
-                    num_ubatches,
-                ):
-                    return desc
+        """Dispatch eagerly until this manager has completed capture."""
+        if self._graphs_captured:
+            return self.plan.match(
+                num_reqs,
+                num_tokens,
+                uniform_token_count,
+                num_active_loras,
+                max_query_len,
+                num_ubatches,
+            )
         return BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
             num_tokens=num_tokens,
             num_reqs=num_reqs,
-            num_active_loras=effective_loras,
+            num_active_loras=self.plan.effective_loras(num_active_loras),
             num_ubatches=num_ubatches,
         )
 
@@ -697,6 +719,14 @@ class ModelCudaGraphManager(CudaGraphManager):
             BatchExecutionDescriptor, dict[str, int]
         ] = {}
 
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        self.graph_outputs.clear()
+        self.hidden_states = None
+        self.aux_hidden_states.clear()
+        self.intermediate_tensors = None
+        self.intermediate_tensor_rows.clear()
+
     def capture(
         self,
         model: nn.Module,
@@ -731,7 +761,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         # The first output stored (of the widest PIECEWISE graph) may be narrower
         # than the widest decode graph, so size the buffers for the widest.
         max_tokens = max(
-            (d.num_tokens for descs in self._capture_descs.values() for d in descs),
+            (d.num_tokens for descs in self.plan.capture_descs.values() for d in descs),
             default=0,
         )
         model_config = self.vllm_config.model_config
@@ -1093,19 +1123,11 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
     gc.collect()
     torch.accelerator.empty_cache()
 
-    # Run the whole profiling phase against a throwaway CUDA graph pool by
-    # pointing the global graph pool singleton at it: objects that bind the
-    # pool lazily during profiling (speculator cudagraph managers, breakable
-    # runners created mid-capture) then land on the throwaway pool too. Pools
-    # bound before profiling (piecewise wrappers) are swapped explicitly in
-    # the inner block. Profiling graphs captured into the persistent global
-    # pool and then discarded would drop its use_count to 0, tripping the c10
-    # allocator's create_or_incref_pool assert when the real capture reuses
-    # that pool ("use_count > 0 INTERNAL ASSERT FAILED").
+    # Managers and wrappers resolve the shared pool at capture time. Keep
+    # profiling captures off the pool reserved for the real capture.
     platform_cls = type(current_platform)
     saved_global_pool = platform_cls._global_graph_pool
-    throwaway_pool = current_platform.graph_pool_handle()
-    platform_cls._global_graph_pool = throwaway_pool
+    platform_cls._global_graph_pool = current_platform.graph_pool_handle()
 
     try:
         with set_current_vllm_config(runner.vllm_config):
@@ -1117,30 +1139,9 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         # Don't count profiling captures; the real capture_model() runs later.
         saved_num_cudagraph_captured = compilation_counter.num_cudagraph_captured
         saved_capture_triggers = compilation_counter.num_gpu_runner_capture_triggers
-        all_wrappers: list[Any] = []
-        original_pools: dict[int, Any] = {}
-        speculator = runner.speculator
-        spec_manager_names: list[str] = []
         try:
             if not runner.needs_cudagraph_capture():
                 return 0
-            manager.pool = throwaway_pool
-            if manager.use_breakable_cg:
-                # Create the breakable runner before the wrapper pool swap so
-                # its pool is covered as well.
-                manager.init_breakable_cg_runner(runner.model)
-            all_wrappers = list(CUDAGraphWrapper._all_instances) + list(
-                BreakableCUDAGraphWrapper._all_instances
-            )
-            for wrapper in all_wrappers:
-                original_pools[id(wrapper)] = wrapper.graph_pool
-                wrapper.graph_pool = throwaway_pool
-            if speculator is not None:
-                spec_manager_names = [
-                    name
-                    for name, value in vars(speculator).items()
-                    if isinstance(value, CudaGraphManager)
-                ]
             manager._max_full_descs_to_capture = _FULL_GRAPH_PROFILING_SAMPLES
             mem_samples: list[int] = []
             manager._capture_mem_samples = mem_samples
@@ -1153,22 +1154,16 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # extrapolated total. FULL and PIECEWISE share one pool here just as
             # they share the global pool at runtime, so the overlap is not
             # double-counted.
-            num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
+            num_full_graphs = len(
+                manager.plan.capture_descs.get(CUDAGraphMode.FULL, ())
+            )
             full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
             return max(measured - sum(mem_samples) + full_estimate, 0)
         finally:
             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
             compilation_counter.num_gpu_runner_capture_triggers = saved_capture_triggers
+            runner.release_graphs()
             CUDAGraphWrapper.clear_all_graphs()
-            BreakableCUDAGraphWrapper.clear_all_graphs()
-            for wrapper in all_wrappers:
-                if id(wrapper) in original_pools:
-                    wrapper.graph_pool = original_pools[id(wrapper)]
-            # Drop the speculator's cudagraph managers; the real
-            # initialize_kv_cache re-creates them. Their profiling graphs
-            # release the throwaway pool here rather than after the real init.
-            for name in spec_manager_names:
-                setattr(speculator, name, None)
             # Drop local references before teardown detaches the runner's
             # manager and flushes the allocator.
             del manager
@@ -1213,7 +1208,6 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
 def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     """Release the profiling KV cache and captured graphs while keeping model
     weights, so the real `initialize_kv_cache` starts from a clean slate."""
-    torch.accelerator.synchronize()
     if hasattr(runner.model_state, "_mamba_ctx"):
         runner.model_state._mamba_ctx = None
     if hasattr(runner, "kv_caches"):
@@ -1222,12 +1216,7 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
         runner.attn_groups.clear()
     if hasattr(runner, "kv_cache_config"):
         del runner.kv_cache_config
-    # Dropping the manager releases the profiling graphs and throwaway pool.
     runner.cudagraph_manager = None
-    # Release encoder graphs captured during profiling; the real
-    # capture_model() re-captures them.
-    if runner.model_state.supports_mm_inputs:
-        runner.model_state.encoder_runner.clear()
     # Detach profiling KV tensors held by attention layers. The layers live
     # in the static forward context for compiled models.
     layers: Iterable[Any] = runner.compilation_config.static_forward_context.values()

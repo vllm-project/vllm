@@ -453,7 +453,7 @@ class MonoProbe:
         )
         both(
             "draft",
-            mr.speculator.query_cudagraph_manager,
+            mr.speculator.cudagraph_manager,
             lambda desc, out, off: [_draft_out[off, desc.num_tokens]],
         )
 
@@ -540,9 +540,12 @@ def _patch_merge_ab() -> None:
 
     def capture_twice(self, *args, **kwargs):
         capture(self, *args, **kwargs)
-        full = self._capture_descs.get(CUDAGraphMode.FULL)
+        descs = kwargs.get("capture_descs")
+        if descs is None:
+            descs = self.plan.capture_descs
+        full = descs.get(CUDAGraphMode.FULL)
         if full:
-            descs, self._capture_descs = self._capture_descs, {CUDAGraphMode.FULL: full}
+            kwargs["capture_descs"] = {CUDAGraphMode.FULL: full}
             graphs, self.graphs, off[0] = self.graphs, {}, True
             outs = getattr(self, "graph_outputs", None)
             if outs is not None:
@@ -552,7 +555,7 @@ def _patch_merge_ab() -> None:
             if outs is not None:
                 self.graph_outputs_off = self.graph_outputs
                 self.graph_outputs = outs
-            self._capture_descs, off[0] = descs, False
+            off[0] = False
 
     def keep_draft_out(self, num_tokens, *args, **kwargs):
         out = run_model(self, num_tokens, *args, **kwargs)

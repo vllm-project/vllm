@@ -34,13 +34,9 @@ class ZayaModelState(MambaHybridModelState):
             prefetch(self._num_verify_reqs)
         return logits
 
-    def initialize_kv_cache(
-        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
-    ) -> None:
-        super().initialize_kv_cache(kv_cache_config, block_tables)
+    def release_inner_cudagraphs(self) -> None:
         mixed_graphs = cast(Any, self.model).mixed_graphs
         if mixed_graphs is not None:
-            # Captured against the previous KV cache (e.g. memory profiling's)
             mixed_graphs.release()
 
     def capture_inner_cudagraphs(
