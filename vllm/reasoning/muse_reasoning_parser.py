@@ -319,6 +319,10 @@ class MuseReasoningParser(ReasoningParser):
         `reasoning_ended` is still False. Returns only the channel-classified
         `to=user` body, and only the portion not already streamed.
         """
+        # The stop token is normally missing from the text. Close the last body so
+        # that a tail held back as possible framing (" to", "<") is returned.
+        if self._glimmer_compat:
+            previous_text += _EOT
         _, content_body = self._classify_bodies(previous_text)
         remainder = content_body[len(self._emitted_content) :]
         return remainder or None

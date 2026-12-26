@@ -335,6 +335,14 @@ def test_streaming_reasoning_then_content():
     assert tcs == []
 
 
+@pytest.mark.parametrize("answer", ["Send to", "Set to=", "if x <", "Done."])
+def test_stream_end_returns_held_answer_text(answer):
+    raw = f" to=user<|message|>{answer}"  # no stop token in the text
+    _, content, _ = _stream(raw, 1)
+    tail = R.get_streaming_fallback_content(raw, _fake_req())
+    assert content + (tail or "") == answer
+
+
 def test_truncated_cot_no_toolcall_nonstreaming():
     out = MuseGlimmerToolParser.extract_tool_calls(T, RAW_TRUNCATED, _fake_req())
     assert not out.tools_called and out.tool_calls == []
