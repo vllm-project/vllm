@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
@@ -10,10 +12,11 @@ from openai.types.chat import (
     ChatCompletionContentPartTextParam,
 )
 
-from vllm import PoolingParams
+from vllm import PoolingParams, envs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import tokens_input
 from vllm.logger import init_logger
+from vllm.multimodal.media.connector import global_thread_pool
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
 from vllm.renderers.chat_utils import (
     ChatCompletionContentPartParam,
@@ -21,6 +24,14 @@ from vllm.renderers.chat_utils import (
     CustomChatCompletionMessageParam,
     ImageURL,
 )
+from vllm.renderers.chat_utils.item_tracker import (
+    MediaRequestBudgets,
+    use_media_request_budgets,
+)
+from vllm.renderers.hf import HfRenderer
+from vllm.renderers.inputs import TokPrompt
+from vllm.tokenizers.hf import ThreadSafeHFTokenizerMixin
+from vllm.utils.async_utils import make_async
 from vllm.utils.collection_utils import chunk_list
 
 from ..base.io_processor import PoolingIOProcessor
@@ -74,6 +85,11 @@ class EmbedIOProcessor(PoolingIOProcessor):
         super().__init__(*args, **kwargs)
         assert self.model_config.pooler_config is not None
 
+        # Bound decoded inputs waiting for the serial MM processor.
+        self._media_slots = asyncio.Semaphore(envs.VLLM_MEDIA_LOADING_THREAD_COUNT)
+        self._prepare_chat_async = make_async(
+            self._prepare_chat, executor=global_thread_pool
+        )
         self.pooler_config = self.model_config.pooler_config
         self.enable_chunked_processing = self.pooler_config.enable_chunked_processing
 
@@ -106,6 +122,86 @@ class EmbedIOProcessor(PoolingIOProcessor):
             requests = super().get_request_factory_online(ctx)
 
         return requests
+
+    @staticmethod
+    def _has_image_input(request: EncodeChatRenderParams) -> bool:
+        # Leave explicit UUID dependencies and other modalities on the original path.
+        has_image = False
+        for message in request["conversations"]:
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict) or "uuid" in part:
+                    return False
+                if part.get("type") == "image_url":
+                    has_image = True
+                elif part.get("type") != "text":
+                    return False
+        return has_image
+
+    def _prepare_chat(
+        self, request: EncodeChatRenderParams, budgets: MediaRequestBudgets
+    ) -> tuple[float, TokPrompt]:
+        arrival_time = time.time()
+        with use_media_request_budgets(budgets):
+            _, (prompt,) = self.renderer.render_chat_prompts(
+                conversations=[request["conversations"]],
+                chat_params=request["chat_params"],
+                tok_params=request["tok_params"],
+                prompt_extras=request["prompt_extras"],
+            )
+        return arrival_time, prompt
+
+    async def render_online(
+        self, requests: Sequence[AnyRenderParam], budgets: MediaRequestBudgets
+    ) -> list[PoolingEngineInput]:
+        # Preserve input order for batches that can refer to earlier media by UUID.
+        if (
+            len(requests) != 1
+            or "conversations" not in requests[0]
+            or not self.model_config.is_multimodal_model
+            or self.model_config.renderer_num_workers != 1
+            or not isinstance(self.renderer, HfRenderer)
+            or not isinstance(self.renderer.tokenizer, ThreadSafeHFTokenizerMixin)
+        ):
+            return await super().render_online(requests, budgets)
+
+        request = cast(EncodeChatRenderParams, requests[0])
+        if not self._has_image_input(request):
+            return await super().render_online(requests, budgets)
+
+        # Only the original renderer worker may access the MM processor cache.
+        tok_params = request["tok_params"]
+        async with self._media_slots:
+            prepared: TokPrompt | None
+            arrival_time, prepared = await self._prepare_chat_async(request, budgets)
+
+            def process():
+                item = prepared
+                if item is None:
+                    raise asyncio.CancelledError
+                with use_media_request_budgets(budgets):
+                    return self.renderer.process_for_engine(
+                        item, arrival_time, tok_params=tok_params
+                    )
+
+            try:
+                prompt = await asyncio.get_running_loop().run_in_executor(
+                    self._executor, process
+                )
+            finally:
+                # A cancelled work item can stay queued behind another render.
+                # Drop its decoded images before handing the slot to a new request.
+                prepared = None
+        return [
+            PoolingEngineInput(
+                prompts=prompt,
+                params=request["params"],
+                lora_requests=request["lora_requests"],
+                priorities=request["priorities"],
+            )
+        ]
 
     def post_process_online(
         self,
