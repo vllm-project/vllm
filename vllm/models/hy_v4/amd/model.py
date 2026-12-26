@@ -625,6 +625,10 @@ class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        # TODO: Enable HYV4 EPLB on ROCm after integration and validation
+        # on AMD hardware.
+        if vllm_config.parallel_config.enable_eplb:
+            raise NotImplementedError("HYV4 EPLB is not supported on ROCm.")
         warn_if_aiter_triton_sparse_mla_disabled()
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config

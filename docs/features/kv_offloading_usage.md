@@ -751,7 +751,7 @@ kv_transfer_params = {
 Runtime handshake for a P2P (or P/D) pull, once the orchestrator has set the keys above:
 
 1. Both peers already have listener threads on their control sockets (see [Environment Variables](#environment-variables)).
-2. **Lookup.** The consumer's tiering manager does per-block lookups; in P2P mode the tier returns `None` and registers the key. At `on_schedule_end` the consumer sends one **`LookupMsg`** (`kv_request_id` + block hashes) to the peer, per request, per step.
+2. **Lookup.** The consumer's tiering manager does one batched lookup per lookup slice; in P2P mode an unresolved key returns `RETRY` and registers the key. At `on_schedule_end` the consumer sends one **`LookupMsg`** (`kv_request_id` + block hashes) to the peer, per request, per step.
 3. The producer matches those hashes against its local CPU cache and replies with a **`LookupRespMsg`** carrying the hit block hashes.
 4. **Resolve.** Retried lookups now return hit / miss / in-flight. The consumer calls `submit_load` for hits only, allocating CPU slots only for hits.
 5. The consumer sends a **`FetchMsg`** (`kv_request_id`, block hashes, destination block indexes).
@@ -788,6 +788,8 @@ A `submit_load()` implementation receives its `TransferJob` un-materialized: pro
 
 - The lock must be explicitly acquired and protected against deadlocks (see the FS tier's `_materialize_under_lock`).
 - `materialize()` can raise for fatal errors. This exception must be propagated to the Scheduler thread so the engine crashes loudly. (see the FS tier's `_job_errors`)
+
+A tier's `lookup()` receives an ordered batch of keys and returns one `LookupResult` per key, in order. The call is total: it does not stop at a miss or search for a sliding window — those scan rules stay in the connector. A batch may probe past the point where the caller's scan stops, so a tier can be asked about keys that will not be loaded.
 
 ## Tuning Tips
 
