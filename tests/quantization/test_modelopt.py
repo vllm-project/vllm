@@ -1866,6 +1866,49 @@ def test_modelopt_mixed_precision_dispatches_linear_layer(
     assert method.spec.activation is expected_activation
 
 
+def test_modelopt_nvfp4_experts_quant_keys():
+    """ModelOpt NVFP4 routed experts run with the keys of their quant_algo, also
+    in a mixed-precision checkpoint; an activation override replaces the
+    checkpoint's activation key."""
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.model_executor.layers.quantization.utils.config_utils import (
+        get_checkpoint_quant_keys,
+        get_effective_quant_keys,
+    )
+
+    experts = [f"model.layers.{i}.mlp.experts" for i in range(4)]
+    nvfp4 = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True, exclude_modules=["model.layers.1.*"]
+    )
+    mixed = _mixed_precision_config(
+        {
+            experts[0]: {"quant_algo": "NVFP4"},
+            experts[1]: {"quant_algo": "W4A16_NVFP4"},
+            experts[2]: {"quant_algo": "MXFP8"},
+        }
+    )
+    for config, prefix, keys in [
+        (nvfp4, experts[0], (kNvfp4Static, kNvfp4Dynamic)),
+        (nvfp4, experts[1], (None, None)),
+        (mixed, experts[0], (kNvfp4Static, kNvfp4Dynamic)),
+        (mixed, experts[1], (kNvfp4Static, None)),
+        (mixed, experts[2], (kMxfp8Static, None)),
+        (mixed, experts[3], (None, None)),
+    ]:
+        assert get_checkpoint_quant_keys(config, prefix, RoutedExperts) == keys
+
+    mixed.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(moe={"activation": "nvfp4_per_token"})
+    )
+    assert get_effective_quant_keys(mixed, experts[0], RoutedExperts) == (
+        kNvfp4Static,
+        kNvfp4DynamicToken,
+    )
+    assert get_effective_quant_keys(mixed, experts[3], RoutedExperts) == (None, None)
+
+
 def test_modelopt_mixed_precision_builds_w4a16_sibling_config():
     """Sanity: `ModelOptMixedPrecisionConfig._from_config` builds **two**
     NVFP4 sub-configs — one for W4A4 (default) and one tagged
