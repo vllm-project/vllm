@@ -225,3 +225,15 @@ def test_from_request_keeps_computed_prompt_embeds_unless_stripped() -> None:
     new_req, request = _embeds_new_request_data(4, strip=False)
     assert new_req.prompt_embeds_offset == 0
     assert new_req.prompt_embeds is request.prompt_embeds
+
+
+def test_from_request_copies_cache_salt() -> None:
+    request = Request(
+        request_id="salted",
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+        cache_salt="tenant-a",
+    )
+    data = NewRequestData.from_request(request, ([],), request.prefill_token_ids)
+    assert data.cache_salt == "tenant-a"
