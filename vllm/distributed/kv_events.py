@@ -20,12 +20,7 @@ import zmq
 from vllm.config.ec_events import ECEventsConfig
 from vllm.config.kv_events import KVEventsConfig, PublisherConfig
 from vllm.logger import init_logger
-from vllm.utils.network_utils import (
-    get_ip,
-    get_tcp_uri,
-    is_valid_ipv6_address,
-    split_zmq_path,
-)
+from vllm.utils.network_utils import get_ip, get_tcp_uri
 from vllm.v1.core.kv_cache_utils import ExternalBlockHash
 
 logger = init_logger(__name__)
@@ -324,8 +319,9 @@ class ZmqEventPublisher(EventPublisher):
     Spawns a separate thread to handle publishing from a queue.
 
     Args:
-        endpoint: PUB address. Use `tcp://*:5557` to bind or `tcp://host:5557` to
-            connect.
+        endpoint: PUB address. By default, `tcp://*:5557` binds and
+            `tcp://host:5557` connects. Set `config.force_bind` to listen on
+            a specific interface.
         replay_endpoint: Optional ROUTER address for replay requests. When given,
             subscribers can request missed batches by sending the starting sequence
             number as an 8-byte big-endian integer.
@@ -471,7 +467,8 @@ class ZmqEventPublisher(EventPublisher):
             self._pub = self._ctx.socket(zmq.PUB)
             self._pub.set_hwm(self._hwm)
             assert self._endpoint is not None
-            if self._is_bind_endpoint(self._endpoint):
+            config = self._publisher_config
+            if (config and config.force_bind) or self._is_bind_endpoint(self._endpoint):
                 self._endpoint = self._bind(self._pub, self._endpoint)
             else:
                 self._pub.connect(self._endpoint)
@@ -500,18 +497,18 @@ class ZmqEventPublisher(EventPublisher):
 
     @staticmethod
     def _bind(sock: zmq.Socket, endpoint: str) -> str:
-        """Bind; tcp://*:0 binds this node's IP and returns the bound endpoint."""
-        if endpoint != "tcp://*:0":
-            sock.bind(endpoint)
-            return endpoint
-        ip = get_ip()
-        if ip in ("0.0.0.0", "::"):
-            raise ValueError("tcp://*:0 needs a node IP; set VLLM_HOST_IP")
-        if is_valid_ipv6_address(ip):
+        """Bind and report the assigned endpoint when the TCP port is zero."""
+        if endpoint == "tcp://*:0":
+            ip = get_ip()
+            if ip in ("0.0.0.0", "::"):
+                raise ValueError("tcp://*:0 needs a node IP; set VLLM_HOST_IP")
+            endpoint = get_tcp_uri(ip, 0)
+        if endpoint.startswith("tcp://["):
             sock.setsockopt(zmq.IPV6, 1)
-        sock.bind(get_tcp_uri(ip, 0))
-        _, _, port = split_zmq_path(sock.getsockopt_string(zmq.LAST_ENDPOINT))
-        return get_tcp_uri(ip, int(port))
+        sock.bind(endpoint)
+        if endpoint.startswith("tcp://") and endpoint.endswith(":0"):
+            return sock.getsockopt_string(zmq.LAST_ENDPOINT)
+        return endpoint
 
     def _publisher_thread(self) -> None:
         """Background thread that processes the event queue."""
@@ -655,6 +652,7 @@ class EventPublisherFactory:
         # fields added by their own config subclass.
         kwargs = asdict(config)
         kwargs.pop("publisher")
+        kwargs.pop("force_bind")
         if isinstance(config, KVEventsConfig):
             kwargs.pop("enable_kv_cache_events")
             kwargs.pop("_frontend_endpoint", None)
