@@ -44,7 +44,7 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
-    get_aux_output_connector,
+    attach_aux_output_connector,
 )
 from vllm.distributed.parallel_state import (
     get_dcp_group,
@@ -333,17 +333,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Speculative decoding.
         self.speculator = None
-        self._speculator_uses_aux_hidden_states = False
+        self.use_aux_hidden_state_outputs = False
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
                 self.speculator = init_speculator(
                     self.vllm_config, self.device, self.req_states
                 )
 
-            self._speculator_uses_aux_hidden_states = (
+            self.use_aux_hidden_state_outputs = (
                 self.speculative_config.uses_aux_hidden_states
             )
-        self.use_aux_hidden_state_outputs = self._speculator_uses_aux_hidden_states
         # The speculator's draft early exit state, if it stops drafting early.
         self.draft_early_exit: DraftEarlyExit | None = getattr(
             self.speculator, "early_exit", None
@@ -952,20 +951,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
             # AuxOutput connector requires resolved kv_cache_config.
-            if (connector := self._ensure_aux_output_connector()) is not None:
+            if (connector := attach_aux_output_connector(self)) is not None:
                 connector.initialize_output_storage(kv_cache_config)
-
-    def _ensure_aux_output_connector(self) -> AuxOutputWorkerConnector | None:
-        if (
-            self.aux_output_connector is None
-            and self.vllm_config.aux_output_config.enabled
-        ):
-            self.aux_output_connector = get_aux_output_connector(
-                self.model, self.vllm_config
-            )
-            if self.aux_output_connector.uses_aux_hidden_states:
-                self.use_aux_hidden_state_outputs = True
-        return self.aux_output_connector
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
@@ -1134,11 +1121,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attn_metadata=attn_metadata,
                     slot_mappings=slot_mappings_by_layer,
                     last_hidden_states=spec_hidden_states,
-                    aux_hidden_states=(
-                        aux_hidden_states
-                        if self._speculator_uses_aux_hidden_states
-                        else None
-                    ),
+                    aux_hidden_states=aux_hidden_states,
                     num_sampled=torch.ones(
                         input_batch.num_reqs, dtype=torch.int32, device=self.device
                     ),
@@ -1198,7 +1181,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
-        self._ensure_aux_output_connector()
+        attach_aux_output_connector(self)
         if self.supports_mm_inputs and self.is_first_pp_rank:
             mm_config = self.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
@@ -2598,11 +2581,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attn_metadata,
                     slot_mappings_by_layer,
                     spec_hidden_states,
-                    (
-                        aux_hidden_states
-                        if self._speculator_uses_aux_hidden_states
-                        else None
-                    ),
+                    aux_hidden_states,
                     num_sampled,
                     num_rejected,
                     self.req_states.last_sampled_tokens,

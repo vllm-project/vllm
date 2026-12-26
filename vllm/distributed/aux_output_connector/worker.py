@@ -26,7 +26,7 @@ from vllm.distributed.aux_output_connector.connector import (
 from vllm.distributed.aux_output_connector.fields import (
     AuxFieldCapturer,
     FieldCaptureContext,
-    configure_intermediate_hidden_state_export,
+    configure_hidden_state_layer_export,
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjects,
@@ -348,7 +348,7 @@ class AuxOutputWorkerConnector(ABC):
             if aux_cfg.compact_layers:
                 capturer.set_capture_layers(layer_ids)
             self._capturer = capturer
-        self._uses_aux_hidden_states = configure_intermediate_hidden_state_export(
+        self._uses_aux_hidden_states = configure_hidden_state_layer_export(
             model, vllm_config
         )
         # Field binders are bound on the owning output rank in
@@ -380,15 +380,12 @@ class AuxOutputWorkerConnector(ABC):
         """Fail fast during profiling if the model tap count disagrees."""
         if not self._uses_aux_hidden_states:
             return
-        expected = (
-            self._vllm_config.aux_output_config.intermediate_hidden_state_layer_ids
-        )
-        assert expected is not None
+        expected = self._vllm_config.aux_output_config.intermediate_hidden_state_layers
         actual = 0 if aux_hidden_states is None else len(aux_hidden_states)
         if actual != len(expected):
             raise ValueError(
-                f"Model returned {actual} intermediate hidden-state layer(s) for "
-                f"intermediate_hidden_state_layer_ids={expected}."
+                f"Model returned {actual} hidden-state tap(s) for "
+                f"hidden_state_layer_ids={list(expected)}."
             )
 
     def _next_d2h_slot(self) -> int:
@@ -974,3 +971,14 @@ def get_aux_output_connector(
     if vllm_config.aux_output_config.object_key_prefix is not None:
         return ObjectAuxOutputWorkerConnector(model=model, vllm_config=vllm_config)
     return InlineAuxOutputWorkerConnector(model=model, vllm_config=vllm_config)
+
+
+def attach_aux_output_connector(runner: Any) -> AuxOutputWorkerConnector | None:
+    """Create and bind the runner's AuxOutput connector once enabled."""
+    connector = runner.aux_output_connector
+    if connector is None and runner.vllm_config.aux_output_config.enabled:
+        connector = get_aux_output_connector(runner.model, runner.vllm_config)
+        runner.aux_output_connector = connector
+        if connector.uses_aux_hidden_states:
+            runner.use_aux_hidden_state_outputs = True
+    return connector

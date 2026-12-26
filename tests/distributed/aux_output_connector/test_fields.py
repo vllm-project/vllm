@@ -23,12 +23,11 @@ from vllm.distributed.aux_output_connector.connector import (
 from vllm.distributed.aux_output_connector.fields import (
     FIELD_BINDERS,
     HIDDEN_STATES,
-    INTERMEDIATE_HIDDEN_STATES,
     TOPK_LOGPROBS,
     TOPK_TOKEN_IDS,
     AuxFieldCapturer,
     FieldCaptureContext,
-    configure_intermediate_hidden_state_export,
+    configure_hidden_state_layer_export,
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjectWriter,
@@ -610,13 +609,14 @@ class _FakeEagle3Model(torch.nn.Module, SupportsEagle3):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_intermediate_hidden_objects_preserve_layer_order_and_snapshot_storage(
-    dist_init, dtype
+@pytest.mark.parametrize("layer_ids", [[0, 2], [0, 2, -1]])
+def test_hidden_state_layers_preserve_order_and_snapshot_storage(
+    dist_init, dtype, layer_ids
 ):
-    """Intermediate-only export survives source reuse and restores ordered layers."""
+    """Layer-scoped hidden_states survives source reuse and preserves layer order."""
     config = create_test_vllm_config(
         aux_output_config=AuxOutputConfig(
-            intermediate_hidden_state_layer_ids=[0, 2],
+            hidden_state_layer_ids=layer_ids,
             object_key_prefix="aux",
             object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
         ),
@@ -630,7 +630,9 @@ def test_intermediate_hidden_objects_preserve_layer_order_and_snapshot_storage(
     )
     batch = InputBatch.make_dummy(1, 8, InputBuffers(1, 8, torch.device("cpu")))
     states = [torch.full((8, 4), i, dtype=dtype) for i in (1, 2)]
-    expected = torch.stack(states, dim=1)
+    final_hidden = torch.full((8, 4), 9, dtype=dtype)
+    expected_list = states + ([final_hidden] if layer_ids[-1] == -1 else [])
+    expected = torch.stack(expected_list, dim=1)
     span = ("aux/@none/tail-test", 0, 8)
     worker.begin_step(
         AuxOutputConnectorMetadata(
@@ -639,17 +641,17 @@ def test_intermediate_hidden_objects_preserve_layer_order_and_snapshot_storage(
     )
     try:
         worker.validate_aux_hidden_states(states)
-        with pytest.raises(ValueError, match="intermediate_hidden_state_layer_ids"):
+        with pytest.raises(ValueError, match="hidden_state_layer_ids"):
             worker.validate_aux_hidden_states(states[:1])
         pending = worker.prepare_output(
-            batch, FieldCaptureContext(aux_hidden_states=states)
+            batch,
+            FieldCaptureContext(hidden_states=final_hidden, aux_hidden_states=states),
         )
         assert pending is not None
-        assert json.loads(
-            pending.extra_metadata["intermediate_hidden_state_layer_ids"]
-        ) == [0, 2]
+        assert json.loads(pending.extra_metadata["hidden_state_layer_ids"]) == layer_ids
         for state in states:
             state.zero_()
+        final_hidden.zero_()
         pending.enqueue_cpu_copy(
             np.ones(1, dtype=np.int32), np.zeros(1, dtype=np.int32)
         )
@@ -665,7 +667,7 @@ def test_intermediate_hidden_objects_preserve_layer_order_and_snapshot_storage(
         )
         store = DictObjectStore.created[-1]
         got, token_ids, positions = read_aux_tensors(
-            store, [span], INTERMEDIATE_HIDDEN_STATES, timeout_s=5
+            store, [span], HIDDEN_STATES, timeout_s=5
         )
         assert got.dtype == dtype
         assert torch.equal(got, expected)
@@ -675,34 +677,44 @@ def test_intermediate_hidden_objects_preserve_layer_order_and_snapshot_storage(
         worker.close()
 
 
-def test_intermediate_hidden_snapshot_rejects_missing_layers_and_short_rows():
+def test_hidden_state_layers_snapshot_rejects_missing_layers_and_short_rows():
     config = create_test_vllm_config(
         aux_output_config=AuxOutputConfig(
-            intermediate_hidden_state_layer_ids=[0, 2], object_key_prefix="aux"
+            hidden_state_layer_ids=[0, 2], object_key_prefix="aux"
         )
     )
     capturer = AuxFieldCapturer(_FakeEagle3Model(), config)
     states = [torch.zeros(3, 4), torch.zeros(3, 4)]
-    with pytest.raises(ValueError, match="configured layers"):
+    with pytest.raises(ValueError, match="configured layer IDs"):
         capturer.snapshot(3, FieldCaptureContext(aux_hidden_states=states[:1]))
     with pytest.raises(ValueError, match="scheduled rows"):
         capturer.snapshot(4, FieldCaptureContext(aux_hidden_states=states))
 
 
-def test_intermediate_hidden_export_validation_and_eagle3_compat():
+def test_hidden_state_layer_export_validation_and_eagle3_compat():
+    # Final-only [-1] does not require SupportsEagle3 or model taps.
+    final_cfg = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=[-1], object_key_prefix="aux"
+        )
+    )
+    assert (
+        configure_hidden_state_layer_export(torch.nn.Linear(4, 4), final_cfg) is False
+    )
+
     config = create_test_vllm_config(
         aux_output_config=AuxOutputConfig(
-            intermediate_hidden_state_layer_ids=[1], object_key_prefix="aux"
+            hidden_state_layer_ids=[1], object_key_prefix="aux"
         )
     )
     with pytest.raises(ValueError, match="SupportsEagle3"):
-        configure_intermediate_hidden_state_export(torch.nn.Linear(4, 4), config)
+        configure_hidden_state_layer_export(torch.nn.Linear(4, 4), config)
 
     # SupportsEagle3 without EagleModelMixin works and honors hf num_hidden_layers.
     model = _FakeEagle3Model(default_layers=(1, 2))
     cfg = SimpleNamespace(
         aux_output_config=AuxOutputConfig(
-            intermediate_hidden_state_layer_ids=[1, 2], object_key_prefix="aux"
+            hidden_state_layer_ids=[1, 2, -1], object_key_prefix="aux"
         ),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         model_config=SimpleNamespace(
@@ -710,31 +722,31 @@ def test_intermediate_hidden_export_validation_and_eagle3_compat():
         ),
         speculative_config=None,
     )
-    assert configure_intermediate_hidden_state_export(model, cfg) is True
+    assert configure_hidden_state_layer_export(model, cfg) is True
     assert model.configured_layers == (1, 2)
 
     cfg.aux_output_config = AuxOutputConfig(
-        intermediate_hidden_state_layer_ids=[5], object_key_prefix="aux"
+        hidden_state_layer_ids=[5], object_key_prefix="aux"
     )
     with pytest.raises(ValueError, match="exceed the model's layer count"):
-        configure_intermediate_hidden_state_export(model, cfg)
+        configure_hidden_state_layer_export(model, cfg)
 
     # Matching EAGLE3 drafter layers are accepted without mutating taps; mismatch fails.
     model.configured_layers = ()
     cfg.aux_output_config = AuxOutputConfig(
-        intermediate_hidden_state_layer_ids=[1, 2], object_key_prefix="aux"
+        hidden_state_layer_ids=[1, 2, -1], object_key_prefix="aux"
     )
     cfg.speculative_config = SimpleNamespace(
         uses_aux_hidden_states=True, draft_model_config=None
     )
-    assert configure_intermediate_hidden_state_export(model, cfg) is True
+    assert configure_hidden_state_layer_export(model, cfg) is True
     assert model.configured_layers == ()
 
     cfg.aux_output_config = AuxOutputConfig(
-        intermediate_hidden_state_layer_ids=[1, 3], object_key_prefix="aux"
+        hidden_state_layer_ids=[1, 3], object_key_prefix="aux"
     )
     with pytest.raises(ValueError, match="must match the drafter's auxiliary layers"):
-        configure_intermediate_hidden_state_export(model, cfg)
+        configure_hidden_state_layer_export(model, cfg)
 
 
 def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():

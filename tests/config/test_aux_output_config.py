@@ -58,31 +58,39 @@ def test_aux_output_config_defaults():
     assert config.max_bytes is None
 
 
-@pytest.mark.parametrize("layers", [[], [-1], [2, 1], [1, 1]])
-def test_intermediate_hidden_layers_reject_invalid_order_or_indices(layers):
+@pytest.mark.parametrize("layers", [[], [-2], [-1, 1], [-1, -1], [2, 1], [1, 1]])
+def test_hidden_state_layer_ids_reject_invalid_order_or_indices(layers):
     with pytest.raises(ValueError):
-        AuxOutputConfig(
-            intermediate_hidden_state_layer_ids=layers, object_key_prefix="aux"
-        )
+        AuxOutputConfig(hidden_state_layer_ids=layers, object_key_prefix="aux")
 
 
-def test_intermediate_hidden_layers_validation_and_pp_compatibility():
+def test_hidden_state_layer_ids_validation_and_pp_compatibility():
     with pytest.raises(ValueError, match="require object_key_prefix"):
-        AuxOutputConfig(intermediate_hidden_state_layer_ids=[1, 2])
-    config = AuxOutputConfig(
-        intermediate_hidden_state_layer_ids=[1, 2], object_key_prefix="aux"
-    )
+        AuxOutputConfig(hidden_state_layer_ids=[1, 2])
+    config = AuxOutputConfig(hidden_state_layer_ids=[1, 2], object_key_prefix="aux")
     assert config.enabled
-    assert config.aux_fields == frozenset({"intermediate_hidden_states"})
+    assert config.aux_fields == frozenset({"hidden_states"})
+    assert config.intermediate_hidden_state_layers == (1, 2)
     assert hash_config(config) != hash_config(AuxOutputConfig())
     assert hash_config(config) != hash_config(
-        AuxOutputConfig(
-            intermediate_hidden_state_layer_ids=[1], object_key_prefix="aux"
-        )
+        AuxOutputConfig(hidden_state_layer_ids=[1], object_key_prefix="aux")
     )
 
+    combined = AuxOutputConfig(
+        hidden_state_layer_ids=[1, 2, -1], object_key_prefix="aux"
+    )
+    assert combined.aux_fields == frozenset({"hidden_states"})
+    assert combined.intermediate_hidden_state_layers == (1, 2)
+
+    final_only = AuxOutputConfig(hidden_state_layer_ids=[-1], object_key_prefix="aux")
+    assert final_only.aux_fields == frozenset({"hidden_states"})
+    assert final_only.intermediate_hidden_state_layers == ()
+    pp_final_cfg = _config(is_moe=False, pp=2)
+    pp_final_cfg.aux_output_config = final_only
+    VllmConfig._verify_aux_output_compatibility(pp_final_cfg)
+
     pp_cfg = _config(is_moe=False, pp=2)
-    pp_cfg.aux_output_config = config
+    pp_cfg.aux_output_config = combined
     with pytest.raises(ValueError, match="pipeline parallelism"):
         VllmConfig._verify_aux_output_compatibility(pp_cfg)
 

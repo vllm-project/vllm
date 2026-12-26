@@ -145,8 +145,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # request's query length to include any rejected positions. By doing so,
         # we can also reuse the attention metadata (e.g., query_start_loc,
         # seq_lens) of the target model.
-        if aux_hidden_states:
-            assert self.method == "eagle3"
+        if self.method == "eagle3":
+            assert aux_hidden_states
             hidden_states = self.model.combine_hidden_states(
                 torch.cat(aux_hidden_states, dim=-1)
             )

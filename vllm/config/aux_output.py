@@ -21,15 +21,15 @@ class AuxOutputConfig:
     layers), in layer-visit order, instead of every decoder layer visit."""
 
     enable_return_hidden_states: bool = False
-    """Store the final hidden states (LM-head input) in shared objects under
-    `object_key_prefix`."""
+    """Store hidden states in shared objects under `object_key_prefix`.
+    When `hidden_state_layer_ids` is `None`, stores the final post-norm LM-head
+    input as 2D `[rows, hidden_size]`."""
 
-    intermediate_hidden_state_layer_ids: list[int] | None = Field(
-        default=None, min_length=1
-    )
-    """Export intermediate hidden states as `[rows, layers, hidden_size]`.
-    IDs use the model's EAGLE layer-boundary convention, in ascending order.
-    Requires a model implementing `SupportsEagle3` and `PP == 1`.
+    hidden_state_layer_ids: list[int] | None = Field(default=None, min_length=1)
+    """Layer indices exported in `hidden_states` as `[rows, layers, hidden_size]`.
+    Nonnegative IDs use the model's EAGLE layer-boundary convention in ascending
+    order; `-1` denotes the final post-norm LM-head hidden state (placed last).
+    Nonnegative IDs require a model implementing `SupportsEagle3` and `PP == 1`.
     """
 
     return_topk_logprobs: int | None = Field(default=None, gt=0)
@@ -56,12 +56,20 @@ class AuxOutputConfig:
 
     @model_validator(mode="after")
     def _check_object_key_prefix(self) -> Self:
-        layers = self.intermediate_hidden_state_layer_ids
-        if layers is not None and (min(layers) < 0 or layers != sorted(set(layers))):
-            raise ValueError(
-                "intermediate_hidden_state_layer_ids must be nonnegative, unique, "
-                "and in ascending order."
-            )
+        layers = self.hidden_state_layer_ids
+        if layers is not None:
+            nonneg = [i for i in layers if i >= 0]
+            neg = [i for i in layers if i < 0]
+            if (
+                any(i != -1 for i in neg)
+                or len(neg) > 1
+                or (neg and layers[-1] != -1)
+                or nonneg != sorted(set(nonneg))
+            ):
+                raise ValueError(
+                    "hidden_state_layer_ids must have unique ascending nonnegative "
+                    "indices with optional trailing -1 for the final hidden state."
+                )
         prefix = self.object_key_prefix
         if prefix is not None and not (prefix and "/" not in prefix):
             raise ValueError("object_key_prefix must be non-empty and without '/'.")
@@ -73,13 +81,18 @@ class AuxOutputConfig:
         return self
 
     @property
+    def intermediate_hidden_state_layers(self) -> tuple[int, ...]:
+        """Nonnegative EAGLE tap layer IDs requested in `hidden_state_layer_ids`."""
+        if self.hidden_state_layer_ids is None:
+            return ()
+        return tuple(i for i in self.hidden_state_layer_ids if i >= 0)
+
+    @property
     def aux_fields(self) -> frozenset[str]:
         """Registry-managed auxiliary output fields enabled in shared objects."""
         fields: list[str] = []
-        if self.enable_return_hidden_states:
+        if self.enable_return_hidden_states or self.hidden_state_layer_ids is not None:
             fields.append("hidden_states")
-        if self.intermediate_hidden_state_layer_ids is not None:
-            fields.append("intermediate_hidden_states")
         if self.return_topk_logprobs is not None:
             fields.append("topk_logprobs")
         return frozenset(fields)

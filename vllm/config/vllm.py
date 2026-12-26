@@ -1462,11 +1462,11 @@ class VllmConfig:
                 "pipeline parallelism (PP > 1)."
             )
         if (
-            self.aux_output_config.intermediate_hidden_state_layer_ids is not None
+            self.aux_output_config.intermediate_hidden_state_layers
             and self.parallel_config.pipeline_parallel_size > 1
         ):
             raise ValueError(
-                "intermediate_hidden_state_layer_ids is incompatible with "
+                "Nonnegative hidden_state_layer_ids are incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
         # DCP shards only the KV cache: every DCP rank routes the full batch, and

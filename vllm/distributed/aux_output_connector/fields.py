@@ -23,7 +23,6 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 HIDDEN_STATES = "hidden_states"
-INTERMEDIATE_HIDDEN_STATES = "intermediate_hidden_states"
 TOPK_LOGPROBS = "topk_logprobs"
 TOPK_TOKEN_IDS = "topk_token_ids"
 
@@ -51,12 +50,14 @@ def _resolve_aux_layer_limit(
     return num_layers if isinstance(num_layers, int) else None
 
 
-def configure_intermediate_hidden_state_export(
+def configure_hidden_state_layer_export(
     model: torch.nn.Module, vllm_config: VllmConfig
 ) -> bool:
     """Configure model layer taps without changing a drafter's layer layout."""
-    layers = vllm_config.aux_output_config.intermediate_hidden_state_layer_ids
-    if layers is None:
+    layers = getattr(
+        vllm_config.aux_output_config, "intermediate_hidden_state_layers", ()
+    )
+    if not layers:
         return False
     from vllm.model_executor.models.interfaces import (
         get_eagle_decoder,
@@ -65,14 +66,12 @@ def configure_intermediate_hidden_state_export(
 
     parallel_cfg = getattr(vllm_config, "parallel_config", None)
     if getattr(parallel_cfg, "pipeline_parallel_size", 1) != 1:
-        raise ValueError("Intermediate hidden-state export requires PP=1.")
+        raise ValueError("Nonnegative hidden_state_layer_ids require PP=1.")
     if not supports_eagle3(model):
-        raise ValueError("Intermediate hidden-state export requires SupportsEagle3.")
+        raise ValueError("Nonnegative hidden_state_layer_ids require SupportsEagle3.")
     layer_limit = _resolve_aux_layer_limit(model, vllm_config)
     if layer_limit is not None and layers[-1] > layer_limit:
-        raise ValueError(
-            "intermediate_hidden_state_layer_ids exceed the model's layer count."
-        )
+        raise ValueError("hidden_state_layer_ids exceed the model's layer count.")
     spec = getattr(vllm_config, "speculative_config", None)
     if spec is not None and spec.uses_aux_hidden_states:
         from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
@@ -86,13 +85,12 @@ def configure_intermediate_hidden_state_export(
                 get_eagle3_aux_layers_from_config(spec)
                 or model.get_eagle3_default_aux_hidden_state_layers()
             )
-        if tuple(layers) != tuple(drafter_layers):
+        if layers != tuple(drafter_layers):
             raise ValueError(
-                "intermediate_hidden_state_layer_ids must match the drafter's "
-                "auxiliary layers."
+                "hidden_state_layer_ids must match the drafter's auxiliary layers."
             )
     else:
-        model.set_aux_hidden_state_layers(tuple(layers))
+        model.set_aux_hidden_state_layers(layers)
     return True
 
 
@@ -147,33 +145,43 @@ def _snapshot_hidden_states(
     return {HIDDEN_STATES: tensor}, meta
 
 
-def _snapshot_intermediate_hidden_states(
+def _snapshot_hidden_state_layers(
     num_rows: int,
     ctx: FieldCaptureContext,
     *,
     layer_ids: tuple[int, ...],
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-    states = ctx.aux_hidden_states
-    if states is None or len(states) != len(layer_ids):
-        raise ValueError(
-            "Intermediate hidden states do not match the configured layers."
-        )
-    if any(state.ndim != 2 or state.shape[0] < num_rows for state in states):
-        raise ValueError("Intermediate hidden states must cover all scheduled rows.")
-    rows = torch.stack([state[:num_rows] for state in states], dim=1)
-    tensor, meta = snapshot_field_tensor(
-        INTERMEDIATE_HIDDEN_STATES, rows, num_rows, copy=False
-    )
-    meta["intermediate_hidden_state_layer_ids"] = json.dumps(layer_ids)
-    return {INTERMEDIATE_HIDDEN_STATES: tensor}, meta
+    include_final = layer_ids[-1] == -1
+    num_intermediate = len(layer_ids) - int(include_final)
+    selected: list[torch.Tensor] = []
+    if num_intermediate > 0:
+        states = ctx.aux_hidden_states
+        if states is None or len(states) != num_intermediate:
+            raise ValueError("Hidden states do not match the configured layer IDs.")
+        if any(state.ndim != 2 or state.shape[0] < num_rows for state in states):
+            raise ValueError("Hidden states must cover all scheduled rows.")
+        selected.extend(state[:num_rows] for state in states)
+    if include_final:
+        if ctx.hidden_states is None:
+            raise ValueError(
+                "hidden_state_layer_ids=-1 requires LM-head hidden_states."
+            )
+        if ctx.hidden_states.ndim != 2 or ctx.hidden_states.shape[0] < num_rows:
+            raise ValueError("Hidden states must cover all scheduled rows.")
+        selected.append(ctx.hidden_states[:num_rows])
+    rows = torch.stack(selected, dim=1)
+    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, rows, num_rows, copy=False)
+    meta["hidden_state_layer_ids"] = json.dumps(layer_ids)
+    return {HIDDEN_STATES: tensor}, meta
 
 
-def _bind_intermediate_hidden_states(
+def _bind_hidden_states(
     model: torch.nn.Module, vllm_config: VllmConfig
 ) -> FieldSnapshot:
-    layers = vllm_config.aux_output_config.intermediate_hidden_state_layer_ids
-    assert layers is not None
-    return partial(_snapshot_intermediate_hidden_states, layer_ids=tuple(layers))
+    layers = getattr(vllm_config.aux_output_config, "hidden_state_layer_ids", None)
+    if layers is None:
+        return _snapshot_hidden_states
+    return partial(_snapshot_hidden_state_layers, layer_ids=tuple(layers))
 
 
 def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:
@@ -287,8 +295,7 @@ def _bind_topk_logprobs(
 
 
 FIELD_BINDERS: dict[str, FieldBinder] = {
-    HIDDEN_STATES: lambda _model, _vllm_config: _snapshot_hidden_states,
-    INTERMEDIATE_HIDDEN_STATES: _bind_intermediate_hidden_states,
+    HIDDEN_STATES: _bind_hidden_states,
     TOPK_LOGPROBS: FieldSpec(_bind_topk_logprobs, tp_collective=True),
 }
 

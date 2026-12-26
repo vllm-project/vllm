@@ -133,19 +133,20 @@ On Mooncake: `"mode": "standalone-store"` and `"global_segment_size": 0` in the 
 | `AuxOutputConfig` field | Meaning |
 | --- | --- |
 | `enable_return_routed_experts` | Capture routed experts. |
-| `intermediate_hidden_state_layer_ids` | Export ordered intermediate layers as `intermediate_hidden_states`; requires `object_key_prefix`. See [intermediate hidden states](#intermediate-hidden-states). |
+| `hidden_state_layer_ids` | Select layer indices exported in `hidden_states` (`[rows, layers, hidden_size]`); `-1` selects the final post-norm LM-head input. Requires `object_key_prefix`. See [hidden state layers](#hidden-state-layers). |
 | `object_key_prefix` | Delivers every request's rows as objects instead of inline, scoped by `cache_salt`. Non-empty, without `/`; the first segment of every key. |
 | `object_store` | `"mooncake"` (default), or the qualified name of a class implementing `AuxObjectStore`, `create` included ([the store](#the-store)). |
 | `object_store_extra_config` | Keyword arguments of the store's `create`. Mooncake: `"config_path"`, its configuration file (default `MOONCAKE_CONFIG_PATH`); `"hard_pin"`, pin objects in memory (default `false`). |
 
 With `object_key_prefix` and `enable_return_routed_experts` set, the engine refuses to start without prefix caching, and when a KV cache group uses prefix replay (DeepSeek-V4.1 sliding-window bounded replay recomputes the window instead of hitting it; pass `--no-swa-bounded-replay`). Every other KV cache layout is accepted: sliding window, Mamba and linear attention, sink and R-SWA full attention, HiSparse, partial hash hits and hash look-ahead. The checks of routed experts themselves apply as before.
 
-## Intermediate hidden states
+## Hidden state layers
 
-Set `AuxOutputConfig.intermediate_hidden_state_layer_ids` to export selected
-model layers as the `intermediate_hidden_states` field. The default `None`
-leaves layer export disabled. This field can be enabled independently of final
-hidden states and routed experts.
+Set `AuxOutputConfig.hidden_state_layer_ids` to select which model layers are
+exported in the existing `hidden_states` field. When `hidden_state_layer_ids`
+is `None` and `enable_return_hidden_states=True`, `hidden_states` keeps its 2D
+`[rows, hidden_size]` final-layer format. When `hidden_state_layer_ids` is set,
+`hidden_states` has shape `[rows, layers, hidden_size]` in the configured order.
 
 ```python
 from vllm import LLM, SamplingParams
@@ -159,32 +160,32 @@ llm = LLM(
     model="Qwen/Qwen3-0.6B",
     aux_output_config=AuxOutputConfig(
         object_key_prefix="layer-export-job",  # Fresh on each engine start.
-        intermediate_hidden_state_layer_ids=[1, 2],
+        hidden_state_layer_ids=[1, 2, -1],
     ),
 )
 output = llm.generate("Hello", SamplingParams(max_tokens=8))[0].outputs[0]
 store = create_aux_object_store("mooncake", {})
 layers, token_ids, positions = read_aux_tensors(
-    store, output.aux_objects, "intermediate_hidden_states"
+    store, output.aux_objects, "hidden_states"
 )
 ```
 
-Configure Mooncake as described in [the store](#the-store). `layers` has shape
-`[rows, layers, hidden_size]`, with the layer axis in the configured order and
-the model tap's dtype restored by the reader. Objects also record the JSON
-`intermediate_hidden_state_layer_ids` metadata. The existing object listings,
-prefix sharing and reader position selection apply to this field.
+Configure Mooncake as described in [the store](#the-store). The reader restores
+the tensor dtype automatically, and objects record the JSON
+`hidden_state_layer_ids` metadata. The existing object listings, prefix sharing
+and reader position selection apply unchanged.
 
-Layer IDs must be nonnegative, unique and ascending, and use the model's EAGLE
-layer-boundary convention. For Qwen3, boundary `0` is the embedding input and
+Nonnegative layer IDs must be unique and ascending, using the model's EAGLE
+layer-boundary convention (for Qwen3, boundary `0` is the embedding input and
 boundary `i` is the residual stream after `i` decoder layers, before final
-normalization. `hidden_states` is the separate final LM-head input.
+normalization). An optional trailing `-1` selects the final post-norm LM-head
+hidden state in the same `hidden_states` tensor.
 
-Layer export requires object-store delivery, Model Runner V2, a model implementing
-`SupportsEagle3`, and pipeline parallel size 1. An EAGLE3 drafter is not
-required. When a drafter consumes auxiliary hidden states, the exported layer
-IDs must match its configured taps. Capturing additional layers adds GPU
-snapshots, GPU-to-CPU transfers and storage payload.
+Nonnegative layer IDs require object-store delivery, Model Runner V2, a model
+implementing `SupportsEagle3`, and pipeline parallel size 1. An EAGLE3 drafter
+is not required. When a drafter consumes auxiliary hidden states, the
+nonnegative layer IDs must match its configured taps. Capturing additional
+layers adds GPU snapshots, GPU-to-CPU transfers and storage payload.
 
 ## Supported models
 
