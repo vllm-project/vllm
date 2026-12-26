@@ -110,8 +110,8 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
         json!([
             null,
             {
-                "43": {"logprob": -1.5, "rank": 3, "decoded_token": ""},
-                "99": {"logprob": -0.25, "rank": 1, "decoded_token": ""},
+                "43": {"logprob": -1.5, "rank": 3, "decoded_token": null},
+                "99": {"logprob": -0.25, "rank": 1, "decoded_token": null},
             },
         ])
     );

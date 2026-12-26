@@ -291,6 +291,14 @@ def mc() -> MultiConnector:
     return mc
 
 
+def test_preemption_requires_all_connectors(mc: MultiConnector):
+    first, second = cast(list[MagicMock], mc._connectors)
+    first.can_preempt.return_value = True
+    second.can_preempt.side_effect = lambda rid: rid != "busy"
+    assert not mc.can_preempt("busy")
+    assert mc.can_preempt("idle")
+
+
 @pytest.mark.parametrize("chosen", [0, 1])
 def test_loaded_groups_follow_the_connector_serving_the_request(mc, chosen):
     request = MagicMock(request_id="request")
