@@ -7,7 +7,7 @@ from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from huggingface_hub.errors import OfflineModeIsEnabled
+from huggingface_hub.errors import GatedRepoError
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
@@ -251,11 +251,17 @@ async def test_serving_completion_resolver_raises(mock_serving_setup, monkeypatc
 
     raising_model = "org/lora-repo"
     hf_api = MagicMock()
-    hf_api.list_repo_files.side_effect = OfflineModeIsEnabled("offline mode")
+    hf_api.list_repo_files.return_value = ["adapter_config.json"]
+    hf_api.snapshot_download.side_effect = GatedRepoError(
+        "gated repo", response=MagicMock()
+    )
     monkeypatch.setattr(hf_hub_resolver, "hf_api", lambda: hf_api)
     serving_completion.models.lora_resolvers.insert(
         0, hf_hub_resolver.HfHubResolver([raising_model])
     )
+    next_resolver = MagicMock(spec=LoRAResolver)
+    next_resolver.resolve_lora = AsyncMock(return_value=None)
+    serving_completion.models.lora_resolvers.append(next_resolver)
     req = CompletionRequest(
         model=raising_model,
         prompt="what is 1+1?",
@@ -263,6 +269,8 @@ async def test_serving_completion_resolver_raises(mock_serving_setup, monkeypatc
 
     response = await serving_completion.create_completion(req)
 
+    hf_api.snapshot_download.assert_called_once()
+    next_resolver.resolve_lora.assert_awaited_once_with(MODEL_NAME, raising_model)
     mock_engine.add_lora.assert_not_awaited()
     mock_engine.generate.assert_not_called()
 
