@@ -524,6 +524,12 @@ class SingleTypeKVCacheManager(ABC):
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
 
+    def skip_unread_blocks(self, request_id: str, num_request_tokens: int) -> None:
+        """Leave uncached the loaded blocks that a request of `num_request_tokens`
+        never reads: its hit does not need them, so the connector may not have
+        written them."""
+        return None
+
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
     ) -> list[KVCacheBlock]:
@@ -1691,6 +1697,15 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
+
+    def skip_unread_blocks(self, request_id: str, num_request_tokens: int) -> None:
+        num_unread_blocks = min(
+            self.get_num_skipped_tokens(num_request_tokens) // self.block_size,
+            len(self.req_to_blocks[request_id]),
+        )
+        self.num_cached_block[request_id] = max(
+            self.num_cached_block[request_id], num_unread_blocks
+        )
 
     @classmethod
     def find_longest_cache_hit(
