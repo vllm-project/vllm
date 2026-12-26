@@ -227,14 +227,16 @@ class UMBPNamespace:
 
     @classmethod
     def configured(cls, vllm_config: Any) -> UMBPNamespace | None:
-        """Return the explicit `key_namespace`, or None when it is derived."""
+        """Return an opaque explicit namespace, or None when it is derived."""
         extra = vllm_config.kv_transfer_config.kv_connector_extra_config
         configured = extra.get("key_namespace", "auto")
         if configured == "auto":
             return None
         if not isinstance(configured, str) or not configured:
             raise ValueError("key_namespace must be a non-empty string or 'auto'")
-        return cls(configured)
+        # Keep custom values out of the auto namespace and rank-key fields.
+        digest = hashlib.sha256(configured.encode()).hexdigest()
+        return cls(f"explicit:{digest}")
 
     @classmethod
     def from_vllm_config(
@@ -265,12 +267,31 @@ class UMBPNamespace:
                 "revision": getattr(draft_model_config, "revision", None),
             }
         )
+        attention_config = getattr(vllm_config, "attention_config", None)
+        cache_config = vllm_config.cache_config
+        from vllm import envs
+
         fields = {
             "model": getattr(model_config, "model", ""),
             "revision": getattr(model_config, "revision", None),
             "model_config": _model_fingerprint(model_config),
-            "block_size": vllm_config.cache_config.block_size,
+            "block_size": cache_config.block_size,
+            "kv_cache_dtype": str(getattr(cache_config, "cache_dtype", None)),
             "cache_layout": getattr(kv_cache_config, "kv_cache_layout", None),
+            "rocm_shuffle_kv_cache_layout": envs.VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT,
+            "attention_backends": {
+                "backend": str(getattr(attention_config, "backend", None)),
+                "backend_per_kind": getattr(
+                    attention_config, "backend_per_kind", {}
+                ),
+                "indexer_kv_dtype": getattr(
+                    attention_config, "indexer_kv_dtype", None
+                ),
+            },
+            "cache_tensors": [
+                {"layers": tensor.layers, "block_stride": tensor.block_stride}
+                for tensor in kv_cache_config.kv_cache_tensors
+            ],
             "groups": [
                 {
                     "layers": group.layer_names,
@@ -287,15 +308,12 @@ class UMBPNamespace:
             "pp": parallel_config.pipeline_parallel_size,
             "pcp": getattr(parallel_config, "prefill_context_parallel_size", 1),
             "dcp": getattr(parallel_config, "decode_context_parallel_size", 1),
-            "layout_version": 2,
+            "layout_version": 3,
         }
         if speculative is not None:
-            # Added only when set, so namespaces without a drafter are unchanged.
             fields["speculative"] = speculative
         if _engine_may_load_foreign_kv(vllm_config):
-            # Bytes another connector loaded can be stored here too. Keep them
-            # out of the namespace that UMBP-only engines restore as canonical
-            # KV. Added only when set, so UMBP-only namespaces are unchanged.
+            # Keep bytes loaded by sibling connectors out of canonical pools.
             fields["foreign_kv"] = True
         payload = json.dumps(
             fields, sort_keys=True, separators=(",", ":"), default=str
