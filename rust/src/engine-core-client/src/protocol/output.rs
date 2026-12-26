@@ -164,6 +164,9 @@ pub struct EngineCoreOutput {
     /// when `--enable-prefill-progress` is on. See [`Self::is_progress_only`].
     #[serde(default)]
     pub remaining_prefill_tokens: Option<u64>,
+    /// The scheduler dropped this streaming input before merging its prompt.
+    #[serde(default)]
+    pub streaming_update_dropped: bool,
 }
 
 /// One entry of an auxiliary-output object listing: token positions
@@ -732,6 +735,7 @@ mod tests {
                             watermarking: None,
                             aux_objects: None,
                             remaining_prefill_tokens: None,
+                            streaming_update_dropped: false,
                         },
                     ],
                     scheduler_stats: None,
