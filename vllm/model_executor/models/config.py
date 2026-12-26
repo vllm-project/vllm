@@ -635,10 +635,12 @@ class Gemma4Config(VerifyAndUpdateConfig):
             )
         elif vllm_config.attention_config.backend is None:
             backend = AttentionBackendEnum.TRITON_ATTN
-            if (
-                vllm_config.cache_config.cache_dtype == "nvfp4"
-                and MODELS_CONFIG_MAP.get(model_config.architecture)
-                in (Gemma4Config, Gemma4ForConditionalGenerationConfig)
+            if vllm_config.cache_config.cache_dtype in (
+                "nvfp4",
+                "nvfp4_4over6",
+            ) and MODELS_CONFIG_MAP.get(model_config.architecture) in (
+                Gemma4Config,
+                Gemma4ForConditionalGenerationConfig,
             ):
                 backend = AttentionBackendEnum.FLASHINFER
             vllm_config.attention_config.backend = backend
