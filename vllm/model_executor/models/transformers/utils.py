@@ -19,6 +19,7 @@
 import inspect
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 from itertools import chain
 from operator import attrgetter
 from pathlib import Path
@@ -519,10 +520,29 @@ def has_bidirectional_attention(model: nn.Module) -> bool:
     return any(not getattr(module, "is_causal", True) for module in model.modules())
 
 
-def get_default_seq_pooling_type(model_config: "ModelConfig") -> "SequencePoolingType":
-    """`CLS` for encoders and `LAST` for decoders, like vLLM's own pooling models."""
+def get_pooling_model_info(
+    model_config: "ModelConfig", architecture: str
+) -> tuple["SequencePoolingType", int | None]:
+    """Return the default pooling type and usable learned position count."""
+    from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
+
     with torch.device("meta"):
+        # Transformers writes runtime settings back to the config.
         model = AutoModel.from_config(
-            model_config.hf_config, trust_remote_code=model_config.trust_remote_code
+            deepcopy(model_config.hf_config),
+            dtype=model_config.dtype,
+            attn_implementation=VLLM_ATTN_IMPL,
+            trust_remote_code=model_config.trust_remote_code,
         )
-    return "CLS" if has_bidirectional_attention(model) else "LAST"
+    embeddings = getattr(model, "embeddings", None)
+    positions = getattr(embeddings, "position_embeddings", None)
+    limit = None
+    if isinstance(positions, nn.Embedding):
+        limit = positions.num_embeddings
+        # Only wrappers using LegacyMixin shift the supplied positions.
+        if positions.padding_idx is not None and architecture in (
+            "TransformersEmbeddingModel",
+            "TransformersForSequenceClassification",
+        ):
+            limit -= positions.padding_idx + 1
+    return ("CLS" if has_bidirectional_attention(model) else "LAST"), limit

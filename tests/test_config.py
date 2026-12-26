@@ -22,6 +22,7 @@ from huggingface_hub import ResolvedRevision, constants
 from pydantic import ValidationError
 
 import vllm.config.vllm as vllm_config_module
+from tests.config_utils import create_test_model_config
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.compilation.backends import VllmBackend
@@ -4702,6 +4703,82 @@ def test_get_and_verify_max_len(
     else:
         actual_max_len = model_config.get_and_verify_max_len(max_model_len)
         assert actual_max_len == expected_max_len
+
+
+@pytest.mark.parametrize("model_impl", ["auto", "transformers"])
+@pytest.mark.parametrize(
+    ("model_type", "architecture", "pad_token_id", "encoder_len", "expected"),
+    [
+        ("bert", "BertModel", 0, 64, 32),
+        ("bert", "BertForMaskedLM", 0, 64, 32),
+        ("roberta", "RobertaModel", 1, None, 30),
+        ("roberta", "RobertaForCausalLM", 1, 64, 32),
+        ("roberta", "RobertaForSequenceClassification", 0, 64, 31),
+        ("roberta", "RobertaModel", 1, 16, 16),
+        ("xlm-roberta", "XLMRobertaModel", 1, 64, 30),
+        ("camembert", "CamembertModel", 1, None, 30),
+    ],
+)
+def test_pooling_position_limit(
+    tmp_path, model_impl, model_type, architecture, pad_token_id, encoder_len, expected
+):
+    from transformers import AutoConfig
+
+    AutoConfig.for_model(
+        model_type,
+        architectures=[architecture],
+        max_position_embeddings=32,
+        pad_token_id=pad_token_id,
+    ).save_pretrained(tmp_path)
+    if encoder_len is not None:
+        (tmp_path / "sentence_bert_config.json").write_text(
+            json.dumps({"max_seq_length": encoder_len})
+        )
+
+    config = ModelConfig(model=str(tmp_path), runner="pooling", model_impl=model_impl)
+    assert config.max_model_len == expected
+    assert config.get_and_verify_max_len(-1) == expected
+    assert config.get_and_verify_max_len(expected) == expected
+    assert config.get_and_verify_max_len(8) == 8
+    with pytest.raises(ValueError, match="max_model_len"):
+        config.get_and_verify_max_len(expected + 1)
+
+
+@pytest.mark.parametrize("model_impl", ["auto", "transformers"])
+def test_pooling_scaled_rope(model_impl):
+    from transformers import ModernBertConfig
+
+    hf_config = ModernBertConfig(
+        architectures=["ModernBertModel"],
+        max_position_embeddings=32,
+        rope_parameters={
+            "full_attention": {"rope_type": "linear", "factor": 2.0},
+            "sliding_attention": {"rope_type": "linear", "factor": 2.0},
+        },
+    )
+    config = create_test_model_config(
+        hf_config, runner="pooling", model_impl=model_impl
+    )
+    assert config.max_model_len == 64
+    assert config.get_and_verify_max_len(64) == 64
+
+
+@pytest.mark.parametrize("checkpoint_dtype", [torch.int8, torch.float8_e4m3fn])
+def test_converted_pooling_model_runtime_config(checkpoint_dtype):
+    from transformers import LlamaConfig
+
+    hf_config = LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        num_hidden_layers=1,
+        dtype=checkpoint_dtype,
+    ).to_dict()
+    hf_config["attn_implementation"] = "flash_attention_2"
+    config = create_test_model_config(
+        hf_config, runner="pooling", model_impl="transformers", dtype="float16"
+    )
+    assert config.dtype == torch.float16
+    assert config.hf_config.dtype == checkpoint_dtype
+    assert config.hf_config._attn_implementation == "flash_attention_2"
 
 
 @pytest.mark.parametrize("max_model_len", [None, 1024])
