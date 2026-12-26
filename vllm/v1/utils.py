@@ -300,7 +300,6 @@ _RUST_FRONTEND_ENV_ARGS = {
     "allow_runtime_lora_updating": "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
     "max_n_sequences": "VLLM_MAX_N_SEQUENCES",
     "max_completion_prompts": "VLLM_MAX_COMPLETION_PROMPTS",
-    "enable_cohere_api": "VLLM_ENABLE_COHERE_API",
     "enable_responses_api_store": "VLLM_ENABLE_RESPONSES_API_STORE",
     "use_modelscope": "VLLM_USE_MODELSCOPE",
     "enforce_strict_tool_calling": "VLLM_ENFORCE_STRICT_TOOL_CALLING",
@@ -420,6 +419,11 @@ def rust_frontend_args(
         if value == math.inf:
             value = sys.float_info.max
         args_dict[key] = value
+
+    from vllm.entrypoints.common.cli_args import resolve_enable_cohere_api
+
+    if resolve_enable_cohere_api(getattr(args, "enable_cohere_api", False)):
+        args_dict["enable_cohere_api"] = True
 
     return args_dict
 

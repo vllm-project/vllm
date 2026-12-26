@@ -3629,8 +3629,8 @@ fn unsupported_env_settings_fail_startup() {
 }
 
 /// Python switches that the Rust frontend implements only when off, such as
-/// `VLLM_ENABLE_COHERE_API`, accept the off value and fail startup on, on
-/// both paths.
+/// `--enable-cohere-api` and its deprecated `VLLM_ENABLE_COHERE_API`, accept
+/// the off value and fail startup on both paths.
 #[test]
 fn env_switches_accept_only_the_implemented_position() {
     let serve = |flag: &str, value: &str| {
@@ -3655,18 +3655,25 @@ fn env_switches_accept_only_the_implemented_position() {
         for value in ["1", "2", "true"] {
             serve(flag, value).unwrap_err();
         }
-        // The error names the variable Python reads the switch from.
+        // The error names the variable Python reads the switch from, and the
+        // flag too when the argument is not hidden.
         let error = json(key, true).unwrap_err();
         let env = format!("VLLM_{}", key.to_uppercase());
-        assert!(error.starts_with(&env), "{key}: {error}");
+        assert!(error.contains(&env), "{key}: {error}");
     }
 
     expect![[r#"
-        error: invalid value '1' for '--enable-cohere-api <ENABLE_COHERE_API>': only off is implemented in Rust frontend, not on
+        error: invalid value '1' for '--enable-cohere-api [<ENABLE_COHERE_API>]': only off is implemented in Rust frontend, not on
 
         For more information, try '--help'.
     "#]].assert_eq(&serve("--enable-cohere-api", "1").unwrap_err());
-    expect!["VLLM_ENABLE_COHERE_API: only off is implemented in Rust frontend, not on"]
+    // Python's flag takes no value, so the bare flag means on.
+    let bare = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B", "--enable-cohere-api"])
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(bare, serve("--enable-cohere-api", "1").unwrap_err());
+    expect!["--enable-cohere-api / VLLM_ENABLE_COHERE_API: only off is implemented in Rust frontend, not on"]
         .assert_eq(&json("enable_cohere_api", true).unwrap_err());
 
     // Python parses `VLLM_USE_MODELSCOPE` as

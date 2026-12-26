@@ -300,6 +300,35 @@ def test_enable_auto_choice_passes_with_tool_call_parser(serve_parser):
     validate_parsed_serve_args(args)
 
 
+@pytest.mark.parametrize(
+    ("cli_args", "expected"),
+    [([], False), (["--enable-cohere-api"], True)],
+)
+def test_enable_cohere_api(serve_parser, cli_args, expected):
+    args = serve_parser.parse_args(args=cli_args)
+    validate_parsed_serve_args(args)
+    assert args.enable_cohere_api is expected
+
+
+@pytest.mark.parametrize(
+    ("env", "flag", "expected"),
+    [
+        (None, False, False),
+        (None, True, True),
+        ("1", False, True),
+        ("0", False, False),
+        ("0", True, True),
+    ],
+)
+def test_resolve_enable_cohere_api(monkeypatch, env, flag, expected):
+    if env is None:
+        monkeypatch.delenv("VLLM_ENABLE_COHERE_API", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ENABLE_COHERE_API", env)
+
+    assert cli_args_module.resolve_enable_cohere_api(flag) is expected
+
+
 def test_auto_tool_choice_with_reasoning_parser_passes(serve_parser):
     """Auto tool choice combined with a reasoning parser is supported.
 
