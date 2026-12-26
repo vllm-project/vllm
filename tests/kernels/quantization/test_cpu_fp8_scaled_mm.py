@@ -6,6 +6,7 @@ Covers:
   * fp8_scaled_mm_cpu (W8A16)
   * fp8_scaled_mm_with_quant (W8A8)
   * mxfp4_scaled_mm_cpu (W4A16)
+  * MXFP8 linear kernels
 
 Run `pytest tests/kernels/quantization/test_cpu_fp8_scaled_mm.py -v`.
 """
@@ -14,6 +15,7 @@ import pytest
 import torch
 
 from vllm import _cpu_ops as ops
+from vllm.model_executor.kernels.linear import init_mxfp8_linear_kernel
 from vllm.model_executor.kernels.linear.fp8.base import (
     Fp8LinearLayerConfig,
 )
@@ -24,6 +26,14 @@ from vllm.model_executor.kernels.linear.fp8.cpu import (
 )
 from vllm.model_executor.kernels.linear.mxfp4 import MxFp4LinearLayerConfig
 from vllm.model_executor.kernels.linear.mxfp4.cpu import CPUMxFp4LinearKernel
+from vllm.model_executor.kernels.linear.mxfp8 import Mxfp8LinearLayerConfig
+from vllm.model_executor.kernels.linear.mxfp8.cpu import (
+    CPUMxfp8LinearKernel,
+    CPUMxfp8W8A8LinearKernel,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    dequant_mxfp8_to_bf16,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
@@ -694,10 +704,11 @@ def dequantize_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     not ops._supports_cpu_mxfp4_w4a16, reason="mxfp4_scaled_mm_cpu op not available"
 )
 @pytest.mark.parametrize("M", [1, 33, 128])
-@pytest.mark.parametrize("N,K", [(32, 64), (4096, 2560)])
+@pytest.mark.parametrize("N,K", [(32, 64), (80, 64), (4096, 2560)])
 @pytest.mark.parametrize("use_bias", [False, True])
 def test_cpu_mxfp4_linear_kernel(M: int, N: int, K: int, use_bias: bool):
-    """CPUMxFp4LinearKernel against a dequantized reference."""
+    """CPUMxFp4LinearKernel against a dequantized reference, including N not a
+    multiple of the 32-row tile (e.g. a vocab-parallel lm_head shard)."""
     torch.manual_seed(0)
     out_dtype = torch.bfloat16
     x = torch.randn(M, K, dtype=out_dtype)
@@ -715,6 +726,7 @@ def test_cpu_mxfp4_linear_kernel(M: int, N: int, K: int, use_bias: bool):
         MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic)
     )
     layer = torch.nn.Module()
+    layer.output_size_per_partition = N
     layer.register_parameter(
         "weight", torch.nn.Parameter(packed.clone(), requires_grad=False)
     )
@@ -729,6 +741,8 @@ def test_cpu_mxfp4_linear_kernel(M: int, N: int, K: int, use_bias: bool):
     kernel_out = kernel.apply_weights(layer, x, layer.bias)
 
     assert kernel_out.dtype == out_dtype
+    # TP gathers the output (e.g. lm_head logits), which needs it contiguous.
+    assert kernel_out.is_contiguous()
     torch.testing.assert_close(kernel_out, ref_out, rtol=0.02, atol=0.05)
 
 
@@ -752,3 +766,68 @@ def test_cpu_mxfp4_linear_kernel_rejects_fp32():
     )
     with pytest.raises(ValueError, match="bfloat16/float16"):
         kernel.process_weights_after_loading(layer)
+
+
+def _mxfp8_layer(N: int, K: int, use_bias: bool) -> torch.nn.Module:
+    layer = torch.nn.Module()
+    layer.params_dtype = torch.bfloat16
+    weight = (torch.randn(N, K) * 4).to(torch.float8_e4m3fn)
+    scale = torch.randint(118, 126, (N, K // 32), dtype=torch.uint8)
+    bias = torch.randn(N, dtype=torch.bfloat16) if use_bias else None
+    layer.register_parameter("weight", torch.nn.Parameter(weight, requires_grad=False))
+    layer.register_parameter(
+        "weight_scale", torch.nn.Parameter(scale, requires_grad=False)
+    )
+    layer.register_parameter(
+        "bias", None if bias is None else torch.nn.Parameter(bias, requires_grad=False)
+    )
+    return layer
+
+
+def _mxfp8_reference(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+    weight = dequant_mxfp8_to_bf16(layer.weight, layer.weight_scale).float()
+    bias = None if layer.bias is None else layer.bias.float()
+    return torch.nn.functional.linear(x.float(), weight, bias).to(x.dtype)
+
+
+@pytest.mark.parametrize("M", [1, 33, 128])
+@pytest.mark.parametrize("N,K", [(32, 64), (4608, 1536)])
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_cpu_mxfp8_linear_kernel(M: int, N: int, K: int, use_bias: bool):
+    """MXFP8 selects a CPU kernel, and the BF16 path is exact up to rounding."""
+    torch.manual_seed(0)
+    expected = (
+        CPUMxfp8W8A8LinearKernel if ops.cpu_has_amx_fp8() else CPUMxfp8LinearKernel
+    )
+    assert type(init_mxfp8_linear_kernel(weight_shape=(N, K))) is expected
+
+    layer = _mxfp8_layer(N, K, use_bias)
+    x = torch.randn(M, K, dtype=torch.bfloat16)
+    ref_out = _mxfp8_reference(layer, x)
+    kernel = CPUMxfp8LinearKernel(Mxfp8LinearLayerConfig(weight_shape=(N, K)))
+    kernel.process_weights_after_loading(layer)
+
+    torch.testing.assert_close(
+        kernel.apply_weights(layer, x, layer.bias), ref_out, rtol=1.6e-2, atol=1e-1
+    )
+
+
+@requires_cpu_fp8_w8a8
+@pytest.mark.parametrize("M", W8A8_M_SIZES)
+@pytest.mark.parametrize("N,K", [(64, 128), (4608, 1536)])
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_cpu_mxfp8_w8a8_linear_kernel(M: int, N: int, K: int, use_bias: bool):
+    """AMX-FP8 MXFP8 path against a reference with the same per-token FP8
+    activation quantization."""
+    torch.manual_seed(0)
+    layer = _mxfp8_layer(N, K, use_bias)
+    x = torch.randn(M, K, dtype=torch.bfloat16)
+    x_scale = x.float().abs().amax(-1, keepdim=True).clamp_min(1e-12) / FP8_MAX
+    x_q = ((x.float() / x_scale).to(torch.float8_e4m3fn).float() * x_scale).to(x.dtype)
+    ref_out = _mxfp8_reference(layer, x_q)
+    kernel = CPUMxfp8W8A8LinearKernel(Mxfp8LinearLayerConfig(weight_shape=(N, K)))
+    kernel.process_weights_after_loading(layer)
+
+    torch.testing.assert_close(
+        kernel.apply_weights(layer, x, layer.bias), ref_out, rtol=1.6e-2, atol=1e-1
+    )

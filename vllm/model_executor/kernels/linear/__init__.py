@@ -211,6 +211,10 @@ from vllm.model_executor.kernels.linear.mxfp8.aiter import (
 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
     B12xMxfp8LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp8.cpu import (
+    CPUMxfp8LinearKernel,
+    CPUMxfp8W8A8LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp8.deep_gemm import (
     DeepGemmMxfp8BmmLinearKernel,
 )
@@ -525,6 +529,10 @@ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
         XPUMxFp8LinearKernel,
         TorchMxFp8LinearKernel,
         EmulationMxfp8LinearKernel,
+    ],
+    PlatformEnum.CPU: [
+        CPUMxfp8W8A8LinearKernel,
+        CPUMxfp8LinearKernel,
     ],
 }
 
