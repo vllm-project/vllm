@@ -56,24 +56,6 @@ class K2HorizonToolParser(ToolParser):
     _ARG_VALUE_START = "<ifm|arg_value>"
     _ARG_VALUE_END = "</ifm|arg_value>"
 
-    _TOOL_CALL_RE = re.compile(
-        re.escape(_TOOL_CALL_START) + r"(.*?)" + re.escape(_TOOL_CALL_END),
-        re.DOTALL,
-    )
-    _ARG_RE = re.compile(
-        re.escape(_ARG_KEY_START)
-        + r"(.*?)"
-        + re.escape(_ARG_KEY_END)
-        + r"\s*(?:"
-        + re.escape(_ARG_TYPE_START)
-        + r"(.*?)"
-        + re.escape(_ARG_TYPE_END)
-        + r"\s*)?"
-        + re.escape(_ARG_VALUE_START)
-        + r"(.*?)"
-        + re.escape(_ARG_VALUE_END),
-        re.DOTALL,
-    )
     _ARG_MARKERS = (
         _ARG_KEY_START,
         _ARG_KEY_END,
@@ -81,6 +63,43 @@ class K2HorizonToolParser(ToolParser):
         _ARG_TYPE_END,
         _ARG_VALUE_START,
         _ARG_VALUE_END,
+    )
+    _ARG_METADATA_TEXT = (
+        r"(?:(?!"
+        + "|".join(
+            (
+                re.escape(_ARG_KEY_START),
+                re.escape(_ARG_KEY_END),
+                re.escape(_ARG_TYPE_START),
+                re.escape(_ARG_TYPE_END),
+                re.escape(_ARG_VALUE_START),
+                re.escape(_ARG_VALUE_END),
+            )
+        )
+        + r").)*?"
+    )
+
+    _TOOL_CALL_RE = re.compile(
+        re.escape(_TOOL_CALL_START) + r"(.*?)" + re.escape(_TOOL_CALL_END),
+        re.DOTALL,
+    )
+    _ARG_RE = re.compile(
+        re.escape(_ARG_KEY_START)
+        + r"("
+        + _ARG_METADATA_TEXT
+        + r")"
+        + re.escape(_ARG_KEY_END)
+        + r"\s*(?:"
+        + re.escape(_ARG_TYPE_START)
+        + r"("
+        + _ARG_METADATA_TEXT
+        + r")"
+        + re.escape(_ARG_TYPE_END)
+        + r"\s*)?"
+        + re.escape(_ARG_VALUE_START)
+        + r"(.*?)"
+        + re.escape(_ARG_VALUE_END),
+        re.DOTALL,
     )
 
     def __init__(
@@ -213,7 +232,18 @@ class K2HorizonToolParser(ToolParser):
         body: str,
         request: ToolParserRequest,
     ) -> tuple[str, dict[str, Any]]:
-        raw_call = json.loads(body.strip())
+        cleaned = body.strip()
+        try:
+            raw_call = json.loads(cleaned)
+        except json.JSONDecodeError:
+            # K2-Horizon frequently appends a stray </ifm|arg_value> after a
+            # complete JSON tool-call object when tool_call_format="json".
+            if not cleaned.endswith(cls._ARG_VALUE_END):
+                raise
+            trimmed = cleaned[: -len(cls._ARG_VALUE_END)].rstrip()
+            if trimmed.startswith(cls._ARG_VALUE_START):
+                trimmed = trimmed[len(cls._ARG_VALUE_START) :].lstrip()
+            raw_call = json.loads(trimmed)
         if not isinstance(raw_call, dict):
             raise ValueError("IFM JSON tool call must be an object.")
 
@@ -262,8 +292,8 @@ class K2HorizonToolParser(ToolParser):
                 explicit_type = explicit_type.strip()
             if tool_format == "xml" and explicit_type is not None:
                 raise ValueError("Unexpected type tag in IFM XML tool call.")
-            if tool_format == "xml_typed" and not explicit_type:
-                raise ValueError("IFM typed XML argument is missing a type.")
+            if tool_format == "xml_typed" and explicit_type == "":
+                raise ValueError("IFM typed XML argument has an empty type.")
             arguments[arg_name] = cls._coerce_xml_value(
                 match.group(3),
                 properties.get(arg_name),
