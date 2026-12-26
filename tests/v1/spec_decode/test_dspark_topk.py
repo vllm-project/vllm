@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+
 import pytest
 import torch
 from torch import nn
@@ -14,6 +16,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
     nvfp4_gathered_bias,
 )
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
+from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -31,6 +34,32 @@ def _markov_head(weight: torch.Tensor) -> DSparkMarkovHead:
     head.markov_w2._retain_weight_for_gather = False
     head.markov_w2.is_w4a16_nvfp4 = False
     return head
+
+
+def test_dspark_rnn_markov_carries_state_between_steps(dist_init):
+    # One latent channel. A gate of 3/4 distinguishes the old state from
+    # the candidate, tanh(token embedding + first hidden feature).
+    head = DSparkMarkovHead(4, 3, 1, "markov_head", rnn_hidden_size=2)
+    weights = {
+        "markov_w1.weight": torch.tensor([[0.0], [0.5], [-0.5], [1.0]]),
+        "joint_proj.weight": torch.tensor(
+            [[0.0, 0.0, 0.0, 0.0], [0.0, 1.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0]]
+        ),
+        "joint_proj.bias": torch.tensor([math.log(3.0), 0.0, 0.25]),
+    }
+    AutoWeightsLoader(head).load_weights(weights.items())
+    assert head.joint_proj is not None
+    head.joint_proj.quant_method.process_weights_after_loading(head.joint_proj)
+    tokens = torch.tensor([1, 2])
+    hidden = torch.tensor([[0.5, 0.0], [-0.5, -0.5]])
+    first, state = head.step(tokens, hidden, None)
+    torch.testing.assert_close(first, torch.tensor([[0.25], [-0.25]]).tanh())
+    expected = torch.tensor([[1.0], [-1.0]]).tanh() / 4
+    torch.testing.assert_close(state, expected)
+    second, state = head.step(tokens, -hidden, state)
+    expected_output = (expected + torch.tensor([[0.25], [0.75]])).tanh()
+    torch.testing.assert_close(second, expected_output)
+    torch.testing.assert_close(state, 0.75 * expected)
 
 
 def test_gathered_markov_bias_overwrites_dense_logits():
