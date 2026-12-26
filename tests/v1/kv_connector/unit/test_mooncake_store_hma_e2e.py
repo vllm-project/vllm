@@ -27,7 +27,15 @@ from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
     _ADDR1,
     _rank_local_db,
 )
-from tests.v1.kv_connector.unit.utils import as_pipeline_stage, as_single_stage
+from tests.v1.kv_connector.unit.utils import (
+    as_pipeline_stage,
+    as_single_stage,
+    plan_store_load,
+)
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    LookupResult,
+    StoreLoadJob,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
@@ -36,12 +44,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator imp
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     BoundaryPut,
-    LoadSpec,
     ReqMeta,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.kv_store import (  # noqa: E501
+    MooncakeKVStore,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     KeyMetadata,
     PoolKey,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
+    LEASE_MODE,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
     _partial_tail_non_mamba_puts,
@@ -54,6 +67,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
     KVCacheStoreSendingThread,
 )
 from vllm.distributed.utils import get_pp_indices
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_interface import (
@@ -65,6 +79,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.request import Request
 from vllm.v1.worker.utils import allocate_kv_cache
 
 
@@ -222,11 +237,69 @@ def _register_with_fake_threads(worker, kv_caches):
         worker.register_kv_caches(kv_caches)
 
 
+class _WorkerLookupClient:
+    """`LookupKeyClient` answered by a worker in this process, without the
+    ZMQ hop that the connector tests cover."""
+
+    def __init__(self, worker):
+        self.worker = worker
+
+    def lookup(self, req_id, keys, mode, non_block=False):
+        present = self.worker.key_presence(keys, mode)
+        # The client answers a failed lookup as a miss for every key.
+        if present is None:
+            return [LookupResult.MISS] * len(keys)
+        return [LookupResult.HIT if held else LookupResult.MISS for held in present]
+
+    def lease(self, req_id, keys, non_block=False):
+        return self.lookup(req_id, keys, LEASE_MODE)
+
+    def discard(self, req_id):
+        pass
+
+
+def _store_load(
+    worker, vllm_config, kv_cache_config, block_hashes, num_tokens
+) -> tuple[int, StoreLoadJob | None]:
+    """The hit core plans for a `num_tokens`-token request over the store
+    behind `worker`, and the load job it sends the workers."""
+    request = Request(
+        "r0",
+        list(range(num_tokens)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hashes=list(block_hashes),
+    )
+    store = MooncakeKVStore(vllm_config, _WorkerLookupClient(worker))
+    return plan_store_load(store, request, kv_cache_config, vllm_config)
+
+
+def _read_keys(worker, job: StoreLoadJob) -> list[str]:
+    """Store keys the receive thread reads for `job`."""
+    read_keys: list[str] = []
+
+    class _CapturingStore:
+        def batch_get_into_multi_buffers(self, keys, addrs, sizes):
+            read_keys.extend(keys)
+            return [0] * len(keys)
+
+    recv = KVCacheStoreRecvingThread(
+        store_service=MooncakeStoreService(_CapturingStore()),
+        store_group_ids=worker.store_group_ids,
+        token_databases=worker.token_dbs,
+        tp_rank=0,
+        ready_event=threading.Event(),
+    )
+    recv.request_queue.put(job)
+    recv._handle_request(recv.request_queue.get())
+    return read_keys
+
+
 def test_e2e_swa_plus_full_save_then_lookup_hits():
     """E2E: build a SWA+Full hybrid worker, save all blocks via the sending
-    thread (synchronously), then verify lookup returns the full hit length.
-    Also verify that evicting SWA's early blocks (outside its window) still
-    allows a full hit because the window covers the tail.
+    thread (synchronously), then verify core plans the full hit over the
+    store's answers. Also verify that evicting SWA's early blocks (outside its
+    window) still allows a full hit because the window covers the tail.
     """
     full = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
     swa = sliding_window_layer(
@@ -288,7 +361,6 @@ def test_e2e_swa_plus_full_save_then_lookup_hits():
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
         token_databases=worker.token_dbs,
-        block_size=worker.block_size,
         coord=worker.coord,
         tp_rank=worker.tp_rank,
         group_put_steps=worker._group_tp_replication_factors,
@@ -317,10 +389,19 @@ def test_e2e_swa_plus_full_save_then_lookup_hits():
     worker.store = store
 
     # Both groups stored all 4 blocks -> full hit.
-    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 64
+    hit, job = _store_load(worker, vllm_config, cfg, hs, 65)
+    assert hit == 64
+    # The load reads every full-attention block but only the SWA blocks inside
+    # the window.
+    read_keys = _read_keys(worker, job)
+    assert sum("@group:0" in key for key in read_keys) == 4
+    assert {key.rsplit("@", 1)[-1] for key in read_keys if "@group:1" in key} == {
+        hs[2].hex(),
+        hs[3].hex(),
+    }
     # Exact-multiple prompt: the full hit is re-derived one block lower,
     # where both groups' stored blocks still cover the SWA window.
-    assert worker.lookup(num_tokens=64, block_hashes=hs).hit_length == 48
+    assert _store_load(worker, vllm_config, cfg, hs, 64)[0] == 48
 
     # Evict SWA's first two blocks (outside its window of 32 tokens = 2 blocks).
     swa_keys_outside_window = [
@@ -332,13 +413,13 @@ def test_e2e_swa_plus_full_save_then_lookup_hits():
         del store._data[k]
 
     # SWA window=32 -> only last 2 blocks must be present in SWA group.
-    # Full has all 4. Coordinator should still return 64.
-    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 64
+    # Full has all 4, so the hit is still 64.
+    assert _store_load(worker, vllm_config, cfg, hs, 65)[0] == 64
     # Exact-multiple prompt after eviction: the boundary one block lower
     # needs SWA block 1, which is gone — no usable stored boundary remains
-    # (the pre-fix arithmetic clamp would have returned 48 and livelocked
-    # on load failure -> recompute -> same lookup).
-    assert worker.lookup(num_tokens=64, block_hashes=hs).hit_length == 0
+    # (an arithmetic clamp would return 48 and livelock on load failure ->
+    # recompute -> same lookup).
+    assert _store_load(worker, vllm_config, cfg, hs, 64)[0] == 0
 
 
 def test_hybrid_mamba_values_hold_only_group_states():
@@ -616,6 +697,15 @@ def _pp_groups(model: str) -> list:
     ]
 
 
+def _pp_vllm_config(pp_size: int, rank: int):
+    vllm_config = _minimal_vllm_config(cache_block_size=16)
+    vllm_config.parallel_config.pipeline_parallel_size = pp_size
+    vllm_config.parallel_config.rank = rank
+    vllm_config.model_config.get_total_num_hidden_layers.return_value = _PP_NUM_LAYERS
+    vllm_config.kv_transfer_config.kv_connector_extra_config = {"store_pp_size": 2}
+    return vllm_config
+
+
 def _pp_stage(
     model: str,
     layout: KVCacheLayout,
@@ -639,13 +729,10 @@ def _pp_stage(
     ]
     groups = [group.for_layers(stage_layers[rank]) for group in whole]
     cfg, kv_caches = _plan_kv_caches(groups, layout, num_blocks, model)
-    vllm_config = _minimal_vllm_config(cache_block_size=16)
-    vllm_config.parallel_config.pipeline_parallel_size = pp_size
-    vllm_config.parallel_config.rank = rank
-    vllm_config.model_config.get_total_num_hidden_layers.return_value = _PP_NUM_LAYERS
-    vllm_config.kv_transfer_config.kv_connector_extra_config = {"store_pp_size": 2}
     worker = _build_worker_with_dict_store(
-        vllm_config, as_pipeline_stage(cfg, whole, stage_layers), store or _DictStore()
+        _pp_vllm_config(pp_size, rank),
+        as_pipeline_stage(cfg, whole, stage_layers),
+        store or _DictStore(),
     )
     _register_with_fake_threads(worker, kv_caches)
     return worker, kv_caches
@@ -743,6 +830,7 @@ def test_store_pp_size_lookup_hits_only_with_every_layer_range():
     hashes = [BlockHash(bytes([i + 1]) * 4) for i in range(4)]
     reader, _ = _pp_stage("dense", KVCacheLayout.LBHNC, 1, 0, store, num_blocks=8)
     reader.store = store
+    reader_config = _pp_vllm_config(1, 0)
 
     for rank, hit_length in ((0, 0), (1, 64)):
         writer, _ = _pp_stage(
@@ -751,7 +839,6 @@ def test_store_pp_size_lookup_hits_only_with_every_layer_range():
         send_thread = KVCacheStoreSendingThread(
             store_service=MooncakeStoreService(store),
             token_databases=writer.token_dbs,
-            block_size=writer.block_size,
             coord=writer.coord,
             tp_rank=writer.tp_rank,
             group_put_steps=writer._group_tp_replication_factors,
@@ -770,75 +857,10 @@ def test_store_pp_size_lookup_hits_only_with_every_layer_range():
             )
         )
         send_thread._handle_request(send_thread.request_queue.get())
-        assert reader.lookup(num_tokens=65, block_hashes=hashes).hit_length == (
-            hit_length
+        assert (
+            _store_load(reader, reader_config, reader._kv_cache_config, hashes, 65)[0]
+            == hit_length
         )
-
-
-def test_recv_skips_swa_blocks_before_window():
-    """Producer stored every block for both groups; consumer must only fetch
-    SWA blocks within the sliding window, not the head."""
-    full = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
-    # sliding_window=32, block_size=16 → 2 contiguous blocks within window.
-    swa = sliding_window_layer(
-        block_size=16,
-        num_kv_heads=8,
-        head_size=64,
-        dtype=None,
-        sliding_window=32,
-    )
-    groups = [
-        make_kv_cache_group(["L0"], full),
-        make_kv_cache_group(["L1"], swa),
-    ]
-    md0 = KeyMetadata("m", 0, 0, 0, (0, 1), group_id=0)
-    md1 = KeyMetadata("m", 0, 0, 0, (0, 1), group_id=1)
-    db_full = _rank_local_db(md0, chunk_size=16, hash_block_size=16, block_len=1024)
-    db_swa = _rank_local_db(
-        md1, chunk_size=16, hash_block_size=16, block_len=1024, buffers=(1,)
-    )
-
-    requested_keys: list[str] = []
-
-    class _CapturingStore:
-        def batch_get_into_multi_buffers(self, keys, addrs, sizes):
-            requested_keys.extend(keys)
-            return [0] * len(keys)
-
-    ready = threading.Event()
-    coord = MooncakeStoreCoordinator(
-        groups, scheduler_block_size=16, hash_block_size=16
-    )
-    recv = KVCacheStoreRecvingThread(
-        store_service=MooncakeStoreService(_CapturingStore()),
-        token_databases=[db_full, db_swa],
-        block_size=16,
-        tp_rank=0,
-        ready_event=ready,
-        coord=coord,
-    )
-
-    hs = [BlockHash(bytes([i + 1]) * 4) for i in range(4)]
-    req = ReqMeta(
-        req_id="r0",
-        token_len_chunk=64,
-        block_ids=([0, 1, 2, 3], [0, 1, 2, 3]),
-        block_hashes=hs,
-        load_spec=LoadSpec(
-            vllm_cached_tokens=0, kvpool_cached_tokens=64, can_load=True, token_len=64
-        ),
-    )
-    recv.request_queue.put(req)
-    recv._handle_request(recv.request_queue.get())
-
-    full_keys = [k for k in requested_keys if "@group:0" in k]
-    swa_keys = [k for k in requested_keys if "@group:1" in k]
-    # Full attention: load every block (4).
-    assert len(full_keys) == 4
-    # SWA: only the 2 tail-window blocks (hashes hs[2], hs[3]).
-    assert len(swa_keys) == 2
-    swa_hashes = {k.rsplit("@", 1)[-1] for k in swa_keys}
-    assert swa_hashes == {hs[2].hex(), hs[3].hex()}
 
 
 def test_chunked_token_database_hash_block_size_smaller_than_block_size():
@@ -869,16 +891,9 @@ def test_chunked_token_database_hash_block_size_smaller_than_block_size():
     assert out[0][2].hex() == fine_hashes[3].hex()
     assert out[1][2].hex() == fine_hashes[6].hex()
 
-    # Loading a suffix can use a stored boundary beyond the reusable tail.
-    out = list(
-        db.process_tokens(
-            token_len=28,
-            block_hashes=fine_hashes,
-            mask_num=16,
-            tail_key_boundary=32,
-        )
-    )
-    assert out == [(16, 28, fine_hashes[7])]
+    # A suffix starting at a block reads only its chunks.
+    out = list(db.process_tokens(token_len=32, block_hashes=fine_hashes, mask_num=16))
+    assert out == [(16, 32, fine_hashes[7])]
 
 
 def _resolve_partial_tail(thread, req: ReqMeta) -> ReqMeta:
@@ -940,7 +955,6 @@ def test_sub_block_partial_tail_offload_reads_cow_block():
         store_service=MooncakeStoreService(store),
         coord=coord,
         token_databases=token_dbs,
-        block_size=16,
         tp_rank=0,
         group_put_steps=[1, 1],
         kv_role="kv_both",
@@ -1021,7 +1035,6 @@ def test_offload_syncs_event_before_put():
         store_service=MooncakeStoreService(store),
         coord=coord,
         token_databases=token_dbs,
-        block_size=16,
         tp_rank=0,
         group_put_steps=[1, 1],
         kv_role="kv_both",
@@ -1104,7 +1117,6 @@ def test_sub_block_partial_tail_offload_covers_smaller_group_blocks():
         store_service=MooncakeStoreService(store),
         coord=coord,
         token_databases=token_dbs,
-        block_size=16,
         tp_rank=0,
         group_put_steps=[1, 1],
         kv_role="kv_both",
@@ -1140,14 +1152,13 @@ def test_sub_block_partial_tail_offload_covers_smaller_group_blocks():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("num_lookahead", [0, 1, 5])
-def test_worker_lookup_hits_sub_block_partial_tail(num_lookahead):
-    """worker.lookup must query sub-block keys when partial hash hits are on.
+def test_store_hits_sub_block_partial_tail(num_lookahead):
+    """Lookups must ask for sub-block keys when partial hash hits are on.
 
-    Regression test: `lookup` hard-coded `fine_grained = False`, so the
-    partial tail's sub-block keys were never probed and partial prefix hits
-    silently returned 0 while the store side kept writing them. Here the
+    Otherwise the partial tail's sub-block keys are never probed and partial
+    prefix hits return 0 while the save side keeps writing them. Here the
     mamba block (16) exceeds the hash unit (4), so `enable_partial_hash_hits`
-    is on and the lookup must find the stored boundary at 8.
+    is on and the hit must reach the stored boundary at 8.
     """
     full = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
     mamba = mamba_layer(
@@ -1197,7 +1208,6 @@ def test_worker_lookup_hits_sub_block_partial_tail(num_lookahead):
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
         token_databases=worker.token_dbs,
-        block_size=worker.block_size,
         coord=worker.coord,
         tp_rank=0,
         group_put_steps=[1, 1],
@@ -1225,7 +1235,7 @@ def test_worker_lookup_hits_sub_block_partial_tail(num_lookahead):
 
     worker.store = store
 
-    assert worker.lookup(num_tokens=prompt_len + 1, block_hashes=hs).hit_length == 8
+    assert _store_load(worker, vllm_config, cfg, hs, prompt_len + 1)[0] == 8
 
 
 def test_worker_setup_tolerates_finer_scratch_group():
@@ -1304,7 +1314,6 @@ def test_worker_setup_tolerates_finer_scratch_group():
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
         token_databases=worker.token_dbs,
-        block_size=worker.block_size,
         coord=worker.coord,
         tp_rank=0,
         group_put_steps=[1, 1],
@@ -1331,7 +1340,7 @@ def test_worker_setup_tolerates_finer_scratch_group():
     worker.store = store
 
     # A 13-token prompt sharing the prefix must hit the first hash unit.
-    assert worker.lookup(num_tokens=13, block_hashes=hs).hit_length == 8
+    assert _store_load(worker, vllm_config, cfg, hs[:1], 13)[0] == 8
     # The scratch group's namespace never enters the store.
     assert not any("@group:2" in key for key in store._data)
 
@@ -1408,7 +1417,6 @@ def test_ring_scratch_group_is_never_stored_and_does_not_block_hits():
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
         token_databases=worker.token_dbs,
-        block_size=worker.block_size,
         coord=worker.coord,
         tp_rank=worker.tp_rank,
         group_put_steps=worker._group_tp_replication_factors,
@@ -1431,7 +1439,7 @@ def test_ring_scratch_group_is_never_stored_and_does_not_block_hits():
     send_thread._handle_request(send_thread.request_queue.get())
     worker.store = store
 
-    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 64
+    assert _store_load(worker, vllm_config, cfg, hs, 65)[0] == 64
     assert not any("@group:1" in key for key in store._data)
 
 
@@ -1439,31 +1447,26 @@ class _LeaseTrackingStore(_DictStore):
     """Dict store that tells lease-free probes from leasing existence checks.
 
     `batch_probe_key` grants no lease; `batch_is_exist` leases every key it
-    finds. Each leasing call is recorded separately, and `evictions` holds
-    keys to drop just before each successive leasing call, as evictions between
-    probe and lease would.
+    finds. Each leasing call is recorded separately.
     """
 
     def __init__(self):
         super().__init__()
         self.probed: list[str] = []
         self.lease_calls: list[list[str]] = []
-        self.evictions: list[set[str]] = []
 
     def batch_probe_key(self, keys):
         self.probed.extend(keys)
         return [1 if k in self._data else 0 for k in keys]
 
     def batch_is_exist(self, keys):
-        if self.evictions:
-            for key in self.evictions.pop(0):
-                self._data.pop(key, None)
         self.lease_calls.append(list(keys))
         return super().batch_is_exist(keys)
 
 
 def _full_plus_mamba_worker(store, *, partial_hash_hits=False):
-    """Full-attention + align-mode Mamba worker on `store`."""
+    """Full-attention + align-mode Mamba worker on `store`, and the load core
+    plans over it for (block hashes, request tokens)."""
     full = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
     mamba = mamba_layer(
         block_size=16,
@@ -1500,7 +1503,11 @@ def _full_plus_mamba_worker(store, *, partial_hash_hits=False):
         vllm_config.cache_config.prefix_match_unit = 4
     worker = _build_worker_with_dict_store(vllm_config, cfg, store)
     _register_block_caches(worker, cfg)
-    return worker
+
+    def load(block_hashes, num_tokens):
+        return _store_load(worker, vllm_config, cfg, block_hashes, num_tokens)
+
+    return worker, load
 
 
 def _store_keys(worker, g_idx, block_hash):
@@ -1525,10 +1532,10 @@ def test_lookup_leases_every_probed_key_by_default():
     """Without the flag, the lookup leases every candidate it finds, including
     the Mamba states at earlier block boundaries."""
     store = _LeaseTrackingStore()
-    worker = _full_plus_mamba_worker(store)
+    worker, load = _full_plus_mamba_worker(store)
     hs = _store_full_history(worker, store)
 
-    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 64
+    assert load(hs, 65)[0] == 64
 
     assert not store.probed
     assert set(_store_keys(worker, 1, hs[0])) <= set(store.lease_calls[0])
@@ -1539,10 +1546,10 @@ def test_selective_lease_leases_only_loaded_keys(monkeypatch):
     hit loads: every full-attention block and the Mamba state at the tail."""
     monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
     store = _LeaseTrackingStore()
-    worker = _full_plus_mamba_worker(store)
+    worker, load = _full_plus_mamba_worker(store)
     hs = _store_full_history(worker, store)
 
-    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 64
+    assert load(hs, 65)[0] == 64
 
     full_keys = [k for h in hs for k in _store_keys(worker, 0, h)]
     mamba_keys = [k for h in hs for k in _store_keys(worker, 1, h)]
@@ -1556,49 +1563,16 @@ def test_selective_lease_leases_only_loaded_keys(monkeypatch):
     assert stats["lookup_lease_error_count"] == 0
 
 
-def test_selective_lease_leases_shorter_hit_after_eviction(monkeypatch):
-    """A tail state evicted between probe and lease shortens the hit, and the
-    shorter hit is leased in a second call."""
-    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
-    store = _LeaseTrackingStore()
-    worker = _full_plus_mamba_worker(store)
-    hs = _store_full_history(worker, store)
-    store.evictions = [set(_store_keys(worker, 1, hs[3]))]
-
-    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 48
-
-    assert len(store.lease_calls) == 2
-    assert sorted(store.lease_calls[1]) == sorted(
-        [k for h in hs[:3] for k in _store_keys(worker, 0, h)]
-        + _store_keys(worker, 1, hs[2])
-    )
-
-
-def test_selective_lease_returns_no_hit_while_evictions_continue(monkeypatch):
-    """When every lease round finds an eviction, the lookup reports no hit
-    rather than a hit whose tail was never leased."""
-    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
-    store = _LeaseTrackingStore()
-    worker = _full_plus_mamba_worker(store)
-    hs = _store_full_history(worker, store)
-    store.evictions = [
-        set(_store_keys(worker, 1, hs[3])),
-        set(_store_keys(worker, 1, hs[2])),
-    ]
-
-    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 0
-
-
 def test_selective_lease_treats_error_results_as_failed_lease(monkeypatch):
     """Per-key error codes from the lease RPC report no hit and an error,
     instead of shortening the hit as evictions would."""
     monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
     store = _LeaseTrackingStore()
-    worker = _full_plus_mamba_worker(store)
+    worker, load = _full_plus_mamba_worker(store)
     hs = _store_full_history(worker, store)
     monkeypatch.setattr(store, "batch_is_exist", lambda keys: [-900] * len(keys))
 
-    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 0
+    assert load(hs, 65)[0] == 0
     assert worker.get_kv_connector_stats().reduce()["lookup_lease_error_count"] == 1
 
 
@@ -1606,7 +1580,7 @@ def test_selective_lease_reports_no_hit_when_lease_raises(monkeypatch):
     """A lease RPC that raises reports no hit, as a failed lookup does."""
     monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
     store = _LeaseTrackingStore()
-    worker = _full_plus_mamba_worker(store)
+    worker, load = _full_plus_mamba_worker(store)
     hs = _store_full_history(worker, store)
 
     def _fail(_keys):
@@ -1614,50 +1588,21 @@ def test_selective_lease_reports_no_hit_when_lease_raises(monkeypatch):
 
     monkeypatch.setattr(store, "batch_is_exist", _fail)
 
-    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 0
+    assert load(hs, 65)[0] == 0
 
 
 def test_selective_lease_covers_every_key_the_load_reads(monkeypatch):
-    """Every key the receive thread reads for the hit was leased by the
-    lookup, so the two key walks cannot drift apart."""
+    """Every key the receive thread reads for the hit was leased, so the keys
+    core plans and the objects the load reads cannot drift apart."""
     monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
     store = _LeaseTrackingStore()
-    worker = _full_plus_mamba_worker(store)
+    worker, load = _full_plus_mamba_worker(store)
     hs = _store_full_history(worker, store)
-    hit = worker.lookup(num_tokens=65, block_hashes=hs)
 
-    read_keys: list[str] = []
+    hit, job = load(hs, 65)
 
-    class _CapturingStore:
-        def batch_get_into_multi_buffers(self, keys, addrs, sizes):
-            read_keys.extend(keys)
-            return [0] * len(keys)
-
-    recv = KVCacheStoreRecvingThread(
-        store_service=MooncakeStoreService(_CapturingStore()),
-        token_databases=worker.token_dbs,
-        block_size=worker.block_size,
-        tp_rank=0,
-        ready_event=threading.Event(),
-        coord=worker.coord,
-    )
-    recv.request_queue.put(
-        ReqMeta(
-            req_id="r0",
-            token_len_chunk=hit.hit_length,
-            block_ids=([0, 1, 2, 3], [0, 1, 2, 3]),
-            block_hashes=hs,
-            load_spec=LoadSpec(
-                vllm_cached_tokens=0,
-                kvpool_cached_tokens=hit.hit_length,
-                can_load=True,
-                token_len=hit.hit_length,
-                tail_key_boundaries=hit.tail_key_boundaries,
-            ),
-        )
-    )
-    recv._handle_request(recv.request_queue.get())
-
+    assert hit == 64
+    read_keys = _read_keys(worker, job)
     assert read_keys
     assert set(read_keys) <= set(store.lease_calls[0])
 
@@ -1667,13 +1612,12 @@ def test_selective_lease_with_partial_hash_hits(monkeypatch):
     stored boundary, exactly as it was saved."""
     monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
     store = _LeaseTrackingStore()
-    worker = _full_plus_mamba_worker(store, partial_hash_hits=True)
+    worker, load = _full_plus_mamba_worker(store, partial_hash_hits=True)
     assert worker.coord.enable_partial_hash_hits
 
     send_thread = KVCacheStoreSendingThread(
         store_service=MooncakeStoreService(store),
         token_databases=worker.token_dbs,
-        block_size=worker.block_size,
         coord=worker.coord,
         tp_rank=0,
         group_put_steps=[1, 1],
@@ -1696,7 +1640,8 @@ def test_selective_lease_with_partial_hash_hits(monkeypatch):
     send_thread._maybe_offload_boundary_states(_resolve_partial_tail(send_thread, req))
     store.lease_calls.clear()
 
-    assert worker.lookup(num_tokens=13, block_hashes=hs).hit_length == 8
+    # A 13-token prompt sharing the 12-token prefix.
+    assert load(hs[:3], 13)[0] == 8
     assert sorted(store.lease_calls[0]) == sorted(store._data)
 
 

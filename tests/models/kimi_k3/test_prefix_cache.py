@@ -74,7 +74,6 @@ MOONCAKE = {
     "kv_role": "kv_both",
     "kv_load_failure_policy": "recompute",
     "kv_connector_extra_config": {
-        "load_async": True,
         "lookup_async": True,
         "enable_cross_layers_blocks": False,
     },

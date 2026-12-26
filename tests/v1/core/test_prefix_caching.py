@@ -794,10 +794,15 @@ def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
         finished_recving_kv_req_ids={request.request_id},
         prefix_replay_tokens=0,
         prefix_replay_group_ids=(),
+        store_loads=None,
     )
     scheduler._mark_prefix_replay = MethodType(Scheduler._mark_prefix_replay, scheduler)
     scheduler._load_restores_replay_window = MethodType(
         Scheduler._load_restores_replay_window, scheduler
+    )
+    scheduler._kv_loader = MethodType(Scheduler._kv_loader, scheduler)
+    scheduler._loaded_kv_cache_group_ids_for_prefix = MethodType(
+        Scheduler._loaded_kv_cache_group_ids_for_prefix, scheduler
     )
     Scheduler._update_waiting_for_remote_kv(scheduler, request)
     assert request.num_tokens - request.num_computed_tokens == 1
@@ -5678,6 +5683,67 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
     held = [b for b in manager.coordinator.get_blocks("1")[1] if not b.is_null]
     # The 44-token request's tail from block 8, except blocks the hit left null.
     assert len(held) == num_held_blocks
+
+
+@pytest.mark.parametrize("enable_caching", [True, False])
+def test_dflash_external_hit_backs_only_the_drafter_blocks_a_local_hit_keeps(
+    enable_caching: bool,
+):
+    """An external hit leaves null the drafter blocks a local hit of the same
+    request would, those below (40 - 7) // 4 = 8, not only those before the
+    hit's own window (block 7), with or without prefix caching. The load writes
+    no others, so a shorter request sharing the prefix finds no cached drafter
+    block that holds no KV."""
+    block_size = 4
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["layer1"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["draft"],
+                _dflash_layer(
+                    sliding_window=8,
+                    num_speculative_tokens=2,
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=enable_caching,
+        hash_block_size=block_size,
+    )
+
+    req0 = make_request("0", list(range(40)), block_size, sha256)
+    blocks = manager.allocate_slots(
+        req0, 0, num_external_computed_tokens=36, delay_cache_blocks=True
+    )
+    assert blocks is not None
+    draft_blocks = manager.coordinator.get_blocks("0")[1]
+    assert [block.is_null for block in draft_blocks] == [True] * 8 + [False]
+    if not enable_caching:
+        return
+
+    # The load finished: the scheduler caches the blocks it wrote.
+    manager.cache_blocks(req0, 36)
+    req1 = make_request("1", [*range(36), 100], block_size, sha256)
+    _, num_computed_tokens, _ = manager.get_computed_blocks(req1)
+    # A 37-token request reads drafter KV from block 7, which nobody wrote.
+    assert num_computed_tokens == 28
 
 
 def test_hybrid_cache_blocks_clamped_to_lcm():

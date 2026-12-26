@@ -7,10 +7,11 @@
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.store.interface import StoreLoadJob
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
@@ -21,10 +22,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
-    BlockHashListWithBlockSize,
-)
+from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
 
@@ -53,46 +52,6 @@ class BlobBlockHashes(Sequence[BlockHash]):
         return BlockHash(self._blob[off : off + self._hash_len])
 
 
-class _CompactChunkHashList(BlockHashListWithBlockSize):
-    """Key each chunk by its final chained hash, which identifies its full prefix.
-
-    This keeps Store keys one digest long regardless of the chunk/hash size ratio.
-    """
-
-    def __init__(
-        self,
-        block_hashes: Sequence[BlockHash],
-        hash_block_size: int,
-        target_block_size: int,
-    ):
-        # The base class only needs sequence indexing and length.
-        assert target_block_size % hash_block_size == 0
-        self.block_hashes = block_hashes  # type: ignore[assignment]
-        self.scale_factor = target_block_size // hash_block_size
-
-    def _get_value_at(self, idx: int) -> BlockHash:
-        return self.block_hashes[idx * self.scale_factor + self.scale_factor - 1]
-
-
-def chunk_hashes_for_block_size(
-    block_hashes: Sequence[BlockHash],
-    hash_block_size: int,
-    block_size: int,
-) -> Sequence[BlockHash]:
-    """Map `hash_block_size`-granular block hashes to one compact hash per
-    `block_size` chunk (the chunk's last sub-hash). Returns `block_hashes`
-    unchanged when the two sizes are equal.
-    """
-    if block_size == hash_block_size:
-        return block_hashes
-    # Structurally a Sequence[BlockHash] (indexable + sized); the base class
-    # just isn't declared as one.
-    return cast(
-        "Sequence[BlockHash]",
-        _CompactChunkHashList(block_hashes, hash_block_size, block_size),
-    )
-
-
 class ChunkedTokenDatabase:
     """Enumerates Store chunks and their prefix hashes."""
 
@@ -115,11 +74,9 @@ class ChunkedTokenDatabase:
     def process_tokens(
         self,
         token_len: int,
-        block_hashes: list[BlockHash],
+        block_hashes: Sequence[BlockHash],
         mask_num: int = 0,
         *,
-        chunk_mask: list[bool] | None = None,
-        tail_key_boundary: int | None = None,
         put_step: int = 1,
         put_step_rank: int = 0,
     ) -> Iterable[tuple[int, int, BlockHash]]:
@@ -136,9 +93,6 @@ class ChunkedTokenDatabase:
             block_hashes: Block hashes computed at `hash_block_size` granularity.
                 A chunk spanning multiple hashes is keyed by its last hash.
             mask_num: Number of tokens to skip from the beginning.
-            chunk_mask: Optional mask over chunks after `mask_num`.
-            tail_key_boundary: Token boundary whose prefix hash keys the final
-                chunk (the stored tail key). Defaults to the chunk's own end.
             put_step: Stride for distributing chunks across ranks.
             put_step_rank: `chunk_id % put_step` value this rank stores.
 
@@ -150,68 +104,23 @@ class ChunkedTokenDatabase:
         assert token_len // self.hash_block_size <= len(block_hashes)
         start_chunk = max(0, cdiv(mask_num, self.chunk_size))
         max_chunks = cdiv(token_len, self.chunk_size)
-        if chunk_mask is not None:
-            max_chunks = min(max_chunks, start_chunk + len(chunk_mask))
         for chunk_id in range(start_chunk, max_chunks):
-            if chunk_mask is not None and not chunk_mask[chunk_id - start_chunk]:
-                continue
             if chunk_id % put_step != put_step_rank:
                 continue
             start_idx = chunk_id * self.chunk_size
             end_idx = min(start_idx + self.chunk_size, token_len)
-            key_end = (
-                tail_key_boundary
-                if end_idx == token_len and tail_key_boundary is not None
-                else end_idx
-            )
-            h = block_hashes[key_end // self.hash_block_size - 1]
-            yield start_idx, end_idx, h
+            yield start_idx, end_idx, block_hashes[end_idx // self.hash_block_size - 1]
 
 
-@dataclass(frozen=True, slots=True)
-class TailKeyBoundary:
-    """Hash boundary used to key a group's tail block in the store.
-
-    Attributes:
-        group_id: KV-cache group containing the tail block.
-        num_tokens: Token boundary whose prefix hash identifies the matched
-            stored block. The loader uses
-            `block_hashes[num_tokens // hash_block_size - 1]` instead of the
-            hash implied by `MooncakeLookupResult.hit_length`. This changes
-            only the load key, not the reusable prefix.
-
-    """
-
-    group_id: int
-    num_tokens: int
-
-
-@dataclass(slots=True)
-class MooncakeLookupResult:
-    """Lookup result used to build the subsequent load request.
-
-    Attributes:
-        hit_length: Longest prefix that every KV-cache group can reuse after
-            their individual cache hits converge.
-        tail_key_boundaries: Hash boundary used to store each cache group's
-            tail block when `hit_length` does not identify its store key.
-            There is one entry per group for every nonzero hit.
-
-    """
-
-    hit_length: int
-    tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
-
-
-@dataclass(slots=True)
-class LoadSpec:
-    """Specification for loading KV cache from external store."""
-
-    vllm_cached_tokens: int
-    kvpool_cached_tokens: int
-    can_load: bool
-    token_len: int = 0
-    tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+def store_group_index(kv_cache_config: KVCacheConfig) -> dict[int, int]:
+    """KV cache group id -> index of its store group, for the groups the store
+    holds."""
+    return {
+        group_id: store_group_id
+        for store_group_id, group_id in enumerate(
+            kv_cache_config.prefix_cacheable_group_ids
+        )
+    }
 
 
 @dataclass(slots=True)
@@ -267,7 +176,6 @@ class ReqMeta:
     block_hashes: list[BlockHash]
 
     can_save: bool | None = None
-    load_spec: LoadSpec | None = None
     current_event: torch.Event | None = None
 
     token_ids: list[int] | None = None
@@ -300,8 +208,6 @@ class ReqMeta:
         tracker: RequestTracker,
         block_size: int,
         hash_block_size: int,
-        load_spec: LoadSpec | None = None,
-        skip_save: bool | None = False,
         block_hashes: list[BlockHash] | None = None,
         save_partial_tail: bool = False,
         num_prompt_tokens: int | None = None,
@@ -331,56 +237,30 @@ class ReqMeta:
             and 0 < num_prompt_tokens <= input_token_len
             and tracker.max_offload_tokens != 0
         )
-        skip_save = skip_save or (
-            num_tokens_to_save < chunk_boundary and not publish_tail
-        )
-        # A ReqMeta must never carry both a save AND a load.
-        # The save would also be wasted work — the bytes are being looked up
-        # in the store right now. Later cached_reqs steps save new tokens
-        # normally.
-        if load_spec is not None and load_spec.can_load:
-            skip_save = True
-        if skip_save and load_spec is None:
+        if num_tokens_to_save < chunk_boundary and not publish_tail:
             return None
-
-        if not skip_save:
-            tracker.num_saved_tokens = num_tokens_to_save
-            tracker.partial_tail_sent |= publish_tail
+        tracker.num_saved_tokens = num_tokens_to_save
+        tracker.partial_tail_sent |= publish_tail
 
         token_ids = None
-        if tracker.token_ids and not skip_save:
+        if tracker.token_ids:
             # Scheduler tracking continues while this job is handled by an
             # asynchronous worker, so metadata must own a stable snapshot.
             token_ids = tracker.token_ids[token_ids_start:num_tokens_to_save]
 
-        if load_spec is not None and load_spec.can_load:
-            logger.debug(
-                "Scheduled to load %d tokens for request %s",
-                load_spec.kvpool_cached_tokens,
-                tracker.req_id,
-            )
-        else:
-            load_spec = None
-
-        logger.debug(
-            "request:%s, meta save spec:%s, meta load spec:%s",
-            tracker.req_id,
-            not skip_save,
-            load_spec,
-        )
+        logger.debug("request:%s, saving %d tokens", tracker.req_id, num_tokens_to_save)
         return ReqMeta(
             req_id=tracker.req_id,
             token_len_chunk=num_tokens_to_save,
             block_ids=tracker.allocated_block_ids,
-            can_save=not skip_save,
-            load_spec=load_spec,
+            can_save=True,
             block_hashes=block_hashes,
             token_ids=token_ids,
             token_ids_start=token_ids_start,
             num_prompt_tokens=num_prompt_tokens,
             prefill_end_tokens=tracker.prefill_end_tokens,
             completed_token_len=input_token_len,
-            publish_partial_tail=publish_tail and not skip_save,
+            publish_partial_tail=publish_tail,
             max_offload_tokens=tracker.max_offload_tokens,
         )
 
@@ -405,13 +285,9 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
 class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
     """Metadata passed from scheduler to worker."""
 
-    def __init__(
-        self,
-        unfinished_request_ids: set[str],
-        preempted_req_ids: set[str],
-    ):
+    def __init__(self, preempted_req_ids: set[str]):
         self.requests: list[ReqMeta] = []
-        self.unfinished_request_ids = unfinished_request_ids
+        self.loads: list[StoreLoadJob] = []
         self.preempted_req_ids = preempted_req_ids
 
     def add_request(self, req_meta: ReqMeta) -> None:

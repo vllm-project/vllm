@@ -475,13 +475,18 @@ while queued behind others do not. After 3 consecutive failures, lookups are
 skipped for 30 seconds. After the cooldown, a single probe lookup either closes
 the breaker or reopens it.
 
+With `VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1`, a lookup only probes the store and
+the keys a load reads are leased in a second call. Without `lookup_async`, the
+probe and the lease wait at most `lookup_timeout_s` together. Failed leases open
+their own breaker with the same threshold and cooldown; a load needs its lease,
+so while that breaker is open, lookups and arrival-time lookups are skipped too.
+
 This bounds the scheduler's wait for prefix lookup. It does not cancel a master
 RPC already running inside the worker or apply to KV loads and saves. Store
 reset waits at most 60 seconds.
 
 ### kv_connector_extra_config
 
-- `load_async` (bool): Enable asynchronous loading for better compute-I/O overlap. Default: `true`.
 - `lookup_async` (bool): Run the external prefix-cache lookup on a background thread without waiting for its result. With a positive `lookup_prefetch_limit`, lookup starts as soon as the request is added to the scheduler, so it overlaps the time the request waits in the queue. GPU KV allocation and loading still happen through the scheduler. Default: `false`.
 - `lookup_prefetch_limit` (int): Maximum number of arrival-time lookups in flight. Beyond it, a request is looked up when the scheduler first reaches it; scheduler lookups are not capped. Set to a positive value to enable arrival-time lookup. Default: `0` (disabled).
 - `lookup_prefetch_ttl_s` (float): Maximum age of a completed async lookup result, measured from when its RPC returned. Older results are looked up again, as are lookups whose token/hash range changed. Pending lookups use the separate lookup timeout above. Default: `2.0` seconds.

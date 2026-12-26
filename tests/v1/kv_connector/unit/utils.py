@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import tempfile
 from collections import defaultdict
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from itertools import count
 from pathlib import Path
@@ -28,6 +28,13 @@ from vllm.config import (
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    LookupResult,
+    StoreLoadBackend,
+    StoreLoadJob,
+    SupportsStorePlanner,
+)
+from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     ForwardAnchoredSends,
     contiguous_byte_ranges,
@@ -53,9 +60,14 @@ from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
+    get_request_block_hasher,
+    init_none_hash,
+)
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -86,6 +98,9 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.utils import allocate_kv_cache
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.kv_store import (
+        MooncakeKVStore,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
         _RemoteStage,
     )
@@ -796,6 +811,112 @@ KVConnectorFactory.register_connector(
 KVConnectorFactory.register_connector(
     "MockKVConnector", __name__, MockKVConnector.__name__
 )
+
+
+class MockStoreKVConnector(MockKVConnector, SupportsStorePlanner):
+    """A MockKVConnector with a KV store side."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._store = HeldKeysStore()
+
+    @property
+    def store_load_backend(self) -> "HeldKeysStore":
+        return self._store
+
+
+KVConnectorFactory.register_connector(
+    "MockStoreKVConnector", __name__, MockStoreKVConnector.__name__
+)
+
+
+class HeldKeysStore(StoreLoadBackend):
+    """A KV store holding the keys of `held`, as (KV cache group id, end)."""
+
+    def __init__(self, held: Iterable[tuple[int, int]] = ()):
+        self.held = set(held)
+        self.pending = False
+        # Whether a prefetch starts a lookup.
+        self.prefetches = False
+        # Per successive reservation: the keys it finds evicted, or None while
+        # it is still securing them.
+        self.evictions: list[set[tuple[int, int]] | None] = []
+        # The keys of the last lookup, as (group id, start, end).
+        self.asked: list[tuple[int, int, int]] = []
+        self._loads: list[StoreLoadJob] = []
+
+    def prefetch(self, request_id, keys):
+        if self.prefetches:
+            keys()
+        return self.prefetches
+
+    def lookup(self, request_id, keys):
+        self.asked = [(key.group_id, key.start, key.end) for key in keys]
+        if self.pending:
+            return None
+        return [
+            LookupResult.HIT
+            if (key.group_id, key.end) in self.held
+            else LookupResult.MISS
+            for key in keys
+        ]
+
+    def prepare_load(self, request_id, keys):
+        evicted = self.evictions.pop(0) if self.evictions else set()
+        if evicted is None:
+            return None
+        self.held -= evicted
+        return [(key.group_id, key.end) not in evicted for key in keys]
+
+    def load(self, job):
+        self._loads.append(job)
+
+    def take_loads(self) -> list[StoreLoadJob]:
+        loads, self._loads = self._loads, []
+        return loads
+
+
+def make_store_load_planner(
+    store: StoreLoadBackend,
+    kv_cache_config: KVCacheConfig,
+    vllm_config: VllmConfig | None = None,
+) -> StoreLoadPlanner:
+    """A load planner over `store`."""
+    if vllm_config is None:
+        vllm_config = create_vllm_config(
+            kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+        )
+    return StoreLoadPlanner(store, kv_cache_config, vllm_config)
+
+
+def plan_store_load(
+    store: "HeldKeysStore | MooncakeKVStore",
+    request: Request,
+    kv_cache_config: KVCacheConfig,
+    vllm_config: VllmConfig | None = None,
+) -> tuple[int, StoreLoadJob | None]:
+    """The hit core plans for `request` over `store` and the job it hands the
+    store, with every group's blocks numbered from 1."""
+    planner = make_store_load_planner(store, kv_cache_config, vllm_config)
+    hit, _ = planner.get_num_new_matched_tokens(request, 0)
+    assert hit is not None
+    if not hit:
+        return 0, None
+    assert planner.update_state_after_alloc(
+        request,
+        KVCacheBlocks(
+            tuple(
+                [
+                    KVCacheBlock(block_id)
+                    for block_id in range(1, cdiv(hit, group.block_size) + 1)
+                ]
+                for group in kv_cache_config.kv_cache_groups
+            )
+        ),
+        hit,
+    )
+    (job,) = store.take_loads()
+    return hit, job
 
 
 def make_kv_cache_config(

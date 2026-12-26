@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import itertools
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from operator import attrgetter
-from typing import Any
+from typing import Any, Protocol
 
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -18,6 +19,7 @@ from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashList,
     BlockHashWithGroupId,
     ExternalBlockHash,
     FreeKVCacheBlockQueue,
@@ -104,6 +106,26 @@ class BlockHashToBlockMap:
     def clear(self) -> None:
         self._cache.clear()
         self._dup_ids.clear()
+
+
+class CachedBlockLookup(Protocol):
+    """The cached blocks that prefix-cache hit searches read."""
+
+    hash_block_size: int
+    null_block: KVCacheBlock
+
+    def get_cached_block(
+        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+    ) -> list[KVCacheBlock] | None: ...
+
+    def get_cached_prefix(
+        self,
+        block_hashes: BlockHashList,
+        num_blocks: int,
+        kv_cache_group_ids: list[int],
+    ) -> tuple[list[KVCacheBlock], ...]: ...
+
+    def is_block_unmaterialized(self, block: KVCacheBlock) -> bool: ...
 
 
 class BlockPool:
@@ -205,6 +227,27 @@ class BlockPool:
                 return None
             cached_blocks.append(block)
         return cached_blocks
+
+    def get_cached_prefix(
+        self,
+        block_hashes: BlockHashList,
+        num_blocks: int,
+        kv_cache_group_ids: list[int],
+    ) -> tuple[list[KVCacheBlock], ...]:
+        """The cached blocks of the longest prefix of the first `num_blocks`
+        of `block_hashes` that every group in `kv_cache_group_ids` caches, one
+        list per group. A missing block implies every later block misses too
+        (chained hashes)."""
+        cached_prefix: tuple[list[KVCacheBlock], ...] = tuple(
+            [] for _ in kv_cache_group_ids
+        )
+        for block_hash in itertools.islice(block_hashes, num_blocks):
+            cached_blocks = self.get_cached_block(block_hash, kv_cache_group_ids)
+            if not cached_blocks:
+                break
+            for blocks, block in zip(cached_prefix, cached_blocks):
+                blocks.append(block)
+        return cached_prefix
 
     def new_step_starts(self) -> None:
         """Mark all blocks cached in prior steps as materialized on device."""

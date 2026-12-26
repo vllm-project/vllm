@@ -502,7 +502,7 @@ def _cpu_scheduler(kv_cache_config: KVCacheConfig) -> KVChecksumScheduler:
     return KVChecksumScheduler(
         vllm_cfg,  # type: ignore[arg-type]
         SimpleNamespace(kv_cache_config=kv_cache_config),  # type: ignore[arg-type]
-        connector=None,  # type: ignore[arg-type]
+        hit_sources=None,  # type: ignore[arg-type]
     )
 
 

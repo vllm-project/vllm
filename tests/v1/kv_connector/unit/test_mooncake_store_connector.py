@@ -3,6 +3,7 @@
 
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -21,6 +22,11 @@ from vllm import SamplingParams
 from vllm.config import KVEventsConfig, set_current_vllm_config
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    KVKeys,
+    LookupResult,
+)
+from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
@@ -33,14 +39,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     scheduler,
     worker,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
-    ExternalCachedBlockPool,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
-    MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
-    TailKeyBoundary,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.kv_store import (
+    MooncakeKVStore,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
     MooncakeStoreConnectorStats,
@@ -49,7 +53,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiCo
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    KVCacheBlock,
+    get_request_block_hasher,
+    init_none_hash,
+)
 from vllm.v1.core.sched.output import (
     KVConnectorBlockState,
     NewRequestData,
@@ -70,6 +79,12 @@ from .utils import (
     create_vllm_config,
     set_mtp_config,
 )
+
+
+def _never_hit(client) -> None:
+    client.lookup.side_effect = lambda req_id, keys, *args, **kwargs: (
+        [LookupResult.MISS] * len(keys)
+    )
 
 
 def _make_vllm_config():
@@ -273,10 +288,8 @@ def test_capacity_only_scheduler_allows_mamba_without_prefix_caching(
             kv_cache_config,
         )
         assert isinstance(connector, mooncake_store_connector.MooncakeStoreConnector)
-        store_scheduler = connector.connector_scheduler
-        assert store_scheduler is not None
-        assert store_scheduler.get_num_new_matched_tokens(MagicMock(), 0) == (0, False)
-        meta = store_scheduler.build_connector_meta(SchedulerOutput.make_empty())
+        assert connector.store_load_backend is None
+        meta = connector.build_connector_meta(SchedulerOutput.make_empty())
 
     mock_client.return_value.lookup.assert_not_called()
     assert isinstance(meta, MooncakeStoreConnectorMetadata)
@@ -357,7 +370,7 @@ def test_worker_methods_delegate_to_store_worker():
     vllm_config = _make_vllm_config()
     kv_cache_config = _make_kv_cache_config()
     kv_caches = {"layer0": MagicMock()}
-    metadata = MooncakeStoreConnectorMetadata(set(), set())
+    metadata = MooncakeStoreConnectorMetadata(set())
     finished_req_ids = {"req-1"}
 
     with (
@@ -394,7 +407,7 @@ def test_worker_methods_delegate_to_store_worker():
 def test_get_transfer_results_delegates_to_store_worker():
     vllm_config = _make_vllm_config()
     kv_cache_config = _make_kv_cache_config()
-    metadata = MooncakeStoreConnectorMetadata(set(), set())
+    metadata = MooncakeStoreConnectorMetadata(set())
     finished_req_ids = {"req-1"}
 
     with (
@@ -784,8 +797,44 @@ def test_scheduler_reset_store_handles_rpc_exception():
     assert sched.reset_store() is False
 
 
-def test_lookup_key_client_lookup_prepends_typed_tag():
-    """LookupKeyClient.lookup() puts LOOKUP_MSG tag at frame 0."""
+_HASHES = [BlockHash(bytes([i]) * 32) for i in range(8)]
+
+
+def _keys(num_tokens: int = 48) -> KVKeys:
+    """One key per 16-token block of a `num_tokens`-token prompt."""
+    num_blocks = num_tokens // 16
+    return KVKeys(
+        (0,),
+        (16,),
+        ([16 * (i + 1) for i in range(num_blocks)],),
+        _HASHES[:num_blocks],
+        16,
+    )
+
+
+def _sent_keys(frames) -> list[list[int]]:
+    """The (KV cache group id, start, end) of the keys a lookup request sends."""
+    keys = protocol.decode_keys(frames[4], _HASHES, 16)
+    return [[key.group_id, key.start, key.end] for key in keys]
+
+
+# Rank 0's answer for three keys: the first two present.
+_PRESENT = protocol.encode_presence([True, True, False])
+_FOUND = [LookupResult.HIT, LookupResult.HIT, LookupResult.MISS]
+
+
+def _answer_every_key(sock) -> None:
+    """Answer each lookup the client sends with every key present."""
+
+    def recv(flags: int = 0) -> bytes:
+        frames = sock.send_multipart.call_args[0][0]
+        return protocol.encode_presence([True] * len(_sent_keys(frames)))
+
+    sock.recv.side_effect = recv
+
+
+def test_lookup_key_client_lookup_sends_tagged_keys():
+    """LookupKeyClient.lookup() sends PRESENCE_MSG with the keys and hashes."""
     vllm_config = _make_vllm_config()
 
     with patch(
@@ -795,17 +844,21 @@ def test_lookup_key_client_lookup_prepends_typed_tag():
         client = worker.LookupKeyClient(vllm_config)
 
     fake_socket = mock_make_socket.return_value
-    fake_socket.recv.return_value = (5).to_bytes(4, "big")
+    fake_socket.recv.return_value = _PRESENT
 
     # Blocking lookup (non_block defaults to False) runs on the executor and
-    # returns the resolved hit length.
-    result = client.lookup("req0", num_tokens=128, block_hashes=[])
-    assert result is not None
-    assert result.hit_length == 5
+    # returns the answer per key.
+    assert client.lookup("req0", _keys(), protocol.LOOKUP_MODE) == _FOUND
 
     sent_frames = fake_socket.send_multipart.call_args[0][0]
-    assert sent_frames[0] == protocol.LOOKUP_MSG
-    assert int.from_bytes(sent_frames[1], "big") == 128
+    assert sent_frames[0] == protocol.PRESENCE_MSG
+    assert sent_frames[1] == protocol.LOOKUP_MODE
+    assert sent_frames[3] == b"".join(_HASHES[:3])
+    assert _sent_keys(sent_frames) == [
+        [0, 0, 16],
+        [0, 16, 32],
+        [0, 32, 48],
+    ]
 
 
 def test_lookup_key_client_reset_uses_typed_protocol():
@@ -830,24 +883,34 @@ def test_lookup_key_client_reset_uses_typed_protocol():
     assert client.reset() is False
 
 
-def _poll_lookup(client, req_id, num_tokens=128, block_hashes=(), timeout=5.0):
+def _lookup_non_block(client, req_id, keys=None):
+    """One non-blocking lookup of `keys`, by default those of `_keys()`."""
+    keys = _keys() if keys is None else keys
+    return client.lookup(req_id, keys, protocol.LOOKUP_MODE, non_block=True)
+
+
+def _prefetch(client, req_id, keys=_keys) -> bool:
+    return client.prefetch(req_id, keys, protocol.LOOKUP_MODE)
+
+
+def _poll_lookup(client, req_id, timeout=5.0):
     """Drive non-blocking lookup until the executor completes it."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        result = client.lookup(req_id, num_tokens, list(block_hashes), non_block=True)
+        result = _lookup_non_block(client, req_id)
         if result is not None:
-            return result.hit_length
+            return result
         time.sleep(0.005)
     return None
 
 
-def _gated_recv(gate: threading.Event, value: int):
+def _gated_recv(gate: threading.Event, payload: bytes = _PRESENT):
     """Mock recv side-effect that blocks until `gate` is set, so the
     executor's lookup can be held pending deterministically."""
 
     def recv(flags: int = 0) -> bytes:
         gate.wait()
-        return value.to_bytes(4, "big")
+        return payload
 
     return recv
 
@@ -860,6 +923,7 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         kv_role="kv_both",
         kv_connector_extra_config={"lookup_async": True, "lookup_prefetch_limit": 1},
     )
+    kv_cache_config = _make_kv_cache_config()
     with (
         set_current_vllm_config(vllm_config),
         patch(
@@ -868,38 +932,42 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         ) as mock_make_socket,
     ):
         connector = mooncake_store_connector.MooncakeStoreConnector(
-            vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
+            vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
         )
-    request = SimpleNamespace(
-        request_id="req1",
-        num_tokens=48,
-        block_hashes=[b"h0", b"h1", b"h2"],
-        skip_reading_external_kv=False,
+    planner = StoreLoadPlanner(
+        connector.store_load_backend, kv_cache_config, vllm_config
     )
-    mock_make_socket.return_value.recv.return_value = (32).to_bytes(4, "big")
+    init_none_hash(sha256)
+    # 48 tokens: the hit may end at 32, so two keys are looked up.
+    request = Request(
+        "req1",
+        list(range(48)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+    mock_make_socket.return_value.recv.return_value = protocol.encode_presence(
+        [True, True]
+    )
     try:
-        connector.on_new_request(request)
+        planner.on_new_request(request)
         sched = connector.connector_scheduler
         assert sched is not None
         future = sched.client._lookups[request.request_id].future
-        assert future.result(timeout=5).hit_length == 32
-        assert sched.load_specs == {}
-        assert connector.get_num_new_matched_tokens(request, 16) == (16, True)
+        assert future.result(timeout=5) == [LookupResult.HIT] * 2
+        assert planner.get_num_new_matched_tokens(request, 16) == (16, True)
         assert sched.client._lookups[request.request_id].future is future
         assert mock_make_socket.return_value.send_multipart.call_count == 1
-        assert connector.get_num_new_matched_tokens(request, 16) == (16, True)
+        assert planner.get_num_new_matched_tokens(request, 16) == (16, True)
         assert mock_make_socket.return_value.send_multipart.call_count == 1
-        # Once allocated, a reschedule (e.g. after a failed load) looks up anew.
-        connector.update_state_after_alloc(request, MagicMock(), 16)
-        assert request.request_id not in sched.client._lookups
     finally:
         connector.shutdown()
 
 
-@pytest.mark.parametrize("all_groups", [False, True])
-def test_finished_request_cancels_queued_lookup_before_next_step(all_groups):
-    """An aborted request's lookup queued behind a slow RPC must never run,
-    even if the executor frees up before the next build_connector_meta."""
+def test_discarded_lookup_queued_behind_a_slow_one_never_runs():
+    """Core discards an aborted request's lookup at once: queued behind a
+    slow RPC, it must never run, even if the executor frees up before the
+    next build_connector_meta."""
     vllm_config = create_vllm_config(
         kv_connector="MooncakeStoreConnector",
         kv_role="kv_both",
@@ -918,28 +986,77 @@ def test_finished_request_cancels_queued_lookup_before_next_step(all_groups):
     sock = make_socket.return_value
     gate, started = threading.Event(), threading.Event()
     sock.send_multipart.side_effect = lambda *args, **kwargs: started.set()
-    sock.recv.side_effect = _gated_recv(gate, 32)
-    request = SimpleNamespace(request_id="dead")
+    sock.recv.side_effect = _gated_recv(gate)
+    store = connector.store_load_backend
+    assert store is not None
     try:
-        assert client.lookup("busy", 48, [], non_block=True) is None
+        assert _lookup_non_block(client, "busy") is None
         assert started.wait(5)
-        assert client.lookup(request.request_id, 48, [], non_block=True) is None
+        assert _lookup_non_block(client, "dead") is None
 
-        if all_groups:
-            finished = connector.request_finished_all_groups(request, ([],))
-        else:
-            finished = connector.request_finished(request, [])
-        assert finished == (False, None)
+        store.discard_lookup("dead")
 
         gate.set()
-        result = client.lookup("busy", 48, [])
-        assert result is not None
-        assert result.hit_length == 32
+        assert _poll_lookup(client, "busy") == _FOUND
         client.executor.submit(lambda: None).result(timeout=5)
         assert sock.send_multipart.call_count == 1
-        assert request.request_id not in client._lookups
+        assert "dead" not in client._lookups
     finally:
         gate.set()
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("event", ["finished", "preempted"])
+def test_deferred_load_reaches_the_workers(event):
+    """With HiSparse, an async load is registered only once the in-flight step
+    is processed (`defer_async_loads`). Before its load is sent, the request
+    may finish, its blocks held until the load reports, or the step that
+    re-admitted it may report its earlier preemption. The load must still
+    reach the workers: nothing else ends the request's wait for it."""
+    vllm_config = _make_vllm_config()
+    kv_cache_config = _make_kv_cache_config()
+    with (
+        set_current_vllm_config(vllm_config),
+        patch.object(worker, "make_zmq_socket") as make_socket,
+    ):
+        connector = mooncake_store_connector.MooncakeStoreConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+        )
+    planner = StoreLoadPlanner(
+        connector.store_load_backend, kv_cache_config, vllm_config
+    )
+    _answer_every_key(make_socket.return_value)
+    init_none_hash(sha256)
+    request = Request(
+        "req1",
+        list(range(48)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+
+    def loads(out: SchedulerOutput) -> list[tuple[str, list[int]]]:
+        meta = connector.build_connector_meta(out)
+        assert isinstance(meta, MooncakeStoreConnectorMetadata)
+        return [(job.request_id, job.block_ids) for job in meta.loads]
+
+    try:
+        assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
+        out = SchedulerOutput.make_empty()
+        if event == "preempted":
+            out.preempted_req_ids = {request.request_id}
+        assert loads(out) == []
+
+        assert planner.update_state_after_alloc(
+            request, KVCacheBlocks(([KVCacheBlock(1), KVCacheBlock(2)],)), 32
+        )
+        out = SchedulerOutput.make_empty()
+        if event == "finished":
+            planner.discard(request.request_id)
+            connector.request_finished(request, [1, 2])
+            out.finished_req_ids = {request.request_id}
+        assert loads(out) == [(request.request_id, [1, 2])]
+    finally:
         connector.shutdown()
 
 
@@ -962,14 +1079,18 @@ def test_lookup_waits_for_current_reply_after_stale_reply(reply_ready):
     client, sock = _make_lookup_client()
     # REQ_CORRELATE drops the stale reply in recv(), after POLLIN.
     sock.poll.side_effect = [zmq.POLLOUT, zmq.POLLIN, zmq.POLLIN if reply_ready else 0]
-    sock.recv.side_effect = [zmq.Again(), (32).to_bytes(4, "big")]
+    sock.recv.side_effect = [zmq.Again(), _PRESENT]
     try:
-        result = client.lookup("req", 48, [])
-        assert result is not None
-        assert result.hit_length == (32 if reply_ready else 0)
+        assert client.lookup("req", _keys(), protocol.LOOKUP_MODE) == (
+            _FOUND if reply_ready else [LookupResult.MISS] * 3
+        )
         assert sock.send_multipart.call_count == 1
     finally:
         client.close()
+
+
+def _unbuilt_keys() -> KVKeys:
+    raise AssertionError("keys built for a prefetch that cannot start")
 
 
 @pytest.mark.parametrize("limit", [None, 0, 1])
@@ -978,19 +1099,19 @@ def test_lookup_prefetch_cap_bounds_in_flight_prefetches(limit):
         {} if limit is None else {"lookup_prefetch_limit": limit}
     )
     gate = threading.Event()
-    sock.recv.side_effect = _gated_recv(gate, 32)
+    sock.recv.side_effect = _gated_recv(gate)
     try:
-        assert client.prefetch("first", 48, []) == bool(limit)
-        assert client.prefetch("second", 48, []) is False
+        assert _prefetch(client, "first") == bool(limit)
+        assert _prefetch(client, "second", _unbuilt_keys) is False
         assert "second" not in client._lookups
         # Scheduler probes bypass the cap.
-        assert client.lookup("next", 48, [], non_block=True) is None
+        assert _lookup_non_block(client, "next") is None
         assert "next" in client._lookups
         if limit:
             gate.set()
             client._lookups["first"].future.result(timeout=5)
             deadline = time.monotonic() + 5.0
-            while not client.prefetch("later", 48, []):
+            while not _prefetch(client, "later"):
                 assert time.monotonic() < deadline
                 time.sleep(0.005)
             client._lookups["later"].future.result(timeout=5)
@@ -1012,33 +1133,34 @@ def _wait_completed(state: worker.LookupState) -> None:
 @pytest.mark.parametrize("change", ["tokens", "hash", "expired", "cached_expired"])
 def test_lookup_client_refreshes_changed_or_expired_query(monkeypatch, change):
     client, sock = _make_lookup_client({"lookup_prefetch_limit": 1})
-    sock.recv.return_value = (32).to_bytes(4, "big")
+    _answer_every_key(sock)
     clock = [0.0]
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
-    num_tokens, hashes = 48, [b"h0", b"h1", b"h2"]
+    keys = _keys()
     try:
-        assert client.prefetch("req", num_tokens, hashes)
+        assert _prefetch(client, "req", lambda: keys)
         state = client._lookups["req"]
         first = state.future
         _wait_completed(state)
-        assert first.result().hit_length == 32
+        assert all(first.result())
         if change == "expired":
             # Prefetched long before the scheduler's first probe.
             clock[0] = 3.0
         else:
-            assert client.lookup("req", num_tokens, hashes, non_block=True) is not None
+            assert _lookup_non_block(client, "req", keys) is not None
             if change == "tokens":
-                num_tokens += 1
+                keys = _keys(64)
             elif change == "hash":
-                hashes[-1] = b"different-tail"
+                tail = BlockHash(b"different-tail")
+                keys = replace(keys, block_hashes=[*keys.block_hashes[:-1], tail])
             else:
                 clock[0] = 3.0
 
-        client.lookup("req", num_tokens, hashes, non_block=True)
+        _lookup_non_block(client, "req", keys)
         refreshed = client._lookups["req"].future
         assert refreshed is not first
-        assert refreshed.result(timeout=5).hit_length == 32
-        assert client.lookup("req", num_tokens, hashes, non_block=True).hit_length == 32
+        assert refreshed.result(timeout=5) == [LookupResult.HIT] * len(keys)
+        assert _lookup_non_block(client, "req", keys) == [LookupResult.HIT] * len(keys)
         assert sock.send_multipart.call_count == 2
     finally:
         client.close()
@@ -1053,21 +1175,21 @@ def test_pending_lookup_is_not_restarted_by_ttl(monkeypatch, prefetched):
         {"lookup_prefetch_limit": 1, "lookup_timeout_s": 5.0}
     )
     gate = threading.Event()
-    sock.recv.side_effect = _gated_recv(gate, 32)
+    sock.recv.side_effect = _gated_recv(gate)
     clock = [0.0]
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
     try:
         if prefetched:
-            assert client.prefetch("req", 48, [])
+            assert _prefetch(client, "req")
         else:
-            assert client.lookup("req", 48, [], non_block=True) is None
+            assert _lookup_non_block(client, "req") is None
         first = client._lookups["req"].future
         clock[0] = 3.0
-        assert client.lookup("req", 48, [], non_block=True) is None
+        assert _lookup_non_block(client, "req") is None
         assert client._lookups["req"].future is first
         gate.set()
-        assert first.result(timeout=5).hit_length == 32
-        assert client.lookup("req", 48, [], non_block=True).hit_length == 32
+        assert first.result(timeout=5) == _FOUND
+        assert _lookup_non_block(client, "req") == _FOUND
         assert sock.send_multipart.call_count == 1
     finally:
         gate.set()
@@ -1077,17 +1199,17 @@ def test_pending_lookup_is_not_restarted_by_ttl(monkeypatch, prefetched):
 def test_prefetch_after_close_starts_nothing():
     client, _ = _make_lookup_client({"lookup_prefetch_limit": 1})
     client.close()
-    assert client.prefetch("req", 48, []) is False
+    assert _prefetch(client, "req") is False
     assert client._lookups == {}
     assert client._prefetch_slots.acquire(blocking=False)
 
 
 def test_reset_clears_cached_async_results():
     client, sock = _make_lookup_client()
-    sock.recv.return_value = (32).to_bytes(4, "big")
+    sock.recv.return_value = _PRESENT
     try:
-        client.lookup("req", 48, [], non_block=True)
-        assert client._lookups["req"].future.result(timeout=5).hit_length == 32
+        _lookup_non_block(client, "req")
+        assert client._lookups["req"].future.result(timeout=5) == _FOUND
         sock.recv.return_value = protocol.RESP_OK
         assert client.reset() is True
         assert client._lookups == {}
@@ -1109,15 +1231,15 @@ def test_lookup_key_client_non_block_lookup_async():
     fake_socket = mock_make_socket.return_value
     # Hold the executor's lookup pending until we release the gate.
     gate = threading.Event()
-    fake_socket.recv.side_effect = _gated_recv(gate, 7)
+    fake_socket.recv.side_effect = _gated_recv(gate)
 
     # First query submits the lookup and returns None while it is in flight.
-    assert client.lookup("req1", 128, [], non_block=True) is None
-    # Release the executor; a later poll returns the hit length.
+    assert _lookup_non_block(client, "req1") is None
+    # Release the executor; a later poll returns the answer.
     gate.set()
-    assert _poll_lookup(client, "req1") == 7
+    assert _poll_lookup(client, "req1") == _FOUND
     # Repeated reads reuse the completed result until expiry or discard.
-    assert _poll_lookup(client, "req1") == 7
+    assert _poll_lookup(client, "req1") == _FOUND
     assert fake_socket.send_multipart.call_count == 1
     client.close()
 
@@ -1134,11 +1256,11 @@ def test_lookup_key_client_discard_clears_state():
 
     fake_socket = mock_make_socket.return_value
     gate = threading.Event()
-    fake_socket.recv.side_effect = _gated_recv(gate, 9)
+    fake_socket.recv.side_effect = _gated_recv(gate)
 
     # Submit while gated so the call returns None and the Future stays in
     # the client once it resolves.
-    assert client.lookup("req2", 128, [], non_block=True) is None
+    assert _lookup_non_block(client, "req2") is None
     gate.set()
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -1151,74 +1273,209 @@ def test_lookup_key_client_discard_clears_state():
     # A fresh query re-submits rather than returning a stale value: hold the
     # gate so the resubmitted lookup stays in flight.
     gate.clear()
-    assert client.lookup("req2", 128, [], non_block=True) is None
+    assert _lookup_non_block(client, "req2") is None
     gate.set()  # release the executor so the worker thread can drain
 
 
-def test_get_num_new_matched_tokens_async_defers_then_reports():
-    """Async lookup returns (None, False) until ready, then the hit count."""
+def _lookup_store(
+    **extra_config,
+) -> tuple[MooncakeKVStore, worker.LookupKeyClient, MagicMock]:
+    """A store over a real lookup client configured by `extra_config`, the
+    client, and the socket that stands in for rank 0."""
     vllm_config = create_vllm_config(
         kv_connector="MooncakeStoreConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"lookup_async": True},
+        kv_connector_extra_config=extra_config,
     )
-    kv_cache_config = _make_kv_cache_config()
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "worker.make_zmq_socket"
+    ) as mock_make_socket:
+        client = worker.LookupKeyClient(vllm_config)
+    return MooncakeKVStore(vllm_config, client), client, mock_make_socket.return_value
 
-    with (
-        set_current_vllm_config(vllm_config),
-        patch(
-            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
-            "scheduler.LookupKeyClient"
-        ) as mock_client_cls,
-    ):
-        sched = scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config)
 
-    assert sched.lookup_async is True
-    mock_client = mock_client_cls.return_value
+def _answered_lookup(store: MooncakeKVStore, keys: KVKeys) -> list[LookupResult]:
+    """Poll the store until rank 0 has answered the lookup."""
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        results = store.lookup("r1", keys)
+        if results is not None:
+            return list(results)
+        time.sleep(0.005)
+    raise AssertionError("lookup remained pending")
 
-    block_size = sched._block_size
-    request = Request(
-        "r1", list(range(4 * block_size)), SamplingParams(max_tokens=1), None
-    )
 
-    # Lookup not ready -> defer.
-    mock_client.lookup.return_value = None
-    assert sched.get_num_new_matched_tokens(request, 0) == (None, False)
-    assert "r1" not in sched.load_specs
+def _answered_lease(store: MooncakeKVStore, keys: KVKeys) -> list[bool]:
+    """Poll the store until rank 0 has answered the lease of `keys`."""
+    deadline = time.monotonic() + 5.0
+    while (kept := store.prepare_load("r1", keys)) is None:
+        assert time.monotonic() < deadline, "lease remained pending"
+        time.sleep(0.005)
+    return list(kept)
 
-    # Lookup ready with a hit -> report need_to_allocate + async-load flag.
-    hit = 3 * block_size
-    boundary = TailKeyBoundary(group_id=0, num_tokens=4 * block_size)
-    mock_client.lookup.return_value = MooncakeLookupResult(hit, (boundary,))
-    need, load_async = sched.get_num_new_matched_tokens(request, 0)
-    assert need == hit
-    assert load_async == sched.load_async
-    assert sched.load_specs["r1"].kvpool_cached_tokens == hit
-    assert sched.load_specs["r1"].tail_key_boundaries == (boundary,)
+
+def _sent_mode_and_keys(sock: MagicMock) -> tuple[bytes, list[list[int]]]:
+    frames = sock.send_multipart.call_args[0][0]
+    return frames[1], _sent_keys(frames)
+
+
+def test_store_answers_pending_until_the_lookup_arrives():
+    """An async lookup answers None until rank 0 replies, then per key, and
+    returns that answer again while it is reused. It leases what it finds, so
+    a load sends no lease."""
+    store, client, sock = _lookup_store(lookup_async=True)
+    gate = threading.Event()
+    sock.recv.side_effect = _gated_recv(gate)
+
+    assert store.lookup("r1", _keys()) is None
+    gate.set()
+    assert _answered_lookup(store, _keys()) == [
+        LookupResult.HIT,
+        LookupResult.HIT,
+        LookupResult.MISS,
+    ]
+    answer = store.lookup("r1", _keys())
+    assert store.lookup("r1", _keys()) is answer
+    assert _sent_mode_and_keys(sock)[0] == protocol.LOOKUP_MODE
+    assert store.prepare_load("r1", _keys(32)) == [True, True]
+    assert sock.send_multipart.call_count == 1
+    client.close()
+
+
+def test_selective_lease_reports_which_planned_keys_it_kept(monkeypatch):
+    """With selective leases, a lookup only probes, and a load leases exactly
+    its keys and reports the ones evicted since the probe."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store, client, sock = _lookup_store(lookup_async=True)
+    sock.recv.return_value = _PRESENT
+    assert _answered_lookup(store, _keys()) == [
+        LookupResult.HIT,
+        LookupResult.HIT,
+        LookupResult.MISS,
+    ]
+    assert _sent_mode_and_keys(sock)[0] == protocol.PROBE_MODE
+
+    gate = threading.Event()
+    sock.recv.side_effect = _gated_recv(gate, protocol.encode_presence([True, False]))
+    assert store.prepare_load("r1", _keys(32)) is None
+    gate.set()
+    assert _answered_lease(store, _keys(32)) == [True, False]
+    assert _sent_mode_and_keys(sock) == (protocol.LEASE_MODE, [[0, 0, 16], [0, 16, 32]])
+    client.close()
+
+
+def test_blocking_probe_and_lease_share_the_lookup_timeout(monkeypatch):
+    """Without `lookup_async`, a probe and the selective lease after it wait
+    for rank 0 at most `lookup_timeout_s` together; a lease the timeout cuts
+    short keeps nothing."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store, client, sock = _lookup_store(lookup_timeout_s=1.0)
+    _answer_every_key(sock)
+    clock = [0.0]
+    monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
+
+    def poll(timeout_ms: int, event: int) -> int:
+        # Rank 0 replies 0.6 s after each request.
+        if event != zmq.POLLIN:
+            return event
+        waited = min(0.6, timeout_ms / 1000)
+        clock[0] += waited
+        return event if waited == 0.6 else 0
+
+    sock.poll.side_effect = poll
+    try:
+        assert store.lookup("r1", _keys()) == [LookupResult.HIT] * 3
+        assert store.prepare_load("r1", _keys(32)) == [False, False]
+        assert clock[0] == pytest.approx(1.0)
+    finally:
+        client.close()
+
+
+def test_failing_leases_skip_lookups_as_failing_lookups_do(monkeypatch):
+    """Probes that succeed do not hide leases that fail: once leases have
+    failed as often as failed lookups open the breaker, lookups are skipped
+    too, and the scheduler stops waiting on the store."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store, client, sock = _lookup_store()
+
+    def recv(flags: int = 0) -> bytes:
+        frames = sock.send_multipart.call_args[0][0]
+        if frames[1] == protocol.LEASE_MODE:
+            return protocol.RESP_ERR
+        return protocol.encode_presence([True] * len(_sent_keys(frames)))
+
+    sock.recv.side_effect = recv
+    try:
+        for _ in range(worker.LOOKUP_BREAKER_FAILURE_THRESHOLD):
+            assert store.lookup("r1", _keys()) == [LookupResult.HIT] * 3
+            assert store.prepare_load("r1", _keys(32)) == [False, False]
+        num_sent = sock.send_multipart.call_count
+        assert store.lookup("r1", _keys()) == [LookupResult.MISS] * 3
+        assert sock.send_multipart.call_count == num_sent
+    finally:
+        client.close()
+
+
+def test_async_lease_answer_is_reused_as_a_lookup_answer_is(monkeypatch):
+    """Asked again for the same keys, an async lease answers from its reply
+    until the reply expires, as a lookup does: a request asked again (its
+    blocks were not allocated, or MultiConnector waits on another connector)
+    is not leased anew at every step."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store, client, sock = _lookup_store(lookup_async=True)
+    _answer_every_key(sock)
+    try:
+        assert _answered_lease(store, _keys(32)) == [True, True]
+        assert store.prepare_load("r1", _keys(32)) == [True, True]
+        assert sock.send_multipart.call_count == 1
+    finally:
+        client.close()
+
+
+def test_lease_answer_is_reused_only_for_the_same_keys(monkeypatch):
+    """A load planned again after a key was gone may keep the count and last
+    key of the first plan, when a longer key of the same block replaces the
+    gone one: its lease asks rank 0 instead of reusing the first answer."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store, client, sock = _lookup_store(lookup_async=True)
+
+    def recv(flags: int = 0) -> bytes:
+        # Rank 0 holds every key but the full-attention one ending at 48.
+        rows = _sent_keys(sock.send_multipart.call_args[0][0])
+        return protocol.encode_presence([row != [0, 32, 48] for row in rows])
+
+    sock.recv.side_effect = recv
+    # Keys (0, 0, 32), (0, 32, 48), (1, 32, 48), then (0, 32, 64) in place of
+    # the second.
+    first = KVKeys((0, 1), (32, 32), ([32, 48], [48]), _HASHES[:4], 16)
+    second = KVKeys((0, 1), (32, 32), ([32, 64], [48]), _HASHES[:4], 16)
+    try:
+        assert _answered_lease(store, first) == [True, False, True]
+        assert _answered_lease(store, second) == [True, True, True]
+        assert sock.send_multipart.call_count == 2
+    finally:
+        client.close()
 
 
 def test_protocol_tags_are_distinct_and_non_empty():
     """Protocol tags must be unique and non-empty to avoid collision."""
-    tags = {protocol.LOOKUP_MSG, protocol.RESET_MSG}
+    tags = {protocol.PRESENCE_MSG, protocol.RESET_MSG}
     assert len(tags) == 2
-    for tag in tags:
+    assert len(set(protocol.PRESENCE_MODES)) == 3
+    for tag in (*tags, *protocol.PRESENCE_MODES):
         assert isinstance(tag, bytes)
         assert len(tag) > 0
     assert protocol.RESP_OK != protocol.RESP_ERR
 
 
-def test_lookup_response_round_trip_preserves_tail_keys():
-    result = MooncakeLookupResult(
-        hit_length=20,
-        tail_key_boundaries=(
-            TailKeyBoundary(group_id=0, num_tokens=24),
-            TailKeyBoundary(group_id=1, num_tokens=20),
-        ),
-    )
-
-    assert protocol.decode_lookup_response(protocol.encode_lookup_response(result)) == (
-        result
-    )
+def test_presence_round_trip_keeps_keys_and_answers():
+    keys = KVKeys((1, 0), (16, 16), ([40], [16]), _HASHES, 8)
+    assert protocol.decode_keys(protocol.encode_keys(keys), _HASHES, 8) == keys
+    answer = protocol.encode_presence([False, True])
+    assert protocol.decode_presence(answer, 2) == [LookupResult.MISS, LookupResult.HIT]
+    with pytest.raises(ValueError):
+        protocol.decode_presence(protocol.RESP_ERR, 2)
 
 
 def test_scheduler_reset_connector_cache_invokes_connector_reset():
@@ -1260,15 +1517,10 @@ def test_scheduler_reset_connector_cache_invokes_connector_reset():
 
 def test_reset_cache_scheduler_role_clears_local_state():
     """SCHEDULER reset_cache() must clear scheduler-side state that points
-    at master keys we're about to wipe -- pending load_specs and
-    accumulated _kv_cache_events both reference keys whose blobs are
-    about to be remove_all'd, so reading them after reset would surface
-    stale references to wiped keys.
+    at master keys we're about to wipe -- accumulated _kv_cache_events
+    reference keys whose blobs are about to be remove_all'd, so reading them
+    after reset would surface stale references to wiped keys.
     """
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
-        LoadSpec,
-    )
-
     vllm_config = _make_vllm_config()
     kv_cache_config = _make_kv_cache_config()
 
@@ -1285,9 +1537,6 @@ def test_reset_cache_scheduler_role_clears_local_state():
 
     # Seed both sentinel pieces of stale-reference state.
     sched_inst = mock_scheduler_cls.return_value
-    sched_inst.load_specs = {
-        "req-A": LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=128, can_load=True)
-    }
     conn._kv_cache_events = mooncake_store_connector.MooncakeStoreKVEvents(
         num_workers=1
     )
@@ -1295,9 +1544,8 @@ def test_reset_cache_scheduler_role_clears_local_state():
 
     assert conn.reset_cache() is True
 
-    # Both stale references must be cleared by the time reset_store is
-    # invoked downstream (load_specs flushed dict, events nulled).
-    assert sched_inst.load_specs == {}
+    # Stale references must be cleared by the time reset_store is invoked
+    # downstream.
     assert conn._kv_cache_events is None
 
 
@@ -1736,11 +1984,6 @@ def test_store_uses_multi_connectors_final_hash_protocol(all_supported):
     assert coord is not None
     # An unsupported sibling only warns; the lookahead stays.
     assert coord.num_hash_lookahead_tokens == num_lookahead
-    hashes = [bytes([i]) for i in range(4)]
-    cached = ExternalCachedBlockPool(16, {(0, h) for h in hashes})
-    _, hit = coord.find_longest_cache_hit(hashes, 64, cached)
-    assert hit == 64
-    assert coord.load_mask(hashes, hit) == ([True] * 4,)
 
 
 @pytest.mark.cpu_test
@@ -1754,7 +1997,7 @@ def test_lookahead_hashed_prefix_is_retried_without_new_blocks():
     config.scheduler_config.async_scheduling = False
     set_mtp_config(config)
     with patch.object(scheduler, "LookupKeyClient") as lookup:
-        lookup.return_value.lookup.return_value = MooncakeLookupResult(0)
+        _never_hit(lookup.return_value)
         engine_scheduler = create_scheduler(config, num_blocks=16)
     init_none_hash(sha256)
     request = Request(
@@ -1788,7 +2031,7 @@ def test_lookahead_hashed_prefix_is_retried_without_new_blocks():
 @pytest.mark.cpu_test
 def test_reset_running_requests_resumes_in_reporting_step():
     with patch.object(scheduler, "LookupKeyClient") as lookup:
-        lookup.return_value.lookup.return_value = MooncakeLookupResult(0)
+        _never_hit(lookup.return_value)
         engine_scheduler = create_scheduler(_make_vllm_config(), num_blocks=64)
     init_none_hash(sha256)
     engine_scheduler.add_request(
