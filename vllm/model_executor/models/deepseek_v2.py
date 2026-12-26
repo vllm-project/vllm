@@ -1009,23 +1009,28 @@ class DeepseekV2MLAAttention(nn.Module):
                 prefix=f"{prefix}.kv_a_proj_with_mqa",
             )
 
-        q_name = "q_b_proj" if self.q_lora_rank is not None else "q_proj"
         q_group = get_tp_group(ParallelGroup.Q_PROJ)
-        query_proj = ColumnParallelLinear(
-            self.q_lora_rank if self.q_lora_rank is not None else proj_input_size,
-            self.num_heads * self.qk_head_dim,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.{q_name}",
-            tp_rank=q_group.rank_in_group,
-            tp_size=q_group.world_size,
-        )
         if self.q_lora_rank is not None:
             self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-            self.q_b_proj = query_proj
+            self.q_b_proj = ColumnParallelLinear(
+                self.q_lora_rank,
+                self.num_heads * self.qk_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.q_b_proj",
+                tp_rank=q_group.rank_in_group,
+                tp_size=q_group.world_size,
+            )
         else:
-            self.q_proj = query_proj
-
+            self.q_proj = ColumnParallelLinear(
+                proj_input_size,
+                self.num_heads * self.qk_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.q_proj",
+                tp_rank=q_group.rank_in_group,
+                tp_size=q_group.world_size,
+            )
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,

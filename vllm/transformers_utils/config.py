@@ -1762,19 +1762,6 @@ def _maybe_retrieve_max_pos_from_hf(model, revision, **kwargs) -> int:
     return max_position_embeddings
 
 
-def sparse_layer_ids(config: PreTrainedConfig) -> set[int]:
-    """Layers that run sparse attention, MTP layers included,
-    for models that list them in `layer_types`."""
-    if not hasattr(config, "index_topk"):
-        return set()
-    layer_types = getattr(config, "layer_types", None) or ()
-    return {
-        i
-        for i, t in enumerate(layer_types)
-        if t in ("sparse_attention", "sparse", "indexed_attention")
-    }
-
-
 def compute_skip_topk_layers(config: PreTrainedConfig) -> set[int]:
     """Backbone layers that reuse the top-k of the closest preceding indexer
     layer instead of building their own indexer."""

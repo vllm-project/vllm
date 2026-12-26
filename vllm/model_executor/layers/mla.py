@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.config import CacheConfig
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -111,6 +112,8 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         # When True, fuse the q_a and kv_a RMSNorms into a single kernel launch
         # (MLA layers with q-LoRA). Opt-in; default False preserves other models.
         self.fuse_qkv_rmsnorm = fuse_qkv_rmsnorm
+        q_proj_layer = self.q_b_proj if self.q_lora_rank is not None else self.q_proj
+        assert q_proj_layer is not None
         if self.indexer is not None:
             assert hasattr(self.indexer, "topk_tokens")
             self.topk_tokens = self.indexer.topk_tokens
@@ -128,6 +131,9 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             kv_b_proj=self.kv_b_proj,
+            dcp_q_replicate=(
+                q_proj_layer.tp_size < get_tensor_model_parallel_world_size()
+            ),
             use_sparse=self.is_sparse,
             indexer=self.indexer,
             topk_indices_buffer=mla_modules.topk_indices_buffer,

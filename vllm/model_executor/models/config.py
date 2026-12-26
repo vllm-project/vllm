@@ -223,7 +223,7 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
         # For Glm-Moe-DSA, qrep + a2a is better than the default all-gather + ag-rs
         # in most cases. The ROCm implementation does not replicate the query.
         vllm_config.parallel_config.set_dcp_defaults(
-            comm_backend="a2a", q_replicate=current_platform.is_cuda()
+            comm_backend="a2a", q_replicate=not current_platform.is_rocm()
         )
 
 

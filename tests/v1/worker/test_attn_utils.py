@@ -1714,6 +1714,7 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
 
     built.clear()
     drafter = SimpleNamespace(
+        vllm_config=vllm_config,
         attn_vllm_config=vllm_config,
         device="cpu",
         draft_attn_layer_names={"draft"},
@@ -1721,7 +1722,13 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
         _configure_decode_metadata_update=lambda: None,
     )
     DraftModelSpeculator.set_attn(
-        drafter, None, kv_cache_config, None, None, target_groups, kernel_block_sizes
+        drafter,
+        None,
+        kv_cache_config,
+        SimpleNamespace(cp_interleave=1),
+        None,
+        target_groups,
+        kernel_block_sizes,
     )
     assert built == {"draft": 128}
 

@@ -382,13 +382,13 @@ def create_hisparse_layout(
         (indexer_group,) = [
             group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER
         ]
-        parallel = vllm_config.parallel_config
         indexer_block_size = resolve_dcp_kv_block_size(
-            indexer_group, parallel.max_dcp_size
+            indexer_group, vllm_config.parallel_config.max_dcp_size
         )
         indexer_chunk_bytes = round_up(
             indexer_group.page_size_bytes, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
         )
+        parallel = vllm_config.parallel_config
         num_hosts = parallel.world_size // parallel.local_world_size
         indexer_replicated = get_device_runtime().capabilities.shared_region and (
             use_replicated_offload_layout(

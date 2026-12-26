@@ -30,7 +30,6 @@ from vllm.config import VllmConfig
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as sparse_mod
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 
 class _FakeAiter(ModuleType):
@@ -134,7 +133,7 @@ def test_rocm_index_conversion_respects_packed_valid_counts():
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
-def _cpu_token_to_req(metadata, rows=False):
+def _cpu_token_to_req(metadata):
     return torch.repeat_interleave(
         torch.arange(metadata.num_reqs, dtype=torch.int32),
         metadata.query_start_loc_cpu.diff(),
@@ -339,9 +338,7 @@ def _construct_builder(monkeypatch, impl: SimpleNamespace, cache_dtype: str):
     )
     monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
     return sparse_mod.ROCMAiterMLASparseMetadataBuilder(
-        MLAAttentionSpec(
-            block_size=1, num_kv_heads=1, head_size=576, dtype=torch.uint8
-        ),
+        SimpleNamespace(block_size=1, dcp_sharded=True),
         ["layers.0"],
         vllm_config,
         torch.device("cpu"),

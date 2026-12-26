@@ -15,7 +15,7 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
 from vllm.distributed.eplb.eplb_state import EplbState
-from vllm.distributed.parallel_state import without_parallel_group_overrides
+from vllm.distributed.parallel_state import only_parallel_groups_of
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
@@ -45,6 +45,7 @@ from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.utils import get_draft_vllm_config
 from vllm.v1.worker.utils import (
     AttentionGroup,
     clear_layer_kv_caches,
@@ -169,20 +170,12 @@ class DraftModelSpeculator(BaseSpeculator):
     can_reuse_target_attn_metadata: bool = True
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-        assert vllm_config.speculative_config is not None
-        self.speculative_config = vllm_config.speculative_config
-        # The draft shares the target's ranks, but has its own layer layout.
-        vllm_config = copy.copy(vllm_config)
-        parallel_config = copy.copy(vllm_config.parallel_config)
-        parallel_config.tensor_parallel_group_sizes = {}
-        parallel_config.prefill_context_parallel_group_sizes = {}
-        parallel_config.decode_context_parallel_group_sizes = {}
-        if dcp := self.speculative_config.draft_decode_context_parallel_size:
-            parallel_config.decode_context_parallel_size = dcp
-        vllm_config.parallel_config = parallel_config
+        vllm_config = get_draft_vllm_config(vllm_config)
         self.vllm_config = vllm_config
         self.device = device
 
+        assert vllm_config.speculative_config is not None
+        self.speculative_config = vllm_config.speculative_config
         self.method = self.speculative_config.method
         self.num_speculative_steps = self.speculative_config.num_speculative_tokens
         self.draft_model_config = self.speculative_config.draft_model_config
@@ -309,7 +302,7 @@ class DraftModelSpeculator(BaseSpeculator):
             ).keys()
         )
 
-        with without_parallel_group_overrides():
+        with only_parallel_groups_of(self.vllm_config.parallel_config):
             self.model = self.load_draft_model(target_model, target_attn_layer_names)
         self._validate_local_argmax_reduction()
         if self.use_draft_logits:
@@ -426,6 +419,10 @@ class DraftModelSpeculator(BaseSpeculator):
     ) -> None:
         self.model_state = model_state
         self.kv_cache_config = kv_cache_config
+        # The engine resolves this after the draft copied the target's config.
+        self.vllm_config.parallel_config.cp_kv_cache_interleave_size = (
+            block_tables.cp_interleave
+        )
         # Use the sizes the KV cache was allocated with: draft layers can share a
         # group with target layers whose backends need smaller kernel blocks.
         self.attn_groups, self.attn_cg_support, _ = init_attn_backend(

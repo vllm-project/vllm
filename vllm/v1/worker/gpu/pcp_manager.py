@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed.parallel_state import get_max_dcp_group, get_pcp_group
+from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -239,29 +239,32 @@ class PCPManager:
     def _partition_queries(
         self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> list[list[QuerySegment]]:
-        """Zigzag prefills over the PCP ranks. Replicated requests are not split.
+        """Split the batch over the PCP ranks: decodes first, then prefills.
 
         Returns segments indexed by `[rank][segment]`.
         """
-        segments_by_rank = zigzag_partition(
-            num_scheduled_tokens,
+        num_decode_tokens = np.where(is_prefilling, 0, num_scheduled_tokens)
+        decodes = [
+            QuerySegment(request, 0, length)
+            for request, length in enumerate(num_decode_tokens.tolist())
+            if length
+        ]
+        prefills_by_rank = zigzag_partition(
+            num_scheduled_tokens - num_decode_tokens,
             self.pcp_world_size,
             # Equal first chunks let every rank derive the same DCP chunk plan.
             distribute_evenly=False,
             replicated_mask=self.replicated_requests(
                 num_scheduled_tokens, is_prefilling
             ),
-            # Decodes first, then prefills, each in batch order.
-            request_order=np.argsort(is_prefilling, kind="stable"),
         )
-        if self.shard_decode_requests:
-            # KV and hidden states are gathered back to every PCP rank, so
-            # decode ownership does not need to persist across steps.
-            num_decodes = np.count_nonzero(num_scheduled_tokens[~is_prefilling])
-            for rank, segments in enumerate(segments_by_rank):
-                decodes, prefills = segments[:num_decodes], segments[num_decodes:]
-                segments_by_rank[rank] = decodes[rank :: self.pcp_world_size] + prefills
-        return segments_by_rank
+        # KV and hidden states are gathered back to every PCP rank, so decode
+        # ownership does not need to persist across steps.
+        num_owners = self.pcp_world_size if self.shard_decode_requests else 1
+        return [
+            decodes[rank % num_owners :: num_owners] + prefills
+            for rank, prefills in enumerate(prefills_by_rank)
+        ]
 
     def _build_batch_layout(
         self,
@@ -804,7 +807,7 @@ def maybe_build_pcp_manager(
 
     pcp_rank = get_pcp_group().rank_in_group
     dcp_size = parallel_config.max_dcp_size
-    dcp_rank = get_max_dcp_group().rank_in_group if dcp_size > 1 else 0
+    dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
 
     return cls(
         pcp_world_size=pcp_size,

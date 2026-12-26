@@ -22,7 +22,6 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
-    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
@@ -125,15 +124,15 @@ class DeepseekV32Indexer(nn.Module):
 
 
 def _local_query_tokens(metadata: "MLACommonMetadata | None") -> int | None:
-    prefill_batch = getattr(metadata, "prefill_batch", None)
-    if prefill_batch is not None and prefill_batch.exchange.sequence_parallel:
-        return prefill_batch.exchange.local_token_ids.shape[0]
+    shardq = getattr(metadata, "shardq", None)
+    if shardq is not None and shardq.sequence_parallel:
+        return shardq.local_token_ids.shape[0]
     return None
 
 
 def _use_sp_shardq(config: VllmConfig) -> bool:
     parallel = config.parallel_config
-    q_pcp = parallel.for_group(ParallelGroup.Q_PROJ).prefill_context_parallel_size
+    q_pcp = get_pcp_group(ParallelGroup.Q_PROJ).world_size
     if q_pcp == parallel.prefill_context_parallel_size:
         return False
     if parallel.max_dcp_size > 1:
@@ -149,23 +148,7 @@ def _use_sp_shardq(config: VllmConfig) -> bool:
         or config.lora_config is not None
     ):
         raise ValueError("pcp.q_proj requires CUDA, PP=1 and no HiSparse or LoRA.")
-    return get_pcp_group(ParallelGroup.Q_PROJ).world_size > 1
-
-
-class _ReplicatedQProjection(ColumnParallelLinear):
-    """Project all heads for local tokens, only the TP shard otherwise."""
-
-    def forward(self, input_, *, all_heads: bool = False):
-        if all_heads:
-            return super().forward(input_)
-        tp = get_tp_group()
-        width = self.output_size // tp.world_size
-        start = tp.rank_in_group * width
-        if type(self.quant_method) is UnquantizedLinearMethod:
-            weight = self.weight.narrow(0, start, width)
-            return self.quant_method.apply_weights(self, input_, weight), None
-        q, _ = super().forward(input_)
-        return q.narrow(-1, start, width), None
+    return True
 
 
 class DeepseekV32Attention(MLAAttention):
@@ -242,6 +225,7 @@ class DeepseekV32Attention(MLAAttention):
                 prefix=f"{prefix}.indexer",
             )
 
+        parallel_config = vllm_config.parallel_config
         super().__init__(
             num_heads=num_local_heads,
             scale=scaling,
@@ -269,7 +253,6 @@ class DeepseekV32Attention(MLAAttention):
             ),
         )
 
-        parallel_config = vllm_config.parallel_config
         self.sequence_parallel_moe = (
             current_platform.is_cuda() and parallel_config.use_sequence_parallel_moe
         )
@@ -309,11 +292,11 @@ class DeepseekV32Attention(MLAAttention):
             prefix=f"{prefix}.fused_qkv_a_proj",
         )
         self.q_a_layernorm = RMSNorm(q_lora_rank, eps=config.rms_norm_eps)
+        q_group = get_tp_group(ParallelGroup.Q_PROJ)
+        self.dcp_q_replicate = q_group.world_size < tp_size
         if self.dcp_q_replicate and not current_platform.is_cuda():
             raise ValueError("-tp.q_proj requires CUDA for this model.")
-        q_group = get_tp_group(ParallelGroup.Q_PROJ)
-        q_proj = _ReplicatedQProjection if self.use_sp_shardq else ColumnParallelLinear
-        self.q_b_proj = q_proj(
+        self.q_b_proj = ColumnParallelLinear(
             q_lora_rank,
             num_heads * qk_head_dim,
             bias=False,
@@ -359,13 +342,6 @@ class DeepseekV32Attention(MLAAttention):
             or cudagraph_runtime_mode == CUDAGraphMode.FULL
             or torch.cuda.is_current_stream_capturing()
         )
-
-    def _local_query_heads(self, q: torch.Tensor) -> torch.Tensor:
-        """This TP rank's heads of a query that may hold its DCP group's."""
-        if q.shape[1] == self.num_local_heads:
-            return q
-        start = self.impl.dcp_rank * self.num_local_heads
-        return q[:, start : start + self.num_local_heads].contiguous()
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
@@ -535,18 +511,17 @@ class DeepseekV32Attention(MLAAttention):
                 self._k_scale,
             )
 
-        if sequence_parallel:
-            q = self.q_b_proj(q_c, all_heads=True)[0]
-        else:
-            q = self.q_b_proj(q_c)[0]
-        q = q.unflatten(-1, (-1, self.qk_head_dim))
+        q = self.q_b_proj(q_c)[0].unflatten(-1, (-1, self.qk_head_dim))
         weight = self.W_UK_T_sp if sequence_parallel else self.W_UK_T
         if self.dcp_q_replicate:
             # The prefill token exchange only takes this TP rank's heads.
-            if getattr(layer_attn_metadata, "prefill_batch", None) is not None:
+            if getattr(layer_attn_metadata, "shardq", None) is not None:
                 q = self._local_query_heads(q)
             else:
                 weight = self.W_UK_T_dcp_qrep
+        if self.use_sp_shardq and not sequence_parallel:
+            start = get_tp_group().rank_in_group * self.num_local_heads
+            q = q[:, start : start + self.num_local_heads]
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         if prepare_mqa_query:
             ql_nope = torch.bmm(q_nope.transpose(0, 1), weight).transpose(0, 1)
@@ -710,8 +685,7 @@ class DeepseekV32Attention(MLAAttention):
         if self._fp8_kv_needs_view:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
         num_query_tokens = local_tokens if local_tokens is not None else num_actual
-        query_gathered = self.dcp_q_replicate and attn_metadata.prefill_batch is None
-        if self.dcp_q_replicate and not query_gathered:
+        if self.dcp_q_replicate and attn_metadata.shardq is not None:
             # A captured projection holds the DCP group's heads for every batch.
             ql_nope = self._local_query_heads(ql_nope)
             mqa_q = self._local_query_heads(mqa_q)
@@ -723,7 +697,6 @@ class DeepseekV32Attention(MLAAttention):
             output[:num_actual],
             kv_c=kv_c,
             k_pe=k_pe,
-            query_gathered=query_gathered,
         )
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()

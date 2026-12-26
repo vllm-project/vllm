@@ -28,9 +28,7 @@ PREFIX = "indexer"
 # (cached context, new rows) per request, in two chunks of 2 + 1 requests.
 REQUESTS = [(0, 1500), (400, 300), (0, 2600)]
 CHUNKS = [(0, 2), (2, 3)]
-QUERY_LENS = np.array([new for _, new in REQUESTS])
-STARTS = np.r_[0, np.cumsum(QUERY_LENS)]
-ROWS = int(STARTS[-1])
+ROWS = sum(new for _, new in REQUESTS)
 
 
 @pytest.fixture(autouse=True)
@@ -77,20 +75,20 @@ def _cache(ratio: int):
 
 def _chunks(cache, tokens: np.ndarray):
     """The prefill chunks of `tokens` (ascending ids into all the rows),
-    numbered compactly, as the indexer builder chunks an attention PCP
-    batch."""
+    numbered compactly, as the indexer builder chunks a ShardQ split."""
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerPrefillChunkMetadata,
     )
 
     ratio, _, _, _, tables, keys = cache
-    req = np.searchsorted(STARTS, tokens, side="right") - 1
+    starts = np.cumsum([0] + [new for _, new in REQUESTS])
+    req = np.searchsorted(starts, tokens, side="right") - 1
     chunks, row = [], 0
     for lo, hi in CHUNKS:
         mine = (req >= lo) & (req < hi)
         cu = torch.tensor([0, *keys[lo:hi]], device="cuda").cumsum(0).int()
         r = req[mine]
-        pos = torch.from_numpy(tokens[mine] - STARTS[r] + np.array(REQUESTS)[r, 0])
+        pos = torch.from_numpy(tokens[mine] - starts[r] + np.array(REQUESTS)[r, 0])
         ks = cu[torch.from_numpy(r - lo).cuda()]
         ke = ks + (pos.cuda() + 1) // ratio
         chunks.append(
@@ -114,9 +112,8 @@ def _chunks(cache, tokens: np.ndarray):
     return chunks
 
 
-def _run(monkeypatch, cache, batch=None, tokens=None, cand=None, write=False):
-    """One indexer layer over all the rows, or over a rank's attention PCP
-    `tokens` of `batch`."""
+def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
+    """One indexer layer over all the rows, or over a rank's ShardQ `tokens`."""
     from vllm.config import CUDAGraphMode
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadata,
@@ -136,7 +133,7 @@ def _run(monkeypatch, cache, batch=None, tokens=None, cand=None, write=False):
         num_prefills=len(REQUESTS),
         num_prefill_tokens=ROWS,
         prefill=DeepseekV32IndexerPrefillMetadata(
-            chunks, shardq_gather_indices=indices, shardq_split=batch
+            chunks, shardq_gather_indices=indices, shardq_split=split
         ),
     )
     context = SimpleNamespace(
@@ -185,19 +182,20 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
         _run(monkeypatch, one, cand=ref_cand, write=True),
         _run(monkeypatch, one, cand=ref_cand),
     )
+    query_lens = np.array([new for _, new in REQUESTS])
     rank_token_ids = [
-        segment_token_ids(segments, STARTS)
-        for segments in zigzag_partition(QUERY_LENS, world)
+        segment_token_ids(segments, np.r_[0, np.cumsum(query_lens)])
+        for segments in zigzag_partition(query_lens, world)
     ]
     token_ids = np.concatenate(rank_token_ids)
+    # What the layer reads of the attention PCP batch.
+    split = SimpleNamespace(
+        num_decode_tokens=0,
+        num_tokens_per_rank=list(map(len, rank_token_ids)),
+        token_ids=torch.from_numpy(token_ids).cuda(),
+    )
     for rank, tokens in enumerate(rank_token_ids):
         mine = torch.from_numpy(tokens).cuda()
-        # What the layer reads of this rank's attention PCP batch.
-        batch = SimpleNamespace(
-            num_decode_tokens=0,
-            num_tokens_per_rank=list(map(len, rank_token_ids)),
-            token_ids=torch.from_numpy(token_ids).cuda(),
-        )
         gathered: list[torch.Tensor] = []
 
         def all_gatherv(local, dim, sizes, gathered=gathered):
@@ -212,9 +210,9 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
         # Rows of other ranks hold junk, never the replicated selection.
         cand = torch.randint(0, 400, ref_cand.shape, dtype=torch.int32, device="cuda")
         outs = (
-            _run(monkeypatch, two, batch, tokens),
-            _run(monkeypatch, one, batch, tokens, cand, write=True),
-            _run(monkeypatch, one, batch, tokens, cand),
+            _run(monkeypatch, two, split, tokens),
+            _run(monkeypatch, one, split, tokens, cand, write=True),
+            _run(monkeypatch, one, split, tokens, cand),
         )
         assert len(gathered) == 3
         for local, out, want in zip(gathered, outs, ref):

@@ -64,7 +64,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config.parallel import ParallelGroup
+    from vllm.config.parallel import ParallelConfig, ParallelGroup
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
@@ -1643,25 +1643,25 @@ def _replace_active_groups(
 
 
 _TP: GroupCoordinator | None = None
-# The TP, PCP and DCP groups of the parallelism groups sized unlike the rest
-# of the model.
+# The TP and PCP groups of the parallelism groups sized unlike the model.
 _TP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _PCP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
-_DCP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 # The (axis, group) pairs of the TP and PCP ones that a layer has asked for.
 _QUERIED_GROUPS: set[tuple[str, "ParallelGroup | None"]] = set()
 
 
 @contextmanager
-def without_parallel_group_overrides() -> Generator[None]:
-    """Build draft layers with the model-wide process groups."""
-    global _TP_BY_GROUP, _PCP_BY_GROUP, _DCP_BY_GROUP
-    saved = _TP_BY_GROUP, _PCP_BY_GROUP, _DCP_BY_GROUP
-    _TP_BY_GROUP, _PCP_BY_GROUP, _DCP_BY_GROUP = {}, {}, {}
+def only_parallel_groups_of(parallel_config: "ParallelConfig") -> Generator[None]:
+    """Build a draft's layers with just the groups that its config sizes."""
+    global _TP_BY_GROUP, _PCP_BY_GROUP
+    saved = _TP_BY_GROUP, _PCP_BY_GROUP
+    tp_sizes = parallel_config.tensor_parallel_group_sizes
+    _TP_BY_GROUP = {name: tp for name, tp in _TP_BY_GROUP.items() if name in tp_sizes}
+    _PCP_BY_GROUP = {}
     try:
         yield
     finally:
-        _TP_BY_GROUP, _PCP_BY_GROUP, _DCP_BY_GROUP = saved
+        _TP_BY_GROUP, _PCP_BY_GROUP = saved
 
 
 def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
@@ -1682,18 +1682,24 @@ def get_tp_group_override(
     return group
 
 
-def check_parallel_groups_used(model: torch.nn.Module) -> None:
+def check_parallel_groups_used(
+    model: torch.nn.Module, parallel_config: "ParallelConfig"
+) -> None:
     """Raise if no layer of `model` uses a group with a size of its own."""
-    # KV caches name their DCP group when built and only ask for it later.
+    tp = {name: group.world_size for name, group in _TP_BY_GROUP.items()}
+    pcp = {name: group.world_size for name, group in _PCP_BY_GROUP.items()}
+    model_dcp = parallel_config.decode_context_parallel_size
+    dcp_sizes = parallel_config.decode_context_parallel_group_sizes
+    dcp = {name: size for name, size in dcp_sizes.items() if size != model_dcp}
+    # KV caches name the group that sizes their DCP.
     cache_groups = {getattr(m, "parallel_group", None) for m in model.modules()}
     used = _QUERIED_GROUPS | {("dcp", group) for group in cache_groups}
-    by_axis = {"tp": _TP_BY_GROUP, "pcp": _PCP_BY_GROUP, "dcp": _DCP_BY_GROUP}
-    for axis, groups in by_axis.items():
-        for name, group in groups.items():
+    for axis, sizes in {"tp": tp, "pcp": pcp, "dcp": dcp}.items():
+        for name, size in sizes.items():
             if (axis, name) in used:
                 continue
             short_name = str(name).rpartition(".")[2]
-            message = f"No layer uses -{axis}.{short_name} {group.world_size}."
+            message = f"No layer uses -{axis}.{short_name} {size}."
             # Another pipeline stage may have the layers that use it.
             if get_pp_group().world_size == 1:
                 raise ValueError(message)
@@ -1729,27 +1735,18 @@ def get_engram_dp_size() -> int:
 _DCP: GroupCoordinator | None = None
 
 
-def get_dcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
-    """The DCP group of the layers in `parallel_group`, by default the model's."""
+def get_dcp_group() -> GroupCoordinator:
+    """The ranks that shard the KV caches of the layers that use DCP."""
     assert _DCP is not None, "decode context model parallel group is not initialized"
-    return _DCP_BY_GROUP.get(parallel_group, _DCP)
+    return _DCP
 
 
-def get_max_dcp_group() -> GroupCoordinator:
-    """The largest DCP group: that of the layers that use DCP."""
-    groups = (get_dcp_group(), *_DCP_BY_GROUP.values())
-    return max(groups, key=lambda group: group.world_size)
-
-
-def get_dcp_world_size_and_rank(
-    enabled: bool = True, parallel_group: "ParallelGroup | None" = None
-) -> tuple[int, int]:
+def get_dcp_world_size_and_rank(enabled: bool = True) -> tuple[int, int]:
     """Return `(world_size, rank)` in the DCP group, or `(1, 0)` when disabled
     (e.g. a replicated draft cache) or the group is uninitialized (unit tests)."""
     if not enabled or _DCP is None:
         return 1, 0
-    group = get_dcp_group(parallel_group)
-    return group.world_size, group.rank_in_group
+    return _DCP.world_size, _DCP.rank_in_group
 
 
 _PP: GroupCoordinator | None = None
@@ -2326,14 +2323,14 @@ def initialize_model_parallel(
     )  # noqa
 
     def init_group(
-        name: str, ranks: torch.Tensor, size: int, *, broadcast: bool = False
+        name: str, ranks: torch.Tensor, size: int, **kwargs: bool
     ) -> GroupCoordinator:
         return init_model_parallel_group(
             ranks.reshape(-1, size).tolist(),
             get_world_group().local_rank,
             backend,
-            use_message_queue_broadcaster=broadcast,
             group_name=name,
+            **kwargs,
         )
 
     tp = tensor_model_parallel_size
@@ -2342,12 +2339,14 @@ def initialize_model_parallel(
 
     global _TP
     assert _TP is None, "tensor model parallel group is already initialized"
-    _TP = init_group("tp", tp_ranks, tp, broadcast=True)
+    _TP = init_group("tp", tp_ranks, tp, use_message_queue_broadcaster=True)
     for group, size in parallel_config.tensor_parallel_group_sizes.items():
         if size < tp:
             # Adjacent ranks hold the same shard within each DCP group.
             ranks = tp_ranks.reshape(-1, size, tp // size).transpose(1, 2)
-            _TP_BY_GROUP[group] = init_group(f"tp.{group}", ranks, size)
+            _TP_BY_GROUP[group] = init_group(
+                f"tp.{group}", ranks, size, use_device_communicator=False
+            )
     for group, size in parallel_config.prefill_context_parallel_group_sizes.items():
         if size > 1:
             _PCP_BY_GROUP[group] = (
@@ -2432,17 +2431,12 @@ def initialize_model_parallel(
     global _DCP
     assert _DCP is None, "decode context model parallel group is already initialized"
     dcp_size = decode_context_model_parallel_size or 1
-
-    def init_dcp_group(size: int, name: str) -> GroupCoordinator:
-        # Only PCP-axis groups need a transpose. Full TP x PCP groups must
-        # keep torch.distributed's ascending global rank order.
-        ranks = pcp_ranks if size == prefill_context_model_parallel_size else tp_ranks
-        return init_group(name, ranks, size, broadcast=True)
-
-    _DCP = init_dcp_group(dcp_size, "dcp")
-    for group, size in parallel_config.decode_context_parallel_group_sizes.items():
-        if size != dcp_size:
-            _DCP_BY_GROUP[group] = init_dcp_group(size, f"dcp.{group}")
+    # Only PCP-axis groups need a transpose. Full TP x PCP groups must keep
+    # torch.distributed's ascending global rank order.
+    dcp_ranks = (
+        pcp_ranks if dcp_size == prefill_context_model_parallel_size else tp_ranks
+    )
+    _DCP = init_group("dcp", dcp_ranks, dcp_size, use_message_queue_broadcaster=True)
 
     global _PCP
     assert _PCP is None, "prefill context parallel group is already initialized"
@@ -2691,7 +2685,7 @@ def destroy_model_parallel():
         _ETP.destroy()
     _ETP = None
 
-    for groups in (_TP_BY_GROUP, _PCP_BY_GROUP, _DCP_BY_GROUP):
+    for groups in (_TP_BY_GROUP, _PCP_BY_GROUP):
         for group in set(groups.values()):
             # A PCP group spanning the whole TP group is that TP group.
             if group is not _TP:

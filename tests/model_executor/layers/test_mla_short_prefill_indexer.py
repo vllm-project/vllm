@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
+import vllm.models.deepseek_v32.attention as deepseek_attention
 from vllm.config import CUDAGraphMode
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
@@ -51,7 +52,7 @@ def test_sparse_attention_refreshes_batch_state_inside_eager_segment(
         ),
     )
     monkeypatch.setattr(
-        deepseek_v32_attention,
+        deepseek_attention,
         "get_attention_context",
         lambda layer_name: (metadata, None, torch.empty(1), None),
     )

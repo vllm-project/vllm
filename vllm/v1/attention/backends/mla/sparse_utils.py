@@ -333,9 +333,8 @@ class ConvertReqIndexToGlobalIndexKernel(
         block_stride_rows: int,
     ) -> list[CompileKey]:
         block_size = vllm_config.cache_config.block_size
-        parallel_config = vllm_config.parallel_config
-        dcp_size = parallel_config.decode_context_parallel_size
-        dcp_interleave = parallel_config.cp_kv_cache_interleave_size
+        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
         dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
         num_topk_tokens = vllm_config.model_config.hf_text_config.index_topk
         max_num_blocks = cdiv(
@@ -358,7 +357,10 @@ class ConvertReqIndexToGlobalIndexKernel(
                 for count_valid in (False, True)
             )
         pcp_dcp_combos = []
-        if parallel_config.prefill_context_parallel_size > 1 and dcp_size > 1:
+        if (
+            vllm_config.parallel_config.prefill_context_parallel_size > 1
+            and dcp_size > 1
+        ):
             # PCP + DCP attends prefill rows over a DCP-gathered workspace.
             pcp_dcp_combos.append(
                 dict(
@@ -427,7 +429,7 @@ class ConvertReqIndexToGlobalIndexKernel(
             NUM_TOPK_TOKENS=num_topk_tokens,
             max_num_blocks_per_req=max_num_blocks_per_req,
         )
-        pcp_sizes = parallel_config.prefill_context_parallel_group_sizes
+        pcp_sizes = vllm_config.parallel_config.prefill_context_parallel_group_sizes
         if dcp_size > 1 and pcp_sizes.get(ParallelGroup.ATTENTION, 1) > 1:
             from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
 

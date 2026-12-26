@@ -170,7 +170,7 @@ def _common_metadata(lens, block_table=None, dcp=None):
         slot_mapping=torch.full((num_tokens,), -1, dtype=torch.int64, device="cuda"),
         seq_lens_cpu_upper_bound=seq_lens,
         dcp_local_seq_lens=None if local is None else local.cuda(),
-        is_prefilling=torch.tensor(new) > 1,
+        dcp_local_seq_lens_cpu_upper_bound=local,
     )
 
 
@@ -616,7 +616,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             with registry.activate():
                 attn = _dsa_layer(config, topk_buffer)
                 layer, indexer = attn.mla_attn.mla_attn, attn.dsa_indexer
-                assert layer.parallel_group is ParallelGroup.ATTENTION
+                assert layer.use_shardq
                 assert layer.shardq_index_entry_bytes == INDEX_ENTRY
                 assert indexer.k_cache.shardq_layer_name == layer.layer_name
                 spec = layer.get_kv_cache_config(config).spec
@@ -735,7 +735,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 )
 
                 dcp_metadata = small.build(0, step)
-                assert dcp_metadata.prefill_batch is None
+                assert dcp_metadata.shardq is None
                 score(inputs, dcp_metadata, index_builder.build(0, index_step))
                 dcp_topk = topk_buffer[:num_tokens].clone()
                 # The DCP path's kernels, which the runner's dummy runs warm.
@@ -750,10 +750,9 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 ), name
                 # The indexer scores the one-token requests as decodes.
                 assert index_metadata.num_decode_tokens == num_decode_tokens, name
-                prefill_batch = metadata.prefill_batch
-                assert prefill_batch is not None, name
-                shardq = prefill_batch.exchange
-                context = prefill_batch.context
+                shardq = metadata.shardq
+                assert shardq is not None, name
+                context = shardq.gathered_context
                 assert context is not None, name
                 assert context.num_decodes == num_decodes
                 assert shardq.num_decode_tokens == num_decode_tokens
@@ -825,20 +824,19 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             # decode token), which ShardQ does not split, and decodes alone.
             for lens in ([(100, 1), (3000, 600), (2900, 300)], [(100, 1), (3000, 1)]):
                 step = _common_metadata(lens, dcp=(world, rank))
-                assert builder.build(0, step).prefill_batch is None
+                assert builder.build(0, step).shardq is None
 
-            # Attention PCP with DCP requires interleave 1.
-            for layer_index, interleave in enumerate((4, 64), start=1):
-                config.parallel_config.cp_kv_cache_interleave_size = interleave
-                next_attn = _dsa_layer(config, topk_buffer, layer_index)
-                assert next_attn.mla_attn.mla_attn.parallel_group is None
+            # The gathered context holds DCP interleave-1 shards only.
+            config.parallel_config.cp_kv_cache_interleave_size = 64
+            next_attn = _dsa_layer(config, topk_buffer, layer_index=1)
+            assert not next_attn.mla_attn.mla_attn.use_shardq
             # A disaggregated decode instance reserves no workspace.
             config.parallel_config.cp_kv_cache_interleave_size = 1
             config.kv_transfer_config = KVTransferConfig(
                 kv_connector="NixlConnector", kv_role="kv_consumer"
             )
-            decode_attn = _dsa_layer(config, topk_buffer, layer_index=3)
-            assert decode_attn.mla_attn.mla_attn.parallel_group is None
+            decode_attn = _dsa_layer(config, topk_buffer, layer_index=2)
+            assert not decode_attn.mla_attn.mla_attn.use_shardq
         finally:
             cleanup_dist_env_and_memory()
 

@@ -865,10 +865,6 @@ class ParallelConfig:
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
 
-        self._resolve_parallel_groups()
-        return self
-
-    def _resolve_parallel_groups(self) -> None:
         tp_groups = self.tensor_parallel_group_sizes
         pcp_groups = self.prefill_context_parallel_group_sizes
         dcp_groups = self.decode_context_parallel_group_sizes
@@ -901,7 +897,7 @@ class ParallelConfig:
 
         replicated_q_tp = tp // self.decode_context_parallel_size if pcp == 1 else tp
         if (q_tp := tp_groups.get(q_proj, tp)) not in (tp, replicated_q_tp):
-            raise ValueError(f"tp.q_proj={q_tp} must be {tp} or {replicated_q_tp}.")
+            raise ValueError(f"tp.q_proj={q_tp} must be TP or TP / DCP.")
 
         # Splitting at the query projection also splits attention.
         if (q_pcp := pcp_groups.get(q_proj, 1)) > 1:
@@ -911,7 +907,7 @@ class ParallelConfig:
                 if tp % size:
                     raise ValueError(f"{axis}.{group}={size} must divide tp={tp}.")
         if pcp > 1 and max(pcp_groups.values(), default=1) > 1:
-            raise ValueError("PCP sizes of parallelism groups require pcp=1.")
+            raise ValueError("-pcp.<group> requires pcp=1.")
 
         if self.dcp_comm_backend == "flashinfer_a2a_fused" and dcp > 1:
             # Deferred so the FlashInfer import stays off other DCP paths.
@@ -922,6 +918,8 @@ class ParallelConfig:
                     "dcp_comm_backend='flashinfer_a2a_fused' requires CUDA and "
                     "FlashInfer >= 0.7.6."
                 )
+
+        return self
 
     def apply_deprecated_dcp_q_replicate(self, model: "ModelConfig") -> None:
         """Set `-tp.q_proj` from `dcp_q_replicate` in models that support it."""
@@ -942,9 +940,13 @@ class ParallelConfig:
             "kimi_k2",
             "longcat_flash",
         }
-        if current_platform.is_cuda():
+        if not current_platform.is_rocm():
             supported |= {"deepseek_v32", "glm_moe_dsa"}
-        if not model.use_mla or model.hf_text_config.model_type not in supported:
+        if (
+            model.hf_text_config.model_type not in supported
+            or not model.use_mla
+            or model.using_transformers_backend()
+        ):
             return
         q_tp = self.tensor_parallel_size
         if replicate and self.prefill_context_parallel_size == 1:

@@ -8,7 +8,7 @@ import torch
 
 from tests.v1.attention.utils import create_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import ParallelConfig, ParallelGroup, SpeculativeConfig
+from vllm.config import ParallelConfig, SpeculativeConfig
 from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
@@ -428,7 +428,7 @@ def test_indexer_warmup_includes_pcp_normalized_dcp_key(
 ):
     monkeypatch.setattr(
         "vllm.v1.attention.backends.mla.indexer.get_dcp_group",
-        lambda _: SimpleNamespace(rank_in_group=2),
+        lambda: SimpleNamespace(rank_in_group=2),
     )
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
@@ -764,7 +764,7 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
     vllm_config.parallel_config.tensor_parallel_size = max(1, dcp // pcp)
     vllm_config.parallel_config.prefill_context_parallel_size = pcp
     vllm_config.parallel_config.decode_context_parallel_size = dcp
-    monkeypatch.setattr(get_dcp_group(ParallelGroup.INDEXER), "world_size", dcp)
+    monkeypatch.setattr(get_dcp_group(), "world_size", dcp)
     vllm_config.parallel_config.cp_kv_cache_interleave_size = compress_ratio
     group = new_kv_cache_group(["layer"], kv_cache_spec)
     max_num_blocks = group.max_num_blocks_per_req(vllm_config, max_model_len)
@@ -802,6 +802,19 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
         full_context=pcp > 1 or dcp == 1,
     )
     assert builder.fused_mqa_topk_eligible is eligible
+    if pcp > 1 and dcp > 1:
+        import numpy as np
+
+        context = max_model_len // compress_ratio
+        chunks = builder._split_pcp_dcp_prefill_chunks(
+            np.array([0]),
+            np.array([context // dcp]),
+            torch.tensor([64]),
+            max_logits_bytes=8 * context * 4,
+            request_offset=0,
+        )
+        lengths = [64] if eligible else [8] * 8
+        assert [q.stop - q.start for _, q in chunks] == lengths
 
 
 def test_indexer_expanded_block_table_sized_by_decode_tokens():

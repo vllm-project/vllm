@@ -834,7 +834,9 @@ class SparseAttnIndexerKpool(CustomOp):
         _parallel = _cfg.parallel_config if _cfg is not None else None
         self._parallel_config = _parallel
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
-            _parallel is not None and _parallel.max_dcp_size > 1, ParallelGroup.INDEXER
+            _parallel is not None
+            and _parallel.for_group(ParallelGroup.INDEXER).decode_context_parallel_size
+            > 1
         )
         if self.dcp_world_size > 1:
             assert _parallel is not None

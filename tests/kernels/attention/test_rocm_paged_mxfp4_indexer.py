@@ -845,6 +845,12 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
         for segments in zigzag_partition(np.array(new_tokens), world)
     ]
     token_ids = np.concatenate(rank_token_ids)
+    # What the layers read of the attention PCP batch.
+    split = types.SimpleNamespace(
+        num_decode_tokens=0,
+        num_tokens_per_rank=list(map(len, rank_token_ids)),
+        token_ids=torch.from_numpy(token_ids).to(DEVICE),
+    )
 
     def layers(tokens, pool):
         """The three layers over `tokens` (all rows when None)."""
@@ -858,12 +864,6 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
                 if t1 > t0
             ]
             qsl = np.searchsorted(tokens, query_start_loc).tolist()
-            # What the layers read of this rank's attention PCP batch.
-            split = types.SimpleNamespace(
-                num_decode_tokens=0,
-                num_tokens_per_rank=list(map(len, rank_token_ids)),
-                token_ids=torch.from_numpy(token_ids).to(DEVICE),
-            )
             shardq = (split, torch.from_numpy(tokens).to(DEVICE))
 
         def run(op, ratio, *args, **kwargs):

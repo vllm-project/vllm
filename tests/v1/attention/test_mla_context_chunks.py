@@ -102,11 +102,10 @@ def test_sparse_context_lengths_do_not_force_gpu_sync(monkeypatch):
     assert metadata.context_lens.tolist() == [2048, 320]
 
 
-class _SparseBuilder(SparseMLACommonMetadataBuilder[SparseMLACommonMetadata]):
-    metadata_cls = SparseMLACommonMetadata
-
-
-def _sparse_builder(pcp_world_size: int, max_num_seqs: int) -> _SparseBuilder:
+@pytest.mark.parametrize("pcp_world_size", [1, 2, 4])
+def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
+    """Zigzag PCP preallocates _context_lens_cpu to 2 * max_num_seqs in __init__."""
+    max_num_seqs = 4
     vllm_config = VllmConfig(
         cache_config=CacheConfig(block_size=BLOCK_SIZE),
         device_config=DeviceConfig(device="cpu"),
@@ -138,6 +137,7 @@ def _sparse_builder(pcp_world_size: int, max_num_seqs: int) -> _SparseBuilder:
         kv_cache_dtype="auto",
         impl=SimpleNamespace(masked_mha_available=False),
         get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "FLASHMLA_SPARSE"),
+        use_shardq=False,
     )
     kv_cache_spec = MLAAttentionSpec(
         block_size=BLOCK_SIZE,
@@ -146,14 +146,15 @@ def _sparse_builder(pcp_world_size: int, max_num_seqs: int) -> _SparseBuilder:
         dtype=torch.bfloat16,
     )
 
-    return _SparseBuilder(kv_cache_spec, ["layer"], vllm_config, torch.device("cpu"))
+    builder: SparseMLACommonMetadataBuilder[SparseMLACommonMetadata] = (
+        SparseMLACommonMetadataBuilder(
+            kv_cache_spec,
+            ["layer"],
+            vllm_config,
+            torch.device("cpu"),
+        )
+    )
 
-
-@pytest.mark.parametrize("pcp_world_size", [1, 2, 4])
-def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
-    """Zigzag PCP preallocates _context_lens_cpu to 2 * max_num_seqs in __init__."""
-    max_num_seqs = 4
-    builder = _sparse_builder(pcp_world_size, max_num_seqs)
     expected_capacity = max_num_seqs if pcp_world_size == 1 else 2 * max_num_seqs
     assert builder._context_lens_cpu.shape == (expected_capacity,)
 
@@ -199,9 +200,28 @@ def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
 @pytest.mark.parametrize("pcp_partitioned", [False, True])
 def test_sparse_mla_builder_propagates_pcp_partitioned(pcp_partitioned: bool):
     """SparseMLACommonMetadataBuilder must forward pcp_partitioned to metadata."""
-    builder = _sparse_builder(pcp_world_size=2, max_num_seqs=1)
-    common_attn_metadata = CommonAttentionMetadata(
-        _token_to_req_indices_cache=torch.zeros(4, dtype=torch.int32),
+    builder = object.__new__(SparseMLACommonMetadataBuilder)
+    builder.metadata_cls = SparseMLACommonMetadata
+    builder.reorder_batch_threshold = None
+    builder.use_pcp = True
+    builder.use_shardq = False
+    builder.dcp_shardq = None
+    builder._prefill_backend = None
+    builder.vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None)
+    )
+    builder.kv_cache_spec = SimpleNamespace(block_size=BLOCK_SIZE)
+    builder.topk_tokens = 128
+    builder.cp_kv_cache_interleave_size = 1
+    builder.device = torch.device("cpu")
+    builder._build_req_id_per_token = lambda _: torch.zeros(4, dtype=torch.int32)
+    builder._build_prefill_fields = lambda *_: (
+        torch.tensor([0, 4], dtype=torch.int32),
+        4,
+        torch.tensor([4], dtype=torch.int32),
+    )
+
+    common_attn_metadata = SimpleNamespace(
         num_reqs=1,
         max_query_len=4,
         max_seq_len=4,

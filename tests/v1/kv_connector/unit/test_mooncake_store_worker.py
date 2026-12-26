@@ -652,7 +652,7 @@ def _patch_worker_runtime(
     monkeypatch.setattr(worker, "get_tensor_model_parallel_rank", lambda: tp_rank)
     monkeypatch.setattr(worker, "get_tensor_model_parallel_world_size", lambda: tp_size)
     monkeypatch.setattr(worker, "get_pcp_group", lambda: pcp_group)
-    monkeypatch.setattr(worker, "get_max_dcp_group", lambda: dcp_group)
+    monkeypatch.setattr(worker, "get_dcp_group", lambda: dcp_group)
     monkeypatch.setattr(worker, "get_ip", lambda: local_ip)
     monkeypatch.setattr(worker, "LookupKeyServer", MagicMock())
 
@@ -7097,8 +7097,7 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         rank_sets = {
             "tp": [list(range(p * tp, (p + 1) * tp)) for p in range(pcp)],
             "pcp": [[p * tp + t for p in range(pcp)] for t in range(tp)],
-            "dcp": dcp_ranks(model_dcp),
-            "max_dcp": dcp_ranks(dcp),
+            "dcp": dcp_ranks(dcp),
             "pp": [[i] for i in range(world_size)],
             "world": [list(range(world_size))],
         }

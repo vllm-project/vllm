@@ -588,7 +588,7 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
     ),
     reason="This test uses FA3 on SM90 or FA4 on SM100-family GPUs",
 )
-@pytest.mark.parametrize("case", ["diffkv", "helix", "helix_mha", "fa2", "draft"])
+@pytest.mark.parametrize("case", ["diffkv", "helix", "fa2", "draft"])
 @multi_gpu_test(num_gpus=2)
 def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
     """DCP matches TP whether the model uses a separate Q projection group or not."""
@@ -599,12 +599,12 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
         hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=1,
-        num_attention_heads=2 if case in ("helix_mha", "fa2") else 4,
+        num_attention_heads=2 if case == "fa2" else 4,
         max_position_embeddings=128,
     )
     backend = "FLASH_ATTN"
     speculative_config = None
-    if case in ("helix", "helix_mha", "fa2"):
+    if case in ("helix", "fa2"):
         config = Qwen3Config(**common, num_key_value_heads=2, head_dim=64)
     elif case == "draft":
         config = Qwen3Config(**common, num_key_value_heads=1, head_dim=64)
@@ -694,14 +694,20 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
 
 
 @pytest.mark.parametrize(
-    "option, sizes",
+    "error, sizes",
     [
-        ("-tp.q_proj 1", {"tensor_parallel_group_sizes": {"q_proj": 1}}),
-        ("-dcp.indexer 1", {"decode_context_parallel_group_sizes": {"indexer": 1}}),
+        (
+            "-tp.q_proj is not supported by this model",
+            {"tensor_parallel_group_sizes": {"q_proj": 1}},
+        ),
+        (
+            "No layer uses -dcp.indexer 1.",
+            {"decode_context_parallel_group_sizes": {"indexer": 1}},
+        ),
     ],
 )
 @multi_gpu_only(num_gpus=2)
-def test_unused_parallel_group_fails(vllm_runner, tmp_path, capfd, option, sizes):
+def test_unused_parallel_group_fails(vllm_runner, tmp_path, capfd, error, sizes):
     """A model without layers in a group rejects a size for it."""
     Gemma2Config(
         architectures=["Gemma2ForCausalLM"],
@@ -729,7 +735,7 @@ def test_unused_parallel_group_fails(vllm_runner, tmp_path, capfd, option, sizes
         ),
     ):
         pass
-    assert f"No layer uses {option}." in "".join(capfd.readouterr())
+    assert error in "".join(capfd.readouterr())
 
 
 def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.ndarray:

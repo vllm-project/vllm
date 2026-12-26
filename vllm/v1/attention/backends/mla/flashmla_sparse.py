@@ -494,8 +494,8 @@ class FlashMLASparseMetadataBuilder(
                 "PCP+DCP sparse prefill gathers the KV through the fp8_ds_mla "
                 f"upconvert; got a {cache_config.cache_dtype} cache"
             )
-        # The bf16 kernel pads the DCP-gathered heads itself, so only fp8
-        # caches are restricted.
+        # The bf16 kernel returns the LSE for every token and pads the
+        # DCP-gathered heads itself, so only fp8 caches are restricted.
         if parallel_config.decode_context_parallel_size > 1 and self.use_fp8_kv_cache:
             # The kernel sees the gathered query, so its head limit applies
             # after DCP all-gather.
@@ -722,8 +722,8 @@ class FlashMLASparseMetadataBuilder(
         assert isinstance(full, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
         prefill = full.prefill
         assert prefill is not None
-        assert metadata.prefill_batch is not None
-        local_ids = metadata.prefill_batch.exchange.local_token_ids_cpu
+        assert metadata.shardq is not None
+        local_ids = metadata.shardq.local_token_ids_cpu
 
         local_request_ids, chunk_ranges = _localize_prefill_chunks(
             common_attn_metadata.query_start_loc_cpu,
@@ -755,29 +755,30 @@ class FlashMLASparseMetadataBuilder(
         fast_build: bool = False,
     ) -> FlashMLASparseMetadata:
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+
         metadata.fp8_use_mixed_batch = self.fp8_use_mixed_batch
         if self.use_fp8_kv_cache:
-            metadata.fp8_extra_metadata = (
-                self._build_fp8_mixed_decode_prefill()
-                if self.fp8_use_mixed_batch
-                else self._build_fp8_separate_prefill_decode(
+            if self.fp8_use_mixed_batch:
+                metadata.fp8_extra_metadata = self._build_fp8_mixed_decode_prefill()
+            else:
+                metadata.fp8_extra_metadata = self._build_fp8_separate_prefill_decode(
                     common_attn_metadata, metadata
                 )
-            )
-        if metadata.prefill_batch is not None:
-            # These tokens run in their own kernel call, with all heads, so they
-            # need their own metadata.
-            local = metadata.prefill_batch.attn_metadata
-            assert isinstance(local, FlashMLASparseMetadata)
-            local.fp8_use_mixed_batch = self.fp8_use_mixed_batch
+        if metadata.shardq is not None:
+            # ShardQ's tokens run in their own kernel call, with all heads, so
+            # they need their own metadata.
+            shardq_metadata = metadata.shardq.attn_metadata
+            assert isinstance(shardq_metadata, FlashMLASparseMetadata)
+            shardq_metadata.fp8_use_mixed_batch = self.fp8_use_mixed_batch
             if self.use_fp8_kv_cache:
-                local.fp8_extra_metadata = (
+                shardq_metadata.fp8_extra_metadata = (
                     self._build_fp8_mixed_decode_prefill()
                     if self.fp8_use_mixed_batch
                     else self._build_fp8_separate_prefill_decode_local(
                         common_attn_metadata, metadata
                     )
                 )
+
         return metadata
 
 

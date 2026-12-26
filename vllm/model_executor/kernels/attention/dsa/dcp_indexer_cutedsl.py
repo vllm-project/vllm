@@ -223,9 +223,9 @@ class PackDCPTopkCandidatesKernel(
             return []
 
         try:
-            from vllm.distributed.parallel_state import get_max_dcp_group
+            from vllm.distributed.parallel_state import get_dcp_group
 
-            dcp_rank = get_max_dcp_group().rank_in_group
+            dcp_rank = get_dcp_group().rank_in_group
         except Exception:
             dcp_rank = 0
 

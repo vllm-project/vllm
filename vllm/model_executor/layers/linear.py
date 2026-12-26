@@ -230,20 +230,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.apply_weights(layer, x, layer.weight, bias)
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
         if envs.VLLM_BATCH_INVARIANT and (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         ):
-            return linear_batch_invariant(x, weight, bias)
-        return self._gemm_impl(layer, x, weight, bias)
+            return linear_batch_invariant(x, layer.weight, bias)
+        return self._gemm_impl(layer, x, layer.weight, bias)
 
 
 def apply_flattened(

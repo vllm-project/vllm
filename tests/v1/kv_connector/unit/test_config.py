@@ -115,7 +115,6 @@ def _build_config(
     enable_sleep_mode: bool = False,
     enable_cumem_allocator: bool = False,
     checkpoint_prepare_on_startup: bool = False,
-    parallel_config: ParallelConfig | None = None,
 ) -> VllmConfig:
     """Build a VllmConfig that exercises _verify_kv_transfer_compat without
     requiring a real model (avoids HF downloads in CI)."""
@@ -132,7 +131,6 @@ def _build_config(
     )
     cfg = VllmConfig.__new__(VllmConfig)
     cfg.kv_transfer_config = kv_transfer_config
-    cfg.parallel_config = parallel_config or ParallelConfig()
     cfg.model_config = SimpleNamespace(
         enable_sleep_mode=enable_sleep_mode,
         enable_cumem_allocator=(enable_cumem_allocator or enable_sleep_mode),
@@ -200,13 +198,11 @@ def test_sleep_mode_refuses_unsupported_kv_connector(
 )
 def test_kv_connectors_reject_mixed_dcp_sizes(kv_connector):
     """A connector that assumes one DCP size would load the wrong KV shards."""
-    config = _build_config(
-        kv_connector=kv_connector,
-        parallel_config=ParallelConfig(
-            distributed_executor_backend="mp",
-            tensor_parallel_size=4,
-            decode_context_parallel_group_sizes={"indexer": 4},
-        ),
+    config = _build_config(kv_connector=kv_connector)
+    config.parallel_config = ParallelConfig(
+        distributed_executor_backend="mp",
+        tensor_parallel_size=4,
+        decode_context_parallel_group_sizes={"indexer": 4},
     )
     connector_cls = KVConnectorFactory.get_connector_class(config.kv_transfer_config)
     kv_cache_config = KVCacheConfig(

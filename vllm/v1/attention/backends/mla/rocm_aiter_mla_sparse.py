@@ -1255,8 +1255,8 @@ class ROCMAiterMLASparseMetadataBuilder(
             metadata.pcp_dcp_prefill_chunks = self._build_pcp_dcp_prefill_chunks(
                 common_attn_metadata, num_decodes
             )
-        if metadata.prefill_batch is not None and not dcp:
-            self._build_prefill_batch_metadata(metadata)
+        if metadata.shardq is not None and not dcp:
+            self._build_shardq_metadata(metadata)
         return metadata
 
     def _build_pcp_dcp_prefill_chunks(
@@ -1305,28 +1305,26 @@ class ROCMAiterMLASparseMetadataBuilder(
             )
         return chunks
 
-    def _build_prefill_batch_metadata(
-        self, metadata: ROCMAiterMLASparseMetadata
-    ) -> None:
-        """Narrows the paged KV fields to this rank's attention PCP tokens."""
-        assert metadata.prefill_batch is not None
-        assert metadata.paged_kv_indptr is not None
-        num_decode_tokens = metadata.prefill_batch.num_decode_tokens
-        local = metadata.prefill_batch.attn_metadata
-        rows = metadata.prefill_batch.exchange.local_token_ids + num_decode_tokens
+    def _build_shardq_metadata(self, metadata: ROCMAiterMLASparseMetadata) -> None:
+        """Narrows the paged KV fields to this rank's ShardQ tokens."""
+        assert metadata.shardq is not None and metadata.paged_kv_indptr is not None
+        shard = metadata.shardq.attn_metadata
+        assert isinstance(shard, ROCMAiterMLASparseMetadata)
+        num_decode_tokens = metadata.shardq.num_decode_tokens
+        rows = metadata.shardq.local_token_ids + num_decode_tokens
         num_rows = rows.shape[0]
         indptr = self._shardq_kv_indptr[: num_rows + 1]
         torch.cumsum(metadata.paged_kv_indptr.diff()[rows], dim=0, out=indptr[1:])
         # Past the decode tokens' entries, which the decode call remaps.
         start = num_decode_tokens * self.topk_tokens
-        local.paged_kv_indices = self.paged_kv_indices[
+        shard.paged_kv_indices = self.paged_kv_indices[
             start : start + num_rows * self.topk_tokens
         ]
-        local.paged_kv_indptr = indptr
-        local.qo_indptr = self.qo_indptr[: num_rows + 1]
-        local.paged_kv_last_page_len = self.paged_kv_last_page_len[:num_rows]
-        local.num_actual_tokens = num_rows
-        local.attn_out_dtype = self.model_dtype
+        shard.paged_kv_indptr = indptr
+        shard.qo_indptr = self.qo_indptr[: num_rows + 1]
+        shard.paged_kv_last_page_len = self.paged_kv_last_page_len[:num_rows]
+        shard.num_actual_tokens = num_rows
+        shard.attn_out_dtype = self.model_dtype
 
 
 class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
@@ -1488,13 +1486,13 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         self.use_shardq = self.use_shardq and (
             kv_cache_dtype == "fp8_ds_mla" or self.use_aiter_sparse_mla
         )
-        # Below this tile, attention PCP's all-head query covers more heads per
-        # KV read; at or above it, it only adds the exchange. Per-tensor fp8
+        # Below this tile, ShardQ's all-head query covers more heads per KV
+        # read; at or above it, ShardQ only adds the exchange. Per-tensor fp8
         # tiles wider and is unmeasured, so it stays off there too.
         if self.use_shardq and self.num_heads >= AITER_SPARSE_MLA_HEAD_TILE:
             logger.info_once(
                 "Disabling sparse MLA ShardQ: %d local heads already fill "
-                "AITER's %d-head tile, so it adds only exchange cost.",
+                "AITER's %d-head tile, so ShardQ adds only exchange cost.",
                 self.num_heads,
                 AITER_SPARSE_MLA_HEAD_TILE,
             )

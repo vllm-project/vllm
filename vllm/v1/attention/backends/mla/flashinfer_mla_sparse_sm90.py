@@ -674,21 +674,22 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         ):
             num_rows = metadata.num_decode_tokens
             kv_lens = kv_lens[:num_rows]
-        if (prefill_batch := metadata.prefill_batch) is not None:
+        if (split := metadata.shardq) is not None:
             assert self.shardq_state is not None
-            num_rows = prefill_batch.num_decode_tokens
-            batch = prefill_batch.exchange
-            local = prefill_batch.attn_metadata
+            decode_rows = split.num_decode_tokens
+            local = split.attn_metadata
+            assert isinstance(local, FlashInferMLASparseSM90Metadata)
             local.state = local.prefill_state = self.shardq_state
-            self._plan(
-                self.shardq_state,
-                kv_lens[num_rows:][torch.from_numpy(batch.local_token_ids_cpu)],
-                batch.local_token_ids + num_rows,
-                exact,
-                common_attn_metadata,
-                metadata,
+            cpu_rows = torch.from_numpy(split.local_token_ids_cpu)
+            local_lens = kv_lens[decode_rows:][cpu_rows]
+            self.shardq_state.plan(
+                len(cpu_rows),
+                local_lens,
+                None if exact else common_attn_metadata,
+                None if exact else metadata.req_id_per_token,
+                None if exact else split.local_token_ids + decode_rows,
             )
-            # Only the decode prefix uses the main plan.
+            num_rows = decode_rows
             kv_lens = kv_lens[:num_rows]
             if num_rows == 0:
                 return metadata

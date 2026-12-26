@@ -15,7 +15,6 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     sliding_window_layer,
 )
 from vllm import SamplingParams
-from vllm.config import ParallelGroup
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 
@@ -644,22 +643,15 @@ def test_decode_bench_connector_skips_null_padding():
     )
 
 
-@pytest.mark.parametrize("indexer_only", [False, True])
-def test_decode_bench_connector_uses_per_group_dcp_block_sizes(indexer_only):
-    """DCP scales only blocks belonging to the sharded group."""
+def test_decode_bench_connector_uses_per_group_dcp_block_sizes():
+    """DCP scales target blocks but not the replicated draft's window."""
     block_size = 16
     dcp_world_size = 2
     vllm_config = create_vllm_config(
         block_size=block_size,
         kv_connector="DecodeBenchConnector",
     )
-    parallel = vllm_config.parallel_config
-    if indexer_only:
-        parallel.decode_context_parallel_group_sizes[ParallelGroup.INDEXER] = (
-            dcp_world_size
-        )
-    else:
-        parallel.decode_context_parallel_size = dcp_world_size
+    vllm_config.parallel_config.decode_context_parallel_size = dcp_world_size
     full_attention = AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,

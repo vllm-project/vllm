@@ -52,7 +52,7 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.shardq import AttentionPCPBatch, build_attention_pcp_batch
+from vllm.v1.attention.ops.shardq import ShardQMetadata, build_shardq_split
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -567,16 +567,14 @@ class BuildPrefillChunkMetadataKernel(
             input_variant=input_variant,
         )
 
-    def get_warmup_keys(
-        self, vllm_config: VllmConfig, parallel_group: ParallelGroup | None = None
-    ) -> list[CompileKey]:
+    def get_warmup_keys(self, vllm_config: VllmConfig) -> list[CompileKey]:
         max_tokens = max(1, min(vllm_config.scheduler_config.max_num_batched_tokens, 8))
         hf_text_config = vllm_config.model_config.hf_text_config
         parallel_config = vllm_config.parallel_config
-        group_config = parallel_config.for_group(parallel_group)
-        dcp_world = group_config.decode_context_parallel_size
+        indexer = parallel_config.for_group(ParallelGroup.INDEXER)
+        dcp_world = indexer.decode_context_parallel_size
         dcp_interleave = parallel_config.cp_kv_cache_interleave_size
-        dcp_rank = get_dcp_group(parallel_group).rank_in_group if dcp_world > 1 else 0
+        dcp_rank = get_dcp_group().rank_in_group if dcp_world > 1 else 0
         dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world, HAS_POSITIONS=False)]
         pcp = parallel_config.prefill_context_parallel_size
         attention = parallel_config.for_group(ParallelGroup.ATTENTION)
@@ -696,7 +694,7 @@ class DeepseekV32IndexerPrefillMetadata:
     shardq_gather_indices: torch.Tensor | None = None
     # The split behind shardq_gather_indices and the requests' query ranges
     # over those tokens.
-    shardq_split: AttentionPCPBatch | None = None
+    shardq_split: ShardQMetadata | None = None
     shardq_query_start_loc_cpu: torch.Tensor | None = None
 
 
@@ -994,7 +992,7 @@ def _use_flattening(vllm_config: VllmConfig) -> bool:
 
 
 def upload_shardq_indices(
-    split: AttentionPCPBatch, query_start_loc_cpu: torch.Tensor, device: torch.device
+    split: ShardQMetadata, query_start_loc_cpu: torch.Tensor, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather indices on the device and query ranges renumbered over them.
 
@@ -1031,10 +1029,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         super().__init__(*args, **kwargs)
         scheduler_config = self.vllm_config.scheduler_config
         parallel_config = self.vllm_config.parallel_config
-        layers = self.vllm_config.compilation_config.static_forward_context
-        cache = layers.get(self.layer_names[0]) if self.layer_names else None
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
-            self.kv_cache_spec.dcp_sharded, getattr(cache, "parallel_group", None)
+            self.kv_cache_spec.dcp_sharded
         )
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_world_size > 1
@@ -1043,6 +1039,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # Whether a main MLA layer reads these indexers' top-k token-sharded.
         # Under DCP the MLA layer's gathered context plans them instead
         # (vllm.v1.attention.ops.dcp_shardq).
+        layers = self.vllm_config.compilation_config.static_forward_context
         self.use_shardq = self.dcp_world_size == 1 and any(
             getattr(layers.get(name), "use_shardq", False) for name in self.layer_names
         )
@@ -1600,7 +1597,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert num_decode_tokens + num_prefill_tokens == num_tokens
 
         split = (
-            build_attention_pcp_batch(
+            build_shardq_split(
                 common_attn_metadata, self.vllm_config, self.use_sp_shardq
             )
             if self.use_shardq

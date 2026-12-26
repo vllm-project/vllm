@@ -10,10 +10,7 @@ from vllm.config.parallel import ParallelGroup
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.transformers_utils.config import (
-    compute_skip_topk_layers,
-    sparse_layer_ids,
-)
+from vllm.transformers_utils.config import compute_skip_topk_layers
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -64,18 +61,21 @@ def _supports_shardq(model: "ModelConfig", dcp: int) -> bool:
         or current_platform.is_device_capability_family(120)
     ):
         return False
+    num_layers = config.num_hidden_layers
     match model.architecture:
         case "DeepseekV32ForCausalLM" | "GlmMoeDsaForCausalLM":
             # Layers that share top-k indices can't use ShardQ under DCP.
             return dcp == 1 or not compute_skip_topk_layers(config)
         case "HYV4ForCausalLM" | "HYV4VLForConditionalGeneration":
-            return bool(sparse_layer_ids(config))
+            sparse_types = {"sparse_attention", "sparse", "indexed_attention"}
+            layer_types = config.layer_types or ()
+            return not sparse_types.isdisjoint(layer_types[:num_layers])
         case (
             "KimiK3ForConditionalGeneration"
             | "KimiK31ForConditionalGeneration"
             | "KimiLinearForCausalLM"
         ):
-            return True
+            return any(map(config.is_dsa_layer, range(num_layers)))
         case (
             "DeepseekV41ForCausalLM"
             | "MistralLarge4ForCausalLM"

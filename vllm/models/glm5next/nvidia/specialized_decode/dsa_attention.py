@@ -452,8 +452,7 @@ class DsaAttentionStage:
                 "a supported MLA KV cache dtype",
             ),
             (mla.q_pad_num_heads is None and not mla.use_pcp, "no padding or PCP"),
-            (mla.hisparse_cache is None, "no HiSparse"),
-            (impl.dcp_world_size == 1, "no DCP"),
+            (mla.hisparse_cache is None and impl.dcp_world_size == 1, "no HiSparse"),
             (mla.W_UK_T.stride(-1) == 1, "a column-major W_UK"),
         )
         missing = [what for ok, what in checks if not ok]

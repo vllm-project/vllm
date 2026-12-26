@@ -7,6 +7,7 @@ from enum import Enum
 import torch
 import torch.nn as nn
 
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.fused_moe import try_get_optimal_moe_config
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
@@ -90,7 +91,11 @@ def _fully_sharded_can_replace(can_replace):
 
     def dec(*args, **kwargs):
         return (
-            can_replace(*args, **kwargs) and kwargs["lora_config"].fully_sharded_loras
+            can_replace(*args, **kwargs)
+            and kwargs["lora_config"].fully_sharded_loras
+            # The shards of LoRA A are gathered across the whole TP group.
+            and kwargs["source_layer"].tp_size
+            in (1, get_tensor_model_parallel_world_size())
         )
 
     return dec

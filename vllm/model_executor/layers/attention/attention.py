@@ -10,6 +10,7 @@ import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CacheConfig,
+    ParallelGroup,
     get_current_vllm_config,
 )
 from vllm.config.vllm import VllmConfig
@@ -411,13 +412,12 @@ class Attention(nn.Module, AttentionLayerBase):
             )
         else:
             self.attn_backend = attn_backend
-        if (
-            self.num_output_heads != num_heads
-            and self.attn_backend.get_name() != "FLASH_ATTN"
-        ):
-            raise ValueError(
-                f"-tp.q_proj is not supported by {self.attn_backend.get_name()}."
-            )
+        parallel_config = vllm_config.parallel_config
+        q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
+        replicates_q = q_tp < parallel_config.tensor_parallel_size
+        backend = self.attn_backend.get_name()
+        if replicates_q and (num_output_heads is None or backend != "FLASH_ATTN"):
+            raise ValueError(f"-tp.q_proj is not supported by this model on {backend}.")
         backend_supports_alibi_sqrt = self.attn_backend.supports_alibi_sqrt()
         use_alibi_sqrt = use_alibi_sqrt if use_alibi_sqrt else False
         if use_alibi_sqrt and not backend_supports_alibi_sqrt:
