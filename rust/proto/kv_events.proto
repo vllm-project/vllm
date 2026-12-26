@@ -85,6 +85,8 @@ message BlockStored {
   optional string session_id = 14;
   // One entry per block; empty when lookahead hashing is off.
   repeated TokenIds lookahead_token_ids = 15;
+  // One entry per block; empty when no block contains a multimodal input.
+  repeated MmLengths mm_lengths = 16;
 }
 
 message BlockRemoved {
@@ -101,6 +103,12 @@ message AllBlocksCleared {}
 // `(mm_identifier, offset)` pairs, the cache salt and prompt embedding digests.
 message BlockExtraKeys {
   repeated ExtraKeyValue keys = 1;
+}
+
+// Tokens of each multimodal input inside one block, in the order of the
+// `(mm_identifier, offset)` pairs in its extra keys.
+message MmLengths {
+  repeated uint32 lengths = 1;
 }
 
 message ExtraKeyValue {

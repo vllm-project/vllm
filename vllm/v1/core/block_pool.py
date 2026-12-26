@@ -25,6 +25,7 @@ from vllm.v1.core.kv_cache_utils import (
     generate_block_hash_extra_keys,
     generate_lookahead_block_hash_extra_keys,
     get_block_hash,
+    get_event_mm_lengths,
     get_group_id,
     make_block_hash_with_group_id,
     maybe_convert_block_hash,
@@ -319,6 +320,7 @@ class BlockPool:
             lookahead_token_ids: list[list[int]] | None = (
                 [] if self.num_hash_lookahead_tokens else None
             )
+            mm_lengths: list[list[int]] = []
             curr_mm_idx = 0
             for i in range(num_cached_blocks, num_full_blocks):
                 if blocks[i].is_null:
@@ -331,6 +333,9 @@ class BlockPool:
                     request, block_start, block_end, curr_mm_idx
                 )
                 extra_keys_list.append(extra_keys)
+                mm_lengths.append(
+                    get_event_mm_lengths(request, extra_keys, block_start, block_end)
+                )
                 if lookahead_token_ids is not None:
                     lookahead_token_ids.append(
                         self.get_lookahead_token_ids(request, block_end)
@@ -347,6 +352,7 @@ class BlockPool:
                     kv_cache_group_id=kv_cache_group_id,
                     extra_keys_list=extra_keys_list,
                     lookahead_token_ids=lookahead_token_ids,
+                    mm_lengths=mm_lengths,
                 )
             )
 
@@ -376,6 +382,7 @@ class BlockPool:
         kv_cache_group_id: int,
         extra_keys_list: list[tuple[Any, ...] | None],
         lookahead_token_ids: list[list[int]] | None,
+        mm_lengths: list[list[int]],
     ) -> BlockStored:
         """Build a `BlockStored` KV event for `request`.
 
@@ -395,6 +402,7 @@ class BlockPool:
             group_idx=kv_cache_group_id,
             session_id=request.session_id,
             lookahead_token_ids=lookahead_token_ids,
+            mm_lengths=mm_lengths if any(mm_lengths) else None,
         )
 
     def emit_cached_block_events(
@@ -430,6 +438,7 @@ class BlockPool:
         lookahead_token_ids: list[list[int]] | None = (
             [] if self.num_hash_lookahead_tokens else None
         )
+        mm_lengths: list[list[int]] = []
         curr_mm_idx = 0
         for i in range(num_cached_blocks):
             block_start = i * block_size
@@ -439,6 +448,9 @@ class BlockPool:
                 request, block_start, block_end, curr_mm_idx
             )
             extra_keys_list.append(extra_keys)
+            mm_lengths.append(
+                get_event_mm_lengths(request, extra_keys, block_start, block_end)
+            )
             if lookahead_token_ids is not None:
                 lookahead_token_ids.append(
                     self.get_lookahead_token_ids(request, block_end)
@@ -475,6 +487,7 @@ class BlockPool:
                 kv_cache_group_id=kv_cache_group_id,
                 extra_keys_list=extra_keys_list,
                 lookahead_token_ids=lookahead_token_ids,
+                mm_lengths=mm_lengths,
             )
         )
 
@@ -572,6 +585,9 @@ class BlockPool:
             extra_keys, _ = self.generate_event_extra_keys(
                 request, block_start, block_end, curr_mm_idx
             )
+            mm_lengths = get_event_mm_lengths(
+                request, extra_keys, block_start, block_end
+            )
             self.kv_event_queue.append(
                 BlockStored(
                     block_hashes=[maybe_convert_block_hash(block_hash)],
@@ -593,6 +609,7 @@ class BlockPool:
                     ]
                     if self.num_hash_lookahead_tokens
                     else None,
+                    mm_lengths=[mm_lengths] if mm_lengths else None,
                 )
             )
         return block_hash_with_group_id
