@@ -1170,9 +1170,9 @@ class GroupCoordinator:
         is then guaranteed complete, so `wait()` on it is ~instant and only
         serves to drop the retained refs.
 
-        Metadata-only entries (`handles[1:]` empty, e.g. an empty
-        `IntermediateTensors`) have no reliable completion signal; drop them
-        best-effort without blocking on the gloo metadata wait.
+        Metadata-only entries (`handles[1:]` empty, e.g. a PCP rank that got no
+        tokens this step) have no such gate: `wait()` blocks until the peer
+        receives the metadata, since dropping the handle would cancel the send.
         """
         pending = getattr(self, "_pending_isends", None)
         if pending is None:
@@ -1182,9 +1182,6 @@ class GroupCoordinator:
         while pending:
             handles, _ = pending[0]
             tensor_handles = handles[1:]
-            if not tensor_handles:
-                pending.popleft()
-                continue
             if not all(h.is_completed() for h in tensor_handles):
                 # The oldest send is still in flight; FIFO ordering means the
                 # rest are no further along, so stop here.
