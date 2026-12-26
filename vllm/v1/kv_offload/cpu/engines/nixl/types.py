@@ -19,11 +19,13 @@ class ComputeFence(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class NixlRegion:
-    """A contiguous list of same-sized entries in one address space.
+    """A list of same-sized entries in one address space, plain or in rows.
 
-    Entry i starts at `base + i * stride`. For a remote region, `peer` names the
-    remote agent and `remote_base` is the region's address on that peer; the
-    transfer addresses the peer at `remote_base + i * stride`.
+    Entry i of a plain region starts at `base + i * stride`. A row region holds
+    `entries_per_row` entries per row and repeats every `row_stride` bytes, so
+    entry k of row r starts at `base + r * row_stride + k * entry_stride`. For a
+    remote region, `peer` names the remote agent and `remote_base` is the
+    region's address on that peer.
     """
 
     base: int
@@ -34,6 +36,15 @@ class NixlRegion:
     device_id: int = 0
     peer: str | None = None
     remote_base: int | None = None
+    # Row-structured region: row r holds `entries_per_row` entries and starts
+    # `row_stride` bytes after row r - 1. None for a plain list; `stride` is
+    # then unused.
+    row_stride: int | None = None
+    entries_per_row: int | None = None
+    # Distance between consecutive entries of a row when it differs from the
+    # copy size (a padded page): entry k of row r lives at
+    # base + r * row_stride + k * entry_stride.
+    entry_stride: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
