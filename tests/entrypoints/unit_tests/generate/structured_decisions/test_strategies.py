@@ -98,6 +98,7 @@ from vllm.multimodal.media import (
     MediaWithBytes,
     VideoMediaIO,
 )
+from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import (
     CompletionOutput,
     PoolingOutput,
@@ -318,6 +319,7 @@ def make_online_renderer(model_config, tokenizer, request, trust_template=False)
             model_config=model_config,
             parallel_config=ParallelConfig(),
             observability_config=None,
+            ec_transfer_config=None,
         ),
         tokenizer,
     )
@@ -647,9 +649,9 @@ JOINT_SCHEMA_REQUEST: dict[str, Any] = dict(
 
 
 @pytest.fixture(params=[JointSchemaStrategy, ClefFlashStrategy])
-def joint_schema(request, qwen, engine_and_renderer):
-    tokenizer, _ = qwen
+def joint_schema(request, engine_and_renderer):
     engine, online_renderer = engine_and_renderer
+    tokenizer = online_renderer.renderer.get_tokenizer()
     # The probability the head gives each option, by option id.
     scores = {"billing": 0.7, "security": 0.1, "shipping": 0.2}
     scores |= {"true": 0.9, "false": 0.1, "0": 0.2, "1": 0.5, "2": 0.3}
@@ -734,6 +736,72 @@ def test_joint_schema_truncates_the_state(joint_schema):
 
 
 @pytest.mark.asyncio
+async def test_joint_schema_bounds_state_before_encoding(joint_schema, monkeypatch):
+    serving, engine, _ = joint_schema
+    strategy = serving.strategy
+    request = StructuredDecisionRequest(**JOINT_SCHEMA_REQUEST)
+    questions = parse_questions(request, strategy.limits())
+    fixed, _, _ = strategy.encode(questions, "")
+    strategy.max_length = len(fixed) + 1
+    tokenizer = strategy.tokenizer
+    spaces = " " * tokenizer.max_chars_per_token
+    state = spaces + "Hello" * tokenizer.max_chars_per_token
+    first = tokenizer.encode(state, add_special_tokens=False)[0]
+    encode = tokenizer.encode
+    loop_thread = threading.get_ident()
+
+    def checked_encode(text, **kwargs):
+        assert threading.get_ident() != loop_thread
+        if text.startswith(spaces):
+            assert len(text) <= 2 * tokenizer.max_chars_per_token
+        return encode(text, **kwargs)
+
+    monkeypatch.setattr(tokenizer, "encode", checked_encode)
+    response = await serving.create_decision(
+        request.model_copy(update={"state": state})
+    )
+    assert isinstance(response, StructuredDecisionResponse)
+    ids = engine.encode.call_args.args[0]["prompt_token_ids"]
+    assert len(ids) == strategy.max_length
+    assert ids[len(strategy.prefix)] == first
+
+
+def test_joint_schema_normalization_at_state_cutoff(joint_schema):
+    serving, _, _ = joint_schema
+    strategy = serving.strategy
+    questions = parse_questions(
+        StructuredDecisionRequest(**JOINT_SCHEMA_REQUEST), strategy.limits()
+    )
+    fixed, _, _ = strategy.encode(questions, "")
+    strategy.max_length = len(fixed) + 1
+    tokenizer = strategy.tokenizer
+    width = tokenizer.max_chars_per_token
+    state = "A" + "\u0315" * (2 * width - 1) + "\u0f73\u0300"
+    prompt, _, _ = strategy.encode(questions, state)
+    expected = tokenizer.encode(state, add_special_tokens=False)
+    assert prompt[len(strategy.prefix)] == expected[0]
+    with pytest.raises(StructuredDecisionError, match="combining"):
+        strategy.encode(questions, state + "\u0315" * width)
+
+
+@pytest.mark.asyncio
+async def test_joint_schema_refuses_oversized_question(joint_schema):
+    serving, engine, tokenizer = joint_schema
+    serving.strategy.max_length = 256
+    question = {
+        "type": "noul",
+        "instructions": "a" * (256 * tokenizer.max_chars_per_token),
+    }
+    response = await serving.create_decision(
+        StructuredDecisionRequest(state="ok", questions={"q": question})
+    )
+    assert isinstance(response, ErrorResponse)
+    assert response.error.code == 400
+    assert "characters" in response.error.message
+    engine.encode.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_media_needs_a_model_that_takes_it(serving_and_engine):
     serving, engine = serving_and_engine
     request = StructuredDecisionRequest(
@@ -744,6 +812,27 @@ async def test_media_needs_a_model_that_takes_it(serving_and_engine):
     assert response.error.code == 400
     assert "does not take image inputs" in response.error.message
     engine.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision_model", [{"model": "Qwen/Qwen3.5-0.8B"}])
+async def test_joint_schema_resends_image_after_rejection(joint_schema):
+    serving, engine, _ = joint_schema
+    serving.strategy.max_length = 512
+    image = encode_image_url(Image.new("RGB", (256, 256)), format="PNG")
+    oversized = {"q": {"type": "noul", "instructions": "word " * 512}}
+    error = await serving.create_decision(
+        StructuredDecisionRequest(state="test", questions=oversized, images=[image])
+    )
+    assert isinstance(error, ErrorResponse)
+    assert error.error.code == 400
+    engine.encode.assert_not_called()
+
+    response = await serving.create_decision(
+        StructuredDecisionRequest(**JOINT_SCHEMA_REQUEST, images=[image])
+    )
+    assert isinstance(response, StructuredDecisionResponse)
+    assert engine.encode.call_args.args[0]["mm_kwargs"]["image"][0] is not None
 
 
 @pytest.mark.asyncio
@@ -974,6 +1063,79 @@ def d3(engine_and_renderer):
     engine.encode.side_effect = encode
     strategy = D3Strategy(ReadContext(engine, online_renderer))
     return serving(engine, strategy), engine, tokenizer
+
+
+@pytest.mark.asyncio
+async def test_d3_refuses_oversized_state_before_rendering(d3, monkeypatch):
+    serving, engine, tokenizer = d3
+    serving.strategy.max_model_len = 128
+    render = MagicMock(wraps=tokenizer.apply_chat_template)
+    monkeypatch.setattr(tokenizer, "apply_chat_template", render)
+    request = StructuredDecisionRequest(
+        questions=D3_REQUEST["questions"],
+        state="a" * (128 * tokenizer.max_chars_per_token + 1),
+    )
+    response = await serving.create_decision(request)
+    assert isinstance(response, ErrorResponse)
+    assert response.error.code == 400
+    render.assert_not_called()
+    assert "characters" in response.error.message
+    engine.encode.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision_model", [{"model": "Qwen/Qwen3.5-0.8B"}])
+async def test_d3_checks_expanded_media_length(d3):
+    serving, engine, _ = d3
+    serving.strategy.max_model_len = 256
+    image = encode_image_url(Image.new("RGB", (512, 512)), format="PNG")
+    request = StructuredDecisionRequest(
+        state="test", questions=D3_REQUEST["questions"], images=[image]
+    )
+    response = await serving.create_decision(request)
+    assert isinstance(response, ErrorResponse)
+    assert response.error.code == 400
+    assert "question 'team'" in response.error.message
+    assert "after media expansion" in response.error.message
+    engine.encode.assert_not_called()
+
+    serving.strategy.max_model_len = 512
+    response = await serving.create_decision(request)
+    assert isinstance(response, StructuredDecisionResponse)
+    prompt = engine.encode.call_args.args[0]
+    assert prompt["skip_mm_cache"]
+    assert prompt["mm_kwargs"]["image"][0] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "decision_model,cacheable",
+    [
+        ({"model": "Qwen/Qwen3.5-0.8B"}, True),
+        (
+            {
+                "model": "Qwen/Qwen3.5-0.8B",
+                "mm_processor_kwargs": {"images_kwargs": {"do_resize": False}},
+            },
+            False,
+        ),
+    ],
+)
+async def test_d3_reuses_image_only_when_all_questions_fit(d3, cacheable):
+    serving, engine, _ = d3
+    image = encode_image_url(Image.new("RGB", (256, 256)), format="PNG")
+    request = StructuredDecisionRequest(
+        state="test", questions=D3_REQUEST["questions"], images=[image]
+    )
+    for cached in (False, cacheable):
+        engine.encode.reset_mock()
+        response = await serving.create_decision(request)
+        assert isinstance(response, StructuredDecisionResponse)
+        assert engine.encode.call_count == len(request.questions)
+        for call in engine.encode.call_args_list:
+            prompt = call.args[0]
+            assert prompt.get("skip_mm_cache", False) is not cacheable
+            assert (prompt["mm_kwargs"]["image"][0] is None) == cached
 
 
 @pytest.mark.asyncio

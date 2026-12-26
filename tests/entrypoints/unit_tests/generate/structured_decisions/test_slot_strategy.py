@@ -136,7 +136,7 @@ def make_strategy(
         )
 
     engine.generate.side_effect = generate
-    renderer = SimpleNamespace(get_tokenizer=lambda: tokenizer)
+    renderer = SimpleNamespace(get_tokenizer=lambda: tokenizer, _executor=None)
     context = ReadContext(engine, SimpleNamespace(renderer=renderer))
     return SlotLMStrategy(context), engine
 
@@ -274,6 +274,22 @@ def test_decisions_score_uses_trained_slot_prompt(tokenizer):
 
 
 @pytest.mark.asyncio
+async def test_slot_refuses_oversized_state_before_rendering(tokenizer, monkeypatch):
+    strategy, engine = make_strategy(tokenizer)
+    strategy.max_model_len = 128
+    render = MagicMock(wraps=tokenizer.apply_chat_template)
+    monkeypatch.setattr(tokenizer, "apply_chat_template", render)
+    request = StructuredDecisionRequest(
+        state="a" * (128 * tokenizer.max_chars_per_token),
+        questions=PROBE_QUESTIONS,
+    )
+    with pytest.raises(StructuredDecisionError, match="characters"):
+        await read(strategy, request)
+    render.assert_not_called()
+    engine.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_refuses_a_prompt_without_room_for_the_answer(tokenizer):
     strategy, engine = make_strategy(tokenizer)
     ids = tokenizer.encode(QEV_PROMPTS["a"], add_special_tokens=False)
@@ -281,7 +297,7 @@ async def test_refuses_a_prompt_without_room_for_the_answer(tokenizer):
     strategy.max_model_len = len(ids)
     questions = {"a": PROBE_QUESTIONS["a"]}
     request = StructuredDecisionRequest(state=PROBE_STATE, questions=questions)
-    with pytest.raises(StructuredDecisionError, match="max_model_len"):
+    with pytest.raises(StructuredDecisionError, match="question 'a'.*max_model_len"):
         await read(strategy, request)
     engine.generate.assert_not_called()
 

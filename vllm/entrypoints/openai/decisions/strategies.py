@@ -12,6 +12,7 @@ import json
 import math
 import random
 import time
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -173,6 +174,26 @@ def state_text(state: Any) -> str:
     return state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
 
 
+def _check_text_length(
+    tokenizer: TokenizerLike, text: str, limit: int, error: str
+) -> None:
+    if len(text) > limit * tokenizer.max_chars_per_token:
+        raise StructuredDecisionError(f"{error} (too many characters)")
+
+
+def _encode_bounded(
+    tokenizer: TokenizerLike, text: str, limit: int, error: str
+) -> list[int]:
+    _check_text_length(tokenizer, text, limit, error)
+    # Keep one extra token to distinguish an exact fit from overflow.
+    ids = tokenizer.encode(
+        text, add_special_tokens=False, truncation=True, max_length=limit + 1
+    )
+    if len(ids) > limit:
+        raise StructuredDecisionError(error)
+    return ids
+
+
 class ReadStrategy(ABC):
     #: The engine task reads run as.
     task: ClassVar[SupportedTask] = "generate"
@@ -198,6 +219,25 @@ class ReadStrategy(ABC):
             allowed_local_media_path=model_config.allowed_local_media_path,
             allowed_media_domains=model_config.allowed_media_domains,
         )
+
+    async def _process_media(
+        self,
+        prompt: TokensPrompt,
+        cache_salt: str | None,
+        *,
+        skip_mm_cache: bool = True,
+    ) -> MultiModalInput:
+        if cache_salt is not None:
+            prompt["cache_salt"] = cache_salt
+        renderer = self.context.online_renderer.renderer
+        try:
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=skip_mm_cache
+            )
+        except ValueError as e:
+            raise StructuredDecisionError(f"media: {e}") from e
+        assert engine_input["type"] == "multimodal"
+        return engine_input
 
     @abstractmethod
     def limits(self) -> DecisionLimits: ...
@@ -940,7 +980,12 @@ class JointSchemaStrategy(ReadStrategy):
 
     def __init__(self, context: ReadContext):
         super().__init__(context)
-        self.tokenizer = context.online_renderer.renderer.get_tokenizer()
+        renderer = context.online_renderer.renderer
+        self.tokenizer = renderer.get_tokenizer()
+        self._encode_async = make_async(self.encode, executor=renderer._executor)
+        self._encode_bounded_async = make_async(
+            _encode_bounded, executor=renderer._executor
+        )
         self.max_length = min(
             self.MAX_LENGTH, context.engine_client.model_config.max_model_len
         )
@@ -972,6 +1017,30 @@ class JointSchemaStrategy(ReadStrategy):
 
     def _tokens(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False)
+
+    def _state_tokens(self, state: str, remaining: int) -> list[int]:
+        if not remaining:
+            return []
+        width = self.tokenizer.max_chars_per_token
+        # Leave lookahead for whitespace and avoid splitting a combining sequence.
+        end = (remaining + 1) * width
+        stop = end + width
+        while end < len(state) and unicodedata.combining(
+            unicodedata.normalize("NFD", state[end])[0]
+        ):
+            if end == stop:
+                raise StructuredDecisionError(
+                    "state has too many combining marks to truncate safely"
+                )
+            end += 1
+        return self._tokens(state[:end])[:remaining]
+
+    async def _media_prefix(self, text: str) -> list[int]:
+        limit = self.max_length - len(self.prefix) - len(self.suffix)
+        ids = await self._encode_bounded_async(
+            self.tokenizer, text, limit, "media placeholders exceed the context length"
+        )
+        return self.prefix + ids
 
     async def _fetch(
         self, urls: Sequence[str], media_io: MediaIO[_M], timeout: int
@@ -1047,21 +1116,11 @@ class JointSchemaStrategy(ReadStrategy):
         if videos:
             mm_kwargs["use_audio_in_video"] = audio_in_video
         prompt = TokensPrompt(
-            prompt_token_ids=self.prefix + self._tokens(text),
+            prompt_token_ids=await self._media_prefix(text),
             multi_modal_data=mm_data,
             mm_processor_kwargs=mm_kwargs,
         )
-        if cache_salt is not None:
-            prompt["cache_salt"] = cache_salt
-        renderer = self.context.online_renderer.renderer
-        try:
-            engine_input = await renderer.process_for_engine_async(
-                prompt, time.time(), skip_mm_cache=True
-            )
-        except ValueError as e:
-            raise StructuredDecisionError(f"media: {e}") from e
-        assert engine_input["type"] == "multimodal"
-        return engine_input
+        return await self._process_media(prompt, cache_salt)
 
     def _options(self, q: Question) -> list[tuple[int, str, Any]]:
         """Each option's index in `q.options`, id and description, in the
@@ -1094,36 +1153,36 @@ class JointSchemaStrategy(ReadStrategy):
         indices in the order of the output. `prefix` is what precedes the
         state: the system prompt, and the media if there are any."""
         prefix = self.prefix if prefix is None else prefix
-        schema_ids = self._tokens("\n\nSCHEMA FIELDS:\n")
+        budget = self.max_length - len(prefix) - len(self.suffix)
+        schema_ids: list[int] = []
+        error = f"the questions take more than {self.max_length} tokens with the prefix"
+
+        def append(text: str) -> None:
+            remaining = budget - len(schema_ids)
+            schema_ids.extend(_encode_bounded(self.tokenizer, text, remaining, error))
+
+        append("\n\nSCHEMA FIELDS:\n")
         question_spans, option_spans, orders = [], [], []
         for n, q in enumerate(questions, start=1):
-            schema_ids += self._tokens(
-                f"\nFIELD {n}\nID: {q.id}\nTYPE: {q.type.name}\nINSTRUCTION: "
-            )
+            append(f"\nFIELD {n}\nID: {q.id}\nTYPE: {q.type.name}\nINSTRUCTION: ")
             start = len(schema_ids)
-            schema_ids += self._tokens(q.instructions or q.id)
+            append(q.instructions or q.id)
             question_spans.append([start, len(schema_ids)])
-            schema_ids += self._tokens("\nALLOWED OPTIONS:\n")
+            append("\nALLOWED OPTIONS:\n")
             options = self._options(q)
             for m, (_, option_id, description) in enumerate(options, start=1):
-                schema_ids += self._tokens(f"OPTION {m}: ")
+                append(f"OPTION {m}: ")
                 start = len(schema_ids)
                 semantics = {"option_id": option_id}
                 if description is not None:
                     semantics["description"] = description
-                schema_ids += self._tokens(self._render(semantics))
+                append(self._render(semantics))
                 option_spans.append([start, len(schema_ids)])
-                schema_ids += self._tokens("\n")
-            schema_ids += self._tokens("END FIELD\n")
+                append("\n")
+            append("END FIELD\n")
             orders.append([i for i, _, _ in options])
 
-        fixed = len(prefix) + len(schema_ids) + len(self.suffix)
-        if fixed > self.max_length:
-            raise StructuredDecisionError(
-                f"the questions take {fixed} tokens, more than the "
-                f"{self.max_length} this model reads"
-            )
-        state_ids = self._tokens(state)[: self.max_length - fixed]
+        state_ids = self._state_tokens(state, budget - len(schema_ids))
         prompt = prefix + state_ids + schema_ids + self.suffix
         # The schema ends len(self.suffix) tokens before the prompt does.
         end = len(schema_ids) + len(self.suffix)
@@ -1157,12 +1216,12 @@ class JointSchemaStrategy(ReadStrategy):
         engine_input: EngineInput
         if media:
             engine_input = await self._render_media(media, cache_salt)
-            prompt, schema, orders = self.encode(
+            prompt, schema, orders = await self._encode_async(
                 questions, state, engine_input["prompt_token_ids"]
             )
             engine_input["prompt_token_ids"] = prompt
         else:
-            prompt, schema, orders = self.encode(questions, state)
+            prompt, schema, orders = await self._encode_async(questions, state)
             engine_input = tokens_input(prompt, cache_salt=cache_salt)
         result = None
         async for result in self.context.engine_client.encode(  # noqa: B007
@@ -1259,20 +1318,11 @@ class ClefFlashStrategy(JointSchemaStrategy):
         if videos:
             mm_data["video"] = videos
         prompt = TokensPrompt(
-            prompt_token_ids=self.prefix + self._tokens(text),
+            prompt_token_ids=await self._media_prefix(text),
             multi_modal_data=mm_data,
             mm_processor_kwargs={"videos_kwargs": {"do_sample_frames": False}},
         )
-        if cache_salt is not None:
-            prompt["cache_salt"] = cache_salt
-        try:
-            engine_input = await renderer.process_for_engine_async(
-                prompt, time.time(), skip_mm_cache=True
-            )
-        except ValueError as e:
-            raise StructuredDecisionError(f"media: {e}") from e
-        assert engine_input["type"] == "multimodal"
-        return engine_input
+        return await self._process_media(prompt, cache_salt)
 
 
 class D3Strategy(ReadStrategy):
@@ -1310,7 +1360,21 @@ class D3Strategy(ReadStrategy):
         self.codes: list[str] = decision["codes"]
         self.temperature = float(decision.get("temperature", 1.0))
         self.max_model_len = model_config.max_model_len
-        self.tokenizer = context.online_renderer.renderer.get_tokenizer()
+        renderer = context.online_renderer.renderer
+        self.tokenizer = renderer.get_tokenizer()
+        self._encode_async = make_async(
+            self._encode_prompts, executor=renderer._executor
+        )
+        bounds = None
+        if renderer.mm_processor is not None:
+            info = renderer.mm_processor.info
+            # The processor's image token bound assumes resizing.
+            kwargs = info._get_effective_mm_processor_kwargs({})
+            if kwargs.get("images_kwargs", {}).get("do_resize"):
+                bounds = info.get_mm_max_tokens_per_item(
+                    self.max_model_len, {"image": 1}
+                )
+        self._max_image_tokens = bounds.get("image") if bounds else None
 
     def limits(self) -> DecisionLimits:
         return DecisionLimits(
@@ -1384,11 +1448,39 @@ class D3Strategy(ReadStrategy):
         assert isinstance(prompt, str)
         return prompt
 
-    def _tokens(self, text: str) -> list[int]:
-        return self.tokenizer.encode(text, add_special_tokens=False)
+    def _encode_prompts(
+        self, state: str, questions: list[Question], placeholders: list[str]
+    ) -> tuple[list[int], list[list[int]]]:
+        error = f"the prompt exceeds max_model_len={self.max_model_len}"
+        _check_text_length(self.tokenizer, state, self.max_model_len, error)
+        prefix = ""
+        prefix_ids: list[int] = []
+        prompts = []
+        for q in questions:
+            prompt = self._prompt(state, q, placeholders)
+            if placeholders and not prefix:
+                # All questions share the prefix up to the last media placeholder.
+                prefix = prompt[: prompt.rindex(self.VISION_END) + len(self.VISION_END)]
+                prefix_ids = _encode_bounded(
+                    self.tokenizer, prefix, self.max_model_len, error
+                )
+            if not prompt.startswith(prefix):
+                raise StructuredDecisionError(
+                    "the questions' prompts do not share their media"
+                )
+            tail = prompt[len(prefix) :]
+            limit = self.max_model_len - len(prefix_ids)
+            detail = f"question {q.id[:64]!r}: {error}"
+            prompts.append(_encode_bounded(self.tokenizer, tail, limit, detail))
+        return prefix_ids, prompts
 
     async def _render_media(
-        self, prefix: str, media: Mapping[str, Sequence[str]], cache_salt: str | None
+        self,
+        prefix: list[int],
+        media: Mapping[str, Sequence[str]],
+        cache_salt: str | None,
+        *,
+        max_tail_len: int,
     ) -> MultiModalInput:
         """The system prompt and the media placeholders, with the media read
         once for every question of the request."""
@@ -1422,19 +1514,19 @@ class D3Strategy(ReadStrategy):
         if videos:
             mm_data["video"] = videos
         prompt = TokensPrompt(
-            prompt_token_ids=self._tokens(prefix),
+            prompt_token_ids=prefix,
             multi_modal_data=mm_data,
             mm_processor_kwargs={"videos_kwargs": {"do_sample_frames": False}},
         )
-        if cache_salt is not None:
-            prompt["cache_salt"] = cache_salt
-        renderer = self.context.online_renderer.renderer
-        try:
-            engine_input = await renderer.process_for_engine_async(prompt, time.time())
-        except ValueError as e:
-            raise StructuredDecisionError(f"media: {e}") from e
-        assert engine_input["type"] == "multimodal"
-        return engine_input
+        # Only populate the sender cache if every question fits even at maximum
+        # image expansion. Video timestamps can add tokens beyond the visual budget.
+        fits = (
+            not videos
+            and self._max_image_tokens is not None
+            and len(prefix) + max_tail_len + len(images) * self._max_image_tokens
+            <= self.max_model_len
+        )
+        return await self._process_media(prompt, cache_salt, skip_mm_cache=not fits)
 
     async def read(
         self,
@@ -1460,35 +1552,27 @@ class D3Strategy(ReadStrategy):
             for modality in ("image", "video")
             for _ in (media or {}).get(modality, ())
         ]
-        prompts = [self._prompt(state, q, placeholders) for q in questions]
+        prefix, prompt_ids = await self._encode_async(state, questions, placeholders)
 
         engine_inputs: list[EngineInput] = []
-        prompt_ids: list[list[int]] = []
         if placeholders:
-            # The media come first, so every prompt starts with the same
-            # prefix, which ends at the last media placeholder.
-            split = prompts[0].rindex(self.VISION_END) + len(self.VISION_END)
-            prefix = prompts[0][:split]
-            if any(not p.startswith(prefix) for p in prompts):
-                raise StructuredDecisionError(
-                    "the questions' prompts do not share their media"
-                )
-            media_input = await self._render_media(prefix, media or {}, cache_salt)
-            for p in prompts:
-                ids = media_input["prompt_token_ids"] + self._tokens(p[split:])
-                engine_inputs.append({**media_input, "prompt_token_ids": ids})
-                prompt_ids.append(ids)
+            media_input = await self._render_media(
+                prefix, media or {}, cache_salt, max_tail_len=max(map(len, prompt_ids))
+            )
+            expanded = media_input["prompt_token_ids"]
+            for i, ids in enumerate(prompt_ids):
+                if len(expanded) + len(ids) > self.max_model_len:
+                    raise StructuredDecisionError(
+                        f"question {questions[i].id[:64]!r}: the prompt exceeds "
+                        f"max_model_len={self.max_model_len} "
+                        "after media expansion"
+                    )
+                prompt_ids[i] = expanded + ids
+                engine_inputs.append({**media_input, "prompt_token_ids": prompt_ids[i]})
         else:
-            prompt_ids = [self._tokens(p) for p in prompts]
             engine_inputs = [
                 tokens_input(ids, cache_salt=cache_salt) for ids in prompt_ids
             ]
-        for q, ids in zip(questions, prompt_ids):
-            if len(ids) > self.max_model_len:
-                raise StructuredDecisionError(
-                    f"question {q.id!r}: the prompt has {len(ids)} tokens, more "
-                    f"than max_model_len={self.max_model_len}; nothing is truncated"
-                )
 
         async def read_one(n: int, engine_input: EngineInput) -> list[float]:
             result = None
@@ -2129,6 +2213,10 @@ class SlotLMStrategy(NextTokenStrategy):
         # read() renders no media, though the base model takes images.
         self.modalities = frozenset()
         self.max_model_len = model_config.max_model_len
+        renderer = context.online_renderer.renderer
+        self._encode_async = make_async(
+            self._encode_prompts, executor=renderer._executor
+        )
         hf_config = model_config.hf_config
         overrides = (
             hf_config.baseten_modeling_overrides
@@ -2214,6 +2302,30 @@ class SlotLMStrategy(NextTokenStrategy):
                 )
         return slot_prompt.render_suffix(q.type.name, instructions, criteria)
 
+    def _encode_prompts(
+        self, state: str, questions: list[Question]
+    ) -> tuple[list[int], list[list[int]]]:
+        # Reserve one token for the answer and validate the prefix before copying it.
+        limit = self.max_model_len - 1
+        error = (
+            f"the prompt with the answer token exceeds max_model_len="
+            f"{self.max_model_len}"
+        )
+        tokenizer = self._tokenizer()
+        _check_text_length(tokenizer, state, limit, error)
+        prefix_text = self._prefix_text(state)
+        prefix = _encode_bounded(tokenizer, prefix_text, limit, error)
+        prompts = []
+        for q in questions:
+            prompt = self._prompt(state, self._suffix(q))
+            assert prompt.startswith(prefix_text)
+            detail = f"question {q.id[:64]!r}: {error}"
+            tail = _encode_bounded(
+                tokenizer, prompt[len(prefix_text) :], limit - len(prefix), detail
+            )
+            prompts.append(prefix + tail)
+        return prefix, prompts
+
     async def read(
         self,
         questions: list[Question],
@@ -2236,28 +2348,12 @@ class SlotLMStrategy(NextTokenStrategy):
                 "this model reads a fixed prompt, so it takes no instructions "
                 "or chat_template_kwargs"
             )
-        suffixes = [self._suffix(q) for q in questions]
-        # The state is most of every prompt, so it is tokenized once.
-        prefix_text = self._prefix_text(state)
-        prefix = self._tokens(prefix_text)
+        prefix, prompts = await self._encode_async(state, questions)
         prefix_len = len(prefix)
-        prompts = []
-        for suffix in suffixes:
-            prompt = self._prompt(state, suffix)
-            assert prompt.startswith(prefix_text)
-            prompts.append(prefix + self._tokens(prompt[len(prefix_text) :]))
-        for q, ids in zip(questions, prompts):
-            # The read samples one token, so the prompt must leave room for it.
-            if len(ids) >= self.max_model_len:
-                raise StructuredDecisionError(
-                    f"question {q.id!r}: the prompt has {len(ids)} tokens, which "
-                    f"with the answer token exceeds max_model_len="
-                    f"{self.max_model_len}; nothing is truncated"
-                )
         cache_salt = prefix_lm_salt(prefix, cache_salt)
 
         await self._warm_shared_prefix(
-            [ids[:prefix_len] for ids in prompts],
+            [prefix] * len(prompts),
             request_id,
             lora_request=lora_request,
             priority=priority,
