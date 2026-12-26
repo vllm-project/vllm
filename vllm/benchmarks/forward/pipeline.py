@@ -26,6 +26,7 @@ from vllm.distributed.parallel_state import (
     graph_capture,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -198,7 +199,10 @@ class PipelineBench(ForwardBench):
             view.copy_(snapshot)
 
     def _capture_stage(self):
-        with graph_capture(self.device) as capture_context:
+        with (
+            freeze_gc_for_cudagraph_capture(),
+            graph_capture(self.device) as capture_context,
+        ):
             for key, tensor in self.input_snapshots.items():
                 self.input_tensors.tensors[key].copy_(tensor)
             self._restore()
