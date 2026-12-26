@@ -22,6 +22,7 @@ use llm_multimodal::{
 
 use super::processor::{AUDIO_TARGET_SAMPLE_RATE, WAVEFORM_PER_TOKEN};
 use super::resample::bandlimited_resample;
+use crate::error::AUDIO_LIMIT_ENV;
 
 /// Parameters used by the MuseSpark audio frontend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,14 +58,30 @@ impl MuseSparkAudioParams {
 
 /// Muse Spark audio preprocessor: resample to 24 kHz, pass the waveform
 /// through unchanged.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MuseSparkAudioProcessor {
     params: MuseSparkAudioParams,
+    max_output_bytes: usize,
+}
+
+impl Default for MuseSparkAudioProcessor {
+    fn default() -> Self {
+        Self::with_params(MuseSparkAudioParams::default())
+    }
 }
 
 impl MuseSparkAudioProcessor {
     pub fn with_params(params: MuseSparkAudioParams) -> Self {
-        Self { params }
+        // Match llm-multimodal's private per-clip decoder limit.
+        let max_output_bytes = std::env::var(AUDIO_LIMIT_ENV)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|&bytes| bytes > 0)
+            .unwrap_or(256 * 1024 * 1024);
+        Self {
+            params,
+            max_output_bytes,
+        }
     }
 
     pub fn from_config(preprocessor_config: &PreProcessorConfig) -> Self {
@@ -106,7 +123,12 @@ impl MuseSparkAudioProcessor {
             let samples = if clip.sample_rate == self.params.sample_rate {
                 clip.samples.clone()
             } else {
-                bandlimited_resample(&clip.samples, clip.sample_rate, self.params.sample_rate)?
+                bandlimited_resample(
+                    &clip.samples,
+                    clip.sample_rate,
+                    self.params.sample_rate,
+                    self.max_output_bytes,
+                )?
             };
             waveforms.push(samples);
         }
@@ -155,6 +177,8 @@ impl AudioPreProcessor for MuseSparkAudioProcessor {
 
 #[cfg(test)]
 mod tests {
+    use thiserror_ext::AsReport;
+
     use super::*;
 
     fn decoded(samples: usize, sample_rate: usize) -> DecodedAudio {
@@ -170,7 +194,10 @@ mod tests {
             "sampling_rate": 8000, "samples_per_token": 80,
         }))
         .unwrap();
-        let processor = MuseSparkAudioProcessor::from_config(&feature_extractor);
+        let processor = MuseSparkAudioProcessor {
+            max_output_bytes: 320,
+            ..MuseSparkAudioProcessor::from_config(&feature_extractor)
+        };
         let output = processor.preprocess_decoded_clips(vec![decoded(160, 16000)]).unwrap();
         assert_eq!(output.encoder_input.as_f32().len(), 80);
         assert_eq!(output.feature_token_counts, vec![1]);
@@ -199,12 +226,33 @@ mod tests {
 
     #[test]
     fn resamples_to_target_rate() {
-        let processor = MuseSparkAudioProcessor::default();
+        let processor = MuseSparkAudioProcessor {
+            max_output_bytes: 96_000,
+            ..Default::default()
+        };
         let output = processor.preprocess_decoded_clips(vec![decoded(16000, 16_000)]).unwrap();
 
         // 1s at 16kHz -> 1s at 24kHz -> 24000 samples -> 13 tokens.
         assert_eq!(output.feature_token_counts, vec![13]);
         assert_eq!(output.item_sizes, vec![(24000, 24000)]);
+    }
+
+    #[test]
+    fn resampled_output_limit_counts_rounded_up_samples() {
+        let process = |max_output_bytes| {
+            MuseSparkAudioProcessor {
+                max_output_bytes,
+                ..Default::default()
+            }
+            .preprocess_decoded_clips(vec![decoded(3, 16_000)])
+        };
+        assert_eq!(process(20).unwrap().encoder_input.len(), 5);
+        let error = crate::Error::from(process(19).unwrap_err());
+        assert!(error.kind().is_invalid_request());
+        assert_eq!(
+            error.to_report_string(),
+            "resampled audio would be 20 bytes, over SMG_AUDIO_MAX_DECODED_BYTES=19"
+        );
     }
 
     #[test]
