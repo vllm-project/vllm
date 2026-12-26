@@ -184,6 +184,7 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
 
 
 class HYV4FlashForCausalLM(HYV4FlashForCausalLMMixin, HYV4ForCausalLM, SupportsMRoPE):
+    model: HYV4FlashModel
     model_cls = HYV4FlashModel
     supports_lora = False  # type: ignore[assignment]
     requires_raw_input_tokens = True
@@ -211,5 +212,8 @@ class HYV4FlashForCausalLM(HYV4FlashForCausalLMMixin, HYV4ForCausalLM, SupportsM
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         validate_platform()
+        parallel = vllm_config.parallel_config
+        if parallel.enable_eplb:
+            vllm_config.model_config.hf_text_config.verify_parallel_config(parallel)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.init_weight_loading(vllm_config)

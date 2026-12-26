@@ -24,7 +24,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from starlette.datastructures import State
 
-from vllm.config import ModelConfig, VllmConfig
+from tests.multimodal.utils import create_long_gop_video
+from vllm.config import DeviceConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.structured_decisions.api_router import (
     register_structured_decisions_api_router,
@@ -91,7 +92,12 @@ from vllm.model_executor.models.nemotron_packed_layout import (
     STATE_END_TOKEN_ID,
 )
 from vllm.multimodal.inputs import PlaceholderRange
-from vllm.multimodal.media import MediaConnector, MediaWithBytes
+from vllm.multimodal.media import (
+    ImageMediaIO,
+    MediaConnector,
+    MediaWithBytes,
+    VideoMediaIO,
+)
 from vllm.outputs import (
     CompletionOutput,
     PoolingOutput,
@@ -103,7 +109,9 @@ from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
-from vllm.tokenizers import get_tokenizer
+from vllm.tokenizers import cached_get_tokenizer, get_tokenizer
+
+LIQUID = {"model": "LiquidAI/d1-3B"}
 
 TRACE_HEADERS = {
     "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
@@ -152,8 +160,9 @@ def test_strategy_selection():
     # Clef-Omni scores options with its head, so it reads no logprobs.
     clef = model("ClefOmniForJointSchema", "raw_logits")
     assert select_read_strategy(clef, ("token_classify",)) is JointSchemaStrategy
-    clef_flash = model("ClefFlashForJointSchema", "raw_logits")
-    assert select_read_strategy(clef_flash, ("token_classify",)) is ClefFlashStrategy
+    for architecture in ("ClefFlashForJointSchema", "Clef2ForJointSchema"):
+        clef_vl = model(architecture, "raw_logits")
+        assert select_read_strategy(clef_vl, ("token_classify",)) is ClefFlashStrategy
     d3 = model("D3ForSequenceClassification", "raw_logits")
     assert select_read_strategy(d3, ("classify",)) is D3Strategy
     kanana = model("KananaVDecideModel", "raw_logits")
@@ -251,7 +260,7 @@ def test_next_token_takes_images_when_the_model_does(qwen, multimodal):
 
 def _prompt_renderer(tokenizer):
     renderer = SimpleNamespace(
-        chat_template_config=None, get_tokenizer=lambda: tokenizer
+        chat_template_config=ChatTemplateConfig(), get_tokenizer=lambda: tokenizer
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     return renderer
@@ -307,7 +316,8 @@ def make_online_renderer(model_config, tokenizer, request, trust_template=False)
     renderer = HfRenderer(
         SimpleNamespace(
             model_config=model_config,
-            parallel_config=SimpleNamespace(_api_process_rank=0),
+            parallel_config=ParallelConfig(),
+            observability_config=None,
         ),
         tokenizer,
     )
@@ -332,9 +342,14 @@ def make_engine(online_renderer):
 
 
 @pytest.fixture
-def engine_and_renderer(qwen, request):
-    tokenizer, _ = qwen
-    model_config = ModelConfig(model="Qwen/Qwen3-0.6B", dtype="float32")
+def decision_model():
+    return {"model": "Qwen/Qwen3-0.6B"}
+
+
+@pytest.fixture
+def engine_and_renderer(decision_model, request):
+    model_config = ModelConfig(dtype="float32", **decision_model)
+    tokenizer = cached_get_tokenizer(model_config.model)
     renderer = make_online_renderer(
         model_config, tokenizer, request, getattr(request, "param", False)
     )
@@ -742,7 +757,7 @@ async def test_joint_schema_reads_media_before_the_state(
     image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
     rendered: dict[str, Any] = {}
 
-    async def process_for_engine_async(prompt, arrival_time):
+    async def process_for_engine_async(prompt, arrival_time, **kwargs):
         rendered.update(prompt)
         # The image's placeholder expands to three tokens.
         ids = [
@@ -815,7 +830,7 @@ async def test_joint_schema_video_audio_follows_model_modalities(
 
     strategy.__dict__["_connector"] = FakeConnector()
 
-    async def process_for_engine_async(prompt, arrival_time):
+    async def process_for_engine_async(prompt, arrival_time, **kwargs):
         rendered.clear()
         rendered.update(prompt)
         return mm_input(prompt["prompt_token_ids"], {}, {}, {})
@@ -862,6 +877,51 @@ async def test_joint_schema_video_audio_follows_model_modalities(
     )
     assert isinstance(response, ErrorResponse)
     assert response.error.code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("num_frames", [8, 120], ids=["min_frames", "max_frames"])
+async def test_clef_flash_video_sampling_matches_hf(
+    num_frames, knowline_tokenizer, request
+):
+    from transformers.video_utils import VideoMetadata
+
+    config = ModelConfig(
+        model="Qwen/Qwen3.5-0.8B",
+        dtype="float32",
+        mm_processor_kwargs={"videos_kwargs": {"max_frames": 6}},
+    )
+    vllm_config = VllmConfig(model_config=config, device_config=DeviceConfig("cpu"))
+    renderer = HfRenderer(vllm_config, knowline_tokenizer)
+    request.addfinalizer(renderer.shutdown)
+    online_renderer = OnlineRenderer(config, renderer, request_logger=None)
+    strategy = ClefFlashStrategy(
+        ReadContext(make_engine(online_renderer), online_renderer)
+    )
+
+    clip = create_long_gop_video(num_frames=num_frames, fps=24)
+    url = "data:video/mp4;base64," + base64.b64encode(clip).decode()
+    prompt = await strategy._render_media({"video": [url]}, cache_salt=None)
+
+    frames, metadata = (
+        VideoMediaIO(ImageMediaIO(), num_frames=-1).load_bytes(clip).media
+    )
+    metadata.pop("do_sample_frames", None)
+    processor = renderer.get_mm_processor().info.get_video_processor()
+    expected = processor(
+        videos=[frames],
+        video_metadata=[VideoMetadata(**metadata)],
+        do_sample_frames=True,
+        max_frames=6,
+        do_rescale=False,
+        do_normalize=False,
+        return_tensors="pt",
+    )
+    video = prompt["mm_kwargs"]["video"][0]
+    assert video is not None
+    torch.testing.assert_close(
+        video["pixel_values_videos"].data, expected["pixel_values_videos"]
+    )
 
 
 D3_TEMPERATURE = 2.0
@@ -1087,14 +1147,13 @@ def decision_server(engine_and_renderer):
     tokenizer = renderer.renderer.get_tokenizer()
 
     class Engine:
-        model_config = SimpleNamespace(
-            is_encoder_decoder=False, is_hybrid=False, supports_multimodal_inputs=False
-        )
         renderer = input_processor = None
         errored = False
         failure = None
 
-        def __init__(self):
+        def __init__(self, model_config):
+            self.model_config = model_config
+            self.label_ids = []
             self.admitted = []
             self.generated = []
             self.ranks = []
@@ -1110,6 +1169,7 @@ def decision_server(engine_and_renderer):
             if self.failure == "no_result":
                 return
             ids = params.logprob_token_ids
+            self.label_ids = ids
             logprobs = {i: Logprob(-math.log(len(ids))) for i in ids}
             if self.failure == "missing_label":
                 logprobs.pop(ids[-1])
@@ -1132,8 +1192,9 @@ def decision_server(engine_and_renderer):
                 finished=True,
             )
 
-    engine = Engine()
-    strategy = NextTokenStrategy(ReadContext(engine, renderer))
+    engine = Engine(renderer.model_config)
+    strategy_cls = select_read_strategy(renderer.model_config, ("generate",))
+    strategy = strategy_cls(ReadContext(engine, renderer))
     models = OpenAIServingModels(
         engine, [BaseModelPath(name="test-model", model_path="test-model")]
     )
@@ -1204,13 +1265,12 @@ def test_systemone_enforces_request_template_trust(decision_server, template_kwa
             + server.tokenizer.chat_template,
         }
     response = server.client.post("/v1/systemone", json=body)
-    invalid = untrusted or template_kwargs == {"chat_template": ""}
-    assert response.status_code == (400 if invalid else 200), response.text
+    assert response.status_code == (400 if untrusted else 200), response.text
     if untrusted:
         assert "--trust-request-chat-template" in response.json()["error"]["message"]
         assert not server.engine.admitted
         assert not server.engine.generated
-    elif response.status_code == 200 and (template_kwargs or {}).get("chat_template"):
+    elif (template_kwargs or {}).get("chat_template"):
         prompt = server.tokenizer.decode(server.engine.generated[0]["prompt_token_ids"])
         assert prompt.startswith("MARKER-42-EVAL")
 
@@ -1229,6 +1289,88 @@ def test_model_question_limit_is_enforced_before_admission(
     if status == 400:
         assert "at most 64" in response.json()["error"]["message"]
         assert not server.engine.generated
+
+
+@pytest.mark.parametrize("decision_model", [LIQUID])
+@pytest.mark.parametrize("endpoint", ["systemone", "decisions"])
+@pytest.mark.parametrize("count", [26, 27, 100, 101])
+def test_liquid_choice_tokens(decision_server, endpoint, count):
+    server = decision_server
+    names = [f"option{i}" for i in range(count)]
+    body = decision_body(endpoint)
+    if endpoint == "systemone":
+        body["questions"]["0"]["criteria"] = {name: name for name in names}
+    else:
+        body["questions"][0]["choices"] = [
+            {"value": name, "description": name} for name in names
+        ]
+    response = server.client.post(f"/v1/{endpoint}", json=body)
+    if count == 101:
+        assert response.status_code == 400, response.text
+        assert "at most 100" in response.json()["error"]["message"]
+        assert not server.engine.admitted
+        return
+    assert response.status_code == 200, response.text
+    codes = LABELS if count == 26 else [f"{i:02d}" for i in range(count)]
+    options = "\n".join(f"{code} {name}" for code, name in zip(codes, names))
+    prompt = server.tokenizer.decode(server.engine.generated[0]["prompt_token_ids"])
+    assert f"Options:\n{options}\n\nReply" in prompt
+    forms = (
+        [form for code in codes for form in (code, f" {code}")]
+        if count == 26
+        else codes
+    )
+    assert [server.tokenizer.decode([i]) for i in server.engine.label_ids] == forms
+    answers = response.json()["answers"]
+    values = (
+        list(answers["0"]["probabilities"])
+        if endpoint == "systemone"
+        else [p["value"] for p in answers[0]["probabilities"]]
+    )
+    assert values == names
+
+
+@pytest.mark.parametrize("decision_model", [LIQUID | {"hf_overrides": {"d1_codes": 2}}])
+def test_liquid_alphabetic_scheme_rejects_wide_choices(decision_server):
+    body = decision_body("systemone")
+    body["questions"]["0"]["criteria"] = {f"option{i}": None for i in range(27)}
+    response = decision_server.client.post("/v1/systemone", json=body)
+    assert response.status_code == 400, response.text
+    assert "at most 26" in response.json()["error"]["message"]
+    assert not decision_server.engine.admitted
+
+
+@pytest.mark.parametrize("decision_model", [LIQUID])
+def test_liquid_single_letter_choices(decision_server):
+    names = ["a", *LABELS]
+    body = decision_body("systemone")
+    body["questions"]["0"]["criteria"] = dict.fromkeys(names)
+    response = decision_server.client.post("/v1/systemone", json=body)
+    assert response.status_code == 200, response.text
+    prompt = decision_server.tokenizer.decode(
+        decision_server.engine.generated[0]["prompt_token_ids"]
+    )
+    options = "\n".join(f"{name} {name}" for name in names)
+    assert f"Options:\n{options}\n\nReply" in prompt
+    assert [
+        decision_server.tokenizer.decode([i]) for i in decision_server.engine.label_ids
+    ] == [form for code in names for form in (code, f" {code}")]
+
+
+@pytest.mark.parametrize("decision_model", [LIQUID])
+@pytest.mark.parametrize("count,image", [(10, False), (11, False), (11, True)])
+def test_liquid_score_limit_before_admission(decision_server, count, image):
+    """An invalid score must fail before image decoding or inference."""
+    body = decision_body("systemone")
+    body["questions"] = {"q": {"type": "score", "criteria": list(range(count))}}
+    if image:
+        body["images"] = ["data:image/png;base64,"]
+    response = decision_server.client.post("/v1/systemone", json=body)
+    assert response.status_code == (200 if count == 10 else 400), response.text
+    if count == 11:
+        assert "at most 10" in response.json()["error"]["message"]
+        assert not decision_server.engine.generated
+    assert decision_server.engine.admitted == ([1] if count == 10 else [])
 
 
 @pytest.mark.parametrize("endpoint", ["decisions", "systemone"])
@@ -2031,7 +2173,10 @@ async def test_knowline_trusted_request_template(
     monkeypatch.setattr(
         renderer,
         "chat_template_config",
-        ChatTemplateConfig(trust_request_chat_template=True),
+        ChatTemplateConfig(
+            trust_request_chat_template=True,
+            default_chat_template_kwargs={"continue_final_message": True},
+        ),
     )
     engine = knowline_reader.context.engine_client
     request = StructuredDecisionRequest(

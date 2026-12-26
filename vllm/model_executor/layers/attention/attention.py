@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBa
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -164,6 +165,8 @@ def set_default_quant_scales(layer: nn.Module, register_buffer: bool = False) ->
         layer.register_buffer("_v_scale", torch.tensor(1.0, dtype=torch.float32))
         layer.register_buffer("_q_scale", torch.tensor(1.0, dtype=torch.float32))
         layer.register_buffer("_prob_scale", torch.tensor(1.0, dtype=torch.float32))
+        for name in ("_k_scale", "_v_scale", "_q_scale", "_prob_scale"):
+            set_weight_attrs(getattr(layer, name), {"dummy_weight_value": 1.0})
     else:
         layer._k_scale.fill_(1.0)
         layer._v_scale.fill_(1.0)
@@ -329,6 +332,13 @@ class Attention(nn.Module, AttentionLayerBase):
             kv_cache_scheme is not None
             and kv_cache_scheme.get("strategy") == "attn_head"
         )
+
+        if (
+            cache_config is not None
+            and sliding_window is not None
+            and cache_config.sliding_window_cache_dtype is not None
+        ):
+            kv_cache_dtype = cache_config.sliding_window_cache_dtype
 
         # Skip quantization for specified layers
         if cache_config is not None and cache_config.kv_cache_dtype_skip_layers:
@@ -684,8 +694,9 @@ class Attention(nn.Module, AttentionLayerBase):
             )
             # SW chooses its own block_size, decoupled from the user's
             # ``--block-size`` (which only constrains primary attention).
-            # When this SW layer is a padded spec (skip-quant: its page is
-            # padded up to ``skip_page_size_padded``), pick the largest kernel
+            # When this SW layer is a padded spec (skip-quant or a KV cache
+            # dtype recipe: its page is padded up to
+            # ``skip_page_size_padded``), pick the largest kernel
             # block that still fits the shared page so we waste fewer padding
             # bytes per block. Otherwise (page_size_padded is None) take the
             # primary block size when the backend can run it unsplit: if this

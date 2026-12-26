@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -9,8 +9,10 @@ from packaging.version import Version
 
 from vllm.assets.image import ImageAsset
 from vllm.config import ModelConfig
+from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.renderers.chat_utils import MultiModalItemTracker
 
 
 @pytest.mark.parametrize("model_id", ["llava-hf/llava-onevision-qwen2-0.5b-ov-hf"])
@@ -334,3 +336,48 @@ def test_nested_image_fields_split_per_image():
         assert isinstance(pixel_values, torch.Tensor)
         assert isinstance(num_image_patches, torch.Tensor)
         assert pixel_values.shape[1] == int(num_image_patches)
+
+
+@pytest.mark.parametrize(
+    ("model_id", "modality", "placeholder"),
+    [
+        ("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", "image", "<image>"),
+        ("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", "image_embeds", "<image>"),
+        (
+            "Qwen/Qwen3-VL-2B-Instruct",
+            "video",
+            "<|vision_start|><|video_pad|><|vision_end|>",
+        ),
+        ("ibm-granite/granite-speech-3.3-2b", "audio", "<|audio|>"),
+    ],
+)
+def test_placeholder_str(model_id, modality, placeholder):
+    """With string content, the chat frontend writes this placeholder into the
+    prompt text, so the prompt replacement must find it there."""
+    tracker = MultiModalItemTracker(
+        ModelConfig(model=model_id, model_impl="transformers", enable_mm_embeds=True)
+    )
+    assert tracker.add(modality, (None, None)) == placeholder
+
+
+def test_crops_split_per_image():
+    """DeepSeek-OCR-2 crops images larger than a tile, besides the one global view of
+    each image that `num_image_patches` counts. Its encoder can't take 0 crops."""
+    model_id = "deepseek-community/DeepSeek-OCR-2"
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(model=model_id, model_impl="transformers")
+    )
+    image = ImageAsset("cherry_blossom").pil_image
+    images = [image.resize((300, 200)), image.resize((1600, 900))]
+    result = mm_processor(
+        prompt=mm_processor.info.get_hf_processor().image_token * 2,
+        mm_items=mm_processor.info.parse_mm_data({"image": images}),
+        hf_processor_mm_kwargs={},
+    )
+
+    small, wide = (item.get_data() for item in result["mm_kwargs"]["image"])
+    assert len(wide["pixel_values_local"]) == 2
+
+    model = Mock()
+    MultiModalMixin._process_image_input(model, **small)
+    assert "pixel_values_local" not in model._process_vision_input.call_args.kwargs

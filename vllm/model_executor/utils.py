@@ -35,23 +35,23 @@ def is_weights_pre_processed() -> bool:
     return _weights_pre_processed.get()
 
 
-_sparse_patch_load: ContextVar[bool] = ContextVar("sparse_patch_load", default=False)
+_runtime_scratch_device: ContextVar[torch.device | None] = ContextVar(
+    "runtime_scratch_device", default=None
+)
 
 
 @contextmanager
-def sparse_patch_load_scope():
-    """Mark weight loaders called in this scope as loading NaN-masked sparse
-    checkpoint patches, where NaN means "keep the current value".
-    """
-    token = _sparse_patch_load.set(True)
+def runtime_scratch_device(device: torch.device):
+    """Target device for non-weight runtime scratch during meta-device init."""
+    token = _runtime_scratch_device.set(device)
     try:
         yield
     finally:
-        _sparse_patch_load.reset(token)
+        _runtime_scratch_device.reset(token)
 
 
-def is_sparse_patch_load() -> bool:
-    return _sparse_patch_load.get()
+def get_runtime_scratch_device() -> torch.device | None:
+    return _runtime_scratch_device.get()
 
 
 def set_weight_attrs(
