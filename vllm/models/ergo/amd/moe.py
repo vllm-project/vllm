@@ -12,6 +12,7 @@ from torch import nn
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import VllmConfig
 from vllm.config.quantization import user_activation_override
+from vllm.distributed import get_ep_group
 from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -60,8 +61,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
@@ -172,6 +175,11 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
     """AITER MXFP4 experts handing one unweighted GEMM2 row per route to the
     post-GEMM2 hook."""
 
+    # Maximum rows per amd-kernels relu2_norm_experts launch.
+    _MAX_RANK_LOCAL_ROWS = 32768
+    rank_local: AkrExperts | None = None
+    eps: float
+
     def apply(
         self,
         output: torch.Tensor,
@@ -191,6 +199,27 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
         apply_router_weight_on_input: bool,
     ):
         num_tokens, top_k = topk_ids.shape
+        akr = self.rank_local
+        if akr is not None and num_tokens:
+            if apply_router_weight_on_input or not self._splits_routes(
+                hidden_states, a1q_scale, expert_tokens_meta
+            ):
+                raise ValueError("Ergo MXFP8 requires unpadded BF16 expert inputs.")
+            if num_tokens <= self._MAX_RANK_LOCAL_ROWS:
+                akr(hidden_states, None, topk_weights, topk_ids, self.eps, out=output)
+                return
+            # DP gathers can exceed one launch. Balance chunks so a short
+            # tail never switches to the decode reduction tree.
+            parts = cdiv(num_tokens, self._MAX_RANK_LOCAL_ROWS)
+            for x, weights, ids, out in zip(
+                hidden_states.chunk(parts),
+                topk_weights.chunk(parts),
+                topk_ids.chunk(parts),
+                output.chunk(parts),
+                strict=True,
+            ):
+                akr(x, None, weights, ids, self.eps, out=out)
+            return
         if not self._uses_post_gemm2_hook(num_tokens):
             return super().apply(
                 output,
@@ -326,16 +355,26 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         # The stock gfx9 experts run BF16 activations, the higher-precision
         # fallback of MXFP8 (`oracle.mxfp4`); the gfx1250 experts, the amd_kernels
         # routes and the monokernel run MXFP8.
-        if user_activation_override("moe", vllm_config)[0] not in (
-            None,
-            kMxfp8Dynamic,
-        ):
+        activation, _ = user_activation_override("moe", vllm_config)
+        if activation not in (None, kMxfp8Dynamic):
             raise NotImplementedError(
                 "Ergo's ROCm experts run on BF16 or MXFP8 activations; "
                 "quantization_config.moe.activation must be null or mxfp8."
             )
+        quant_config = vllm_config.quant_config
+        self.require_mxfp8 = (
+            activation == kMxfp8Dynamic
+            and isinstance(quant_config, Mxfp4Config)
+            and not vllm_config.kernel_config.monokernel
+        )
+        if self.require_mxfp8 and (
+            not parallel_config.enable_expert_parallel or get_ep_group().world_size == 1
+        ):
+            raise ValueError(
+                "Ergo MXFP8 requires expert parallelism across multiple ranks."
+            )
         is_prequant_experts = isinstance(
-            vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
+            quant_config, (Mxfp4Config, ModelOptMxFp8Config)
         )
 
         self.gate = GateLinear(
@@ -354,7 +393,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size,
             renormalize=True,
-            quant_config=vllm_config.quant_config,
+            quant_config=quant_config,
             prefix=f"{prefix}.experts",
             scoring_func="sigmoid",
             e_score_correction_bias=self.router_bias,
@@ -384,6 +423,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if getattr(quant_method, "experts_cls", None) is AiterMxfp4Experts:
             quant_method.experts_cls = ErgoAiterMxfp4Experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
+        if self.require_mxfp8 and (
+            routed_experts.expert_placement_strategy != "linear"
+            or enable_eplb
+            or not isinstance(get_offloader(), NoopOffloader)
+        ):
+            raise ValueError(
+                "Ergo MXFP8 requires linear expert placement, no EPLB "
+                "and no weight offloading."
+            )
         # Without EP the experts are TP-sharded and their rows partial: the
         # hook all-reduces them with the shared expert's before the norm.
         self.tp_experts = moe_parallel.tp_size > 1
@@ -477,13 +525,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
     def validate_weight_reload(self) -> None:
         # The routes' weight copies are made once, and captured graphs hold them.
         if (
-            self.akr_experts is not None
+            self.require_mxfp8
+            or self.akr_experts is not None
             or self.akr_shared is not None
             or self.akr_fused_ep is not None
         ):
             raise RuntimeError(
-                "Weight reload is unsupported with the Ergo amd_kernels MoE routes; "
-                'disable them with {"amd_kernels": {"enabled": false}}'
+                "Weight reload is unsupported with the Ergo amd_kernels MoE routes. "
+                "Remove any explicit moe.activation=mxfp8 override and disable "
+                'the routes with {"amd_kernels": {"enabled": false}}.'
             )
 
     def process_weights_after_loading(self) -> None:
@@ -513,6 +563,12 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 )
         experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
+        if self.require_mxfp8 and (
+            not isinstance(experts, ErgoAiterMxfp4Experts) or experts.rank_local is None
+        ):
+            raise ValueError(
+                "Ergo MXFP8 requires AITER MXFP4 and the moe_experts route."
+            )
 
     def _prepare_amd_kernels(self, experts) -> None:
         if self.tp_experts or self.is_sequence_parallel:
@@ -530,7 +586,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             reason = f"{type(experts).__name__} experts, not AITER MXFP4"
         elif not self.mxfp8_activations:
             reason = "the routed activations resolve to BF16, not MXFP8"
-        elif moe_parallel.use_all2all_kernels:
+        elif moe_parallel.use_all2all_kernels and not self.require_mxfp8:
             # the route takes the rank's own tokens only: no dispatch / combine
             reason = "data or context parallel experts (all-to-all dispatch)"
         elif self.enable_eplb:
@@ -540,10 +596,14 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         else:
             reason = None
         if run_experts:
-            self.akr_experts = AkrExperts.prepare(self, experts, reason)
-            self.overlap_shared = self.akr_experts is not None and ROUTES.on(
-                "shared_overlap"
-            )
+            akr = AkrExperts.prepare(self, experts, reason)
+            if self.require_mxfp8 and akr is not None:
+                experts.rank_local = akr
+                experts.eps = self.eps
+            # The layer route cannot bypass all-to-all dispatch.
+            if not (self.require_mxfp8 and moe_parallel.use_all2all_kernels):
+                self.akr_experts = akr
+                self.overlap_shared = akr is not None and ROUTES.on("shared_overlap")
         if (
             run_fused_ep
             and reason is None

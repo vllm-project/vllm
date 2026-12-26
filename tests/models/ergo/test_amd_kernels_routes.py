@@ -236,9 +236,11 @@ def test_routed_experts_follow_the_moe_activation(
     process_weights_after_loading(moe, vc.model_config, device)
     norm_scale = routed_experts.expert_output_norm_scale.double()
     gen = torch.Generator().manual_seed(0)
-    # a decode step and a prefill-sized one
-    for rows in (16, 600):
+    # Small decode, sorted decode, and prefill.
+    for rows in (16, 405, 600):
         x = torch.randn(rows, config.hidden_size, generator=gen).bfloat16().cuda()
+        uses_amd_kernels = moe.akr_experts is not None and moe.akr_experts.serves(x)
+        assert uses_amd_kernels == (activation == "unset")
         with set_forward_context(None, vc):
             out, _ = moe(x)
         ids, weights, clear = M.route(x, moe)

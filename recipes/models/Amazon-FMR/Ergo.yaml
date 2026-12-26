@@ -1023,6 +1023,23 @@ notes:
       hardware: [mi350x, mi355x]
     body: |
       Both profiles use one eight-GPU node, EP8 experts, the Python frontend, and a configured context of 65,536 tokens. Tensor + Expert Parallel uses TP8 attention. Data + Expert Parallel uses eight data-parallel ranks, with the sequence limit applied per rank. Global-attention layers use FP8 KV cache, while sliding-window layers use BF16. Allow about 626 GB for the checkpoint and another 6 GB for the optional DSpark draft. The [ROCm build and test results](https://github.com/andyluo7/ergo) cover MI350X.
+
+      Routed expert activations for Ergo MXFP4 on gfx950, by `moe.activation`:
+
+      | Configuration | Unset | `null` | `mxfp8` |
+      | --- | --- | --- | --- |
+      | TP8 + EP8 | Rank-local MXFP8 when available, otherwise staged BF16 | Staged BF16 | Rank-local MXFP8 or error |
+      | DP8 + EP8, `allgather_reducescatter` | Staged BF16 | Staged BF16 | Rank-local MXFP8 after dispatch or error |
+      | TP8 + EP8, `--monokernel` | MXFP8 on eligible decode graphs | Unsupported | MXFP8 on eligible decode graphs |
+
+      The first two rows cover both prefill and decode. The monokernel uses
+      regular TP routing outside eligible decode graphs, including prefill.
+      For staged BF16, omit `--monokernel` and pass
+      `--quantization-config '{"moe":{"activation":null}}'`.
+      Outside the monokernel, `--quantization-config.moe.activation mxfp8`
+      requires AITER MXFP4, the `moe_experts` route and linear expert placement
+      without EPLB or weight offloading. The kernel quantizes BF16 inputs
+      internally, which can change accuracy.
   - title: "DSpark on MI350X and MI355X"
     when:
       hardware: [mi350x, mi355x]
