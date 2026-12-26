@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import tempfile
 from unittest.mock import Mock
 
 import huggingface_hub.constants
+import numpy as np
 import pytest
 import torch
 from huggingface_hub.utils import LocalEntryNotFoundError
@@ -16,6 +18,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     initialize_single_dummy_weight,
     load_attention_sink,
     maybe_remap_kv_scale_name,
+    np_cache_weights_iterator,
 )
 from vllm.platforms import current_platform
 
@@ -529,6 +532,183 @@ def test_dummy_norm_weights_are_neutral(default_vllm_config):
             param.data.uniform_(-5, 5)
             initialize_single_dummy_weight(param, name=name)
             assert torch.all(param == values[name]), (type(norm).__name__, name)
+
+
+def test_np_cache_weights_iterator_round_trip(tmp_path):
+    """Valid checkpoints are cached under np/ and reloaded from the cache."""
+    hf_folder = tmp_path / "model"
+    hf_folder.mkdir()
+    bin_path = hf_folder / "pytorch_model.bin"
+    expected = {
+        "model.embed_tokens.weight": torch.tensor([1.0, 2.0, 3.0]),
+        "lm_head.weight": torch.tensor([4.0, 5.0]),
+    }
+    torch.save(expected, bin_path)
+
+    first = dict(
+        np_cache_weights_iterator(
+            model_name_or_path="local",
+            cache_dir=str(tmp_path),
+            hf_folder=str(hf_folder),
+            hf_weights_files=[str(bin_path)],
+            use_tqdm_on_load=False,
+        )
+    )
+    assert first.keys() == expected.keys()
+    for name, tensor in expected.items():
+        assert torch.equal(first[name], tensor)
+
+    # Remove the source shard to verify the second load reads from np/.
+    bin_path.unlink()
+    second = dict(
+        np_cache_weights_iterator(
+            model_name_or_path="local",
+            cache_dir=str(tmp_path),
+            hf_folder=str(hf_folder),
+            hf_weights_files=[str(bin_path)],
+            use_tqdm_on_load=False,
+        )
+    )
+    assert second.keys() == expected.keys()
+    for name, tensor in expected.items():
+        assert torch.equal(second[name], tensor)
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "absolute",
+        "../../escaped_rel.npy",
+        "..\\..\\escaped_bs.npy",
+        "C:escaped_drive.npy",
+        "sub/escaped_nested.npy",
+        "weight_names.json",
+        "WEIGHT_NAMES.JSON",
+        "Weight_Names.Json",
+        ".",
+        "..",
+        "",
+        "bad\x00name",
+    ],
+)
+def test_np_cache_weights_iterator_rejects_unsafe_tensor_names(tmp_path, bad_name):
+    """Untrusted checkpoint keys must not write outside the np cache directory."""
+    hf_folder = tmp_path / "model"
+    hf_folder.mkdir()
+    bin_path = hf_folder / "pytorch_model.bin"
+    outside_target = tmp_path / "escaped.npy"
+    key = str(outside_target) if bad_name == "absolute" else bad_name
+    torch.save({key: torch.tensor([1.0, 2.0, 3.0, 4.0])}, bin_path)
+
+    with pytest.raises(ValueError, match="Invalid weight name for npcache"):
+        list(
+            np_cache_weights_iterator(
+                model_name_or_path="local",
+                cache_dir=str(tmp_path),
+                hf_folder=str(hf_folder),
+                hf_weights_files=[str(bin_path)],
+                use_tqdm_on_load=False,
+            )
+        )
+
+    assert not outside_target.exists()
+    assert not (tmp_path / "escaped_rel.npy").exists()
+    assert not (hf_folder / "np" / "weight_names.json").exists()
+
+
+@pytest.mark.parametrize("bad_entry", ["absolute", "../../secret.npy"])
+def test_np_cache_weights_iterator_rejects_traversal_in_cached_index(
+    tmp_path, bad_entry
+):
+    """Pre-existing np/weight_names.json entries cannot read outside np/."""
+    hf_folder = tmp_path / "model"
+    np_folder = hf_folder / "np"
+    np_folder.mkdir(parents=True)
+    secret_file = tmp_path / "secret.npy"
+    np.save(secret_file, np.array([9.0, 8.0, 7.0], dtype=np.float32))
+
+    entry = str(secret_file) if bad_entry == "absolute" else bad_entry
+    (np_folder / "weight_names.json").write_text(json.dumps([entry]))
+
+    with pytest.raises(ValueError, match="Invalid weight name for npcache"):
+        list(
+            np_cache_weights_iterator(
+                model_name_or_path="local",
+                cache_dir=str(tmp_path),
+                hf_folder=str(hf_folder),
+                hf_weights_files=[],
+                use_tqdm_on_load=False,
+            )
+        )
+
+
+def test_np_cache_weights_iterator_rejects_symlinks(tmp_path):
+    """Symlinks in the cache directory cannot redirect writes outside np/."""
+    hf_folder = tmp_path / "model"
+    np_folder = hf_folder / "np"
+    np_folder.mkdir(parents=True)
+    outside_target = tmp_path / "victim.npy"
+    (np_folder / "model.weight").symlink_to(outside_target)
+    bin_path = hf_folder / "pytorch_model.bin"
+    torch.save({"model.weight": torch.tensor([1.0, 2.0])}, bin_path)
+
+    with pytest.raises(ValueError, match="escapes npcache directory"):
+        list(
+            np_cache_weights_iterator(
+                model_name_or_path="local",
+                cache_dir=str(tmp_path),
+                hf_folder=str(hf_folder),
+                hf_weights_files=[str(bin_path)],
+                use_tqdm_on_load=False,
+            )
+        )
+    assert not outside_target.exists()
+
+    # Also reject a symlinked np/ cache directory itself.
+    hf_folder_link = tmp_path / "model_link"
+    hf_folder_link.mkdir()
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (hf_folder_link / "np").symlink_to(outside_dir)
+
+    with pytest.raises(ValueError, match="npcache directory escapes"):
+        list(
+            np_cache_weights_iterator(
+                model_name_or_path="local",
+                cache_dir=str(tmp_path),
+                hf_folder=str(hf_folder_link),
+                hf_weights_files=[str(bin_path)],
+                use_tqdm_on_load=False,
+            )
+        )
+    assert list(outside_dir.iterdir()) == []
+
+
+def test_np_cache_weights_iterator_atomic_index_write(tmp_path, monkeypatch):
+    """An interrupted weight_names.json write must not leave a truncated index file."""
+    hf_folder = tmp_path / "model"
+    hf_folder.mkdir()
+    bin_path = hf_folder / "pytorch_model.bin"
+    torch.save({"model.weight": torch.tensor([1.0, 2.0])}, bin_path)
+
+    def broken_dump(obj, fp, *args, **kwargs):
+        fp.write('["model.weight"')
+        raise RuntimeError("simulated crash during index write")
+
+    monkeypatch.setattr(json, "dump", broken_dump)
+
+    with pytest.raises(RuntimeError, match="simulated crash during index write"):
+        list(
+            np_cache_weights_iterator(
+                model_name_or_path="local",
+                cache_dir=str(tmp_path),
+                hf_folder=str(hf_folder),
+                hf_weights_files=[str(bin_path)],
+                use_tqdm_on_load=False,
+            )
+        )
+
+    assert not (hf_folder / "np" / "weight_names.json").exists()
 
 
 if __name__ == "__main__":
