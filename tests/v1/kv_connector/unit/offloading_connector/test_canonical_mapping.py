@@ -39,11 +39,11 @@ def _ctx(rank, tp=1, dcp=1, pcp=1, interleave=1, total=None, heads=2):
     )
 
 
-def _full_spec(num_kv_heads: int = 2, **kwargs) -> AttentionSpec:
-    # block_size=4, head_dim=64, int8
+def _full_spec(num_kv_heads: int = 2, block_size: int = 4, **kwargs) -> AttentionSpec:
+    # Default: block_size=4, head_dim=64, int8
     return TritonAttentionBackend.customize_spec(
         AttentionSpec(
-            block_size=4,
+            block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=64,
             dtype=torch.int8,
@@ -52,10 +52,10 @@ def _full_spec(num_kv_heads: int = 2, **kwargs) -> AttentionSpec:
     )
 
 
-def _mla_spec(**kwargs) -> MLAAttentionSpec:
-    # page = 4 * 64 = 256B, one 64B latent row per token
+def _mla_spec(block_size: int = 4, **kwargs) -> MLAAttentionSpec:
+    # Default: page = 4 * 64 = 256B, one 64B latent row per token
     return MLAAttentionSpec(
-        block_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8, **kwargs
+        block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.int8, **kwargs
     )
 
 
@@ -477,6 +477,184 @@ def test_tp2_pcp2_store_load_matches_reference(form, interleave):
         assert mapping.local_page_size_bytes == len(page)
         assert not mapping.parallelism_agnostic
         assert _load_one(mapping, reference) == page, f"rank {rank}"
+
+
+_DCP2_TOKENS = {
+    1: ((0, 2, 4, 6), (1, 3, 5, 7)),
+    2: ((0, 1, 4, 5), (2, 3, 6, 7)),
+    4: ((0, 1, 2, 3), (4, 5, 6, 7)),
+}
+
+
+@pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
+@pytest.mark.parametrize("interleave", [1, 2, 4])
+def test_tp2_dcp2_store_load_matches_reference(form, interleave):
+    """TP=2, DCP=2 preserves independent reference bytes and matches TP=1, DCP=1."""
+    spec = _full_spec(num_kv_heads=1)
+    cache = CACHE_BUILDERS[form](spec)
+    mappings = [
+        _mapping(
+            spec,
+            cache,
+            _ctx(rank, tp=2, dcp=2, pcp=1, interleave=interleave, total=1),
+        )
+        for rank in range(2)
+    ]
+    dcp_tokens = _DCP2_TOKENS[interleave]
+    pages = [
+        _reference_page(form, tokens, (0,), spec.head_size) for tokens in dcp_tokens
+    ]
+    reference = _reference_page(form, range(8), (0,), spec.head_size)
+
+    _verify_tiling("tp2-dcp2", mappings)
+    stored = _store_all(mappings, pages, len(reference))
+    assert stored == reference
+    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+        assert mapping.canonical_page_size_bytes == len(reference)
+        assert mapping.local_page_size_bytes == len(page)
+        assert mapping.num_writers == 1
+        assert not mapping.parallelism_agnostic
+        assert _load_one(mapping, stored) == page, f"rank {rank}"
+
+    # Cross-topology byte equivalence with TP=1, DCP=1 holding the same 8 tokens.
+    plain_spec = _full_spec(num_kv_heads=1, block_size=8)
+    plain_mapping = _mapping(
+        plain_spec,
+        CACHE_BUILDERS[form](plain_spec),
+        _ctx(0, tp=1, dcp=1, total=1),
+    )
+    assert _load_one(plain_mapping, stored) == reference
+    plain_stored = _store_all([plain_mapping], [reference], len(reference))
+    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+        assert _load_one(mapping, plain_stored) == page, f"rank {rank}"
+
+
+@pytest.mark.parametrize("interleave", [1, 2, 4])
+def test_tp2_dcp2_mla_store_load_matches_reference(interleave):
+    """MLA TP=2, DCP=2 preserves independent latent bytes and matches TP=1, DCP=1."""
+    spec = _mla_spec()
+    mappings = [
+        _mapping(spec, None, _ctx(rank, tp=2, dcp=2, pcp=1, interleave=interleave))
+        for rank in range(2)
+    ]
+
+    def mla_page(tokens) -> bytes:
+        return bytes(
+            (32 * token + dim) % 256
+            for token in tokens
+            for dim in range(spec.head_size)
+        )
+
+    pages = [mla_page(tokens) for tokens in _DCP2_TOKENS[interleave]]
+    reference = mla_page(range(8))
+
+    _verify_tiling("tp2-dcp2-mla", mappings)
+    stored = _store_all(mappings, pages, len(reference))
+    assert stored == reference
+    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+        assert mapping.canonical_page_size_bytes == len(reference)
+        assert mapping.local_page_size_bytes == len(page)
+        assert mapping.num_writers == 1
+        assert not mapping.parallelism_agnostic
+        assert _load_one(mapping, stored) == page, f"rank {rank}"
+
+    plain_mapping = _mapping(_mla_spec(block_size=8), None, _ctx(0, tp=1, dcp=1))
+    assert _load_one(plain_mapping, stored) == reference
+    plain_stored = _store_all([plain_mapping], [reference], len(reference))
+    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+        assert _load_one(mapping, plain_stored) == page, f"rank {rank}"
+
+
+@pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
+@pytest.mark.parametrize("interleave", [1, 2])
+def test_tp4_dcp2_head_sharded_store_load_matches_reference(form, interleave):
+    """TP head sharding and DCP token sharding compose against reference bytes."""
+    spec = _full_spec(num_kv_heads=1)
+    cache = CACHE_BUILDERS[form](spec)
+    mappings = [
+        _mapping(
+            spec,
+            cache,
+            _ctx(rank, tp=4, dcp=2, pcp=1, interleave=interleave, total=2),
+        )
+        for rank in range(4)
+    ]
+    dcp_tokens = _DCP2_TOKENS[interleave]
+    # Rank order: (head 0, cp 0), (head 0, cp 1), (head 1, cp 0), (head 1, cp 1).
+    rank_coordinates = (
+        (dcp_tokens[0], (0,)),
+        (dcp_tokens[1], (0,)),
+        (dcp_tokens[0], (1,)),
+        (dcp_tokens[1], (1,)),
+    )
+    pages = [
+        _reference_page(form, tokens, heads, spec.head_size)
+        for tokens, heads in rank_coordinates
+    ]
+    reference = _reference_page(form, range(8), (0, 1), spec.head_size)
+
+    _verify_tiling("tp4-dcp2-sharded", mappings)
+    stored = _store_all(mappings, pages, len(reference))
+    assert stored == reference
+    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+        assert mapping.canonical_page_size_bytes == len(reference)
+        assert mapping.local_page_size_bytes == len(page)
+        assert mapping.num_writers == 1
+        assert not mapping.parallelism_agnostic
+        assert _load_one(mapping, stored) == page, f"rank {rank}"
+
+    # Cross-topology equivalence with TP=2, DCP=1 (8-token blocks, 2 total heads).
+    tp2_spec = _full_spec(num_kv_heads=1, block_size=8)
+    tp2_cache = CACHE_BUILDERS[form](tp2_spec)
+    tp2_mappings = [
+        _mapping(tp2_spec, tp2_cache, _ctx(rank, tp=2, dcp=1, total=2))
+        for rank in range(2)
+    ]
+    tp2_expected = [
+        _reference_page(form, range(8), (rank,), spec.head_size) for rank in range(2)
+    ]
+    tp2_pages = [_load_one(m, stored) for m in tp2_mappings]
+    assert tp2_pages == tp2_expected
+    assert _store_all(tp2_mappings, tp2_expected, len(reference)) == reference
+
+
+@pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
+@pytest.mark.parametrize("interleave", [1, 2])
+def test_tp4_dcp2_residual_replicas_rotate_writers_against_reference(form, interleave):
+    """Residual KV replicas under DCP rotate block writers without corrupting bytes."""
+    spec = _full_spec(num_kv_heads=1)
+    cache = CACHE_BUILDERS[form](spec)
+    mappings = [
+        _mapping(
+            spec,
+            cache,
+            _ctx(rank, tp=4, dcp=2, pcp=1, interleave=interleave, total=1),
+        )
+        for rank in range(4)
+    ]
+    dcp_tokens = _DCP2_TOKENS[interleave]
+    # Ranks 0,2 hold cp_rank 0; ranks 1,3 hold cp_rank 1.
+    pages = [
+        _reference_page(form, dcp_tokens[rank % 2], (0,), spec.head_size)
+        for rank in range(4)
+    ]
+    reference = _reference_page(form, range(8), (0,), spec.head_size)
+
+    _verify_tiling("tp4-dcp2-replicas", mappings)
+    assert all(m.num_writers == 2 for m in mappings)
+    assert [m.is_writer(0) for m in mappings] == [True, True, False, False]
+    assert [m.is_writer(1) for m in mappings] == [False, False, True, True]
+
+    for block_id in (0, 1):
+        # Poison non-writer pages to verify they never contribute to the store.
+        block_pages = [
+            page if m.is_writer(block_id) else bytes([0xFF] * len(page))
+            for m, page in zip(mappings, pages)
+        ]
+        stored = _store_all(mappings, block_pages, len(reference), block_id=block_id)
+        assert stored == reference
+        for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+            assert _load_one(mapping, stored) == page, f"block {block_id}, rank {rank}"
 
 
 def test_cp_round_trip():
