@@ -994,8 +994,20 @@ def _block_copy_runs(blocks: torch.Tensor, block_ids: np.ndarray) -> np.ndarray:
 
     """
     shape, strides = list(blocks.shape[1:]), list(blocks.stride()[1:])
+    if any(size == 0 for size in shape):
+        return np.empty((3, 0), dtype=np.int64)
+    # Sort non-trivial dims by decreasing stride so permuted contiguous views
+    # (e.g. [H, N, C] over an LBNHC page) merge into whole runs. Keep
+    # zero-stride dims ahead of positive-stride dims so they do not block
+    # inner contiguous merging.
+    dims = sorted(
+        ((size, stride) for size, stride in zip(shape, strides) if size != 1),
+        key=lambda d: (d[1] == 0, d[1], -d[0]),
+        reverse=True,
+    )
+    shape, strides = [d[0] for d in dims], [d[1] for d in dims]
     run_len = 1
-    while shape and (shape[-1] == 1 or strides[-1] == run_len):
+    while shape and strides[-1] == run_len:
         run_len *= shape.pop()
         strides.pop()
     offsets = np.zeros(1, dtype=np.int64)
