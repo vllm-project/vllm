@@ -2920,10 +2920,11 @@ def test_schedule_concurrent_batches(
     scheduler.update_from_output(scheduler_output1, model_runner_output)
 
 
-def test_full_sequence_admission_covers_the_first_decode_step():
+@pytest.mark.parametrize(("max_tokens", "waits"), [(4, True), (1, False)])
+def test_full_sequence_admission_covers_the_first_decode_step(max_tokens, waits):
     """Admission counts the first spec decode step, so a request whose step
     needs a block the pool lacks waits instead of being preempted after its
-    prefill runs."""
+    prefill runs. A request that finishes with its prefill has no such step."""
     scheduler = create_scheduler(
         block_size=16,
         num_blocks=7,  # Six usable blocks after the null block.
@@ -2963,9 +2964,11 @@ def test_full_sequence_admission_covers_the_first_decode_step():
         step()
 
     [request] = create_requests(
-        num_requests=1, num_tokens=30, max_tokens=4, req_ids=["v"]
+        num_requests=1, num_tokens=30, max_tokens=max_tokens, req_ids=["v"]
     )
     scheduler.add_request(request)
+    step()
+    assert (request in scheduler.waiting) is waits
     for _ in range(100):
         if not scheduler.requests:
             break
