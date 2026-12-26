@@ -152,9 +152,7 @@ class ErgoMLP(nn.Module):
             refill_handle(
                 self,
                 "akr",
-                AkrRelu2Mlp.prepare(
-                    "dense_ffn", self.up, self.down, warmup=self.akr is None
-                ),
+                AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down),
             )
 
     def forward(self, x: torch.Tensor, sequence_parallel: bool = False) -> torch.Tensor:

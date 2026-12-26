@@ -276,9 +276,7 @@ class AkrRelu2Mlp:
         self.ws, self.w1, self.w2, self.max_rows = ws, w1, w2, max_rows
 
     @classmethod
-    def prepare(
-        cls, route: str, up, down, *, warmup: bool = True
-    ) -> "AkrRelu2Mlp | None":
+    def prepare(cls, route: str, up, down) -> "AkrRelu2Mlp | None":
         from amd_kernels.decoder.bf16_relu2_mlp_h8192 import (
             Relu2MlpWorkspace,
             pack_mxfp8_weight,
@@ -317,9 +315,8 @@ class AkrRelu2Mlp:
         else:
             w1, w2 = (pack_weight(m.weight.data.contiguous()) for m in (up, down))
         mlp = cls(ws, w1, w2, RELU2_MLP_MAX_ROWS[inter])
-        if warmup:
-            # the first call compiles every row tier, before graph capture
-            mlp(torch.zeros(MIN_ROWS, hidden, dtype=torch.bfloat16, device=device))
+        # the first call compiles every row tier, before graph capture
+        mlp(torch.zeros(MIN_ROWS, hidden, dtype=torch.bfloat16, device=device))
         return mlp
 
     def serves(self, x: torch.Tensor) -> bool:

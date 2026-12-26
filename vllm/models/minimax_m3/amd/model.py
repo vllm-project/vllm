@@ -568,7 +568,7 @@ class MiniMaxM3MoE(nn.Module):
             refill_handle(
                 self,
                 "_akr_weights",
-                akr_moe.build_weights(self, warmup=self._akr_weights is None),
+                akr_moe.build_weights(self),
             )
 
     @staticmethod
