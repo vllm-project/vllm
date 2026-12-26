@@ -1397,7 +1397,8 @@ def test_dynamic_spec_decode_shared_token_count_stays_reachable(monkeypatch):
 
 
 @pytest.mark.parametrize("specialize", [False, True])
-def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize, adaptive):
     """Equal batch shapes must replay the graph captured for the selected K."""
     monkeypatch.setattr(
         gpu_cudagraph_utils,
@@ -1435,6 +1436,7 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         decode_query_lens={1: 8},
     )
+    manager.vllm_config.speculative_config.enable_adaptive_verification = adaptive
     manager.capture(
         forward,
         MagicMock(),
@@ -1451,8 +1453,11 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
     ]
     if specialize:
         assert captured == [(4, 4), (4, 2), (1, 4)]
-    else:
+    elif adaptive:
         assert captured == [(8, 4), (4, 4), (1, 4)]
+    else:
+        # Reuse one graph for both widths, skipping the same idle size.
+        assert captured == [(4, 4), (1, 4)]
 
     for n, k in [(3, 2), (2, 4), (4, 2), (3, 3)]:
         desc, _ = dispatch_cg_and_sync_dp(
