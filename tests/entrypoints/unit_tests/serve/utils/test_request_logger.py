@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import io
 import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import UploadFile
 
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
+from vllm.entrypoints.speech_to_text.transcription.protocol import (
+    TranscriptionRequest,
+)
 
 
 def test_request_logger_log_outputs():
@@ -288,3 +293,18 @@ def test_request_logger_log_request_body_truncation(max_log_len):
     assert mock_logger.log.call_args.args[0] == logging.DEBUG
     logged_body = mock_logger.log.call_args.args[3]
     assert logged_body == full_body[:max_log_len]
+
+
+def test_request_logger_log_request_body_upload_file():
+    """Multipart requests hold an UploadFile, which has no JSON form."""
+    request = TranscriptionRequest(
+        file=UploadFile(io.BytesIO(b"RIFF"), filename="audio.wav"), model="test-model"
+    )
+    mock_logger = MagicMock()
+
+    with patch("vllm.entrypoints.serve.utils.request_logger.logger", mock_logger):
+        RequestLogger(max_log_len=None).log_request_body(request)
+
+    logged_body = mock_logger.log.call_args.args[3]
+    assert "audio.wav" in logged_body
+    assert '"model":"test-model"' in logged_body
