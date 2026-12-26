@@ -96,10 +96,33 @@ def _silu_mul_quant_sorted_kernel(
     # match silu_and_mul: round SiLU before multiplying the other half.
     silu = tl.div_rn(gate, 1.0 + tl.extra.cuda.libdevice.exp(-gate))
     silu = silu.to(input_ptr.dtype.element_ty).to(tl.float32)
-    result = (silu * up).to(input_ptr.dtype.element_ty).to(tl.float32)
+    # Clamp to the finite range of the input dtype before narrowing so a large
+    # product cannot overflow to +/-inf, drive scale to +inf, and turn
+    # div_rn(+/-inf, +inf) into NaN (or poison finite neighbors to 0 * +inf).
+    if input_ptr.dtype.element_ty == tl.float16:
+        dtype_max = 65504.0
+    elif input_ptr.dtype.element_ty == tl.bfloat16:
+        dtype_max = 3.3895313892515355e38
+    else:
+        dtype_max = 3.4028234663852886e38
+    result = silu * up
+    result = tl.minimum(
+        tl.maximum(result, -dtype_max, propagate_nan=tl.PropagateNan.ALL),
+        dtype_max,
+        propagate_nan=tl.PropagateNan.ALL,
+    )
+    result = result.to(input_ptr.dtype.element_ty).to(tl.float32)
     scale_raw = tl.maximum(tl.max(tl.abs(result), 1), 1e-10) * (1.0 / 448.0)
     scale = tl.math.exp2(tl.ceil(tl.log2(scale_raw)))
-    quantized = tl.minimum(tl.maximum(tl.div_rn(result, scale[:, None]), -448.0), 448.0)
+    quantized = tl.minimum(
+        tl.maximum(
+            tl.div_rn(result, scale[:, None]),
+            -448.0,
+            propagate_nan=tl.PropagateNan.ALL,
+        ),
+        448.0,
+        propagate_nan=tl.PropagateNan.ALL,
+    )
     tl.store(
         output_ptr + rows[:, None] * intermediate + cols[None, :],
         quantized.to(tl.float8e4nv),
