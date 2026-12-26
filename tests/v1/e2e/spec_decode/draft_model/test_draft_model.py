@@ -231,6 +231,46 @@ def test_draft_model_transformers_backend(vllm_runner):
     assert_draft_model_correctness(sd_case, vllm_runner)
 
 
+def _draft_tp_sizes(worker) -> tuple[int, ...]:
+    from vllm.distributed import get_tp_group
+
+    runner = worker.model_runner
+    draft = runner.speculator.model
+    with runner.draft_context():
+        draft_tp = get_tp_group().world_size
+    return (
+        draft_tp,
+        draft.model.embed_tokens.tp_size,
+        draft.lm_head.tp_size,
+        get_tp_group().world_size,
+    )
+
+
+@multi_gpu_only(num_gpus=2)
+def test_replicated_draft(vllm_runner, monkeypatch: pytest.MonkeyPatch):
+    """A TP=1 standalone draft must see the full vocabulary on both target ranks."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        tensor_parallel_size=2,
+        max_model_len=2048,
+        gpu_memory_utilization=0.4,
+        disable_log_stats=False,
+        speculative_config={
+            "method": "draft_model",
+            "model": "Qwen/Qwen3-0.6B",
+            "num_speculative_tokens": 2,
+            "draft_tensor_parallel_size": 1,
+        },
+    ) as runner:
+        assert runner.collective_rpc(_draft_tp_sizes) == [(1, 1, 1, 2)] * 2
+        runner.llm.generate(
+            ["The capital of France is", "1 2 3 4 5", "The first law of motion"],
+            greedy_sampling(),
+        )
+        assert compute_acceptance_rate(runner.llm.get_metrics()) >= 0.9
+
+
 @multi_gpu_only(num_gpus=2)
 def test_draft_model_tensor_parallelism(vllm_runner):
     """Ensure spec decode works when running with TP > 1."""

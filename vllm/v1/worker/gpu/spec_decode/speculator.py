@@ -171,7 +171,16 @@ class DraftModelSpeculator(BaseSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
         parallel_config = vllm_config.parallel_config
-        dcp = vllm_config.speculative_config.draft_decode_context_parallel_size
+        spec = vllm_config.speculative_config
+        dcp = spec.draft_decode_context_parallel_size
+        if spec.replicate_draft:
+            if not spec.speculator_config.draft_has_own_vocab:
+                raise ValueError(
+                    "Only a standalone draft can use draft_tensor_parallel_size=1 "
+                    "with target TP > 1. Omit it to use the target TP size."
+                )
+            if dcp != 1 or spec.draft_parallel_config.enable_expert_parallel:
+                raise ValueError("Replicated drafts need DCP=1 and EP disabled")
         if dcp and dcp != parallel_config.decode_context_parallel_size:
             vllm_config = copy.copy(vllm_config)
             vllm_config.parallel_config = replace_config(

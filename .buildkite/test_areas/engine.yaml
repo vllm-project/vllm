@@ -509,6 +509,7 @@ steps:
     - >-
       pytest -v -s
       tests/v1/e2e/spec_decode/draft_model/test_draft_model.py::test_draft_model_tensor_parallelism
+      tests/v1/e2e/spec_decode/draft_model/test_draft_model.py::test_replicated_draft
       tests/v1/e2e/spec_decode/draft_model/test_draft_model.py::test_draft_model_pipeline_parallelism
       tests/v1/e2e/spec_decode/draft_model/test_draft_model.py::test_draft_model_engine_args_tensor_parallelism
       tests/v1/e2e/spec_decode/draft_model/test_structured_output_pp.py::test_specdec_pp_structured_output

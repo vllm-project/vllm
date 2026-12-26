@@ -489,7 +489,9 @@ class SpeculativeConfig:
     """The configured custom speculative method, if any (see `method`)."""
     draft_tensor_parallel_size: int | None = Field(default=None, ge=1)
     """The degree of the tensor parallelism for the draft model. Can only be 1
-    or the same as the target model's tensor parallel size."""
+    or the same as the target model's tensor parallel size. With a larger
+    target TP, 1 replicates a standalone draft on each target TP rank.
+    Drafts that depend on the target vocabulary require matching TP sizes."""
     draft_decode_context_parallel_size: int | None = Field(default=None, ge=1)
     """The degree of decode context parallelism for the draft model. Can only be
     1 or the same as the target model's decode context parallel size. Defaults to
@@ -821,6 +823,8 @@ class SpeculativeConfig:
         # state.
         factors["uses_aux_hidden_states"] = self.uses_aux_hidden_states
         factors["speculator"] = normalize_value(self.speculator_config.hash_factors())
+        if self.replicate_draft:
+            factors["replicate_draft"] = True
         if self.resolved_draft_num_redundant_experts is not None:
             factors["resolved_draft_num_redundant_experts"] = (
                 self.resolved_draft_num_redundant_experts
@@ -1980,6 +1984,14 @@ class SpeculativeConfig:
             num_experts=draft_num_experts,
             config_name="eplb_config.draft_num_redundant_experts",
             disable_config_name="speculative_config.draft_enable_eplb",
+        )
+
+    @property
+    def replicate_draft(self) -> bool:
+        return (
+            self.draft_parallel_config is not None
+            and self.draft_parallel_config.tensor_parallel_size == 1
+            and self.target_parallel_config.tensor_parallel_size > 1
         )
 
     def _apply_draft_eplb_override(

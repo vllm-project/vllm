@@ -113,6 +113,7 @@ def _make_runner(**overrides: Any) -> Any:
     for key, value in overrides.items():
         setattr(runner, key, value)
     spec_config = runner.speculative_config
+    runner._replicate_draft = False
     runner._draft_workspace_lane = int(
         spec_config is not None
         and (
