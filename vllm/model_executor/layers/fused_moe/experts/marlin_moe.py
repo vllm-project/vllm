@@ -99,6 +99,13 @@ def _fused_marlin_moe(
     M, K = hidden_states.size()
     N = marlin_moe_intermediate_size(w1, w2)
     w13_num_shards = 2 if activation.is_gated else 1
+    if apply_router_weight_on_input:
+        assert num_topk == 1, (
+            "apply_router_weight_on_input is only implemented for topk=1"
+        )
+        # Match the modular prepare contract: weight activations before GEMM1
+        # so bias1 is not multiplied by the router weight.
+        hidden_states = hidden_states * topk_weights[:, :1].to(hidden_states.dtype)
     if workspace is None:
         workspace = get_marlin_workspace(hidden_states.device)
 
@@ -139,7 +146,7 @@ def _fused_marlin_moe(
         topk_weights,
         moe_block_size=block_size_m,
         top_k=num_topk,
-        mul_topk_weights=apply_router_weight_on_input,
+        mul_topk_weights=False,
         b_q_type=quant_type,
         size_m=M,
         size_n=w13_num_shards * N,
@@ -175,6 +182,11 @@ def _fused_marlin_moe(
     if output is None:
         output = intermediate_cache3
 
+    want_post_weight = mul_topk_weights_in_gemm2 and not apply_router_weight_on_input
+    # The kernel epilogue applies global_scale, router weights and bias in
+    # FP32 before casting to the output dtype. Keep the weight multiplication
+    # there so large raw accumulators that fit after scaling/weighting cannot
+    # overflow an intermediate float16 cast.
     output = ops.moe_wna16_marlin_gemm(
         intermediate_cache2,
         output,
@@ -190,7 +202,7 @@ def _fused_marlin_moe(
         topk_weights,
         moe_block_size=block_size_m,
         top_k=1,
-        mul_topk_weights=mul_topk_weights_in_gemm2 and not apply_router_weight_on_input,
+        mul_topk_weights=want_post_weight,
         b_q_type=quant_type,
         size_m=M * num_topk,
         size_n=K,
@@ -199,7 +211,6 @@ def _fused_marlin_moe(
         use_fp32_reduce=True,
         is_zp_float=False,
     )
-
     return output
 
 
@@ -419,6 +430,11 @@ def batched_fused_marlin_moe(
     expert_ids tensors, so only relevant/valid rows of A (hidden_states)
     are accessed and are processed with the correct expert_ids.
     """
+    assert not apply_router_weight_on_input, (
+        "batched_fused_marlin_moe expects router weights to be applied during "
+        "PREPARE; pass apply_router_weight_on_input=False after weighting the "
+        "inputs with the PREPARE stage"
+    )
     assert hidden_states.ndim == 3, (
         f"hidden states must be batched. e.g. [B, MAX_TOKENS, K]."
         f"But got {hidden_states.size()}"
@@ -484,6 +500,10 @@ def batched_fused_marlin_moe(
     )
 
     assert activation is not None
+    # The batched layout has topk=1 per row and input-side router weights were
+    # already applied by the PREPARE step before batching. The topk_weights
+    # above are all ones, so keep input weighting disabled and disable the
+    # GEMM2 weight multiplication as well.
     output = _fused_marlin_moe(
         hidden_states=hidden_states.view(-1, K),
         w1=w1,
@@ -495,7 +515,7 @@ def batched_fused_marlin_moe(
         topk_weights=topk_weights,
         num_topk=topk,
         quant_type=quant_type,
-        apply_router_weight_on_input=apply_router_weight_on_input,
+        apply_router_weight_on_input=False,
         activation=activation,
         activation_func=activation_func,
         activation_config=activation_config,
@@ -512,6 +532,7 @@ def batched_fused_marlin_moe(
         intermediate_cache13=intermediate_cache13,
         intermediate_cache2=intermediate_cache2,
         output=output.view(-1, K) if output is not None else output,
+        mul_topk_weights_in_gemm2=False,
     )
 
     output = output.view(B, BATCH_TOKENS_MAX, K)
@@ -715,6 +736,12 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
+    def router_weight_application(self) -> mk.RouterWeightApplication:
+        # The fused Marlin wrapper applies input-side router weights to the
+        # activations before GEMM1. Routing through GEMM1 keeps prepare from
+        # applying them as well.
+        return mk.RouterWeightApplication.GEMM1
+
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
@@ -779,6 +806,10 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             raise NotImplementedError(
                 "post_gemm2_hook needs unweighted GEMM2 rows; it supports neither "
                 "router weights on the input nor LoRA."
+            )
+        if ctx is not None and apply_router_weight_on_input:
+            raise NotImplementedError(
+                "Marlin MoE LoRA requires routing weights on the output."
             )
         if ctx is None:
 
@@ -1007,6 +1038,13 @@ class BatchedMarlinExperts(MarlinExpertsBase):
         apply_router_weight_on_input: bool,
     ):
         assert expert_tokens_meta is not None, "Num valid tokens per batch is required"
+        if apply_router_weight_on_input:
+            assert topk_ids.size(1) == 1, (
+                "apply_router_weight_on_input is only implemented for topk=1"
+            )
+        # BatchedMarlinExperts applies router weights in PREPARE (see
+        # router_weight_application()), so the prepared inputs are already
+        # weighted and the flag must not be forwarded to the batched wrapper.
         hidden_states = self._maybe_emulate_act_quant(hidden_states)
 
         def activation_func(
@@ -1036,8 +1074,9 @@ class BatchedMarlinExperts(MarlinExpertsBase):
             bias2=self.w2_bias,
             w1_scale=self.w1_scale,
             w2_scale=self.w2_scale,
+            global_scale1=self.g1_alphas,
+            global_scale2=self.g2_alphas,
             quant_type_id=self.quant_type_id,
-            apply_router_weight_on_input=apply_router_weight_on_input,
             global_num_experts=global_num_experts,
             activation=activation,
             expert_map=expert_map,
