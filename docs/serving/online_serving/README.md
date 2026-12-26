@@ -34,6 +34,10 @@ We currently support the following OpenAI APIs:
 
 ## Cohere APIs
 
+- [Cohere Chat API](https://docs.cohere.com/v2/reference/chat) (`/cohere/v2/chat`)
+    - Install the `cohere` SDK and set `VLLM_ENABLE_COHERE_API=1` to enable this endpoint.
+    - If the engine aborts generation, the response or final `message-end` event
+      reports `finish_reason` as `ERROR`. Treat any text received as incomplete.
 - [Cohere Embed API](../../models/pooling_models/embed.md#cohere-embed-api) (`/v2/embed`)
     - Compatible with [Cohere's Embed API](https://docs.cohere.com/reference/embed)
     - Works with any [embedding model](../../models/pooling_models/embed.md#supported-models), including multimodal models.
