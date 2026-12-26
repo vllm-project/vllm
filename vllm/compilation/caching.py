@@ -197,6 +197,101 @@ def patch_pytree_map_over_slice():
         pytree._deregister_pytree_node(slice)
 
 
+def _capture_triton_side_table() -> tuple[dict[Any, Any], dict[Any, Any], bool]:
+    """Capture the process-local Triton kernel side table for AOT artifacts.
+
+    Dynamo records Triton kernel calls as FX nodes that reference the global
+    ``kernel_side_table`` by integer index. The table is process-local, so an
+    artifact referencing those indices cannot load in a new process unless the
+    table is bundled with it. ``ok`` is False when the table is unavailable or a
+    kernel cannot be represented, so the caller skips persisting an unloadable
+    artifact.
+    """
+    try:
+        from torch._dynamo.aot_compile_types import _serialize_triton_kernel
+        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+    except Exception:
+        return {}, {}, False
+
+    try:
+        items = list(kernel_side_table.id_to_kernel.items())
+    except Exception:
+        return {}, {}, False
+
+    kernels: dict[Any, Any] = {}
+    for idx, kernel in items:
+        try:
+            kernels[idx] = _serialize_triton_kernel(kernel)
+        except Exception:
+            return {}, {}, False
+
+    try:
+        constant_args = dict(kernel_side_table.constant_args)
+    except Exception:
+        constant_args = {}
+    return kernels, constant_args, True
+
+
+def _restore_triton_side_table(state: dict[str, Any]) -> None:
+    """Restore the Triton kernel side table bundled into an AOT artifact."""
+    kernels = state.pop("_vllm_triton_kernels", None) or {}
+    constant_args = state.pop("_vllm_triton_constant_args", None) or {}
+    if not kernels:
+        return
+
+    try:
+        from torch._dynamo.aot_compile_types import _deserialize_triton_kernel
+        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+    except Exception:
+        return
+
+    try:
+        from triton.runtime.autotuner import Autotuner
+    except Exception:
+        Autotuner = None  # type: ignore[assignment,misc]
+    try:
+        from triton.runtime.jit import JITFunction
+    except Exception:
+        JITFunction = None  # type: ignore[assignment,misc]
+
+    for idx, info in kernels.items():
+        if not isinstance(info, (tuple, list)) or len(info) < 2:
+            continue
+        try:
+            kernel = _deserialize_triton_kernel(tuple(info[:2]))
+        except Exception:
+            continue
+
+        # torch's generate_ttir merges configs[0].kwargs from an Autotuner before
+        # using its .fn, so keep Autotuners intact. It rejects other wrappers
+        # such as Heuristics, which must be unwrapped to the JITFunction.
+        if (
+            JITFunction is not None
+            and not isinstance(kernel, JITFunction)
+            and not (Autotuner is not None and isinstance(kernel, Autotuner))
+        ):
+            candidate = kernel
+            for _ in range(3):
+                candidate = getattr(candidate, "fn", None)
+                if isinstance(candidate, JITFunction):
+                    kernel = candidate
+                    break
+                if candidate is None:
+                    break
+
+        try:
+            kernel_side_table.id_to_kernel[idx] = kernel
+            kernel_side_table.kernel_to_id[kernel] = idx
+        except Exception:
+            continue
+
+    for idx, args in constant_args.items():
+        try:
+            kernel_side_table.constant_args[idx] = args
+        except Exception:
+            continue
+
+
 class VllmSerializableFunction(SerializableCallable):  # type: ignore[misc]
     """A wrapper around a compiled function by vllm. It will forward the tensor
     inputs to the compiled function and return the result.
@@ -316,6 +411,11 @@ class VllmSerializableFunction(SerializableCallable):  # type: ignore[misc]
             state["standalone_compile_artifacts"] = standalone_compile_artifacts
             state["sym_shape_indices_map"] = sym_shape_indices_map
             state["returns_tuple_map"] = returns_tuple_map
+
+        triton_kernels, triton_constant_args, triton_ok = _capture_triton_side_table()
+        if triton_ok:
+            state["_vllm_triton_kernels"] = triton_kernels
+            state["_vllm_triton_constant_args"] = triton_constant_args
         return pickle.dumps(state)
 
     @classmethod
@@ -324,6 +424,7 @@ class VllmSerializableFunction(SerializableCallable):  # type: ignore[misc]
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
         state = pickle.loads(data)
+        _restore_triton_side_table(state)
         fake_mode = FakeTensorMode(shape_env=ShapeEnv())
 
         state["example_inputs"] = GraphPickler.loads(state["example_inputs"], fake_mode)
