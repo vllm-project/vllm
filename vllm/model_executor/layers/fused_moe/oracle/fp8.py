@@ -137,6 +137,24 @@ def _get_priority_backends(
         else:
             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.TRITON)
 
+    # On SM121 (DGX Spark GB10), Humming (and Triton when Humming is
+    # unavailable or VLLM_STRICT_QUANT_SCHEME=1 is set) outperforms DeepGEMM
+    # for 128x128 block-FP8 MoE across decode and prefill batch sizes while
+    # avoiding E8M0 scale-rounding error. Keep DeepGEMM under DP, PCP, or
+    # dispatching all2all where FP8 activations cross the interconnect first.
+    parallel_config = moe_config.moe_parallel_config
+    if (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability(121)
+        and activation_key == kFp8Dynamic128Sym
+        and weight_key == kFp8Static128BlockSym
+        and parallel_config.dp_size == 1
+        and parallel_config.pcp_size == 1
+        and not parallel_config.use_all2all_kernels
+    ):
+        _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.TRITON)
+        _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.HUMMING)
+
     if current_platform.is_xpu():
         # XPU platform supports TritonExperts and XPUExpertsFp8,
         # move XPU backend to the front.

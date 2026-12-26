@@ -1114,3 +1114,182 @@ def test_mxfp4_passthrough_experts_keep_checkpoint_weights(backend):
             backend, experts_cls, torch.nn.Module(), *weights
         )
         assert all(a is b for a, b in zip(converted, weights, strict=True))
+
+
+@pytest.mark.parametrize(
+    (
+        "capability",
+        "weight_block_quant",
+        "ep_config",
+        "moe_backend",
+        "humming_available",
+        "strict",
+        "router_weight_on_input",
+        "expected",
+    ),
+    [
+        (121, True, {}, "auto", True, False, False, Fp8MoeBackend.HUMMING),
+        (
+            121,
+            True,
+            {"use_ep": True, "ep_size": 2},
+            "auto",
+            True,
+            False,
+            False,
+            Fp8MoeBackend.HUMMING,
+        ),
+        (121, True, {}, "auto", False, False, False, Fp8MoeBackend.TRITON),
+        (121, True, {}, "auto", True, True, False, Fp8MoeBackend.TRITON),
+        (121, True, {}, "auto", True, False, True, Fp8MoeBackend.TRITON),
+        (121, False, {}, "auto", True, False, False, Fp8MoeBackend.TRITON),
+        (121, True, {"dp_size": 2}, "auto", True, False, False, Fp8MoeBackend.DEEPGEMM),
+        (
+            121,
+            True,
+            {"pcp_size": 2},
+            "auto",
+            True,
+            False,
+            False,
+            Fp8MoeBackend.DEEPGEMM,
+        ),
+        (
+            121,
+            True,
+            {"use_ep": True, "ep_size": 2, "sp_size": 2},
+            "auto",
+            True,
+            False,
+            False,
+            Fp8MoeBackend.DEEPGEMM,
+        ),
+        (121, True, {}, "deep_gemm", True, False, False, Fp8MoeBackend.DEEPGEMM),
+        (120, True, {}, "auto", True, False, False, Fp8MoeBackend.DEEPGEMM),
+        (100, True, {}, "auto", True, False, False, Fp8MoeBackend.DEEPGEMM),
+    ],
+    ids=[
+        "sm121_tp_humming",
+        "sm121_ep_humming",
+        "sm121_no_humming_falls_back_to_triton",
+        "sm121_strict_falls_back_to_triton",
+        "sm121_router_weight_on_input_falls_back_to_triton",
+        "sm121_per_tensor_fp8_unaffected",
+        "sm121_dp_keeps_deepgemm",
+        "sm121_pcp_keeps_deepgemm",
+        "sm121_all2all_keeps_deepgemm",
+        "sm121_explicit_deepgemm",
+        "sm120_keeps_deepgemm",
+        "sm100_keeps_deepgemm",
+    ],
+)
+def test_block_fp8_auto_backend_prefers_humming_on_sm121(
+    monkeypatch: pytest.MonkeyPatch,
+    capability: int,
+    weight_block_quant: bool,
+    ep_config: dict,
+    moe_backend: str,
+    humming_available: bool,
+    strict: bool,
+    router_weight_on_input: bool,
+    expected: Fp8MoeBackend,
+):
+    """On SM121, auto selection for 128x128 block-FP8 MoE prefers Humming (and
+    falls back to Triton when Humming is unavailable, strict quant matching is
+    enabled, or apply_router_weight_on_input is True) under TP or EP over TP
+    ranks, while preserving existing priority for per-tensor FP8, DP, PCP,
+    dispatching all2all, explicit --moe-backend, or other capabilities."""
+    from dataclasses import replace
+
+    from vllm.model_executor.layers.fused_moe.experts.batched_deep_gemm_moe import (
+        BatchedDeepGemmExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+        DeepGemmExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        BatchedHummingGroupedExperts,
+        HummingExpertsBase,
+        HummingIndexedExperts,
+    )
+
+    monkeypatch.delenv("VLLM_USE_DEEP_GEMM", raising=False)
+    monkeypatch.delenv("VLLM_MOE_USE_DEEP_GEMM", raising=False)
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    monkeypatch.setattr(
+        fp8_oracle,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(model_config=None),
+    )
+
+    config = make_dummy_moe_config(
+        num_experts=256,
+        experts_per_token=1 if router_weight_on_input else 8,
+        hidden_dim=2048,
+        intermediate_size=512,
+        in_dtype=torch.bfloat16,
+    )
+    config = replace(
+        config,
+        moe_backend=moe_backend,
+        apply_router_weight_on_input=router_weight_on_input,
+        moe_parallel_config=replace(config.moe_parallel_config, **ep_config),
+    )
+
+    # Trigger lazy imports under the real platform before mocking CUDA so
+    # non-CUDA CI (e.g. ROCm/CPU without _vllm_fa2_C) does not import CUDA FA.
+    Fp8MoEKernelOracle.maybe_skip_for_requantization_source()
+
+    platform = fp8_oracle.current_platform
+    monkeypatch.setattr(platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(platform, "supports_fp8", lambda: True)
+    monkeypatch.setattr(platform, "get_moe_backends", lambda: {})
+    monkeypatch.setattr(
+        platform, "is_device_capability", lambda cap, device_id=0: cap == capability
+    )
+    monkeypatch.setattr(
+        platform,
+        "is_device_capability_family",
+        lambda cap, device_id=0: (capability // 10) * 10 == cap,
+    )
+
+    # Keep only DEEPGEMM, TRITON, and HUMMING active for deterministic probing.
+    for rejected_backend in (
+        Fp8MoeBackend.AITER,
+        Fp8MoeBackend.FLASHINFER_TRTLLM,
+        Fp8MoeBackend.FLASHINFER_CUTLASS,
+        Fp8MoeBackend.MARLIN,
+    ):
+        for cls in fp8_oracle.backend_to_kernel_cls(rejected_backend):
+            monkeypatch.setattr(
+                cls, "_supports_current_device", staticmethod(lambda: False)
+            )
+    for cls in (DeepGemmExperts, BatchedDeepGemmExperts, TritonExperts):
+        monkeypatch.setattr(cls, "_supports_current_device", staticmethod(lambda: True))
+    monkeypatch.setattr(
+        HummingExpertsBase,
+        "_supports_current_device",
+        staticmethod(lambda: humming_available),
+    )
+    for experts, gemm_type in (
+        (HummingIndexedExperts, "indexed"),
+        (HummingGroupedExperts, "grouped_contiguous"),
+        (BatchedHummingGroupedExperts, "grouped_masked"),
+    ):
+        gemm = SimpleNamespace(value=gemm_type)
+        monkeypatch.setattr(
+            experts, "humming_gemm_type", staticmethod(lambda g=gemm: g)
+        )
+
+    weight_key = kFp8Static128BlockSym if weight_block_quant else kFp8StaticTensorSym
+    activation_key = kFp8Dynamic128Sym if weight_block_quant else kFp8StaticTensorSym
+    backend, _ = select_fp8_moe_backend(
+        config,
+        weight_key=weight_key,
+        activation_key=activation_key,
+    )
+    assert backend is expected
