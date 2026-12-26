@@ -1600,7 +1600,12 @@ def test_multi_example_connector_consistency():
 def _ignore_event_collection(events: list[str]) -> list[str]:
     # Filter out per-step polling hooks that the scheduler calls repeatedly
     # and which are not meaningful state transitions for these assertions.
-    ignored = {"get_kv_connector_stats", "has_pending_push_work", "take_events"}
+    ignored = {
+        "get_kv_connector_stats",
+        "has_pending_push_work",
+        "has_pending_output_work",
+        "take_events",
+    }
     return [event for event in events if event not in ignored]
 
 
