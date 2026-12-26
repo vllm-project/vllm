@@ -2616,3 +2616,150 @@ def test_llava_next_encoder_cudagraph(dist_init, tmp_path):
     with gpu_sync_allowed():
         model.multi_modal_projector.linear_1.to("cpu")
     assert model.get_encoder_cudagraph_config().modalities == []
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="CUDA/ROCm required for encoder CUDA graph tests",
+)
+@pytest.mark.parametrize(
+    ("pooling_type", "vision_use_head", "tokens_per_image"),
+    [("CLS", True, 1), ("MEAN", True, 1), ("MEAN", False, 16)],
+)
+def test_siglip_encoder_cudagraph(
+    dist_init, tmp_path, pooling_type, vision_use_head, tokens_per_image
+):
+    import json
+
+    import torch
+
+    from vllm.config import (
+        CompilationConfig,
+        ModelConfig,
+        PoolerConfig,
+        VllmConfig,
+    )
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.model_executor.models.siglip import SiglipEmbeddingModel
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    cfg_dir = tmp_path / f"siglip_tiny_{pooling_type}_{vision_use_head}"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "siglip",
+                "architectures": ["SiglipModel"],
+                "text_config": {
+                    "model_type": "siglip_text_model",
+                    "vocab_size": 1024,
+                    "hidden_size": 256,
+                    "intermediate_size": 512,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 4,
+                    "max_position_embeddings": 64,
+                    "projection_size": 256,
+                },
+                "vision_config": {
+                    "model_type": "siglip_vision_model",
+                    "hidden_size": 256,
+                    "intermediate_size": 512,
+                    "num_attention_heads": 4,
+                    "num_hidden_layers": 2,
+                    "image_size": 64,
+                    "patch_size": 16,
+                    "num_channels": 3,
+                    "vision_use_head": vision_use_head,
+                },
+            }
+        )
+    )
+    device = torch.device(current_platform.device_type, 0)
+    dtype = torch.bfloat16
+
+    vllm_cfg = VllmConfig(
+        model_config=ModelConfig(
+            str(cfg_dir),
+            dtype="bfloat16",
+            max_model_len=64,
+            skip_tokenizer_init=True,
+            runner="pooling",
+            pooler_config=PoolerConfig(seq_pooling_type=pooling_type),
+        ),
+        compilation_config=CompilationConfig(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=[tokens_per_image * 4],
+            encoder_cudagraph_max_vision_items_per_batch=4,
+        ),
+    )
+    with set_default_torch_dtype(dtype):
+        model = initialize_model(vllm_cfg)
+        assert isinstance(model, SiglipEmbeddingModel)
+        model = model.to(device).eval()
+
+    torch.manual_seed(0)
+    for name, param in model.named_parameters():
+        if "norm" in name and param.ndim == 1:
+            param.data.zero_() if "bias" in name else param.data.fill_(1.0)
+        else:
+            param.data.normal_(std=0.05)
+
+    cg_cfg = model.get_encoder_cudagraph_config()
+    assert cg_cfg.modalities == ["image"]
+    assert cg_cfg.paths["default"].min_token_budget == tokens_per_image
+
+    mgr = EncoderCudaGraphManager(
+        vllm_config=vllm_cfg, device=device, dtype=dtype, model=model
+    )
+    with graph_capture(device=device):
+        mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+    def make_images(n: int, seed: int) -> torch.Tensor:
+        gen = torch.Generator(device=device).manual_seed(seed)
+        return torch.randn((n, 3, 64, 64), generator=gen, device=device, dtype=dtype)
+
+    with torch.inference_mode():
+        batch = {"pixel_values": make_images(3, 11)}
+        eager_out = model.embed_multimodal(**batch)
+        before = mgr.get_cumulative_stats()
+        cg_out = mgr.execute(batch)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 3
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        for actual, ref in zip(cg_out, eager_out):
+            assert actual.shape == (tokens_per_image, 256)
+            torch.testing.assert_close(
+                actual, ref.reshape(tokens_per_image, 256), rtol=0.016, atol=0.016
+            )
+        saved = [t.clone() for t in cg_out]
+
+        batch2_tensor = make_images(2, 23)
+        eager_list = model.embed_multimodal(pixel_values=batch2_tensor)
+        cg_list = mgr.execute({"pixel_values": list(batch2_tensor.unbind(0))})
+        for actual, ref in zip(cg_list, eager_list):
+            torch.testing.assert_close(
+                actual, ref.reshape(tokens_per_image, 256), rtol=0.016, atol=0.016
+            )
+        for prev, snap in zip(cg_out, saved):
+            torch.testing.assert_close(prev, snap, rtol=0.0, atol=0.0)
+
+        overflow_batch = {"pixel_values": make_images(5, 37)}
+        eager_ovf = model.embed_multimodal(**overflow_batch)
+        before = mgr.get_cumulative_stats()
+        ovf_out = mgr.execute(overflow_batch)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 0
+        assert after["graph_misses"] - before["graph_misses"] == 5
+        for actual, ref in zip(ovf_out, eager_ovf):
+            torch.testing.assert_close(
+                actual, ref.reshape(tokens_per_image, 256), rtol=0.016, atol=0.016
+            )
+
+    attn_layer = model.vision_model.encoder.layers[0].self_attn.attn
+    attn_layer._fp8_dynamic_scale = True
+    try:
+        assert model.get_encoder_cudagraph_config().modalities == []
+    finally:
+        attn_layer._fp8_dynamic_scale = False
