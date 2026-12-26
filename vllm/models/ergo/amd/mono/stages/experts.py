@@ -15,7 +15,15 @@ per-expert output RMSNorm, as amd-kernels' single-rank experts compute them:
     combine (the CTA's rows): bf16(y rstd scale_e) x the route weight, summed
             in top-k order (fp32) -> bf16 partial -> every rank's AR3
 
-A pick is a route (t, k) to this rank, numbered t TOPK + k."""
+A pick is a route (t, k) to this rank, numbered t TOPK + k.
+
+gfx942 (MI300X) has no scaled MFMA and 64 KB of LDS a CTA: there ug and down
+run each 32-K block on the FP8 MFMA (`gfx942.fp4_block`), the weights and
+their e8m0 codes in place (the checkpoint's row-major layout, `weights942`),
+x streams from XQ instead of LDS, and XQ / INTER rows hold each 128-K step in
+`gfx942.step_byte` order. A wave keeps a bounded number of
+operands in flight (`UG_AHEAD` rounds; down's codes and INTER issue after the
+slot before's MFMAs), which its registers have to hold."""
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -24,6 +32,8 @@ from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES, row_sum
+from vllm.models.ergo.amd.mono.common import gfx942 as G942
+from vllm.models.ergo.amd.mono.common.arch import GFX942
 from vllm.models.ergo.amd.mono.common.sync import _spin
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
@@ -56,12 +66,18 @@ DN_STEPS = I // L.FP4_STEP // WAVES  # 4: a wave's K eighth of w2
 DOWN_TASKS = H // ROWS  # 512
 XQ_PITCH = H + 16  # bytes of a token's MXFP8 x row in LDS
 INTERS_WORDS = I // 32  # e8m0 words of a pick's INTER row
+# gfx942: ug's operands load a round (4 K steps) at a time, `UG_AHEAD` rounds
+# in flight
+UG_ROUND = 4
+UG_ROUNDS = UG_STEPS // UG_ROUND
+UG_AHEAD = 1
+UG_VECS = 4 * UG_ROUND  # a round's 4-dword operands: tiles, codes, x (two a step)
 
 
 def xq_lds_words(s):
     """LDS words of every token's MXFP8 x when s <= 16 (above 16, ug streams
     x from L2 to leave room for 32-token YLds)."""
-    if s > TILE_M:
+    if s > TILE_M or GFX942:
         return 1
     return (s * XQ_PITCH + s * (H // 32)) // 4
 
@@ -109,6 +125,18 @@ def _code(word, byte):
     return (word >> (8 * byte)) & 0xFF
 
 
+def _tiles_942(r_w, rg, k, st0, n, lane, live):
+    """gfx942: `[step][block]` a lane's e2m1 dword (a 32-K block) of row
+    16 rg + lane % 16 at K steps `st0` .. + n, from the checkpoint's rows. The
+    four lane groups of a row read the same 64 B line, a quarter a load; as
+    non-temporal loads they took half as long again an expert."""
+    row, g = rg * ROWS + lane % 16, lane // 16
+    return [
+        [_ld1(r_w, L.fp4_row_dword(row, k, st0 + i, b, g), 0, live) for b in range(4)]
+        for i in range(n)
+    ]
+
+
 # ---------------------------------------------------------------- x in LDS
 @traced
 def xq_to_lds(c):
@@ -144,6 +172,9 @@ def ug_loads(c, task, live=None):
     quarter wave / 2) and its scale words (a word two steps); none read
     unless `live`."""
     lane, wave, a, rt, local = c["lane"], c["wave"], c["args"], c["rt"], c["local"]
+    if GFX942:
+        rounds = [ug_round_942(c, task, rd, live) for rd in range(UG_AHEAD)]
+        return [v for r in rounds for v in r[0]], [w for r in rounds for w in r[1]]
     u, g = task // UG_GROUPS, task % UG_GROUPS
     e = _expert(rt, u, local)
     nw = L.w1_expert_bytes()
@@ -163,12 +194,105 @@ def ug_loads(c, task, live=None):
     return tiles, words
 
 
+def ug_round_942(c, task, rd, live=None):
+    """gfx942: round `rd` (K steps `UG_ROUND` rd ..) of task `task`'s operands
+    for this wave: per step the w1 tile (`_tiles_942`), the lane's x bytes of
+    its token (XQ; lane group g's 32 B of the step) and the token's code word
+    (XQS); per round its 4 rows' codes (rows 4 (lane / 16) + q, a dword a
+    step, a byte a block). A lane past the tokens reads no x.
+    Returns (`UG_VECS` 4-dword operands: tiles, codes, x; `UG_ROUND` words)."""
+    s, lane, wave, a, rt, local = (
+        c["S"],
+        c["lane"],
+        c["wave"],
+        c["args"],
+        c["rt"],
+        c["local"],
+    )
+    u, g = task // UG_GROUPS, task % UG_GROUPS
+    e = _expert(rt, u, local)
+    nw = L.w1_expert_bytes()
+    r_w = rsrc(a["w13"] + fx.Int64(e) * nw, nw)
+    r_s = rsrc(a["w13s"], local * I * (H // 32))
+    r_x = rsrc(c["xq"], s * H)
+    r_xs = rsrc(c["xqs"], s * H // 32)
+    rg = 2 * g + wave % 2
+    st0 = (wave // 2) * UG_STEPS + rd * UG_ROUND
+    gg, t = lane // 16, lane % 16
+    row = e * I + rg * ROWS + 4 * gg
+    on = t < s
+    if live is not None:
+        on = on & live
+    tiles = _tiles_942(r_w, rg, H, st0, UG_ROUND, lane, live)
+    codes = [_ld4(r_s, (row + q) * (H // 128) + st0, 0, live) for q in range(4)]
+    xs = []
+    for i in range(UG_ROUND):
+        at = (t * H + (st0 + i) * 128 + 32 * gg) // 4
+        xs += [_ld4(r_x, at, CM_DEV, on), _ld4(r_x, at + 4, CM_DEV, on)]
+    assert UG_ROUND == 4  # the round's code words: one load
+    xw = _ld4(r_xs, t * (H // 128) + st0, CM_DEV, on)
+    return tiles + codes + xs, [xw[i] for i in range(UG_ROUND)]
+
+
+def _ug_acc_942(c, task, ops, ahead):
+    """gfx942: this wave's MFMA tile of task `task` (its rows x the tokens,
+    over the wave's K quarter, without `BLOCK_GAIN`) from `ops`, the first
+    `UG_AHEAD` rounds of operands; the later rounds issue as the rounds before
+    them are consumed, then task `ahead`'s first ones (returned as the next
+    `ops`; none and `ops` back when `ahead` is None)."""
+    vecs, words = ops
+    nv, nw = UG_VECS, UG_ROUND
+    flight = [
+        (vecs[nv * r : nv * (r + 1)], words[nw * r : nw * (r + 1)])
+        for r in range(UG_AHEAD)
+    ]
+    nxt = []
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for rd in range(UG_ROUNDS):
+        rv, rw = flight.pop(0)
+        if rd + UG_AHEAD < UG_ROUNDS:
+            flight.append(ug_round_942(c, task, rd + UG_AHEAD))
+        elif ahead is not None:
+            nxt.append(ug_round_942(c, ahead, rd + UG_AHEAD - UG_ROUNDS))
+        tiles = rv[:UG_ROUND]
+        codes = rv[UG_ROUND : UG_ROUND + 4]
+        xs = rv[UG_ROUND + 4 :]
+        for i in range(UG_ROUND):
+            for b in range(4):
+                xv = xs[2 * i + b // 2]
+                bx = G942.pair_i64(xv[2 * (b % 2)], xv[2 * (b % 2) + 1])
+                fa = [G942.code_f32(codes[q][i], b) for q in range(4)]
+                acc = G942.fp4_block(acc, tiles[i][b], bx, fa, G942.code_f32(rw[i], b))
+            # the step's FMAs before the next step's MFMAs (`pin_acc`)
+            acc = G942.pin_acc(acc)
+        rocdl.sched_barrier(0)
+    if ahead is None:
+        return acc, ops
+    return acc, ([v for r in nxt for v in r[0]], [w for r in nxt for w in r[1]])
+
+
+def inter_stores(col):
+    """Whether the thread of column `col` of an ug task stores an INTER dword
+    (`inter_dword`)."""
+    return col % 8 < 2 if GFX942 else col % 4 == 0
+
+
+def inter_dword(pick, g, col):
+    """The INTER dword of pick `pick` that holds columns 32 g + col .. + 3 (col
+    a multiple of 4); on gfx942 a 128-column step is in `gfx942.step_byte`
+    order and the dword holds columns 32 g + col, + 2, + 4, + 6 (col % 8 < 2)."""
+    if GFX942:
+        return (pick * I + (g // 4) * 128 + G942.step_byte(32 * (g % 4) + col)) // 4
+    return (pick * I + g * UG_COLS + col) // 4
+
+
 @traced
-def ug_task(c, task, ops, half, close):
+def ug_task(c, task, ops, half, close, ahead=None):
     """Task (slot u, column group g): the gate rows x every token's x ->
     relu2 -> MXFP8 -> INTER / INTERS of each pick of u's expert. At s <= 16 it
     reduces in `red` half `half`; the CTA's next task uses the other, so only
-    its last task (`close`) ends with a barrier before `red` is reused."""
+    its last task (`close`) ends with a barrier before `red` is reused.
+    gfx942: returns task `ahead`'s first operands (`_ug_acc_942`)."""
     s, tid, lane, wave, red, rt, sp = (
         c["S"],
         c["tid"],
@@ -186,7 +310,10 @@ def ug_task(c, task, ops, half, close):
     gg = lane // 16
     st0 = (wave // 2) * UG_STEPS
     accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(nt)]
-    if const_expr(s <= TILE_M):
+    nxt = ops
+    if const_expr(GFX942):
+        accs[0], nxt = _ug_acc_942(c, task, ops, ahead)
+    elif const_expr(s <= TILE_M):
         t = fx.min(lane % 16, s - 1)
         xl = c["xq_lds"]
         sbase = s * XQ_PITCH // 4
@@ -233,26 +360,34 @@ def ug_task(c, task, ops, half, close):
         v = fx.Float32(0.0)
         for kq in range_constexpr(4):
             v = v + _red_at(red, 2 * kq + col // 16, col % 16, fx.min(ti, t_cnt - 1))
+        if const_expr(GFX942):
+            v = v * fx.Float32(G942.BLOCK_GAIN)
         v = fx.max(v, fx.Float32(0.0))
         v = v * v
         amax = v
         for off in range_constexpr(5):
             amax = xred(amax, 1 << off, fx.max)
         code = e8m0(amax)
-        pair = fp8x2(v, xshfl(v, 1), code)
         # sign bits clear even for a NaN (`inter_ready`)
-        word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
+        if const_expr(GFX942):
+            # `step_byte` order: columns col, col + 2, col + 4, col + 6 a
+            # dword, an 8-column chunk's even columns then its odd ones
+            pair = fp8x2(v, xshfl(v, 2), code)
+            word = (pair | (xshfl(pair, 4) << 16)) & 0x7F7F7F7F
+        else:
+            pair = fp8x2(v, xshfl(v, 1), code)
+            word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
         tg = tm * TILE_M + ti
         k = fx.ptr_load(
             rt["kof"] + (fx.min(u, c["local"] - 1) * sp + fx.min(tg, s - 1))
         )
         if (ti < t_cnt) & (k >= 0):
             pick = tg * TOPK + k
-            if col % 4 == 0:
+            if inter_stores(col):
                 bo.buffer_store(
                     word,
                     rsrc(c["inter"], s * TOPK * I),
-                    (pick * I + g * UG_COLS + col) // 4,
+                    inter_dword(pick, g, col),
                     cache_modifier=CM_DEV,
                 )
             if col == 0:
@@ -265,6 +400,7 @@ def ug_task(c, task, ops, half, close):
         # no ready flag: INTER is its own (`inter_ready`)
         if const_expr(nt > 1 or close):
             gpu.barrier()
+    return nxt
 
 
 def _red_at(red, w, r, t):
@@ -282,12 +418,15 @@ def run_ug(c, nu):
     last = total - 1
     task = c["bid"]
     ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
-    if const_expr(c["S"] <= TILE_M):
+    if const_expr(c["S"] <= TILE_M and not GFX942):
         xq_to_lds(c)
     half = fx.Int32(0)
     while task + BLOCKS < total:
-        nxt = ug_loads(c, task + BLOCKS)
-        ug_task(c, task, ops, half, close=False)
+        if const_expr(GFX942):
+            nxt = ug_task(c, task, ops, half, close=False, ahead=task + BLOCKS)
+        else:
+            nxt = ug_loads(c, task + BLOCKS)
+            ug_task(c, task, ops, half, close=False)
         half = 1 - half
         ops = nxt
         task = task + BLOCKS
@@ -316,11 +455,18 @@ def _load_inter_tile(c, u, tm, live_u=None):
     r_is = rsrc(c["inters"], s * TOPK * INTERS_WORDS * 4)
     xs = []
     for i in range(DN_STEPS):
-        at = (pick * I + (st0 + i) * 128 + 16 * gg) // 4
         cm = c["inter_cm"]
-        lo = _ld4(r_i, at, cm, live)
-        hi = _ld4(r_i, at + 16, cm, live)
-        sb = _ld1(r_is, pick * INTERS_WORDS + 4 * (st0 + i) + gg, cm, live)
+        if GFX942:
+            # lane group gg's 32 B of the step, and its four blocks' codes
+            at = (pick * I + (st0 + i) * 128 + 32 * gg) // 4
+            lo = _ld4(r_i, at, cm, live)
+            hi = _ld4(r_i, at + 4, cm, live)
+            sb = _ld4(r_is, pick * INTERS_WORDS + 4 * (st0 + i), cm, live)
+        else:
+            at = (pick * I + (st0 + i) * 128 + 16 * gg) // 4
+            lo = _ld4(r_i, at, cm, live)
+            hi = _ld4(r_i, at + 16, cm, live)
+            sb = _ld1(r_is, pick * INTERS_WORDS + 4 * (st0 + i) + gg, cm, live)
         xs.append((lo, hi, sb))
     return xs
 
@@ -331,19 +477,29 @@ TAG_DATA = -0x7F7F7F80  # 0x80808080: every e4m3 byte's sign bit
 TAG_SENT = -1  # a re-armed INTER / INTERS word
 
 
+# a step's INTER operand: 8 data dwords, then its code words (gfx942: the
+# step's four blocks'; else the lane group's)
+INTER_CODES = 4 if GFX942 else 1
+INTER_ELEMS = 8 + INTER_CODES
+
+
 def _inter_flat(xs):
     w = []
     for lo, hi, sb in xs:
-        w += [lo[d] for d in range(4)] + [hi[d] for d in range(4)] + [sb]
+        w += [lo[d] for d in range(4)] + [hi[d] for d in range(4)]
+        w += [sb[d] for d in range(4)] if GFX942 else [sb]
     return fx.Vector.from_elements(w, fx.Int32)
 
 
 def _inter_unflat(v, n):
+    m = INTER_ELEMS
     return [
         (
-            fx.Vector.from_elements([v[9 * i + d] for d in range(4)], fx.Int32),
-            fx.Vector.from_elements([v[9 * i + 4 + d] for d in range(4)], fx.Int32),
-            v[9 * i + 8],
+            fx.Vector.from_elements([v[m * i + d] for d in range(4)], fx.Int32),
+            fx.Vector.from_elements([v[m * i + 4 + d] for d in range(4)], fx.Int32),
+            fx.Vector.from_elements([v[m * i + 8 + d] for d in range(4)], fx.Int32)
+            if GFX942
+            else v[m * i + 8],
         )
         for i in range(n)
     ]
@@ -361,14 +517,16 @@ def _inter_tile_ready(c, u, tm, xs=None):
         return _inter_flat(_load_inter_tile(c, u, tm))
 
     def pending(v):
+        m = INTER_ELEMS
         d = v[0]
         sbs = v[8]
         for i in range_constexpr(n):
             for e in range_constexpr(8):
                 if const_expr(i or e):
-                    d = d | v[9 * i + e]
-            if const_expr(i):
-                sbs = sbs | v[9 * i + 8]
+                    d = d | v[m * i + e]
+            for e in range_constexpr(INTER_CODES):
+                if const_expr(i or e):
+                    sbs = sbs | v[m * i + 8 + e]
         return ((d & fx.Int32(TAG_DATA)) != 0) | ((sbs & fx.Int32(-256)) != 0)
 
     v = _spin(load_all, pending, first=None if xs is None else _inter_flat(xs))
@@ -413,8 +571,36 @@ def down_loads(c, u, live=None):
     return (*down_wloads(c, u, live), xs0)
 
 
+def down_late_942(c, u, live=None):
+    """gfx942: slot u's operands that `down_wloads` leaves out, issued once
+    the slot before has run its MFMAs (a wave's registers do not hold two
+    slots' operands): both row groups' codes (rows 4 (lane / 16) + q: a dword
+    a step of this wave's K eighth, a byte a block) and its picks' INTER."""
+    bid, lane, wave, a, rt, local = (
+        c["bid"],
+        c["lane"],
+        c["wave"],
+        c["args"],
+        c["rt"],
+        c["local"],
+    )
+    e = _expert(rt, u, local)
+    r_s = rsrc(a["w2s"], local * H * (I // 32))
+    codes = []
+    for rg in (bid, bid + BLOCKS):
+        row = e * H + rg * ROWS + 4 * (lane // 16)
+        codes.append(
+            [
+                _ld4(r_s, (row + q) * (I // 128) + wave * DN_STEPS, 0, live)
+                for q in range(4)
+            ]
+        )
+    return codes[0], codes[1], _load_inter_tile(c, u, 0, live)
+
+
 def down_wloads(c, u, live=None):
-    """`down_loads`' w2 tiles and scale words (they do not wait on INTER)."""
+    """`down_loads`' w2 tiles and scale words (they do not wait on INTER);
+    gfx942: the tiles alone (`down_late_942` loads the rest)."""
     bid, lane, wave, a, rt, local = (
         c["bid"],
         c["lane"],
@@ -429,6 +615,10 @@ def down_wloads(c, u, live=None):
     r_s = rsrc(a["w2s"], local * H * (I // 32))
     st0 = wave * DN_STEPS
     rg0, rg1 = bid, bid + BLOCKS
+    if GFX942:
+        return tuple(
+            _tiles_942(r_w, rg, I, st0, DN_STEPS, lane, live) for rg in (rg0, rg1)
+        )
     tiles0 = [
         _ld4(r_w, L.fp4_tile_dword(rg0, I, st0 + i, lane), CM_NT, live)
         for i in range(DN_STEPS)
@@ -448,12 +638,36 @@ def down_wloads(c, u, live=None):
     return tiles0, tiles1, words0, words1
 
 
+def _down_accs_942(ops):
+    """gfx942: this wave's two MFMA tiles of a slot (each row group's rows x
+    the tokens, over the wave's K eighth, without `BLOCK_GAIN`) from
+    `down_wloads`' tiles and `down_late_942`'s codes and INTER."""
+    tiles0, tiles1, codes0, codes1, xs = ops
+    acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+    acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range(DN_STEPS):
+        lo, hi, sb = xs[i]
+        for b in range(4):
+            xv = lo if b < 2 else hi
+            bx = G942.pair_i64(xv[2 * (b % 2)], xv[2 * (b % 2) + 1])
+            # a code word holds its e8m0 code alone (`inter_ready`)
+            fb = (sb[b] << 23).bitcast(fx.Float32)
+            fa0 = [G942.code_f32(codes0[q][i], b) for q in range(4)]
+            fa1 = [G942.code_f32(codes1[q][i], b) for q in range(4)]
+            acc0 = G942.fp4_block(acc0, tiles0[i][b], bx, fa0, fb)
+            acc1 = G942.fp4_block(acc1, tiles1[i][b], bx, fa1, fb)
+        acc0, acc1 = G942.pin_acc(acc0), G942.pin_acc(acc1)
+    rocdl.sched_barrier(0)
+    return acc0, acc1
+
+
 @traced
-def down_slot(c, u, ops, rgs=None, j=None):
+def down_slot(c, u, ops, rgs=None, j=None, late=None):
     """Both row groups (bid, bid + BLOCKS; `rgs`) of slot u on ONE read of
     INTER: w2 x INTER -> bf16 y (packed pairs) -> LDS `y[j][0..1]` (j = u by
     default); writes per-token sum of squares over all 32 rows into
-    `ssq_lds`."""
+    `ssq_lds`. gfx942: returns slot `late`'s `down_late_942` operands, issued
+    after this slot's MFMAs."""
     s, bid, tid, lane, wave, red, sp = (
         c["S"],
         c["bid"],
@@ -466,6 +680,7 @@ def down_slot(c, u, ops, rgs=None, j=None):
     nt = L.ntiles(s)
     tiles0, tiles1, words0, words1, xs0 = ops
     rg0, rg1 = (bid, bid + BLOCKS) if rgs is None else rgs
+    late_ops = None
     xs_u = u
     u = u if j is None else j
     red_stride = WAVES * 64 * 4
@@ -487,7 +702,13 @@ def down_slot(c, u, ops, rgs=None, j=None):
         xs = xs0 if const_expr(s <= TILE_M) else _inter_tile_ready(c, xs_u, tm)
         acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
         acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
-        for i in range_constexpr(DN_STEPS):
+        if const_expr(GFX942):
+            acc0, acc1 = _down_accs_942(ops)
+            if const_expr(late is not None):
+                late_ops = down_late_942(c, late)
+            acc0 = acc0 * fx.Float32(G942.BLOCK_GAIN)
+            acc1 = acc1 * fx.Float32(G942.BLOCK_GAIN)
+        for i in range_constexpr(0 if GFX942 else DN_STEPS):
             lo, hi, sb = xs[i]
             xb = fx.Vector.from_elements(
                 [lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32
@@ -573,6 +794,14 @@ def down_slot(c, u, ops, rgs=None, j=None):
                 sq = xred(sq, 1 << off, lambda a, b: a + b)
             if (tid < ROWS * TILE_M) & (tid % ROWS == 0):
                 fx.ptr_store(sq, c["ssq_lds"] + (u * sp + tm * TILE_M + tid // ROWS))
+    return late_ops
+
+
+def _down_first(c, live):
+    """Slot 0's operands past `run_ug`'s `w0`."""
+    if GFX942:
+        return down_late_942(c, fx.Int32(0), live)
+    return (_load_inter_tile(c, fx.Int32(0), 0, live) if c["S"] <= TILE_M else (),)
 
 
 @traced
@@ -582,13 +811,17 @@ def _down_slots(c, nu, w0, fin):
     (the next stage's weights; returned) instead of a dead prefetch."""
     u = fx.Int32(0)
     live = nu > 0
-    ops = (*w0, _load_inter_tile(c, fx.Int32(0), 0, live) if c["S"] <= TILE_M else ())
+    ops = (*w0, *_down_first(c, live))
     while u + 1 < nu:
         # slot u's INTER checked before the next slot's loads issue, so a
         # re-poll queues behind nothing newer than slot u's loads
         ops = inter_ready(c, u, ops)
-        nxt = down_loads(c, u + 1)
-        down_slot(c, u, ops)
+        if const_expr(GFX942):
+            nxt = down_wloads(c, u + 1)
+            nxt = (*nxt, *down_slot(c, u, ops, late=u + 1))
+        else:
+            nxt = down_loads(c, u + 1)
+            down_slot(c, u, ops)
         ops = nxt
         u = u + 1
     late = fin()

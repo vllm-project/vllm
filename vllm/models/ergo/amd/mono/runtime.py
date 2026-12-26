@@ -11,7 +11,12 @@ on BF16 ones.
 
 Built after the weights load (`ErgoMonoModelState`), collectively over the TP
 group: every rank agrees on the verdict before anything collective runs, and
-the launches for every width compile then, before graph capture."""
+the launches for every width compile then, before graph capture.
+
+gfx950 (MI355X) reads AITER's MXFP4 experts in place. gfx942 (MI300X, MI325X)
+has no scaled MFMA and less LDS: there the launch takes TP8 with whole experts
+at up to 16 rows and reads vLLM's `AiterW4A16Experts` in place (the
+checkpoint's layout; `weights942`)."""
 
 from __future__ import annotations
 
@@ -84,16 +89,23 @@ def deadline_s(vllm_config) -> float:
     return min(MAX_DEADLINE_S, vllm_config.watchdog_config.timeout / 2)
 
 
+def on_gfx942() -> bool:
+    """A CDNA3 GPU (MI300X, MI325X): the launch's gfx942 paths."""
+    from vllm.platforms.rocm import get_cdna_version
+
+    return get_cdna_version() == 3
+
+
 def _device_refusals() -> list[str]:
-    """The GPU and FlyDSL: the kernels are CDNA4 (gfx950) code, and the launch
-    keeps one CTA resident on every compute unit, so a partitioned GPU (fewer
-    compute units) cannot run it."""
+    """The GPU and FlyDSL. gfx950 runs the kernels as written, gfx942 their
+    CDNA3 paths (`common.gfx942`). The launch keeps one CTA resident on every
+    compute unit, so a partitioned GPU (fewer compute units) cannot run it."""
     from vllm.platforms import current_platform
     from vllm.platforms.rocm import get_cdna_version
 
     reasons = []
-    if get_cdna_version() != 4:
-        reasons.append("needs CDNA4 (gfx950)")
+    if get_cdna_version() not in (3, 4):
+        reasons.append("needs CDNA3 (gfx942) or CDNA4 (gfx950)")
     try:
         from .base import BLOCKS
     except ImportError as err:
@@ -120,8 +132,11 @@ def config_refusals(vllm_config) -> list[str]:
     pc = vllm_config.parallel_config
     hf = vllm_config.model_config.hf_config
     reasons = _device_refusals()
-    if pc.tensor_parallel_size not in L.SUPPORTED_TPS or not pc.enable_expert_parallel:
-        reasons.append(f"needs TP in {L.SUPPORTED_TPS} with expert parallelism")
+    gfx942 = on_gfx942()
+    # gfx942: a CTA's 64 KB of LDS hold a TP8 rank's experts' outputs only
+    tps = (8,) if gfx942 else L.SUPPORTED_TPS
+    if pc.tensor_parallel_size not in tps or not pc.enable_expert_parallel:
+        reasons.append(f"needs TP in {tps} with expert parallelism")
     if pc.pipeline_parallel_size != 1 or pc.data_parallel_size != 1:
         reasons.append("no pipeline or data parallelism")
     if pc.enable_eplb or pc.use_sequence_parallel_moe:
@@ -152,7 +167,10 @@ def config_refusals(vllm_config) -> list[str]:
             "is not tested with a single graph routine (cudagraph_mode=FULL); "
             "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
         )
-    if vllm_config.kernel_config.monokernel_tp_experts and pc.tensor_parallel_size < 8:
+    tpx = vllm_config.kernel_config.monokernel_tp_experts
+    if tpx and gfx942:
+        reasons.append("monokernel_tp_experts is not supported on gfx942")
+    elif tpx and pc.tensor_parallel_size < 8:
         # the copy is the routed experts' size over the TP size, as large as the
         # expert-parallel weights themselves
         reasons.append(
@@ -180,22 +198,40 @@ def config_refusals(vllm_config) -> list[str]:
     return reasons
 
 
+def _experts_cls():
+    """The routed experts' backend the launch reads: AITER's MXFP4 experts in
+    their shuffled layout on gfx950, the checkpoint-layout W4A16 experts on
+    gfx942."""
+    if on_gfx942():
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+            AiterW4A16Experts,
+        )
+
+        return AiterW4A16Experts
+    from ..moe import ErgoAiterMxfp4Experts
+
+    return ErgoAiterMxfp4Experts
+
+
+def _experts_reason(i: int) -> str:
+    return (
+        f"layer {i}: routed experts are not {_experts_cls().__name__} "
+        "(VLLM_ROCM_USE_AITER=1 --moe-backend aiter)"
+    )
+
+
 def expert_refusals(model) -> list[str]:
-    """The routed experts' backend, known once the layers are built: the launch
-    reads AITER's MXFP4 experts in their shuffled layout."""
-    from ..moe import ErgoAiterMxfp4Experts, ErgoMoE
+    """The routed experts' backend, known once the layers are built
+    (`_experts_cls`)."""
+    from ..moe import ErgoMoE
 
     for i, layer in enumerate(model.layers):
         moe = layer.feed_forward
         if not isinstance(moe, ErgoMoE):
             continue
         quant_method = moe.experts.routed_experts.quant_method
-        if getattr(quant_method, "experts_cls", None) is not ErgoAiterMxfp4Experts:
-            reason = (
-                f"layer {i}: routed experts are not AITER's MXFP4 experts "
-                "(VLLM_ROCM_USE_AITER=1 --moe-backend aiter)"
-            )
-            return [reason]
+        if getattr(quant_method, "experts_cls", None) is not _experts_cls():
+            return [_experts_reason(i)]
     return []
 
 
@@ -225,7 +261,8 @@ def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
 
 
 def _layer_tensors(layer, next_norm) -> dict:
-    """The launch's weights of decoder layer `layer` (vLLM's, in place)."""
+    """The launch's weights of decoder layer `layer` (vLLM's, in place; gfx942
+    reads the routed experts through `_gfx942_experts`)."""
     moe = layer.feed_forward
     routed = moe.experts.routed_experts
     experts = routed.quant_method.moe_kernel.fused_experts
@@ -306,8 +343,40 @@ def _bf16_weight(linear) -> torch.Tensor:
     return linear.quant_method.apply(linear, eye).t().contiguous()
 
 
+def _gfx942_experts(t: dict) -> None:
+    """A layer's routed experts as the gfx942 launch reads them: vLLM's own
+    tensors, the weights without a -0 (`weights942.fp4_in_place`)."""
+    from . import layout as L
+    from . import weights942 as W9
+
+    local = t["w13"].numel() // L.w1_expert_bytes()
+    w13 = t["w13"].view(torch.uint8).reshape(local, L.INTER, L.HIDDEN // 2)
+    w2 = t["w2"].view(torch.uint8).reshape(local, L.HIDDEN, L.INTER // 2)
+    t["w13"], t["w2"] = W9.fp4_in_place(w13), W9.fp4_in_place(w2)
+    t["w13s"] = W9.codes_in_place(t["w13s"], L.INTER, L.HIDDEN)
+    t["w2s"] = W9.codes_in_place(t["w2s"], L.HIDDEN, L.INTER)
+
+
+def _gfx942_refusal(t: dict) -> str | None:
+    """Why the gfx942 launch cannot read a layer's MXFP4 experts in place."""
+    from . import layout as L
+    from . import weights942 as W9
+
+    for name in ("w13", "w2"):
+        if not t[name].is_contiguous():
+            return f"{name}: not contiguous"
+    for name, rows, k in (("w13s", L.INTER, L.HIDDEN), ("w2s", L.HIDDEN, L.INTER)):
+        try:
+            same = W9.codes_in_place(t[name], rows, k)
+        except (ValueError, RuntimeError) as err:
+            return f"{name}: {err}"
+        if same.data_ptr() != t[name].data_ptr():
+            return f"{name}: not contiguous"
+    return None
+
+
 def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
-    from ..moe import ErgoAiterMxfp4Experts, ErgoMoE
+    from ..moe import ErgoMoE
     from . import layout as L
 
     reasons = []
@@ -330,13 +399,13 @@ def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
             break
         experts = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
         if (
-            not isinstance(experts, ErgoAiterMxfp4Experts)
+            not isinstance(experts, _experts_cls())
             or t["w13"].numel() != local * L.w1_expert_bytes()
+            or t["w2"].numel() != local * L.w2_expert_bytes()
         ):
-            reasons.append(
-                f"layer {i}: routed experts are not AITER's MXFP4 experts "
-                "(VLLM_ROCM_USE_AITER=1 --moe-backend aiter)"
-            )
+            reasons.append(_experts_reason(i))
+        elif on_gfx942() and (why := _gfx942_refusal(t)):
+            reasons.append(f"layer {i}: {why}")
         if t["w_o"].dtype != torch.bfloat16 or any(
             not m and t[n].dtype != torch.bfloat16 for m, n in zip(mx, ("w_su", "w_sd"))
         ):
@@ -494,6 +563,9 @@ class ErgoMono:
             for i, layer in enumerate(model.layers)
             if isinstance(layer.feed_forward, ErgoMoE)
         }
+        if on_gfx942():
+            for t in self.tensors.values():
+                _gfx942_experts(t)
         if any(self.mx):
             from .stages.shared import pack_mxfp8
 

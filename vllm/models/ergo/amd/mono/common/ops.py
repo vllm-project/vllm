@@ -23,9 +23,11 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T, as_ir_value
 
+from vllm.models.ergo.amd.mono.common.arch import GFX942
+from vllm.models.ergo.amd.mono.common.gfx942 import mfma_bf16_k32
 from vllm.models.ergo.amd.mono.common.plan import THREADS, WAVES
 
-WAVE = 64  # gfx950 (CDNA4), the only target
+WAVE = 64
 
 # gfx95x cache policy bits: SC1 = device scope, SC0 | SC1 = system scope
 # (peers over XGMI)
@@ -191,8 +193,11 @@ def xshfl(v, off):
 
 
 def xred(v, off, op):
-    """op(v, lane ^ off) for a symmetric op; 32 / 16 take both halves of one swap."""
-    if off < 16:
+    """op(v, lane ^ off) for a symmetric op; 32 / 16 take both halves of one swap.
+    gfx942 has no permlane swap: it reads lane ^ off with a shuffle instead.
+    The lanes then see op(a, b) or op(b, a), the same value for the commutative
+    ops used here (add, max)."""
+    if off < 16 or GFX942:
         return op(v, xshfl(v, off))
     is_f = isinstance(v, fx.Float32)
     x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
@@ -241,8 +246,8 @@ def wave_sum(v):
 
 def _xpartner(v, off, lane):
     """Lane `lane ^ off`'s v: DPP within a row, v_permlane*_swap across rows
-    (`xshfl` takes `shuffle_xor` there)."""
-    if off < 16:
+    (`xshfl` takes `shuffle_xor` there, as does gfx942, which has no swap)."""
+    if off < 16 or GFX942:
         return xshfl(v, off)
     a, b = permlane_swap(off, v, v)
     return ((lane & off) != 0).select(a, b)
@@ -319,6 +324,9 @@ def batched_rounds(tid, n, load, use, batch=LOAD_BATCH, first=None):
 
 
 def mfma_bf16(a, b, c):
+    """16x16x32 bf16 MFMA. gfx942 has no such instruction; two 16x16x16 cover it."""
+    if GFX942:
+        return mfma_bf16_k32(a, b, c)
     return fx.Vector(rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [a, b, c]))
 
 

@@ -6,7 +6,7 @@
   checkpoint's real shapes (the launch is built for nothing else), its random
   weights in the checkpoint's formats -- MXFP4 routed experts, BF16 linears,
   fp32 norms -- put through vLLM's own post-load processing (AITER's MXFP4
-  shuffle, the residual coefficients), one TP rank of it.
+  shuffle on gfx950, the residual coefficients), one TP rank of it.
 - `make_mono`: an `ErgoMono` of that model with launches of given widths.
 - `launch`: one `ergo_layer` launch of a `ErgoMono`, as it makes it for one
   MoE layer (`ErgoMono._layer`).
@@ -95,6 +95,14 @@ def on_gfx950() -> bool:
     from vllm.platforms.rocm import on_gfx950
 
     return on_gfx950()
+
+
+def on_gfx942() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942
+
+    return on_gfx942()
 
 
 # ---------------------------------------------------------------- the model
@@ -360,10 +368,16 @@ def scratch_views(mono, s: int) -> dict:
         return raw[off : off + nbytes]
 
     h = L.HIDDEN
+    xq = at("xq", s * h).view(s, h)
+    if on_gfx942():
+        # each 128-column step in the FP8 MFMA's lane order
+        from vllm.models.ergo.amd.mono.weights942 import activations_in_k_order
+
+        xq = activations_in_k_order(xq)
     return {
         "res1": at("res1", s * h * 4).view(F32).view(s, h),
         "x": at("xbuf", s * h * 2).view(BF16).view(s, h),
-        "xq": at("xq", s * h).view(s, h),
+        "xq": xq,
         "xqs": at("xqs", s * h // 32).view(s, h // 32),
     }
 

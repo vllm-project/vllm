@@ -329,6 +329,38 @@ steps:
   # the engine: greedy decodes with --monokernel on and off
   - pytest -v -s tests/models/ergo/amd/test_mono_model.py
 
+# gfx942 runs the launch at TP8 only and CI has no 8-GPU MI300 pool, so the
+# launch, numerics, layers and model tests above do not run there. This step
+# covers what one GPU can: the blocks that replace the CDNA4 instructions,
+# and the gfx942 compile-only builds.
+- label: ':amd: (MI300) Ergo gfx942 MonoKernel Blocks'
+  key: ergo-monokernel-gfx942-amd
+  automatic_shard: true
+  dind: false
+  device: mi300_1
+  num_devices: 1
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - docker/Dockerfile.rocm_base
+  - vllm/models/ergo/amd/mono/
+  - tests/models/common/specialized_decode/reference.py
+  - tests/models/ergo/amd/test_mono_host.py
+  - tests/models/ergo/amd/test_mono_gfx942_blocks.py
+  - tests/models/ergo/amd/test_mono_gfx942_bf16.py
+  commands:
+  # the FP8-MFMA MXFP4 block, the MXFP8 conversions and the split bf16 MFMA,
+  # against float64
+  - >-
+    pytest -v -s
+    tests/models/ergo/amd/test_mono_gfx942_blocks.py
+    tests/models/ergo/amd/test_mono_gfx942_bf16.py
+  - >-
+    pytest -v -s tests/models/ergo/amd/test_mono_host.py
+    -k "aiters_shuffle or scratch_and_peer or unbuildable or launch_compiles"
+
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
   key: minimax-m3-monokernel-mi355
   automatic_shard: true

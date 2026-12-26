@@ -22,6 +22,8 @@ from flydsl.expr.typing import T
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import BLOCKS, WAVES, row_sum
 from vllm.models.ergo.amd.mono.common import copies as CP
+from vllm.models.ergo.amd.mono.common import gfx942 as G942
+from vllm.models.ergo.amd.mono.common.arch import GFX942
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     bf16_pair,
@@ -248,7 +250,11 @@ def _kv_insert(c, a, is_k, kv_h, lane, pair, y0, y1, slot, scale):
     if (kv == 1) & (slot >= 0):
         st(fx.Int64(a["kv_cache"]) + row * 2, e // 2, pair)
     inv = fx.Float32(1.0) / scale
-    code = fp8x2(y0 * inv, y1 * inv, fx.Int32(127))
+    if const_expr(GFX942):
+        # vLLM's fp8 cache on gfx942 is e4m3fnuz (`current_platform.fp8_dtype`)
+        code = G942.fp8x2_fnuz(y0 * inv, y1 * inv, G942.FNUZ_MAX)
+    else:
+        code = fp8x2(y0 * inv, y1 * inv, fx.Int32(127))
     word = code | (xshfl(code, 1) << 16)
     if (kv == 2) & (slot >= 0) & (lane % 2 == 0):
         st(fx.Int64(a["kv_cache"]) + row, e // 4, word)

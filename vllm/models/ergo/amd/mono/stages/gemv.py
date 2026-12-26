@@ -22,6 +22,8 @@ from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono.base import THREADS, WAVES
+from vllm.models.ergo.amd.mono.common import gfx942 as G942
+from vllm.models.ergo.amd.mono.common.arch import GFX942
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     CM_NT,
@@ -280,6 +282,8 @@ def deq_mx(ops):
 
 def _fp8x2_bf16(word, scale, hi):
     """Two e4m3 codes (`word`'s low / high 16 bits) x `scale` -> a bf16 pair."""
+    if GFX942:
+        return G942.ocp2_bf16(word, scale, hi)
     v = rocdl.cvt_scalef32_pk_bf16_fp8(
         T.vec(2, T.bf16), fx.Int32(word).ir_value(), fx.Float32(scale).ir_value(), hi
     )

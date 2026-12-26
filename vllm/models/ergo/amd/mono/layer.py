@@ -39,6 +39,7 @@ from vllm.models.ergo.amd.mono.base import (
 )
 from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.common import guard
+from vllm.models.ergo.amd.mono.common.arch import GFX942
 from vllm.models.ergo.amd.mono.common.plan import kernel_sources, key_tuple
 from vllm.models.ergo.amd.mono.common.precompile import run_compiled
 from vllm.models.ergo.amd.mono.common.sync import (
@@ -63,7 +64,8 @@ TAG_SLOTS = 256
 FLAGS_OFF = 0  # the guard's peer flags, the peer buffer's first bytes
 R0 = NRED  # the router's CTAs: 64 .. 127
 U0 = R0 + 64  # the shared up's CTAs: 128 .. 255
-LDS_BYTES = 160 * 1024  # a CTA's LDS
+# a CTA's LDS: 160 KB on gfx950, 64 KB on gfx942
+LDS_BYTES = (64 if GFX942 else 160) * 1024
 
 _STREAM = fx.Stream(None)
 
@@ -283,6 +285,11 @@ def build_layer(key: LayerBuild):
     tpx = key.tpx
     if tpx:
         L.need(s <= L.TPX_MAX_TOKENS, f"TPX takes <= {L.TPX_MAX_TOKENS} rows")
+    if GFX942:
+        # 64 KB of LDS: a TP8 rank's y of one token tile, and no TPX
+        L.need(tp == 8, f"gfx942 takes TP8, not TP{tp}")
+        L.need(s <= L.TILE_M, f"gfx942 takes <= {L.TILE_M} rows, not {s}")
+        L.need(not tpx, "gfx942 has no TP-sharded experts")
     nexp = L.EXPERTS if tpx else local  # route flag entries
     nslot = TX.slots_max(s) if tpx else local  # union slots
     ylocal = TX.slots_cta(s, tp) if tpx else local  # a CTA's down slots
@@ -319,6 +326,8 @@ def build_layer(key: LayerBuild):
         dsl_size_of(smem(4)) + dsl_size_of(StageLds) <= LDS_BYTES
     )
     Smem = smem(4 if dn_pairs else 2 if s <= L.TILE_M else 1)
+    lds_bytes = dsl_size_of(Smem) + dsl_size_of(StageLds)
+    L.need(lds_bytes <= LDS_BYTES, f"{lds_bytes} B of LDS, a CTA has {LDS_BYTES}")
 
     keyed = key_tuple(key, SOURCES)
     name = f"ergo_mono_layer_tp{tp}_s{s}" + ("_tpx" if tpx else "")

@@ -77,8 +77,12 @@ def _config(checkpoint, tp=8, ep=True, eager=False, tpx=False) -> VllmConfig:
 def _refusals(config: VllmConfig) -> list[str]:
     from vllm.models.ergo.amd.mono.runtime import config_refusals
 
-    # the GPU's own checks pass on a gfx950 host (`amd/` is ROCm only)
+    # the GPU's own checks pass on a gfx950 / gfx942 host (`amd/` is ROCm only)
     return config_refusals(config)
+
+
+# the TP sizes the launch takes: gfx942's LDS holds a TP8 rank's experts only
+TPS = (8,) if M.on_gfx942() else (4, 8)
 
 
 def test_config_accepts_the_checkpoint_at_tep8(checkpoint) -> None:
@@ -91,13 +95,19 @@ def test_config_refusal_lists_every_reason(tmp_path) -> None:
     (tmp_path / "config.json").write_text(json.dumps(M.CONFIG | {"num_experts": 128}))
     config = _config(tmp_path, tp=2, ep=False, eager=True)
     assert _refusals(config) == [
-        "needs TP in (4, 8) with expert parallelism",
+        f"needs TP in {TPS} with expert parallelism",
         f"built for {dict(zip(L.SHAPE_NAMES, L.SHAPES))}",
         "needs FULL CUDA graphs for decode",
     ]
 
 
 def test_config_takes_tp_experts_at_tep8_only(checkpoint) -> None:
+    if M.on_gfx942():
+        got = _refusals(_config(checkpoint, tpx=True))
+        assert got == ["monokernel_tp_experts is not supported on gfx942"], got
+        got = _refusals(_config(checkpoint, tp=4))
+        assert got == [f"needs TP in {TPS} with expert parallelism"], got
+        return
     assert _refusals(_config(checkpoint, tpx=True)) == []
     assert _refusals(_config(checkpoint, tp=4)) == []
     got = _refusals(_config(checkpoint, tp=4, tpx=True))
@@ -189,7 +199,7 @@ def test_launch_widths_are_the_captured_decode_graphs(
     assert widths == tuple(sorted(captured)) and widths
 
 
-# ----------------------------------------------- the layer launch (gfx950 GPUs)
+# ------------------------------------- the layer launch (gfx950 / gfx942 GPUs)
 
 # (cosine at least, relative L2 error below) against the reference. The
 # reference quantizes its own copy of x to MXFP8, so one E4M3 rounding can
@@ -209,6 +219,8 @@ CASES = {
     "tp8-ep-kv-past-4gib": (8, False, (False, False), (7,)),
     "tp8-ep-packed-proj": (8, False, (False, False), (1, 16)),
 }
+# gfx942 (64 KB of LDS a CTA) takes TP8 with whole experts (EP) only
+GFX942_CASES = tuple(n for n, c in CASES.items() if c[0] == 8 and not c[1])
 # cases whose KV cache passes 4 GiB, a buffer store's 32-bit offset, with the
 # launch's slots in the blocks past it
 KV_PAST_4GIB = {"tp8-ep-kv-past-4gib"}
@@ -277,17 +289,26 @@ class _Rank:
         inv = 1.0 / (1e6 ** (torch.arange(0, d, 2, device=self.device) / d))
         f = torch.arange(MAX_POS, device=self.device)[:, None] * inv[None]
         w["cos_sin"] = torch.cat([f.cos(), f.sin()], -1).contiguous()
-        # the experts as AITER's MXFP4 MoE holds them, and their values
+        # the experts as vLLM's MXFP4 MoE holds them, and their values: AITER's
+        # shuffle on gfx950; on gfx942 the checkpoint's layout, which the
+        # launch reads in place
         w1 = self.randbytes(500 + r, (local, inter, h // 2))
         w1s = self.randbytes(600 + r, (local, inter, h // 32), 119, 122)
         w2 = self.randbytes(700 + r, (local, h, inter // 2))
         w2s = self.randbytes(800 + r, (local, h, inter // 32), 119, 122)
         self.experts = (w1, w1s, w2, w2s)
-        w["w13"] = shuffle_weight_a16w4(w1, 16, False).contiguous()
-        w["w13s"] = shuffle_scale_a16w4(w1s.reshape(-1, h // 32), local, False)
-        w["w2"] = shuffle_weight_a16w4(w2, 16, False).contiguous()
-        w["w2s"] = shuffle_scale_a16w4(w2s.reshape(-1, inter // 32), local, False)
-        w["w13s"], w["w2s"] = w["w13s"].contiguous(), w["w2s"].contiguous()
+        if M.on_gfx942():
+            from vllm.models.ergo.amd.mono import weights942 as W9
+
+            w["w13"], w["w2"] = W9.fp4_in_place(w1), W9.fp4_in_place(w2)
+            w["w13s"] = W9.codes_in_place(w1s, inter, h)
+            w["w2s"] = W9.codes_in_place(w2s, h, inter)
+        else:
+            w["w13"] = shuffle_weight_a16w4(w1, 16, False).contiguous()
+            w["w13s"] = shuffle_scale_a16w4(w1s.reshape(-1, h // 32), local, False)
+            w["w2"] = shuffle_weight_a16w4(w2, 16, False).contiguous()
+            w["w2s"] = shuffle_scale_a16w4(w2s.reshape(-1, inter // 32), local, False)
+            w["w13s"], w["w2s"] = w["w13s"].contiguous(), w["w2s"].contiguous()
         self.w_su, self.w_sd = w["w_su"], w["w_sd"]
         for mx, name in zip(mxfp8, ("w_su", "w_sd")):
             if mx:
@@ -510,13 +531,13 @@ def _check_step(
         cos_min, rel_max = BOUNDS.get(n, (0.999, 1e-2))
         if not (c >= cos_min and r < rel_max):
             bad[n] = (c, r)
-    # the launch's own k / v, as e4m3 over their scales, at the live slots;
-    # every other cache byte untouched
+    # the launch's own k / v, as the platform's e4m3 (FNUZ on gfx942) over
+    # their scales, at the live slots; every other cache byte untouched
     cache = out["kv_cache"].transpose(1, 2).reshape(-1, kvh, 2 * d)
     live = slots >= 0
     k = out["k_out"][live].view(-1, kvh, d).float() / K_SCALE
     v = out["v_out"][live].view(-1, kvh, d).float() / V_SCALE
-    want = torch.cat([k, v], -1).to(torch.float8_e4m3fn).view(torch.uint8)
+    want = torch.cat([k, v], -1).to(current_platform.fp8_dtype()).view(torch.uint8)
     got = cache[slots[live]]
     cache[slots[live]] = 0
     if not torch.equal(got, want) or cache.any():
@@ -546,11 +567,15 @@ def _remote(case: str):
     return run
 
 
-@pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
+@pytest.mark.skipif(
+    not (M.on_gfx950() or M.on_gfx942()), reason="the launch targets gfx950 / gfx942"
+)
 @pytest.mark.parametrize("case", list(CASES))
 def test_layer_launch_matches_the_reference(
     monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
+    if M.on_gfx942() and case not in GFX942_CASES:
+        pytest.skip("gfx942 takes TP8 with expert parallelism")
     tp = CASES[case][0]
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")

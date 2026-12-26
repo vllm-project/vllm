@@ -25,6 +25,8 @@ from flydsl.expr.typing import T
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import WAVES, row_sum
 from vllm.models.ergo.amd.mono.common import copies as CP
+from vllm.models.ergo.amd.mono.common import gfx942 as G942
+from vllm.models.ergo.amd.mono.common.arch import GFX942
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     bf16_pair,
@@ -78,7 +80,10 @@ def e8m0(amax):
 
 def fp8x2(a, b, code):
     """(a, b) / 2^(code - 127) as two e4m3 in the low 16 bits (RNE,
-    saturating)."""
+    saturating). gfx942 has no scaled conversion: `gfx942.fp8x2_ocp` gives the
+    same bits through the FNUZ one, and never a -0 byte."""
+    if GFX942:
+        return G942.fp8x2_ocp(a, b, code)
     ty = ir.VectorType.get([2], ir.IntegerType.get_signless(16))
     old = llvm.bitcast(ty, fx.Int32(0).ir_value())
     res = llvm.call_intrinsic(
@@ -95,6 +100,30 @@ def fp8x2(a, b, code):
         [],
     )
     return fx.Int32(llvm.bitcast(T.i32, res)) & 0xFFFF
+
+
+def xq_dword(t, j, lane, col, d):
+    """The XQ dword of token t that holds columns col = 128 j + 2 lane .. + 3
+    (an even lane; d = 0). On gfx942 a 128-column step's bytes are in
+    `gfx942.step_byte` order: dword d = 0 of a lane % 4 == 0 holds the even
+    columns of col .. + 7, d = 1 the odd ones."""
+    if GFX942:
+        return (t * H + j * COLS + G942.step_byte(2 * lane)) // 4 + d
+    return (t * H + col) // 4
+
+
+def xq_words(y0, y1, code):
+    """The XQ dwords of a lane's columns' (y0, y1) MXFP8 bytes, as
+    [(every, d, word)]: the lanes that are a multiple of `every` store `word`
+    at `xq_dword` d."""
+    if GFX942:
+        out = []
+        for d, y in enumerate((y0, y1)):
+            h = fp8x2(y, xshfl(y, 1), code)
+            out.append((4, d, h | (xshfl(h, 2) << 16)))
+        return out
+    h = fp8x2(y0, y1, code)
+    return [(2, 0, h | (xshfl(h, 1) << 16))]
 
 
 # ---------------------------------------------------------------- wo
@@ -383,8 +412,7 @@ def stage_attn_boundary(c, j):
         for off in range_constexpr(4):
             amax = xred(amax, 1 << off, fx.max)
         code = e8m0(amax)
-        h = fp8x2(y0, y1, code)
-        word = h | (xshfl(h, 1) << 16)
+        words = xq_words(y0, y1, code)
         # the task's four block codes (lanes 0, 16, 32, 48) in one word, lane 0
         c16 = xshfl(code, 16)
         codes = code | (c16 << 8) | (xshfl(code, 32) << 16) | (xshfl(c16, 32) << 24)
@@ -400,10 +428,14 @@ def stage_attn_boundary(c, j):
                 (t * H + col) // 2,
                 cache_modifier=CM_DEV,
             )
-            if lane % 2 == 0:
-                bo.buffer_store(
-                    word, rsrc(c["xq"]), (t * H + col) // 4, cache_modifier=CM_DEV
-                )
+            for every, d, word in words:
+                if lane % every == 0:
+                    bo.buffer_store(
+                        word,
+                        rsrc(c["xq"]),
+                        xq_dword(t, j, lane, col, d),
+                        cache_modifier=CM_DEV,
+                    )
             if lane == 0:
                 bo.buffer_store(
                     codes, rsrc(c["xqs"]), t * (H // 128) + j, cache_modifier=CM_DEV

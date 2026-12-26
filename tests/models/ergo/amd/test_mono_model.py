@@ -114,7 +114,9 @@ def _decode(vllm_runner, model_dir, mono: bool, batches):
     return outs, moved
 
 
-@pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
+@pytest.mark.skipif(
+    not (M.on_gfx950() or M.on_gfx942()), reason="the launch targets gfx950 / gfx942"
+)
 def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path):
     """One request whose prompt fits a served width (its prefill is not a FULL
     capture and must run the stock layers), then a batch of 8."""
