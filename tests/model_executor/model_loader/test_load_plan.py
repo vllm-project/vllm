@@ -25,6 +25,10 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from vllm.model_executor.model_loader.checkpoint_weight_patch import (
     CheckpointWeightPatch,
 )
@@ -249,6 +253,116 @@ def test_padded_merged_reuses_load_plan_without_preserving_stale_padding(
             model.gate_up_proj.weight, expected.gate_up_proj.weight, rtol=0, atol=0
         )
         assert model.gate_up_proj.weight.data_ptr() == address
+
+
+@pytest.mark.parametrize(
+    "vocab_size,tp_size,tp_rank",
+    [
+        (50, 1, 0),  # single rank with trailing padding
+        (50, 2, 0),  # TP rank 0: full valid shard (no padding)
+        (50, 2, 1),  # TP rank 1: partial valid shard + padding
+        (30, 2, 1),  # TP rank 1: zero valid rows (all padding)
+    ],
+)
+def test_padded_vocab_embedding_and_lm_head_reuse_load_plan(
+    default_vllm_config, monkeypatch, vocab_size, tp_size, tp_rank
+):
+    from vllm.model_executor.layers import vocab_parallel_embedding as vpe
+
+    monkeypatch.setattr(vpe, "get_tensor_model_parallel_rank", lambda: tp_rank)
+    monkeypatch.setattr(vpe, "get_tensor_model_parallel_world_size", lambda: tp_size)
+
+    shapes = {
+        "embed.weight": ((vocab_size, 8), BF16),
+        "lm_head.weight": ((vocab_size, 8), BF16),
+        "lm_head.bias": ((vocab_size,), BF16),
+    }
+
+    def make():
+        model = _Toy()
+        model.embed = VocabParallelEmbedding(
+            num_embeddings=vocab_size,
+            embedding_dim=8,
+            params_dtype=BF16,
+            padding_size=64,
+        )
+        model.lm_head = ParallelLMHead(
+            num_embeddings=vocab_size,
+            embedding_dim=8,
+            bias=True,
+            params_dtype=BF16,
+            padding_size=64,
+        )
+        return model
+
+    model = _cold_start(make, _checkpoint(shapes, seed=0))
+    ptrs = {n: p.data_ptr() for n, p in model.named_parameters()}
+    valid = model.embed.num_org_embeddings_per_partition
+    plan = None
+    for seed in (1, 2):
+        with torch.no_grad():
+            if valid < model.embed.weight.shape[0]:
+                model.embed.weight[valid:].fill_(float("nan"))
+                model.lm_head.weight[valid:].fill_(float("nan"))
+                model.lm_head.bias[valid:].fill_(float("nan"))
+        start_reload(model)
+        if plan is None:
+            plan = _plan(model, shapes)
+            assert plan.get_dest("embed.weight") is not None
+            assert plan.get_dest("lm_head.weight") is not None
+            assert plan.get_dest("lm_head.bias") is not None
+        weights = _checkpoint(shapes, seed=seed)
+        _planned_reload(model, plan, weights)
+        expected = _cold_start(make, weights)
+        for name in ("embed.weight", "lm_head.weight", "lm_head.bias"):
+            actual_p = dict(model.named_parameters())[name]
+            exp_p = dict(expected.named_parameters())[name]
+            torch.testing.assert_close(actual_p, exp_p, rtol=0, atol=0)
+            assert actual_p.data_ptr() == ptrs[name]
+
+
+def test_tied_vocab_embedding_and_lm_head_reuse_load_plan(
+    default_vllm_config, dist_init
+):
+    shapes = {"embed.weight": ((50, 8), BF16)}
+
+    def make():
+        model = _Toy()
+        model.embed = VocabParallelEmbedding(
+            num_embeddings=50,
+            embedding_dim=8,
+            params_dtype=BF16,
+            padding_size=64,
+        )
+        model.lm_head = ParallelLMHead(
+            num_embeddings=50,
+            embedding_dim=8,
+            bias=False,
+            params_dtype=BF16,
+            padding_size=64,
+        )
+        model.lm_head.tie_weights(model.embed)
+        return model
+
+    model = _cold_start(make, _checkpoint(shapes, seed=0))
+    assert model.lm_head.weight is model.embed.weight
+    address = model.embed.weight.data_ptr()
+    plan = None
+    for seed in (1, 2):
+        with torch.no_grad():
+            model.embed.weight[50:].fill_(float("nan"))
+        start_reload(model)
+        if plan is None:
+            plan = _plan(model, shapes)
+            assert plan.get_dest("embed.weight") is not None
+        weights = _checkpoint(shapes, seed=seed)
+        _planned_reload(model, plan, weights)
+        expected = _cold_start(make, weights)
+        torch.testing.assert_close(
+            model.embed.weight, expected.embed.weight, rtol=0, atol=0
+        )
+        assert model.lm_head.weight is model.embed.weight
+        assert model.embed.weight.data_ptr() == address
 
 
 @pytest.mark.parametrize("tp_rank", [0, 1])

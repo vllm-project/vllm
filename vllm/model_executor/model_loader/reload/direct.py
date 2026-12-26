@@ -15,14 +15,18 @@ the record and is not checked itself), except tensors owned by another model
 and those preserved by level 2 sleep (`--sleep-preserve-parameter-names`).
 `finish` checks it before rerunning PWAL, which would otherwise reprocess the
 kept runtime bytes of a parameter the update left out.
-`allow_partial_updates` (weight transfer config) checks only `fill_on_reload` ones,
-and a linear or MoE layer the update left out whole keeps its runtime bytes
-and skips PWAL; one left out in part raises.
-A parameter flagged `fill_on_reload` must also be delivered whole: `begin`
+`allow_partial_updates` (weight transfer config) checks only legacy
+`fill_on_reload` ones, and a linear or MoE layer the update left out whole
+keeps its runtime bytes and skips PWAL; one left out in part raises.
+A parameter declaring `padding_specs` has only its padding slices refilled at
+`finish` before PWAL (and only when updated, never when left out by a partial
+update or preserved by level 2 sleep), leaving valid checkpoint regions
+untouched so omitted shards remain detectable by weight checkers. Legacy
+parameters flagged `fill_on_reload` must still be delivered whole: `begin`
 zero-fills each such tensor this model owns whole, as its checkpoint-layout
 view (padding the loaders skip or fill, and a load plan skips loader fills);
-a tensor shared with another model (draft and target) is zeroed only by its
-owner's `begin`.
+a tensor shared with another model (draft and target) is filled only by its
+owner.
 """
 
 import weakref
@@ -39,6 +43,8 @@ from vllm.model_executor.utils import (
     is_weights_pre_processed,
     storage_view,
 )
+
+from .padding import fill_padding_regions, get_padding_specs
 
 logger = init_logger(__name__)
 
@@ -194,7 +200,8 @@ def _check_update_complete(
         return set(), set()
     if not required:  # dummy start: the first update sets what is required
         model._required_params = loaded
-        return set(), set()
+        params = dict(model.named_parameters(remove_duplicate=False))
+        return {id(params[n]) for n in loaded if n in params}, set()
     preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
     params = dict(model.named_parameters(remove_duplicate=False))
     covered = {params.get(n, n) for n in loaded}
@@ -214,9 +221,17 @@ def _check_update_complete(
     )
     left_out: set[int] = set()
     if allow_partial:
-        # `begin` zero-filled these, so even a partial update must resend them
+        # `begin` zero-filled legacy `fill_on_reload` params, so even a partial
+        # update must resend them; `padding_specs` params are filled at `finish`
+        # only when updated, so they may be left out safely.
         left_out = {id(params[n]) for n in missing if n in params}
-        missing = [n for n in missing if getattr(params.get(n), "fill_on_reload", 0)]
+        missing = [
+            n
+            for n in missing
+            if (p := params.get(n)) is not None
+            and getattr(p, "fill_on_reload", False)
+            and not get_padding_specs(p)
+        ]
     if missing:
         raise RuntimeError(
             f"direct reload: the update did not load {len(missing)} parameters "
@@ -431,9 +446,15 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
             t.__dict__.pop(k, None)
         t.__dict__.update(t._ckpt[2])
         if getattr(t, "fill_on_reload", False):
-            # Reset padding: loaders skip it or fill it, and a load plan skips
-            # loader fills. Erases the checkpoint region too.
-            t.data.zero_()
+            if get_padding_specs(t):
+                logger.warning_once(
+                    "Parameter has both padding_specs and legacy "
+                    "fill_on_reload=True; padding_specs takes precedence.",
+                    scope="process",
+                )
+            else:
+                # Legacy fallback: reset whole tensor for params without PaddingSpec.
+                t.data.zero_()
     logger.info(
         "direct reload: %d tensors viewed back to checkpoint layout", len(views)
     )
@@ -459,6 +480,25 @@ def finish_direct_reload(
     if device.type != "cpu":
         torch.accelerator.synchronize()  # engines may write on other streams
     skip = _keep_left_out(model, sent, left_out)
+
+    # Refill declared PaddingSpec slices on updated owned tensors in their
+    # checkpoint layout before PWAL. Left-out and sleep-preserved unloaded
+    # tensors are untouched.
+    preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
+    skip_padding = set(left_out)
+    if preserved:
+        skip_padding.update(
+            id(p)
+            for n, p in model.named_parameters(remove_duplicate=False)
+            if id(p) not in sent and any(fnmatchcase(n, pat) for pat in preserved)
+        )
+    padded_tensors = [
+        t
+        for _, t in loadable_tensors(model)
+        if _owned(model, t) and id(t) not in skip_padding and get_padding_specs(t)
+    ]
+    if padded_tensors:
+        fill_padding_regions(padded_tensors)
 
     # One-shot "already processed" guards would make the rerun below a no-op
     # and leave the freshly written checkpoint layout in place. Only quant
