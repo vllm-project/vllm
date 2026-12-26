@@ -756,6 +756,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_weight_scale, {"weight_loader": scale_weight_loader})
         w2_weight_scale.quant_method = "block"
 
+        # FP8 checkpoints with MXFP4 experts (`expert_dtype: mxfp4`) store
+        # scales as `weight_scale_inv`; alias that name onto the same
+        # parameters so native and Transformers-backend loading share it.
+        for name in ("w13_weight_scale", "w2_weight_scale"):
+            move_parameter(layer, name, f"{name}_inv")
+            getattr(layer, name).runtime_name = name
+
         if self.moe.has_bias:
             w13_bias = torch.nn.Parameter(
                 torch.zeros(
