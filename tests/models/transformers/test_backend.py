@@ -1467,12 +1467,9 @@ class _LoadPathStub(nn.Module):
     _drop_ignored_unexpected = Base._drop_ignored_unexpected
 
 
-def _stub_for(
-    model: nn.Module, *conversions, fp8_block_size: list[int] | None = None
-) -> _LoadPathStub:
+def _stub_for(model: nn.Module, *conversions) -> _LoadPathStub:
     """A stub whose `self.model` is `model`, loading with `conversions`."""
     stub = _LoadPathStub()
-    stub.fp8_block_size = fp8_block_size
     stub.config = PreTrainedConfig()
     stub.model = model
     model.base_model_prefix = "model"
@@ -1673,7 +1670,7 @@ def test_joining_into_a_quantized_module_is_rejected():
 
 
 def _experts_stub(
-    converter: WeightConverter, hidden_size=32, quant_config=None, **kwargs
+    converter: WeightConverter, hidden_size=32, **kwargs
 ) -> _LoadPathStub:
     """4 fused `mlp.experts` of intermediate size 64, loading with `converter`."""
     model = nn.Module()
@@ -1685,15 +1682,9 @@ def _experts_stub(
         intermediate_size=64,
         prefix="model.mlp.experts",
         routed_experts_cls=TransformersRoutedExperts,
-        quant_config=quant_config,
         **kwargs,
     )
-    block_size = quant_config.weight_block_size if quant_config else None
-    return _stub_for(model, converter, fp8_block_size=block_size)
-
-
-def _fp8(block_size: list[int] | None = None) -> Fp8Config:
-    return Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=block_size)
+    return _stub_for(model, converter)
 
 
 _CHECK_DIMS_CASES = {
@@ -1707,69 +1698,51 @@ _CHECK_DIMS_CASES = {
 
 
 @requires_transpose
-@pytest.mark.parametrize("block_fp8", [False, True])
 @pytest.mark.parametrize(
     ("proj", "shape", "experts_transposed", "loads_transposed"),
     list(_CHECK_DIMS_CASES.values()),
     ids=list(_CHECK_DIMS_CASES),
 )
 def test_convert_weights_transposes_fused_experts(
-    proj,
-    shape,
-    experts_transposed,
-    loads_transposed,
-    block_fp8,
-    dist_init,
-    default_vllm_config,
+    proj, shape, experts_transposed, loads_transposed, dist_init, default_vllm_config
 ):
     """Qwen3-VL-MoE's `Transpose(check_dims=True)` transposes fused experts unless
     they are already in Transformers' layout, sized from vLLM's experts, also into
-    experts that vLLM loads transposed. An FP8 checkpoint's block scales follow."""
+    experts that vLLM loads transposed."""
     name = f"mlp.experts.{proj}"
     check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
     stub = _experts_stub(
         WeightConverter(name, name, operations=[check_dims]),
         is_fused_checkpoint_transposed=experts_transposed,
-        quant_config=_fp8([32, 32]) if block_fp8 else None,
     )
-    tensors = {"": torch.rand(shape)}
-    if block_fp8:
-        tensors[""] = tensors[""].to(torch.float8_e4m3fn)
-        tensors["_scale_inv"] = torch.rand(shape[0], shape[1] // 32, shape[2] // 32)
+    tensor = torch.rand(shape)
 
-    Base.load_weights(stub, [(f"model.{name}{k}", t) for k, t in tensors.items()])
+    Base.load_weights(stub, [(f"model.{name}", tensor)])
 
     experts = stub.model.mlp.experts.routed_experts
-    weight = "w2_weight" if proj == "down_proj" else "w13_weight"
-    for suffix, tensor in tensors.items():
-        param = getattr(experts, f"{weight}{suffix}")
-        assert torch.equal(param, tensor.mT if loads_transposed else tensor)
+    param = experts.w2_weight if proj == "down_proj" else experts.w13_weight
+    torch.testing.assert_close(param, tensor.mT if loads_transposed else tensor)
 
 
 @requires_transpose
 @pytest.mark.parametrize(
-    ("shape", "dtype", "quant_config", "kept"),
-    [
-        ((4, 32, 128), torch.float8_e4m3fn, _fp8(), False),
-        ((4, 128, 32), torch.float8_e4m3fn, _fp8(), True),
-        ((4, 32, 128), torch.bfloat16, _fp8([32, 32]), False),
-    ],
-    ids=["released", "saved_by_transformers", "unquantized_into_block_fp8"],
+    ("shape", "kept"),
+    [((4, 32, 128), False), ((4, 128, 32), True)],
+    ids=["released", "saved_by_transformers"],
 )
 def test_convert_weights_into_quantized_experts(
-    shape, dtype, quant_config, kept, dist_init, default_vllm_config
+    shape, kept, dist_init, default_vllm_config
 ):
     """Converting into quantized fused experts is rejected like converting into other
     quantized layers, unless the converter leaves the tensor as it is (Qwen3-VL-MoE's
-    `check_dims` on experts already in Transformers' layout) or transposes a block FP8
-    one (above)."""
+    `check_dims` on experts already in Transformers' layout)."""
     name = "mlp.experts.gate_up_proj"
     check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
     convert = _experts_stub(
         WeightConverter(name, name, operations=[check_dims]),
-        quant_config=quant_config,
+        quant_config=Fp8Config(is_checkpoint_fp8_serialized=True),
     )._apply_conversion_mapping
-    weight = (f"model.{name}", torch.rand(shape).to(dtype))
+    weight = (f"model.{name}", torch.rand(shape).to(torch.float8_e4m3fn))
 
     if kept:
         assert dict(convert([weight]))[weight[0]] is weight[1]
@@ -1778,19 +1751,49 @@ def test_convert_weights_into_quantized_experts(
             list(convert([weight]))
 
 
-@requires_transpose
-def test_ambiguous_block_scales_are_rejected(dist_init, default_vllm_config):
-    """The 2 x 2 block scales of a 48 x 64 weight fit both of its layouts."""
-    name = "mlp.experts.down_proj"
+def _block_fp8_experts_stub(name: str) -> _LoadPathStub:
+    """Experts quantized in 32 x 32 blocks, loading `name` like Qwen3-VL-MoE's."""
     check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
-    convert = _experts_stub(
-        WeightConverter(name, name, operations=[check_dims]),
-        hidden_size=48,
-        quant_config=_fp8([32, 32]),
-    )._apply_conversion_mapping
+    converter = WeightConverter(name, name, operations=[check_dims])
+    fp8 = Fp8Config(weight_block_size=[32, 32])
+    stub = _experts_stub(converter, hidden_size=48, quant_config=fp8)
+    stub.fp8_block_size = fp8.weight_block_size
+    Base._create_hf_to_vllm_mapper(stub)
+    return stub
+
+
+@requires_transpose
+@pytest.mark.parametrize("stored_transposed", [False, True])
+def test_block_scales_are_transposed_with_their_fp8_weight(
+    stored_transposed, dist_init, default_vllm_config
+):
+    """Both load the same whether stored in Transformers' layout or transposed."""
+    name = "mlp.experts.gate_up_proj"
+    stub = _block_fp8_experts_stub(name)
+    weight = torch.rand(4, 128, 48).to(torch.float8_e4m3fn)
+    scales = torch.rand(4, 4, 2)
+    weights = {f"model.{name}": weight, f"model.{name}_scale_inv": scales}
+    if stored_transposed:
+        weights = {name: tensor.mT for name, tensor in weights.items()}
+
+    Base.load_weights(stub, weights.items())
+
+    experts = stub.model.mlp.experts.routed_experts
+    assert torch.equal(experts.w13_weight, weight)
+    assert torch.equal(experts.w13_weight_scale_inv, scales)
+
+
+@requires_transpose
+def test_untransposable_block_fp8_tensors_are_rejected(dist_init, default_vllm_config):
+    """The 2 x 2 block scales of a 48 x 64 weight fit both of its layouts, and an
+    unquantized weight can't load into quantized experts."""
+    name = "mlp.experts.down_proj"
+    convert = _block_fp8_experts_stub(name)._apply_conversion_mapping
 
     with pytest.raises(ValueError, match="fit both layouts"):
         list(convert([(f"model.{name}_scale_inv", torch.rand(4, 2, 2))]))
+    with pytest.raises(ValueError, match="quantized module is not supported"):
+        list(convert([(f"model.{name}", torch.rand(4, 64, 48))]))
 
 
 def test_convert_weights_skips_transpose_before_transformers_5_21(monkeypatch):
