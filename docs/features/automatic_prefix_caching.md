@@ -45,7 +45,7 @@ Both modes automatically deprioritize superseded Mamba checkpoints in multi-turn
 - **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
 - **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
 
-Snapshot mode applies the same rule to whole snapshots: superseded snapshots are evicted first, in FIFO order, and the rest in LRU order. On a dedicated `kv_consumer` whose connector supplies the state, the immediate predecessor is superseded, too, because the prefill node serves rollbacks. Evicting a shared snapshot's state preserves the KV blocks its children need. Context KV of DFlash and DSpark drafters belongs to no snapshot: its blocks are evicted one by one in LRU order, as in block mode.
+Snapshot mode applies the same rule to whole snapshots: superseded snapshots are evicted first, in FIFO order, and the rest in LRU order. On a dedicated `kv_consumer` whose connector supplies the state, the immediate predecessor is superseded, too, because the prefill node serves rollbacks. Evicting a shared snapshot's state preserves the KV blocks its children need. Context KV of DFlash-family drafters belongs to no snapshot: its blocks are evicted one by one in LRU order, as in block mode.
 With sliding-window attention, the oldest snapshots of a conversation can go before others that were used less recently, because only they still need the blocks in front of the newer windows. A snapshot where several cached branches part stays until only one of them is left, as a branch that loses its end resumes there.
 
 ### FlashInfer ReplaySSM
@@ -134,7 +134,7 @@ Choose the mode with `--prefix-caching-mode`:
 - `block` uses block-level matching and eviction in the local cache. Both modes check that remote loads cover all required cache groups.
 
 The mode does not enable prefix caching; `--no-enable-prefix-caching` turns off both.
-In `snapshot` mode, the engine logs the mode in use at startup. The `prefix_caching_mode` label of `vllm:cache_config_info` shows the setting, not the mode in use.
+In `snapshot` mode, the engine logs the mode in use at startup. The `prefix_caching_mode` label of `vllm:cache_config_info` can show `snapshot` while block mode is in use.
 
 Without memory pressure, hits usually match block mode. Under pressure the two modes evict different blocks, so a hit can be shorter or longer. On hybrid and sliding-window models, states are also saved and freed at slightly different points. Block mode can also build a sliding window from blocks that different requests saved. Snapshot mode does not, so the first request that would need such a window gets a shorter hit. Idle snapshot blocks count as free, so admission and `vllm:kv_cache_usage_perc` keep their meaning. `BlockRemoved` is sent when the last cached copy of a key is gone, one event per copy. With `kv_cache_report_mode="full"`, a hit re-sends `BlockStored` without adding a copy.
 
