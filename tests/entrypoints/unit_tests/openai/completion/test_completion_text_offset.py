@@ -39,7 +39,7 @@ from vllm.entrypoints.openai.completion.serving import (
 )
 from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob
-from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.outputs import CompletionOutput, RequestOutput, WeightVersionSpan
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import TokenizeParams
@@ -1094,7 +1094,9 @@ async def test_stream_echo_without_logprobs_skips_prompt_padding(
             assert all(c["logprobs"] is None for c in json.loads(data)["choices"])
 
 
-def _echo_only_output() -> RequestOutput:
+def _echo_only_output(
+    finish_reason: str = "length", stop_reason: int | str | None = None
+) -> RequestOutput:
     """Echo-only: the engine still samples one token, which the response drops."""
     return RequestOutput(
         request_id="r",
@@ -1108,7 +1110,9 @@ def _echo_only_output() -> RequestOutput:
                 token_ids=[7],
                 cumulative_logprob=None,
                 logprobs=None,
-                finish_reason="length",
+                finish_reason=finish_reason,
+                stop_reason=stop_reason,
+                weight_versions=[WeightVersionSpan("v1", 0, 1)],
             )
         ],
         finished=True,
@@ -1122,13 +1126,25 @@ def _echo_only_request(stream: bool) -> CompletionRequest:
         max_tokens=0,
         echo=True,
         return_token_ids=True,
+        return_weight_versions=True,
         stream=stream,
     )
 
 
-def test_echo_only_usage_omits_the_internal_sample():
+# How the internal sample can end the request: an ordinary token, EOS, a
+# `stop_token_ids` entry, or a stop string.
+ECHO_ONLY_SAMPLE_FINISHES = [
+    ("length", None),
+    ("stop", None),
+    ("stop", 7),
+    ("stop", "!"),
+]
+
+
+@pytest.mark.parametrize("finish_reason,stop_reason", ECHO_ONLY_SAMPLE_FINISHES)
+def test_echo_only_response_omits_the_internal_sample(finish_reason, stop_reason):
     response = _serving().request_output_to_completion_response(
-        [_echo_only_output()],
+        [_echo_only_output(finish_reason, stop_reason)],
         _echo_only_request(stream=False),
         "r",
         0,
@@ -1141,18 +1157,25 @@ def test_echo_only_usage_omits_the_internal_sample():
     assert response.usage.completion_tokens == 0
     assert response.usage.total_tokens == len(PROMPT_IDS)
     assert response.choices[0].token_ids == []
+    assert response.choices[0].finish_reason == "length"
+    assert response.choices[0].stop_reason is None
+    assert response.choices[0].weight_versions == []
 
 
 @pytest.mark.asyncio
-async def test_stream_echo_only_usage_omits_the_internal_sample():
+@pytest.mark.parametrize("finish_reason,stop_reason", ECHO_ONLY_SAMPLE_FINISHES)
+async def test_stream_echo_only_response_omits_the_internal_sample(
+    finish_reason, stop_reason
+):
     async def results():
-        yield 0, _echo_only_output()
+        yield 0, _echo_only_output(finish_reason, stop_reason)
 
     request = _echo_only_request(stream=True)
     request.stream_options = StreamOptions(include_usage=True)
 
     usage = None
     chunk_token_ids = None
+    final_choice = None
     async for line in _serving().completion_stream_generator(
         request,
         [tokens_input(PROMPT_IDS, prompt="Hi")],
@@ -1173,11 +1196,17 @@ async def test_stream_echo_only_usage_omits_the_internal_sample():
         for choice in chunk["choices"]:
             if choice.get("token_ids") is not None:
                 chunk_token_ids = choice["token_ids"]
+            if choice.get("finish_reason") is not None:
+                final_choice = choice
 
     assert usage is not None
     assert usage["completion_tokens"] == 0
     assert usage["total_tokens"] == len(PROMPT_IDS)
     assert chunk_token_ids == []
+    assert final_choice is not None
+    assert final_choice["finish_reason"] == "length"
+    assert final_choice["stop_reason"] is None
+    assert final_choice["weight_versions"] == []
 
 
 def _echo_with_ids_output() -> RequestOutput:
