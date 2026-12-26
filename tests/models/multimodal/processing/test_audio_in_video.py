@@ -299,3 +299,143 @@ def test_audio_in_video_metadata_only(
     )
     assert raw_delta == remote_delta
     torch.testing.assert_close(raw_positions, remote_positions)
+
+
+@pytest.mark.parametrize("fps", [2.0, 0.5, 0.25])
+def test_qwen2_5_omni_audio_in_video_sparse_grids_match_hf(fps: float) -> None:
+    """With fps < 1, consecutive grids are more than one 2 s chunk apart. The
+    prompt layout and the M-RoPE positions of the interleaved chunks must still
+    follow HF."""
+    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
+        Qwen2_5OmniPreTrainedModelForConditionalGeneration as HFModel,
+    )
+
+    from vllm.model_executor.models.qwen2_5_omni_thinker import (
+        Qwen2_5OmniThinkerForConditionalGeneration as Model,
+    )
+
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-Omni-3B",
+        limit_mm_per_prompt={"audio": 1, "image": 0, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    config = processor.info.get_hf_config()
+    rng = np.random.RandomState(0)
+    video = random_video(rng, 8, 9, 64, 65)
+    # The audio track spans the same time as the sampled frames.
+    num_samples = int(len(video) / fps * 16000)
+    audio, _ = random_audio(rng, num_samples, num_samples + 1, 16000)
+    prompt = "<|vision_bos|><|VIDEO|><|vision_eos|>"
+    out = processor(
+        prompt,
+        mm_items=processor.info.parse_mm_data(
+            {"video": [video], "audio": [(audio, 16000)]}
+        ),
+        hf_processor_mm_kwargs={"use_audio_in_video": True, "fps": fps},
+    )
+
+    hf_inputs = processor.info.get_hf_processor()(
+        text=prompt,
+        audio=[audio],
+        videos=[torch.from_numpy(video).permute(0, 3, 1, 2)],
+        audio_from_video_indices=[0],
+        use_audio_in_video=True,
+        fps=fps,
+        return_tensors="pt",
+    )
+    hf_ids = hf_inputs["input_ids"][0].tolist()
+    assert out["prompt_token_ids"] == hf_ids
+
+    hf_model = HFModel.__new__(HFModel)
+    torch.nn.Module.__init__(hf_model)
+    hf_model.config = config
+    hf_model.spatial_merge_size = config.vision_config.spatial_merge_size
+    hf_positions, _ = hf_model.get_rope_index(
+        hf_inputs["input_ids"],
+        video_grid_thw=hf_inputs["video_grid_thw"],
+        attention_mask=hf_inputs["attention_mask"],
+        use_audio_in_video=True,
+        audio_seqlens=hf_inputs["feature_attention_mask"].sum(-1),
+        second_per_grids=torch.as_tensor(hf_inputs["video_second_per_grid"]),
+    )
+    # Positions of the interleaved chunks, between <|audio_bos|> and <|audio_eos|>
+    bos = hf_ids.index(config.audio_start_token_id)
+    eos = hf_ids.index(config.audio_end_token_id)
+    expected = hf_positions[:, 0, bos + 1 : eos]
+
+    features = [
+        MultiModalFeatureSpec(
+            data=out["mm_kwargs"][modality][0],
+            modality=modality,
+            identifier=modality,
+            mm_position=out["mm_placeholders"][modality][0],
+        )
+        for modality in ("video", "audio")
+    ]
+    model = Model.__new__(Model)  # type: ignore[type-abstract]
+    setattr(model, "config", config)  # noqa: B010
+    [video_data] = [
+        data
+        for _, modality, data in model.iter_mm_features(features)
+        if modality == "video"
+    ]
+    positions, num_tokens = model._compute_interleaved_positions(
+        int(hf_positions[0, 0, bos]) + 1, video_data
+    )
+
+    assert num_tokens == eos - bos - 1
+    torch.testing.assert_close(torch.from_numpy(positions), expected)
+
+
+@pytest.mark.parametrize(
+    ("second_per_grid", "grid_t", "audio_len"),
+    [
+        (1.0, 4, 300),
+        (4.0, 4, 400),
+        (7.5, 16, 3000),
+        # Float edge case: the grid times of float32 and float64 arithmetic
+        # fall on different sides of a chunk boundary.
+        (60 / 29, 30, 1500),
+    ],
+)
+def test_qwen2_5_omni_audio_in_video_prompt_matches_positions(
+    second_per_grid: float, grid_t: int, audio_len: int
+) -> None:
+    """Every interleaved token gets a position of its own modality."""
+    from vllm.model_executor.models.qwen2_5_omni_thinker import (
+        Qwen2_5OmniThinkerForConditionalGeneration as Model,
+    )
+    from vllm.model_executor.models.qwen2_5_omni_thinker import (
+        Qwen2_5OmniThinkerMultiModalProcessor as Processor,
+    )
+
+    config = build_model_context("Qwen/Qwen2.5-Omni-3B").model_config.hf_config
+    grid_thw = [grid_t, 4, 4]
+    ids = Processor.omni_get_updates_use_audio_in_video(
+        config, audio_len, grid_thw, second_per_grid
+    )[1:-1]
+
+    model = Model.__new__(Model)  # type: ignore[type-abstract]
+    setattr(model, "config", config)  # noqa: B010
+    positions, num_tokens = model._compute_interleaved_positions(
+        0,
+        {
+            "grid_t": grid_t,
+            "grid_h": 2,
+            "grid_w": 2,
+            "t_factor": second_per_grid * 25,
+            "second_per_grid_t": second_per_grid,
+            "audio_feature_length": 4 * audio_len - 1,
+        },
+    )
+
+    ids_tensor = torch.tensor(ids)
+    positions_tensor = torch.from_numpy(positions)
+    assert num_tokens == len(ids)
+    audio = positions_tensor[:, ids_tensor == config.audio_token_index]
+    torch.testing.assert_close(audio, torch.arange(audio_len).expand(3, -1))
+    video = positions_tensor[:, ids_tensor == config.video_token_index]
+    assert torch.all(video[0].diff() >= 0)
+    torch.testing.assert_close(
+        video[1:], torch.tensor([[0, 0, 1, 1], [0, 1, 0, 1]]).repeat(1, grid_t)
+    )
