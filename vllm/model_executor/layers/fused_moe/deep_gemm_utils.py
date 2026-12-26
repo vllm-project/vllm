@@ -255,6 +255,7 @@ def _fwd_kernel_ep_scatter_2(
     offset_in = tl.arange(0, HIDDEN_SIZE_PAD)
     mask = offset_in < HIDDEN_SIZE
 
+    recv_x_stride0 = recv_x_stride0.to(tl.int64)
     output_tensor_stride0 = output_tensor_stride0.to(tl.int64)
 
     if PACK_UE8M0:

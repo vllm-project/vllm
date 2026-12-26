@@ -28,6 +28,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
     deepgemm_moe_permute,
     ep_gather,
+    ep_scatter,
 )
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
     _fp8_workspace_shape,
@@ -108,6 +109,41 @@ def test_grouped_output_uses_64_bit_row_offsets():
     weights = torch.ones((3, 1), device="cuda")
     ep_gather(inputs, ids, weights, None, None, output)
     torch.testing.assert_close(output, inputs, rtol=0, atol=0)
+
+
+def test_ep_scatter_uses_64_bit_input_row_offsets():
+    hidden_size = 7168
+    source_row = (1 << 31) // hidden_size + 1
+    num_tokens = source_row + 1
+    recv_x = torch.empty(
+        (num_tokens, hidden_size), device="cuda", dtype=torch.float8_e4m3fn
+    )
+    recv_x[source_row] = 1
+    recv_x_scale = torch.ones((num_tokens, hidden_size // 128), device="cuda")
+    recv_topk = torch.full((num_tokens, 1), -1, device="cuda", dtype=torch.int64)
+    recv_topk[source_row] = 0
+    output = torch.zeros((128, hidden_size), device="cuda", dtype=recv_x.dtype)
+    output_scale = torch.zeros((128, hidden_size // 128), device="cuda")
+
+    ep_scatter(
+        recv_x=recv_x,
+        recv_x_scale=recv_x_scale,
+        recv_topk=recv_topk,
+        num_recv_tokens_per_expert=torch.ones(1, device="cuda", dtype=torch.int32),
+        expert_map=None,
+        expert_start_loc=torch.empty(1, device="cuda", dtype=torch.int32),
+        output_tensor=output,
+        output_tensor_scale=output_scale,
+        m_indices=torch.full((128,), -1, device="cuda", dtype=torch.int32),
+        output_index=torch.empty((num_tokens, 1), device="cuda", dtype=torch.int32),
+    )
+
+    torch.testing.assert_close(
+        output[0].float(), recv_x[source_row].float(), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        output_scale[0], recv_x_scale[source_row], rtol=0, atol=0
+    )
 
 
 @pytest.mark.parametrize("num_rows", [3, 511, 512, 8193])
