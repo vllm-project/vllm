@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
@@ -144,6 +145,8 @@ class InputBatch:
         input_buffers: InputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+        for_capture: bool = False,
+        cg_mode: "CUDAGraphMode | None" = None,
         uniform_token_count: int | None = None,
         is_prefill: bool = False,
         num_reqs_after_padding: int | None = None,
@@ -211,23 +214,13 @@ class InputBatch:
         seq_lens_cpu_upper_bound = torch.from_numpy(
             np.pad(num_scheduled_tokens, (0, num_reqs_after_padding - num_reqs))
         )
-        if is_prefill:
-            # PCP derives rank-local seq_lens from local_end_positions + 1;
-            # all-zero positions would collapse seq_lens to 1 < query_len.
-            local_pos = np.arange(num_tokens, dtype=np.int64) - np.repeat(
-                query_start_loc_np[:num_reqs], num_scheduled_tokens
-            )
-            positions[:num_tokens].copy_(torch.from_numpy(local_pos))
-            prefill_len_np = num_scheduled_tokens.copy()
-            is_prefilling_np = np.ones(num_reqs, dtype=np.bool_)
-            has_prefill = True
-            decode_graph_eligible = False
-        else:
-            prefill_len_np = np.zeros(num_reqs, dtype=np.int32)
-            is_prefilling_np = np.zeros(num_reqs, dtype=np.bool_)
-            has_prefill = False
-            decode_graph_eligible = True
-
+        # For FULL graphs, FA3 combine kernel tile scheduler is frozen at
+        # capture time. Scheduler choice depends on max_query_len; using the
+        # per-request average (ceil(num_tokens/num_reqs)) causes scheduler
+        # mismatch when replaying a single large request. Use num_tokens as
+        # the upper bound to ensure scheduler matches replay reality (#62626).
+        if for_capture and cg_mode == CUDAGraphMode.FULL:
+            seq_lens_cpu_upper_bound[:] = num_tokens
         return cls(
             req_ids=req_ids,
             num_reqs=num_reqs,
