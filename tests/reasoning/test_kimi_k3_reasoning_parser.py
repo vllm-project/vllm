@@ -551,6 +551,32 @@ def test_streaming_closed_think_channel_is_unchanged():
     assert content == "answer"
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        ["Hello", "<", RESPONSE_CLOSE, MESSAGE_CLOSE],
+        ["<", RESPONSE_CLOSE + MESSAGE_CLOSE],
+        ["a <|", CLOSE, "response", SEP, MESSAGE_CLOSE],
+    ],
+    ids=["lt-then-closers", "lt-then-both-closers", "partial-marker-then-split-closer"],
+)
+def test_streaming_reply_ending_in_marker_prefix_matches_parse(reply):
+    # A reply ending in a prefix of a closing marker is held back until the
+    # closer arrives, then streamed once.
+    chunks = ["step", THINK_CLOSE, RESPONSE_OPEN, *reply]
+    request = ChatCompletionRequest(model="test-model", messages=[])
+    _, expected, _ = ReasoningOnlyParser(_dummy_tokenizer()).parse(
+        "".join(chunks), request
+    )
+
+    reasoning, content = _stream(
+        ReasoningOnlyParser(_dummy_tokenizer()), chunks, prompt_token_ids=OPEN_IDS
+    )
+
+    assert reasoning == "step"
+    assert content == expected
+
+
 class StructuralTokenizer(DummyTokenizer):
     """Response markers get their own ids too; the same text inside a longer
     string is ordinary characters, as with K3's special tokens."""
