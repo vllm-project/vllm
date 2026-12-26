@@ -225,7 +225,7 @@ class SchedulerInterface(ABC):
     @abstractmethod
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
-    ) -> bool:
+    ) -> bool | None:
         """Reset the prefix cache for KV cache.
 
         This is particularly required when the model weights are live-updated.
@@ -236,6 +236,10 @@ class SchedulerInterface(ABC):
                 will only reset the KV prefix cache when there is no running request
                 taking KV cache.
             reset_connector: If True, also reset any KV connector state.
+
+        Returns:
+            True on success, False on failure, or None when the KV connector
+            does not support resetting its cache.
 
         """
         raise NotImplementedError
