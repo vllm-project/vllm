@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from vllm.model_executor.layers.mamba.abstract import MambaBase, ReplaySSMPlan
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import FlashInferReplayLayerAux
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -47,29 +48,14 @@ def assign_replayssm_decode_planners(
             if layer.use_flashinfer_replayssm
             and layer.mamba_config.enable_stochastic_rounding
         )
-    _bind_replayssm_rand_seeds(forward_context, seeded)
-
-
-def _bind_replayssm_rand_seeds(
-    forward_context: Mapping[str, Any], names: list[str]
-) -> None:
-    """Give each layer one slot of a shared Philox seed buffer.
-
-    The first executed layer refreshes the whole buffer with one launch per
-    step instead of every layer drawing its own seed.
-    """
-    if not names:
-        return
-    layers = [forward_context[name] for name in sorted(names, key=extract_layer_index)]
-    device = layers[0].kv_cache[1].device
-    seeds = layers[0]._replayssm_rand_seeds
-    # Extensible caches rebind after capture. Keep the captured address.
-    if seeds is None or seeds.numel() != len(layers) or seeds.device != device:
-        seeds = torch.zeros(len(layers), dtype=torch.int64, device=device)
-    for slot, layer in enumerate(layers):
-        layer._replayssm_rand_seed = seeds[slot : slot + 1]
-        layer._replayssm_rand_seeds = None
-    layers[0]._replayssm_rand_seeds = seeds
+    if seeded:
+        seeded.sort(key=extract_layer_index)
+        first = forward_context[seeded[0]]
+        slots = FlashInferReplayLayerAux.bind(
+            len(seeded), first.kv_cache[1].device, first._replayssm_aux
+        )
+        for name, aux in zip(seeded, slots):
+            forward_context[name]._replayssm_aux = aux
 
 
 def _reinterpret_u64_as_i64(value: int) -> int:
