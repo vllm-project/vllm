@@ -93,6 +93,8 @@ def _assign_draft_token_budget_kernel(
                 mask=mask,
                 other=0.0,
             )
+            # Keep invalid probabilities and negative zero out of the bit ranking.
+            prob = tl.where((prob > 0.0) & (prob <= 1.0), prob, 0.0)
             survival *= prob
             bits = tl.where(step < capacity, survival.to(tl.int32, bitcast=True), -1)
             tl.store(survival_ptr + reqs * NUM_STEPS + step, bits, mask=mask)
@@ -252,6 +254,10 @@ def build_cost_tables_from_curves(
     return draft_table, verify_table
 
 
+def _valid_confidences(probs: np.ndarray) -> np.ndarray:
+    return (probs >= 0.0) & (probs <= 1.0)
+
+
 class UndraftedConfidence:
     """Per-slot, per-position confidence estimates for positions an early drafting
     stop skipped: the running mean of the slot's confidences at that position over
@@ -278,7 +284,10 @@ class UndraftedConfidence:
         if len(slots) == 0:
             return
         drafted = np.arange(self.sums.shape[1]) < num_drafted[slots][:, None]
-        observed = np.where(drafted, confidences[slots], 0.0)
+        # A bad observation must not poison future estimates for other requests.
+        probs = confidences[slots]
+        drafted &= _valid_confidences(probs)
+        observed = np.where(drafted, probs, 0.0)
         self.sums[slots] += observed
         self.counts[slots] += drafted
         self.population_sums += observed.sum(axis=0)
@@ -604,7 +613,9 @@ class AdaptiveVerificationManager:
                 self._stale_num_drafted[self._stale_idx].np[slots],
                 self._undrafted.mean(slots),
             )
-        survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
+        survival_probability = stale_confidences.astype(np.float64)
+        survival_probability[~_valid_confidences(survival_probability)] = 0.0
+        np.multiply.accumulate(survival_probability, axis=1, out=survival_probability)
         steps = np.arange(self.num_speculative_steps)
         valid = steps[None, :] < scheduled_drafts[:, None]
         scores = np.sort(survival_probability[valid])[::-1]

@@ -345,6 +345,17 @@ def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
     assert num_tokens == 3  # Two non-draft tokens and one admitted draft.
 
 
+@pytest.mark.parametrize("invalid", [np.nan, np.inf, 1.1])
+def test_invalid_stale_confidence_does_not_hide_other_requests(invalid):
+    manager = make_manager(
+        np.array([[invalid, invalid], [0.9, 0.9]], dtype=np.float32), np.ones(7)
+    )
+    num_tokens = manager.get_num_tokens(
+        np.array([3, 3]), np.array([2, 2]), np.arange(2)
+    )
+    assert num_tokens == 4  # Two target tokens and two drafts with positive survival.
+
+
 def test_draft_stop_params_price_one_draft_position(monkeypatch):
     """With draft early exit, each step hands the drafter the tokens one more draft
     position must add (the drafter's cost over k, at the step's best tokens per ms)
@@ -422,6 +433,15 @@ def test_undrafted_confidence_averages_drafted_positions():
     assert estimates.mean(np.array([0]))[0] == pytest.approx(expected)
     estimates.reset(0)
     assert estimates.mean(np.array([0]))[0] == pytest.approx(population)
+
+
+def test_invalid_observations_do_not_poison_undrafted_estimates():
+    estimates = UndraftedConfidence(max_num_reqs=3, num_steps=2)
+    confidences = np.array([[np.nan, 0.0], [0.8, 0.8]])
+    estimates.update(confidences, np.array([2, 2]), np.arange(2))
+
+    # A fresh request sees only valid observations, including genuine zeros.
+    assert estimates.mean(np.array([2]))[0] == pytest.approx([1.3 / 2, 1.3 / 3])
 
 
 def test_fill_undrafted_replaces_positions_past_each_draft_count():
@@ -686,6 +706,19 @@ def test_draft_budget_kernel_matches_global_topk(num_steps, num_reqs):
             confidence_probs, idx_mapping, scheduled, draft_budget
         )
         assert torch.equal(capacities, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), 1.1])
+@pytest.mark.parametrize(("budget", "expected"), [(1, [1, 0]), (6, [5, 1])])
+def test_invalid_live_confidence_preserves_draft_budget(invalid, budget, expected):
+    confidence = torch.tensor([[0.3] * 5, [invalid] * 5], device="cuda")
+    capacities = torch.full((2,), 5, dtype=torch.int32, device="cuda")
+    survival = torch.empty(10, dtype=torch.int32, device="cuda")
+    assign_draft_token_budget(
+        confidence, torch.arange(2, device="cuda"), capacities, budget, survival
+    )
+    assert capacities.tolist() == expected
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
