@@ -834,7 +834,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             self._finished_jobs.append(JobResult(job_id=job_id, success=True))
             return
         keys = list(job_metadata.keys)
-        block_ids = job_metadata.chunk_ids
+        block_ids = job_metadata.chunk_ids.tolist()
 
         source = _parse_source(job_metadata.req_context.kv_transfer_params)
         logger.debug(
