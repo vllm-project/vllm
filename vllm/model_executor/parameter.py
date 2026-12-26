@@ -13,7 +13,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.utils import copy_weight_
+
+logger = init_logger(__name__)
 
 __all__ = [
     "BasevLLMParameter",
@@ -25,6 +28,19 @@ __all__ = [
     "PackedColumnParameter",
     "RowvLLMParameter",
 ]
+
+
+def _warn_on_oversized_checkpoint(
+    loaded_weight: torch.Tensor, output_dim: int, expected_size: int
+) -> None:
+    checkpoint_size = loaded_weight.size(output_dim)
+    if checkpoint_size > expected_size:
+        logger.warning(
+            "Column-parallel checkpoint weight: expected %d rows, got %d; "
+            "ignoring the extra rows.",
+            expected_size,
+            checkpoint_size,
+        )
 
 
 class BasevLLMParameter(Parameter):
@@ -158,6 +174,9 @@ class _ColumnvLLMParameter(BasevLLMParameter):
         param_data = self.data
 
         param_data = param_data.narrow(self.output_dim, shard_offset, shard_size)
+        _warn_on_oversized_checkpoint(
+            loaded_weight, self.output_dim, shard_size * self.tp_size
+        )
         loaded_weight = loaded_weight.narrow(
             self.output_dim, self.tp_rank * shard_size, shard_size
         )
@@ -181,7 +200,11 @@ class _ColumnvLLMParameter(BasevLLMParameter):
 
         param_data = self.data
         shard_id_int = self.tp_rank if shard_id == "q" else self.tp_rank // num_heads
+        shard_count = self.tp_size if shard_id == "q" else self.tp_size // num_heads
         param_data = param_data.narrow(self.output_dim, shard_offset, shard_size)
+        _warn_on_oversized_checkpoint(
+            loaded_weight, self.output_dim, shard_size * shard_count
+        )
         loaded_weight = loaded_weight.narrow(
             self.output_dim, shard_id_int * shard_size, shard_size
         )

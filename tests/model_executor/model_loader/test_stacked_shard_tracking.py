@@ -7,17 +7,26 @@ loaded once any one shard is written. These tests pin the shard-level check
 that closes that gap for `QKVParallelLinear` and `MergedColumnParallelLinear`.
 """
 
+import logging
+
 import pytest
 import torch
 from torch import nn
 
 from vllm.config import LoadConfig
+from vllm.distributed import (
+    cleanup_dist_env_and_memory,
+    init_distributed_environment,
+    initialize_model_parallel,
+)
+from vllm.model_executor import parameter as parameter_module
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     MinimaxM3QKVParallelLinearWithIndexer,
     QKVParallelLinear,
 )
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.utils.network_utils import get_open_port
 
 HIDDEN = 8
 HEAD = 2
@@ -137,6 +146,104 @@ def test_merged_checkpoint_bias_keeps_output_padding_zero(padding_size):
     assert not layer.weight[8:].any()
     assert not layer.bias[8:].any()
     assert layer.pop_missing_shards() == []
+
+
+def _assert_size_warning(caplog, expected_rows: int, checkpoint_rows: int) -> None:
+    output = caplog.text
+    assert ("Column-parallel checkpoint weight" in output) == (
+        expected_rows != checkpoint_rows
+    )
+    if expected_rows != checkpoint_rows:
+        assert (
+            f"Column-parallel checkpoint weight: expected {expected_rows} rows, "
+            f"got {checkpoint_rows}"
+        ) in output
+
+
+@pytest.mark.parametrize("extra_rows", [0, 2])
+@pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.parametrize("layer_type", ["merged", "qkv"])
+@pytest.mark.parametrize("loader_name", ["weight_loader", "weight_loader_v2"])
+def test_stacked_checkpoint_size_warning(
+    loader_name, layer_type, fused, extra_rows, caplog
+):
+    if layer_type == "merged":
+        layer = MergedColumnParallelLinear(HIDDEN, [4, 4], bias=False)
+        shard_id = None if fused else 1
+        expected_rows = 8 if fused else 4
+    else:
+        layer = make_qkv()
+        shard_id = None if fused else "k"
+        expected_rows = 4 * HEAD if fused else HEAD
+    loaded_weight = torch.ones(expected_rows + extra_rows, HIDDEN)
+
+    getattr(layer, loader_name)(layer.weight, loaded_weight, shard_id)
+
+    _assert_size_warning(caplog, expected_rows, expected_rows + extra_rows)
+
+
+class _RecordingHandler(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+def _qkv_two_rank_worker(rank, init_method, queue):
+    from tests.utils import ensure_current_vllm_config
+
+    with ensure_current_vllm_config():
+        init_distributed_environment(
+            world_size=2,
+            rank=rank,
+            distributed_init_method=init_method,
+            local_rank=rank,
+            backend="gloo",
+        )
+        initialize_model_parallel(2, 1)
+        results = {}
+        logger = logging.getLogger(parameter_module.__name__)
+        try:
+            for loader_name in ("weight_loader", "weight_loader_v2"):
+                for extra_rows in (0, 2):
+                    handler = _RecordingHandler()
+                    logger.addHandler(handler)
+                    try:
+                        layer = make_qkv()
+                        loaded_weight = torch.ones(HEAD + extra_rows, HIDDEN)
+                        getattr(layer, loader_name)(layer.weight, loaded_weight, "k")
+                    finally:
+                        logger.removeHandler(handler)
+                    results[(loader_name, extra_rows)] = handler.messages
+            queue.put((rank, results))
+        finally:
+            cleanup_dist_env_and_memory()
+
+
+def test_qkv_size_warning_accounts_for_kv_replication():
+    """Two real TP ranks must not count replicated KV heads as extra shards."""
+    context = torch.multiprocessing.get_context("spawn")
+    queue = context.SimpleQueue()
+    torch.multiprocessing.spawn(
+        _qkv_two_rank_worker,
+        args=(f"tcp://127.0.0.1:{get_open_port()}", queue),
+        nprocs=2,
+        join=True,
+    )
+    results_by_rank = dict(queue.get() for _ in range(2))
+    assert set(results_by_rank) == {0, 1}
+    for results in results_by_rank.values():
+        for (loader_name, extra_rows), messages in results.items():
+            output = "\n".join(messages)
+            assert ("Column-parallel checkpoint weight" in output) == bool(
+                extra_rows
+            ), (loader_name, extra_rows, output)
+            if extra_rows:
+                assert (
+                    "Column-parallel checkpoint weight: expected 2 rows, got 4"
+                ) in output
 
 
 def test_minimax_m3_qkv_with_indexer_loads_all_shards():

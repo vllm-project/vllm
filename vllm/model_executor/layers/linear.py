@@ -44,6 +44,7 @@ from vllm.model_executor.parameter import (
     PackedvLLMParameter,
     PerTensorScaleParameter,
     RowvLLMParameter,
+    _warn_on_oversized_checkpoint,
 )
 from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 from vllm.platforms import current_platform
@@ -910,6 +911,9 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                     output_dim, shard_offset, shard_size
                 )
                 self.weight_loader(param, loaded_weight_shard, shard_id)
+            _warn_on_oversized_checkpoint(
+                loaded_weight, output_dim, shard_offset + shard_size
+            )
             return
 
         assert loaded_shard_id < len(self.output_sizes)
@@ -941,6 +945,9 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             param_data = param_data.narrow(output_dim, shard_offset, shard_size)
             start_idx = self.tp_rank * shard_size
             if not is_sharded_weight:
+                _warn_on_oversized_checkpoint(
+                    loaded_weight, output_dim, shard_size * self.tp_size
+                )
                 loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
         # Special case for per-tensor scales in fused case.
         elif needs_scalar_to_array:
@@ -997,6 +1004,9 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                 param.output_dim, shard_offset, shard_size
             )
             self.weight_loader_v2(param, loaded_weight_shard, shard_id)
+        _warn_on_oversized_checkpoint(
+            loaded_weight, param.output_dim, shard_offset + shard_size
+        )
 
     def weight_loader_v2(
         self,
@@ -1239,6 +1249,9 @@ class QKVParallelLinear(StackedColumnParallelLinear):
                 param.output_dim, shard_offset, shard_size
             )
             self.weight_loader_v2(param, loaded_weight_shard, shard_id)
+        _warn_on_oversized_checkpoint(
+            loaded_weight, param.output_dim, shard_offset + shard_size
+        )
 
     def weight_loader_v2(
         self,
@@ -1349,6 +1362,9 @@ class QKVParallelLinear(StackedColumnParallelLinear):
                     output_dim, shard_offset, shard_size
                 )
                 self.weight_loader(param, loaded_weight_shard, shard_id)
+            _warn_on_oversized_checkpoint(
+                loaded_weight, output_dim, shard_offset + shard_size
+            )
             return
 
         assert loaded_shard_id in self.shard_ids
@@ -1391,8 +1407,16 @@ class QKVParallelLinear(StackedColumnParallelLinear):
             else:
                 shard_rank = self.tp_rank // self.num_kv_head_replicas
             start_idx = shard_rank * shard_size
+            shard_count = (
+                self.tp_size
+                if loaded_shard_id == "q"
+                else self.tp_size // self.num_kv_head_replicas
+            )
 
             if not is_sharded_weight:
+                _warn_on_oversized_checkpoint(
+                    loaded_weight, output_dim, shard_size * shard_count
+                )
                 loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
 
         # Special case for per-tensor scales in fused case.

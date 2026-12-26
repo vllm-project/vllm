@@ -100,6 +100,7 @@ steps:
   - vllm/config/
   - vllm/device_allocator/
   - vllm/model_executor/layers/fused_moe/
+  - vllm/model_executor/layers/linear.py
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/models/gpt_oss.py
   - vllm/model_executor/models/qwen3_moe.py
@@ -119,7 +120,9 @@ steps:
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/model_executor/model_loader/test_expert_substitution.py
   - tests/model_executor/model_loader/test_reload_refit.py
+  - tests/model_executor/model_loader/test_stacked_shard_tracking.py
   - tests/model_executor/model_loader/test_weight_checksum.py
+  - tests/models/language/generation/test_cohere_stacked_weight_loading.py
   working_dir: "/vllm-workspace/"
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -129,7 +132,9 @@ steps:
     tests/model_executor/model_loader/test_direct_reload.py
     tests/model_executor/model_loader/test_load_plan.py
     tests/model_executor/model_loader/test_expert_substitution.py
+    tests/model_executor/model_loader/test_stacked_shard_tracking.py
     tests/model_executor/model_loader/test_weight_checksum.py
+    tests/models/language/generation/test_cohere_stacked_weight_loading.py
   - >-
     pytest -v -s tests/model_executor/model_loader/test_reload_refit.py
     -m "not distributed and not slow_test" --timeout=900 --timeout-method=thread
