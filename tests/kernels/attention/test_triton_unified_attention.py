@@ -67,6 +67,9 @@ def _launch_kwargs(
     window_aware_segments=True,
     num_query_heads=8,
     head_size=128,
+    block_size=128,
+    table_cols=1,
+    with_qq_bias=False,
 ):
     """Run the launcher with both kernels mocked. Returns the launch kwargs of
     kernel_unified_attention and of reduce_segments (None if not launched)."""
@@ -75,7 +78,9 @@ def _launch_kwargs(
         dtype=torch.bfloat16,
         device="cpu",
     )
-    cache = torch.empty((1, 128, 1, head_size), dtype=torch.bfloat16, device="cpu")
+    cache = torch.empty(
+        (1, block_size, 1, head_size), dtype=torch.bfloat16, device="cpu"
+    )
     kernel = MagicMock()
     reduce = MagicMock()
     monkeypatch.setattr(attention, "kernel_unified_attention", kernel)
@@ -87,12 +92,14 @@ def _launch_kwargs(
         torch.empty_like(query),
         torch.arange(num_seqs + 1, dtype=torch.int32, device="cpu") * query_len,
         query_len,
-        torch.full((num_seqs,), 128, dtype=torch.int32, device="cpu"),
-        128,
-        128**-0.5,
+        torch.full(
+            (num_seqs,), table_cols * block_size, dtype=torch.int32, device="cpu"
+        ),
+        table_cols * block_size,
+        head_size**-0.5,
         causal,
         window_size,
-        torch.zeros((num_seqs, 1), dtype=torch.int32, device="cpu"),
+        torch.zeros((num_seqs, table_cols), dtype=torch.int32, device="cpu"),
         0.0,
         None,
         None,
@@ -103,6 +110,9 @@ def _launch_kwargs(
         softmax_segm_max=scratch[1],
         softmax_segm_expsum=scratch[2],
         mm_prefix_range=mm_prefix,
+        qq_bias=torch.zeros((query_len, query_len), device="cpu")
+        if with_qq_bias
+        else None,
         chunk_lookback=chunk_lookback,
         rswa_prefix_lens=(
             torch.zeros(num_seqs, dtype=torch.int32, device="cpu")
@@ -609,6 +619,7 @@ def ref_paged_attn(
     scale: float,
     sliding_window: int | None = None,
     soft_cap: float | None = None,
+    causal: bool = True,
 ) -> torch.Tensor:
     num_seqs = len(query_lens)
     block_tables = block_tables.cpu().numpy()
@@ -636,7 +647,10 @@ def ref_paged_attn(
             v = torch.repeat_interleave(v, q.shape[1] // v.shape[1], dim=1)
         attn = torch.einsum("qhd,khd->hqk", q, k).float()
         empty_mask = torch.ones(query_len, kv_len)
-        mask = torch.triu(empty_mask, diagonal=kv_len - query_len + 1).bool()
+        if causal:
+            mask = torch.triu(empty_mask, diagonal=kv_len - query_len + 1).bool()
+        else:
+            mask = torch.zeros(query_len, kv_len, dtype=torch.bool)
         if sliding_window is not None:
             sliding_window_mask = (
                 torch.triu(
@@ -646,6 +660,11 @@ def ref_paged_attn(
                 .logical_not()
             )
             mask |= sliding_window_mask
+            if not causal:
+                right_mask = torch.triu(
+                    empty_mask, diagonal=kv_len - query_len + sliding_window
+                ).bool()
+                mask |= right_mask
         if soft_cap is not None and soft_cap > 0:
             attn = soft_cap * torch.tanh(attn / soft_cap)
         attn.masked_fill_(mask, float("-inf"))
@@ -1822,3 +1841,292 @@ def test_gemma4_large_head_and_swa_attention(
         torch.testing.assert_close(
             output.float(), ref_output.float(), atol=2e-2, rtol=2e-2
         )
+
+
+@pytest.mark.parametrize(
+    "is_gfx950,query_len,options,expect_bm64,expect_3d",
+    [
+        # 3D path (vLLM's unchanged threshold): grid_fill >= 64 and avg_q_rows > 16*B.
+        (True, 4, {"num_seqs": 64, "threshold": 128}, True, True),
+        (
+            True,
+            4,
+            {"num_seqs": 64, "threshold": 128, "window_size": (2047, 0)},
+            True,
+            True,
+        ),
+        (
+            True,
+            5,
+            {"num_seqs": 64, "threshold": 256, "num_query_heads": 5, "head_size": 96},
+            True,
+            True,
+        ),
+        # 2D path: grid_fill >= 128 and avg_q_rows > 32*B (causal & non-causal).
+        (True, 8, {"num_seqs": 128, "threshold": 128}, True, False),
+        (True, 8, {"num_seqs": 128, "threshold": 128, "causal": False}, True, False),
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "window_size": (4095, 0)},
+            True,
+            False,
+        ),
+        # With fewer than 256 pairs, keep at least four default Q blocks.
+        (True, 5, {"num_seqs": 128, "threshold": 128}, False, False),
+        (True, 6, {"num_seqs": 128, "threshold": 128}, False, False),
+        (True, 7, {"num_seqs": 128, "threshold": 128}, True, False),
+        (True, 5, {"num_seqs": 256, "threshold": 128}, True, False),
+        # Avoid padding a short block-table row or reading extra bias rows.
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "block_size": 16, "table_cols": 6},
+            False,
+            False,
+        ),
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "block_size": 16, "table_cols": 8},
+            True,
+            False,
+        ),
+        (
+            True,
+            4,
+            {"num_seqs": 64, "threshold": 128, "with_qq_bias": True},
+            False,
+            True,
+        ),
+        (
+            True,
+            6,
+            {"num_seqs": 256, "threshold": 128, "with_qq_bias": True},
+            False,
+            False,
+        ),
+        # Low-occupancy 3D (< 64) and mid-batch 2D (< 128) stay on BLOCK_M=16.
+        (True, 8, {"num_seqs": 1, "threshold": 128}, False, True),
+        (True, 8, {"num_seqs": 32, "threshold": 128}, False, True),
+        (True, 8, {"num_seqs": 64, "threshold": 128}, False, False),
+        # Small sliding window (< 2048) stays BM16 on both 3D and 2D.
+        (
+            True,
+            4,
+            {"num_seqs": 64, "threshold": 128, "window_size": (511, 0)},
+            False,
+            True,
+        ),
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "window_size": (511, 0)},
+            False,
+            False,
+        ),
+        # Insufficient avg query rows (<= 16*B on 3D, <= 32*B on 2D) stay BM16.
+        (True, 2, {"num_seqs": 64, "threshold": 128}, False, True),
+        (True, 4, {"num_seqs": 128, "threshold": 128}, False, False),
+        # Non-qualifying arch / decode / prefill / GQA / head_size / batch-invariant.
+        (False, 4, {"num_seqs": 64, "threshold": 128}, False, True),
+        (False, 8, {"num_seqs": 128, "threshold": 128}, False, False),
+        (True, 1, {"num_seqs": 64, "threshold": 128}, False, True),
+        (True, MAX_3D_QUERY_LEN + 1, {"num_seqs": 128, "threshold": 128}, False, False),
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "num_query_heads": 16},
+            False,
+            False,
+        ),
+        (
+            True,
+            4,
+            {"num_seqs": 64, "threshold": 128, "head_size": 256},
+            False,
+            True,
+        ),
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "batch_invariant": True},
+            False,
+            False,
+        ),
+    ],
+)
+def test_gfx950_block_m64_launch_selection(
+    monkeypatch, is_gfx950, query_len, options, expect_bm64, expect_3d
+) -> None:
+    """Verify gfx950 post-2D/3D BLOCK_M=64 selection and launch parameters
+    without importing ROCm platform modules on CUDA workers."""
+    options = options.copy()
+    batch_invariant = options.pop("batch_invariant", False)
+    monkeypatch.setattr(attention, "is_batch_invariant", batch_invariant)
+    monkeypatch.setattr(attention, "is_gfx950", is_gfx950)
+    monkeypatch.setattr(attention, "is_gfx1100", False)
+    monkeypatch.setattr(attention, "is_gfx1201", False)
+    platform = type(current_platform)
+    # Prevent the host's SM100 head-size-256 tuning from affecting this test.
+    monkeypatch.setattr(
+        platform,
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(9, 5)),
+    )
+    monkeypatch.setattr(platform, "is_rocm", lambda self: True)
+    monkeypatch.setattr(platform, "is_cuda", lambda self: False)
+    monkeypatch.setattr(platform, "is_xpu", lambda self: False)
+
+    num_seqs = options["num_seqs"]
+    num_query_heads = options.get("num_query_heads", 8)
+    head_size = options.get("head_size", 128)
+    rows = num_seqs * query_len
+    scratch = [
+        torch.empty(
+            (rows, num_query_heads, 16, next_power_of_2(head_size)),
+            dtype=torch.float32,
+            device="cpu",
+        ),
+        torch.empty((rows, num_query_heads, 16), dtype=torch.float32, device="cpu"),
+        torch.empty((rows, num_query_heads, 16), dtype=torch.float32, device="cpu"),
+    ]
+    kernel, _ = _launch_kwargs(monkeypatch, query_len, scratch, **options)
+    assert kernel["BLOCK_M"] == (64 if expect_bm64 else 16)
+    assert kernel["IS_3D"] is expect_3d
+    if expect_bm64 and not expect_3d:
+        assert kernel["TILE_SIZE"] == 64
+        assert kernel.get("num_warps") == 4
+        assert kernel.get("num_stages") == 2
+    else:
+        assert "num_warps" not in kernel
+        assert "num_stages" not in kernel
+
+
+@pytest.mark.parametrize("short_index", [0, 1, 2])
+@pytest.mark.parametrize("is_gfx950", [False, True])
+def test_short_scratch_falls_back_all_buffers(
+    monkeypatch, short_index, is_gfx950
+) -> None:
+    """Every split-K scratch buffer (output, max, expsum) must have at least
+    q.shape[0] rows, otherwise unified_attention falls back safely to 2D."""
+    monkeypatch.setattr(attention, "is_batch_invariant", False)
+    monkeypatch.setattr(attention, "is_gfx950", is_gfx950)
+    monkeypatch.setattr(attention, "is_gfx1100", False)
+    monkeypatch.setattr(attention, "is_gfx1201", False)
+    num_seqs, query_len = 64, 4
+    scratch = _scratch(num_seqs * query_len)
+    scratch[short_index] = scratch[short_index][:-1]
+    kernel, reduce = _launch_kwargs(
+        monkeypatch, query_len, scratch, num_seqs=num_seqs, threshold=128
+    )
+    assert kernel["BLOCK_M"] == 16
+    assert not kernel["IS_3D"]
+    assert reduce is None
+
+
+@pytest.mark.parametrize("num_heads", [(8, 1), (5, 1), (7, 1)])
+@pytest.mark.parametrize("head_size", [64, 96, 128])
+@pytest.mark.parametrize("mode", ["3d_causal", "2d_causal", "2d_noncausal"])
+@pytest.mark.parametrize("sliding_window", [None, 2048])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_gfx950_block_m64_correctness(
+    num_heads: tuple[int, int],
+    head_size: int,
+    mode: str,
+    sliding_window: int | None,
+    dtype: torch.dtype,
+) -> None:
+    """Correctness of gfx950 BLOCK_M=64 across both the 3D path (B=64, Q=4)
+    and 2D path (B=128/256, Q=8, causal & non-causal), including non-divisor GQA
+    ratios, non-pow2 head sizes, ragged query lengths, and sliding windows."""
+    if not attention.is_gfx950:
+        pytest.skip("gfx950-only test")
+
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    num_query_heads, num_kv_heads = num_heads
+    block_size = 16
+    scale = head_size**-0.5
+    causal = mode != "2d_noncausal"
+
+    if mode == "3d_causal":
+        # B=64 with ragged q_lens in [3, 4] (avg_q_rows > 16*B) stays on 3D
+        # under seq_threshold_3D=128 (64 * ceil(4/2) == 128) and takes BM=64.
+        num_seqs = 64
+        q_lens = [4 if i % 4 != 0 else 3 for i in range(num_seqs)]
+    else:
+        # GQA=5 needs 256 pairs to exercise the larger 2D tile.
+        num_seqs = 256 if num_query_heads == 5 else 128
+        q_lens = [8 if i % 4 != 0 else 7 for i in range(num_seqs)]
+
+    kv_lens = [max(q_lens[i], 32 + (i * 53) % 512) for i in range(num_seqs)]
+    if sliding_window:
+        # Make at least one row exercise the window's left edge.
+        kv_lens[-1] = sliding_window + 73
+    total_q = sum(q_lens)
+    max_q = max(q_lens)
+    max_kv = max(kv_lens)
+    # Match the worker's block-table alignment in tokens.
+    max_blocks_per_seq = ((max_kv + 127) // 128) * (128 // block_size)
+    num_blocks = num_seqs * max_blocks_per_seq
+
+    query = torch.randn(total_q, num_query_heads, head_size, dtype=dtype) * 0.5
+    key_cache = (
+        torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype) * 0.5
+    )
+    value_cache = (
+        torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype) * 0.5
+    )
+    cu_q = torch.tensor(
+        [0] + list(torch.cumsum(torch.tensor(q_lens), dim=0).tolist()),
+        dtype=torch.int32,
+    )
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32)
+    block_tables = torch.arange(num_blocks, dtype=torch.int32).view(
+        num_seqs, max_blocks_per_seq
+    )
+    output = torch.empty_like(query)
+
+    num_segments = 16
+    segm_shape = (total_q, num_query_heads, num_segments)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_q,
+        seqused_k=seqused_k,
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_kv,
+        softmax_scale=scale,
+        causal=causal,
+        window_size=(sliding_window - 1, 0) if sliding_window else (-1, -1),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        seq_threshold_3D=128,
+        num_par_softmax_segments=num_segments,
+        softmax_segm_output=torch.empty(
+            (*segm_shape, next_power_of_2(head_size)), dtype=torch.float32
+        ),
+        softmax_segm_max=torch.empty(segm_shape, dtype=torch.float32),
+        softmax_segm_expsum=torch.empty(segm_shape, dtype=torch.float32),
+    )
+
+    ref_output = ref_paged_attn(
+        query=query.clone(),
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=q_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        sliding_window=sliding_window,
+        causal=causal,
+    )
+    tol = 2e-2 if dtype == torch.bfloat16 else 1e-2
+    torch.testing.assert_close(output, ref_output, atol=tol, rtol=tol)
