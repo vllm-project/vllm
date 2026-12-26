@@ -42,6 +42,27 @@ The following scripts demonstrate the workflow with **ExampleConnector**:
 1 Encoder instance + 1 Prefill instance + 1 Decode instance:
 `examples/disaggregated/disaggregated_encoder/disagg_1e1p1d_example.sh`
 
+#### Size an E+PD deployment
+
+The sizing example splits a fixed GPU budget between encoders (E) and combined
+prefill/decode workers (PD), with one GPU per worker. It does not size a
+three-way E/P/D deployment. It can measure saturation rates during a replay
+or predict them from a frozen model and a sample of completed requests.
+For prediction, include each PD worker's effective sequence limit
+(`pd.max_num_seqs`) in the calibration alongside the KV and token budgets.
+
+To size the deployment from measured rates, pass both calibration files to
+`size_epd.py`.
+
+```bash
+python examples/disaggregated/disaggregated_encoder/size_epd.py \
+    --num-gpus 4 --measured-rates encoder-rates.json pd-rates.json
+```
+
+It reports the recommended split, estimated capacity, and limiting pool. See the
+[Disaggregated Encoder example](../examples/disaggregated/disaggregated_encoder.md)
+for the stage measurement and replay procedure.
+
 ### ECMooncakeConnector
 
 **ECMooncakeConnector** transfers encoder outputs using the Mooncake TransferEngine.
