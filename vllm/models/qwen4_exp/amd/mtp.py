@@ -57,6 +57,7 @@ from .model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
+    get_qsa_topk_buffer_width,
 )
 
 logger = init_logger(__name__)
@@ -208,6 +209,14 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self.mtp_start_layer_idx,
             self.num_mtp_layers,
         )
+        # The proposer replaces this with the target model's buffer.
+        topk_indices_buffer = None
+        if getattr(config, "indexer_n_heads", None) is not None:
+            topk_indices_buffer = torch.empty(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                get_qsa_topk_buffer_width(config),
+                dtype=torch.int32,
+            )
         with set_current_vllm_config(draft_vllm_config, prefix=prefix):
             # residual_linear_shared fusion: fc_embedding projects the token
             # embedding, fc_hidden (shared across HC branches) projects the
@@ -236,6 +245,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                     draft_vllm_config,
                     layer_type="indexed_attention",
                     prefix=f"{prefix}.layers.{self.mtp_start_layer_idx + idx}",
+                    topk_indices_buffer=topk_indices_buffer,
                 )
                 for idx in range(self.num_mtp_layers)
             )
@@ -287,8 +297,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
     def compact_topk_indices(self, row_indices: torch.Tensor) -> None:
         """Keep each request's target-aligned step-0 sparse-index row."""
         num_rows = row_indices.numel()
-        for attention in self._iter_qsa_attentions():
-            buffer = attention.topk_indices_buffer
+        # The MTP layers share one buffer; compact it once.
+        buffers = {
+            id(attention.topk_indices_buffer): attention.topk_indices_buffer
+            for attention in self._iter_qsa_attentions()
+        }
+        for buffer in buffers.values():
             selected = buffer.index_select(0, row_indices)
             buffer[:num_rows].copy_(selected)
 

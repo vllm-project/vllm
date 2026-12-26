@@ -984,3 +984,79 @@ def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
         kv_cache_dtype=kv_cache_dtype,
     )
     assert impl.kv_cache_dtype == kv_cache_dtype
+
+
+def test_qsa_shared_topk_buffer_compacted_once() -> None:
+    """MTP layers sharing one topk_indices_buffer must compact it only once."""
+    from vllm.models.qwen4_exp.amd.mtp import Qwen4ExpMultiTokenPredictor
+
+    shared = torch.arange(12, dtype=torch.int32).reshape(4, 3)
+    layer_a = SimpleNamespace(topk_indices_buffer=shared)
+    layer_b = SimpleNamespace(topk_indices_buffer=shared)
+
+    mtp = Qwen4ExpMultiTokenPredictor.__new__(Qwen4ExpMultiTokenPredictor)
+    mtp._iter_qsa_attentions = lambda: (layer_a, layer_b)  # type: ignore[method-assign]
+
+    # Row 2 moves into row 0; compacting twice would overwrite row 0 with
+    # whatever sat at row 2 after the first pass (or fail on a swap [1, 0]).
+    mtp.compact_topk_indices(torch.tensor([1, 0], dtype=torch.long))
+    expected = torch.tensor([[3, 4, 5], [0, 1, 2]], dtype=torch.int32)
+    assert torch.equal(shared[:2], expected)
+
+
+def test_qsa_impl_zeroes_only_padded_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Qwen4ExpQSAImpl.forward zeroes padded rows without clearing actual rows."""
+    from vllm.models.qwen4_exp.amd import qsa as qsa_mod
+
+    impl = qsa_mod.Qwen4ExpQSAImpl(
+        num_heads=4,
+        head_size=16,
+        scale=0.25,
+        num_kv_heads=2,
+        kv_cache_dtype="auto",
+    )
+    seen_actual_preserved: list[bool] = []
+
+    def fake_sparse_attn(
+        q, k_cache, v_cache, logical_indices, block_table, token_to_req, out
+    ):
+        # Actual rows should not have been pre-zeroed before the kernel writes them.
+        seen_actual_preserved.append(bool(torch.isnan(out).all()))
+        out.fill_(7.0)
+
+    monkeypatch.setattr(qsa_ops, "qsa_sparse_paged_attention", fake_sparse_attn)
+
+    query = torch.zeros(5, 4, 16, dtype=torch.bfloat16)
+    kv_cache = torch.zeros(1, 16, 2, 32, dtype=torch.bfloat16)
+    output = torch.full((5, 4, 16), float("nan"), dtype=torch.bfloat16)
+    attn_metadata = SimpleNamespace(
+        num_actual_tokens=3,
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        token_to_req=torch.zeros(3, dtype=torch.int32),
+        seq_lens=torch.tensor([3], dtype=torch.int32),
+    )
+    layer = SimpleNamespace(
+        topk_indices_buffer=torch.zeros(5, 4, dtype=torch.int32),
+        _k_scale=torch.tensor(1.0),
+        _v_scale=torch.tensor(1.0),
+    )
+    token_to_req = torch.zeros(5, dtype=torch.int32)
+    # Also verify num_actual_tokens=0 zeroes the whole output.
+    out_empty = torch.full((4, 4, 16), float("nan"), dtype=torch.bfloat16)
+    empty_meta = SimpleNamespace(num_actual_tokens=0)
+    impl.forward(
+        layer,
+        query[:4],
+        kv_cache,
+        empty_meta,
+        out_empty,
+        token_to_req=token_to_req[:4],
+    )
+    assert torch.equal(out_empty, torch.zeros_like(out_empty))
+
+    impl.forward(
+        layer, query, kv_cache, attn_metadata, output, token_to_req=token_to_req
+    )
+    assert seen_actual_preserved == [True]
+    assert torch.equal(output[:3], torch.full((3, 4, 16), 7.0, dtype=torch.bfloat16))
+    assert torch.equal(output[3:], torch.zeros((2, 4, 16), dtype=torch.bfloat16))
