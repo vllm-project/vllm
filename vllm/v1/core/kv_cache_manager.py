@@ -272,6 +272,23 @@ class KVCacheManager:
             )
             for group in kv_cache_config.kv_cache_groups
         )
+        # Per-group block size for clipping computed block IDs, or None when a
+        # group's full block list must be preserved (non-attention or cross-attn).
+        self._computed_block_clip_sizes: tuple[int | None, ...] = tuple(
+            manager.block_size
+            if (
+                all(
+                    isinstance(spec, AttentionSpec)
+                    for spec in group.kv_cache_specs.values()
+                )
+                and not issubclass(group.manager_cls, CrossAttentionManager)
+            )
+            else None
+            for group, manager in zip(
+                kv_cache_config.kv_cache_groups,
+                self.coordinator.single_type_managers,
+            )
+        )
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
         # via create_kv_cache_blocks instead of creating new ones to avoid GC
@@ -1012,23 +1029,21 @@ class KVCacheManager:
         num_computed_tokens: int,
     ) -> tuple[list[int], ...]:
         """Get block ids covering the request's computed tokens."""
-        block_ids = self.get_block_ids(request_id)
         clipped_block_ids: list[list[int]] = []
-        for group, manager, ids in zip(
-            self.kv_cache_config.kv_cache_groups,
+        for manager, block_size in zip(
             self.coordinator.single_type_managers,
-            block_ids,
+            self._computed_block_clip_sizes,
         ):
-            is_attention = all(
-                isinstance(spec, AttentionSpec)
-                for spec in group.kv_cache_specs.values()
-            )
-            if not is_attention or issubclass(group.manager_cls, CrossAttentionManager):
-                clipped_block_ids.append(ids)
-                continue
-
-            num_valid_blocks = cdiv(num_computed_tokens, manager.block_size)
-            clipped_block_ids.append(ids[:num_valid_blocks])
+            blocks = manager.req_to_blocks.get(request_id)
+            if not blocks:
+                clipped_block_ids.append([])
+            elif block_size is not None:
+                num_valid_blocks = cdiv(num_computed_tokens, block_size)
+                clipped_block_ids.append(
+                    [blk.block_id for blk in blocks[:num_valid_blocks]]
+                )
+            else:
+                clipped_block_ids.append([blk.block_id for blk in blocks])
         return tuple(clipped_block_ids)
 
     def get_block_ids_from_token(

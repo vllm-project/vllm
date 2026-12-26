@@ -344,10 +344,11 @@ class CPUOffloadingManager(OffloadingManager):
     @override
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         self._finished_req_ids.pop(req_context.req_id, None)
-        state = self._get_request_cache_access(req_context)
         invalidations = self._retention.on_new_request(req_context)
-        if invalidations.invalidate_request and state.stored_chunks is None:
-            state.stored_chunks = {}
+        if invalidations.invalidate_request:
+            state = self._get_request_cache_access(req_context)
+            if state.stored_chunks is None:
+                state.stored_chunks = {}
         if invalidations.lease_keys:
             self._invalidate(
                 (key, self._policy.get(key)) for key in invalidations.lease_keys
@@ -803,9 +804,12 @@ class CPUOffloadingManager(OffloadingManager):
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         # Only a live plan keeps its pins: a request waiting for device blocks
         # must not hold the cache, and its next commit re-pins what is left.
-        live = context.live_plan_req_ids
-        for req_id in [req_id for req_id in self._commit_pins if req_id not in live]:
-            self._release_commit_pins(req_id)
+        if self._commit_pins:
+            live = context.live_plan_req_ids
+            for req_id in [
+                req_id for req_id in self._commit_pins if req_id not in live
+            ]:
+                self._release_commit_pins(req_id)
         self._retention.sweep_expired()
         return False
 
