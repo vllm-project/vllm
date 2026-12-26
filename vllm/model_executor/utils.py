@@ -3,6 +3,7 @@
 """Utils for model executor."""
 
 import copy
+import dataclasses
 import functools
 import mmap
 from contextlib import contextmanager
@@ -313,20 +314,50 @@ def refill_derived(obj: object, name: str, new: None) -> None: ...
 def refill_derived(obj: object, name: str, new: torch.Tensor) -> torch.Tensor: ...
 
 
-def refill_derived(
-    obj: object, name: str, new: torch.Tensor | None
-) -> torch.Tensor | None:
+@overload
+def refill_derived(obj: object, name: str, new: Any) -> Any: ...
+
+
+def _iter_leaf_tensors(obj: Any):
+    if isinstance(obj, torch.Tensor) or obj is None:
+        yield obj
+    elif isinstance(obj, tuple):
+        for v in obj:
+            yield from _iter_leaf_tensors(v)
+    elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        for f in dataclasses.fields(obj):
+            yield from _iter_leaf_tensors(getattr(obj, f.name, None))
+    elif hasattr(obj, "__dict__"):
+        for v in vars(obj).values():
+            yield from _iter_leaf_tensors(v)
+
+
+def refill_derived(obj: object, name: str, new: Any) -> Any:
     """Set `obj.name` (a plain attribute, never a parameter or buffer) to a
-    tensor derived from the weights. A held tensor of the same shape, dtype and
-    device is refilled in place, so captured CUDA graphs keep its address; it
-    must own its storage. Returns the tensor now held under `name`."""
+    tensor or handle derived from the weights. Matching leaf tensors are
+    refilled in place so captured CUDA graphs keep their addresses; they must
+    own their storage. Returns the value now held under `name`."""
     old = getattr(obj, name, None)
-    if (
-        isinstance(old, torch.Tensor)
-        and new is not None
-        and (old.shape, old.dtype, old.device) == (new.shape, new.dtype, new.device)
-    ):
-        return old.copy_(new)
+    if old is not None and new is not None and type(old) is type(new):
+        old_ts, new_ts = list(_iter_leaf_tensors(old)), list(_iter_leaf_tensors(new))
+        if (
+            any(t is not None for t in old_ts)
+            and len(old_ts) == len(new_ts)
+            and all(
+                (a is None and b is None)
+                or (
+                    a is not None
+                    and b is not None
+                    and (a.shape, a.stride(), a.dtype, a.device)
+                    == (b.shape, b.stride(), b.dtype, b.device)
+                )
+                for a, b in zip(old_ts, new_ts)
+            )
+        ):
+            for a, b in zip(old_ts, new_ts):
+                if a is not None and b is not None and a.data_ptr() != b.data_ptr():
+                    a.copy_(b)
+            return old
     setattr(obj, name, new)
     return new
 
