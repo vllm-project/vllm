@@ -59,6 +59,9 @@ def needs_fallback(
     *,
     long_form: bool = False,
 ) -> bool:
+    # A warmer attempt must not replace a failed request; the caller reports it.
+    if completion.finish_reason in ("error", "abort"):
+        return False
     token_ids = completion.token_ids
     # Unlike HF, vLLM strips EOS, so an immediate EOS yields no tokens at all.
     if not token_ids:

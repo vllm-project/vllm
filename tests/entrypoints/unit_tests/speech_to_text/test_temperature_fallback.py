@@ -10,6 +10,7 @@ from vllm.entrypoints.speech_to_text.base.temperature_fallback import (
     generate_with_temperature_fallback,
     needs_fallback,
 )
+from vllm.outputs import CompletionOutput
 from vllm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_test
@@ -19,9 +20,14 @@ LOOPING = [7, 8, 9, 10] * 80
 DIVERSE = list(range(1000, 50000, 613))
 
 
-def _completion(token_ids, cumulative_logprob=None, text=""):
-    return SimpleNamespace(
-        token_ids=token_ids, cumulative_logprob=cumulative_logprob, text=text
+def _completion(token_ids, cumulative_logprob=None, text="", finish_reason="stop"):
+    return CompletionOutput(
+        index=0,
+        text=text,
+        token_ids=token_ids,
+        cumulative_logprob=cumulative_logprob,
+        logprobs=None,
+        finish_reason=finish_reason,
     )
 
 
@@ -141,3 +147,34 @@ async def test_long_form_keeps_temperature_zero_when_every_attempt_loops():
 
     assert temperatures == list(TEMPERATURES)
     assert outputs[0].outputs[0].token_ids[0] == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("long_form", [False, True])
+@pytest.mark.parametrize("finish_reason", ["error", "abort"])
+async def test_failed_attempt_is_returned_without_retry(finish_reason, long_form):
+    temperatures: list[float] = []
+
+    async def generate(prompt, params, request_id, **kwargs):
+        temperatures.append(params.temperature)
+        completion = (
+            _completion(LOOPING)
+            if params.temperature == 0
+            else _completion([], finish_reason=finish_reason)
+        )
+        yield SimpleNamespace(outputs=[completion])
+
+    outputs = [
+        out
+        async for out in generate_with_temperature_fallback(
+            generate,
+            {"prompt": "x"},
+            SamplingParams(temperature=0.0),
+            "req",
+            VOCAB_SIZE,
+            long_form=long_form,
+        )
+    ]
+
+    assert [out.outputs[0].finish_reason for out in outputs] == [finish_reason]
+    assert temperatures == list(TEMPERATURES[:2])
