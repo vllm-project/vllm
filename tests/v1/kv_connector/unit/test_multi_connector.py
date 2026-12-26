@@ -2570,6 +2570,35 @@ def test_sends_finished_before_save_counts_arrive_wait_for_every_saver():
 
 
 @pytest.mark.cpu_test
+def test_unsolicited_early_send_does_not_leave_negative_save_count():
+    """A child that never saved can still report an early send (e.g. an aborted
+    NIXL pull release arriving before reqs_not_processed). When the saving
+    sibling then finishes, the early-send count exceeds the save count; the
+    request must still be reported finished, not kept with a negative count."""
+    scheduler_mc = _make_multi_connector(["MockConnector", "MockConnector"])
+    worker_mc = _make_multi_connector(["MockConnector", "MockConnector"])
+    for i, child in enumerate(cast(list[MagicMock], scheduler_mc._connectors)):
+        child.request_finished.side_effect = lambda request, _, i=i: (i == 1, None)
+    assert scheduler_mc.request_finished(MagicMock(request_id="req"), [0]) == (
+        True,
+        None,
+    )
+    metadata = scheduler_mc.build_connector_meta(MagicMock())
+
+    def finished_sending(*sends: tuple[int, str]) -> set[str]:
+        for i, child in enumerate(cast(list[MagicMock], worker_mc._connectors)):
+            child.get_transfer_results.return_value = KVConnectorTransferResults(
+                finished_sending={req_id for c, req_id in sends if c == i}
+            )
+        return worker_mc.get_transfer_results(set()).finished_sending
+
+    assert finished_sending((0, "req")) == set()
+    worker_mc.bind_connector_metadata(metadata)
+    assert finished_sending((1, "req")) == {"req"}
+    assert "req" not in worker_mc._extra_async_saves
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     ("top_role", "child_roles", "consumer", "producer"),
     [

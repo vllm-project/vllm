@@ -566,7 +566,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for req_id in self._early_sends.keys() & self._extra_async_saves.keys():
             pending = self._extra_async_saves.pop(req_id)
             pending -= self._early_sends.pop(req_id)
-            if pending:
+            if pending > 0:
                 self._extra_async_saves[req_id] = pending
             else:
                 results.finished_sending.add(req_id)
