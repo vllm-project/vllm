@@ -508,6 +508,7 @@ class InputProcessingContext:
             allow_var_kwargs=True,
         )
         allowed_kwargs.setdefault("return_tensors", "pt")
+        name = getattr(hf_processor, "__qualname__", type(hf_processor).__name__)
 
         try:
             output = hf_processor(**data, **allowed_kwargs)
@@ -515,7 +516,7 @@ class InputProcessingContext:
             raise
         except Exception as exc:
             msg = (
-                f"Failed to apply {type(hf_processor).__name__} "
+                f"Failed to apply {name} "
                 f"({type(exc).__name__}: {exc}) "
                 f"on data={data} with kwargs={allowed_kwargs}"
             )
@@ -533,7 +534,7 @@ class InputProcessingContext:
             "%s did not return `BatchFeature`. "
             "Make sure to match the behaviour of `ProcessorMixin` when "
             "implementing custom processors.",
-            type(hf_processor).__name__,
+            name,
         )
 
         return self._postprocess_output(output)

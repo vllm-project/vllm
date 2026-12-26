@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import pytest
 import torch
+import torch.nn.functional as F
 
-from vllm.model_executor.models.minicpmv import MiniCPMV2_6
+from vllm.model_executor.models.minicpmv import MiniCPMV2_6, _mcpmv_pack_flat_pixels
 from vllm.model_executor.models.minicpmv4_6 import (
     MiniCPMV4_6ForConditionalGeneration,
     _expand_flags,
@@ -70,6 +71,38 @@ def test_image_and_video_embeds_stay_in_their_own_modality():
     assert video_input is not None
     assert torch.equal(image_input["image_embeds"], image_embeds)
     assert torch.equal(video_input["image_embeds"], video_embeds)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.uint8])
+def test_cudagraph_packing_places_patches_like_fold(dtype: torch.dtype):
+    """A patch-flattened slice lands on the capture grid where `F.fold` puts it,
+    also as `uint8`, which `F.fold` does not accept."""
+    patch_size, nb_h, nb_w, grid_h, grid_w = 14, 2, 3, 4, 5
+    num_patches = nb_h * nb_w
+    slc = torch.arange(3 * patch_size * num_patches * patch_size).remainder(251)
+    slc = slc.view(3, patch_size, num_patches * patch_size).to(dtype)
+
+    packed = _mcpmv_pack_flat_pixels(
+        [slc],
+        pixel_height=grid_h * patch_size,
+        pixel_width=grid_w * patch_size,
+        max_num_slices=1,
+        device=slc.device,
+        dtype=dtype,
+        patch_size=patch_size,
+        tgt_sizes=torch.tensor([[nb_h, nb_w]]),
+    )
+
+    cols = slc.float().view(3, patch_size, num_patches, patch_size)
+    cols = cols.permute(0, 1, 3, 2).reshape(1, -1, num_patches)
+    expected = F.fold(
+        F.pad(cols, (0, grid_h * grid_w - num_patches)),
+        output_size=(grid_h * patch_size, grid_w * patch_size),
+        kernel_size=patch_size,
+        stride=patch_size,
+    )
+    assert packed.dtype == dtype
+    assert torch.equal(packed.float(), expected.view(1, -1))
 
 
 class TestPerItemMergerFlags:
