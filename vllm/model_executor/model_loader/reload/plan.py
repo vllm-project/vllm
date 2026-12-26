@@ -67,6 +67,7 @@ __all__ = [
     "LoadPlan",
     "SparsePlan",
     "check_plannable",
+    "check_sparse_patchable",
     "check_sparse_plannable",
     "load_planned",
     "plan_loads",
@@ -419,17 +420,27 @@ def check_plannable(model: torch.nn.Module) -> None:
 
 def check_sparse_plannable(model: torch.nn.Module) -> None:
     """Refuse a model whose live tensors are not its checkpoint bytes, beyond
-    `check_plannable`: post-load processing changed a layout or loader
-    attribute, quantized, or repacked MoE weights, so sparse writes would land
-    wrong.
+    `check_plannable` and `check_sparse_patchable`: post-load processing changed
+    a layout or loader attribute.
+
+    Raises:
+        RuntimeError: the model cannot take a sparse load plan.
+
+    """
+    check_plannable(model)
+    check_checkpoint_layout_kept(model)
+    check_sparse_patchable(model)
+
+
+def check_sparse_patchable(model: torch.nn.Module) -> None:
+    """Refuse a model whose post-load processing quantized or repacked weights,
+    or derived others from them: sparse patches written in place, even through
+    `load_weights`, would land wrong.
 
     Raises:
         RuntimeError: the model cannot take sparse in-place writes.
 
     """
-    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
-        UnquantizedMoeBackend,
-    )
     from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
         UnquantizedFusedMoEMethod,
     )
@@ -439,21 +450,9 @@ def check_sparse_plannable(model: torch.nn.Module) -> None:
         UnquantizedEmbeddingMethod,
     )
 
-    check_plannable(model)
-    check_checkpoint_layout_kept(model)
-    # These repack, reorder or pad expert weights after loading.
-    repacked = {
-        UnquantizedMoeBackend.FLASHINFER_TRTLLM,
-        UnquantizedMoeBackend.FLASHINFER_CUTLASS,
-        UnquantizedMoeBackend.FLASHINFER_CUTEDSL,
-        UnquantizedMoeBackend.AITER,
-        UnquantizedMoeBackend.MOONEP,
-        UnquantizedMoeBackend.CPU,
-        UnquantizedMoeBackend.XPU,
-        UnquantizedMoeBackend.OOT,
-    }
     for name, module in model.named_modules():
         method = getattr(module, "quant_method", None)
+        method = getattr(method, "old_quant_method", method)  # LoRA wraps it
         if getattr(module, "allow_rocm_bf16x3_router_gemm", False):
             reason = "ROCm BF16x3 router GEMM keeps derived weights"
         elif not isinstance(method, QuantizeMethodBase) or isinstance(
@@ -461,12 +460,18 @@ def check_sparse_plannable(model: torch.nn.Module) -> None:
         ):
             continue
         elif isinstance(method, UnquantizedFusedMoEMethod):
-            if method.unquantized_backend not in repacked:
+            if method.unquantized_backend.keeps_checkpoint_layout:
                 continue
-            reason = f"MoE backend {method.unquantized_backend} repacks weights"
+            reason = (
+                f"MoE backend {method.unquantized_backend.value!r} repacks weights; "
+                "set moe_backend='triton'"
+            )
         else:
             reason = f"quant method {type(method).__name__}"
-        raise RuntimeError(f"sparse load plan: {reason} ({name})")
+        raise RuntimeError(
+            f"sparse weight patches cannot update {name!r} in place (dense weight "
+            f"transfer can): {reason}"
+        )
 
 
 def _entry(meta: "ParamMeta", traced: Traced, targets: Targets) -> Entry:

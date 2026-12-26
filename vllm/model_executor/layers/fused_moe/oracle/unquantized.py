@@ -9,6 +9,7 @@ import torch
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.config import get_current_vllm_config_or_none
 from vllm.config.kernel import MoEBackend
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -49,6 +50,16 @@ class UnquantizedMoeBackend(Enum):
     OOT = "OOT"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
+
+    @property
+    def keeps_checkpoint_layout(self) -> bool:
+        """Whether loaded experts hold checkpoint values at checkpoint
+        positions, so that a weight loader can update them in place."""
+        return self in (
+            UnquantizedMoeBackend.TRITON,
+            UnquantizedMoeBackend.BATCHED_TRITON,
+            UnquantizedMoeBackend.TPU,
+        )
 
 
 def _get_priority_backends(moe_config: FusedMoEConfig) -> list[UnquantizedMoeBackend]:
@@ -216,6 +227,25 @@ def map_unquantized_backend(runner_backend: MoEBackend) -> UnquantizedMoeBackend
     )
 
 
+def _skip_for_sparse_updates(backend: UnquantizedMoeBackend) -> bool:
+    """Whether auto-selection must pass over `backend` because it repacks the
+    expert weights that sparse NCCL updates patch in place."""
+    vllm_config = get_current_vllm_config_or_none()
+    transfer = vllm_config.weight_transfer_config if vllm_config is not None else None
+    if (
+        transfer is None
+        or transfer.backend != "sparse_nccl"
+        or backend.keeps_checkpoint_layout
+    ):
+        return False
+    logger.info_once(
+        "Not using the %s MoE backend: it repacks expert weights, which "
+        "sparse_nccl weight updates patch in place.",
+        backend.value,
+    )
+    return True
+
+
 def _trtllm_bf16_lora_supported(moe_config: FusedMoEConfig) -> bool:
     """Gate for routing LoRA-enabled BF16 MoE to the FlashInfer TRT-LLM
     gemm1_lora_delta path (PR #3153).
@@ -276,7 +306,9 @@ def select_unquantized_moe_backend(
                 f"moe_backend='{moe_config.moe_backend}'). Disable LoRA or "
                 "select a backend that produces the Standard layout."
             )
-        if _trtllm_bf16_lora_supported(moe_config):
+        if _trtllm_bf16_lora_supported(moe_config) and not _skip_for_sparse_updates(
+            UnquantizedMoeBackend.FLASHINFER_TRTLLM
+        ):
             from vllm.model_executor.layers.fused_moe.experts.trtllm_lora_moe import (
                 TrtLlmBf16LoRAExperts,
             )
@@ -378,7 +410,7 @@ def select_unquantized_moe_backend(
 
     for backend in AVAILABLE_BACKENDS:
         kernel_cls, _ = oracle.try_backend(backend)
-        if kernel_cls is not None:
+        if kernel_cls is not None and not _skip_for_sparse_updates(backend):
             logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
             return backend, kernel_cls
 
