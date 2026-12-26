@@ -111,18 +111,6 @@ def _muse_current_turn(text: str) -> str:
     return text
 
 
-def _current_assistant_turn(text: str) -> str:
-    """Return only the text generated in the current assistant turn.
-    `is_reasoning_end` is evaluated on the PROMPT token-ids at stream start,
-    and an Muse prompt legitimately contains ATEM markers (`render_tool_defs`
-    writes a literal `<atem:function_calls>` example into the system message,
-    and prior assistant turns may carry real tool calls). Anchoring on the last
-    channel-open keeps prompt text from deciding the phase.
-    """
-    idx = text.rfind(_ASSISTANT_TURN_OPEN)
-    return text[idx + len(_ASSISTANT_TURN_OPEN) :] if idx != -1 else text
-
-
 def _trim_open_body(body: str) -> str:
     """Hold back any tail of a still-growing body that could still be framing.
     Iterated to a fixpoint because the two cases compose: `" to=skill<"` needs
@@ -227,13 +215,6 @@ class MuseReasoningParser(ReasoningParser):
         return count
 
     @classmethod
-    def _scoped_turn(cls, text: str) -> str:
-        """Current assistant turn with reasoning spans removed."""
-        scoped = _current_assistant_turn(text)
-        scoped = _STRIP_REASONING_RE.sub("", scoped)
-        return _STRIP_OPEN_REASONING_RE.sub("", scoped)
-
-    @classmethod
     def _tool_channel_remainder(cls, text: str) -> str:
         """Text from the first tool-channel header onward, framing INCLUDED.
         `DelegatingParser.parse_delta` rebuilds `current_text` from whatever
@@ -252,10 +233,17 @@ class MuseReasoningParser(ReasoningParser):
                 ):
                     return scoped[header.start() :]
             return ""
-        scoped = cls._scoped_turn(text)
+        # Parallel calls use <|eom|> between assistant messages. Only
+        # <|eot|> followed by a new assistant header starts another turn.
+        scoped = _muse_current_turn(text)
+        scoped = scoped.rpartition(_EOT + _ASSISTANT_TURN_OPEN)[2]
         for match in _CHANNEL_HEADER_RE.finditer(scoped):
             if match.group("recipient") not in ("self", "user", "commentary"):
-                return scoped[match.start() :]
+                remainder = scoped[match.start() :]
+                # A bare header must wait: is_reasoning_end needs ATEM as well.
+                if _FUNCTION_CALLS_OPEN in remainder or "<atem:invoke" in remainder:
+                    return remainder
+                break
         return ""
 
     @classmethod
@@ -402,7 +390,7 @@ class MuseReasoningParser(ReasoningParser):
         emitted yet, so no framing token is ever surfaced and a delta straddling
         a channel boundary only contributes the portion inside a real body.
         """
-        if not self._glimmer_compat and not self._tool_handoff_done:
+        if not self._tool_handoff_done:
             remainder = self._tool_channel_remainder(current_text)
             if remainder:
                 prefix = current_text[: -len(remainder)]
@@ -411,13 +399,16 @@ class MuseReasoningParser(ReasoningParser):
                 content = content[len(self._emitted_content) :]
                 # A transition batch may contain commentary and several messages.
                 # Let the tool parser emit all pending channels in that batch.
+                # Its reasoning replaces ours, so frame ours if more follows.
                 pending = ""
-                if reasoning:
+                if reasoning and self._classify_bodies(remainder)[0]:
                     pending += f"to=self<|message|>{reasoning}<|eom|>"
                 if content:
                     pending += f"to=commentary<|message|>{content}<|eom|>"
                 self._tool_handoff_done = True
-                return DeltaMessage(content=pending + remainder)
+                return DeltaMessage(
+                    reasoning=reasoning or None, content=pending + remainder
+                )
         curr_reason, curr_content = self._classify_bodies(current_text)
         reasoning_delta = ""
         if curr_reason.startswith(self._emitted_reasoning) and len(curr_reason) > len(
@@ -431,26 +422,6 @@ class MuseReasoningParser(ReasoningParser):
         ):
             content_delta = curr_content[len(self._emitted_content) :]
             self._emitted_content = curr_content
-        # Hand the tool channel to the tool parser exactly once, starting at its
-        # header. parse_delta discards anything not returned here.
-        #
-        # This MUST fire on the same delta where is_reasoning_end() flips, i.e.
-        # only once the tool channel actually contains ATEM. Emitting it earlier
-        # -- when only the bare `to=<name><|message|>` header has arrived -- keeps
-        # the parser in the reasoning phase, so parse_delta never replaces this
-        # DeltaMessage with the tool parser's and the header is delivered to the
-        # client as visible content.
-        handoff = ""
-        if not self._tool_handoff_done:
-            remainder = self._tool_channel_remainder(current_text)
-            if _FUNCTION_CALLS_OPEN in remainder or "<atem:invoke" in remainder:
-                handoff = remainder
-                self._tool_handoff_done = True
-        if handoff:
-            # Only the tool parser emits content once the handoff is returned.
-            if content_delta:
-                handoff = f"to=commentary<|message|>{content_delta}<|eom|>{handoff}"
-            return DeltaMessage(reasoning=reasoning_delta or None, content=handoff)
         if reasoning_delta and content_delta:
             return DeltaMessage(reasoning=reasoning_delta, content=content_delta)
         if reasoning_delta:

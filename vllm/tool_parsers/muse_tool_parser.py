@@ -252,30 +252,21 @@ class MuseToolParser(ToolParser):
     # ---------------- channel selection ----------------
 
     @classmethod
-    def _tool_channel_text(cls, text: str) -> str:
-        """Concatenate the bodies of messages addressed to a tool.
+    def _iter_invokes(cls, text: str) -> Iterator[str]:
+        """Match complete invocations within each tool message independently."""
+        framed = False
+        for rcpt, body, _closed in _iter_messages(text):
+            framed = True
+            if rcpt is not None and rcpt not in cls._non_tool_recipients:
+                yield from _INVOKE_RE.findall(body)
 
-        Falls back to the whole text when no message header is present at all --
-        that means the framing never reached us (`skip_special_tokens` was on,
-        or the chunk carrying the header was dropped upstream), and scanning
-        everything is strictly better than returning nothing.
-        """
-        bodies = [
-            body
-            for rcpt, body, _closed in _iter_messages(text)
-            if rcpt is not None and rcpt not in cls._non_tool_recipients
-        ]
-        if bodies:
-            return "\n".join(bodies)
-        if _MSG_HEADER_RE.search(text) is None and (
-            _FUNCTION_CALLS_OPEN in text or "<atem:invoke" in text
-        ):
+        # Fall back to the whole output only if no framing reached the parser.
+        if not framed and (_FUNCTION_CALLS_OPEN in text or "<atem:invoke" in text):
             logger.warning(
                 "Muse: ATEM markup with no channel framing; "
                 "is skip_special_tokens enabled upstream?"
             )
-            return text
-        return ""
+            yield from _INVOKE_RE.findall(text)
 
     @classmethod
     def _visible_channels(cls, text: str) -> tuple[str, str, bool, bool]:
@@ -375,9 +366,8 @@ class MuseToolParser(ToolParser):
         types: dict[str, ParameterTypes] | None = None,
     ) -> list[ToolCall]:
         registered = registered or set()
-        scoped = cls._tool_channel_text(text)
         tool_calls: list[ToolCall] = []
-        for invoke in _INVOKE_RE.findall(scoped):
+        for invoke in cls._iter_invokes(text):
             name_m = _NAME_RE.search(invoke)
             if not name_m:
                 continue
@@ -407,6 +397,20 @@ class MuseToolParser(ToolParser):
         if not reasoning and _MSG_HEADER_RE.search(text) is None:
             return text or None
         return None
+
+    @staticmethod
+    def _filter_named_calls(
+        calls: list[ToolCall], request: ChatCompletionRequest | ResponsesRequest
+    ) -> list[ToolCall]:
+        # Named choices use native ATEM, so no grammar enforces the name.
+        choice = getattr(request, "tool_choice", None)
+        if isinstance(choice, ChatCompletionNamedToolChoiceParam):
+            name = choice.function.name
+        elif isinstance(choice, (ToolChoiceFunction, ToolChoiceCustom)):
+            name = choice.name
+        else:
+            return calls
+        return [call for call in calls if call.function.name == name]
 
     # ---------------- non-streaming ----------------
 
@@ -443,9 +447,11 @@ class MuseToolParser(ToolParser):
                     tool_calls=[],
                     content=self._extract_content(model_output),
                 )
+            # Mark the ATEM as consumed even if no call matches. Otherwise
+            # the legacy parser returns the raw tool markup as content.
             return ExtractedToolCallInformation(
                 tools_called=True,
-                tool_calls=tool_calls,
+                tool_calls=self._filter_named_calls(tool_calls, request),
                 content=self._extract_content(model_output),
             )
         except Exception:
@@ -516,6 +522,8 @@ class MuseToolParser(ToolParser):
             reasoning_delta = reasoning[self._streamed_reasoning_len :]
 
             tool_deltas: list[DeltaToolCall] = []
+            if calls:
+                calls = self._filter_named_calls(calls, request)
             for i in range(self._emitted_tool_calls, len(calls)):
                 fn = calls[i].function
                 tool_deltas.append(

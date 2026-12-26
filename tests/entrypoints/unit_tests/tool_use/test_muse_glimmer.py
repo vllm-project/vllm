@@ -326,6 +326,15 @@ def test_streaming_toolcall_bigchunks():
     _check_toolcall_stream(17)
 
 
+def test_handoff_keeps_reasoning_out_of_content():
+    # Without a tool parser, the handoff content goes to the client as it is.
+    raw = " to=self<|message|>think<|eom|>" + _call("read")
+    delta = R.extract_reasoning_streaming("", raw, raw, [], [], [])
+    assert delta is not None and delta.content is not None
+    assert delta.reasoning == "think"
+    assert "think" not in delta.content
+
+
 def test_streaming_reasoning_then_content():
     reasoning, content, tcs = _stream(RAW_ANSWER, 3)
     for f in _FRAMING:
@@ -408,6 +417,27 @@ def test_exact_match_kept():
         T, _call("get_weather"), _req("get_weather")
     )
     assert out.tool_calls[0].function.name == "get_weather"
+
+
+def test_named_tool_choice_does_not_surface_unselected_atem():
+    from vllm.parser import ParserManager
+
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="muse_glimmer", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    request = ResponsesRequest(
+        input="hi",
+        tools=[
+            {"type": "custom", "name": "edit"},
+            {"type": "function", "name": "read"},
+        ],
+        tool_choice={"type": "custom", "name": "edit"},
+    )
+    parser = parser_cls(T.model_tokenizer, request.tools)
+    _, content, calls = parser.parse(_call("read"), request, enable_auto_tools=True)
+    assert not calls
+    assert not content
 
 
 def test_named_custom_tool_choice_skips_structured_outputs():
