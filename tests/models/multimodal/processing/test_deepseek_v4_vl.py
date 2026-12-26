@@ -3,7 +3,9 @@
 """DeepSeek-V4 / V4.1 VL processing helpers."""
 
 import copy
+import io
 import json
+import threading
 from typing import cast
 
 import numpy as np
@@ -30,7 +32,13 @@ from vllm.models.deepseek_v4.common.vision import DeepseekV4ViT
 from vllm.models.deepseek_v41.common.mm_preprocess import (
     IMAGE_PLACEHOLDER as V41_IMAGE_PLACEHOLDER,
 )
-from vllm.models.deepseek_v41.common.mm_preprocess import num_image_tokens
+from vllm.models.deepseek_v41.common.mm_preprocess import (
+    DeepseekV4VLProcessor as V41Processor,
+)
+from vllm.models.deepseek_v41.common.mm_preprocess import (
+    image_token_types,
+    num_image_tokens,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.platforms import current_platform
@@ -38,6 +46,7 @@ from vllm.renderers.deepseek_v4 import DeepseekV41Renderer
 from vllm.renderers.inputs import DecoderOnlyDictPrompt
 from vllm.renderers.params import ChatParams
 from vllm.tokenizers.deepseek_v41 import get_deepseek_v41_tokenizer
+from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
 # Vision fields of deepseek-ai/DeepSeek-V4-Flash-Vision-Exp
 VISION_CONFIG = dict(
@@ -323,3 +332,158 @@ def test_mm_device_do_normalize(model_id: str, placeholder: str):
     torch.testing.assert_close(
         output, normalized.flatten(1).to(device), rtol=1.6e-2, atol=1e-5
     )
+
+
+class TestDeepseekV41ParallelImagePreprocess:
+    """DeepSeek-V4.1 parallel per-image preprocessing must match serial output."""
+
+    THREADS_ENV = "VLLM_MEDIA_LOADING_THREAD_COUNT"
+    POOL_THREAD_PREFIX = "dsv41-image-preprocess"
+    IMAGE_SIZES = [
+        (1700, 1890),  # downscaled
+        (2480, 3508),
+        (3508, 2480),
+        (4000, 1000),
+        (23, 2600),  # upscaled, narrow
+        (1218, 1344),  # patch-grid aligned
+        (1024, 768),
+        (800, 600),
+        (640, 480),
+        (300, 200),  # upscaled
+        (97, 131),
+        (1, 1),
+    ]
+
+    @classmethod
+    def _processor(cls, normalize: bool = False) -> V41Processor:
+        return V41Processor(
+            DeepseekV41Config(), do_rescale=normalize, do_normalize=normalize
+        )
+
+    @classmethod
+    def _noise_images(cls) -> list[Image.Image]:
+        rng = np.random.default_rng(0)
+        return [
+            Image.fromarray(rng.integers(0, 256, (h, w, 3), dtype=np.uint8))
+            for w, h in cls.IMAGE_SIZES
+        ]
+
+    @staticmethod
+    def _serial_output(
+        processor: V41Processor, images: list
+    ) -> dict[str, torch.Tensor]:
+        patches_list, vit_grid, llm_grid, types_list = [], [], [], []
+        for image in images:
+            patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = processor.image_processor(
+                image,
+                do_rescale=processor.do_rescale,
+                do_normalize=processor.do_normalize,
+            )
+            patches_list.append(patches)
+            vit_grid.append((n_vit_h, n_vit_w))
+            llm_grid.append((n_llm_h, n_llm_w))
+            types_list.append(image_token_types(n_llm_h, n_llm_w))
+        return {
+            "patches": torch.cat(patches_list),
+            "vit_grid": torch.tensor(vit_grid, dtype=torch.int64),
+            "llm_grid": torch.tensor(llm_grid, dtype=torch.int64),
+            "types": torch.cat(types_list),
+        }
+
+    @staticmethod
+    def _assert_same_output(actual, expected: dict[str, torch.Tensor]) -> None:
+        assert set(actual.keys()) == set(expected)
+        for name, tensor in expected.items():
+            assert actual[name].dtype == tensor.dtype, name
+            assert torch.equal(actual[name], tensor), name
+
+    @staticmethod
+    def _record_threads(processor: V41Processor) -> list[str]:
+        thread_names: list[str] = []
+        orig = processor.image_processor
+
+        def wrapped(image, **kwargs):
+            thread_names.append(threading.current_thread().name)
+            return orig(image, **kwargs)
+
+        processor.image_processor = wrapped  # type: ignore[assignment]
+        return thread_names
+
+    @pytest.mark.parametrize("normalize", [False, True], ids=["uint8", "bf16"])
+    def test_pool_output_equals_serial_output(
+        self, monkeypatch: pytest.MonkeyPatch, normalize: bool
+    ):
+        monkeypatch.delenv(self.THREADS_ENV, raising=False)
+        processor = self._processor(normalize)
+        images = self._noise_images()
+        expected = self._serial_output(processor, images)
+        thread_names = self._record_threads(processor)
+
+        actual = processor(images=images)
+
+        self._assert_same_output(actual, expected)
+        assert len(thread_names) == len(images)
+        assert all(name.startswith(self.POOL_THREAD_PREFIX) for name in thread_names)
+
+    def test_serial_fallback_for_one_thread_or_single_image(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        caller = threading.current_thread().name
+        images = self._noise_images()
+
+        monkeypatch.setenv(self.THREADS_ENV, "1")
+        proc_serial = self._processor()
+        expected = self._serial_output(proc_serial, images)
+        names_serial = self._record_threads(proc_serial)
+        self._assert_same_output(proc_serial(images=images), expected)
+        assert names_serial == [caller] * len(images)
+
+        monkeypatch.delenv(self.THREADS_ENV, raising=False)
+        proc_one = self._processor()
+        expected_one = self._serial_output(proc_one, images[:1])
+        names_one = self._record_threads(proc_one)
+        self._assert_same_output(proc_one(images=images[:1]), expected_one)
+        assert names_one == [caller]
+
+    def test_lazy_shared_pil_and_numpy_inputs(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.delenv(self.THREADS_ENV, raising=False)
+        processor = self._processor()
+
+        buf = io.BytesIO()
+        self._noise_images()[5].save(buf, "PNG")
+        expected_pil = self._serial_output(
+            processor, [Image.open(io.BytesIO(buf.getvalue()))] * 8
+        )
+        lazy = Image.open(io.BytesIO(buf.getvalue()))
+        self._assert_same_output(processor(images=[lazy] * 8), expected_pil)
+
+        rng = np.random.default_rng(1)
+        arrays = [rng.integers(0, 256, (240, 320, 3), dtype=np.uint8) for _ in range(4)]
+        expected_np = self._serial_output(processor, arrays)
+        self._assert_same_output(processor(images=arrays), expected_np)
+
+    @pytest.mark.parametrize("num_threads", ["1", "8"], ids=["serial", "pool"])
+    def test_broken_image_raises_and_leaves_pool_usable(
+        self, monkeypatch: pytest.MonkeyPatch, num_threads: str
+    ):
+        monkeypatch.setenv(self.THREADS_ENV, num_threads)
+        processor = self._processor()
+
+        buf = io.BytesIO()
+        Image.new("RGB", (640, 480), (9, 9, 9)).save(buf, "PNG")
+        truncated = Image.open(io.BytesIO(buf.getvalue()[: len(buf.getvalue()) // 2]))
+        images = self._noise_images()[6:10]
+        images.insert(2, truncated)
+        with pytest.raises(OSError):
+            processor(images=images)
+
+        unconvertible = Image.new("La", (300, 200))
+        images2 = self._noise_images()[6:10]
+        images2.insert(2, unconvertible)
+        with pytest.raises(ValueError):
+            processor(images=images2)
+
+        good = self._noise_images()[6:10]
+        self._assert_same_output(
+            processor(images=good), self._serial_output(processor, good)
+        )
