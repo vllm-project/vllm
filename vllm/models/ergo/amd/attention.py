@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -14,6 +15,10 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import (
+    get_attention_context,
+    unified_kv_cache_update,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -26,10 +31,14 @@ from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from ..configs import ErgoConfig
 from .akr_attention import ErgoAttentionKernels, decode_only
 from .ops.sequence_parallel import sp_reduce_scatter_fp32
+from .ops.ulysses_exchange import KVCacheRows, UlyssesExchange
+from .sampled_rows import SampledRows
 
 # Smaller token-sharded steps all-gather and reduce-scatter around attention:
-# Ulysses only gets ahead from about 3k tokens at TP8 on MI355X.
+# over RCCL, Ulysses only gets ahead from about 3k tokens at TP8 on MI355X.
 ULYSSES_MIN_TOKENS = 4096
+# The same on the peer pull by TP size, for eager steps with prompt tokens.
+ULYSSES_PULL_MIN_TOKENS = {8: 1280}
 
 
 class ErgoAttention(nn.Module):
@@ -113,6 +122,7 @@ class ErgoAttention(nn.Module):
         self.ulysses = False
         self.ulysses_min_tokens = ULYSSES_MIN_TOKENS
         self.ulysses_weights: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.ulysses_exchange: UlyssesExchange | None = None
 
     def process_weights_after_loading(self) -> None:
         if self.ulysses:
@@ -147,17 +157,93 @@ class ErgoAttention(nn.Module):
             and num_tokens >= self.ulysses_min_tokens
         ):
             qkv_weight, o_weight = self.ulysses_weights
-            qkv = _to_heads(torch.ops.vllm.rocm_unquantized_gemm(x, qkv_weight))
-            qkv = qkv[:num_tokens]
-            self.qk_norm_rope(qkv, positions)
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            return torch.ops.vllm.rocm_unquantized_gemm(
-                _to_tokens(self.attn(q, k, v), x.shape[0]), o_weight
-            )
+            rows = x.shape[0]
+            if exchange := self.exchange_for(num_tokens):
+                q, k, v, stored = self._pull_qkv(exchange, positions, x)
+                self.attn(
+                    q,
+                    k,
+                    v,
+                    output=exchange.o_buffer[:num_tokens],
+                    kv_stored=stored,
+                )
+                x = exchange.pull_tokens(num_tokens, rows)
+            else:
+                qkv = _to_heads(torch.ops.vllm.rocm_unquantized_gemm(x, qkv_weight))
+                qkv = qkv[:num_tokens]
+                self.qk_norm_rope(qkv, positions)
+                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+                x = _to_tokens(self.attn(q, k, v), rows)
+            return torch.ops.vllm.rocm_unquantized_gemm(x, o_weight)
         if sequence_parallel:
             x = sp_all_gather(x)[:num_tokens]
         output = self.akr.wo_proj(self, self.core(positions, x))
         return sp_reduce_scatter_fp32(output) if sequence_parallel else output
+
+    def _pull_qkv(
+        self, exchange: UlyssesExchange, positions: torch.Tensor, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+        """This rank's heads of Q, K and V of every row, from its `sp_shard` rows
+        `x`, and whether K and V are in the cache already."""
+        assert self.ulysses_weights is not None
+        rows = x.shape[0]
+        gemm_into(x, self.ulysses_weights[0], exchange.q_buffer[:rows])
+        cache = self._bf16_cache_rows(positions.shape[0])
+        q, k, v = exchange.pull_heads_normed(
+            rows,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.eps,
+            positions,
+            None if self.rotary_emb is None else self.rotary_emb.cos_sin_cache,
+            cache,
+        )
+        return q, k, v, cache is not None
+
+    def store_kv(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Store K and V of every row of a step on the peer pull, and return Q for
+        `attend_sampled`."""
+        exchange = self.exchange_for(positions.shape[0])
+        assert exchange is not None
+        q, k, v, stored = self._pull_qkv(exchange, positions, x)
+        # No O exchange follows, and the next exchange stages the same region.
+        exchange.handle.barrier()
+        if not stored:
+            heads = self.wqkv.num_kv_heads, self.head_dim
+            unified_kv_cache_update(
+                k.view(-1, *heads), v.view(-1, *heads), self.attn.layer_name
+            )
+        return q
+
+    def attend_sampled(self, q: torch.Tensor, sampled: SampledRows) -> torch.Tensor:
+        """The output of the sampled rows, as of a decode step's, under their
+        forward context."""
+        output = self.attn(q[sampled.query_rows], None, None)
+        return self.akr.wo_proj(self, output[sampled.query_index])
+
+    def exchange_for(self, num_tokens: int) -> UlyssesExchange | None:
+        """The peer pull, where a token-sharded step of `num_tokens` tokens runs
+        on it. The same on every rank, as its barriers pair up."""
+        exchange = self.ulysses_exchange
+        if num_tokens < self.ulysses_min_tokens or exchange is None:
+            return None
+        return exchange if exchange.applies(num_tokens) else None
+
+    def _bf16_cache_rows(self, num_tokens: int) -> KVCacheRows | None:
+        """This layer's KV cache where the pull can write it: BF16, one KV head, a
+        slot for each of the `num_tokens` rows."""
+        _, layer, cache, slots = get_attention_context(self.attn.layer_name)
+        if (
+            slots is None
+            or slots.shape[0] < num_tokens
+            or cache.dtype != torch.bfloat16
+            or layer.num_kv_heads != 1
+            or not layer.attn_backend.supports_kv_cache_update_bypass
+        ):
+            return None
+        # [blocks, block size, 1 head, D]
+        k, v = layer.impl._split_kv_cache(cache, use_typed=True)
+        return k, v, slots, k.shape[1], k.stride(0), k.stride(1)
 
     def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """The attention output before `wo` (its input)."""
@@ -182,6 +268,18 @@ class ErgoAttention(nn.Module):
             False,
             None if rope is None else positions,
         )
+
+
+def gemm_into(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
+    """`out = rocm_unquantized_gemm(x, weight)`, written in place by AITER's GEMM."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if rocm_aiter_ops.is_tgemm_enabled() and not envs.VLLM_BATCH_INVARIANT:
+        from aiter.tuned_gemm import tgemm
+
+        tgemm.mm(x, weight, out=out)
+    else:
+        out.copy_(torch.ops.vllm.rocm_unquantized_gemm(x, weight))
 
 
 def _to_heads(x: torch.Tensor) -> torch.Tensor:

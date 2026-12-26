@@ -375,6 +375,16 @@ class AmdKernelsConfig:
     the layer's weight into a shared scratch before the stock GEMM; the
     `--monokernel` decode kernel reads the packed layout."""
 
+    ergo_draft_context_full_weights: bool = False
+    """Ergo with `ulysses_prefill` and a DSpark draft: keep the draft's full
+    context projection (`fc`) and context K/V weights on every rank (+0.78 GiB
+    per GPU at TP8), so that each rank projects its own rows of a prefill step
+    and the Ulysses exchange hands out the draft's context K/V, in place of
+    all-gathers of the target's hidden states. Such a step runs the target's last
+    layer only for the sampled rows, unless a request returns prompt logprobs.
+    Ignored, with a warning, where the Ulysses exchanges do not run on the peer
+    pull or the draft's weights do not fit them."""
+
     ergo_ffn_packed_weights: bool = False
     """Ergo routes `shared_ffn` / `dense_ffn`: a copy of the shared-expert and
     layer-0 dense FFN weights in the decode ReLU² MLP kernel's layout (the
@@ -385,11 +395,13 @@ class AmdKernelsConfig:
     Off: no copy, both routes stay on the stock linears."""
 
     ergo_fused_ep_prefill: bool = False
-    """Ergo `moe_fused_ep` route: on token-sharded prefill steps
-    (`VLLM_RESIDUAL_SP_MIN_TOKENS`), run `amd_kernels` fused expert-parallel
-    MoE (`moe.relu2_norm_expert_parallel`, BF16 combine) together with
-    replicated shared-expert weights so the MoE block needs no TP all-gather
-    or reduce-scatter. Requires expert parallelism without EPLB."""
+    """Ergo `moe_fused_ep` route: shard steps of 1024 tokens or more (at TP8 from
+    512, above the decode steps and the captured sizes) by token and run their MoE
+    as `amd_kernels` fused expert-parallel MoE
+    (`moe.relu2_norm_expert_parallel`, BF16 combine) together with replicated
+    shared-expert weights, so the MoE block needs no TP all-gather or
+    reduce-scatter. Requires expert parallelism without EPLB, and a BF16 or
+    online-MXFP8 shared expert."""
 
     ergo_fused_ep_shared_mxfp8: bool = False
     """With `ergo_fused_ep_prefill` on MX-capable ROCm hardware (CDNA4+), store
@@ -397,12 +409,13 @@ class AmdKernelsConfig:
     activations to MXFP8 (~8.1 GiB vs ~15.8 GiB per GPU at TP8 for BF16). Off
     by default: on real checkpoint layers MXFP8 adds about 2-4% relative error
     on the shared expert's output against BF16's 0.2-0.3%. Falls back to BF16
-    when MXFP8 is unavailable."""
+    when MXFP8 is unavailable. A shared expert quantized to MXFP8 online
+    (`--quantization-config` targets) always gets an MXFP8 replica of its own
+    weights; this field only affects BF16 ones."""
 
-    ergo_prefill_fp8kv_max_query_len: int = Field(default=4096, gt=0)
+    ergo_prefill_fp8kv_max_query_len: int = Field(default=8192, gt=0)
     """Ergo `attn_prefill_fp8kv` route: largest `max_seqlen_q` routed to
-    `amd_kernels` `fp8kv_prefill` (default 4096; raising to 8192 covers
-    8K-token chunked-prefill extends over long FP8 global KV prefixes)."""
+    `amd_kernels` `fp8kv_prefill`."""
 
     @field_validator("disabled_routes", mode="before")
     @classmethod

@@ -3908,6 +3908,15 @@ class VllmConfig:
                 unsupported.append(
                     "all-reduce-overlap with residual sequence parallelism"
                 )
+            # Ergo on ROCm picks a step's collectives by its row count (token
+            # sharding, fused all-reduce boundaries), so the two microbatches
+            # of one step can execute different numbers of all-reduce handoffs.
+            if (
+                model_config is not None
+                and model_config.architecture == "ErgoForCausalLM"
+                and current_platform.is_rocm()
+            ):
+                unsupported.append("all-reduce-overlap with Ergo on ROCm")
         if self.lora_config is not None:
             unsupported.append("dual batch overlap with LoRA")
         if parallel_config.pipeline_parallel_size > 1:

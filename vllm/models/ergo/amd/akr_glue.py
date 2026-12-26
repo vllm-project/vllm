@@ -46,6 +46,9 @@ ROUTES = AmdKernelsRoutes(
 # The largest step the boundary routes serve: the fused kernel takes up to
 # 32768 rows; its measured row tables (the entry's blockers) end at 16384.
 MAX_ROWS = 16384
+# The largest step the boundaries serve with the shared expert's partial, by
+# TP size (the entry's row tables).
+BOUNDARY_MAX_ROWS = {8: MAX_ROWS, 4: 288}
 
 
 # Rows where the fused call without a shared expert term (post-attention,

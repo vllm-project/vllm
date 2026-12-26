@@ -636,6 +636,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                     block_stride=block_stride,
                 )
             )
+        context_stored = False
         if groups:
             shared: dict[str, Any] = dict(
                 input_buffers=self.input_buffers,
@@ -667,14 +668,20 @@ class DFlashSpeculator(DraftModelSpeculator):
             if not self.model_state.prepare_draft_inputs(shared, groups):
                 for group_args in groups:
                     prepare_dflash_inputs(**shared, **group_args)
+            context_stored = self.model_state.store_draft_context(
+                aux_hidden_states,
+                self.context_positions[:num_target_tokens],
+                None if dummy_run else self._context_slot_mappings,
+            )
 
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
-            )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            if not context_stored:
+                self._store_hidden_states(
+                    num_target_tokens, last_hidden_states, aux_hidden_states
+                )
+                self._precompute_context_kv(0, num_target_tokens, dummy_run)
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
@@ -703,7 +710,10 @@ class DFlashSpeculator(DraftModelSpeculator):
             batch_sync.num_tokens_across_dp if batch_sync is not None else None
         )
 
-        if batch_desc.cg_mode == CUDAGraphMode.FULL:
+        if context_stored:
+            # A FULL graph's context step writes no K/V.
+            self._context_slot_mappings.fill_(PAD_SLOT_ID)
+        elif batch_desc.cg_mode == CUDAGraphMode.FULL:
             assert batch_desc.num_reqs is not None
             self._prepare_graph_replay(
                 input_batch,

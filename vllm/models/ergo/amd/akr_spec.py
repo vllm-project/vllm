@@ -34,21 +34,27 @@ blocker and logs once when it runs stock.
 """
 
 import weakref
+from typing import Any
 
 import torch
 
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
+from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
+from vllm.model_executor.utils import refill_derived
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
+
+from .sampled_rows import SampledRows, SampledRowsBuilder
 
 logger = init_logger(__name__)
 
@@ -187,11 +193,112 @@ def _make_model_state_cls():
 
     class ErgoRocmModelState(DefaultModelState):
         """DefaultModelState plus the warm-up and health check of the DSpark
-        drafter routes (`attach_drafter`)."""
+        drafter routes (`attach_drafter`) and the draft's sharded context K/V
+        (`ShardedContext`)."""
+
+        def __init__(self, vllm_config, model, encoder_cache, device) -> None:
+            super().__init__(vllm_config, model, encoder_cache, device)
+            self.sharded_context = build_sharded_context(vllm_config, model)
+            # Off until the KV cache exists: the memory profile's step gathers.
+            self.serve_sharded_context = False
+            # The live requests that read hidden states of prompt rows.
+            self.prompt_row_reqs: set[str] = set()
+            # The last layer's rows, from the attention metadata build of a step
+            # that passes `sample_rows` to its forward.
+            self.sampled_rows_builder: SampledRowsBuilder | None = None
+            self.sampled_rows: SampledRows | None = None
 
         def initialize_kv_cache(self, kv_cache_config, block_tables) -> None:
             super().initialize_kv_cache(kv_cache_config, block_tables)
             warm_up_drafters()
+            if self.sharded_context is None:
+                return
+            if self.sharded_context.one_kv_group(kv_cache_config):
+                self.serve_sharded_context = True
+                spec = self.vllm_config.speculative_config
+                attn = self.model.model.layers[-1].attention.attn
+                # Adaptive verification sizes the decode rows on the device alone.
+                # The 64-wide heads' verify kernel keeps one work map, which a
+                # step's second metadata build would overwrite.
+                if (
+                    spec is not None
+                    and not spec.enable_adaptive_verification
+                    and not getattr(attn.impl, "_fast_verify", False)
+                ):
+                    self.sampled_rows_builder = SampledRowsBuilder(
+                        self.vllm_config, attn.layer_name, self.device
+                    )
+            else:  # frees its weights
+                self.sharded_context.draft.sharded_context = None
+                self.sharded_context = None
+
+        def add_request(self, req_index, new_req_data) -> None:
+            super().add_request(req_index, new_req_data)
+            params = new_req_data.sampling_params
+            if params is not None and (
+                params.prompt_logprobs is not None
+                or params.prompt_logprob_token_ids is not None
+            ):
+                self.prompt_row_reqs.add(new_req_data.req_id)
+
+        def remove_request(self, req_id: str) -> None:
+            super().remove_request(req_id)
+            self.prompt_row_reqs.discard(req_id)
+
+        def reads_sampled_rows_only(self, input_batch) -> bool:
+            graph_tokens = (
+                self.vllm_config.compilation_config.max_cudagraph_capture_size
+            )
+            return (
+                self.serve_sharded_context
+                and input_batch.num_tokens > (graph_tokens or 0)
+                and self.prompt_row_reqs.isdisjoint(input_batch.req_ids)
+            )
+
+        def prepare_attn(
+            self,
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            *args,
+            **kwargs,
+        ) -> dict:
+            prepare = super().prepare_attn
+            kv = block_tables, slot_mappings, attn_groups, kv_cache_config
+            metadata = prepare(input_batch, cudagraph_mode, *kv, *args, **kwargs)
+            if (
+                self.sampled_rows_builder is not None
+                and self.reads_sampled_rows_only(input_batch)
+                and self.model.model.pulls_exchanges(input_batch.num_tokens)
+            ):
+                self.sampled_rows = self.sampled_rows_builder.build(
+                    prepare, input_batch, *kv
+                )
+            return metadata
+
+        def prepare_inputs(self, input_batch, req_states) -> dict:
+            inputs = super().prepare_inputs(input_batch, req_states)
+            if self.reads_sampled_rows_only(input_batch):
+                inputs["sample_rows"] = input_batch.logits_indices
+                inputs["sampled"] = self.sampled_rows
+            self.sampled_rows = None
+            return inputs
+
+        def store_draft_context(
+            self, aux_hidden_states, positions, slot_mappings
+        ) -> bool:
+            # A rank's shard, which the target returns only for `sample_rows`,
+            # is shorter than the step.
+            if (
+                self.sharded_context is None
+                or aux_hidden_states[0].shape[0] >= positions.shape[0]
+            ):
+                return False
+            self.sharded_context.store(aux_hidden_states, positions, slot_mappings)
+            return True
 
         def postprocess_state(
             self, idx_mapping, num_sampled, num_computed_tokens=None
@@ -228,11 +335,15 @@ class ErgoAmdQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     """The Qwen3 DSpark draft of an Ergo target with the drafter routes bound
     after loading."""
 
+    sharded_context: "ShardedContext | None" = None
+
     def process_weights_after_loading(self) -> None:
         from vllm.config import get_current_vllm_config
 
         super().process_weights_after_loading()
         attach_drafter(self, get_current_vllm_config())
+        if self.sharded_context is not None:  # a reload
+            self.sharded_context.gather_weights()
 
 
 def register_drafter() -> None:
@@ -707,6 +818,8 @@ class ContextStore:
             kv_norm_rope_insert_multilayer_blocker,
         )
 
+        if not ROUTES.on("ergo_draft_context_store"):  # the warm-up failed
+            return False
         n = all_kv.shape[0]
         caches = [a.kv_cache for a in attn_layers]
         args = (
@@ -790,3 +903,108 @@ def warm_up_context_store(store: ContextStore, device) -> None:
     slots = torch.full((n,), -1, dtype=torch.int64, device=device)
     store._serve(layers, kv, inner._k_norm_weights, pos, slots)
     torch.accelerator.synchronize(device)
+
+
+# -- context K/V of a token-sharded target step ------------------------------------
+
+
+class ShardedContext:
+    """The draft's context K/V of a target step on the Ulysses peer pull, without
+    gathering its aux states: each rank projects its own rows through the full
+    `fc` and context K/V weights, and the target's QKV exchange hands every rank
+    its heads' K/V of all rows (`ergo_draft_context_full_weights`)."""
+
+    def __init__(self, draft, exchange) -> None:
+        self.draft, self.exchange = draft, exchange
+        inner = draft.model
+        self.writer = inner._fused_context_kv_writer
+        self.gather_weights()
+
+    def gather_weights(self) -> None:
+        """Gather the full `fc` and context K/V weights. A reload refills them in
+        place."""
+        inner = self.draft.model
+        fc = tensor_model_parallel_all_gather(inner.fc.weight.data.contiguous(), 0)
+        self.fc = refill_derived(self, "fc", fc)
+        kv = tensor_model_parallel_all_gather(inner._fused_kv_weight, 0)
+        self.kv = refill_derived(self, "kv", kv)
+
+    def one_kv_group(self, kv_cache_config) -> bool:
+        names = set(self.draft.get_draft_kv_cache_layer_names())
+        groups = kv_cache_config.kv_cache_groups
+        if any(names <= set(group.layer_names) for group in groups):
+            return True
+        _sharded_context_ignored("the draft layers span several KV cache groups")
+        return False
+
+    def store(self, aux_hidden_states, positions, slot_mappings) -> None:
+        """Collective over the TP group. `aux_hidden_states`: `[rows, hidden]`
+        each, this rank's `sp_shard` rows; positions and slots of all rows."""
+        from vllm.v1.worker.gpu.spec_decode.dflash.speculator import _concat_columns
+
+        from .attention import gemm_into
+
+        inner, exchange = self.draft.model, self.exchange
+        num_tokens, rows = positions.shape[0], aux_hidden_states[0].shape[0]
+        states = torch.ops.vllm.rocm_unquantized_gemm(
+            _concat_columns(aux_hidden_states), self.fc
+        )
+        states = inner._normalize_context_states(states)
+        gemm_into(states, self.kv, exchange.q_buffer[:rows])
+        kv = exchange.pull_heads(rows)[:num_tokens]
+        # The next step's first exchange stages the same region again.
+        exchange.handle.barrier()
+        if slot_mappings is None:
+            return
+        self.writer(
+            inner._attn_layers,
+            kv.view(
+                num_tokens,
+                inner._num_attn_layers,
+                2,
+                inner._num_kv_heads,
+                inner._head_dim,
+            ),
+            inner._k_norm_weights,
+            positions,
+            inner._rope_cos_sin_cache.to(kv.dtype),
+            slot_mappings[0, :num_tokens],
+            inner._rms_norm_eps,
+        )
+
+
+def _sharded_context_ignored(reason: str) -> None:
+    logger.warning("Ergo ergo_draft_context_full_weights is ignored: %s.", reason)
+
+
+def build_sharded_context(vllm_config, target) -> ShardedContext | None:
+    """`ShardedContext` for the loaded target and draft, or None: the same on
+    every TP rank."""
+    if not vllm_config.kernel_config.amd_kernels.ergo_draft_context_full_weights:
+        return None
+    draft: Any = next(iter(_ATTACHED), None)
+    exchange = target.model.layers[0].attention.ulysses_exchange
+    inner: Any = getattr(draft, "model", None)
+    if exchange is None:
+        reason = "the target runs no Ulysses exchange on the peer pull"
+    elif not isinstance(getattr(inner, "_fused_context_kv_writer", None), ContextStore):
+        reason = "no DSpark draft with the ergo_draft_context_store route"
+    elif vllm_config.aux_output_config.enabled:
+        reason = "auxiliary outputs read the hidden states of every row"
+    elif (
+        not isinstance(inner.fc, ColumnParallelLinear)
+        or {inner.fc.weight.dtype, inner._fused_kv_weight.dtype} != {torch.bfloat16}
+        or inner._fused_kv_bias is not None
+        or inner._fused_kv_weight.shape[0] != exchange.qkv_cols
+    ):
+        reason = "the draft's context weights are not BF16 of the exchange's width"
+    else:
+        context = ShardedContext(draft, exchange)
+        logger.info_once(
+            "Ergo draft: full context projection weights %.2f GiB.",
+            (context.fc.nbytes + context.kv.nbytes) / 2**30,
+        )
+        draft.sharded_context = context
+        return context
+    _sharded_context_ignored(reason)
+    return None

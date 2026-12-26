@@ -104,7 +104,10 @@ def _run_prepare(
         seeds=seeds,
         hidden_states=torch.zeros(4, 1, device=device),
         prepare_context_anchor=lambda *args: None,
-        model_state=SimpleNamespace(prepare_draft_inputs=lambda shared, groups: False),
+        model_state=SimpleNamespace(
+            prepare_draft_inputs=lambda shared, groups: False,
+            store_draft_context=lambda *args: False,
+        ),
         query_cudagraph_manager=None,
         dp_size=1,
         dp_rank=0,
