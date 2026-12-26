@@ -338,9 +338,6 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
     layouts = []
     sequence_parallel = not use_lora and residual_sp_min_tokens > 0
     pcp_sizes = {} if use_shardq else {"attention": 1}
-    if use_lora:
-        # LoRA needs global row indices, so Q must stay head-sharded.
-        pcp_sizes["q_proj"] = 2
     threshold = residual_sp_min_tokens or 1024
     for max_num_batched_tokens in (threshold - 1, threshold + 1):
         with shardq_runner(

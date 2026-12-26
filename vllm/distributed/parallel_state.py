@@ -64,7 +64,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config.parallel import ParallelGroup
+    from vllm.config.parallel import ParallelConfig, ParallelGroup
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
@@ -1648,8 +1648,8 @@ _TP: GroupCoordinator | None = None
 _TP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _PCP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _DCP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
-# Those of them that a layer has asked for.
-_QUERIED_GROUPS: set[GroupCoordinator] = set()
+# The (axis, group) pairs of the TP and PCP ones that a layer has asked for.
+_QUERIED_GROUPS: set[tuple[str, "ParallelGroup | None"]] = set()
 
 
 @contextmanager
@@ -1678,21 +1678,28 @@ def get_tp_group_override(
     """Return a layer's TP group only if it differs from the model's."""
     group = _TP_BY_GROUP.get(parallel_group)
     if group is not None:
-        _QUERIED_GROUPS.add(group)
+        _QUERIED_GROUPS.add(("tp", parallel_group))
     return group
 
 
-def warn_unqueried_parallel_groups() -> None:
-    """Report unused overrides using the same short names as the CLI."""
-    for axis, groups in (("tp", _TP_BY_GROUP), ("dcp", _DCP_BY_GROUP)):
+def check_parallel_groups_used(
+    model: torch.nn.Module, parallel_config: "ParallelConfig"
+) -> None:
+    """Raise if no layer of `model` uses a group with a size of its own."""
+    # KV caches name their DCP group when built and only ask for it later.
+    cache_groups = {getattr(m, "parallel_group", None) for m in model.modules()}
+    used = _QUERIED_GROUPS | {("dcp", group) for group in cache_groups}
+    by_axis = {"tp": _TP_BY_GROUP, "pcp": _PCP_BY_GROUP, "dcp": _DCP_BY_GROUP}
+    for axis, groups in by_axis.items():
         for name, group in groups.items():
-            if group not in _QUERIED_GROUPS:
-                logger.warning(
-                    "No layer uses -%s.%s %d. The model-wide size still applies.",
-                    axis,
-                    str(name).rpartition(".")[2],
-                    group.world_size,
-                )
+            if (axis, name) in used:
+                continue
+            short_name = str(name).rpartition(".")[2]
+            message = f"No layer uses -{axis}.{short_name} {group.world_size}."
+            # Another pipeline stage may have the layers that use it.
+            if parallel_config.pipeline_parallel_size == 1:
+                raise ValueError(message)
+            logger.warning(message)
 
 
 _ETP: GroupCoordinator | None = None
@@ -1727,11 +1734,7 @@ _DCP: GroupCoordinator | None = None
 def get_dcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
     """The DCP group of the layers in `parallel_group`, by default the model's."""
     assert _DCP is not None, "decode context model parallel group is not initialized"
-    group = _DCP_BY_GROUP.get(parallel_group)
-    if group is None:
-        return _DCP
-    _QUERIED_GROUPS.add(group)
-    return group
+    return _DCP_BY_GROUP.get(parallel_group, _DCP)
 
 
 def get_max_dcp_group() -> GroupCoordinator:
@@ -1837,7 +1840,11 @@ _PCP: GroupCoordinator | None = None
 def get_pcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
     """The PCP group of the layers in `parallel_group`, by default the model's."""
     assert _PCP is not None, "prefill context parallel group is not initialized"
-    return _PCP_BY_GROUP.get(parallel_group, _PCP)
+    group = _PCP_BY_GROUP.get(parallel_group)
+    if group is None:
+        return _PCP
+    _QUERIED_GROUPS.add(("pcp", parallel_group))
+    return group
 
 
 def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:

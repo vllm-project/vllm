@@ -28,6 +28,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.multimodal import NestedTensors
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.config import compute_skip_topk_layers
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     direct_register_custom_op,
@@ -1131,46 +1132,6 @@ def is_pp_missing_parameter(name: str, model: torch.nn.Module) -> bool:
         name.startswith(missing_layer_name)
         for missing_layer_name in get_pp_missing_layer_names(model)
     )
-
-
-def compute_skip_topk_layers(config: "PreTrainedConfig") -> set[int]:
-    """Backbone layers that reuse the top-k of the closest preceding indexer
-    layer instead of building their own indexer."""
-    if not hasattr(config, "index_topk"):
-        return set()
-
-    num_hidden_layers = config.num_hidden_layers
-    indexer_types = getattr(config, "indexer_types", None)
-    if indexer_types is not None:
-        if len(indexer_types) != num_hidden_layers:
-            raise ValueError(
-                "indexer_types must contain one entry per hidden layer: "
-                f"expected {num_hidden_layers}, got {len(indexer_types)}."
-            )
-        invalid_types = sorted(set(indexer_types) - {"full", "shared"})
-        if invalid_types:
-            raise ValueError(
-                f"indexer_types only supports 'full' and 'shared', got {invalid_types}."
-            )
-        return {
-            layer_idx
-            for layer_idx, indexer_type in enumerate(indexer_types)
-            if indexer_type == "shared"
-        }
-
-    freq = getattr(config, "index_topk_freq", 1)
-    if not isinstance(freq, int) or freq <= 0:
-        raise ValueError(f"index_topk_freq must be a positive integer, got {freq!r}.")
-    pattern = getattr(config, "index_topk_pattern", None)
-    offset = getattr(config, "index_skip_topk_offset", 2)
-    skip_layers: set[int] = set()
-    for layer_idx in range(num_hidden_layers):
-        if pattern is None:
-            if max(layer_idx - offset + 1, 0) % freq != 0:
-                skip_layers.add(layer_idx)
-        elif 0 <= layer_idx < len(pattern) and pattern[layer_idx] == "S":
-            skip_layers.add(layer_idx)
-    return skip_layers
 
 
 def pp_splits_layer_sharing(

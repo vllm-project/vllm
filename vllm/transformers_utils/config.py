@@ -1760,3 +1760,56 @@ def _maybe_retrieve_max_pos_from_hf(model, revision, **kwargs) -> int:
         )
 
     return max_position_embeddings
+
+
+def sparse_layer_ids(config: PreTrainedConfig) -> set[int]:
+    """Layers that run sparse attention, MTP layers included,
+    for models that list them in `layer_types`."""
+    if not hasattr(config, "index_topk"):
+        return set()
+    layer_types = getattr(config, "layer_types", None) or ()
+    return {
+        i
+        for i, t in enumerate(layer_types)
+        if t in ("sparse_attention", "sparse", "indexed_attention")
+    }
+
+
+def compute_skip_topk_layers(config: PreTrainedConfig) -> set[int]:
+    """Backbone layers that reuse the top-k of the closest preceding indexer
+    layer instead of building their own indexer."""
+    if not hasattr(config, "index_topk"):
+        return set()
+
+    num_hidden_layers = config.num_hidden_layers
+    indexer_types = getattr(config, "indexer_types", None)
+    if indexer_types is not None:
+        if len(indexer_types) != num_hidden_layers:
+            raise ValueError(
+                "indexer_types must contain one entry per hidden layer: "
+                f"expected {num_hidden_layers}, got {len(indexer_types)}."
+            )
+        invalid_types = sorted(set(indexer_types) - {"full", "shared"})
+        if invalid_types:
+            raise ValueError(
+                f"indexer_types only supports 'full' and 'shared', got {invalid_types}."
+            )
+        return {
+            layer_idx
+            for layer_idx, indexer_type in enumerate(indexer_types)
+            if indexer_type == "shared"
+        }
+
+    freq = getattr(config, "index_topk_freq", 1)
+    if not isinstance(freq, int) or freq <= 0:
+        raise ValueError(f"index_topk_freq must be a positive integer, got {freq!r}.")
+    pattern = getattr(config, "index_topk_pattern", None)
+    offset = getattr(config, "index_skip_topk_offset", 2)
+    skip_layers: set[int] = set()
+    for layer_idx in range(num_hidden_layers):
+        if pattern is None:
+            if max(layer_idx - offset + 1, 0) % freq != 0:
+                skip_layers.add(layer_idx)
+        elif 0 <= layer_idx < len(pattern) and pattern[layer_idx] == "S":
+            skip_layers.add(layer_idx)
+    return skip_layers

@@ -308,7 +308,7 @@ class ParallelConfig:
     """Number of ranks per tensor parallel group. Use `-tp.q_proj` to set
     a smaller TP size for the query projection with DCP."""
     tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
-    """TP size overrides by parallelism group. Only `q_proj` supports one."""
+    """TP size overrides by parallelism group."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count.
@@ -869,12 +869,13 @@ class ParallelConfig:
         return self
 
     def _resolve_parallel_groups(self) -> None:
-        # Resolve -dcp.attention once so a draft can override the model's DCP.
+        tp_groups = self.tensor_parallel_group_sizes
+        pcp_groups = self.prefill_context_parallel_group_sizes
         dcp_groups = self.decode_context_parallel_group_sizes
-        if ParallelGroup.Q_PROJ in dcp_groups:
-            raise ValueError("dcp.q_proj is unsupported. Use tp.q_proj to shard Q.")
+        q_proj, attention = ParallelGroup.Q_PROJ, ParallelGroup.ATTENTION
+        # Resolve -dcp.attention once so a draft can override the model's DCP.
         self.decode_context_parallel_size = dcp_groups.pop(
-            ParallelGroup.ATTENTION, self.decode_context_parallel_size
+            attention, self.decode_context_parallel_size
         )
         shards = {self.decode_context_parallel_size, *dcp_groups.values()} - {1}
         if len(shards) > 1:
@@ -900,24 +901,18 @@ class ParallelConfig:
 
         replicated_q_tp = tp // self.decode_context_parallel_size if pcp == 1 else tp
         self._apply_deprecated_dcp_q_replicate(replicated_q_tp)
-        for group, size in self.tensor_parallel_group_sizes.items():
-            allowed = {tp, replicated_q_tp} if group is ParallelGroup.Q_PROJ else {tp}
-            if size not in allowed:
-                raise ValueError(f"tp.{group}={size} must be one of {sorted(allowed)}.")
+        if (q_tp := tp_groups.get(q_proj, tp)) not in (tp, replicated_q_tp):
+            raise ValueError(f"tp.q_proj={q_tp} must be {tp} or {replicated_q_tp}.")
 
         # Splitting at the query projection also splits attention.
-        pcp_sizes = self.prefill_context_parallel_group_sizes
-        if (q_pcp := pcp_sizes.get(ParallelGroup.Q_PROJ, 1)) > 1:
-            pcp_sizes.setdefault(ParallelGroup.ATTENTION, q_pcp)
-        for group, size in pcp_sizes.items():
-            if size == 1:
-                continue
-            if group not in (ParallelGroup.ATTENTION, ParallelGroup.Q_PROJ):
-                raise ValueError(f"pcp.{group} is not supported.")
-            if pcp > 1:
-                raise ValueError(f"pcp.{group} cannot be combined with pcp_size.")
-            if tp % size:
-                raise ValueError(f"tp_size must be divisible by pcp.{group}={size}.")
+        if (q_pcp := pcp_groups.get(q_proj, 1)) > 1:
+            pcp_groups.setdefault(attention, q_pcp)
+        for axis, groups in (("tp", tp_groups), ("pcp", pcp_groups)):
+            for group, size in groups.items():
+                if tp % size:
+                    raise ValueError(f"{axis}.{group}={size} must divide tp={tp}.")
+        if pcp > 1 and max(pcp_groups.values(), default=1) > 1:
+            raise ValueError("PCP sizes of parallelism groups require pcp=1.")
 
         if self.dcp_comm_backend == "flashinfer_a2a_fused" and dcp > 1:
             # Deferred so the FlashInfer import stays off other DCP paths.

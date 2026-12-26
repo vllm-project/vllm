@@ -2317,39 +2317,32 @@ def test_indexer_inherits_model_dcp(model_dcp, indexer_dcp):
             assert layers[name].spec.dcp_sharded == (model_dcp > 1)
 
 
-def test_unsupported_indexer_dcp_keeps_shardq():
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize(
+    "enabled, mode, groups, lora, expected",
+    [
+        (None, None, {}, False, {"attention": 4}),
+        (None, None, {"attention": 1}, False, {"attention": 1}),
+        (None, None, {"attention": 2}, False, {"attention": 2}),
+        (None, None, {"q_proj": 4}, False, {"attention": 4, "q_proj": 4}),
+        (True, None, {}, False, {"attention": 4}),
+        (None, "fuse_sp", {}, False, {"attention": 4, "q_proj": 4}),
+        (None, "fuse_sp", {}, True, {"attention": 4}),
+        (False, "fuse_sp", {}, False, {}),
+        (False, None, {"q_proj": 4}, False, {"attention": 4, "q_proj": 4}),
+        (True, "fuse_sp", {"attention": 2}, False, {"attention": 2}),
+        (True, "fuse_sp", {"q_proj": 1}, False, {"attention": 4, "q_proj": 1}),
+    ],
+)
+def test_deprecated_shard_q_settings(enabled, mode, groups, lora, expected):
     config = VllmConfig(
         model_config=ModelConfig(
             hf_overrides={
-                "architectures": ["DeepseekV41ForCausalLM"],
+                "architectures": ["DeepseekV32ForCausalLM"],
                 "index_topk": 2048,
+                "num_experts": 8,
             }
         ),
-        parallel_config=_group_config(dcp={"indexer": 4}),
-    )
-    parallel = config.parallel_config
-    assert parallel.max_dcp_size == 1
-    assert parallel.prefill_context_parallel_group_sizes == {"attention": 4}
-
-
-@pytest.mark.parametrize(
-    "enabled, mode, groups, expected",
-    [
-        (None, None, {}, {"attention": 4}),
-        (None, None, {"attention": 1}, {"attention": 1}),
-        (None, None, {"attention": 2}, {"attention": 2}),
-        (None, None, {"q_proj": 4}, {"attention": 4, "q_proj": 4}),
-        (True, None, {}, {"attention": 4}),
-        (None, "fuse_sp", {}, {"attention": 4, "q_proj": 4}),
-        (False, "fuse_sp", {}, {}),
-        (False, None, {"q_proj": 4}, {"attention": 4, "q_proj": 4}),
-        (True, "fuse_sp", {"attention": 2}, {"attention": 2}),
-        (True, "fuse_sp", {"q_proj": 1}, {"attention": 4, "q_proj": 1}),
-    ],
-)
-def test_deprecated_shard_q_settings(enabled, mode, groups, expected):
-    config = VllmConfig(
-        model_config=ModelConfig(hf_overrides={"index_topk": 2048, "num_experts": 8}),
         parallel_config=_parallel_config(
             tensor_parallel_size=4,
             data_parallel_size=2,
@@ -2361,6 +2354,34 @@ def test_deprecated_shard_q_settings(enabled, mode, groups, expected):
             sparse_mla_shard_q=enabled,
             sparse_mla_shard_q_mode=mode,
         ),
+        lora_config=LoRAConfig() if lora else None,
+    )
+    assert config.parallel_config.prefill_context_parallel_group_sizes == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
+@pytest.mark.parametrize(
+    "architecture, dcp, freq, expected",
+    [
+        ("DeepseekV32ForCausalLM", 1, 2, {"attention": 4}),
+        ("DeepseekV32ForCausalLM", 4, 1, {"attention": 4}),
+        ("DeepseekV32ForCausalLM", 4, 2, {}),
+        ("DeepseekV4ForCausalLM", 1, 1, {}),
+        ("HYV4FlashForCausalLM", 1, 1, {}),
+    ],
+)
+def test_shardq_default_requires_model_support(architecture, dcp, freq, expected):
+    """A group that no layer uses is an error, so only these models default to it."""
+    config = VllmConfig(
+        model_config=ModelConfig(
+            hf_overrides={
+                "architectures": [architecture],
+                "num_key_value_heads": 1,
+                "index_topk": 2048,
+                "index_topk_freq": freq,
+            }
+        ),
+        parallel_config=_group_config(model_dcp=dcp),
     )
     assert config.parallel_config.prefill_context_parallel_group_sizes == expected
 
@@ -2402,16 +2423,13 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     ("sizes", "error"),
     [
         ({"tp": {"q_proj": 3}}, "tp.q_proj=3"),
-        ({"tp": {"attention": 1}}, "tp.attention=1"),
+        ({"tp": {"attention": 3}}, "tp.attention=3 must divide tp=4"),
         ({"tp": {"q_proj": 2}, "model_pcp": 2, "model_dcp": 2}, "tp.q_proj=2"),
         ({"tp": {"q_proj": 2}, "model_dcp": 8}, "divisible by dcp_size=8"),
-        ({"dcp": {"q_proj": 2}}, "dcp.q_proj"),
         ({"dcp": {"indexer": 4}, "model_dcp": 2}, "same DCP size"),
         ({"dcp": {"indexer": 3}}, "divisible"),
-        ({"pcp": {"attention": 3}}, "divisible"),
-        ({"pcp": {"q_proj": 3}}, "divisible"),
-        ({"pcp": {"indexer": 4}}, "pcp.attention.indexer is not supported"),
-        ({"pcp": {"attention": 4}, "model_pcp": 2}, "cannot be combined"),
+        ({"pcp": {"attention": 3}}, "pcp.attention=3 must divide tp=4"),
+        ({"pcp": {"attention": 4}, "model_pcp": 2}, "require pcp=1"),
     ],
 )
 def test_parallel_group_sizes_validation(sizes, error):
