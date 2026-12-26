@@ -461,7 +461,7 @@ void fused_gdn_decode_post_conv_mtp(
     torch::stable::Tensor& state, torch::stable::Tensor const& output_gate,
     torch::stable::Tensor const& norm_weight, torch::stable::Tensor& out,
     double scale, double norm_eps, const std::string& output_gate_activation,
-    bool enable_pdl);
+    bool enable_pdl, bool defer_spec_state);
 
 #endif
 
