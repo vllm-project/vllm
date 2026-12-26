@@ -632,8 +632,15 @@ def compare(
     with_vllm_metrics: bool = False,
 ) -> None:
     def load(d: Path) -> tuple[str, dict]:
-        data = json.loads((d / "results.json").read_text())
-        return data["mode"], {r["name"]: r for r in data["results"]}
+        path = d / "results.json"
+        data = json.loads(path.read_text())
+        results = {}
+        for run in data["results"]:
+            name = run["name"]
+            if name in results:
+                raise RuntimeError(f"Duplicate scenario {name!r} in {path}")
+            results[name] = run
+        return data["mode"], results
 
     def counters(run: dict) -> dict:
         return {
