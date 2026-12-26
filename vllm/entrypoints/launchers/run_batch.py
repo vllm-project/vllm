@@ -49,6 +49,10 @@ from vllm.entrypoints.openai.completion.protocol import (
     CompletionRequest,
     CompletionResponse,
 )
+from vllm.entrypoints.openai.responses.protocol import (
+    ResponsesRequest,
+    ResponsesResponse,
+)
 from vllm.entrypoints.pooling.embed.protocol import (
     EmbeddingRequest,
     EmbeddingResponse,
@@ -196,10 +200,10 @@ class BatchRequestInput(OpenAIBaseModel):
     # /v1/chat/completions or /v1/completions.
     url: str
 
-    # The parameters of the request. CompletionRequest is kept out of
-    # BatchRequestInputBody, which an unknown URL is parsed against: its
-    # validator raises VLLMValidationError, which pydantic does not catch.
-    body: BatchRequestInputBody | CompletionRequest
+    # The parameters of the request. CompletionRequest and ResponsesRequest are
+    # kept out of BatchRequestInputBody, which an unknown URL is parsed against:
+    # their validators raise VLLMValidationError, which pydantic does not catch.
+    body: BatchRequestInputBody | CompletionRequest | ResponsesRequest
 
     @field_validator("body", mode="plain")
     @classmethod
@@ -210,6 +214,8 @@ class BatchRequestInput(OpenAIBaseModel):
             return ChatCompletionRequest.model_validate(value)
         if url == "/v1/completions":
             return CompletionRequest.model_validate(value)
+        if url == "/v1/responses":
+            return ResponsesRequest.model_validate(value)
         if url == "/v1/embeddings":
             return _EMBEDDING_REQUEST_ADAPTER.validate_python(value)
         if url.endswith("/score"):
@@ -226,6 +232,7 @@ class BatchRequestInput(OpenAIBaseModel):
 AllResponse: TypeAlias = (
     ChatCompletionResponse
     | CompletionResponse
+    | ResponsesResponse
     | EmbeddingResponse
     | ScoreResponse
     | RerankResponse
@@ -266,7 +273,7 @@ class BatchRequestOutput(OpenAIBaseModel):
 
     def to_json_line(self) -> str:
         if self._raw_body is None:
-            return self.model_dump_json()
+            return self.model_dump_json(by_alias=True)
         line = self.model_dump(mode="json")
         line["response"]["body"] = meteorjson.Fragment(self._raw_body)
         return meteorjson.dumps(line).decode()
@@ -815,6 +822,29 @@ def make_transcription_wrapper(
     return wrapper
 
 
+def responses_wrapper(handler_fn: Callable) -> Callable:
+    """Adapt the Responses handler to a batch, which never reads a stored response."""
+
+    async def create_response(
+        request: ResponsesRequest,
+    ) -> AsyncGenerator | ResponsesResponse | ErrorResponse:
+        if request.background:
+            # The handler would answer "queued" and finish in a task that is
+            # never collected.
+            return create_error_response(
+                VLLMValidationError(
+                    "`background` is not supported in batch requests.",
+                    parameter="background",
+                )
+            )
+        # Storing would keep every response in memory until the batch ends, and
+        # let `previous_response_id` depend on which line finishes first.
+        request.store = False
+        return await handler_fn(request)
+
+    return create_response
+
+
 async def build_endpoint_registry(
     engine_client: EngineClient,
     args: Namespace,
@@ -843,6 +873,7 @@ async def build_endpoint_registry(
     # Get serving objects from state (defaulting to None if not set)
     openai_serving_chat = getattr(state, "openai_serving_chat", None)
     openai_serving_completion = getattr(state, "openai_serving_completion", None)
+    openai_serving_responses = getattr(state, "openai_serving_responses", None)
     openai_serving_transcription = getattr(state, "openai_serving_transcription", None)
     openai_serving_translation = getattr(state, "openai_serving_translation", None)
     serving_embedding = getattr(state, "serving_embedding", None)
@@ -869,6 +900,15 @@ async def build_endpoint_registry(
                 else None
             ),
             "wrapper_fn": None,
+        },
+        "responses": {
+            "url": "/v1/responses",
+            "handler_getter": lambda: (
+                openai_serving_responses.create_responses
+                if openai_serving_responses is not None
+                else None
+            ),
+            "wrapper_fn": responses_wrapper,
         },
         "embeddings": {
             "url": "/v1/embeddings",
