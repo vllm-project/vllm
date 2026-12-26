@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 import time
 import weakref
 from collections.abc import Callable, Mapping
@@ -34,6 +35,7 @@ from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer
 from vllm.usage.usage_lib import UsageContext
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.v1.engine import EngineCoreRequest, PauseMode
 from vllm.v1.engine.core_client import EngineCoreClient
 from vllm.v1.engine.input_processor import InputProcessor
@@ -170,6 +172,13 @@ class LLMEngine:
 
         # Don't keep the dummy data in memory
         self.reset_mm_cache()
+
+        self._heap_unfreezer: weakref.finalize | None = None
+        if multiprocess_mode:
+            # The EngineCore process freezes its own heap; this one runs step().
+            freeze_gc_heap()
+            # Also covers engines dropped without shutdown().
+            self._heap_unfreezer = weakref.finalize(self, gc.unfreeze)
 
     @classmethod
     def from_vllm_config(
@@ -577,6 +586,17 @@ class LLMEngine:
         model = model_ref()
         if model is not None:
             remove_bytecode_hooks(model)
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        """Unfreeze this process's GC heap and shut down the `EngineCore`.
+
+        Args:
+            timeout: Seconds to wait for the `EngineCore` to exit.
+
+        """
+        if self._heap_unfreezer is not None:
+            self._heap_unfreezer()
+        self.engine_core.shutdown(timeout=timeout)
 
     def __del__(self):
         dp_group = getattr(self, "dp_group", None)
