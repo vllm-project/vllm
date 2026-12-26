@@ -9,12 +9,18 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 
 _NYTRO_MASK_FN = None
+_NYTRO_MASK_IS_DYN = False
 _NYTRO_MASK_LOADED = False
 
 
 def _load_nytro_mask():
-    """Optionally load a SHA-256-verified Nytro C11 sliding-window mask kernel."""
-    global _NYTRO_MASK_FN, _NYTRO_MASK_LOADED
+    """Optionally load a SHA-256-verified Nytro C11 sliding-window mask kernel.
+
+    Prefers the dynamic-shape ``mask_dyn`` kernel (handles any
+    ``(num_reqs, num_blocks)`` shape) and falls back to the fixed ``128 x 256``
+    ``mask`` kernel if only that manifest is present.
+    """
+    global _NYTRO_MASK_FN, _NYTRO_MASK_IS_DYN, _NYTRO_MASK_LOADED
     if _NYTRO_MASK_LOADED:
         return _NYTRO_MASK_FN
     _NYTRO_MASK_LOADED = True
@@ -27,28 +33,49 @@ def _load_nytro_mask():
     raw_dir = os.environ.get("VLLM_CPU_NYTRO_MASK_DIR", "").strip()
     if not raw_dir:
         return None
-    try:
-        d = Path(raw_dir)
-        manifest = json.loads((d / "mask.native-manifest.json").read_text(encoding="utf-8"))
-        for field, filename in (
-            ("pyvir", "mask.pyvir"),
-            ("pyrcert", "mask.pyrcert"),
-            ("shared_lib", manifest["shared_lib"]),
-        ):
-            if hashlib.sha256((d / filename).read_bytes()).hexdigest() != manifest[f"{field}_sha256"]:
-                return None
-        lib = ctypes.CDLL(str(d / manifest["shared_lib"]))
-        fn = lib.mask_mask_rt
-        fn.argtypes = [
-            ctypes.c_void_p, ctypes.c_size_t,
-            ctypes.c_void_p, ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_int64),
-        ]
-        fn.restype = ctypes.c_int
-        _NYTRO_MASK_FN = fn
-    except Exception:
-        _NYTRO_MASK_FN = None
-    return _NYTRO_MASK_FN
+    d = Path(raw_dir)
+    for stem, is_dyn in (("mask_dyn", True), ("mask", False)):
+        manifest_path = d / f"{stem}.native-manifest.json"
+        if not manifest_path.is_file():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for field, filename in (
+                ("pyvir", f"{stem}.pyvir"),
+                ("pyrcert", f"{stem}.pyrcert"),
+                ("shared_lib", manifest["shared_lib"]),
+            ):
+                if (
+                    hashlib.sha256((d / filename).read_bytes()).hexdigest()
+                    != manifest[f"{field}_sha256"]
+                ):
+                    raise ValueError(f"SHA-256 mismatch for {filename}")
+            lib = ctypes.CDLL(str(d / manifest["shared_lib"]))
+            fn = getattr(lib, f"{stem}_{stem}_rt")
+            if is_dyn:
+                fn.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_int64,
+                    ctypes.POINTER(ctypes.c_int64),
+                ]
+            else:
+                fn.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_int64),
+                ]
+            fn.restype = ctypes.c_int
+            _NYTRO_MASK_FN = fn
+            _NYTRO_MASK_IS_DYN = is_dyn
+            return _NYTRO_MASK_FN
+        except Exception:
+            continue
+    return None
 
 
 class CPUBlockTables:
@@ -180,26 +207,47 @@ class CPUBlockTables:
                     self.block_sizes[group_id], rounding_mode="floor"
                 )
                 nytro_fn = _load_nytro_mask()
+                num_blocks = output.shape[1]
                 if (
                     nytro_fn is not None
-                    and num_reqs == 128
-                    and output.shape[1] == 256
                     and output.dtype == torch.int32
                     and output.device.type == "cpu"
                     and output[:num_reqs].is_contiguous()
                     and num_masked_blocks.dtype == torch.int32
+                    and num_masked_blocks.device.type == "cpu"
                     and num_masked_blocks.is_contiguous()
+                    and num_masked_blocks.numel() == num_reqs
                 ):
                     import ctypes
 
-                    ret = ctypes.c_int64()
-                    rc = nytro_fn(
-                        num_masked_blocks.data_ptr(), num_masked_blocks.numel(),
-                        output.data_ptr(), num_reqs * output.shape[1],
-                        ctypes.byref(ret),
-                    )
-                    if rc == 0 and ret.value == num_reqs * output.shape[1]:
-                        continue
+                    expected = num_reqs * num_blocks
+                    if (
+                        _NYTRO_MASK_IS_DYN
+                        and 1 <= num_reqs <= 1_000_000
+                        and 1 <= num_blocks <= 1_000_000
+                    ):
+                        ret = ctypes.c_int64()
+                        rc = nytro_fn(
+                            num_masked_blocks.data_ptr(),
+                            num_reqs,
+                            output.data_ptr(),
+                            expected,
+                            num_blocks,
+                            ctypes.byref(ret),
+                        )
+                        if rc == 0 and ret.value == expected:
+                            continue
+                    elif not _NYTRO_MASK_IS_DYN and num_reqs == 128 and num_blocks == 256:
+                        ret = ctypes.c_int64()
+                        rc = nytro_fn(
+                            num_masked_blocks.data_ptr(),
+                            num_reqs,
+                            output.data_ptr(),
+                            expected,
+                            ctypes.byref(ret),
+                        )
+                        if rc == 0 and ret.value == expected:
+                            continue
                 block_indices = torch.arange(
                     output.shape[1], dtype=torch.int32, device=output.device
                 )
