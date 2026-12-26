@@ -106,12 +106,9 @@ def _suffix_local_scan_kernel(
     active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
     match_len = tl.zeros([BLOCK], dtype=tl.int64)
     t = 0
-    # Stop once no lane in the block still matches: most blocks mismatch
-    # within 1-2 tokens, far below MAX_DEPTH. Check every 4 tokens so dense
-    # matches do not pay a block reduction per token.
+    # Early-exit every 4 tokens once all lanes mismatch.
     while (t < MAX_DEPTH) and (tl.max(active.to(tl.int32), axis=0) != 0):
         for u in tl.static_range(4):
-            # Request token t + u back from its end (newest first).
             tail_pos = seq_len - 1 - t - u
             tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
             src_pos = pos - 1 - t - u
@@ -299,12 +296,9 @@ def _suffix_finalize_kernel(
     # Best match in the request's own history.
     nb = tl.arange(0, REDUCE_BLOCK).to(tl.int64)
     l_score = tl.zeros((), tl.int64)
+    base = scratch_ptr + b * scratch_stride
     for off in range(0, num_blocks, REDUCE_BLOCK):
-        scores = tl.load(
-            scratch_ptr + b * scratch_stride + off + nb,
-            mask=off + nb < num_blocks,
-            other=0,
-        )
+        scores = tl.load(base + off + nb, mask=off + nb < num_blocks, other=0)
         l_score = tl.maximum(l_score, tl.max(scores, axis=0))
     l_len = l_score // Lp1
     l_pos = l_score - l_len * Lp1
@@ -740,16 +734,12 @@ class SuffixSpeculator(BaseSpeculator):
             if self.num_steps % _STATS_HALF_LIFE == 0:
                 self.accept_stats.bitwise_right_shift_(1)
 
-        # Bound the scan to the batch's longest drafting history from the
-        # host-side upper bound (no sync): chunked-prefill rows (seq_len <
-        # prefill_len) have num_sampled=0 and are skipped, so every drafting
-        # row has total_len <= seq_len + 1 (bonus token) and ends lie below it.
+        # Bound scan grid to longest drafting history (total_len <= seq_len + 1).
         num_blocks = self.n_blocks
-        seq_lens_ub = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
-        if seq_lens_ub is not None and num_reqs > 0:
-            max_len = int(seq_lens_ub[:num_reqs].max()) + 1
+        ub = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+        if ub is not None and num_reqs > 0:
+            max_len = int(ub[:num_reqs].max()) + 1
             num_blocks = min(num_blocks, triton.cdiv(max_len, self.block_l))
-
         _suffix_local_scan_kernel[(num_reqs, num_blocks)](
             token_ids,
             token_ids.stride(0),
