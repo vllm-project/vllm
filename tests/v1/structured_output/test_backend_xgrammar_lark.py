@@ -22,6 +22,7 @@ from vllm.v1.structured_output.backend_xgrammar import (
     XgrammarBackend,
     validate_xgrammar_grammar,
 )
+from vllm.v1.structured_output.utils import grammar_is_likely_lark
 
 pytestmark = pytest.mark.cpu_test
 
@@ -68,6 +69,33 @@ GRAMMARS = [
 
 @pytest.mark.parametrize("grammar", GRAMMARS)
 def test_validation_accepts_grammar_without_rewriting_it(grammar: str):
+    assert _validate(grammar).grammar == grammar
+
+
+@pytest.mark.parametrize(
+    "grammar, is_lark",
+    [
+        pytest.param('start: "::="', True, id="double-quoted-ebnf-literal"),
+        pytest.param("start: '::='", True, id="single-quoted-ebnf-literal"),
+        pytest.param(r'start: "\"::=\""', True, id="escaped-quotes"),
+        pytest.param('start: "#" "::="', True, id="hash-in-literal"),
+        pytest.param('start: "//" "::="', True, id="slashes-in-literal"),
+        pytest.param('start: "a" # ::= not a rule', True, id="hash-comment"),
+        pytest.param('start: "a" // ::= not a rule', True, id="slash-comment"),
+        pytest.param("OP: /::=/", True, id="regex-terminal"),
+        pytest.param('root ::= "::="', False, id="ebnf-with-literal"),
+        pytest.param("root::='a'", False, id="ebnf-no-spaces"),
+        pytest.param('start: "a"\nroot ::= "b"', False, id="ebnf-second-line"),
+    ],
+)
+def test_grammar_is_likely_lark_ignores_literals_and_comments(
+    grammar: str, is_lark: bool
+):
+    assert grammar_is_likely_lark(grammar) is is_lark
+
+
+def test_validation_accepts_lark_with_ebnf_literal():
+    grammar = 'start: "::="'
     assert _validate(grammar).grammar == grammar
 
 

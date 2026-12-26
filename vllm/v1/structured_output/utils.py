@@ -341,15 +341,50 @@ def grammar_is_likely_lark(grammar_str: str) -> bool:
     if not grammar_str or not isinstance(grammar_str, str):
         return False
 
-    for line in grammar_str.split("\n"):
-        # Remove both comment styles
-        line = re.sub(r"(#|//).*$", "", line).strip()
-        if not line:
+    # Only a "::=" outside string literals, regex terminals and comments
+    # marks an EBNF rule definition. A Lark grammar may contain the literal
+    # text (e.g. ``start: "::="``), and comment markers inside a literal
+    # (e.g. ``start: "#"``) must not hide the rest of the line.
+    quote: str | None = None
+    in_regex = False
+    in_comment = False
+    i = 0
+    while i < len(grammar_str):
+        ch = grammar_str[i]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+            i += 1
             continue
-
-        # Look for EBNF rule definition
-        if "::=" in line:
+        if quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote or ch == "\n":
+                quote = None
+            i += 1
+            continue
+        if in_regex:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "/" or ch == "\n":
+                in_regex = False
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "#":
+            in_comment = True
+        elif ch == "/":
+            if grammar_str.startswith("//", i):
+                in_comment = True
+                i += 2
+                continue
+            in_regex = True
+        elif grammar_str.startswith("::=", i):
             return False
+        i += 1
 
     return True
 
