@@ -1039,21 +1039,7 @@ def test_ec_both_outbound_push_does_not_wait_or_self_cancel(monkeypatch, request
     assert cancelled == [(sched._control_addr, "t-in")]
 
 
-def test_ec_both_outbound_push_binds_same_step_consumer_load(ec, monkeypatch, request):
-    pushed = threading.Event()
-    complete = ec.worker._reservations.complete
-
-    def observe_complete(transfer_id, reservation_id):
-        result = complete(transfer_id, reservation_id)
-        if transfer_id == "t-out":
-            pushed.set()
-        return result
-
-    monkeypatch.setattr(ec.worker._reservations, "complete", observe_complete)
-    ec.worker._control_port = get_open_port()
-    ec.worker.start_services()
-    peer_addr = f"tcp://127.0.0.1:{ec.worker._control_port}"
-
+def _make_ec_both_runner(monkeypatch, request):
     both_cfg = replace(
         config_mod.MooncakeECConfig.from_vllm_config(None),
         is_producer=True,
@@ -1070,17 +1056,40 @@ def test_ec_both_outbound_push_binds_same_step_consumer_load(ec, monkeypatch, re
     assert conn._worker is not None
     conn._worker._consumer_memory.prepare(torch.device("cpu"))
     request.addfinalizer(conn.shutdown)
+    monkeypatch.setattr(
+        both_sched,
+        "_cancel_remote",
+        lambda addr, transfer_id: conn._worker._reservations.cancel(transfer_id, ""),
+    )
     both = _Env(both_sched, conn._worker)
     monkeypatch.setattr(gpu_ec_connector_mod, "get_ec_transfer", lambda: conn)
     runner_ec = gpu_ec_connector_mod.ActiveECConnector(vllm_config, both.encoder_cache)
+    return both, runner_ec
 
+
+def test_ec_both_outbound_push_binds_same_step_consumer_load(ec, monkeypatch, request):
+    pushed = threading.Event()
+    complete = ec.worker._reservations.complete
+
+    def observe_complete(transfer_id, reservation_id):
+        result = complete(transfer_id, reservation_id)
+        if transfer_id == "t-out":
+            pushed.set()
+        return result
+
+    monkeypatch.setattr(ec.worker._reservations, "complete", observe_complete)
+    ec.worker._control_port = get_open_port()
+    ec.worker.start_services()
+    peer_addr = f"tcp://127.0.0.1:{ec.worker._control_port}"
+
+    both, runner_ec = _make_ec_both_runner(monkeypatch, request)
     both.push("t-in", "h1", value=7.0)
     req = _ec_both_request(
         "r-out",
         "h1",
         {"consumer_zmq": peer_addr, "ec_items": [{"transfer_id": "t-out"}]},
     )
-    assert not both_sched.ensure_cache_available(req, 0)
+    assert not both.sched.ensure_cache_available(req, 0)
     meta = both.meta()
     assert [load.transfer_id for load in meta.loads] == ["t-in"]
     assert [push.transfer_id for push in meta.pushes] == ["t-out"]
@@ -1090,10 +1099,10 @@ def test_ec_both_outbound_push_binds_same_step_consumer_load(ec, monkeypatch, re
     with runner_ec.maybe_get_output(step_out) as ec_out:
         pass
     assert ec_out is not None
-    both_sched.update_connector_output(ec_out)
+    both.sched.update_connector_output(ec_out)
 
     assert pushed.wait(timeout=10)
-    assert both_sched.ensure_cache_available(req, 0)
+    assert both.sched.ensure_cache_available(req, 0)
     ec.load(
         ECMooncakeConnectorMetadata(
             loads=[ECMooncakeLoadSpec("h1", NBYTES, SHAPE, "bfloat16", "t-out")]
@@ -1102,3 +1111,86 @@ def test_ec_both_outbound_push_binds_same_step_consumer_load(ec, monkeypatch, re
     assert torch.equal(
         ec.encoder_cache["h1"], torch.full(SHAPE, 7.0, dtype=torch.bfloat16)
     )
+
+
+def test_ec_both_outbound_push_holds_receive_slot_across_cancel(
+    ec, monkeypatch, request
+):
+    reserve_started = threading.Event()
+    allow_reserve = threading.Event()
+    pushed = threading.Event()
+
+    orig_reserve = ec.worker._reserve_push_destination
+
+    def blocking_reserve(payload):
+        if payload["transfer_id"] == "t-out":
+            reserve_started.set()
+            assert allow_reserve.wait(timeout=10)
+        return orig_reserve(payload)
+
+    orig_complete = ec.worker._reservations.complete
+
+    def observe_complete(transfer_id, reservation_id):
+        result = orig_complete(transfer_id, reservation_id)
+        if transfer_id == "t-out":
+            pushed.set()
+        return result
+
+    monkeypatch.setattr(ec.worker, "_reserve_push_destination", blocking_reserve)
+    monkeypatch.setattr(ec.worker._reservations, "complete", observe_complete)
+    ec.worker._control_port = get_open_port()
+    ec.worker.start_services()
+    peer_addr = f"tcp://127.0.0.1:{ec.worker._control_port}"
+
+    both, runner_ec = _make_ec_both_runner(monkeypatch, request)
+    request.addfinalizer(allow_reserve.set)
+    lease_released = threading.Event()
+    orig_release = both.worker._consumer_memory.release_cached
+
+    def observe_release(lease):
+        orig_release(lease)
+        if lease.key == "h1":
+            lease_released.set()
+
+    monkeypatch.setattr(both.worker._consumer_memory, "release_cached", observe_release)
+
+    both.push("t-in", "h1", value=7.0)
+    req = _ec_both_request(
+        "r-out",
+        "h1",
+        {"consumer_zmq": peer_addr, "ec_items": [{"transfer_id": "t-out"}]},
+    )
+    assert not both.sched.ensure_cache_available(req, 0)
+    step_out = SchedulerOutput.make_empty()
+    step_out.ec_connector_metadata = both.meta()
+    with runner_ec.maybe_get_output(step_out) as ec_out:
+        pass
+    assert ec_out is not None
+    both.sched.update_connector_output(ec_out)
+    assert reserve_started.wait(timeout=5)
+
+    # Cancel r-out while destination reservation is pending, then drop h1.
+    both.sched.request_finished(req)
+    drop_meta = both.meta()
+    assert drop_meta.dropped == ["h1"]
+    both.load(drop_meta)
+    assert "h1" not in both.encoder_cache
+
+    # Only the second slot is free; h1's slot must stay leased until t-out settles.
+    assert both.reuse_free_slots() == 1
+
+    allow_reserve.set()
+    assert pushed.wait(timeout=10)
+    assert lease_released.wait(timeout=10)
+
+    ec.load(
+        ECMooncakeConnectorMetadata(
+            loads=[ECMooncakeLoadSpec("h1", NBYTES, SHAPE, "bfloat16", "t-out")]
+        )
+    )
+    assert torch.equal(
+        ec.encoder_cache["h1"], torch.full(SHAPE, 7.0, dtype=torch.bfloat16)
+    )
+
+    # Once settled, the lease is released and both slots can be reclaimed.
+    assert both.reuse_free_slots() == 2
