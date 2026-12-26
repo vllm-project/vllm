@@ -6,6 +6,7 @@
 #include <torch/headeronly/core/ScalarType.h>
 
 #include <cstdio>
+#include <cstring>
 
 #include "dcp_direct_common.cuh"
 
@@ -161,6 +162,22 @@ void direct_dcp_q_gather(const torch::stable::Tensor& local_query,
   cudaStream_t stream = get_current_cuda_stream();
   constexpr int kThreads = 256;
   int64_t blocks = num_tokens < world_size ? num_tokens : world_size;
+  // These BF16 rows were measured at TP8/DCP8 with 96 gathered heads.
+  // A CTA walks a stripe of tokens, independent of request boundaries.
+  // Use one CTA per GB300 SM for this layout. The last CTA still publishes
+  // the signal after every stripe completes.
+  if (world_size == 8 && heads_per_rank == 12 && head_dim == 576 &&
+      padded_num_heads == 96 && dtype == ScalarType::BFloat16 &&
+      local_query.is_contiguous() &&
+      (num_tokens == 528 || num_tokens == 600 || num_tokens == 624 ||
+       num_tokens == 888 || num_tokens == 1260 || num_tokens == 1368)) {
+    const auto* prop = get_device_prop();
+    if (prop->major == 10 && prop->minor == 3 &&
+        prop->multiProcessorCount == 152 &&
+        std::strstr(prop->name, "GB300") != nullptr) {
+      blocks = 152;
+    }
+  }
   if (blocks > 1) {
     increment_epoch_kernel<<<1, 1, 0, stream>>>(
         epoch.mutable_data_ptr<int64_t>());

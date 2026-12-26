@@ -306,6 +306,10 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+from vllm.v1.attention.ops.mla_fused_q_gate import (
+    mla_q_absorb_quant_pad,
+    mla_q_concat_quant_pad,
+)
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
 from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
@@ -661,6 +665,21 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             **extra_impl_args,
         )
         self.impl = impl  # type: ignore[assignment]
+        # For Kimi K3.1, only FlashInfer's local Q operand is FP8. Both
+        # the regular DCP gather and ShardQ exchange native BF16 heads.
+        self._quant_after_dcp_gather = (
+            getattr(indexer, "bf16_dcp_query", False) is True
+            and self.attn_backend.get_name() == "FLASHINFER_MLA_SPARSE"
+            and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and self.impl.supports_quant_query_input
+            and self.impl.dcp_world_size in (8, 16)
+            and self.impl.dcp_world_size * self.num_heads == 96
+            and self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+            and dtype == torch.bfloat16
+            and not self.dcp_q_replicate
+            and getattr(self.impl, "q_pad_num_heads", None) is None
+        )
         # ShardQ (see vllm.v1.attention.ops.shardq), if the impl supports it.
         self.use_shardq = shardq_eligible and impl.use_shardq
         impl.use_shardq = self.use_shardq
@@ -670,7 +689,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             vllm_config = get_current_vllm_config()
             dtype = vllm_config.model_config.dtype
             fp8_query = (
-                is_quantized_kv_cache(self.kv_cache_dtype)
+                not self._quant_after_dcp_gather
+                and is_quantized_kv_cache(self.kv_cache_dtype)
                 and self.impl.supports_quant_query_input
             )
             allocate_shardq_buffers(
@@ -702,6 +722,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 "Serving with it would silently run full attention."
             )
         self.q_pad_num_heads = getattr(self.impl, "q_pad_num_heads", None)
+        # Set by forward_impl around `forward_mqa` when the query it passes is
+        # a head-padded fp8 buffer (VLLM_MLA_FUSED_Q_QUANT_PAD).
+        self.mqa_q_padded_heads: int | None = None
         self.is_amx_bmm_enabled = getattr(self.impl, "uses_amx_bmm", False)
         # AMX reads kv_b_proj's weight directly and never calls it live; the
         # reference CPU MLA backend calls it but isn't perf-critical. Skip
@@ -809,7 +832,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if self.impl.dcp_world_size > 1:
             query_dtype = (
                 current_platform.fp8_dtype()
-                if is_quantized_kv_cache(self.kv_cache_dtype)
+                if not self._quant_after_dcp_gather
+                and is_quantized_kv_cache(self.kv_cache_dtype)
                 and self.kv_cache_dtype != "fp8_ds_mla"
                 and self.impl.supports_quant_query_input
                 else dtype
@@ -1285,6 +1309,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 and gathered_context is None
             )
             mqa_output_slice = output[:num_mqa_tokens]
+            # Set when one kernel built the padded fp8 query (see
+            # `_fused_q_quant_pad_heads`).
+            fused_q_pad_heads: int | None = None
             if deferred_rope_kv_cache is not None:
                 mqa_q = self._prepare_mqa_query_with_rope_kv_cache(
                     q[:num_mqa_tokens],
@@ -1302,16 +1329,34 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             else:
                 # A DCP ShardQ step exchanges the local heads' query (shard_q)
                 # instead of gathering it.
+                fused_q_heads = self._fused_decode_query_heads(attn_metadata)
+                if fused_q_heads is None and not has_mla_lora:
+                    fused_q_pad_heads = self._fused_q_quant_pad_heads(
+                        q.shape[1], qrep_decode=False, shardq=shardq
+                    )
                 mqa_q = self._prepare_mqa_query(
                     q[:num_mqa_tokens],
                     qrep_decode=False,
-                    fused_q_heads=self._fused_decode_query_heads(attn_metadata),
+                    fused_q_heads=fused_q_heads,
                     gather_query=gathered_context is None,
+                    fused_q_pad_heads=fused_q_pad_heads,
                 )
             mqa_metadata = attn_metadata
             mqa_kv_cache = kv_cache
             if shardq is not None:
-                decode_q, mqa_q = shard_q(mqa_q, shardq)
+                if self._quant_after_dcp_gather and (
+                    gathered_context is None
+                    or not isinstance(mqa_q, torch.Tensor)
+                    or mqa_q.dtype != torch.bfloat16
+                ):
+                    raise RuntimeError("Expected native BF16 DCP ShardQ input")
+                decode_q, mqa_q = shard_q(
+                    mqa_q, shardq, require_bf16=self._quant_after_dcp_gather
+                )
+                if self._quant_after_dcp_gather:
+                    # shard_q leaves the decode prefix head-sharded. Its
+                    # gather and local conversion happen in _forward_dcp_decode.
+                    mqa_q = self._quantize_received_query(mqa_q)
                 decode_out = None
                 if decode_q.shape[0] and gathered_context is not None:
                     # Decode tokens keep the DCP path.
@@ -1330,9 +1375,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # call decode attn
             if not self.impl.is_sparse:
                 assert attn_metadata.decode is not None
-            attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                mqa_q, mqa_kv_cache, mqa_metadata, self
-            )
+            # The backend reads this to take the padded query as it is.
+            self.mqa_q_padded_heads = fused_q_pad_heads
+            try:
+                attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
+                    mqa_q, mqa_kv_cache, mqa_metadata, self
+                )
+            finally:
+                self.mqa_q_padded_heads = None
             if shardq is not None:
                 attn_out = unshard_out(attn_out, shardq, decode_out)
 
@@ -1450,8 +1500,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         assert self.dcp_manager is not None
         assert self.dcp_manager.query_gather is not None
         num_decodes = gathered_context.num_decodes
+        gathered = self.dcp_manager.query_gather(q)
+        if self._quant_after_dcp_gather:
+            gathered = self._quantize_received_query(gathered)
         out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-            self.dcp_manager.query_gather(q), kv_cache, attn_metadata, self
+            gathered, kv_cache, attn_metadata, self
         )
         assert lse is not None
         return self.dcp_manager.combine(
@@ -1509,6 +1562,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             return None
         return self.impl.decode_query_padded_num_heads(attn_metadata)  # type: ignore[attr-defined]
 
+    def _quantize_received_query(self, query: torch.Tensor) -> torch.Tensor:
+        """Use the same FP8 quantizer on the received BF16 NoPE + RoPE rows."""
+        if query.dtype != torch.bfloat16 or query.shape[1:] != (96, 576):
+            raise RuntimeError("Expected gathered BF16 DSA query heads")
+        return self._decode_concat_quant_fp8_op(query, query[..., :0], self._q_scale)
+
     def _prepare_mqa_query_with_rope_kv_cache(
         self,
         mqa_q: torch.Tensor,
@@ -1546,8 +1605,22 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         qrep_decode: bool,
         fused_q_heads: int | None = None,
         gather_query: bool = True,
+        fused_q_pad_heads: int | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Absorb the MQA query (and, with `gather_query`, DCP-gather it)."""
+        """Absorb the MQA query (and, with `gather_query`, DCP-gather it).
+        With `fused_q_pad_heads` (from `_fused_q_quant_pad_heads`), return a
+        head slice of a padded fp8 query built in one kernel."""
+        if self._quant_after_dcp_gather and (
+            qrep_decode
+            or (not gather_query and not self.use_shardq)
+            or fused_q_heads is not None
+            or fused_q_pad_heads is not None
+            or self._q_scale_float != 1.0
+            or mqa_q.dtype != torch.bfloat16
+            or self.dcp_manager is None
+            or self.dcp_manager.query_dtype != torch.bfloat16
+        ):
+            raise RuntimeError("Unsupported native DCP query path or scale")
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
         mqa_q_nope, mqa_q_pe = mqa_q.split(
             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
@@ -1624,10 +1697,35 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 # contiguous tensor instead of concatenating first (that
                 # concat is ~1 ms per layer of a 32k-token prefill).
                 R = mqa_q_pe.shape[-1]
-                mqa_q_cat = mqa_q_nope.new_empty((B, N, L + R))
-                torch.bmm(mqa_q_nope, W_UK_T, out=mqa_q_cat[..., :L].transpose(0, 1))
-                mqa_q_cat[..., L:].copy_(mqa_q_pe)
-                mqa_ql_nope, mqa_q_pe = mqa_q_cat, mqa_q_pe[..., :0]
+                if fused_q_pad_heads is not None and envs.VLLM_MLA_FUSED_Q_ABSORB:
+                    # The NoPE absorb as well: one kernel from q to the padded
+                    # fp8 query, no bf16 concat buffer.
+                    mqa_q = mla_q_absorb_quant_pad(
+                        mqa_q_nope.transpose(0, 1),
+                        mqa_q_pe,
+                        W_UK_T,
+                        self._q_scale,
+                        fused_q_pad_heads,
+                    )[:, :N]
+                else:
+                    mqa_q_cat = mqa_q_nope.new_empty((B, N, L + R))
+                    torch.bmm(
+                        mqa_q_nope, W_UK_T, out=mqa_q_cat[..., :L].transpose(0, 1)
+                    )
+                    if fused_q_pad_heads is not None:
+                        # The RoPE copy, the fp8 quant and the backend's head
+                        # padding in one kernel; the backend takes the padded
+                        # buffer as it is.
+                        mqa_q = mla_q_concat_quant_pad(
+                            mqa_q_cat[..., :L],
+                            mqa_q_pe,
+                            self._q_scale,
+                            fused_q_pad_heads,
+                        )[:, :N]
+                    else:
+                        mqa_q_cat[..., L:].copy_(mqa_q_pe)
+                        mqa_ql_nope = mqa_q_cat
+                        mqa_q_pe = mqa_q_pe[..., :0]
             else:
                 # Write the (N, B, L) bmm result straight into a
                 # token-major (B, N, L) buffer so the MQA query is already
@@ -1636,16 +1734,22 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_ql_nope = mqa_q_nope.new_empty((B, N, L))
                 torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
 
-        if fused_q_heads is None:
+        if fused_q_heads is None and fused_q_pad_heads is None:
             self._apply_lora_projection(
                 mqa_q_nope, mqa_ql_nope[..., : self.kv_lora_rank], is_query=True
             )
             if fp8_attention and self.impl.supports_quant_query_input:
                 assert mqa_ql_nope.shape[0] == mqa_q_pe.shape[0]
                 assert mqa_ql_nope.shape[1] == mqa_q_pe.shape[1]
-                mqa_q = self._decode_concat_quant_fp8_op(
-                    mqa_ql_nope, mqa_q_pe, self._q_scale
-                )
+                if self._quant_after_dcp_gather:
+                    # The in-place concat above already wrote both parts.
+                    if mqa_q_pe.shape[-1] or mqa_ql_nope.dtype != torch.bfloat16:
+                        raise RuntimeError("Expected BF16 DSA query concatenation")
+                    mqa_q = mqa_ql_nope
+                else:
+                    mqa_q = self._decode_concat_quant_fp8_op(
+                        mqa_ql_nope, mqa_q_pe, self._q_scale
+                    )
             else:
                 mqa_q = (mqa_ql_nope, mqa_q_pe)
         if not gather_query:
@@ -1665,7 +1769,36 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 if not qrep_decode:
                     assert self.dcp_manager.query_gather is not None
                     mqa_q = self.dcp_manager.query_gather(mqa_q)
+                    if self._quant_after_dcp_gather:
+                        mqa_q = self._quantize_received_query(mqa_q)
         return mqa_q
+
+    def _fused_q_quant_pad_heads(
+        self, num_heads: int, qrep_decode: bool, shardq: object | None
+    ) -> int | None:
+        """Head count of the padded fp8 query `mla_q_concat_quant_pad` builds
+        for this step's MQA rows, or None to keep the unfused ops. Only for a
+        backend that takes such a query as it is (`fused_query_pad_heads`), only
+        on the fp8-query concat path of `_prepare_mqa_query`, and only where
+        nothing reshapes the query before `forward_mqa` (no DCP, no ShardQ, no
+        query replication)."""
+        if not (envs.VLLM_MLA_FUSED_Q_QUANT_PAD or envs.VLLM_MLA_FUSED_Q_ABSORB):
+            return None
+        if (
+            qrep_decode
+            or shardq is not None
+            or self.impl.dcp_world_size > 1
+            or self.q_pad_num_heads is not None
+            or not is_quantized_kv_cache(self.kv_cache_dtype)
+            or not self.impl.supports_quant_query_input
+            or self.qk_rope_head_dim == 0
+            or self.is_aiter_triton_fp4_bmm_enabled
+            or self.is_aiter_triton_fp8_bmm_enabled
+            or self.is_amx_bmm_enabled
+        ):
+            return None
+        pad_heads = getattr(self.impl, "fused_query_pad_heads", None)
+        return None if pad_heads is None else pad_heads(num_heads)
 
     def _use_sparse_mha(self, attn_metadata: "MLACommonMetadata") -> bool:
         prefill = attn_metadata.prefill

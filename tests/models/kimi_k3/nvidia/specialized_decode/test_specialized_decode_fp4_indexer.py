@@ -363,6 +363,9 @@ FP4_TP_CASES = {
     "q7": ([6000, 20000, 2500], 7),
     "q8": ([6000, 20000, 2500], 8),
     "wide320": ([3000 + 257 * r for r in range(64)], 5),
+    # q = 6 runs the 2 x 2 epilogue (score_epilogue).
+    "q6": ([6000, 20000, 2500, 140000], 6),
+    "q6_wide258": ([3000 + 4001 * r for r in range(43)], 6),
 }
 
 
@@ -432,6 +435,8 @@ FP4_DCP_CASES = {
     "q1_64": ([500 + 97 * r for r in range(64)], 1),
     "q8": ([3000, 900], 8),
     "wide320": ([2000 + 23 * r for r in range(64)], 5),
+    "q6": ([16400, 9000, 400, 6200], 6),
+    "q6_wide258": ([2000 + 1503 * r for r in range(43)], 6),
 }
 
 
@@ -655,7 +660,12 @@ def _local_select(rows, n, pitch, world, clusters=1):
         cutlass.Int32(1),
         make_fake_stream(),
     )
-    return cute.compile(IndexerLocalTopk(rows, n, pitch, world, clusters), *args)
+    local = IndexerLocalTopk(
+        rows, n, pitch, world, clusters, split_from=4096 if clusters == 2 else None
+    )
+    if clusters == 2:
+        local.sign_order = local.direct8 = local.pooled = local.split_register = True
+    return cute.compile(local, *args)
 
 
 def _local_workspace(world, rank, max_rows, topk, n):
@@ -1082,9 +1092,16 @@ def test_local_topk_cluster_bitwise_dcp8(case):
     _check_local_cluster(8, *LOCAL8_CLUSTER_CASES[case], case)
 
 
-def _check_local_cluster(world, lengths, kind, case):
-    """The DCP local top-N of `len(lengths)` rows at DCP `world`: 4 CTAs per row
-    against one, bit for bit (see test_local_topk_cluster_bitwise)."""
+@pytest.mark.parametrize("kind", ["random", "zero", "coarse"])
+def test_local_topk_hybrid_b6(kind):
+    # Cover both vector widths, partial vectors and the spill to pooled selection.
+    lengths = [384, 385, 16383, 16384, 16385, 32767, 32768, 32769] * 6
+    _check_local_cluster(8, lengths, kind, kind, clusters=2)
+
+
+def _check_local_cluster(world, lengths, kind, case, clusters=4):
+    """The DCP local top-N of `len(lengths)` rows at DCP `world`: multiple CTAs per
+    row against one, bit for bit (see test_local_topk_cluster_bitwise)."""
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_merge_local_topk
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
         dynamic_view,
@@ -1099,13 +1116,18 @@ def _check_local_cluster(world, lengths, kind, case):
     )
 
     rows, pitch = len(lengths), LOCAL_CLUSTER_PITCH
-    assert indexer.local_cluster(world, rows) == 4
+    if clusters == 4:
+        assert indexer.local_cluster(world, rows) == 4
     n = dcp_merge_local_topk(2048, world)
     assert max(lengths) <= pitch
-    split_from = indexer.IndexerLocalTopk(rows, n, pitch, world, 4).split_from
+    split_from = (
+        4096
+        if clusters == 2
+        else indexer.IndexerLocalTopk(rows, n, pitch, world, 4).split_from
+    )
     split = [(k + 7) // 8 >= split_from for k in lengths]
     assert any(split) and (case != "around_split" or not all(split))
-    kernels = {c: _local_select_cached(rows, n, pitch, world, c) for c in (1, 4)}
+    kernels = {c: _local_select_cached(rows, n, pitch, world, c) for c in (1, clusters)}
     gen = torch.Generator(device="cuda").manual_seed(len(case))
     g = torch.randn(rows, pitch, device="cuda", generator=gen)
     if kind == "zero":
@@ -1143,11 +1165,11 @@ def _check_local_cluster(world, lengths, kind, case):
             )
             torch.accelerator.synchronize()
             got[c] = out, valid, recv
-        for a, b, what in zip(got[1], got[4], ("rows", "valid", "pushes")):
+        for a, b, what in zip(got[1], got[clusters], ("rows", "valid", "pushes")):
             assert torch.equal(a, b), (case, xrank, what)
-        assert torch.equal(got[4][1], ends.clamp(max=n)), case
+        assert torch.equal(got[clusters][1], ends.clamp(max=n)), case
         part = (parity + 1) % 2  # the push's slot parity: (epoch + 1) & 1
-        assert got[4][2][part, xrank].any(), case  # the pushes landed
+        assert got[clusters][2][part, xrank].any(), case  # the pushes landed
 
 
 def cutlass_i32(v):

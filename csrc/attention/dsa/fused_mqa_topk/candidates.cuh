@@ -23,8 +23,9 @@
 // SOFTWARE.
 //
 // Candidate records of the gated scan: a uint16 value (the low 16 bits of the
-// fp24 score code) and an int32 word (key index in bits 0-19, the code's high
-// 8 bits in bits 20-27).
+// fp24 score code) and an int32 word (key index in bits 0-23, the code's high
+// 8 bits in bits 24-31; IDX-PF: 24-bit keys so multi-request chunks can pack
+// up to 16M gathered keys).
 #pragma once
 #include <cstdint>
 #include <cutlass/cutlass.h>
@@ -34,7 +35,7 @@
 
 namespace fused_mqa_topk {
 using CandidateValue = uint16_t;
-constexpr uint32_t kCandidateIndexBits = 20;
+constexpr uint32_t kCandidateIndexBits = 24;
 constexpr uint32_t kCandidateIndexMask = (1u << kCandidateIndexBits) - 1u;
 static_assert(kMaxKeys <= (1u << kCandidateIndexBits),
               "key indices must fit the candidate index field");

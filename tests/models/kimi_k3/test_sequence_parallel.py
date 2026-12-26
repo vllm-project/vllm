@@ -243,6 +243,7 @@ def test_kimi_decoder_layer_keeps_moe_states_sequence_sharded(monkeypatch):
     nn.Module.__init__(layer)
     layer.use_attn_res = False
     layer.use_sequence_parallel = True
+    layer.self_attn = nn.Module()
     layer.input_layernorm = _IdentityNorm()
     layer.post_attention_layernorm = _IdentityNorm()
     layer.mlp = _RecordingMoE()
@@ -283,6 +284,7 @@ def test_kimi_attn_residual_states_stay_sequence_sharded(monkeypatch):
     nn.Module.__init__(layer)
     layer.use_attn_res = True
     layer.use_sequence_parallel = True
+    layer.self_attn = nn.Module()
     layer.prev_valid_blocks = 0
     layer.block_write_idx = 0
     layer.is_block_write_layer = False

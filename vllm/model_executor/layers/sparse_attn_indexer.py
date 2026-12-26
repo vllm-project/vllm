@@ -3,6 +3,7 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
+import os
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,7 @@ from vllm.distributed import (
     get_pcp_group,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask as _apply_candidate_mask,
@@ -64,6 +66,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
     fp8_fp4_paged_mqa_logits,
+    get_mqa_logits_metadata,
     get_paged_mqa_logits_metadata,
     has_deep_gemm,
     mqa_logits_mx_inputs,
@@ -86,6 +89,9 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
+from vllm.v1.attention.ops import k31_idx_dx as _k31_idx_dx
+from vllm.v1.attention.ops import k31_idx_gather as _k31_idx_gather
+from vllm.v1.attention.ops import k31_idx_rs as _k31_idx_rs
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -97,6 +103,47 @@ if TYPE_CHECKING:
 
 if current_platform.is_xpu():
     from vllm._xpu_ops import xpu_ops
+
+logger = init_logger(__name__)
+
+
+# [Kimi K3] begin pf lane: PF-IDX.
+# Cost-balanced DeepGEMM schedule for the dense prefill
+# logits calls: bit-identical logits; removes the one-Q-block-per-SM wave
+# quantization and the per-call floor of short tail calls (1 GPU GB300:
+# -13.8..-14.0% logits time at 131k / 262k x 2048 rows). Gate:
+# VLLM_K31_IDX_SCHED=1 / 0 wins, default ON for K31P_POOL_ROLE=prefill only
+# (vllm/k31_pool.py), and only where the SM100 MX-scale MQA logits kernel runs
+# (mqa_logits_use_mx_scales(): FP8 and MXFP4 indexer caches alike). Their
+# same-server toggle file (vllm.k31_toggles) is not ported.
+def _k31_idx_sched_on() -> bool:
+    from vllm import k31_pool
+
+    v = os.environ.get("VLLM_K31_IDX_SCHED")
+    if v is None or v == "":
+        return k31_pool.PREFILL_POOL
+    return v == "1"
+
+
+def _k31_idx_schedule(chunk, sub, rows_ks, rows_ke, num_kv_tokens, num_heads):
+    """The chunk's sub-call schedule, built once per step and shared by every
+    DSA layer (the chunk metadata is rebuilt each step; same ks / ke / keys)."""
+    if not (_k31_idx_sched_on() and mqa_logits_use_mx_scales()):
+        return None
+    key = (sub, int(rows_ks.shape[0]), int(num_kv_tokens))
+    cache = chunk.k31_idx_sched
+    if cache is None:
+        cache = chunk.k31_idx_sched = {}
+    if key in cache:
+        return cache[key]
+    meta = get_mqa_logits_metadata(rows_ks, rows_ke, num_kv_tokens, num_heads)
+    if not torch.cuda.is_current_stream_capturing():
+        cache[key] = meta
+    return meta
+
+
+# [Kimi K3] end pf lane
+
 
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
@@ -617,6 +664,330 @@ def should_skip_indexer_scoring(
     )
 
 
+# [Kimi K3] begin pf lane: IDX-RS / IDX-DX / DX-M (PF-IDX2, IDX-DEV,
+# DX-M; vllm/v1/attention/ops/k31_idx_rs.py, k31_idx_dx.py)
+class _K31RsLayer:
+    """One DSA layer's IDX-RS state (PF-IDX2; vllm/v1/attention/ops/k31_idx_rs.py)."""
+
+    def __init__(self, plan):
+        self.plan = plan
+        self.slabs = {}
+        self.recv = {}
+        self.donation = plan.my_donation()
+        self.rows = None  # donor: donated batch rows [r0, r1)
+        self.local = False  # donor could not ship: it scores every row itself and discards the returns
+        self.epoch = 0  # IDX-DX
+        self.ev = None
+        self.recv = None
+        self.merge = None  # DX-M (k31_idx_dx.Merge): this helper's donated rows ride its own fused call
+        self.don_min = None  # host lower bound on this helper's donated rows' visible keys (TOPK-RACE guard)
+
+    def skip(self, chunk) -> tuple[int, int] | None:
+        """Chunk-relative rows [a, b) this donor leaves to its helpers."""
+        if self.rows is None or self.local:
+            return None
+        a = max(self.rows[0], chunk.token_start)
+        b = min(self.rows[1], chunk.token_end)
+        if a >= b:
+            return None
+        return a - chunk.token_start, b - chunk.token_start
+
+
+def _k31_rows_ends(chunks, r0: int, r1: int) -> torch.Tensor | None:
+    """Visible-key ends (relative to the row's first key) of batch rows [r0, r1), from the chunk metadata."""
+    parts = []
+    r = r0
+    for ch in chunks:
+        a, b = max(r, ch.token_start), min(r1, ch.token_end)
+        if a < b and a == r:
+            i0, i1 = a - ch.token_start, b - ch.token_start
+            parts.append(ch.cu_seqlen_ke[i0:i1] - ch.cu_seqlen_ks[i0:i1])
+            r = b
+    if r != r1:
+        return None
+    return parts[0].contiguous() if len(parts) == 1 else torch.cat(parts)
+
+
+def _k31_rs_begin(plan, prefill_metadata, kv_cache, q_quant, weights, fused_ok: bool) -> _K31RsLayer:
+    """IDX-RS phase A (IDX-DX device exchange when the plan says so, else v1.6's NCCL broadcast)."""
+    if plan.dx:
+        return _k31_dx_begin(plan, prefill_metadata, kv_cache, q_quant, weights, fused_ok)
+    return _k31_rs_begin_nccl(plan, prefill_metadata, kv_cache, q_quant, weights, fused_ok)
+
+
+def _k31_rs_end(st: _K31RsLayer | None, topk_indices_buffer: torch.Tensor, topk_tokens: int) -> None:
+    if st is not None and st.plan.dx:
+        _k31_dx_end(st, topk_indices_buffer, topk_tokens)
+    else:
+        _k31_rs_end_nccl(st, topk_indices_buffer, topk_tokens)
+
+
+def _k31_takes_fused(c, topk: int) -> bool:
+    """Whether the chunk loop scores prefill chunk `c` with the fused kernel."""
+    return fused_mqa_topk_chunk(
+        c.max_seqlen_k,
+        c.max_local_total_seq_lens,
+        topk,
+        c.token_end - c.token_start,
+        dense_logits_rows(c.max_seqlen_k),
+    )
+
+
+def _k31_donor_chunk(plan, dn, prefill_metadata, fused_ok: bool, topk: int):
+    """The donor request's prefill chunk and its index there, or (None, -1) (local
+    fallback). A chunk that takes the dense path stays local: helpers score with the
+    fused kernel, whose fp24 ranking can break ties differently."""
+    if prefill_metadata is None or not fused_ok:
+        return None, -1
+    for c in prefill_metadata.chunks:
+        if c.req_start <= dn.batch_idx < c.req_stop and c.seq_lens_cpu is not None:
+            j = dn.batch_idx - c.req_start
+            if (
+                c.seq_lens_cpu[j] == dn.keys
+                and c.q_starts_cpu[j + 1] - c.q_starts_cpu[j] == dn.n
+                and _k31_takes_fused(c, topk)
+            ):
+                return c, j
+            return None, -1
+    return None, -1
+
+
+def _k31_dx_begin(plan, prefill_metadata, kv_cache, q_quant, weights, fused_ok: bool) -> _K31RsLayer:
+    """IDX-DX (IDX-DEV; vllm/v1/attention/ops/k31_idx_dx.py) phase A, no c10d: the donor gathers its request's
+    keys into its symmetric SEND slab, packs the donated rows and writes KEYS = epoch into each helper (stream memops);
+    a helper starts its side-stream copy-engine pull (overlaps its own rows). Bystanders do nothing."""
+    dx = _k31_idx_rs.DX
+    st = _K31RsLayer(plan)
+    st.epoch = plan.next_epoch()
+    dn = st.donation
+    mine = plan.my_parts()
+    if dn is None and not mine:
+        return st
+    if dn is not None:
+        K = dn.keys
+        keys, scales, rows = dx.send_views(K, dn.parts)
+        ch, j = _k31_donor_chunk(plan, dn, prefill_metadata, fused_ok, dx.topk)
+        if ch is not None:
+            tok0 = ch.q_starts_cpu[j]
+            plan.donor_token_start = tok0
+            st.rows = (tok0 + dn.t_first, tok0 + dn.n)
+            if plan.ends_cache is None:  # once per step: the rows' key ends are the same in every DSA layer
+                cache = {}
+                for _, t0, t1 in dn.parts:
+                    e = _k31_rows_ends(prefill_metadata.chunks, tok0 + t0, tok0 + t1)
+                    if e is None:
+                        cache = None
+                        break
+                    cache[t0] = e
+                plan.ends_cache = cache if cache is not None else {}
+            st.local = len(plan.ends_cache) != len(dn.parts)
+        else:
+            st.local = True
+        if not st.local:
+            s8 = torch.empty(K, 4, dtype=torch.uint8, device=q_quant.device)
+            cu = torch.zeros(2, dtype=torch.int32, device=q_quant.device)  # [0, K] without a host copy
+            cu[1:].fill_(K)
+            ops.cp_gather_indexer_k_quant_cache(kv_cache, keys, s8, ch.block_table[j : j + 1], cu)
+            scales.copy_(fused_mqa_topk_key_scales(s8))
+            for _, t0, t1 in dn.parts:
+                qq, ww, ee = rows[t0]
+                r0 = tok0 + t0
+                qq.copy_(q_quant[r0 : r0 + (t1 - t0)].view(qq.shape))
+                ww.copy_(weights[r0 : r0 + (t1 - t0)].view(ww.shape))
+                ee.copy_(plan.ends_cache[t0])
+        else:
+            # Helpers still pull and score (stale SEND bytes, in bounds); the donor scores every row itself and
+            # drops the returns. The epochs stay agreed, so nothing waits on a flag that never comes.
+            logger.warning_once("IDX-DX: donor request not in a fused prefill chunk; scoring locally")
+        dx.donor_signal(st.epoch, dn.parts)
+    if mine:
+        dons = [(d.donor, d.keys, d.parts, d.t_first) for d in plan.donations
+                if any(p[0] == plan.rank for p in d.parts)]
+        mr = _k31_idx_dx.dxm_min_rows()
+        ch = (_k31_dxm_chunk(prefill_metadata, fused_ok, dx.topk)
+              if mr and sum(t1 - t0 for _, t0, t1 in mine) >= mr else None)
+        # donated row t of a request with c computed tokens sees c + t + 1 keys (TOPK-RACE split guard bound)
+        st.don_min = min(d.c + t0 + 1 for d in plan.donations for h, t0, _ in d.parts if h == plan.rank)
+        if ch is not None and _k31_idx_dx.merge_fits(ch.max_local_total_seq_lens, ch.token_end - ch.token_start, dons,
+                                                       plan.rank):
+            # DX-M: pull straight into the merged buffers; the chunk loop runs one call over [donated | own] rows
+            st.merge = _k31_idx_dx.Merge(dx, st.epoch, dons, ch.max_local_total_seq_lens,
+                                         ch.token_end - ch.token_start, ch,
+                                         own_min=getattr(ch, "min_seqlen_k", 0) or None, don_min=st.don_min)
+            _k31_idx_rs.STATS["dxm"] = _k31_idx_rs.STATS.get("dxm", 0) + 1
+        else:
+            st.ev, st.recv = dx.helper_pull(st.epoch, dons)
+            _k31_idx_rs.STATS["dxsep"] = _k31_idx_rs.STATS.get("dxsep", 0) + 1
+    return st
+
+
+def _k31_dxm_chunk(prefill_metadata, fused_ok: bool, topk: int):
+    """DX-M: the helper's merge chunk = its last prefill chunk that takes the fused kernel (the pull then has the
+    earlier chunks to hide under), or None (no fused chunk: IDX-DX's separate donated call)."""
+    if prefill_metadata is None or not fused_ok:
+        return None
+    for c in reversed(prefill_metadata.chunks):
+        rows = c.token_end - c.token_start
+        if c.local_total_seq_lens <= 0 or rows <= 0 or c.pcp_deinterleave_idx is not None:
+            continue
+        if _k31_takes_fused(c, topk):
+            return c
+    return None
+
+
+def _k31_dx_end(st: _K31RsLayer, topk_indices_buffer: torch.Tensor, topk_tokens: int) -> None:
+    """IDX-DX phase B: a helper scores the donated rows (output = the donor's IDX rows, remote stores) and writes
+    IDX = epoch into the donor; a donor waits for every helper, then copies its IDX rows into its top-k buffer."""
+    dx = _k31_idx_rs.DX
+    plan = st.plan
+    mine = plan.my_parts()
+    if st.merge is not None:
+        # DX-M: the merge chunk's call already scored, pushed and signalled; else score the donated rows alone now
+        assert topk_tokens == dx.topk, (topk_tokens, dx.topk)
+        if st.merge.finish(fused_mqa_topk_prefill):
+            _k31_idx_rs.STATS["dxm_fb"] = _k31_idx_rs.STATS.get("dxm_fb", 0) + 1
+        st.merge = None
+        # DX-M pushed the donated rows and wrote IDX = epoch at each donor from the SIDE stream, with a
+        # 1-CTA signal kernel (k31_idx_dx._dx_signal: cross-node fabric flags cannot take cuStreamWriteValue64).
+        # Join it here, before this layer's attention / MegaMoE: otherwise the main stream can launch the MoE, a
+        # persistent all-SM kernel that spins until the donor (its EP peer) arrives, before the signal kernel gets
+        # an SM. The donor then waits for IDX forever (stream memop) and never reaches the MoE: a cross-rank
+        # deadlock (maxt issue 5, PP4xDEP2 smoke P stall). Same work, stream order only: bit-exact.
+        if _k31_idx_dx.side_join():
+            torch.cuda.current_stream(dx.device).wait_stream(dx.side)
+    elif mine:
+        assert topk_tokens == dx.topk, (topk_tokens, dx.topk)
+        torch.cuda.current_stream().wait_event(st.ev)
+        for dn, t0, t1 in mine:
+            keys, scales, rows = st.recv[dn.donor]
+            qq, ww, ee = rows[t0]
+            stz = torch.zeros(t1 - t0, dtype=torch.int32, device=qq.device)
+            o = dx.helper_out(dn.donor, t0 - dn.t_first, t1 - t0)
+            o[:, 0].fill_(-1)  # TOPK-RACE census: unwritten rows keep slot 0 = -1
+            _k31_idx_dx.fused_call(fused_mqa_topk_prefill, qq, keys, scales, ww, stz, ee, o, min_visible=dn.c + t0 + 1)
+        dx.helper_signal(st.epoch, [dn.donor for dn, _, _ in mine])
+    dn = st.donation
+    if dn is not None:
+        m = dn.n - dn.t_first
+        dst = None
+        tmp = None
+        if not st.local:
+            r0 = plan.donor_token_start + dn.t_first
+            dst = topk_indices_buffer[r0 : r0 + m, :topk_tokens]
+            if not dst.is_contiguous():
+                tmp, dst = dst, torch.empty(m, topk_tokens, dtype=torch.int32, device=dst.device)
+        dx.donor_collect(st.epoch, dn.parts, dst)
+        if tmp is not None:
+            tmp.copy_(dst)
+
+
+def _k31_rs_begin_nccl(plan, prefill_metadata, kv_cache, q_quant, weights, fused_ok: bool) -> _K31RsLayer:
+    """IDX-RS phase A: donors gather + broadcast their request's keys; donated rows' q / weights / ends to helpers."""
+    st = _K31RsLayer(plan)
+    dn = st.donation
+    my_keys = None
+    ends = {}
+    device = q_quant.device
+    if dn is not None:
+        K = dn.keys
+        # [keys | scales | donated rows' q / w / ends]: phase A fills the tail (local: never read)
+        buf = torch.empty(_k31_idx_rs.donor_bytes(dn, q_quant, weights), dtype=torch.uint8, device=device)
+        ch = None
+        if prefill_metadata is not None and fused_ok:
+            for c in prefill_metadata.chunks:
+                if c.req_start <= dn.batch_idx < c.req_stop and c.seq_lens_cpu is not None:
+                    ch = c
+                    break
+        j = dn.batch_idx - ch.req_start if ch is not None else -1
+        if ch is not None and ch.seq_lens_cpu[j] == K and (
+            ch.q_starts_cpu[j + 1] - ch.q_starts_cpu[j] == dn.n
+        ):
+            tok0 = ch.q_starts_cpu[j]
+            plan.donor_token_start = tok0
+            st.rows = (tok0 + dn.t_first, tok0 + dn.n)
+            if plan.ends_cache is None:  # once per step: the rows' key ends are the same in every DSA layer
+                cache = {}
+                for _, t0, t1 in dn.parts:
+                    e = _k31_rows_ends(prefill_metadata.chunks, tok0 + t0, tok0 + t1)
+                    if e is None:
+                        cache = None
+                        break
+                    cache[t0] = e
+                plan.ends_cache = cache if cache is not None else {}
+            if len(plan.ends_cache) != len(dn.parts):
+                st.local = True
+            ends = plan.ends_cache
+            if not st.local:
+                k8 = buf[: K * 128].view(torch.float8_e4m3fn).view(K, 128)
+                s8 = torch.empty(K, 4, dtype=torch.uint8, device=device)
+                cu = torch.zeros(2, dtype=torch.int32, device=device)  # [0, K] without a host copy
+                cu[1:].fill_(K)
+                ops.cp_gather_indexer_k_quant_cache(kv_cache, k8, s8, ch.block_table[j : j + 1], cu)
+                buf[K * 128 : K * 132].view(torch.float32).copy_(fused_mqa_topk_key_scales(s8))
+        else:
+            st.local = True
+        if st.local:
+            # Keep the collectives' shapes: ship zeros, score every row here, drop the returns.
+            plan.donor_token_start = 0
+            logger.warning_once("IDX-RS: donor request not found in the prefill chunks; scoring locally")
+        my_keys = {"buf": buf}
+
+    def ends_fn(t0, t1):
+        if st.local:
+            return torch.zeros(t1 - t0, dtype=torch.int32, device=device)
+        return ends[t0]
+
+    st.slabs, st.recv = _k31_idx_rs.phase_a(plan, my_keys, q_quant, weights, ends_fn, device)
+    return st
+
+
+def _k31_rs_end_nccl(st: _K31RsLayer | None, topk_indices_buffer: torch.Tensor, topk_tokens: int) -> None:
+    """IDX-RS: helpers score the donated rows, then phase B returns the indices to the donors."""
+    if st is None:
+        return
+    plan = st.plan
+    outs = _k31_idx_rs.helper_score(plan, st.slabs, st.recv, topk_tokens, fused_mqa_topk_prefill)
+    dn = st.donation
+    copies = []
+
+    def dst(t0, t1):
+        m = t1 - t0
+        if st.local:
+            return torch.empty(m, topk_tokens, dtype=torch.int32, device=topk_indices_buffer.device)
+        r0 = plan.donor_token_start + t0
+        view = topk_indices_buffer[r0 : r0 + m, :topk_tokens]
+        if view.is_contiguous():
+            return view
+        tmp = torch.empty(m, topk_tokens, dtype=torch.int32, device=view.device)
+        copies.append((view, tmp))
+        return tmp
+
+    _k31_idx_rs.phase_b(plan, outs, dst)
+    for view, tmp in copies:
+        view.copy_(tmp)
+
+
+def _k31_fused_keep(q, k, scales, w, ks, ke, out, a: int, b: int, mv: int | None = None) -> None:
+    """The fused prefill top-k over every row of the chunk except [a, b) (left to IDX-RS helpers). mv: the chunk's
+    host lower bound on visible keys (TOPK-RACE split guard; None = unknown)."""
+    R = q.shape[0]
+    f = lambda *x: _k31_idx_dx.fused_call(fused_mqa_topk_prefill, *x, min_visible=mv)  # noqa: E731
+    if a > 0 and b >= R:
+        f(q[:a], k, scales, w[:a], ks[:a], ke[:a], out[:a])
+    elif a <= 0 and b < R:
+        f(q[b:], k, scales, w[b:], ks[b:], ke[b:], out[b:])
+    elif a > 0:
+        cat = lambda t: torch.cat([t[:a], t[b:]])  # noqa: E731
+        o = torch.empty(R - (b - a), out.shape[1], dtype=out.dtype, device=out.device)
+        o[:, 0].fill_(-1)
+        f(cat(q), k, scales, cat(w), cat(ks), cat(ke), o)
+        out[:a].copy_(o[:a])
+        out[b:].copy_(o[a:])
+
+
+# [Kimi K3] end pf lane: IDX-RS
+
+
 @eager_break_during_capture
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
@@ -696,6 +1067,13 @@ def sparse_attn_indexer(
 
     # assert isinstance(attn_metadata, dict)
     if not isinstance(attn_metadata, dict):
+        if _k31_idx_rs.PLAN is not None:
+            # IDX-RS: a dummy-batch rank joins every exchange (as a
+            # helper when planned, else a bystander).
+            k31_rs = _k31_rs_begin(
+                _k31_idx_rs.PLAN, None, kv_cache, q_quant, weights, False
+            )
+            _k31_rs_end(k31_rs, topk_indices_buffer, topk_tokens)
         # Reserve workspace for indexer during profiling run
         values_spec, scales_spec = _gather_workspace_shapes(
             total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
@@ -841,12 +1219,30 @@ def sparse_attn_indexer(
             quant_block_size,
             "mxfp8" if mqa_logits_use_mx_scales() else scale_fmt,
         )
+    k31_rs = None
+    if _k31_idx_rs.PLAN is not None:
+        # IDX-RS phase A (every rank of the DP group, same order).
+        # Donations need the fused prefill top-k on a plain (no DCP / PCP /
+        # ShardQ) prefill; otherwise the donor scores its rows locally.
+        k31_rs = _k31_rs_begin(
+            _k31_idx_rs.PLAN,
+            prefill_metadata if has_prefill else None,
+            kv_cache,
+            q_quant,
+            weights,
+            fused_mqa_topk
+            and dcp_world_size == 1
+            and not use_pcp
+            and has_prefill
+            and prefill_metadata.shardq_gather_indices is None,
+        )
     dense_mha_layer = _resolve_layer_name(dense_mha_metadata_layer_name)
     if dense_mha_layer and should_skip_indexer_scoring(
         attn_metadata.get(dense_mha_layer), forward_context.cudagraph_runtime_mode
     ):
         # Deliberately leave the buffer untouched; clearing it would be
         # unnecessary work.
+        _k31_rs_end(k31_rs, topk_indices_buffer, topk_tokens)
         return topk_indices_buffer
 
     # The buffer must be pre-filled with -1 (the "no token" sentinel) before the
@@ -931,13 +1327,25 @@ def sparse_attn_indexer(
             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
             if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
-                ops.cp_gather_indexer_k_quant_cache(
-                    prefill_kv_cache,
-                    k_quant,
-                    k_scale,
-                    chunk.block_table,
-                    chunk.local_cu_seq_lens,
-                )
+                if _k31_idx_gather.ENABLED and _k31_idx_gather.supported(
+                    prefill_kv_cache, k_quant, k_scale
+                ):
+                    # PF-TAIL (K31_PF_IDXG=1): same bytes, 16-B vector copy
+                    _k31_idx_gather.gather(
+                        prefill_kv_cache,
+                        k_quant,
+                        k_scale,
+                        chunk.block_table,
+                        chunk.local_cu_seq_lens,
+                    )
+                else:
+                    ops.cp_gather_indexer_k_quant_cache(
+                        prefill_kv_cache,
+                        k_quant,
+                        k_scale,
+                        chunk.block_table,
+                        chunk.local_cu_seq_lens,
+                    )
 
             row_start, row_end = chunk.token_start, chunk.token_end
 
@@ -1015,15 +1423,47 @@ def sparse_attn_indexer(
                 q_slice.shape[0],
                 dense_rows,
             ):
-                fused_mqa_topk_prefill(
-                    q_slice,
-                    k_quant,
-                    fused_mqa_topk_key_scales(k_scale),
-                    prefill_weights[row_start:row_end],
-                    cu_seqlen_ks,
-                    cu_seqlen_ke,
-                    topk_indices,
-                )
+                k31_skip = k31_rs.skip(chunk) if k31_rs is not None else None
+                if (
+                    k31_rs is not None
+                    and k31_rs.merge is not None
+                    and k31_rs.merge.chunk is chunk
+                ):
+                    # DX-M: [donated | own] rows in one fused call
+                    k31_rs.merge.own(
+                        fused_mqa_topk_prefill,
+                        k_quant,
+                        fused_mqa_topk_key_scales(k_scale),
+                        q_slice,
+                        prefill_weights[row_start:row_end],
+                        cu_seqlen_ks,
+                        cu_seqlen_ke,
+                        topk_indices,
+                    )
+                elif k31_skip is not None:
+                    # IDX-RS donor: rows [a, b) go to the helpers
+                    _k31_fused_keep(
+                        q_slice,
+                        k_quant,
+                        fused_mqa_topk_key_scales(k_scale),
+                        prefill_weights[row_start:row_end],
+                        cu_seqlen_ks,
+                        cu_seqlen_ke,
+                        topk_indices,
+                        *k31_skip,
+                        mv=chunk.min_seqlen_k or None,
+                    )
+                else:
+                    fused_mqa_topk_prefill(
+                        q_slice,
+                        k_quant,
+                        fused_mqa_topk_key_scales(k_scale),
+                        prefill_weights[row_start:row_end],
+                        cu_seqlen_ks,
+                        cu_seqlen_ke,
+                        topk_indices,
+                        min_visible_keys=chunk.min_seqlen_k,
+                    )
                 logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
             else:
                 # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
@@ -1093,6 +1533,15 @@ def sparse_attn_indexer(
                             cu_seqlen_ke[rows],
                             chunk.max_seqlen_k,
                             logits_dtype=logits_dtype,
+                            # PF-IDX (VLLM_K31_IDX_SCHED)
+                            schedule_meta=_k31_idx_schedule(
+                                chunk,
+                                sub,
+                                cu_seqlen_ks[rows],
+                                cu_seqlen_ke[rows],
+                                k_quant_cast.shape[0],
+                                q_slice_cast.shape[1],
+                            ),
                         )
                         # DeepSelect ranks the bf16 logits in place of their exact
                         # fp32 copy; fp32 logits keep the per-row top-k.
@@ -1160,6 +1609,9 @@ def sparse_attn_indexer(
                 )
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
+
+    # IDX-RS: helpers score the donated rows; phase B returns them.
+    _k31_rs_end(k31_rs, topk_indices_buffer, topk_tokens)
 
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode

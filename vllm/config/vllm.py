@@ -1819,6 +1819,12 @@ class VllmConfig:
             self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
             return
 
+        # Kimi K3 P/D deployments: fill in the per-role serving defaults before
+        # any check below or any spawned engine / worker process reads them.
+        from vllm.k31_served_defaults import apply as _k3_served_defaults
+
+        _k3_served_defaults(self)
+
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
 
@@ -1896,10 +1902,10 @@ class VllmConfig:
         self._verify_trace_replay_config()
         self._verify_prefill_hold()
 
-        # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
-        if (
-            self.kv_transfer_config is not None
-            and self.kv_transfer_config.has_connector("NixlPullConnector")
+        # A NIXL side is either fully replicated or fully DCP-sharded.
+        if self.kv_transfer_config is not None and (
+            (pull := self.kv_transfer_config.has_connector("NixlPullConnector"))
+            or self.kv_transfer_config.uses_nixl_push
         ):
             dcp_size = self.parallel_config.decode_context_parallel_size
             transfer_tp_size = max(
@@ -1910,7 +1916,7 @@ class VllmConfig:
                 f"decode_context_parallel_size={dcp_size} must be 1 or equal "
                 f"to the NIXL transfer parallel size={transfer_tp_size}."
             )
-            if self.model_config is not None:
+            if pull and self.model_config is not None:
                 assert self.model_config.use_mla or dcp_size == 1, (
                     "PD with decode_context_parallel_size > 1 is only "
                     "supported for MLA models."

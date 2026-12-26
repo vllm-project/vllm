@@ -251,7 +251,10 @@ def _shard_q_kernel(
     tl.store(dst + i * dst_stride + dst_col + col, vals, mask=mask)
 
 
-@triton.jit(do_not_specialize=["num_decode_tokens"])
+@triton.jit(
+    do_not_specialize=["num_decode_tokens"],
+    do_not_specialize_on_alignment=["local_token_ids"],
+)
 def _unshard_out_kernel(
     out,
     out_stride,
@@ -363,7 +366,10 @@ def _all_to_all(
 
 
 def shard_q(
-    q: torch.Tensor | tuple[torch.Tensor, torch.Tensor], metadata: ShardQMetadata
+    q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    metadata: ShardQMetadata,
+    *,
+    require_bf16: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """[T, H, D] head shards -> the decode tokens, still head-sharded, and
     this rank's token shard with every rank's heads, [T_rank, world * H, D]."""
@@ -386,6 +392,10 @@ def shard_q(
         )
         return decode_q, torch.cat(list(recv), dim=1)
     storage, peer_ptrs = _workspace.q
+    # The Triton store interprets each peer pointer as q.dtype. A shared
+    # workspace allocated for narrower elements would be overrun.
+    if require_bf16 and (storage.dtype != torch.bfloat16 or q.dtype != storage.dtype):
+        raise RuntimeError("ShardQ query and symmetric workspace dtypes differ")
     assert storage.shape[2:] == (world * heads, dim)
     ubatch = dbo_current_ubatch_id()
     width = heads * dim

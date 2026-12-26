@@ -205,6 +205,55 @@ def _indexer_q_quant_fold_weights_kernel(
     tl.store(w_out_ptr + tok * w_out_stride + head, w * scale * weight_scale)
 
 
+# PF-TAIL opt-in (K31_PF_IDXQ=1): the same per-(token, head) arithmetic as _indexer_q_quant_fold_weights_kernel
+# (identical Triton ops: abs-max over the head's 128 values, _ue8m0_scale, div_rn, clamp, fp8 cast, w * scale *
+# weight_scale), with K31_PF_IDXQ_ROWS (token, head) rows per program instead of one 1-warp program per row: the
+# stock grid (T, H) of 32-thread programs is launch / block-scheduling bound (~145 us at 8192 x 32 heads vs a
+# ~14 us byte floor). Bitwise by construction (max is order-free; every other op is elementwise and unchanged).
+_K31_PF_IDXQ = __import__("os").environ.get("K31_PF_IDXQ", "0") == "1"
+_K31_PF_IDXQ_ROWS = int(__import__("os").environ.get("K31_PF_IDXQ_ROWS", "64"))
+_K31_PF_IDXQ_WARPS = int(__import__("os").environ.get("K31_PF_IDXQ_WARPS", "4"))
+
+
+@triton.jit
+def _indexer_q_quant_fold_weights_rows_kernel(
+    q_ptr,
+    q_stride0,
+    q_stride1,
+    w_ptr,
+    w_stride,
+    q_fp8_ptr,
+    q_fp8_stride0,
+    q_fp8_stride1,
+    w_out_ptr,
+    w_out_stride,
+    weight_scale,
+    num_rows,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROWS: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    USE_FNUZ: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    rmask = rows < num_rows
+    tok = rows // NUM_HEADS
+    head = rows % NUM_HEADS
+    offs = tl.arange(0, HEAD_DIM)
+    q = tl.load(
+        q_ptr + (tok * q_stride0 + head * q_stride1)[:, None] + offs[None, :], mask=rmask[:, None], other=0.0
+    ).to(tl.float32)
+    # Same math as per_token_group_quant_fp8(use_ue8m0=True) (eps=1e-10).
+    scale = _ue8m0_scale(tl.max(tl.abs(q), axis=1), 1e-10, FP8_MAX)
+    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+    q_fp8 = tl.clamp(tl.div_rn(q, scale[:, None]), -FP8_MAX, FP8_MAX).to(fp8_dtype)
+    tl.store(
+        q_fp8_ptr + (tok * q_fp8_stride0 + head * q_fp8_stride1)[:, None] + offs[None, :], q_fp8, mask=rmask[:, None]
+    )
+    w = tl.load(w_ptr + tok * w_stride + head, mask=rmask, other=0.0).to(tl.float32)
+    tl.store(w_out_ptr + tok * w_out_stride + head, w * scale * weight_scale, mask=rmask)
+
+
 def indexer_q_quant_fold_weights(
     index_q: torch.Tensor,
     index_weights: torch.Tensor,
@@ -232,6 +281,29 @@ def indexer_q_quant_fold_weights(
         (num_tokens, padded_num_heads), dtype=torch.float32, device=index_q.device
     )
     if num_tokens == 0:
+        return q_fp8, weights
+    if _K31_PF_IDXQ and num_tokens * num_heads >= _K31_PF_IDXQ_ROWS:
+        rows = _K31_PF_IDXQ_ROWS
+        _indexer_q_quant_fold_weights_rows_kernel[(triton.cdiv(num_tokens * num_heads, rows),)](
+            index_q,
+            index_q.stride(0),
+            index_q.stride(1),
+            index_weights,
+            index_weights.stride(0),
+            q_fp8,
+            q_fp8.stride(0),
+            q_fp8.stride(1),
+            weights,
+            weights.stride(0),
+            weight_scale,
+            num_tokens * num_heads,
+            NUM_HEADS=num_heads,
+            HEAD_DIM=head_dim,
+            ROWS=rows,
+            FP8_MAX=_FP8_MAX,
+            USE_FNUZ=_USE_FNUZ,
+            num_warps=_K31_PF_IDXQ_WARPS,
+        )
         return q_fp8, weights
     _indexer_q_quant_fold_weights_kernel[(num_tokens, num_heads)](
         index_q,

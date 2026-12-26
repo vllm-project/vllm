@@ -8,6 +8,8 @@ majority of storage I/O for MoE models (experts typically account for
 ~85-90 % of total weight bytes).
 """
 
+import os
+
 import regex as re
 
 # Matches per-expert weight names like ".experts.42.gate_proj.weight".
@@ -113,9 +115,53 @@ def should_skip_weight(
     if eid is None:
         # Not an expert weight (dense / shared-expert / embedding) → keep.
         return False
-    # Only skip heavy weight tensors, never scale/metadata tensors.
-    # Scale tensors are tiny and some backends need them from ALL experts
+    # Only skip heavy weight tensors, never global scale/metadata tensors.
+    # Global scales are tiny and some backends need them from ALL experts
     # (e.g. FlashInfer NVFP4 computes a global max of activation scales).
-    if not weight_name.endswith((".weight", ".weight_packed")):
+    # Per-block weight scales (`.weight_scale`, NVFP4: 1/16 of the weight
+    # bytes) only ever feed their own expert's GEMM, so a rank that does not
+    # hold the expert never reads them (k31 bootslow 12-11: 280 -> ~135 GiB
+    # read per EP24 rank). VLLM_K31_EP_FILTER_BLOCK_SCALES=0 keeps them.
+    if not weight_name.endswith(_skip_suffixes()):
         return False
     return eid not in local_expert_ids
+
+
+def _skip_suffixes() -> tuple[str, ...]:
+    if os.environ.get("VLLM_K31_EP_FILTER_BLOCK_SCALES", "1") == "0":
+        return (".weight", ".weight_packed")
+    return (".weight", ".weight_packed", ".weight_scale")
+
+
+# Decoder-layer index of a checkpoint tensor name ("...model.layers.<i>....").
+_LAYER_ID_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+def outside_pp_stage(
+    weight_name: str, layer_range: tuple[int, int, int] | None
+) -> bool:
+    """True if *weight_name* belongs to a decoder layer this pipeline stage
+    does not build. `layer_range` = (lo, hi, num_hidden_layers): layers
+    [lo, hi) are kept, and so is every index >= num_hidden_layers (MTP/extra
+    layers) and every name without a layer index (embeddings, norms, heads)."""
+    if layer_range is None:
+        return False
+    m = _LAYER_ID_RE.search(weight_name)
+    if m is None:
+        return False
+    idx = int(m.group(1))
+    lo, hi, n = layer_range
+    return idx < n and not (lo <= idx < hi)
+
+
+def k31_local_expert_filter(
+    weight_name: str,
+    local_expert_ids: set[int] | None,
+    layer_range: tuple[int, int, int] | None = None,
+) -> bool:
+    """True if this rank skips *weight_name*: a non-local expert's weight or
+    block scale, or a decoder layer outside its PP stage. (The launcher
+    keys `--enable-ep-weight-filter` on this name being defined.)"""
+    return should_skip_weight(weight_name, local_expert_ids) or outside_pp_stage(
+        weight_name, layer_range
+    )

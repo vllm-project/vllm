@@ -3158,6 +3158,49 @@ def kimi_k3_attn_res(
     return output
 
 
+# [Kimi K3] K31_PF_ATTNRES (PF-K2): AttnRes + MXFP8 epilogue.
+def kimi_k3_attn_res_mxfp8(
+    prefix: torch.Tensor,
+    delta: torch.Tensor | None,
+    blocks: torch.Tensor,
+    norm_weight: torch.Tensor,
+    qk_weight: torch.Tensor,
+    output_norm_weight: torch.Tensor,
+    num_blocks: int,
+    block_write_idx: int,
+    eps: float,
+    output_norm_eps: float,
+    write_bf16: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """kimi_k3_attn_res(...) with the output norm, followed by
+    mxfp8_e4m3_quantize(output, is_sf_swizzled_layout=True), in one kernel.
+    Returns (BF16 output or None, E4M3 [M, H] float8_e4m3fn, 128x4-swizzled
+    UE8M0 scales uint8 [ceil(M / 128) * 128 * H / 32])."""
+    m, h = prefix.shape
+    q = torch.empty((m, h), dtype=torch.uint8, device=prefix.device)
+    sf_cols = (h // 32 + 3) // 4 * 4
+    sf = torch.empty(
+        (((m + 127) // 128) * 128 * sf_cols,), dtype=torch.uint8, device=prefix.device
+    )
+    output = torch.empty_like(prefix) if write_bf16 else None
+    torch.ops._C.kimi_k3_attn_res_mxfp8(
+        prefix,
+        delta,
+        blocks,
+        norm_weight,
+        qk_weight,
+        output_norm_weight,
+        output,
+        q,
+        sf,
+        num_blocks,
+        block_write_idx,
+        eps,
+        output_norm_eps,
+    )
+    return output, q.view(torch.float8_e4m3fn), sf
+
+
 def concat_and_cache_mla_rope_fused(
     positions: torch.Tensor,
     q_pe: torch.Tensor,

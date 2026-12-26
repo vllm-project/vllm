@@ -7,6 +7,7 @@ Uses torch.rand for q/k/v to match FLA's test pattern.
 """
 
 from collections.abc import Callable
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -1354,6 +1355,7 @@ def test_flashinfer_fused_kda_spec_decode_integration(
             dt_bias=dt_bias,
             o_norm=SimpleNamespace(eps=norm_eps),
         )
+        layer._forward_impl = partial(KimiK3DeltaAttention._forward_impl, layer)
         KimiK3DeltaAttention._forward(
             layer,
             mixed_qkv=x,

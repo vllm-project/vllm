@@ -3,6 +3,7 @@
 """Tests for direct symmetric-memory DCP collectives."""
 
 import functools
+import os
 from unittest.mock import MagicMock
 
 import multiprocess as mp
@@ -590,6 +591,146 @@ def test_sparse_mla_workspace_preserves_non_dcp_size():
         SparseMLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(config)
         == 21
     )
+
+
+def _q_gather_grid(graph: torch.cuda.CUDAGraph) -> int:
+    # Inspect the linked operator directly. Matching bytes alone would also
+    # pass if the wheel still launched the old grid for every shape.
+    from cuda.bindings import driver as drv
+    from cuda.bindings import runtime as rt
+
+    handle = rt.cudaGraph_t(init_value=graph.raw_cuda_graph())
+    err, _, count = rt.cudaGraphGetNodes(handle, 0)
+    assert err == rt.cudaError_t.cudaSuccess
+    err, nodes, _ = rt.cudaGraphGetNodes(handle, count)
+    assert err == rt.cudaError_t.cudaSuccess
+    grids = []
+    for node in nodes:
+        err, kind = rt.cudaGraphNodeGetType(node)
+        assert err == rt.cudaError_t.cudaSuccess
+        if kind != rt.cudaGraphNodeType.cudaGraphNodeTypeKernel:
+            continue
+        err, params = drv.cuGraphKernelNodeGetParams(
+            drv.CUgraphNode(init_value=int(node))
+        )
+        assert err == drv.CUresult.CUDA_SUCCESS
+        if params.blockDimX == 256:
+            assert (params.blockDimY, params.blockDimZ) == (1, 1)
+            assert (params.gridDimY, params.gridDimZ) == (1, 1)
+            grids.append(params.gridDimX)
+    (blocks,) = grids
+    return blocks
+
+
+def _wide_q_gather_worker(env: dict[str, str]) -> None:
+    update_environment_variables(env)
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.accelerator.set_device_index(device.index)
+    dist.init_process_group(backend="nccl")
+    try:
+        assert dist.get_world_size() == 8
+        props = torch.cuda.get_device_properties(device)
+        wide = (
+            (props.major, props.minor) == (10, 3)
+            and props.multi_processor_count == 152
+            and "GB300" in props.name
+        )
+        generator = torch.Generator(device=device).manual_seed(3759 + dist.get_rank())
+        # One common buffer exercises wide -> legacy transitions, including
+        # noncontiguous packed heads, clipped rows and TP padding.
+        for dtype, padded, cases in (
+            (
+                torch.bfloat16,
+                96,
+                (
+                    (1, 12),
+                    (528, 12),
+                    (576, 12),
+                    (599, 12),
+                    (600, 12),
+                    (600, 14),
+                    (601, 12),
+                    (624, 12),
+                    (878, 12),
+                    (883, 12),
+                    (888, 12),
+                    (888, 14),
+                    (1260, 12),
+                    (1264, 12),
+                    (1368, 12),
+                    (96, 12),
+                ),
+            ),
+            (torch.bfloat16, 128, ((888, 12),)),
+            (torch.float16, 96, ((888, 12),)),
+        ):
+            workspace = dcp.DirectDCPQGatherWorkspace(
+                dist.group.WORLD,
+                device,
+                1368,
+                12,
+                576,
+                dtype,
+                num_ubatches=1,
+                padded_num_heads=padded,
+            )
+            for tokens, stride_heads in cases:
+                query = torch.empty(
+                    tokens, stride_heads, 576, device=device, dtype=dtype
+                )[:, :12]
+                expected = min(tokens, 8)
+                if (
+                    wide
+                    and dtype == torch.bfloat16
+                    and padded == 96
+                    and stride_heads == 12
+                    and tokens in (528, 600, 624, 888, 1260, 1368)
+                ):
+                    expected = 152
+                epoch = int(workspace.epoch[0].item())
+                graph = torch.cuda.CUDAGraph(keep_graph=True)
+                for launch in range(3):
+                    # Include signed zero, NaNs and all payload bits in the oracle.
+                    query.view(torch.uint8).random_(0, 256, generator=generator)
+                    raw = workspace.final_query[0].view(torch.uint8).flatten()
+                    raw.fill_(0xA5)
+                    # Order buffer reuse as the downstream DCP combine would.
+                    dist.barrier()
+                    if launch == 0:
+                        output = workspace.gather(query)
+                    else:
+                        if launch == 1:
+                            with torch.cuda.graph(graph):
+                                output = workspace.gather(query)
+                            assert _q_gather_grid(graph) == expected
+                            graph.instantiate()
+                            dist.barrier()
+                        graph.replay()
+                    torch.accelerator.synchronize()
+                    epoch += 1
+                    assert int(workspace.epoch[0].item()) == epoch
+                    assert workspace.completion[0].item() == 0
+                    assert (workspace.received_signal[0, epoch & 1] == epoch).all()
+                    assert output.data_ptr() == raw.data_ptr()
+                    assert (raw[output.nbytes :] == 0xA5).all()
+                    _assert_q_gather_matches_reference(output, query, 8, padded)
+                    dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not _has_multicast_support(), reason="Requires CUDA symmetric-memory multicast."
+)
+def test_direct_dcp_q_gather_wide_grid():
+    """Use 8 local GPUs or launch only this test via torchrun across an NVL domain."""
+    pytest.importorskip("cuda.bindings")
+    if int(os.environ.get("WORLD_SIZE", "1")) == 8:
+        _wide_q_gather_worker({})
+    elif torch.accelerator.device_count() >= 8:
+        _distributed_run(_wide_q_gather_worker, world_size=8, extra_env={})
+    else:
+        pytest.skip("Requires 8 GPUs.")
 
 
 def _distributed_direct_q_gather_worker(env: dict[str, str]) -> None:

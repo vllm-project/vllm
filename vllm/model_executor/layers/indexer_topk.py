@@ -23,6 +23,32 @@ RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 # and their many distinct small shapes would JIT-compile gvr_2 mid-serving.
 GVR2_PREFILL_MIN_ROWS = 1024
 
+# [Kimi K3] IDX8 (P1): FP32 prefill logits (the engine default, Q16)
+# rank with FlashInfer gvr_2 instead of top_k_per_row_prefill, whatever the
+# configured backend. GB300 1 GPU, FP8 indexer cache, FP32 logits: the same top-k
+# sets as per_row on every row of 10 shapes (8..4096 rows x 30K..540K keys; ties at
+# the K-th score only), 2.0-5.8x faster; -14..-17% indexer energy at 8192 rows.
+# VLLM_K31_PF_TOPK32=gvr2 | per_row; default gvr2 when K31P_POOL_ROLE=prefill
+# (vllm/k31_pool.py), per_row otherwise. VLLM_K31_PF_GVR2_MIN_ROWS (default 1)
+# gates tiny calls. gvr_2 JIT-compiles one engine per route plan on first use.
+@functools.cache
+def _k31_pf_topk32() -> str:
+    import os
+
+    from vllm.k31_pool import PREFILL_POOL
+
+    return os.environ.get("VLLM_K31_PF_TOPK32") or (
+        "gvr2" if PREFILL_POOL else "per_row"
+    )
+
+
+@functools.cache
+def _k31_pf_gvr2_min_rows() -> int:
+    import os
+
+    return int(os.environ.get("VLLM_K31_PF_GVR2_MIN_ROWS", "1") or 1)
+
+
 # cooperative_topk's hard row limit: one cluster wave covers at most this many
 # rows. "auto" uses cooperative_topk for every batch within the limit and falls
 # back to persistent_topk past it; explicit ``cooperative`` requests are
@@ -296,10 +322,9 @@ class SparseIndexerTopk(torch.nn.Module):
             )
         if self._backend == "cooperative":
             return not self._cooperative_constraints(logits, topk_tokens, num_rows)
-        if (
-            self._backend == "auto"
-            and self._resolve_auto(logits, topk_tokens, num_rows) == "cooperative"
-        ):
+        if self._backend == "auto" and self._resolve_auto(
+            logits, topk_tokens, num_rows
+        ) in ("cooperative", "deep_select"):
             return True
         return (
             self._backend in ("auto", "persistent")
@@ -325,8 +350,8 @@ class SparseIndexerTopk(torch.nn.Module):
     def _resolve_auto(
         self, logits: torch.Tensor, topk_tokens: int, num_rows: int
     ) -> str:
-        """The priority chain: cooperative -> persistent -> per_row.
-        aiter/deep_select/flashinfer/flashinfer_gvr2/torch are opt-in only.
+        """The priority chain: cooperative -> deep_select -> persistent -> per_row.
+        aiter/flashinfer/flashinfer_gvr2/torch are opt-in only.
 
         cooperative_topk is preferred whenever it is applicable, i.e. within
         its AUTO_COOPERATIVE_MAX_ROWS row limit; larger batches go to
@@ -337,6 +362,17 @@ class SparseIndexerTopk(torch.nn.Module):
         """
         if not self._cooperative_constraints(logits, topk_tokens, num_rows):
             return "cooperative"
+        # Past the cooperative row limit, DeepSelect where it applies (BF16
+        # logits, no FP32 copy). Both select an exact top-K; ties at the K-th
+        # score may resolve to other indices.
+        if (
+            self._has_deep_select
+            and _HAS_DEEP_SELECT_C
+            and logits.dtype == torch.bfloat16
+            and logits.stride(-1) == 1
+            and is_deep_select_supported(logits, topk_tokens)
+        ):
+            return "deep_select"
         if self._is_cuda and topk_tokens in (512, 1024, 2048):
             return "persistent"
         return "per_row"
@@ -419,10 +455,18 @@ class SparseIndexerTopk(torch.nn.Module):
         back instead of raising, since the same backend setting also drives
         decode.
         """
-        if (
+        requested = (
             self._backend == "flashinfer_gvr2"
-            and row_starts is None
             and logits.shape[0] >= GVR2_PREFILL_MIN_ROWS
+        ) or (
+            # IDX8 (P1): FP32 logits of any backend (_k31_pf_topk32).
+            logits.dtype == torch.float32
+            and logits.shape[0] >= _k31_pf_gvr2_min_rows()
+            and _k31_pf_topk32() == "gvr2"
+        )
+        if (
+            requested
+            and row_starts is None
             and self._has_flashinfer_gvr2
             and not self._gvr2_constraints(logits, topk_tokens)
         ):

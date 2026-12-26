@@ -694,6 +694,32 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "int num_blocks, "
       "int block_write_idx, float eps, "
       "float output_norm_eps) -> ()");
+  ops.def(
+      "kimi_k3_attn_res_snapshot("
+      "Tensor! prefix, Tensor delta, Tensor blocks, Tensor rms, Tensor qk, "
+      "Tensor norm, Tensor! output, Tensor! scales, Tensor! saved, "
+      "int site, int count, bool mx, float eps, float out_eps) -> ()");
+  ops.def("kimi_k3_tp8_min_rows() -> int");
+  ops.def("kimi_k3_tp8_max_rows() -> int");
+  ops.def(
+      "kimi_k3_tp8_post("
+      "Tensor! prefix, Tensor shard, Tensor blocks, Tensor rms, Tensor qk, "
+      "Tensor norm, Tensor! output, Tensor! codes, Tensor! scales, Tensor! flags, "
+      "int peers, int multicast, int local, int rank, int num_blocks, "
+      "float eps, float out_eps) -> ()");
+  ops.def(
+      "kimi_k3_tp8_columns("
+      "Tensor! prefix, Tensor shard, Tensor blocks, Tensor rms, Tensor qk, "
+      "Tensor norm, Tensor! output, Tensor! codes, Tensor! scales, Tensor! flags, "
+      "int peers, int multicast, int local, int rank, int num_blocks, "
+      "float eps, float out_eps) -> ()");
+  // [Kimi K3] K31_PF_ATTNRES: AttnRes + MXFP8 output epilogue.
+  ops.def(
+      "kimi_k3_attn_res_mxfp8("
+      "Tensor! prefix, Tensor? delta, Tensor! blocks, Tensor norm_weight, "
+      "Tensor qk_weight, Tensor output_norm_weight, Tensor!? output, "
+      "Tensor! q_out, Tensor! q_sf, int num_blocks, int block_write_idx, "
+      "float eps, float output_norm_eps) -> ()");
 #endif
 
   // Apply repetition penalties to logits in-place.
@@ -999,6 +1025,11 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
 
 #ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
   ops.impl("kimi_k3_attn_res", TORCH_BOX(&kimi_k3_attn_res));
+  ops.impl("kimi_k3_attn_res_mxfp8", TORCH_BOX(&kimi_k3_attn_res_mxfp8));
+  ops.impl("kimi_k3_attn_res_snapshot",
+           TORCH_BOX(&kimi_k3_attn_res_snapshot));
+  ops.impl("kimi_k3_tp8_post", TORCH_BOX(&kimi_k3_tp8_post));
+  ops.impl("kimi_k3_tp8_columns", TORCH_BOX(&kimi_k3_tp8_columns));
 #endif
 
   // Sampler kernels (shared CUDA/ROCm)
@@ -1086,6 +1117,10 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CompositeExplicitAutograd, ops) {
            TORCH_BOX(&cutlass_scaled_mm_supports_block_fp8));
   ops.impl("cutlass_scaled_mm_supports_fp4",
            TORCH_BOX(&cutlass_scaled_mm_supports_fp4));
+#endif
+#ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
+  ops.impl("kimi_k3_tp8_min_rows", TORCH_BOX(&kimi_k3_tp8_min_rows));
+  ops.impl("kimi_k3_tp8_max_rows", TORCH_BOX(&kimi_k3_tp8_max_rows));
 #endif
 }
 

@@ -19,7 +19,7 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP
         ("DeepseekV41ForCausalLM", "bfloat16"),
         ("GlmMoeDsaForCausalLM", "float32"),
         ("Glm5NextForCausalLM", "float32"),
-        ("KimiK31ForConditionalGeneration", "float32"),
+        ("KimiK31ForConditionalGeneration", "bfloat16"),
     ],
 )
 @pytest.mark.parametrize("sm100", [True, False])

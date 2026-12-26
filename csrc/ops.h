@@ -607,6 +607,48 @@ void kimi_k3_attn_res(torch::stable::Tensor& prefix,
                       torch::stable::Tensor& output, int64_t num_blocks,
                       int64_t block_write_idx, double eps,
                       double output_norm_eps);
+// Save the updated prefix before the next residual operation.
+void kimi_k3_attn_res_snapshot(
+    torch::stable::Tensor& prefix, const torch::stable::Tensor& delta,
+    const torch::stable::Tensor& blocks, const torch::stable::Tensor& rms,
+    const torch::stable::Tensor& qk, const torch::stable::Tensor& norm,
+    torch::stable::Tensor& output, torch::stable::Tensor& scales,
+    torch::stable::Tensor& saved, int64_t site, int64_t count, bool mx,
+    double eps, double out_eps);
+// Narrowest and widest `prefix` the two TP8 post kernels below accept.
+int64_t kimi_k3_tp8_min_rows();
+int64_t kimi_k3_tp8_max_rows();
+// TP8 post-attention residual for the dense 7168-wide hybrid layout.
+// Workspace pointers are owned by the hybrid runtime, as in Beam.
+void kimi_k3_tp8_post(
+    torch::stable::Tensor& prefix, const torch::stable::Tensor& shard,
+    const torch::stable::Tensor& blocks, const torch::stable::Tensor& rms,
+    const torch::stable::Tensor& qk, const torch::stable::Tensor& norm,
+    torch::stable::Tensor& output, torch::stable::Tensor& codes,
+    torch::stable::Tensor& scales, torch::stable::Tensor& flags,
+    int64_t peers, int64_t multicast, int64_t local, int64_t rank,
+    int64_t num_blocks, double eps, double out_eps);
+void kimi_k3_tp8_columns(
+    torch::stable::Tensor& prefix, const torch::stable::Tensor& shard,
+    const torch::stable::Tensor& blocks, const torch::stable::Tensor& rms,
+    const torch::stable::Tensor& qk, const torch::stable::Tensor& norm,
+    torch::stable::Tensor& output, torch::stable::Tensor& codes,
+    torch::stable::Tensor& scales, torch::stable::Tensor& flags,
+    int64_t peers, int64_t multicast, int64_t local, int64_t rank,
+    int64_t num_blocks, double eps, double out_eps);
+
+// [Kimi K3] K31_PF_ATTNRES: AttnRes + MXFP8 output epilogue.
+void kimi_k3_attn_res_mxfp8(torch::stable::Tensor& prefix,
+                            std::optional<torch::stable::Tensor> delta,
+                            torch::stable::Tensor& blocks,
+                            torch::stable::Tensor const& norm_weight,
+                            torch::stable::Tensor const& qk_weight,
+                            torch::stable::Tensor const& output_norm_weight,
+                            std::optional<torch::stable::Tensor> output,
+                            torch::stable::Tensor& q_out,
+                            torch::stable::Tensor& q_sf, int64_t num_blocks,
+                            int64_t block_write_idx, double eps,
+                            double output_norm_eps);
 #endif
 
 // Sampler kernels (shared CUDA/ROCm)

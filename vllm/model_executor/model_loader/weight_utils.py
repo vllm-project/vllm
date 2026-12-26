@@ -50,6 +50,7 @@ from vllm.model_executor.layers.quantization import (
     get_quantization_config,
 )
 from vllm.model_executor.model_loader.ep_weight_filter import (
+    outside_pp_stage,
     should_skip_weight,
 )
 from vllm.model_executor.utils import copy_weight_
@@ -1446,8 +1447,13 @@ def instanttensor_weights_iterator(
     *,
     ep_filter_enabled: bool = False,
     load_engram_on_cpu: bool = False,
+    pp_layer_range: tuple[int, int, int] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Load with InstantTensor, optionally mapping Engram tables on CPU."""
+    """Load with InstantTensor, optionally mapping Engram tables on CPU.
+
+    With `local_expert_ids` and/or `pp_layer_range` (see
+    `ep_weight_filter.outside_pp_stage`) each rank reads only the tensors it
+    keeps, with no collective."""
     try:
         import instanttensor
     except ImportError as e:
@@ -1486,13 +1492,16 @@ def instanttensor_weights_iterator(
     filter_experts = ep_filter_enabled and any(
         should_skip_weight(name, empty_expert_ids) for name in gpu_weight_names
     )
+    # A PP stage filter differs per stage, so it always reads per rank.
+    filter_layers = pp_layer_range is not None
     tensor_filter: list[str] | None = None
-    if cpu_weights or filter_experts:
+    if cpu_weights or filter_experts or filter_layers:
         process_group = None
         tensor_filter = [
             name
             for name in gpu_weight_names
             if not should_skip_weight(name, local_expert_ids)
+            and not outside_pp_stage(name, pp_layer_range)
         ]
 
     if gpu_weight_names:

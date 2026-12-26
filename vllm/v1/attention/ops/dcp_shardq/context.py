@@ -14,7 +14,8 @@ own workspace.
 
 The step's leading decodes keep the DCP path. A step whose prefill requests do
 not fit the workspace (`max_model_len` tokens plus a page per request) takes
-the DCP path whole.
+the DCP path whole; the scheduler keeps a step's prefill context within the
+workspace unless one request fills it alone (`scheduler_workspace_pages`).
 """
 
 from collections.abc import Callable
@@ -29,7 +30,6 @@ import vllm.envs as envs
 from vllm.distributed import get_dcp_group
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
@@ -39,12 +39,15 @@ from vllm.v1.attention.backends.mla.indexer import (
     get_max_prefill_buffer_size,
 )
 from vllm.v1.attention.ops.cp_common import symm_mem
-from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
+from vllm.v1.attention.ops.dcp_shardq import (
+    PAGE_TOKENS,
+    TABLE_PAGES_ALIGN,
+    workspace_pages,
+)
 from vllm.v1.attention.ops.shardq import ShardQSplit
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 
 logger = init_logger(__name__)
@@ -69,14 +72,6 @@ def _token_bytes(spec: KVCacheSpec, mla_layer: "MLAAttention") -> tuple[int, int
     ):
         return 0, 0
     return spec.state_content_size_bytes, index_bytes
-
-
-def workspace_pages(vllm_config: "VllmConfig") -> int:
-    """Workspace pages: `max_model_len` tokens, each request rounded up."""
-    return (
-        cdiv(vllm_config.model_config.max_model_len, PAGE_TOKENS)
-        + vllm_config.scheduler_config.max_num_seqs
-    )
 
 
 @dataclass

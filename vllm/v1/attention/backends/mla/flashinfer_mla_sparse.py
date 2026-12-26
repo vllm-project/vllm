@@ -5,6 +5,8 @@
 import bisect
 import functools
 import math
+import os
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
@@ -585,6 +587,31 @@ def _prims_ts_unsupported_reason(
     return prims_ts_sparse_mla_format_error(_PRIMS_TS_FORMATS[kv_cache_dtype])
 
 
+def _enable_parallel_cute_dsl_jit() -> None:
+    """Let the ranks of a node compile different FlashInfer CuTe-DSL kernels at
+    once (startup only; same kernels, same artifacts). FlashInfer's
+    `JitSpecCuteDsl.build_and_load` holds one lock per op family for the whole
+    `cute.compile`; here the lock is per kernel (`prims_ts_jit`).
+    VLLM_FI_CUTE_DSL_PARALLEL_JIT=0 keeps FlashInfer's behaviour."""
+    from vllm.v1.attention.backends.mla import prims_ts_jit
+
+    prims_ts_jit.enable_parallel_jit(logger)
+
+
+def _rotate_for_local_rank(buckets: tuple[int, ...]) -> tuple[int, ...]:
+    """Start each local rank at a different point of `buckets`; the planned
+    set is unchanged."""
+    if os.environ.get("VLLM_FI_CUTE_DSL_PARALLEL_JIT", "1") != "1" or not buckets:
+        return buckets
+    try:
+        n = max(torch.cuda.device_count(), 1)
+        r = torch.accelerator.current_device_index() % n
+    except Exception:  # noqa: BLE001
+        return buckets
+    k = r * len(buckets) // n
+    return tuple(buckets[k:] + buckets[:k])
+
+
 class _PrimsTSPlans:
     """Planned prims_ts wrappers, shared by all layers.
 
@@ -630,27 +657,37 @@ class _PrimsTSPlans:
             get_prims_ts_sparse_mla_decode_workspace_size,
         )
 
-        kwargs = dict(
-            max_topk=max_topk,
-            max_q_len=1,
-            packed_query=True,
-            q_dtype=torch.float8_e4m3fn,
-            qk_rope_head_dim=64,
-            kv_cache_format=kv_cache_format,
-            return_lse=return_lse,
-        )
+        from vllm.v1.attention.backends.mla import prims_ts_jit
+
+        kwargs = prims_ts_jit.plan_kwargs(torch, max_topk, kv_cache_format, return_lse)
         size = max(
             get_prims_ts_sparse_mla_decode_workspace_size(device, rows, heads, **kwargs)
             for rows in buckets
         )
         if self._workspace is None or self._workspace.numel() < size:
             self._workspace = torch.empty(size, dtype=torch.uint8, device=device)
-        plans = {}
-        for rows in buckets:
-            plan = BatchSparseMLADecodePagedTSWrapper(self._workspace)
+        # Cold compile (startup only; same plans): wait for this rank's
+        # precompile helpers, then plan with the per-kernel lock so the node's
+        # ranks spread over distinct kernels (prims_ts_jit.py).
+        prims_ts_jit.wait_precompile()
+        _enable_parallel_cute_dsl_jit()
+        workspace = self._workspace
+
+        def make_plan(rows):
+            plan = BatchSparseMLADecodePagedTSWrapper(workspace)
             plan.plan(device, rows, heads, **kwargs)
             qo_indptr = torch.arange(rows + 1, dtype=torch.int32, device=device)
-            plans[rows] = (plan, qo_indptr)
+            return plan, qo_indptr
+
+        t0 = time.perf_counter()
+        plans, stats = prims_ts_jit.plan_all(make_plan, _rotate_for_local_rank(buckets))
+        logger.info(
+            "prims_ts: planned %d row buckets (heads %d) in %.1f s (%d pass(es), "
+            "%d busy skips)",
+            len(plans), heads, time.perf_counter() - t0, stats["passes"],
+            stats["busy"],
+        )
+        plans = {rows: plans[rows] for rows in buckets}  # keep bucket order
         self._plans[key] = plans
         return plans
 
@@ -886,6 +923,44 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             self.lse_base_on_e = True
             self.prims_ts_format = _PRIMS_TS_FORMATS[kv_cache_dtype]
             self.prims_ts_buckets = _prims_ts_row_buckets(vllm_config)
+            self._start_prims_ts_precompile(topk_indices_buffer)
+
+    def _start_prims_ts_precompile(self, topk_indices_buffer) -> None:
+        """Compile this geometry's prims_ts plans in helper processes while the
+        weights load (k31 bootslow 12-11: the profile run of a fresh-cache P
+        compiled 8 prims_ts kernels back to back, 166 s, while every peer
+        stage waited). `reserve_workspace` plans the same geometries later and
+        then finds every kernel in the FlashInfer cache.
+        VLLM_PRIMS_TS_PRECOMPILE=0 disables."""
+        if topk_indices_buffer is None:
+            return
+        try:
+            from vllm.v1.attention.backends.mla import prims_ts_jit
+
+            heads = {self.num_heads * self.dcp_world_size}
+            if getattr(self, "use_shardq", False):
+                heads.add(self.num_heads * get_tensor_model_parallel_world_size())
+            for num_heads in sorted(heads):
+                prims_ts_jit.start_precompile(
+                    self.prims_ts_buckets,
+                    num_heads,
+                    self.prims_ts_format,
+                    topk_indices_buffer.shape[1],
+                    self.need_to_return_lse_for_decode,
+                )
+        except Exception as e:  # noqa: BLE001 -- startup speed only
+            logger.warning("prims_ts precompile not started: %s", e)
+
+    def fused_query_pad_heads(self, num_heads: int) -> int | None:
+        """Head count of the query `_forward_mqa_kernel` runs for `num_heads`
+        heads. The MLA layer may hand it a head slice of a buffer of that many
+        heads with zero padding heads (`layer.mqa_q_padded_heads`), which is
+        then used without a padding copy. prims_ts runs any head count, so
+        there it is `num_heads` (the fused kernel then only concatenates and
+        quantizes)."""
+        if self.use_prims_ts:
+            return num_heads
+        return trtllm_gen_query_heads(num_heads)
 
     def _prepare_mqa_kernel(
         self,
@@ -1093,10 +1168,19 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             -1, page_rows, kv_rows.shape[-1]
         )
 
-        num_heads = q.shape[1]
+        num_tokens, num_heads, head_dim = q.shape
         padded_heads = trtllm_gen_query_heads(num_heads)
         if padded_heads != num_heads:
-            q = _pad_query_heads(q, padded_heads)
+            if getattr(layer, "mqa_q_padded_heads", None) == padded_heads:
+                # The caller wrote the zero padding heads (see
+                # `fused_query_pad_heads`): `q` is a head slice of that buffer.
+                assert q.stride() == (padded_heads * head_dim, head_dim, 1)
+                q = q.as_strided(
+                    (num_tokens, padded_heads, head_dim),
+                    (padded_heads * head_dim, head_dim, 1),
+                )
+            else:
+                q = _pad_query_heads(q, padded_heads)
 
         # Single-token sparse decode. trtllm-gen requires the q_len_per_request
         # dim, but the sparse attention mask is fully per-token (each query token

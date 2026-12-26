@@ -204,10 +204,10 @@ def call_query(kernel, args, eps, query, q_c, weights, projected):
     kernel(*args, *out, stream(projected.device))
 
 
-def run_split_query(kernel, args, weights, projected, query, q_c, eps=EPS):
+def run_split_query(kernel, args, weights, projected, query, q_c, eps=EPS, publish=()):
     """The split query (mla.query_wide) of compile_query's WideQuery over MlaQuery's
     arguments: QueryNorm, the Q_B projection, then MlaAbsorb (or the W_UK bmm and
-    MlaQuant)."""
+    MlaQuant). `publish`: the q mailbox, its multicast address and rank (DCP)."""
     import cutlass
 
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
@@ -231,7 +231,7 @@ def run_split_query(kernel, args, weights, projected, query, q_c, eps=EPS):
     if kernel.bmm:  # the stock W_UK bmm, then MlaQuant
         uk = torch.bmm(rows.view(batch, heads, 192)[..., :128].transpose(0, 1), w_uk)
     args = (*args[:3], to_cute(rows), to_cute(uk), *args[5:])
-    kernel.absorb(*args, eps, to_cute(query), s)
+    kernel.absorb(*args, eps, to_cute(query), *publish, s)
 
 
 @pytest.mark.parametrize("gap", [GAP, FAR])
@@ -828,6 +828,9 @@ FUSED_INDEXER_CASES = {
     "split_q8": ([524288], 8),
     "split_mixed": ([300000, 250000, 170000, 20000], 8),
     "split_1m": ([1040000], 5),
+    # q = 6 (DSpark k = 5 verify) runs the 2 x 2 epilogue (score_epilogue).
+    "q6_mixed": ([5000, 300, 90000, 33000, 260000], 6),
+    "q6_ties": ([50000, 30000, 4000], 6),
     # The step's last request is CUDA-graph padding: no metadata rows.
     "padded": ([40000, 3000, 0], 5),
     # Past 64 rows (the attention cores serve up to 320): R48 / R64 at q5.
@@ -1322,6 +1325,7 @@ def test_flashinfer_dcp_core_merges_to_full_attention(
             box=SimpleNamespace(q=box),
             # This test covers the FlashInfer decode core (not the sparse one).
             cores={(rows_n, 1): kernel},
+            qkv_dump=None,
         )
         # Stale rows and LSEs of an earlier layer must not leak into empty rows.
         buffers[2].fill_(float("nan"))
@@ -2089,7 +2093,12 @@ def run_layer_step(
                 wide_batches=lambda kind: (),
             )
             box = dcp_box(
-                runtime, HEADS, dsa=True, flashinfer=flashinfer, partials=partials
+                runtime,
+                HEADS,
+                dsa=True,
+                flashinfer=flashinfer,
+                partials=partials,
+                kv_cache_dtype=cache_dtype,
             )
             policy.update(dcp=box)
         prepared = PreparedDsa(attn, {batch: packed.shape[0]}, scratch_rows, **policy)
@@ -2620,12 +2629,20 @@ def check_prepare_allocates_nothing(core, world=1):
                 batches=batches,
                 wide_batches=lambda kind: (),
             )
-            box = dcp_box(runtime, HEADS, dsa=True, flashinfer=True, partials="bf16")
+            box = dcp_box(
+                runtime,
+                HEADS,
+                dsa=True,
+                flashinfer=True,
+                partials="bf16",
+                kv_cache_dtype=cache_dtype,
+            )
             policy.update(dcp=box)
         # A fresh process: no layer has reserved the shared buffers yet.
         indexer._SCRATCH.clear()
         indexer.select_outputs.cache_clear()
         attn_fi.PLANS.plans.clear()
+        gc.collect()  # earlier tests' garbage must not be freed below
         before = torch.accelerator.memory_allocated(dev)
         pitches = dict.fromkeys(batches, pitch)
         prepared = PreparedDsa(attn, pitches, scratch_rows, **policy)
@@ -3282,9 +3299,10 @@ def test_wide_batches_match_64_row_kernels(batch, fp8):
 
 
 def _dcp_mailbox_worker(rank, size, port, batch, q, dsa, partials="bf16"):
-    """One DCP rank: MlaQuery publishes this rank's query heads into every rank's
-    q mailbox, then DcpValue merges every rank's partial rows of this rank's heads
-    (exchanged as `partials`), checked against the all-gathered tensors."""
+    """One DCP rank: the query (DSA: the split one, then QueryWait) publishes this
+    rank's query heads into every rank's q mailbox, then DcpValue merges every rank's
+    partial rows of this rank's heads (exchanged as `partials`), checked against the
+    all-gathered tensors."""
     import cutlass
     import torch.distributed as dist
 
@@ -3295,6 +3313,9 @@ def _dcp_mailbox_worker(rank, size, port, batch, q, dsa, partials="bf16"):
     )
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import (
         prepared as dsa_prepared,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa.query_stage import (  # noqa: E501
+        compile_wait,
     )
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.mla import (
         prepared as mla_prepared,
@@ -3329,7 +3350,7 @@ def _dcp_mailbox_worker(rank, size, port, batch, q, dsa, partials="bf16"):
             specs = tuple(layout(w) for w in (*weights, mla, index))
             args = (rows, HEADS, PITCH, specs, rank, q, size, q_heads, sms)
             mq, _, value = dsa_prepared.compile_core(
-                *args, fp8=True, cap=box.cap, partials=partials
+                *args, fp8=True, overlap="front", cap=box.cap, partials=partials
             )
         else:
             specs = tuple(layout(w) for w in (*weights, unit, unit, mla))
@@ -3343,14 +3364,13 @@ def _dcp_mailbox_worker(rank, size, port, batch, q, dsa, partials="bf16"):
     q_c = torch.zeros(batch, 1536, device=dev, dtype=bf)
     x = projected if dsa else projected[:, :2112]
     args = (to_cute(x), *(to_cute(w) for w in weights[:4]), to_cute(mla))
-    args += (
-        to_cute(slots, 8),
-        to_cute(unit, 4),
-        to_cute(unit, 4),
-        cutlass.Float32(EPS),
-    )
-    args += (to_cute(query),) + ((to_cute(q_c),) if dsa else ())
-    mq(*args, mailbox, mc, ids[1], s)
+    args += (to_cute(slots, 8), to_cute(unit, 4), to_cute(unit, 4))
+    publish = mailbox, mc, ids[1]
+    if dsa:
+        run_split_query(mq, args, weights, x, query, q_c, publish=publish)
+        compile_wait(batch, HEADS, size, q_heads, True, box.cap)(mailbox, s)
+    else:
+        mq(*args, cutlass.Float32(EPS), to_cute(query), *publish, s)
     queries = [torch.empty_like(query) for _ in range(size)]
     dist.all_gather(queries, query)
     gathered = box.q[parity, :batch]
@@ -3369,7 +3389,9 @@ def _dcp_mailbox_worker(rank, size, port, batch, q, dsa, partials="bf16"):
     totals = torch.randint(0, 3, (reqs,), generator=shared, device=dev).int()
     w_uv = weights[4]
     # "proj": every rank's W_UV (the layer providers gather it at construction).
-    uv = to_cute(w_uv) if partials == "bf16" else box.value_weights(w_uv)[1]
+    gathered_uv, uv = (
+        (None, to_cute(w_uv)) if partials == "bf16" else box.value_weights(w_uv)
+    )
 
     def merged(rows_n, start, n):
         out = torch.zeros(n, GATE, device=dev, dtype=bf)
@@ -3386,7 +3408,10 @@ def _dcp_mailbox_worker(rank, size, port, batch, q, dsa, partials="bf16"):
         v_args += (to_cute(mail.partial[parity]), to_cute(mail.lse[parity], 4))
         v_args += (to_cute(mail.peers, 8), to_cute(mail.lse_peers, 8), mailbox)
         gate = to_cute(projected[start : start + n, 2112 : 2112 + GATE])
-        v_args += (uv, gate, to_cute(totals[r0:r1], 4), to_cute(out))
+        values = uv
+        if dsa and partials == "proj":  # DSA: the rows of the W_UV bmm
+            values = to_cute(torch.bmm(view[:, 0].transpose(0, 1), gathered_uv))
+        v_args += (values, gate, to_cute(totals[r0:r1], 4), to_cute(out))
         rows_n(*v_args, *ids, s)
         torch.accelerator.synchronize()
         dist.barrier()
@@ -4101,6 +4126,8 @@ def test_prepared_dsa_compiles_once_per_kernel(
         cache_config = SimpleNamespace(num_gpu_blocks=None)
         decode = SpecializedDecode.__new__(SpecializedDecode)
         decode.cache_config, decode.kv_prepared = cache_config, True
+        decode.tp, decode.dcp, decode.q = 1, 1, 5
+        decode.dep, decode.hybrid = True, None
         decode.layers = (SimpleNamespace(layer_idx=0, self_attn=None),)
         decode.attention = {0: SimpleNamespace(prepare_layout=prepare_layout)}
         state = KimiK3ModelState.__new__(KimiK3ModelState)

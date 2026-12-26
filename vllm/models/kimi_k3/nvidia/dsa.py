@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm import envs
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
@@ -234,6 +235,15 @@ class KimiK3DSAIndexer(nn.Module):
         # passed through (sparse_attn_indexer.py:_merge_dcp_topk_global).
         self._parallel_config = vllm_config.parallel_config
         self.dcp_world_size = self._parallel_config.decode_context_parallel_size
+        # Keep head-sharded Q in BF16 until every rank receives its heads.
+        # MLAAttention also checks the backend and layout before selecting it.
+        self.bf16_dcp_query = (
+            self.dcp_world_size in (8, 16)
+            and self.dcp_world_size == self._parallel_config.tensor_parallel_size
+            and not self.use_pcp
+            # DCP8 sends FP8 heads by default (cutedsl.mla.query.FP8_QWIRE).
+            and not (self.dcp_world_size == 8 and envs.VLLM_K31_DSA_FP8_QWIRE)
+        )
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self._cp_kv_cache_interleave_size: int | None = None
         # The specialized decode merges each rank's packed local top-N in one

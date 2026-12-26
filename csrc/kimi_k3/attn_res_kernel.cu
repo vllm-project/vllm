@@ -14,6 +14,7 @@
 // block residual storage.
 
 #include "../torch_utils.h"
+#include "../mnnvl_lamport.cuh"
 
 #include <cfloat>
 #include <cstdint>
@@ -22,6 +23,102 @@
 #include <type_traits>
 
 using bf16_t = __nv_bfloat16;
+template<class V> __device__ __forceinline__ V ax_gather(const bf16_t* p) {
+    constexpr unsigned negzero = vllm::mnnvl::utils::kNEGZERO_FP32;
+    V v;
+    bool dirty;
+    do {
+        if constexpr (sizeof(V) == 8) {
+            asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];"
+                         : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
+            dirty = v.x == negzero || v.y == negzero;
+        } else {
+            static_assert(sizeof(V) == 16);
+            asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(p) : "memory");
+            dirty = v.x == negzero || v.y == negzero ||
+                    v.z == negzero || v.w == negzero;
+        }
+    } while (dirty);
+    return v;
+}
+
+
+// [Kimi K3] K31_PF_ATTNRES (PF-K2):
+// optional MXFP8 epilogue (QOUT instantiations only) in the output-RMSNorm
+// store loop. Per 32-value block: FlashInfer's MXFP8 quantizer arithmetic
+// (mxfp8_e4m3_quantize: UE8M0 scale of amax / 448, inverse, clamp,
+// cvt.rn.satfinite E4M3) applied to the rounded BF16 outputs; E4M3 bytes plus
+// one 128x4-swizzled scale byte; the BF16 store is optional. In the stock
+// (QOUT = false) instantiations every added branch folds away; they only take
+// four extra, unused kernel parameters. The epilogue is built on this file's
+// race-fixed consumer barriers.
+__device__ __forceinline__ uint32_t k31_float_to_ue8m0(float value) {
+    uint32_t r;
+    asm("{\n"
+        ".reg .pred p_zero, p_has_mant, p_exp_zero, p_tiny_sub, p_ovf;\n"
+        ".reg .u32 bits, exp_biased, mantissa, bump, result;\n"
+        "setp.le.f32 p_zero, %1, 0f00000000;\n"
+        "mov.b32 bits, %1;\n"
+        "shr.b32 exp_biased, bits, 23;\n"
+        "and.b32 exp_biased, exp_biased, 255;\n"
+        "and.b32 mantissa, bits, 0x7FFFFF;\n"
+        "setp.ne.u32 p_has_mant, mantissa, 0;\n"
+        "selp.u32 bump, 1, 0, p_has_mant;\n"
+        "setp.eq.u32 p_exp_zero, exp_biased, 0;\n"
+        "setp.le.u32 p_tiny_sub, mantissa, 0x400000;\n"
+        "and.pred p_tiny_sub, p_exp_zero, p_tiny_sub;\n"
+        "@p_tiny_sub mov.u32 bump, 0;\n"
+        "add.u32 result, exp_biased, bump;\n"
+        "setp.gt.u32 p_ovf, result, 254;\n"
+        "selp.u32 result, 254, result, p_ovf;\n"
+        "selp.u32 %0, 0, result, p_zero;\n"
+        "}\n" : "=r"(r) : "f"(value));
+    return r;
+}
+__device__ __forceinline__ float k31_ue8m0_to_inv_scale(uint32_t e) {
+    float r;
+    asm("{\n"
+        ".reg .s32 new_exp;\n"
+        ".reg .b32 float_bits;\n"
+        ".reg .pred p_zero;\n"
+        "setp.eq.u32 p_zero, %1, 0;\n"
+        "sub.s32 new_exp, 254, %1;\n"
+        "max.s32 new_exp, new_exp, 0;\n"
+        "shl.b32 float_bits, new_exp, 23;\n"
+        "mov.b32 %0, float_bits;\n"
+        "@p_zero mov.b32 %0, 0;\n"
+        "}\n" : "=f"(r) : "r"(e));
+    return r;
+}
+__device__ __forceinline__ uint32_t k31_bf16x2_to_fp8x2(uint32_t bf2, float inv_scale) {
+    uint32_t r;
+    asm("{\n"
+        ".reg .b32 lo, hi;\n"
+        ".reg .f32 f0, f1;\n"
+        ".reg .b16 fp8_pair;\n"
+        "and.b32 lo, %1, 0xFFFF;\n"
+        "shr.b32 hi, %1, 16;\n"
+        "shl.b32 lo, lo, 16;\n"
+        "shl.b32 hi, hi, 16;\n"
+        "mov.b32 f0, lo;\n"
+        "mov.b32 f1, hi;\n"
+        "mul.f32 f0, f0, %2;\n"
+        "mul.f32 f1, f1, %2;\n"
+        "min.f32 f0, f0, 0f43E00000;\n"
+        "max.f32 f0, f0, 0fC3E00000;\n"
+        "min.f32 f1, f1, 0f43E00000;\n"
+        "max.f32 f1, f1, 0fC3E00000;\n"
+        "cvt.rn.satfinite.e4m3x2.f32 fp8_pair, f1, f0;\n"
+        "cvt.u32.u16 %0, fp8_pair;\n"
+        "}\n" : "=r"(r) : "r"(bf2), "f"(inv_scale));
+    return r;
+}
+__device__ __forceinline__ int k31_sf_index_128x4(int row, int col, int padded_cols) {
+    return (col % 4) + (col / 4) * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 + (row / 128) * (128 * padded_cols);
+}
+
 
 namespace sm100 {
 namespace fwd_prod_v2 {
@@ -231,14 +328,20 @@ __device__ __forceinline__ void cp_async_bulk(void* smem_dst,
 
 template <int H, int N, int NC = N_CHUNK_DEFAULT, int B = 1,
           bool RELEASE_TMEM = false, bool STATIC_COMMON_PATH = false,
-          bool HAS_OUTPUT_NORM = false>
+          bool HAS_OUTPUT_NORM = false, bool QOUT = false, bool Direct = false, bool SavePrefix = false>
 __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
     bf16_t* __restrict__ block_res, bf16_t* __restrict__ layer_res,
     const bf16_t* __restrict__ delta, const bf16_t* __restrict__ res_w,
     const bf16_t* __restrict__ rms_w, bf16_t* __restrict__ output, int T,
     int block_stride_m, int block_stride_r, float rms_eps,
     const bf16_t* __restrict__ output_norm_weight, float output_norm_eps,
-    int block_write_idx) {
+    int block_write_idx, uint8_t* __restrict__ q_out,
+    uint8_t* __restrict__ q_sf, int q_padded_cols, int write_bf16,
+    void* __restrict__ flags_or_saved) {
+  // The final pointer is either the direct-post multicast flags or the
+  // non-writing pre-attention BF16 snapshot, never both. Other paths pass null.
+  static_assert(!SavePrefix || (STATIC_COMMON_PATH && HAS_OUTPUT_NORM &&
+                               !Direct && B == 1 && (N == 8 || N == 9)));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
   constexpr float LOG2_E = 1.4426950408889634f;
   constexpr int N_CHUNK = NC;
@@ -256,6 +359,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
   static_assert(H >= 4096 && H <= 8192);
   static_assert(H % K_TILE == 0);
   static_assert(!STATIC_COMMON_PATH || HAS_OUTPUT_NORM);
+  static_assert(!QOUT || HAS_OUTPUT_NORM);
 
   const int tid = threadIdx.x;
   const int wid = tid >> 5;
@@ -375,7 +479,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
           int pc = phase_of(gci);
           mbarrier_wait(plan.bar_consumed[chunk_slot], pc ^ 1);
           int transaction_bytes = an * H * (int)sizeof(bf16_t);
-          if (has_delta) {
+          if (has_delta && !Direct) {
             int prefix_n = N - 1 - ns;
             if (prefix_n >= 0 && prefix_n < an) {
               transaction_bytes += H * (int)sizeof(bf16_t);
@@ -396,7 +500,7 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
             cp_async_bulk(buf_ptr(slot), src, H * sizeof(bf16_t),
                           plan.bar_ready[chunk_slot]);
           }
-          if (has_delta) {
+          if (has_delta && !Direct) {
             int prefix_n = N - 1 - ns;
             if (prefix_n >= 0 && prefix_n < an) {
               if (!pdl_waited) {
@@ -409,6 +513,11 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
             }
           }
         }
+      }
+      if constexpr (Direct) {
+        // The next GEMM may consume weight tiles early, but its input
+        // must still observe the residual's full grid dependency.
+        cudaGridDependencySynchronize();
       }
       cudaTriggerProgrammaticLaunchCompletion();
     }
@@ -434,6 +543,24 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
         int pr = phase_of(gci);
         mbarrier_wait(plan.bar_ready[chunk_slot], pr);
 
+        const bf16_t* broadcast = nullptr;
+        if constexpr (Direct) {
+          static_assert(STATIC_COMMON_PATH && HAS_OUTPUT_NORM && QOUT && H == 7168);
+          if (ci == num_chunks - 1) {
+            // The local scatter, owner reduction and multicast must be complete
+            // before reading the ring index. Other ranks can still be late.
+            cudaGridDependencySynchronize();
+            // The producer already rotated. The dirty slot is its just-published
+            // slot until our stream's next producer passes the dependency.
+            // Volatile: a plain load can be hoisted above the dependency.
+            const auto* flags = static_cast<const volatile uint32_t*>(flags_or_saved);
+            const uint32_t published = flags[1];
+            const size_t stage_bytes = flags[2] / 2;
+            broadcast = delta + ((published * 2 + 1) * stage_bytes) /
+                        sizeof(bf16_t) + static_cast<long long>(tb) * H;
+          }
+        }
+
         float2 sq_local[N_CHUNK] = {};
         float2 dot_local[N_CHUNK] = {};
 
@@ -455,8 +582,12 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
                   int prefix_n = N - 1 - ns;
                   if (n == prefix_n && (has_delta || write_idx >= 0)) {
                     if (has_delta) {
-                      const bf16_t* delta_ptr =
-                          delta_buf_ptr(chunk_slot) + h_base;
+                      [[maybe_unused]] uint2 ready;
+                      const bf16_t* delta_ptr = delta_buf_ptr(chunk_slot) + h_base;
+                      if constexpr (Direct) {
+                        ready = ax_gather<uint2>(broadcast + h_base);
+                        delta_ptr = reinterpret_cast<const bf16_t*>(&ready);
+                      }
   #pragma unroll
                       for (int j = 0; j < 2; j++) {
                         auto delta2 = *reinterpret_cast<const __nv_bfloat162*>(
@@ -465,6 +596,11 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
                       }
                       *reinterpret_cast<int2*>(layer_res + (long long)tb * H +
                                                h_base) = vp;
+                      if constexpr (SavePrefix) {
+                        auto* saved = static_cast<bf16_t*>(flags_or_saved);
+                        *reinterpret_cast<int2*>(
+                            saved + (long long)tb * H + h_base) = vp;
+                      }
                     }
                     if (write_idx >= 0) {
                       *reinterpret_cast<int2*>(
@@ -498,7 +634,12 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
               int prefix_n = N - 1 - ns;
               if (n == prefix_n && (has_delta || write_idx >= 0)) {
                 if (has_delta) {
+                  [[maybe_unused]] uint4 ready;
                   const bf16_t* delta_ptr = delta_buf_ptr(chunk_slot) + h_base;
+                  if constexpr (Direct) {
+                    ready = ax_gather<uint4>(broadcast + h_base);
+                    delta_ptr = reinterpret_cast<const bf16_t*>(&ready);
+                  }
   #pragma unroll
                   for (int j = 0; j < VEC / 2; j++) {
                     auto delta2 = *reinterpret_cast<const __nv_bfloat162*>(
@@ -507,6 +648,11 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
                   }
                   *reinterpret_cast<int4*>(layer_res + (long long)tb * H +
                                            h_base) = vp;
+                  if constexpr (SavePrefix) {
+                    auto* saved = static_cast<bf16_t*>(flags_or_saved);
+                    *reinterpret_cast<int4*>(
+                        saved + (long long)tb * H + h_base) = vp;
+                  }
                 }
                 if (write_idx >= 0) {
                   *reinterpret_cast<int4*>(
@@ -852,7 +998,34 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
                 values[j] = __float2bfloat16(acc32[si * VEC + j] *
                                              output_rsigma * weight);
               }
-              *reinterpret_cast<uint2*>(out_ptr + h_base) = packed;
+              if (!QOUT || write_bf16) {
+                *reinterpret_cast<uint2*>(out_ptr + h_base) = packed;
+              }
+              if constexpr (QOUT) {
+                // 4 values per thread: 8 lanes per 32-value scale block.
+                float amax = 0.f;
+  #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                  amax = fmaxf(amax, fabsf(__bfloat162float(values[j])));
+                }
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                // 0x3b124925 = 1 / 448 (E4M3 max), as the quantizer.
+                uint32_t const e =
+                    k31_float_to_ue8m0(amax * __uint_as_float(0x3b124925u));
+                float const inv = k31_ue8m0_to_inv_scale(e);
+                auto const* a2 = reinterpret_cast<uint32_t const*>(&packed);
+                uint32_t const w =
+                    (k31_bf16x2_to_fp8x2(a2[0], inv) & 0xFFFFu) |
+                    (k31_bf16x2_to_fp8x2(a2[1], inv) << 16);
+                *reinterpret_cast<uint32_t*>(q_out + (long long)tb * H +
+                                             h_base) = w;
+                if ((ct_in_group & 7) == 0) {
+                  q_sf[k31_sf_index_128x4(tb, h_base / 32, q_padded_cols)] =
+                      static_cast<uint8_t>(e);
+                }
+              }
               continue;
             }
           }
@@ -867,7 +1040,33 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
             values[j] =
                 __float2bfloat16(acc32[si * VEC + j] * output_rsigma * weight);
           }
-          *reinterpret_cast<uint4*>(out_ptr + h_base) = packed;
+          if (!QOUT || write_bf16) {
+            *reinterpret_cast<uint4*>(out_ptr + h_base) = packed;
+          }
+          if constexpr (QOUT) {
+            // 8 values per thread: 4 lanes per 32-value scale block.
+            float amax = 0.f;
+  #pragma unroll
+            for (int j = 0; j < VEC; j++) {
+              amax = fmaxf(amax, fabsf(__bfloat162float(values[j])));
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            uint32_t const e =
+                k31_float_to_ue8m0(amax * __uint_as_float(0x3b124925u));
+            float const inv = k31_ue8m0_to_inv_scale(e);
+            auto const* a2 = reinterpret_cast<uint32_t const*>(&packed);
+            uint2 w;
+            w.x = (k31_bf16x2_to_fp8x2(a2[0], inv) & 0xFFFFu) |
+                  (k31_bf16x2_to_fp8x2(a2[1], inv) << 16);
+            w.y = (k31_bf16x2_to_fp8x2(a2[2], inv) & 0xFFFFu) |
+                  (k31_bf16x2_to_fp8x2(a2[3], inv) << 16);
+            *reinterpret_cast<uint2*>(q_out + (long long)tb * H + h_base) = w;
+            if ((ct_in_group & 3) == 0) {
+              q_sf[k31_sf_index_128x4(tb, h_base / 32, q_padded_cols)] =
+                  static_cast<uint8_t>(e);
+            }
+          }
         }
       }
     }
@@ -877,6 +1076,25 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
   if (wid == 1) {
     tmem_free(plan.tmem_base, TMEM_COLS_ALLOC);
   }
+  if constexpr (QOUT) {
+    // Scale bytes of the padding rows (T .. padded T - 1) of the last 128-row
+    // tile are zero, as the stock quantizer writes them, so the buffer needs
+    // no memset. They are disjoint from every valid row's bytes and written
+    // only by CTAs that served a token (their producer warp passed the PDL
+    // grid-dependency wait, so upstream no longer uses the buffer).
+    if ((TB & 127) != 0 && blockIdx.x < TB) {
+      int const padded_t = (TB + 127) & ~127;
+      int const words_per_row = q_padded_cols / 4;
+      int const n_words = (padded_t - TB) * words_per_row;
+      int const active = TB < num_ctas ? TB : num_ctas;
+      for (int j = blockIdx.x * BLK + tid; j < n_words; j += active * BLK) {
+        int const prow = TB + j / words_per_row;
+        int const pcg = j % words_per_row;
+        *reinterpret_cast<uint32_t*>(
+            q_sf + k31_sf_index_128x4(prow, pcg * 4, q_padded_cols)) = 0u;
+      }
+    }
+  }
 #else
   if (threadIdx.x == 0) {
     printf("attn_res_fwd_online_v2_kernel requires sm_10x\n");
@@ -885,14 +1103,18 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(
 }
 
 template <int H, int N, int NC = N_CHUNK_DEFAULT, bool RELEASE_TMEM = false,
-          bool STATIC_COMMON_PATH = false, bool HAS_OUTPUT_NORM = false>
-static void launch_fwd(bf16_t* block_residual, bf16_t* layer_residual,
+          bool STATIC_COMMON_PATH = false, bool HAS_OUTPUT_NORM = false,
+          bool QOUT = false, bool Direct = false, bool SavePrefix = false>
+static cudaError_t launch_fwd(bf16_t* block_residual, bf16_t* layer_residual,
                        const bf16_t* delta, const bf16_t* res_weight,
                        const bf16_t* rms_weight, bf16_t* output, int T,
                        float rms_eps, int num_sm, cudaStream_t stream,
                        const bf16_t* output_norm_weight = nullptr,
                        float output_norm_eps = 0.f, int block_stride_m = 0,
-                       int block_stride_r = 0, int block_write_idx = -1) {
+                       int block_stride_r = 0, int block_write_idx = -1,
+                       uint8_t* q_out = nullptr, uint8_t* q_sf = nullptr,
+                       int q_padded_cols = 0, int write_bf16 = 1,
+                       void* flags_or_saved = nullptr) {
   constexpr size_t smem_size =
       ((size_t)(CHUNK_DEPTH * (NC + 1) + (HAS_OUTPUT_NORM ? 1 : 0)) * H *
            sizeof(bf16_t) +
@@ -900,7 +1122,8 @@ static void launch_fwd(bf16_t* block_residual, bf16_t* layer_residual,
       ~size_t(15);
   auto kernel =
       &attn_res_fwd_online_v2_kernel<H, N, NC, 1, RELEASE_TMEM,
-                                     STATIC_COMMON_PATH, HAS_OUTPUT_NORM>;
+                                     STATIC_COMMON_PATH, HAS_OUTPUT_NORM, QOUT, Direct,
+                                     SavePrefix>;
   static bool attrs_set = false;
   if (!attrs_set) {
     if (smem_size > 48 * 1024) {
@@ -920,10 +1143,11 @@ static void launch_fwd(bf16_t* block_residual, bf16_t* layer_residual,
   attrs[0].val.programmaticStreamSerializationAllowed = 1;
   config.attrs = attrs;
   config.numAttrs = 1;
-  cudaLaunchKernelEx(&config, kernel, block_residual, layer_residual, delta,
+  return cudaLaunchKernelEx(&config, kernel, block_residual, layer_residual, delta,
                      res_weight, rms_weight, output, T, block_stride_m,
                      block_stride_r, rms_eps, output_norm_weight,
-                     output_norm_eps, block_write_idx);
+                     output_norm_eps, block_write_idx, q_out, q_sf,
+                     q_padded_cols, write_bf16, flags_or_saved);
 }
 
 }  // namespace fwd_prod_v2
@@ -1034,4 +1258,349 @@ void kimi_k3_attn_res(torch::stable::Tensor& prefix,
   STD_TORCH_CHECK(
       error == cudaSuccess,
       "Kimi K3 AttnRes kernel launch failed: ", cudaGetErrorString(error));
+}
+
+// [Kimi K3] K31_PF_ATTNRES (PF-K2):
+// kimi_k3_attn_res (with the output RMSNorm) followed by
+// mxfp8_e4m3_quantize(output, is_sf_swizzled_layout=True), in one kernel.
+// q_out: [T, 7168] uint8 (E4M3 bytes); q_sf: >= ceil(T / 128) * 128 * 224
+// uint8 (128x4-swizzled UE8M0; the kernel writes every byte, padding rows
+// zero). With write_bf16 false the BF16 output is not written and `output`
+// may be absent. Same side effects as kimi_k3_attn_res (prefix += delta in
+// place, the block write).
+void kimi_k3_attn_res_mxfp8(torch::stable::Tensor& prefix,
+                            std::optional<torch::stable::Tensor> delta,
+                            torch::stable::Tensor& blocks,
+                            torch::stable::Tensor const& norm_weight,
+                            torch::stable::Tensor const& qk_weight,
+                            torch::stable::Tensor const& output_norm_weight,
+                            std::optional<torch::stable::Tensor> output,
+                            torch::stable::Tensor& q_out,
+                            torch::stable::Tensor& q_sf, int64_t num_blocks,
+                            int64_t block_write_idx, double eps,
+                            double output_norm_eps) {
+  constexpr int kHidden = 7168;
+  constexpr int kSfCols = (kHidden / 32 + 3) / 4 * 4;  // 224
+  int const num_tokens = static_cast<int>(prefix.size(0));
+  int const device = prefix.get_device_index();
+  torch::stable::accelerator::DeviceGuard const device_guard(device);
+  cudaDeviceProp const* properties = get_device_prop();
+  STD_TORCH_CHECK(properties->major == 10,
+                  "Kimi K3 AttnRes requires the SM100 family");
+  STD_TORCH_CHECK(prefix.size(1) == kHidden,
+                  "Kimi K3 AttnRes MXFP8 requires hidden_size=7168, got ",
+                  prefix.size(1));
+  bool const write_bf16 = output.has_value();
+  STD_TORCH_CHECK(
+      prefix.stride(0) == kHidden &&
+          (!delta.has_value() || delta->stride(0) == kHidden) &&
+          (!write_bf16 || output->stride(0) == kHidden) &&
+          q_out.stride(0) == kHidden && q_out.size(0) >= num_tokens &&
+          q_out.element_size() == 1,
+      "Kimi K3 AttnRes MXFP8 requires densely packed rows");
+  STD_TORCH_CHECK(q_sf.element_size() == 1 &&
+                      q_sf.numel() >= static_cast<int64_t>(
+                                          (num_tokens + 127) / 128 * 128) *
+                                          kSfCols,
+                  "Kimi K3 AttnRes MXFP8: scale buffer too small");
+  STD_TORCH_CHECK(
+      num_blocks >= 0 && num_blocks <= 8 && num_blocks <= blocks.size(1),
+      "Kimi K3 AttnRes: num_blocks must be 0..min(8, blocks.size(1))");
+  STD_TORCH_CHECK(block_write_idx >= -1 && block_write_idx < blocks.size(1),
+                  "Kimi K3 AttnRes: block_write_idx must be -1 or a valid "
+                  "block row, got ",
+                  block_write_idx);
+
+  if (num_tokens == 0) {
+    return;
+  }
+
+  using namespace sm100::fwd_prod_v2;
+  cudaStream_t stream = get_current_cuda_stream(device);
+  // Never dereferenced when write_bf16 is false.
+  bf16_t* out_ptr = write_bf16 ? static_cast<bf16_t*>(output->data_ptr())
+                               : static_cast<bf16_t*>(q_out.data_ptr());
+  auto dispatch_blocks = [&](auto static_common_path) {
+    constexpr bool STATIC_COMMON_PATH = decltype(static_common_path)::value;
+    auto dispatch = [&](auto source_count) {
+      constexpr int NUM_SOURCES = decltype(source_count)::value;
+      launch_fwd<kHidden, NUM_SOURCES, 3, false, STATIC_COMMON_PATH, true,
+                 true>(
+          static_cast<bf16_t*>(blocks.data_ptr()),
+          static_cast<bf16_t*>(prefix.data_ptr()),
+          delta.has_value() ? static_cast<bf16_t const*>(delta->data_ptr())
+                            : nullptr,
+          static_cast<bf16_t const*>(qk_weight.data_ptr()),
+          static_cast<bf16_t const*>(norm_weight.data_ptr()), out_ptr,
+          num_tokens, static_cast<float>(eps), properties->multiProcessorCount,
+          stream, static_cast<bf16_t const*>(output_norm_weight.data_ptr()),
+          static_cast<float>(output_norm_eps),
+          static_cast<int>(blocks.stride(0)),
+          static_cast<int>(blocks.stride(1)),
+          static_cast<int>(block_write_idx),
+          static_cast<uint8_t*>(q_out.data_ptr()),
+          static_cast<uint8_t*>(q_sf.data_ptr()), kSfCols,
+          write_bf16 ? 1 : 0);
+    };
+    switch (num_blocks) {
+      case 0:
+        dispatch(std::integral_constant<int, 1>{});
+        break;
+      case 1:
+        dispatch(std::integral_constant<int, 2>{});
+        break;
+      case 2:
+        dispatch(std::integral_constant<int, 3>{});
+        break;
+      case 3:
+        dispatch(std::integral_constant<int, 4>{});
+        break;
+      case 4:
+        dispatch(std::integral_constant<int, 5>{});
+        break;
+      case 5:
+        dispatch(std::integral_constant<int, 6>{});
+        break;
+      case 6:
+        dispatch(std::integral_constant<int, 7>{});
+        break;
+      case 7:
+        dispatch(std::integral_constant<int, 8>{});
+        break;
+      case 8:
+        dispatch(std::integral_constant<int, 9>{});
+        break;
+    }
+  };
+  // Same path choice as kimi_k3_attn_res with an output norm.
+  if (delta.has_value() && block_write_idx < 0) {
+    dispatch_blocks(std::true_type{});
+  } else {
+    dispatch_blocks(std::false_type{});
+  }
+  cudaError_t const error = cudaGetLastError();
+  STD_TORCH_CHECK(error == cudaSuccess,
+                  "Kimi K3 AttnRes MXFP8 kernel launch failed: ",
+                  cudaGetErrorString(error));
+}
+
+constexpr int64_t kTp8PostMinRows = 48;
+constexpr int64_t kTp8PostMaxRows = 288;
+
+// TP8 post-attention residual for the dense 7168-wide hybrid layout.
+// Workspace pointers are owned by the hybrid runtime, as in Beam.
+template <bool Columns>
+static void tp8_post_impl(
+    torch::stable::Tensor& prefix, const torch::stable::Tensor& shard,
+    const torch::stable::Tensor& blocks, const torch::stable::Tensor& rms,
+    const torch::stable::Tensor& qk, const torch::stable::Tensor& norm,
+    torch::stable::Tensor& output, torch::stable::Tensor& codes,
+    torch::stable::Tensor& scales, torch::stable::Tensor& flags,
+    int64_t peers, int64_t multicast, int64_t local, int64_t rank,
+    int64_t num_blocks, double eps, double out_eps) {
+  using namespace sm100::fwd_prod_v2;
+  namespace ar = vllm::mnnvl;
+  constexpr int H = 7168;
+  int const device = prefix.get_device_index();
+  torch::stable::accelerator::DeviceGuard const device_guard(device);
+  auto const* props = get_device_prop();
+  STD_TORCH_CHECK(props->major == 10 && props->minor == 3 &&
+                      props->multiProcessorCount == 152,
+                  "TP8 direct post requires GB300");
+  STD_TORCH_CHECK(prefix.dim() == 2 && prefix.size(1) == H &&
+                      prefix.size(0) >= kTp8PostMinRows &&
+                      prefix.size(0) <= kTp8PostMaxRows &&
+                      prefix.size(0) % 8 == 0 && rank >= 0 && rank < 8 &&
+                      num_blocks >= 1 && num_blocks <= 8 && peers &&
+                      multicast && local,
+                  "Invalid TP8 direct post shape or workspace");
+  int const rows = static_cast<int>(prefix.size(0));
+  auto check = [&](const torch::stable::Tensor& x, int64_t count, int bytes) {
+    STD_TORCH_CHECK(x.get_device_index() == device && x.is_contiguous() &&
+                        x.numel() == count && x.element_size() == bytes &&
+                        reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 &&
+                        (bytes != 2 ||
+                         x.scalar_type() ==
+                             torch::headeronly::ScalarType::BFloat16),
+                    "Invalid TP8 direct post tensor");
+  };
+  check(prefix, rows * H, 2);
+  check(shard, rows * H, 2);
+  check(blocks, rows * 8 * H, 2);
+  check(rms, H, 2);
+  check(qk, H, 2);
+  check(norm, H, 2);
+  check(output, rows * H, 2);
+  check(codes, rows * H, 1);
+  check(scales, (rows + 127) / 128 * 128 * (H / 32), 1);
+  check(flags, 9, 4);
+
+  ar::AllReduceKernelParams<bf16_t> p{};
+  p.inputPtrs = reinterpret_cast<bf16_t**>(peers);
+  p.mcastPtr = reinterpret_cast<bf16_t*>(multicast);
+  p.localBufferPtr = reinterpret_cast<bf16_t*>(local);
+  p.bufferFlags = static_cast<uint32_t*>(flags.data_ptr());
+  p.nRanks = 8;
+  p.rank = static_cast<int>(rank);
+  p.numTokens = rows;
+  p.tokenDim = H;
+  p.shardPtr = static_cast<const bf16_t*>(shard.data_ptr());
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(rows, 7);
+  cfg.blockDim = dim3(128);
+  cfg.stream = get_current_cuda_stream(device);
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = &attr;
+  cfg.numAttrs = 1;
+  // Publish and rotate now. Only the post consumer reads the result.
+  cudaError_t status;
+  if constexpr (Columns) {
+    status = cudaLaunchKernelEx(
+        &cfg, &ar::columnPrescattered8<8, bf16_t, false, float4, true>, p);
+  } else {
+    status = cudaLaunchKernelEx(
+        &cfg, &ar::twoshotAllreduceKernel<8, bf16_t, false, float4, true>, p);
+  }
+  STD_TORCH_CHECK(status == cudaSuccess,
+                  "TP8 publish failed: ", cudaGetErrorString(status));
+
+  auto launch = [&](auto n) {
+    return launch_fwd<H, decltype(n)::value, 3, false, true, true, true, true>(
+        static_cast<bf16_t*>(blocks.data_ptr()),
+        static_cast<bf16_t*>(prefix.data_ptr()), p.localBufferPtr,
+        static_cast<const bf16_t*>(qk.data_ptr()),
+        static_cast<const bf16_t*>(rms.data_ptr()),
+        static_cast<bf16_t*>(output.data_ptr()), rows, static_cast<float>(eps),
+        props->multiProcessorCount, cfg.stream,
+        static_cast<const bf16_t*>(norm.data_ptr()), static_cast<float>(out_eps),
+        8 * H, H, -1, static_cast<uint8_t*>(codes.data_ptr()),
+        static_cast<uint8_t*>(scales.data_ptr()), H / 32, 1, p.bufferFlags);
+  };
+  switch (num_blocks) {
+    case 1: status = launch(std::integral_constant<int, 2>{}); break;
+    case 2: status = launch(std::integral_constant<int, 3>{}); break;
+    case 3: status = launch(std::integral_constant<int, 4>{}); break;
+    case 4: status = launch(std::integral_constant<int, 5>{}); break;
+    case 5: status = launch(std::integral_constant<int, 6>{}); break;
+    case 6: status = launch(std::integral_constant<int, 7>{}); break;
+    case 7: status = launch(std::integral_constant<int, 8>{}); break;
+    case 8: status = launch(std::integral_constant<int, 9>{}); break;
+  }
+  STD_TORCH_CHECK(status == cudaSuccess,
+                  "TP8 direct post failed: ", cudaGetErrorString(status));
+}
+
+int64_t kimi_k3_tp8_min_rows() { return kTp8PostMinRows; }
+
+int64_t kimi_k3_tp8_max_rows() { return kTp8PostMaxRows; }
+
+void kimi_k3_tp8_post(
+    torch::stable::Tensor& prefix, const torch::stable::Tensor& shard,
+    const torch::stable::Tensor& blocks, const torch::stable::Tensor& rms,
+    const torch::stable::Tensor& qk, const torch::stable::Tensor& norm,
+    torch::stable::Tensor& output, torch::stable::Tensor& codes,
+    torch::stable::Tensor& scales, torch::stable::Tensor& flags,
+    int64_t peers, int64_t multicast, int64_t local, int64_t rank,
+    int64_t num_blocks, double eps, double out_eps) {
+  tp8_post_impl<false>(prefix, shard, blocks, rms, qk, norm, output, codes,
+                      scales, flags, peers, multicast, local, rank, num_blocks,
+                      eps, out_eps);
+}
+
+void kimi_k3_tp8_columns(
+    torch::stable::Tensor& prefix, const torch::stable::Tensor& shard,
+    const torch::stable::Tensor& blocks, const torch::stable::Tensor& rms,
+    const torch::stable::Tensor& qk, const torch::stable::Tensor& norm,
+    torch::stable::Tensor& output, torch::stable::Tensor& codes,
+    torch::stable::Tensor& scales, torch::stable::Tensor& flags,
+    int64_t peers, int64_t multicast, int64_t local, int64_t rank,
+    int64_t num_blocks, double eps, double out_eps) {
+  tp8_post_impl<true>(prefix, shard, blocks, rms, qk, norm, output, codes,
+                      scales, flags, peers, multicast, local, rank, num_blocks,
+                      eps, out_eps);
+}
+
+void kimi_k3_attn_res_snapshot(
+    torch::stable::Tensor& prefix, const torch::stable::Tensor& delta,
+    const torch::stable::Tensor& blocks, const torch::stable::Tensor& rms,
+    const torch::stable::Tensor& qk, const torch::stable::Tensor& norm,
+    torch::stable::Tensor& output, torch::stable::Tensor& scales,
+    torch::stable::Tensor& saved, int64_t site, int64_t count, bool mx,
+    double eps, double out_eps) {
+  using namespace sm100::fwd_prod_v2;
+  constexpr int H = 7168;
+  auto dev = prefix.get_device_index();
+  torch::stable::accelerator::DeviceGuard guard(dev);
+  const auto* p = get_device_prop();
+  STD_TORCH_CHECK(
+      p->major == 10 && p->minor == 3 && p->multiProcessorCount == 152,
+      "Kimi K3 AttnRes snapshot requires GB300");
+  STD_TORCH_CHECK((site == 76 || site == 80 || site == 88 || site == 92) &&
+                      count == (site + 11) / 12 && prefix.dim() == 2 &&
+                      prefix.size(1) == H && prefix.size(0) > 0 &&
+                      ((prefix.size(0) <= 96 && prefix.size(0) % 6 == 0) ||
+                       (prefix.size(0) <= 128 && prefix.size(0) % 8 == 0)),
+                  "Kimi K3 AttnRes snapshot site or geometry");
+  const int m = prefix.size(0);
+  using S = torch::headeronly::ScalarType;
+  auto valid = [&](const torch::stable::Tensor& x, int64_t n, S type) {
+    STD_TORCH_CHECK(x.get_device_index() == dev && x.is_contiguous() &&
+                        x.numel() == n && x.scalar_type() == type &&
+                        (reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) == 0,
+                    "Kimi K3 AttnRes snapshot operand");
+  };
+  valid(prefix, m * H, S::BFloat16);
+  valid(delta, m * H, S::BFloat16);
+  valid(blocks, m * 8 * H, S::BFloat16);
+  valid(saved, m * H, S::BFloat16);
+  valid(rms, H, S::BFloat16);
+  valid(qk, H, S::BFloat16);
+  valid(norm, H, S::BFloat16);
+  valid(output, m * H, mx ? S::Byte : S::BFloat16);
+  if (mx) valid(scales, 128 * 224, S::Byte);
+  const torch::stable::Tensor* xs[] = {
+      &prefix, &output, &saved, &delta, &blocks, &rms, &qk, &norm, &scales};
+  for (int i = 0; i < (mx ? 9 : 8); ++i) {
+    for (int j = 0; j < i; ++j) {
+      if (j >= 3 && i != 8) continue;  // Read-only weights may share storage.
+      auto a = reinterpret_cast<uintptr_t>(xs[i]->data_ptr());
+      auto b = reinterpret_cast<uintptr_t>(xs[j]->data_ptr());
+      STD_TORCH_CHECK(a + xs[i]->numel() * xs[i]->element_size() <= b ||
+                          b + xs[j]->numel() * xs[j]->element_size() <= a,
+                      "Kimi K3 AttnRes snapshot aliased storage");
+    }
+  }
+  auto launch = [&](auto n, auto q) {
+    constexpr int N = decltype(n)::value;
+    constexpr bool Q = decltype(q)::value;
+    static_assert(N == 8 || N == 9);
+    auto err = launch_fwd<H, N, 3, false, true, true, Q, false, true>(
+        static_cast<bf16_t*>(blocks.data_ptr()),
+        static_cast<bf16_t*>(prefix.data_ptr()),
+        static_cast<const bf16_t*>(delta.data_ptr()),
+        static_cast<const bf16_t*>(qk.data_ptr()),
+        static_cast<const bf16_t*>(rms.data_ptr()),
+        static_cast<bf16_t*>(output.data_ptr()), m, static_cast<float>(eps),
+        p->multiProcessorCount, get_current_cuda_stream(dev),
+        static_cast<const bf16_t*>(norm.data_ptr()),
+        static_cast<float>(out_eps), 8 * H, H, -1,
+        Q ? static_cast<uint8_t*>(output.data_ptr()) : nullptr,
+        Q ? static_cast<uint8_t*>(scales.data_ptr()) : nullptr, 224, Q ? 0 : 1,
+        static_cast<bf16_t*>(saved.data_ptr()));
+    STD_TORCH_CHECK(err == cudaSuccess,
+                    "Kimi K3 AttnRes snapshot launch error ",
+                    cudaGetErrorString(err));
+  };
+  auto dispatch = [&](auto n) {
+    if (mx)
+      launch(n, std::true_type{});
+    else
+      launch(n, std::false_type{});
+  };
+  if (count == 7)
+    dispatch(std::integral_constant<int, 8>{});
+  else
+    dispatch(std::integral_constant<int, 9>{});
 }

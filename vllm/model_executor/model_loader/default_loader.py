@@ -95,6 +95,8 @@ class DefaultModelLoader(BaseModelLoader):
         super().__init__(load_config)
         self.local_expert_ids: set[int] | None = None
         self.ep_filter_enabled = False
+        # k31: (lo, hi, num_hidden_layers) of this PP stage's decoder layers.
+        self._k31_pp_layer_range: tuple[int, int, int] | None = None
         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
         self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
         self._encoder_only_weights_mapper: WeightsMapper | None = None
@@ -348,7 +350,23 @@ class DefaultModelLoader(BaseModelLoader):
                 self.load_config.use_tqdm_on_load,
             )
         elif use_safetensors:
-            if self.load_config.load_format == "fastsafetensors":
+            if self.load_config.load_format == "fastsafetensors" and (
+                self._k31_local_read()
+            ):
+                # k31 bootslow (12-11): fastsafetensors' ParallelLoader reads
+                # whole files and broadcasts them over WORLD (every rank gets
+                # every byte: P 528 s, D 330 s). With an EP filter or a PP
+                # stage, read only this rank's tensors (InstantTensor,
+                # tensor_filter, no collective): the same tensors reach the
+                # same weight loaders. Opt-in: VLLM_K31_FST_LOCAL_READ=1.
+                weights_iterator = instanttensor_weights_iterator(
+                    hf_weights_files,
+                    self.load_config.use_tqdm_on_load,
+                    local_expert_ids=self.local_expert_ids,
+                    ep_filter_enabled=self.ep_filter_enabled,
+                    pp_layer_range=self._k31_pp_layer_range,
+                )
+            elif self.load_config.load_format == "fastsafetensors":
                 weights_iterator = fastsafetensors_weights_iterator(
                     hf_weights_files,
                     self.load_config.use_tqdm_on_load,
@@ -561,6 +579,73 @@ class DefaultModelLoader(BaseModelLoader):
                 num_experts,
             )
 
+    def _k31_local_read(self) -> bool:
+        """Per-rank filtered reads replace fastsafetensors' broadcast load.
+
+        Opt-in: a read error mid-load cannot fall back to the broadcast load,
+        a collective that every rank must join."""
+        if os.environ.get("VLLM_K31_FST_LOCAL_READ", "0") != "1":
+            return False
+        # ep_filter_enabled comes from the config, so every rank takes the
+        # same branch (fastsafetensors' broadcast is a collective).
+        if (
+            self.local_expert_ids is None
+            and not self.ep_filter_enabled
+            and self._k31_pp_layer_range is None
+        ):
+            return False
+        try:
+            import instanttensor  # noqa: F401
+        except ImportError:
+            logger.warning_once(
+                "VLLM_K31_FST_LOCAL_READ: instanttensor is not installed; "
+                "keeping the fastsafetensors broadcast load"
+            )
+            return False
+        logger.info_once(
+            "VLLM_K31_FST_LOCAL_READ: per-rank filtered reads (InstantTensor, "
+            "no broadcast): EP experts %s, PP layers %s, block scales %s",
+            "local only" if self.local_expert_ids is not None else "all",
+            self._k31_pp_layer_range,
+            "local only"
+            if os.environ.get("VLLM_K31_EP_FILTER_BLOCK_SCALES", "1") != "0"
+            else "all",
+        )
+        return True
+
+    def _init_k31_pp_layer_filter(
+        self, model: nn.Module, model_config: ModelConfig
+    ) -> None:
+        """Decoder layers this PP stage builds, for reads that skip the rest.
+
+        Layers [start_layer - 1, end_layer + 1) are read: the Kimi PP MoE spill
+        builds the MoE half of layer start_layer - 1 on this stage, and one
+        layer of margin each side costs little. Indices >= num_hidden_layers
+        and names without a layer index are always read."""
+        self._k31_pp_layer_range = None
+        if os.environ.get("VLLM_K31_PP_LAYER_FILTER", "1") == "0":
+            return
+        from vllm.distributed import get_pp_group
+
+        try:
+            if get_pp_group().world_size <= 1:
+                return
+        except AssertionError:
+            return
+        lm = model.get_language_model() if hasattr(model, "get_language_model") else model
+        inner = getattr(lm, "model", lm)
+        start = getattr(inner, "start_layer", None)
+        end = getattr(inner, "end_layer", None)
+        n = getattr(model_config.hf_text_config, "num_hidden_layers", None)
+        if not (isinstance(start, int) and isinstance(end, int) and isinstance(n, int)):
+            return
+        self._k31_pp_layer_range = (max(0, start - 1), min(n, end + 1), n)
+        logger.info(
+            "VLLM_K31_PP_LAYER_FILTER: stage layers [%d, %d) of %d; reading "
+            "decoder layers [%d, %d)",
+            start, end, n, *self._k31_pp_layer_range[:2],
+        )
+
     @instrument(span_name="Load weights")
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         if model_config.quantization == "torchao":
@@ -573,9 +658,18 @@ class DefaultModelLoader(BaseModelLoader):
                 self.load_config.safetensors_load_strategy = "torchao"
 
         self._init_ep_weight_filter(model, model_config)
+        self._init_k31_pp_layer_filter(model, model_config)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+        try:
+            from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+                k31_global_scale_census,
+            )
+
+            k31_global_scale_census(model)
+        except Exception as e:  # noqa: BLE001  (boot line only)
+            logger.warning("k31 EP scale check skipped: %r", e)
 
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(

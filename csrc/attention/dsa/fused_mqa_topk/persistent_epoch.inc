@@ -17,7 +17,7 @@ if (warp_idx == 9 && cute::elect_one_sync()) {
   }
   for (uint32_t i = 0; i < BarIdx::kTmemSlots; ++i) {
     full_tmem[i].init(1);
-    empty_tmem[i].init(kMathWgThreads);
+    empty_tmem[i].init(kMmaPerHalf == 1 ? kMathThreads : kMathWgThreads);
   }
   full_lin->init(32);
   // Every reader lane arrives on claim_empty.
@@ -233,14 +233,18 @@ if (warp_idx == 8) {
 #pragma unroll
         for (uint32_t i = 0; i < 2; ++i) {
 #pragma unroll
-          for (uint32_t g = 0; g < 2; ++g) {
+          for (uint32_t g = 0; g < kMmaPerHalf; ++g) {
             CUTE_TIE_DECL(tmem_pipe.advance(), ts_idx, ts_ph);
             const uint32_t tmem_addr = ts_idx * kSlotCols;
             empty_tmem[ts_idx].wait(ts_ph ^ 1);
             ptx::tcgen05_after_thread_sync();
+#if defined(IDXPF_N256) || defined(IDXPF_N128)
+            cutlass::float_e4m3_t* b_base = sm.q + g * 4 * kNumHeads * kHeadDim;
+#else
             cutlass::float_e4m3_t* b_base =
                 g == 0 ? reinterpret_cast<cutlass::float_e4m3_t*>(sm.lin_lo)
                        : sm.q + 4 * kNumHeads * kHeadDim;  // WG1's rows
+#endif
 #pragma unroll
             for (uint32_t kk = 0; kk < 4; ++kk) {
               auto a_desc =
@@ -302,8 +306,8 @@ if (warp_idx == 8) {
   RingPipeline<kKVStages> kv_pipe;
   RingPipeline<BarIdx::kTmemSlots> tmem_pipe;
   // Each warpgroup consumes every second TMEM slot position (WG1 starts at 1).
-  constexpr uint32_t kTmemStep = 2;
-  if (warp_idx >= 4) tmem_pipe.advance(1);
+  constexpr uint32_t kTmemStep = kMmaPerHalf;
+  if (kMmaPerHalf == 2 && warp_idx >= 4) tmem_pipe.advance(1);
   const uint32_t heads_col = warp_idx < 4 ? 16u : 0u;
   const uint32_t lin_col = warp_idx < 4 ? 0u : 128u;
   uint32_t produce_interval = 0;
@@ -390,6 +394,11 @@ if (warp_idx == 8) {
           cutlass::arch::fence_view_async_shared();
           empty_kv[kv_stage].arrive();
         }
+#ifdef IDXPF_MMAONLY
+        ptx::tcgen05_before_thread_sync();
+        empty_tmem[tmem_stage].arrive();
+        continue;
+#endif
         // One query row (32 TMEM columns) at a time keeps the sample loop's
         // live registers low enough to carry the scan weights through it.
 #pragma unroll
@@ -468,6 +477,16 @@ if (warp_idx == 8) {
     }
     uint32_t lane_counts[kWgRows] = {};
     uint32_t flush_base = 0;
+#ifdef IDX8_EMIT2
+    // IDX8: the latest row start and the earliest row end of this warpgroup's
+    // rows; a KV half inside [hi_start, lo_end) needs no per-key range checks.
+    uint32_t hi_start = seq_k_start[0], lo_end = seq_k_end[0];
+#pragma unroll
+    for (uint32_t i = 1; i < kWgRows; ++i) {
+      hi_start = max(hi_start, seq_k_start[i]);
+      lo_end = min(lo_end, seq_k_end[i]);
+    }
+#endif
 #pragma unroll 1
     for (uint32_t kv_split_idx = 0; kv_split_idx < splits; ++kv_split_idx) {
       if ((kv_split_idx & (Interval - 1)) == 0) {
@@ -490,6 +509,11 @@ if (warp_idx == 8) {
           cutlass::arch::fence_view_async_shared();
           empty_kv[kv_stage].arrive();
         }
+#ifdef IDXPF_MMAONLY
+        ptx::tcgen05_before_thread_sync();
+        empty_tmem[tmem_stage].arrive();
+        continue;
+#endif
         float accum_pair[2][kNumHeads];
         float lin_pair[2][4];
         float
@@ -511,16 +535,73 @@ if (warp_idx == 8) {
           // 2, 3 in units of s * 2^-8) seeds the sums.
 #pragma unroll
           for (uint32_t r = 0; r < 2; ++r)
+#ifdef IDXPF_LDONLY
+            bp4[pair + r] = (accum_pair[r][0] + accum_pair[r][31] + lin_pair[r][0]) * scale_kv;
+#else
             bp4[pair + r] = reduce_heads_with_lin(
                                 accum_pair[r], weights[pair + r], lin_pair[r]) *
                             scale_kv;
+#endif
         }
+#ifdef IDX8_EMIT2
+        // IDX8 EMIT2: branch-free emission. Every row's pass test is predicated
+        // (no vote: some lane passes in almost every slot at the gate's ~3% key
+        // pass rate), range checks run only for KV halves that straddle a row
+        // window edge, the ring address is lane-relative, and ring overflow
+        // (rare) takes one warp-uniform slow path.
+#ifdef IDX8_VOTE  // keep the warp vote around the predicated emission (real text: clustered passes)
+        const bool any_pass2 =
+            (bp4[0] > gate_score[0]) | (bp4[1] > gate_score[1]) |
+            (bp4[2] > gate_score[2]) | (bp4[3] > gate_score[3]);
+        if (__any_sync(kFullMask, any_pass2))
+#endif
+        {
+          const uint32_t half0 = kv_base + kv_split_idx * kTileKeys + kv_half * kMathWgThreads;
+          const bool interior = half0 >= hi_start && half0 + kMathWgThreads <= lo_end;
+          const uint32_t tilebits = (kv_split_idx - flush_base) * 2 + kv_half;
+          uint32_t* const ring =
+              &hdata.records[produce_interval & 1][warp_idx][0][0][0] + lane;
+          uint32_t overmask = 0;
+#pragma unroll
+          for (uint32_t i = 0; i < kWgRows; ++i) {
+            const float bq = bp4[i] * row_s[i];
+            bool ok = bp4[i] > gate_score[i] && isfinite(bq);
+            if (!interior)
+              ok = ok && kv_offset >= seq_k_start[i] && kv_offset < seq_k_end[i];
+            const uint32_t count = lane_counts[i];
+            if (ok && count < kRingSlots) {
+              ring[(i * kRingSlots + count) * 32] =
+                  (candidate_fp24_code(bq) << 8) | tilebits;
+              lane_counts[i] = count + 1;
+            }
+            overmask |= uint32_t(ok && count >= kRingSlots) << i;
+          }
+          if (__any_sync(kFullMask, overmask != 0)) [[unlikely]] {
+#pragma unroll
+            for (uint32_t i = 0; i < kWgRows; ++i) {
+              if ((overmask >> i) & 1u) {
+                const float bq = bp4[i] * row_s[i];
+                const uint32_t row = scan_row_base + query_base + i;
+                const int slot = atomicAdd(row_counts + row, 1);
+                if (slot < static_cast<int>(kCandidatesPerRow)) {
+                  const uint64_t off = candidate_offset(row, cand_row_delta, slot);
+                  store_candidate(vals + off, indices + off, bq, kv_offset);
+                }
+              }
+            }
+          }
+        }
+#else
         // One warp vote per slot: most keys fail every gate, so the common path
         // is 4 compares + 1 vote + 1 uniform branch.
         const bool any_pass =
             (bp4[0] > gate_score[0]) | (bp4[1] > gate_score[1]) |
             (bp4[2] > gate_score[2]) | (bp4[3] > gate_score[3]);
+#if defined(IDX8_NOEMIT) || defined(IDXPF_LDONLY)  // timing probe only: scores computed, never emitted
+        if (__any_sync(kFullMask, any_pass) && rows == 0xFFFFFFFFu) [[unlikely]] {
+#else
         if (__any_sync(kFullMask, any_pass)) [[unlikely]] {
+#endif
 #pragma unroll
           for (uint32_t i = 0; i < kWgRows; ++i) {
             const float bp = bp4[i];
@@ -549,6 +630,7 @@ if (warp_idx == 8) {
             }
           }
         }
+#endif
       }
       if (((kv_split_idx + 1) & (Interval - 1)) == 0 &&
           kv_split_idx + 1 != splits) {
@@ -624,6 +706,9 @@ if (warp_idx == 8) {
                                 ? 2u
                                 : 0u));
       if (staged == 0) recover = 1;
+#if defined(IDX8_NOEMIT) || defined(IDX8_NOSEL) || defined(IDXPF_MMAONLY) || defined(IDXPF_LDONLY)  // timing probes: no rescan
+      recover = 0;
+#endif
       if (recover) {
         defer_next[sel_vblock] = int(defer_head);
         defer_head = sel_vblock;
@@ -643,7 +728,11 @@ if (warp_idx == 8) {
           sel_entry.ends[r - sel_row_base] - sel_entry.starts[r - sel_row_base],
           t, stride);
     };
+#if defined(IDX8_NOEMIT) || defined(IDX8_NOSEL) || defined(IDXPF_MMAONLY) || defined(IDXPF_LDONLY)  // timing probes: no selection
+    if (!recover && rows == 0xFFFFFFFFu) {
+#else
     if (!recover) {
+#endif
       const int64_t row_delta = slot_row_delta(sel_entry.slot, sel_row_base);
       const uint32_t per_round = sel_staged == 1 ? kBlockRows : kWgRows;
       for (uint32_t round = 0; round < kBlockRows / per_round; ++round) {

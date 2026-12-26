@@ -163,7 +163,54 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     # writes the baseline's per-draft-token state slots.
     if vllm_config.cache_config.use_replayssm:
         return 0
+    # VLLM_K31_P_SPEC0=1 drops them on P/D prefill pools too.
+    if k31_p_spec0(vllm_config):
+        return 0
     return vllm_config.num_spec_tokens_for_verification
+
+
+# [Kimi K3] begin pf lane: VLLM_K31_P_SPEC0
+def k31_p_spec0(vllm_config: VllmConfig) -> bool:
+    """Opt-in VLLM_K31_P_SPEC0=1 (SRV-ENG a3a3241220): no per-draft-token
+    Mamba/KDA scratch state blocks on a P/D *prefill* pool.
+
+    Without ReplaySSM every request holding KV reserves 1 + num_speculative_tokens
+    state blocks per Mamba group for draft verification. A P/D prefill server
+    never verifies drafts (its requests finish at the first token and are pulled
+    or pushed to decode), so on Kimi K3.1 (3 KDA groups, k=5) 15 block ids per
+    resident request are dead (0.36 of the HT prefill pool on the reference KV
+    audit). The KV connectors clip SSM blocks by the local spec count
+    (clip_ssm_state_blocks), so the transferred running-state slot is unchanged.
+    Applies only with K31P_POOL_ROLE=prefill and a KV connector; the scheduler
+    then never schedules draft tokens on this engine, and the KDA metadata pads
+    spec-shaped (dummy) steps with the null block (K31_KDA_SPEC_SLOT_PAD)."""
+    import os
+
+    if os.environ.get("VLLM_K31_P_SPEC0") != "1":
+        return False
+    if vllm_config.num_speculative_tokens <= 0:
+        return False
+    from vllm import k31_pool
+    from vllm.logger import init_logger
+
+    log = init_logger(__name__)
+    if not k31_pool.PREFILL_POOL or vllm_config.kv_transfer_config is None:
+        log.warning_once(
+            "VLLM_K31_P_SPEC0=1 ignored: needs K31P_POOL_ROLE=prefill and a KV "
+            "connector (role=%s, kv_transfer_config=%s)",
+            k31_pool.ROLE or "-",
+            vllm_config.kv_transfer_config is not None,
+        )
+        return False
+    log.info_once(
+        "VLLM_K31_P_SPEC0: prefill pool, Mamba/KDA speculative scratch blocks 0 "
+        "(was %d per group per request); drafts are never scheduled here",
+        vllm_config.num_speculative_tokens,
+    )
+    return True
+
+
+# [Kimi K3] end pf lane: VLLM_K31_P_SPEC0
 
 
 def _get_mamba_checkpoint_alignment_info(

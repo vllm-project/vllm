@@ -1123,6 +1123,17 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
             return
         from vllm import _custom_ops as ops
 
+        if _K31_PF_KVS:
+            # PF-TAIL (K31_PF_KVS=1): same bytes, BT tokens x 16-B vectors per program
+            from vllm.v1.attention.ops import k31_mla_kv_store as kvs
+
+            kpe = k_pe.squeeze(1)
+            slots = slot_mapping.flatten()
+            if kvs.supported(
+                kv_c_normed, kpe, kv_cache, slots, kv_cache_dtype, skip_scale
+            ):
+                kvs.store(kv_c_normed, kpe, kv_cache, slots)
+                return
         ops.concat_and_cache_mla(
             kv_c_normed,
             k_pe.squeeze(1),
@@ -1132,6 +1143,10 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
             scale=k_scale,
             skip_scale=skip_scale,
         )
+
+
+# [Kimi K3] PF-TAIL opt-in MLA KV-cache insert for prefill batches.
+_K31_PF_KVS = __import__("os").environ.get("K31_PF_KVS", "0") == "1"
 
 
 def subclass_attention_backend(
