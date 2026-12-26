@@ -182,8 +182,17 @@ def wrap_data_with_event(data: str, event: str):
     return f"event: {event}\ndata: {data}\n\n"
 
 
+def _is_thinking_disabled(
+    request: AnthropicMessagesRequest | AnthropicCountTokensRequest,
+) -> bool:
+    return request.thinking is not None and request.thinking.type in (
+        "disabled",
+        "between_tools",
+    )
+
+
 class DisabledThinkingEffortResolver:
-    """Resolve and cache the effort used for Anthropic disabled thinking."""
+    """Resolve and cache the efforts the renderer accepts for Anthropic requests."""
 
     def __init__(
         self,
@@ -191,23 +200,93 @@ class DisabledThinkingEffortResolver:
         effort: AnthropicDisabledThinkingEffortOption = "auto",
     ):
         self._renderer = renderer
-        self._effort: AnthropicDisabledThinkingEffort | None = (
-            None if effort == "auto" else effort
+        self._configured_effort = effort
+        self._effort: AnthropicDisabledThinkingEffort | None = None
+        self._resolved = False
+        self._supported_efforts: dict[
+            AnthropicDisabledThinkingEffort, AnthropicDisabledThinkingEffort | None
+        ] = {}
+
+    async def convert(
+        self,
+        request: AnthropicMessagesRequest | AnthropicCountTokensRequest,
+        *,
+        merge_inline_system: bool,
+    ) -> ChatCompletionRequest:
+        """Convert to an OpenAI request whose effort the renderer accepts."""
+        chat_req = AnthropicServingMessages.to_chat_completion_request(
+            request,
+            merge_inline_system=merge_inline_system,
+            disabled_thinking_effort=await self.resolve_for(request),
         )
+        output_config = request.output_config
+        if output_config is not None and not _is_thinking_disabled(request):
+            chat_req.reasoning_effort = await self.supported_effort(
+                output_config.effort
+            )
+        return chat_req
+
+    async def supported_effort(
+        self, effort: AnthropicDisabledThinkingEffort | None
+    ) -> AnthropicDisabledThinkingEffort | None:
+        """Replace an effort the renderer rejects instead of failing the request.
+
+        Uses the next higher effort it accepts, else the next lower one, else
+        None if it accepts no effort at all (e.g. Devstral 2).
+        """
+        if effort is None:
+            return None
+        if effort not in self._supported_efforts:
+            efforts = get_args(AnthropicEffort)
+            index = efforts.index(effort)
+            self._supported_efforts[effort] = await self._first_supported(
+                effort, (*efforts[index + 1 :], *reversed(efforts[:index]))
+            )
+        return self._supported_efforts[effort]
+
+    async def _first_supported(
+        self,
+        effort: AnthropicDisabledThinkingEffort,
+        fallbacks: tuple[AnthropicDisabledThinkingEffort, ...],
+    ) -> AnthropicDisabledThinkingEffort | None:
+        if await self._render_probe_prompt(effort) is not None:
+            return effort
+        if await self._render_probe_prompt(None) is None:
+            # The probe prompt itself fails, so this says nothing about efforts.
+            return effort
+        for fallback in fallbacks:
+            if await self._render_probe_prompt(fallback) is not None:
+                logger.warning(
+                    "The model does not accept reasoning_effort=%r; "
+                    "/v1/messages uses %r instead",
+                    effort,
+                    fallback,
+                )
+                return fallback
+        logger.warning(
+            "The model does not accept reasoning_effort=%r or any other effort; "
+            "/v1/messages omits it",
+            effort,
+        )
+        return None
 
     async def resolve_for(
         self, request: AnthropicMessagesRequest | AnthropicCountTokensRequest
-    ) -> AnthropicDisabledThinkingEffort:
-        if request.thinking is None or request.thinking.type not in (
-            "disabled",
-            "between_tools",
-        ):
+    ) -> AnthropicDisabledThinkingEffort | None:
+        if not _is_thinking_disabled(request):
             return "none"
         return await self._resolve()
 
-    async def _resolve(self) -> AnthropicDisabledThinkingEffort:
-        if self._effort is None:
-            self._effort = await self._probe()
+    async def _resolve(self) -> AnthropicDisabledThinkingEffort | None:
+        """The least effort if the renderer rejects the configured one."""
+        if not self._resolved:
+            effort = self._configured_effort
+            if effort == "auto":
+                effort = await self._probe()
+            self._effort = await self._first_supported(
+                effort, ("none", *get_args(AnthropicEffort))
+            )
+            self._resolved = True
             logger.info(
                 "Anthropic thinking.type=disabled/between_tools maps to "
                 "reasoning_effort=%r",
@@ -223,7 +302,7 @@ class DisabledThinkingEffortResolver:
         picked. The render fingerprint records it.
         """
         effort = await self._resolve()
-        if effort == "none":
+        if effort is None or effort == "none":
             return "none"
         rendered = await self._render_probe_prompt(effort)
         return "none" if rendered == await self._render_probe_prompt("none") else effort
@@ -243,7 +322,7 @@ class DisabledThinkingEffortResolver:
         return "none"
 
     async def _render_probe_prompt(
-        self, effort: AnthropicDisabledThinkingEffort
+        self, effort: AnthropicDisabledThinkingEffort | None
     ) -> tuple[list[int] | None, str | None] | None:
         request = ChatCompletionRequest(
             messages=[{"role": "user", "content": "Hi"}],
@@ -447,7 +526,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         anthropic_request: AnthropicMessagesRequest | AnthropicCountTokensRequest,
         *,
         merge_inline_system: bool = False,
-        disabled_thinking_effort: AnthropicDisabledThinkingEffort = "none",
+        disabled_thinking_effort: AnthropicDisabledThinkingEffort | None = "none",
     ) -> ChatCompletionRequest:
         """Convert Anthropic message format to OpenAI format."""
         openai_messages: list[dict[str, Any]] = []
@@ -751,7 +830,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         cls,
         req: ChatCompletionRequest,
         anthropic_request: AnthropicMessagesRequest | AnthropicCountTokensRequest,
-        disabled_thinking_effort: AnthropicDisabledThinkingEffort = "none",
+        disabled_thinking_effort: AnthropicDisabledThinkingEffort | None = "none",
     ) -> None:
         """Handle extended-thinking configuration.
 
@@ -923,13 +1002,8 @@ class AnthropicServingMessages(OpenAIServingChat):
         """
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("Received messages request %s", request.model_dump_json())
-        disabled_thinking_effort = (
-            await self.disabled_thinking_effort_resolver.resolve_for(request)
-        )
-        chat_req = self.to_chat_completion_request(
-            request,
-            merge_inline_system=self._merge_inline_system,
-            disabled_thinking_effort=disabled_thinking_effort,
+        chat_req = await self.disabled_thinking_effort_resolver.convert(
+            request, merge_inline_system=self._merge_inline_system
         )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("Convert to OpenAI request %s", chat_req.model_dump_json())
@@ -1344,13 +1418,8 @@ class AnthropicServingMessages(OpenAIServingChat):
         raw_request: Request | None = None,
     ) -> AnthropicCountTokensResponse | ErrorResponse:
         """Implements Anthropic's messages.count_tokens endpoint."""
-        disabled_thinking_effort = (
-            await self.disabled_thinking_effort_resolver.resolve_for(request)
-        )
-        chat_req = self.to_chat_completion_request(
-            request,
-            merge_inline_system=self._merge_inline_system,
-            disabled_thinking_effort=disabled_thinking_effort,
+        chat_req = await self.disabled_thinking_effort_resolver.convert(
+            request, merge_inline_system=self._merge_inline_system
         )
         result = await self.render_chat_request(
             chat_req,

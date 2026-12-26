@@ -2265,6 +2265,35 @@ class TestMistralTokenizer:
         assert "[THINK]2+2 equals 4[/THINK]" in decoded
 
 
+@pytest.mark.parametrize("reasoning_key", ["reasoning", "reasoning_content"])
+@pytest.mark.parametrize("reasoning_text", ["2+2 equals 4", ""])
+def test_apply_chat_template_drops_reasoning_without_think_tokens(
+    reasoning_key: str, reasoning_text: str
+):
+    """Devstral 2 has no [THINK]; clients still send past reasoning back."""
+    tokenizer = MistralTokenizer.from_pretrained(
+        "mistralai/Devstral-Small-2-24B-Instruct-2512"
+    )
+    question: dict[str, Any] = {"role": "user", "content": "What is 2+2?"}
+    answer: dict[str, Any] = {"role": "assistant", "content": "4"}
+    follow_up: dict[str, Any] = {"role": "user", "content": "Are you sure?"}
+    reasoning = {reasoning_key: reasoning_text}
+
+    def render(messages: list[dict[str, Any]]) -> list[int]:
+        return tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+
+    with_reasoning = [question, {**answer, **reasoning}, follow_up]
+    original = copy.deepcopy(with_reasoning)
+    assert render(with_reasoning) == render([question, answer, follow_up])
+    assert with_reasoning == original
+
+    # A turn that was only reasoning leaves nothing to render.
+    only_reasoning = {"role": "assistant", "content": None, **reasoning}
+    assert render([question, only_reasoning, follow_up]) == render(
+        [question, follow_up]
+    )
+
+
 def test_convert_ids_to_tokens_pre_args_tekken():
     """convert_ids_to_tokens must not raise on pre-[ARGS] Tekken tokenizers.
 

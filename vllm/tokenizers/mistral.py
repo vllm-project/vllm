@@ -150,6 +150,23 @@ def _image_pil_parts_to_urls(
     return converted
 
 
+def _drop_reasoning(
+    messages: list["ChatCompletionMessageParam"],
+) -> list["ChatCompletionMessageParam"]:
+    """Drop past reasoning, which tokenizers without `[THINK]` cannot encode."""
+    keys = ("reasoning", "reasoning_content")
+    kept = []
+    for i, message in enumerate(cast(list[dict[str, Any]], messages)):
+        if any(message.get(key) is not None for key in keys):
+            message = {k: v for k, v in message.items() if k not in keys}
+            is_empty = not message.get("content") and not message.get("tool_calls")
+            # Reasoning was all there was, e.g. a turn cut off by max_tokens.
+            if is_empty and i < len(messages) - 1:
+                continue
+        kept.append(message)
+    return cast(list["ChatCompletionMessageParam"], kept)
+
+
 def _validate_apply_chat_template_args(
     messages: list["ChatCompletionMessageParam"],
     continue_final_message: bool = False,
@@ -429,6 +446,9 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
         _validate_apply_chat_template_args(
             messages, continue_final_message, add_generation_prompt
         )
+
+        if getattr(self.instruct, "BEGIN_THINK", None) is None:
+            messages = _drop_reasoning(messages)
 
         # Remaining kwargs (e.g. reasoning_effort, response_format) reach
         # ChatCompletionRequest.from_openai, which drops unknown fields.
