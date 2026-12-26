@@ -190,7 +190,9 @@ class KVCacheCoordinator(ABC):
             apply_admission_cap: If True, apply the recycling-aware
                 per-request admission cap (SWA / chunked-local). Set only by
                 the full-sequence admission gate; per-step allocation must
-                leave it False so the predictor matches `allocate_new_blocks`.
+                leave it False so the predictor covers `allocate_new_blocks`
+                (it is a conservative upper bound when external DFlash loads
+                skip blocks below the request window).
             prefill_end: The token index the request's prefill ends at, the
                 same value the scheduler splits chunks against.
             num_prompt_tokens: Prompt token count of the request, used by Mamba
@@ -253,7 +255,7 @@ class KVCacheCoordinator(ABC):
         new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
-        num_tokens_main_model: int,
+        num_request_tokens: int,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> None:
         """Add the new computed blocks to the request. Optionally allocate new
@@ -265,7 +267,7 @@ class KVCacheCoordinator(ABC):
                 prefix cache.
             num_local_computed_tokens: The number of local computed tokens.
             num_external_computed_tokens: The number of external computed tokens.
-            num_tokens_main_model: The target-token end of this step.
+            num_request_tokens: The request length.
             skip_zeroing_group_ids: Groups whose external-token blocks are
                 written by an async load and must not be zeroed.
 
@@ -297,7 +299,7 @@ class KVCacheCoordinator(ABC):
                     num_local_computed_tokens,
                     num_external_computed_tokens,
                     record_for_zeroing=i not in skip_zeroing_group_ids,
-                    num_tokens_main_model=num_tokens_main_model,
+                    num_request_tokens=num_request_tokens,
                 )
 
     def allocate_new_blocks(

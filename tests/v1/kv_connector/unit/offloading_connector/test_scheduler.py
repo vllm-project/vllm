@@ -11318,15 +11318,40 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
         "draft_run1",
         "draft_loaded",
         "draft_run2",
+        "later_hit",
     ),
     [
         # Stored from chunk 69; a full window before the hit needs [68, 100).
         pytest.param(
-            1, 1, 16, 4, 25, 25, (69, 101), (69, 100), ((100, 101),), id="bpc1-mixed"
+            1,
+            1,
+            16,
+            4,
+            25,
+            25,
+            (69, 101),
+            (69, 100),
+            ((100, 101),),
+            272,
+            id="bpc1-mixed",
         ),
-        # The request reads from block 69, in the stored chunk 34.
+        # The drafting tail starts at block 67, below the request's window at 69.
         pytest.param(
-            2, 7, 4, 4, 100, 100, (68, 100), (68, 100), (), id="bpc2-chunk-stored"
+            1,
+            7,
+            16,
+            4,
+            25,
+            25,
+            (67, 101),
+            (69, 100),
+            ((100, 101),),
+            272,
+            id="bpc1-long-tail",
+        ),
+        # The request reads from block 69, the second half of the stored chunk 34.
+        pytest.param(
+            2, 7, 4, 4, 100, 100, (68, 100), (69, 100), (), 272, id="bpc2-chunk-stored"
         ),
         # Block 68 is null, so chunk 34 is not stored and the hit ends below it.
         pytest.param(
@@ -11339,6 +11364,7 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
             (70, 100),
             (0, 0),
             ((70, 100),),
+            144,
             id="bpc2-chunk-not-stored",
         ),
     ],
@@ -11355,6 +11381,7 @@ def test_dflash_tail_anchored_offload_lookup(
     draft_run1: tuple[int, int],
     draft_loaded: tuple[int, int],
     draft_run2: tuple[tuple[int, int], ...],
+    later_hit: int,
 ):
     """A hit needs only the drafter's stored tail, not a full window before it."""
 
@@ -11408,6 +11435,14 @@ def test_dflash_tail_anchored_offload_lookup(
         expected_stored=grp_blocks(0, (fa_loaded, fa_stop))
         + tuple(b for rng in draft_run2 for b in grp_blocks(1, rng)),
     )
+
+    # A shorter request probes the local prefix cache below the request-end anchor.
+    runner.new_request(token_ids=prompt[: fa_loaded * fa_block + 1])
+    request = runner.scheduler.requests[str(runner.req_id)]
+    _, num_hit_tokens, _ = runner.scheduler.kv_cache_manager.get_computed_blocks(
+        request
+    )
+    assert num_hit_tokens == later_hit
 
 
 def _mtp_config():

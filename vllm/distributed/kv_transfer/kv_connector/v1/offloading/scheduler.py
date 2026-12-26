@@ -2142,14 +2142,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     load_start_gpu_block_idx = i
                     break
 
-            anchor_chunk = group_config.cache_hit_first_chunk(request.num_tokens)
-            if anchor_chunk is not None:
-                # prepare_load asserts every key is cached; none is below the anchor.
-                anchor_block = anchor_chunk * tokens_per_chunk // tokens_per_block
-                load_start_gpu_block_idx = min(
-                    max(load_start_gpu_block_idx, anchor_block), num_gpu_blocks
-                )
-
             assert num_locally_computed_tokens % tokens_per_block == 0
             num_pending_gpu_blocks = num_gpu_blocks - load_start_gpu_block_idx
 

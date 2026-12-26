@@ -131,6 +131,7 @@ from vllm.v1.core.kv_cache_utils import is_mamba_group, resolve_dcp_kv_block_siz
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -1727,9 +1728,8 @@ class MoRIIOConnectorScheduler:
             ):
                 held = list(config.select_transfer_block_ids(held))
             groups = config.transfer_groups
-            num_tokens = self._write_prompt_tokens(req)
             starts = [
-                self._prompt_block_span(g, num_tokens)[0]
+                self._prompt_block_span(g, req)[0]
                 for g in range(len(block_notify_list))
             ]
         skips: list[int] = []
@@ -1794,7 +1794,6 @@ class MoRIIOConnectorScheduler:
             self.kv_cache_config.kv_cache_groups
         ):
             block_ids = list(self.kv_cache_config.select_transfer_block_ids(block_ids))
-        num_tokens = self._write_prompt_tokens(req)
         # Schedulers built without __init__ (unit-test stand-ins) carry no
         # per-group windows; leave their sliding-window groups untouched, as
         # the clamp did before sliding-window spans.
@@ -1804,7 +1803,7 @@ class MoRIIOConnectorScheduler:
         for g, group_blocks in enumerate(block_ids):
             if not has_windows and self.blocks_per_sw[g]:
                 continue
-            start, end = self._prompt_block_span(g, num_tokens)
+            start, end = self._prompt_block_span(g, req)
             if start > 0 or len(group_blocks) > end:
                 clamped[g] = list(group_blocks[start:end])
                 changed = True
@@ -1834,7 +1833,7 @@ class MoRIIOConnectorScheduler:
         Both peers derive it from the same prompt length."""
         return max(req.num_prompt_tokens - self._write_load_backoff, 1)
 
-    def _prompt_block_span(self, group: int, num_prompt_tokens: int) -> tuple[int, int]:
+    def _prompt_block_span(self, group: int, req: "Request") -> tuple[int, int]:
         """[start, end) of a transfer group's prompt blocks, the same on both
         WRITE peers since it depends only on the prompt length, the group's
         block size, its sliding-window reach and whether the hybrid KV cache
@@ -1849,32 +1848,35 @@ class MoRIIOConnectorScheduler:
           side (the consumer of an asynchronous load holds none; a producer
           without prefill_context_kv_only does).
         - start (sliding-window groups) is the first block the consumer keeps
-          after loading `num_prompt_tokens` tokens: its allocation retires the
-          blocks below `num_prompt_tokens - sliding_window_reach` (the window
+          after loading `_write_prompt_tokens` tokens: its allocation retires
+          the blocks below that count minus `sliding_window_reach` (the window
           minus one, plus the cache manager's extra retained tokens) to the
-          null block, and the producer, which computed at most
-          N - 1 <= num_prompt_tokens tokens before its final chunk, has
-          retired no more. Starting there never writes into the consumer's
-          null block, and never reads a block the producer already freed
-          (chunked prefill keeps those ids in its accumulated list).
+          null block, and the producer, which computed at most N - 1 tokens
+          before its final chunk, has retired no more. A DFlash group retires
+          blocks below N - reach instead. Starting there never writes into the
+          consumer's null block, and never reads a block the producer already
+          freed (chunked prefill keeps those ids in its accumulated list).
         Block sizes are the groups' token spans under DCP
         (`resolve_dcp_kv_block_size`).
 
         Args:
             group: Transfer-group index.
-            num_prompt_tokens: Prompt tokens transferred
-                (`_write_prompt_tokens`).
+            req: Request being transferred.
 
         """
         block_size = self._group_block_sizes[group]
-        end = cdiv(num_prompt_tokens, block_size)
+        num_tokens = self._write_prompt_tokens(req)
+        end = cdiv(num_tokens, block_size)
         # Without per-group windows (a scheduler built without __init__),
         # every group reaching here is a full-attention one.
         reaches = getattr(self, "_group_window_reach", None)
         reach = reaches[group] if reaches else 0
         if not reach or not self._is_hma_required:
             return 0, end
-        start = max(0, num_prompt_tokens - reach) // block_size
+        manager_cls = self.kv_cache_config.transfer_groups[group].manager_cls
+        if issubclass(manager_cls, DFlashSlidingWindowManager):
+            num_tokens = req.num_prompt_tokens
+        start = max(0, num_tokens - reach) // block_size
         return min(start, end), end
 
     def _is_final_prefill_chunk(

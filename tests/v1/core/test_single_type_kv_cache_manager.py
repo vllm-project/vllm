@@ -647,19 +647,21 @@ def test_dflash_window_load_holds_only_the_window(num_external_tokens):
 
 
 @pytest.mark.parametrize(
-    ("num_target_tokens", "resident_blocks"),
+    ("num_request_tokens", "num_target_tokens", "resident_blocks", "expected_reserved"),
     [
-        (40, [8, 9]),  # the load's window
-        (45, [8, 9, 10, 11]),
-        (52, [10, 11, 12]),  # the tail from token 42: no loaded block
-        (80, [17, 18, 19]),
+        (40, 40, [8, 9], 2),  # the load's window
+        (45, 45, [9, 10, 11], 4),  # the request's window from token 38
+        (52, 52, [10, 11, 12], 3),  # the tail from token 42: no loaded block
+        (80, 80, [17, 18, 19], 3),
+        (60, 40, [], 2),  # the request's window starts past the load
     ],
 )
 def test_dflash_window_chunk_after_load_backs_only_its_tail(
-    num_target_tokens, resident_blocks
+    num_request_tokens, num_target_tokens, resident_blocks, expected_reserved
 ):
-    """A chunk past a KV-connector load leaves the loaded blocks below its tail
-    null, and reserves exactly the blocks it backs."""
+    """A chunk past a KV-connector load leaves the blocks below the request's window
+    and its own tail null, while the conservative predictor still covers every
+    block backed."""
     block_pool = BlockPool(num_gpu_blocks=32, enable_caching=False, hash_block_size=4)
     manager = get_sliding_window_manager(
         new_dflash_window_layer(), block_pool, enable_caching=False
@@ -672,13 +674,14 @@ def test_dflash_window_chunk_after_load_backs_only_its_tail(
     )
     manager.add_local_computed_blocks("r", [], 0, num_external_tokens)
     manager.allocate_external_computed_blocks(
-        "r", 0, num_external_tokens, num_tokens_main_model=num_target_tokens
+        "r", 0, num_external_tokens, num_request_tokens=num_request_tokens
     )
     manager.allocate_new_blocks("r", num_target_tokens, num_target_tokens)
 
     blocks = manager.req_to_blocks["r"]
     assert [i for i, b in enumerate(blocks) if not b.is_null] == resident_blocks
-    assert num_free_blocks - block_pool.get_num_free_blocks() == num_blocks
+    assert num_blocks == expected_reserved
+    assert num_free_blocks - block_pool.get_num_free_blocks() == len(resident_blocks)
 
 
 def get_chunked_local_attention_manager(

@@ -32,7 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -2693,6 +2693,56 @@ def test_hybrid_write_skip_counts_from_the_window_span_start():
     notified = list(sched._clamp_to_prompt_blocks(req, blocks.get_block_ids()))
     assert notified == [full, [25, 26, 27]]
     assert sched._local_hit_skip_blocks(req, blocks, notified) == [3, 2]
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize("num_prompt_tokens", [42, 43, 44])
+def test_dflash_write_span_matches_the_blocks_both_peers_hold(num_prompt_tokens):
+    """D backs a DFlash group from the full prompt's window, though it loads one
+    token less, so the span must start there and not in D's null block."""
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    config = _group_kv_cache_layers(
+        {
+            "full": FullAttentionManager.layer_config(spec),
+            "draft": DFlashSlidingWindowManager.layer_config(
+                spec, sliding_window=8, num_speculative_tokens=2
+            ),
+        }
+    )
+    sched = moriio_connector.MoRIIOConnectorScheduler(
+        _gate_vllm_config(read_mode=False, block_size=4), "engine", config
+    )
+    prefill, decode = (
+        KVCacheManager(
+            config, max_model_len=8192, scheduler_block_size=4, hash_block_size=4
+        )
+        for _ in range(2)
+    )
+    req = _mk_request(range(num_prompt_tokens), params={"do_remote_prefill": True})
+
+    num_loaded, _ = sched.get_num_new_matched_tokens(req, 0)
+    assert num_loaded == num_prompt_tokens - 1
+    assert decode.allocate_slots(
+        req, 0, num_external_computed_tokens=num_loaded, delay_cache_blocks=True
+    )
+    decode_table = decode.get_block_ids(req.request_id)
+
+    # P accumulates each chunk's new blocks, as build_connector_meta does.
+    first = prefill.allocate_slots(req, 36).get_block_ids()
+    req.num_computed_tokens = 36
+    last = prefill.allocate_slots(req, num_prompt_tokens - 36).get_block_ids()
+    prefill_table = [old + new for old, new in zip(first, last, strict=True)]
+
+    # A window of 8 reaches 7 tokens below the prompt end.
+    start = (num_prompt_tokens - 7) // 4
+    end = cdiv(num_loaded, 4)
+    draft = config.transfer_groups.index(
+        next(g for g in config.transfer_groups if g.layer_names == ["draft"])
+    )
+    for manager, table in ((decode, decode_table), (prefill, prefill_table)):
+        held = manager.get_block_ids(req.request_id)[draft][start:end]
+        assert sched._clamp_to_prompt_blocks(req, table)[draft] == held
+        assert manager.block_pool.null_block.block_id not in held
 
 
 def test_mamba_write_skips_the_local_prefix_hit_but_not_the_state():
