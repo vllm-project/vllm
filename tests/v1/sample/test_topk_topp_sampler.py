@@ -950,6 +950,19 @@ class TestTritonTopkTopp:
         )
         _assert_exact_filter(source, actual, k, None)
 
+    def test_topp_mass_with_mixed_large_k(self):
+        """Only the row with a k cut needs the mass between the p and k cuts."""
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
+
+        # Both nuclei reach the third group of tied logits. The second row
+        # normalizes over the first eight groups, including those between cuts.
+        source = -0.25 * torch.arange(16, dtype=torch.float32).repeat(2, 1024)
+        vocab = source.shape[1]
+        k = torch.tensor([vocab, vocab // 2], dtype=torch.int32)
+        p = torch.full((2,), 0.5)
+        actual = apply_top_k_top_p_triton(source.clone(), k, p)
+        _assert_exact_filter(source, actual, k, p)
+
     def test_exact_nucleus_past_a_refined_pick(self):
         """A top-p-only nucleus of ~120 tokens over 300 near-tied maxima (one per
         supergroup of 256), each with a runner-up in another group. The tier refines

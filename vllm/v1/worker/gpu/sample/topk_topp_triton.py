@@ -1294,7 +1294,9 @@ def _gather_part(
         b = _span_bin(x, top, floor, scale, BINS)
         weight = tl.exp(x - row_max)
         above += tl.where(valid & (b < lo), weight, 0.0)
-        between += tl.where(valid & (b > hi) & (b < kb), weight, 0.0)
+        # Without a k cut, _cut_window normalizes against the full row mass.
+        if kb < BINS:
+            between += tl.where(valid & (b > hi) & (b < kb), weight, 0.0)
         hit = valid & (((b >= lo) & (b <= hi)) | (b == kb))
         if GATHER_SCAN:  # one atomic per block (ROCm serializes them per address)
             hits = hit.to(tl.int32)
@@ -1313,9 +1315,10 @@ def _gather_part(
         below = valid & (b > hi) & (b != kb) & (x > -float("inf"))
         tl.store(row_ptr + idx, -float("inf"), mask=below)
     tl.atomic_add(more_row, tl.sum(above).to(tl.float64), sem="relaxed", scope="gpu")
-    tl.atomic_add(
-        more_row + 1, tl.sum(between).to(tl.float64), sem="relaxed", scope="gpu"
-    )
+    if kb < BINS:
+        tl.atomic_add(
+            more_row + 1, tl.sum(between).to(tl.float64), sem="relaxed", scope="gpu"
+        )
 
 
 @triton.jit(noinline=True)
