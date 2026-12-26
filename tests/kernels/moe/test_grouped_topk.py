@@ -21,6 +21,7 @@ from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     GroupedTopk,
     GroupedTopKRouter,
     fused_grouped_topk,
+    grouped_topk,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
@@ -527,3 +528,24 @@ def test_grouped_topk_single_group_nonfinite_scores(
 
     torch.testing.assert_close(actual_ids, expected_ids)
     torch.testing.assert_close(actual_values, expected_values, atol=2e-5, rtol=0)
+
+
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_grouped_topk_sigmoid_underflow(monkeypatch, use_bias: bool):
+    monkeypatch.setenv("VLLM_USE_FUSED_MOE_GROUPED_TOPK", "0")
+    # The first row underflows in FP16, the second even in FP32.
+    logits = torch.tensor([[-20.0] * 4, [-120.0] * 4], dtype=torch.float16)
+    bias = torch.tensor([0.4, 0.3, 0.2, 0.1]) if use_bias else None
+    weights, _ = grouped_topk(
+        hidden_states=torch.zeros_like(logits),
+        gating_output=logits,
+        topk=2,
+        renormalize=True,
+        num_expert_group=2,
+        topk_group=1,
+        scoring_func="sigmoid",
+        routed_scaling_factor=2.5,
+        e_score_correction_bias=bias,
+    )
+    expected = torch.tensor([[1.25, 1.25], [0.0, 0.0]])
+    torch.testing.assert_close(weights, expected)
