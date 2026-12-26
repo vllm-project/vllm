@@ -97,7 +97,7 @@ from vllm.v1.worker.utils import (
         (True, 64, [MultipleOf(16)], [32], 32, 32),
         (True, 64, [64], [32], None, None),
         (False, 256, [64], [64], 256, 256),
-        (True, 384, [MultipleOf(32)], [128, 256], 128, 256),
+        (True, 128, [MultipleOf(32)], [128, 256], 128, 256),
     ],
 )
 def test_get_kv_cache_layer_configs_resolves_hisparse_block_size(

@@ -1664,11 +1664,6 @@ class NixlBaseConnectorWorker:
         self._set_region_layers(region_layers)
         self._mixed_mem_types = len(set(region_mem_types)) > 1
         self._skip_dram_xfer = self._leaves_dram_xfer_to_host_leader()
-        if self._mixed_mem_types:
-            assert self.use_mla and not self._has_mamba, (
-                "Mixed-device KV registration is only supported for MLA "
-                "models without Mamba layers."
-            )
         # Each separately backed tensor once: our own staging copy of each
         # layer, or the registration tensors of the layers' block pools.
         if self.use_host_buffer:
