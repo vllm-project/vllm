@@ -286,22 +286,72 @@ def qsa_selection_width(block_topk: int, compress_ratio: int) -> int:
     return block_topk * compress_ratio + compress_ratio - 1
 
 
-def _decode_tiles_per_program(num_requests: int, columns: int) -> int:
-    programs = num_requests * triton.cdiv(columns, _DECODE_BLOCK_N)
-    if programs < 16384:
+def _decode_tiles_per_program(
+    num_requests: int,
+    columns: int,
+    block_n: int = _DECODE_BLOCK_N,
+    num_warps: int = 1,
+) -> int:
+    if block_n == _DECODE_BLOCK_N:
+        programs = num_requests * triton.cdiv(columns, block_n)
+        if programs < 16384:
+            return 1
+        if programs < 32768:
+            return 2
+        if programs < 131072:
+            return 4
+        return 8
+    warps = num_requests * triton.cdiv(columns, block_n) * num_warps
+    if warps < 8192:
         return 1
-    if programs < 32768:
+    if warps < 32768:
         return 2
-    if programs < 131072:
+    if warps < 131072:
         return 4
     return 8
 
 
-def _use_decode_pdl(num_requests: int, columns: int, tiles_per_program: int) -> bool:
+def _use_decode_pdl(
+    num_requests: int,
+    columns: int,
+    tiles_per_program: int,
+    block_n: int = _DECODE_BLOCK_N,
+) -> bool:
     if not current_platform.is_arch_support_pdl():
         return False
-    programs = num_requests * triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program)
+    programs = num_requests * triton.cdiv(columns, block_n * tiles_per_program)
     return programs <= 8192
+
+
+def _decode_launch_config(
+    num_requests: int,
+    columns: int,
+    decode_query_len: int,
+    num_heads: int,
+    head_dim: int,
+    cache_dtype: torch.dtype,
+) -> tuple[int, int, int, bool]:
+    """Return (block_n, tiles_per_program, num_warps, use_pdl) for decode."""
+    n_padded = triton.next_power_of_2(decode_query_len) * triton.next_power_of_2(
+        num_heads
+    )
+    if (
+        cache_dtype == torch.float8_e4m3fn
+        and current_platform.is_device_capability(90)
+        and triton.next_power_of_2(head_dim) >= 32
+        and 8 <= n_padded <= 64
+    ):
+        # tuned on H20 (sm90)
+        block_n, num_warps = 128, 4
+    else:
+        block_n = _DECODE_BLOCK_N
+        # tuned on GB300
+        num_warps = 1 if cache_dtype == torch.float8_e4m3fn else 2
+    tiles_per_program = _decode_tiles_per_program(
+        num_requests, columns, block_n, num_warps
+    )
+    use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program, block_n)
+    return block_n, tiles_per_program, num_warps, use_pdl
 
 
 def _qsa_decode_warmup_profiles(
@@ -309,15 +359,20 @@ def _qsa_decode_warmup_profiles(
     max_num_reqs: int,
     max_num_batched_tokens: int,
     columns: int,
+    *,
+    num_heads: int,
+    head_dim: int,
+    cache_dtype: torch.dtype,
 ) -> tuple[tuple[int, int], ...]:
     profiles: list[tuple[int, int]] = []
     for dql in range(1, max_dql + 1):
         max_reqs = min(max_num_reqs, max_num_batched_tokens // dql)
-        requests_by_key: dict[tuple[int, bool], int] = {}
+        requests_by_key: dict[tuple[int, int, int, bool], int] = {}
         for num_requests in range(1, max_reqs + 1):
-            tiles_per_program = _decode_tiles_per_program(num_requests, columns)
-            use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
-            requests_by_key.setdefault((tiles_per_program, use_pdl), num_requests)
+            key = _decode_launch_config(
+                num_requests, columns, dql, num_heads, head_dim, cache_dtype
+            )
+            requests_by_key.setdefault(key, num_requests)
         profiles.extend(
             (dql, num_requests) for num_requests in requests_by_key.values()
         )
@@ -343,6 +398,9 @@ def warmup_qsa_mqa_paged_decode(
         max_num_reqs,
         max_num_batched_tokens,
         columns,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        cache_dtype=k_cache.dtype,
     )
     if not profiles:
         return ()
@@ -364,8 +422,14 @@ def warmup_qsa_mqa_paged_decode(
             torch.float32,
             shape=(num_rows, columns),
         )
-        tiles_per_program = _decode_tiles_per_program(num_requests, columns)
-        use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
+        block_n, tiles_per_program, num_warps, use_pdl = _decode_launch_config(
+            num_requests,
+            columns,
+            decode_query_len,
+            num_heads,
+            head_dim,
+            k_cache.dtype,
+        )
         _qsa_mqa_paged_uniform_kernel.warmup(
             q_ptr,
             k_cache_ptr,
@@ -383,15 +447,14 @@ def warmup_qsa_mqa_paged_decode(
             NUM_HEADS=num_heads,
             HEAD_DIM=head_dim,
             DECODE_QUERY_LEN=decode_query_len,
-            BLOCK_N=_DECODE_BLOCK_N,
+            BLOCK_N=block_n,
             TILES_PER_PROG=tiles_per_program,
             STAGES=2,
             launch_pdl=use_pdl,
-            # tuned on GB300
-            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+            num_warps=num_warps,
             grid=(
                 num_requests,
-                triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+                triton.cdiv(columns, block_n * tiles_per_program),
             ),
         )
     return profiles
@@ -654,11 +717,17 @@ def qsa_select_paged_decode(
 
     columns = page_table.shape[1] * k_cache.shape[1]
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
-    tiles_per_program = _decode_tiles_per_program(num_requests, columns)
-    use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
+    block_n, tiles_per_program, num_warps, use_pdl = _decode_launch_config(
+        num_requests,
+        columns,
+        decode_query_len,
+        q.shape[1],
+        q.shape[2],
+        k_cache.dtype,
+    )
     grid = (
         num_requests,
-        triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+        triton.cdiv(columns, block_n * tiles_per_program),
     )
     _qsa_mqa_paged_uniform_kernel[grid](
         q,
@@ -675,12 +744,11 @@ def qsa_select_paged_decode(
         NUM_HEADS=q.shape[1],
         HEAD_DIM=q.shape[2],
         DECODE_QUERY_LEN=decode_query_len,
-        BLOCK_N=_DECODE_BLOCK_N,
+        BLOCK_N=block_n,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
         launch_pdl=use_pdl,
-        # tuned on GB300
-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+        num_warps=num_warps,
     )
     _topk(
         logits,
