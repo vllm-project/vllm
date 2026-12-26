@@ -6,6 +6,7 @@
 mod json;
 pub mod timing;
 
+use std::io::IsTerminal as _;
 use std::str::FromStr;
 use std::{env, fmt, process};
 
@@ -19,6 +20,7 @@ use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::fmt::time::FormatTime;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::fmt::{FmtContext, FormattedFields};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::registry::LookupSpan;
@@ -126,10 +128,46 @@ pub enum LogFormatter {
     Json,
 }
 
+/// Python's `VLLM_LOGGING_STREAM`: where logs are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogStream {
+    Stdout,
+    Stderr,
+}
+
+impl LogStream {
+    /// The stream from `VLLM_LOGGING_STREAM`, stdout unless it names stderr.
+    pub fn from_env() -> Self {
+        match env::var("VLLM_LOGGING_STREAM").as_deref() {
+            Ok("ext://sys.stderr") => Self::Stderr,
+            _ => Self::Stdout,
+        }
+    }
+
+    fn is_terminal(self) -> bool {
+        match self {
+            Self::Stdout => std::io::stdout().is_terminal(),
+            Self::Stderr => std::io::stderr().is_terminal(),
+        }
+    }
+
+    fn make_writer(self) -> BoxMakeWriter {
+        match self {
+            Self::Stdout => BoxMakeWriter::new(std::io::stdout),
+            Self::Stderr => BoxMakeWriter::new(std::io::stderr),
+        }
+    }
+}
+
 /// Install the process-wide vLLM-style tracing subscriber at `log_level`.
-pub fn init_tracing(process_label: &str, log_level: LogLevel, formatter: LogFormatter) {
+pub fn init_tracing(
+    process_label: &str,
+    log_level: LogLevel,
+    formatter: LogFormatter,
+    stream: LogStream,
+) {
     let _ = tracing_subscriber::registry()
-        .with(vllm_fmt_layer(process_label, log_level, formatter))
+        .with(vllm_fmt_layer(process_label, log_level, formatter, stream))
         .try_init();
 }
 
@@ -138,7 +176,12 @@ pub fn init_tracing(process_label: &str, log_level: LogLevel, formatter: LogForm
 /// level and formatter are known.
 pub fn set_default_tracing(process_label: &str, log_level: LogLevel) -> DefaultGuard {
     tracing_subscriber::registry()
-        .with(vllm_fmt_layer(process_label, log_level, LogFormatter::Text))
+        .with(vllm_fmt_layer(
+            process_label,
+            log_level,
+            LogFormatter::Text,
+            LogStream::from_env(),
+        ))
         .set_default()
 }
 
@@ -150,7 +193,12 @@ where
 {
     let _ = tracing_subscriber::registry()
         .with(layer)
-        .with(vllm_fmt_layer(process_label, log_level, LogFormatter::Text))
+        .with(vllm_fmt_layer(
+            process_label,
+            log_level,
+            LogFormatter::Text,
+            LogStream::from_env(),
+        ))
         .try_init();
 }
 
@@ -159,15 +207,17 @@ fn vllm_fmt_layer<S>(
     process_label: &str,
     log_level: LogLevel,
     formatter: LogFormatter,
+    stream: LogStream,
 ) -> Box<dyn Layer<S> + Send + Sync + 'static>
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
     let filter = build_targets_filter(log_level, env::var("RUST_LOG").ok().as_deref());
-    let layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    let layer = tracing_subscriber::fmt::layer().with_writer(stream.make_writer());
 
     match formatter {
         LogFormatter::Text => layer
+            .with_ansi(use_color(|name| env::var(name).ok(), stream.is_terminal()))
             .event_format(VllmEventFormatter::new(process_label))
             .with_filter(filter)
             .boxed(),
@@ -178,6 +228,17 @@ where
             .with_filter(filter)
             .boxed(),
     }
+}
+
+/// Whether text logs are colored, by Python's `_use_color` rules for the
+/// stream they are written to.
+fn use_color(var: impl Fn(&str) -> Option<String>, is_terminal: bool) -> bool {
+    let is_set = |name| var(name).is_some_and(|value| value != "0");
+    let logging_color = var("VLLM_LOGGING_COLOR");
+    if is_set("NO_COLOR") || logging_color.as_deref() == Some("0") {
+        return false;
+    }
+    logging_color.as_deref() == Some("1") || is_set("FORCE_COLOR") || is_terminal
 }
 
 /// Build the CLI log filter by merging the vLLM-style default level with
@@ -243,6 +304,8 @@ pub(crate) fn level_name(level: &Level) -> &'static str {
 
 #[derive(Debug, Clone)]
 struct VllmEventFormatter {
+    /// Python's `VLLM_LOGGING_PREFIX`, uncolored before the process prefix.
+    logging_prefix: String,
     prefix: String,
     timer: VllmLocalTimer,
 }
@@ -250,12 +313,14 @@ struct VllmEventFormatter {
 impl VllmEventFormatter {
     fn new(process_label: &str) -> Self {
         Self {
+            logging_prefix: env::var("VLLM_LOGGING_PREFIX").unwrap_or_default(),
             prefix: format!("({process_label} pid={})", process::id()),
             timer: VllmLocalTimer::new(VLLM_TIME_FORMAT),
         }
     }
 
     fn write_process_prefix(&self, writer: &mut Writer<'_>, ansi: bool) -> fmt::Result {
+        writer.write_str(&self.logging_prefix)?;
         write_colored(writer, ansi, Some(CYAN), &self.prefix)?;
         writer.write_char(' ')
     }
@@ -436,6 +501,33 @@ mod tests {
         let formatter = VllmEventFormatter::new("Bench");
 
         assert_eq!(formatter.prefix, format!("(Bench pid={})", process::id()));
+    }
+
+    #[test]
+    fn use_color_follows_python_rules() {
+        let use_color_with = |vars: &[(&str, &str)], is_terminal| {
+            use_color(
+                |name| {
+                    vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+                },
+                is_terminal,
+            )
+        };
+
+        assert!(use_color_with(&[], true));
+        assert!(!use_color_with(&[], false));
+        assert!(!use_color_with(&[("NO_COLOR", "1")], true));
+        assert!(use_color_with(&[("NO_COLOR", "0")], true));
+        assert!(!use_color_with(
+            &[("VLLM_LOGGING_COLOR", "0"), ("FORCE_COLOR", "1")],
+            true
+        ));
+        assert!(use_color_with(&[("VLLM_LOGGING_COLOR", "1")], false));
+        assert!(use_color_with(&[("FORCE_COLOR", "1")], false));
+        assert!(!use_color_with(
+            &[("VLLM_LOGGING_COLOR", "1"), ("NO_COLOR", "1")],
+            true
+        ));
     }
 
     #[test]

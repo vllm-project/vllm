@@ -8,8 +8,9 @@ mod overrides;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use itertools::Itertools as _;
 use serde_json::{Map, Value};
-use tracing::info;
+use tracing::{info, warn};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_tokenizer::{
     DynTokenizer, HuggingFaceTokenizer, TekkenTokenizer, TiktokenOptions, TiktokenTokenizer,
@@ -192,6 +193,15 @@ fn build_sampling_hints(
         GenerationConfigMode::Vllm => Map::new(),
     };
     sampling.extend(overrides.clone());
+    if mode == GenerationConfigMode::Auto
+        && let Some(params) = overridden_sampling_params(&sampling)
+    {
+        warn!(
+            "Default vLLM sampling parameters have been overridden by the model's \
+             `generation_config.json`: `{params}`. If this is not intended, please relaunch vLLM \
+             instance with `--generation-config vllm`."
+        );
+    }
     let defaults = parse_sampling_defaults(sampling)?;
     // An operator-set `max_new_tokens` caps every request; the model's is a fallback.
     let default_max_tokens = defaults.max_new_tokens.map(|max_tokens| {
@@ -215,6 +225,36 @@ fn build_sampling_hints(
         default_max_tokens,
         default_skip_special_tokens: defaults.skip_special_tokens,
     })
+}
+
+/// The sampling defaults set in `sampling`, formatted as the dict that Python's
+/// `ModelConfig.get_diff_sampling_param` logs, or `None` if there are none.
+fn overridden_sampling_params(sampling: &Map<String, Value>) -> Option<String> {
+    // Python's order, with `max_new_tokens` renamed to `max_tokens` and moved last.
+    const KEYS: [&str; 9] = [
+        "repetition_penalty",
+        "presence_penalty",
+        "frequency_penalty",
+        "temperature",
+        "top_k",
+        "top_p",
+        "min_p",
+        "skip_special_tokens",
+        "max_new_tokens",
+    ];
+    let params = KEYS
+        .into_iter()
+        .filter_map(|key| {
+            let value = sampling.get(key).filter(|value| !value.is_null())?;
+            let key = if key == "max_new_tokens" {
+                "max_tokens"
+            } else {
+                key
+            };
+            Some(format!("'{key}': {value}"))
+        })
+        .join(", ");
+    (!params.is_empty()).then(|| format!("{{{params}}}"))
 }
 
 #[cfg(test)]
@@ -619,6 +659,31 @@ mod tests {
             .unwrap()
             .default_skip_special_tokens,
             Some(true)
+        );
+    }
+
+    #[test]
+    fn overridden_sampling_params_are_formatted_like_python() {
+        let sampling = |json: &str| serde_json::from_str::<Map<String, Value>>(json).unwrap();
+
+        // Qwen3-0.6B's `generation_config.json`.
+        let qwen3 = sampling(
+            r#"{"bos_token_id": 151643, "do_sample": true, "eos_token_id": [151645, 151643],
+                "pad_token_id": 151643, "temperature": 0.6, "top_k": 20, "top_p": 0.95}"#,
+        );
+        assert_eq!(
+            super::overridden_sampling_params(&qwen3).as_deref(),
+            Some("{'temperature': 0.6, 'top_k': 20, 'top_p': 0.95}"),
+        );
+        let renamed =
+            sampling(r#"{"max_new_tokens": 64, "min_p": null, "repetition_penalty": 1.1}"#);
+        assert_eq!(
+            super::overridden_sampling_params(&renamed).as_deref(),
+            Some("{'repetition_penalty': 1.1, 'max_tokens': 64}"),
+        );
+        assert_eq!(
+            super::overridden_sampling_params(&sampling(r#"{"do_sample": true}"#)),
+            None
         );
     }
 }

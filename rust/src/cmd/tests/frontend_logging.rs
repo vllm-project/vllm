@@ -8,10 +8,10 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-/// Run `vllm-rs frontend` with `logging_config` and `args`, with descriptors
-/// that are not open so a start fails once it uses them, and return the
-/// records it logs.
-fn frontend(logging_config: Value, mut args: Value) -> Vec<Value> {
+/// Run `vllm-rs frontend` with `logging_config`, `args` and `envs`, with
+/// descriptors that are not open so a start fails once it uses them, and
+/// return its stdout and stderr.
+fn run_frontend(logging_config: Value, mut args: Value, envs: &[(&str, &str)]) -> (String, String) {
     let model = tempfile::tempdir().expect("create temp dir");
     std::fs::write(
         model.path().join("config.json"),
@@ -34,12 +34,22 @@ fn frontend(logging_config: Value, mut args: Value) -> Vec<Value> {
         // The logging flags alone decide what is logged.
         .env_remove("RUST_LOG")
         .env_remove("VLLM_LOGGING_LEVEL")
+        .env_remove("VLLM_LOGGING_STREAM")
+        .env_remove("VLLM_LOGGING_PREFIX")
+        .envs(envs.iter().copied())
         .output()
         .expect("run vllm-rs");
     // A startup error, not a clap usage error (exit 2).
     assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
-    stderr
+    let utf8 = |bytes| String::from_utf8(bytes).expect("utf-8 output");
+    (utf8(output.stdout), utf8(output.stderr))
+}
+
+/// The JSON records `vllm-rs frontend` logs, on stdout by default.
+fn frontend(logging_config: Value, args: Value) -> Vec<Value> {
+    let (stdout, stderr) = run_frontend(logging_config, args, &[]);
+    assert_eq!(stderr, "");
+    stdout
         .lines()
         .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
         .collect()
@@ -76,4 +86,16 @@ fn no_op_argument_warning_follows_logging_flags() {
     );
     assert_eq!(messages(&records, "WARNING"), Vec::<String>::new());
     assert_eq!(messages(&records, "ERROR").len(), 1);
+}
+
+#[test]
+fn logs_follow_python_logging_stream_and_prefix() {
+    let args = json!({"tool_server": "demo"});
+    let envs = [
+        ("VLLM_LOGGING_STREAM", "ext://sys.stderr"),
+        ("VLLM_LOGGING_PREFIX", "[node0] "),
+    ];
+    let (stdout, stderr) = run_frontend(json!({}), args, &envs);
+    assert_eq!(stdout, "");
+    assert!(stderr.starts_with("[node0] (RustFrontend pid="), "{stderr}");
 }
