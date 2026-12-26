@@ -826,7 +826,7 @@ Example (OpenAI-compatible completions request):
 
 With `kv_offload_backend="cpu"`, set `cpu_hugepage_block_size` to `"2MB"` or
 `"1GB"` in `kv_connector_extra_config` to back the CPU KV caches with Linux
-HugeTLB pages (Linux 5.14 or newer):
+HugeTLB pages:
 
 ```json
 {
@@ -842,7 +842,10 @@ HugeTLB pages (Linux 5.14 or newer):
 Reserve enough pages on the host for every rank, rounding each rank's cache
 size up to a whole page. Containers also need a matching hugetlb allowance, for
 example Kubernetes `hugepages-1Gi`. If the pool or the limit is too small,
-startup fails; there is no fallback to ordinary pages.
+startup fails; there is no fallback to ordinary pages. Pre-faulting uses
+`MADV_POPULATE_WRITE` where the kernel supports it (Linux 5.14 or newer);
+older kernels touch the pages one at a time instead, which only costs startup
+time.
 
 Without this key, the caches use ordinary pages, and `THP_MEM_ALLOC_ENABLE=1`
 requests transparent huge pages. In both cases, the memory follows the worker's
