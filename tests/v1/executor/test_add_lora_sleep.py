@@ -51,3 +51,26 @@ def test_add_lora_allowed_when_awake():
 
     assert executor.add_lora(req) is True
     executor.collective_rpc.assert_called_once_with("add_lora", args=(req,))
+
+
+def test_pin_lora_rejected_when_weights_asleep():
+    executor = _make_executor(set(SLEEP_TAGS))
+
+    with pytest.raises(RuntimeError, match="Cannot pin LoRA adapter"):
+        executor.pin_lora(1)
+
+    executor.collective_rpc.assert_not_called()
+
+
+def test_pin_lora_allowed_when_only_kv_cache_asleep():
+    executor = _make_executor({"kv_cache"})
+
+    assert executor.pin_lora(1) is True
+    executor.collective_rpc.assert_called_once_with("pin_lora", args=(1,))
+
+
+def test_pin_lora_allowed_when_awake():
+    executor = _make_executor(set())
+
+    assert executor.pin_lora(2) is True
+    executor.collective_rpc.assert_called_once_with("pin_lora", args=(2,))
