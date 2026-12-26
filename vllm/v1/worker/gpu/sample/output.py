@@ -13,6 +13,11 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors, SamplingMaskLists
 
+_BYTE_SET_BITS = np.array(
+    [[bit if byte & (1 << bit) else 8 for bit in range(8)] for byte in range(256)],
+    dtype=np.int32,
+)
+
 
 @dataclass(slots=True)
 class SamplerOutput:
@@ -224,12 +229,19 @@ class SamplingMaskTensors(NamedTuple):
             ).tolist()
 
         def support(row: int) -> np.ndarray:
-            if counts[row] <= width:
-                return token_ids[row, : counts[row]]
-            # Wider than the compact row (ties or a huge top_k): use the bitmask.
-            bits = np.unpackbits(
-                packed_mask[row], count=self.vocab_size, bitorder="little"
-            )
+            count = counts[row]
+            if count <= width:
+                return token_ids[row, :count]
+
+            packed = packed_mask[row]
+            # Skip full-vocab unpacking when the lookup's temporary arrays are small.
+            if self.vocab_size >= 8192 and int(count) * 8 <= packed.size:
+                nonzero_bytes = np.flatnonzero(packed)
+                bit_offsets = _BYTE_SET_BITS[packed[nonzero_bytes]]
+                ids = nonzero_bytes.astype(np.int32)[:, None] * 8 + bit_offsets
+                return ids[(bit_offsets < 8) & (ids < self.vocab_size)]
+
+            bits = np.unpackbits(packed, count=self.vocab_size, bitorder="little")
             return np.flatnonzero(bits).astype(np.int32, copy=False)
 
         supports = [support(row) for row in sampled_rows]
