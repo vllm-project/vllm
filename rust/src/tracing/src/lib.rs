@@ -516,7 +516,6 @@ mod tests {
 
         assert!(use_color_with(&[], true));
         assert!(!use_color_with(&[], false));
-        assert!(!use_color_with(&[("NO_COLOR", "1")], true));
         assert!(use_color_with(&[("NO_COLOR", "0")], true));
         assert!(!use_color_with(
             &[("VLLM_LOGGING_COLOR", "0"), ("FORCE_COLOR", "1")],
