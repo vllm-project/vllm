@@ -40,6 +40,7 @@ from vllm.config import (
     ObservabilityConfig,
     ParallelConfig,
     PoolerConfig,
+    ReasoningConfig,
     SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
@@ -59,6 +60,7 @@ from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.sampling_params import BeamSearchParams
+from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.config import (
     InvalidSentenceTransformersModulePath,
     _patch_hf_transformers_nested_rope_validation,
@@ -7041,3 +7043,30 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
             VllmConfig(model_config=model_config, cache_config=cache_config)
+
+
+@pytest.mark.parametrize(
+    ("reasoning_parser", "reasoning_end_str", "forced_end_str"),
+    [
+        ("qwen3", "", "\n</think>"),
+        ("qwen3", "Answer now.</think>", "Answer now.</think>"),
+        ("mimo", "", "</think>"),
+    ],
+)
+def test_reasoning_config_forced_end_str(
+    reasoning_parser, reasoning_end_str, forced_end_str
+):
+    """The forced end string can differ from the natural end marker."""
+    model_config = ModelConfig("Qwen/Qwen3-0.6B")
+    config = ReasoningConfig(
+        reasoning_parser=reasoning_parser, reasoning_end_str=reasoning_end_str
+    )
+    config.initialize_token_ids(model_config)
+
+    tokenizer = cached_tokenizer_from_config(model_config)
+    assert config.reasoning_end_token_ids == tokenizer.encode(
+        forced_end_str, add_special_tokens=False
+    )
+    assert config.natural_reasoning_end_token_ids == tokenizer.encode(
+        "</think>", add_special_tokens=False
+    )

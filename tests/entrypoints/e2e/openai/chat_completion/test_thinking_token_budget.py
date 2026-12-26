@@ -174,19 +174,29 @@ async def test_thinking_token_budget_mixed_requests(client: openai.AsyncOpenAI):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("client", ["default", "auto_config"], indirect=True)
+@pytest.mark.parametrize(
+    ("client", "budget", "forced_end_str"),
+    [
+        ("default", THINK_BUDGET, REASONING_END_STR),
+        ("auto_config", THINK_BUDGET, "\n" + REASONING_END_STR),
+        # Nothing to reuse at the boundary, so the full forced sequence shows up.
+        ("auto_config", 0, "\n" + REASONING_END_STR),
+    ],
+    indirect=["client"],
+)
 async def test_thinking_token_budget_limits_reasoning_with_metrics(
-    client: openai.AsyncOpenAI,
+    client: openai.AsyncOpenAI, budget: int, forced_end_str: str
 ):
-    """Test that thinking_token_budget limits the number of reasoning tokens.
+    """Check the forced end sequence at the thinking budget boundary.
 
-    Counts reasoning decode tokens by id, which is robust to how tokens are
+    Checks reasoning decode tokens by id, which is robust to how tokens are
     grouped into streamed chunks (a single chunk can carry several tokens under
-    async scheduling / stream_interval > 1). Counting chunks under-counts.
+    async scheduling / stream_interval > 1).
     """
     tokenizer = get_tokenizer(tokenizer_name=MODEL_NAME)
-    start_ids = list(tokenizer.encode(REASONING_START_STR, add_special_tokens=False))
-    end_ids = list(tokenizer.encode(REASONING_END_STR, add_special_tokens=False))
+    (start_id,) = tokenizer.encode(REASONING_START_STR, add_special_tokens=False)
+    (end_id,) = tokenizer.encode(REASONING_END_STR, add_special_tokens=False)
+    forced_ids = tokenizer.encode(forced_end_str, add_special_tokens=False)
 
     prompt_token_ids: list[int] = []
     decode_token_ids: list[int] = []
@@ -198,7 +208,7 @@ async def test_thinking_token_budget_limits_reasoning_with_metrics(
         temperature=0,
         stream=True,
         stream_options={"include_usage": True},
-        extra_body={"thinking_token_budget": THINK_BUDGET, "return_token_ids": True},
+        extra_body={"thinking_token_budget": budget, "return_token_ids": True},
     )
     async for chunk in stream:
         if chunk.usage is not None:
@@ -211,14 +221,15 @@ async def test_thinking_token_budget_limits_reasoning_with_metrics(
         if delta_ids:
             decode_token_ids.extend(delta_ids)
 
-    reasoning_token_count = _count_reasoning_decode_token_ids_between_markers(
-        prompt_token_ids + decode_token_ids, start_ids, end_ids
-    )
-    assert reasoning_token_count is not None, "missing reasoning start marker in ids"
-    assert reasoning_token_count == THINK_BUDGET, (
-        f"reasoning tokens ({reasoning_token_count}) != "
-        f"thinking_token_budget ({THINK_BUDGET})"
-    )
+    full_ids = prompt_token_ids + decode_token_ids
+    assert start_id in full_ids, "missing reasoning start marker in ids"
+    reasoning_ids = full_ids[len(full_ids) - full_ids[::-1].index(start_id) :]
+    assert end_id not in reasoning_ids[:budget]
+    # A forced prefix the model already generated at the boundary is not repeated.
+    expected_ids = forced_ids
+    if reasoning_ids[:budget][-1:] == forced_ids[:1]:
+        expected_ids = forced_ids[1:]
+    assert reasoning_ids[budget : budget + len(expected_ids)] == expected_ids
     assert metrics is not None
     assert metrics["time_to_first_content_token_ms"] > metrics["time_to_first_token_ms"]
 
