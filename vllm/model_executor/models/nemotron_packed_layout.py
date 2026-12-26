@@ -27,8 +27,11 @@ OWN_QUESTION = "state_sees_own_question"
 NO_QUESTIONS = "state_sees_no_questions"
 #: Named by the checkpoint format and not served yet.
 ALL_QUESTIONS = "state_sees_all_questions"
-#: HF config key: the id of the token that ends the shared tokens of a packed read.
+#: HF config key: the id of the token that closes the state in the prompt.
 STATE_END_TOKEN_ID = "state_end_token_id"
+#: HF config key of a block-causal read of the state (`nemotron_block_causal`).
+#: Absent: the state reads bidirectionally.
+BLOCK_CAUSAL = "decision_block_causal"
 
 
 def attention_layout(hf_config: object) -> str:
@@ -47,8 +50,9 @@ def attention_layout(hf_config: object) -> str:
     return value
 
 
-def packed_read(hf_config: object) -> bool:
-    """Whether a request that names no layout is read packed."""
+def state_sees_no_questions(hf_config: object) -> bool:
+    """Whether a request that names no layout reads the state without its
+    questions: packed, or block-causally one question at a time."""
     return attention_layout(hf_config) == NO_QUESTIONS
 
 
@@ -66,9 +70,10 @@ def state_end_token_id(hf_config: object) -> int | None:
 
 
 def check_read_keys(hf_config: object) -> None:
-    """Refuse a misspelled read key, and a packed layout without a state-end token."""
+    """Refuse a misspelled read key, and a state that sees no questions without
+    a state-end token."""
     for name in sorted(vars(hf_config)):
-        for key in (ATTENTION_LAYOUT, STATE_END_TOKEN_ID):
+        for key in (ATTENTION_LAYOUT, STATE_END_TOKEN_ID, BLOCK_CAUSAL):
             if name != key and name.lower().replace("-", "_") == key:
                 raise ValueError(
                     f"NemotronForDecision reads {key}, so {name!r} would be ignored. "
@@ -76,7 +81,7 @@ def check_read_keys(hf_config: object) -> None:
                     "checkpoint's config.json."
                 )
     state_end = state_end_token_id(hf_config)
-    if packed_read(hf_config) and state_end is None:
+    if state_sees_no_questions(hf_config) and state_end is None:
         raise ValueError(
             f"NemotronForDecision reads {ATTENTION_LAYOUT} {NO_QUESTIONS} only from "
             f"a checkpoint whose prompt closes the state with a token: its "
@@ -101,6 +106,11 @@ def cannot_pack(vllm_config: "VllmConfig") -> str | None:
 
     model_config = vllm_config.model_config
     hf_config = model_config.hf_config
+    if getattr(hf_config, BLOCK_CAUSAL, None) is not None:
+        return (
+            f"they read the state bidirectionally, and {BLOCK_CAUSAL} reads it "
+            "block-causally, one question a request"
+        )
     if state_end_token_id(hf_config) is None:
         return (
             "they split the prompt at a state-end token, and the checkpoint's "
