@@ -51,7 +51,7 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
-from .async_worker import start_async_worker
+from .async_worker import AsyncEplbStaging, start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
@@ -292,6 +292,7 @@ class EplbModelState:
     pointers remain stable across CUDA-graph replays.  The router kernel
     indexes this list with `dbo_current_ubatch_id()`.
     """
+    async_staging: AsyncEplbStaging | None = None
 
     def _commit_eplb_maps_for_layer(
         self,
@@ -313,20 +314,29 @@ class EplbModelState:
             "physical "
             f"experts {src.shape[0]}."
         )
-        if PIN_MEMORY and src.is_cpu:
+        staging = self.async_staging
+        if staging is not None:
+            src = staging.physical_to_logical[layer, : src.shape[0]].copy_(src)
+        elif PIN_MEMORY and src.is_cpu:
             src = src.new_empty(src.shape, pin_memory=True).copy_(src)
         dst.copy_(src, non_blocking=True)
 
         num_logical_experts = self.logical_to_physical_map.shape[1]
         new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
         # Commit logical_to_physical_map
-        _pad_out_tensor(src=new_logical, dst=self.logical_to_physical_map[layer])
+        _pad_out_tensor(
+            src=new_logical,
+            dst=self.logical_to_physical_map[layer],
+            padded=staging.logical_to_physical[layer] if staging is not None else None,
+        )
 
         # Commit logical_replica_count
         src = new_replica_count
         dst = self.logical_replica_count[layer]
         assert src.shape == dst.shape
-        if PIN_MEMORY:
+        if staging is not None:
+            src = staging.replica_count[layer].copy_(src)
+        elif PIN_MEMORY:
             src = src.pin_memory()
         dst.copy_(src, non_blocking=True)
 
@@ -379,6 +389,7 @@ class EplbModelState:
             transfer_metadata=result.transfer_metadata,
             new_indices=result.new_physical_to_logical_map.numpy(),
             ep_rank=ep_rank,
+            row_indices=self.async_staging.row_indices if self.async_staging else None,
         )
 
         self._commit_eplb_maps_for_layer(
@@ -753,6 +764,8 @@ class EplbState:
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
         )
+        if self.is_async and PIN_MEMORY:
+            model_state.async_staging = AsyncEplbStaging(model_state)
         self.model_states[hash_config_cached(model_config)] = model_state
 
     def prepare_forward(
@@ -1678,7 +1691,12 @@ def compute_logical_maps(
     return logical_to_physical_map_out, logical_replica_count
 
 
-def _pad_out_tensor(src: torch.Tensor, dst: torch.Tensor) -> None:
-    padded = torch.full(dst.shape, -1, dtype=dst.dtype, pin_memory=PIN_MEMORY)
+def _pad_out_tensor(
+    src: torch.Tensor, dst: torch.Tensor, padded: torch.Tensor | None = None
+) -> None:
+    if padded is None:
+        padded = torch.full(dst.shape, -1, dtype=dst.dtype, pin_memory=PIN_MEMORY)
+    else:
+        padded.fill_(-1)
     padded[..., : src.shape[-1]] = src
     dst.copy_(padded, non_blocking=True)
