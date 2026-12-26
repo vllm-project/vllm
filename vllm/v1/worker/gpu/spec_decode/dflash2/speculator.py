@@ -7,6 +7,8 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_tp_group
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.watermarking.spec_decode import DraftWatermarker
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
@@ -15,6 +17,8 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
     draft_logits_row,
 )
+
+from .packed_candidates import packed_candidates
 
 
 @triton.jit
@@ -268,9 +272,17 @@ class DFlash2Speculator(DFlashSpeculator):
         hidden_states = model_output[self.sample_indices[:num_sample]].view(
             num_reqs, self.num_speculative_steps, -1
         )
-        candidate_ids, unary_logits = self.model.compute_candidates(
-            self.to_head_dtype(hidden_states.flatten(0, 1))
-        )
+        head_hidden_states = self.to_head_dtype(hidden_states.flatten(0, 1))
+        if self._can_pack_candidates():
+            return packed_candidates(
+                self.model.lm_head,
+                self.model.candidate_logits_processor,
+                self.model.model.candidate_selector,
+                head_hidden_states,
+                hidden_states,
+                self._anchor_token_ids(num_reqs),
+            )
+        candidate_ids, unary_logits = self.model.compute_candidates(head_hidden_states)
         candidate_ids = candidate_ids.view(
             num_reqs, self.num_speculative_steps, self.top_k
         )
@@ -285,10 +297,35 @@ class DFlash2Speculator(DFlashSpeculator):
         unary_logits: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        num_reqs = candidate_ids.shape[0]
-        anchor_token_ids = self.input_buffers.input_ids[
+        return self.model.model.candidate_selector(
+            candidate_ids,
+            unary_logits,
+            hidden_states,
+            self._anchor_token_ids(candidate_ids.shape[0]),
+        )
+
+    def _anchor_token_ids(self, num_reqs: int) -> torch.Tensor:
+        return self.input_buffers.input_ids[
             : num_reqs * self.num_query_per_req : self.num_query_per_req
         ]
-        return self.model.model.candidate_selector(
-            candidate_ids, unary_logits, hidden_states, anchor_token_ids
+
+    def _can_pack_candidates(self) -> bool:
+        """Whether `packed_candidates` can take the place of the model's top-k and
+        selector. The same on every rank."""
+        processor = getattr(self.model, "candidate_logits_processor", None)
+        if (
+            type(self) is not DFlash2Speculator
+            or processor is None
+            or not current_platform.is_rocm()
+        ):
+            return False
+        codebook = self.model.model.candidate_selector.predecessor_codebook
+        rank = codebook.shape[1]
+        world = get_tp_group().world_size
+        # Every tensor parallel rank sends whole 8-byte words of the projection.
+        return (
+            processor.scale > 0.0
+            and self.model.lm_head.tp_size == world
+            and self.top_k.bit_count() == rank.bit_count() == 1
+            and rank * codebook.element_size() % (8 * world) == 0
         )
