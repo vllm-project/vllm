@@ -135,6 +135,10 @@ active memory registration to finish. If registration is still running,
 shutdown raises `TimeoutError` and keeps the CPU memory mapped. Shutdown can
 be retried after registration finishes.
 
+For large CPU caches on CUDA, vLLM may pin several rows per call to limit the
+number of live registrations across local workers. This can increase the bytes
+each worker pins without changing `blocks_per_chunk` or the P2P layout.
+
 `async_init_pin_pace` controls the pause between background pin calls (default
 `2.0`, as a multiple of each call's duration). Preparing memory later does not
 reduce its eventual RAM requirement: an insufficient container memory limit can

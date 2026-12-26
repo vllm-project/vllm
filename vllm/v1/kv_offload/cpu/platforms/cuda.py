@@ -169,7 +169,11 @@ class CudaRuntime(DeviceRuntime):
     """Platform services for NVIDIA GPUs."""
 
     capabilities = RuntimeCapabilities(
-        cpu_offload=True, shared_region=True, async_init=True
+        cpu_offload=True,
+        shared_region=True,
+        async_init=True,
+        # Leave headroom below the ~518k live registrations observed on H100.
+        max_host_register_ranges=1 << 18,
     )
 
     def _select_copy_fn(

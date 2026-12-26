@@ -474,22 +474,24 @@ class SharedOffloadRegion:
         assert self.mmap_obj is not None
         _fallback_populate_write(self.mmap_obj, offset, length)
 
-    def iter_worker_slot_ranges(self) -> Iterator[tuple[int, int]]:
-        """Yield this worker's slots as page-aligned (offset, length) ranges."""
+    def iter_worker_slot_ranges(
+        self, rows_per_range: int = 1
+    ) -> Iterator[tuple[int, int]]:
+        """Yield page-aligned spans from this worker's first to last slot per group."""
         assert self.rank is not None
         worker_offset = self.rank * self.cpu_page_size
+        num_ranges = cdiv(self.num_chunks, rows_per_range)
         first = 0
         if len(self._segments) > 1:
             # Start each worker on a different file.
-            first = (
-                self.rank * self.num_chunks // (self._row_stride // self.cpu_page_size)
-            )
-        for i in range(self.num_chunks):
-            row = (first + i) % self.num_chunks
+            first = self.rank * num_ranges // (self._row_stride // self.cpu_page_size)
+        for i in range(num_ranges):
+            row = ((first + i) % num_ranges) * rows_per_range
+            last = min(row + rows_per_range, self.num_chunks) - 1
             start = row * self._row_stride + worker_offset
             aligned = start - start % self.page_size
-            end = round_up(start + self.cpu_page_size, self.page_size)
-            yield aligned, end - aligned
+            end = last * self._row_stride + worker_offset + self.cpu_page_size
+            yield aligned, round_up(end, self.page_size) - aligned
 
     @property
     def registrar(self) -> HostRegistrar:

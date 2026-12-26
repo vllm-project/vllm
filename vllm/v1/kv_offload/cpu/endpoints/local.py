@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 import torch
 
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches
 from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
@@ -58,6 +59,7 @@ def pin_mmap_region(
     should_stop: Callable[[], bool] | None = None,
     max_chunk_bytes: int | None = None,
     pace: float = 0.0,
+    max_ranges: int | None = None,
 ) -> None:
     """Register row-aligned chunks or this worker's slots, rolling back on failure
     or when should_stop() turns true.
@@ -76,7 +78,9 @@ def pin_mmap_region(
     # driver's page rounding nor any single block transfer straddles two
     # registrations.
     max_chunk_bytes = max_chunk_bytes or MAX_HOST_REGISTER_CHUNK_BYTES
-    rows_per_chunk = max(max_chunk_bytes // region._row_stride, 1)
+    # The range budget takes precedence over the background chunk size.
+    min_rows = cdiv(region.num_chunks, max_ranges) if max_ranges else 1
+    rows_per_chunk = max(max_chunk_bytes // region._row_stride, min_rows)
     chunk_size = rows_per_chunk * region._row_stride
     ranges: Iterator[tuple[int, int]] = (
         (offset, min(chunk_size, total_size - offset))
@@ -85,8 +89,8 @@ def pin_mmap_region(
     stride, slot, page = region._row_stride, region.cpu_page_size, region.page_size
     min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
     if worker_slot_only and region.rank is not None and stride - slot >= min_savings:
-        # Round each slot out to pages; the worker's next slot is a page away.
-        ranges = region.iter_worker_slot_ranges()
+        # Group only as many slots as needed, excluding the gap between groups.
+        ranges = region.iter_worker_slot_ranges(min_rows)
     else:
         reason = (
             "whole-region layout requested"
@@ -154,6 +158,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
         runtime: DeviceRuntime | None = None,
+        local_world_size: int = 1,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start(); prefault_shard is then the share this worker pre-faults first,
@@ -179,12 +184,15 @@ class LocalCPUEndpoint(CPUEndpoint):
                 self._device = torch.accelerator.current_device_index()
             else:
                 self._ready.set()
-            if (
-                mmap_region is not None
-                and self._pin_memory
-                and not self._defer_host_setup
-            ):
-                pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
+            if mmap_region is not None and self._pin_memory:
+                limit = self._runtime.capabilities.max_host_register_ranges
+                self._max_ranges = max(1, limit // local_world_size) if limit else None
+                if not self._defer_host_setup:
+                    pin_mmap_region(
+                        mmap_region,
+                        worker_slot_only=self._worker_slot_only,
+                        max_ranges=self._max_ranges,
+                    )
             # A deferred region is pinned before is_ready(), or never used.
             self._host_memory_is_pinned = self._pin_memory and (
                 mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
@@ -314,6 +322,7 @@ class LocalCPUEndpoint(CPUEndpoint):
                     should_stop=self._setup_stop.is_set,
                     max_chunk_bytes=_DEFERRED_PIN_CHUNK_BYTES,
                     pace=self._pin_pace,
+                    max_ranges=self._max_ranges,
                 )
                 if not region.is_pinned:
                     if not self._setup_stop.is_set():

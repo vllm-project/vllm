@@ -30,7 +30,7 @@ from vllm.v1.kv_offload.cpu.endpoints.local import (
     _canonical_block_sizes,
     pin_mmap_region,
 )
-from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 
@@ -74,7 +74,6 @@ def test_local_endpoint_rows_and_cleanup(iid):
             blocks_per_chunk=1,
             num_cpu_chunks=4,
             mmap_region=region,
-            runtime=MagicMock(spec=DeviceRuntime),
         )
 
         assert not endpoint.canonical_layout
@@ -89,11 +88,13 @@ def test_local_endpoint_rows_and_cleanup(iid):
     assert endpoint.cpu_rows == []
 
 
-@pytest.mark.parametrize("case", ["ready", "pin_fails", "stopped"])
-def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case):
+@pytest.mark.parametrize("case,calls", [("ready", 2), ("pin_fails", 1), ("stopped", 0)])
+def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case, calls):
     """The endpoint turns ready only after its region is pre-faulted and pinned."""
     register, _ = host_register
     register.return_value = case != "pin_fails"
+    runtime = MagicMock(spec=DeviceRuntime)
+    runtime.capabilities = RuntimeCapabilities(max_host_register_ranges=4)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
     with _region(iid, num_chunks=3, num_workers=2, rank=1, populate=False) as region:
@@ -104,7 +105,8 @@ def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case):
             mmap_region=region,
             defer_host_setup=True,
             pin_pace=0.0,
-            runtime=MagicMock(spec=DeviceRuntime),
+            local_world_size=2,
+            runtime=runtime,
         )
         if case == "stopped":
             endpoint._setup_stop.set()
@@ -114,7 +116,7 @@ def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case):
         endpoint._setup_thread.join()
 
         assert endpoint.is_ready() == region.is_pinned == (case == "ready")
-        assert register.called == (case != "stopped")
+        assert register.call_count == calls
 
 
 def test_local_endpoint_cleans_region_when_construction_fails(iid, monkeypatch):
@@ -164,7 +166,7 @@ def test_stop_joins_deferred_setup(iid, monkeypatch):
     """stop() waits for an in-flight host setup before rows can be released."""
     entered = threading.Event()
     release = threading.Event()
-    runtime = MagicMock(spec=DeviceRuntime)
+    runtime = MagicMock(spec=DeviceRuntime, capabilities=RuntimeCapabilities())
 
     def block() -> None:
         entered.set()
@@ -245,10 +247,13 @@ def test_pin_mmap_region_paces_and_caps_chunks(iid, host_register, monkeypatch):
         assert sleeps == pytest.approx([0.002] * 5)
 
 
-def test_pin_mmap_region_worker_slot_only_registers_own_slots(
-    iid, host_register, monkeypatch
+@pytest.mark.parametrize(
+    "max_ranges,pages", [(3, [(1, 2), (5, 2), (9, 2)]), (2, [(1, 6), (9, 2)])]
+)
+def test_pin_mmap_region_worker_slot_ranges(
+    iid, host_register, monkeypatch, max_ranges, pages
 ):
-    """Rank 1's 1.5-page slot in 4-page rows registers pages [1, 3) of each row."""
+    """Group rank 1's 1.5-page slots only when needed. Pre-fault just its pages."""
     register, _ = host_register
     populate = MagicMock()
     monkeypatch.setattr(region_module, "_get_populate_write_fn", lambda _: populate)
@@ -261,10 +266,10 @@ def test_pin_mmap_region_worker_slot_only_registers_own_slots(
         unlink_owner=True,
     )
     try:
-        pin_mmap_region(region, worker_slot_only=True)
-        base = region._base.data_ptr() + PAGE_SIZE
+        pin_mmap_region(region, worker_slot_only=True, max_ranges=max_ranges)
+        base = region.base_tensor.data_ptr()
         assert register.call_args_list == [
-            call(base + row * 4 * PAGE_SIZE, 2 * PAGE_SIZE) for row in range(3)
+            call(base + start * PAGE_SIZE, size * PAGE_SIZE) for start, size in pages
         ]
         assert populate.call_args_list == [
             call(region.mmap_obj, (1 + row * 4) * PAGE_SIZE, 2 * PAGE_SIZE)

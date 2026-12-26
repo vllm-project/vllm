@@ -663,6 +663,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,
+            local_world_size=self.config.parallel.local_world_size,
             runtime=runtime,
         )
         try:
