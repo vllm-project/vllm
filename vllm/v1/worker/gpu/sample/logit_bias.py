@@ -104,8 +104,11 @@ class LogitBiasState(LogitsProcessor):
                 )
             self.num_stop_token_ids.np[req_idx] = num_stop_token_ids
             self.stop_token_ids.stage_write(req_idx, 0, stop_token_ids)
+            # An allowlist that only holds stop tokens would otherwise leave the
+            # row all -inf; let the allowed stop token win over min_tokens.
             self.restore_when_all_masked.np[req_idx] = int(
                 sampling_params.structured_outputs is not None
+                or allowed_token_ids is not None
             )
             use_logit_bias = True
         else:

@@ -43,6 +43,14 @@ def _params(structured: bool) -> SamplingParams:
     )
 
 
+def _min_tokens_allowed_params(allowed_token_ids: list[int]) -> SamplingParams:
+    return SamplingParams(
+        min_tokens=MIN_TOKENS,
+        stop_token_ids=[STOP_TOKEN],
+        allowed_token_ids=allowed_token_ids,
+    )
+
+
 def _only_stop_token_left(num_rows: int) -> torch.Tensor:
     """Logits as a terminal grammar leaves them: every token masked but one."""
     logits = torch.full((num_rows, VOCAB_SIZE), -float("inf"), device=DEVICE)
@@ -51,6 +59,11 @@ def _only_stop_token_left(num_rows: int) -> torch.Tensor:
 
 
 def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
+    params = [_params(is_structured) for is_structured in structured]
+    return _apply_params(logits, params)
+
+
+def _apply_params(logits: torch.Tensor, params: list[SamplingParams]) -> torch.Tensor:
     """Run the fused bias kernel with one logits row per request."""
     req_states = RequestState(
         max_num_reqs=4,
@@ -64,11 +77,11 @@ def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
     req_states.prompt_len.np[:] = PROMPT_LEN
 
     state = LogitBiasState(None, LogitsProcRequestState.from_request_state(req_states))
-    for req_idx, is_structured in enumerate(structured):
-        state.add_request(req_idx, _params(is_structured))
+    for req_idx, sampling_params in enumerate(params):
+        state.add_request(req_idx, sampling_params)
     state.apply_staged_writes()
 
-    num_reqs = len(structured)
+    num_reqs = len(params)
     idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=DEVICE)
     state.apply(
         logits,
@@ -95,6 +108,26 @@ def test_v2_min_tokens_keeps_empty_row_without_structured_output():
     """Plain min_tokens requests keep the pre-existing masking behavior."""
     out = _apply(_only_stop_token_left(1), structured=[False])
     assert torch.isneginf(out).all()
+
+
+def test_v2_min_tokens_restores_allowed_stop_token():
+    """An allowlist of stop tokens must not sample an id outside it."""
+    out = _apply_params(
+        _only_stop_token_left(1), [_min_tokens_allowed_params([STOP_TOKEN])]
+    )
+
+    assert out[0, STOP_TOKEN] == 1.0
+    assert (out[0] > -torch.inf).sum() == 1
+
+
+def test_v2_min_tokens_restores_only_allowed_rows_in_mixed_batch():
+    out = _apply_params(
+        _only_stop_token_left(2),
+        [_min_tokens_allowed_params([STOP_TOKEN]), _params(False)],
+    )
+
+    assert out[0, STOP_TOKEN] == 1.0
+    assert torch.isneginf(out[1]).all()
 
 
 def test_v2_min_tokens_keeps_masking_when_other_candidates_remain():
