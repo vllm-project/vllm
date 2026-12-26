@@ -267,6 +267,9 @@ steps:
     # DeepSeek V4.1 sparse MQA logits (MXFP4 and FP8 indexer cache); SM100 only.
     - pytest -v -s tests/model_executor/layers/test_mla_short_prefill_indexer.py -k "sparse_mqa_logits or prefill_top_k_backend or bounds_nan_rows"
   mirror:
+    b300:
+      label: ":nvidia: (B300) DeepSeek V4 Kernels"
+      gpu_memory_mib: 8192
     amd:
       automatic_shard: true
       label: ":amd: (MI355) DeepSeek V4 MoE Integration"
@@ -322,6 +325,9 @@ steps:
   commands:
     - pytest -v -s tests/kernels/mhc
   mirror:
+    b300:
+      label: ":nvidia: (B300) mHC Kernels"
+      gpu_memory_mib: 4096
     amd:
       automatic_shard: true
       label: ":amd: (MI355) mHC Kernels"
@@ -506,6 +512,10 @@ steps:
     # BROKEN on main, pending kernel fixes (B200):
     #   test_shuffle_rows.py (1: test_shuffle_rows_edge_cases)
   mirror:
+    b300:
+      label: ":nvidia: (B300) Miscellaneous Kernels"
+      gpu_memory_mib: 65536
+      skip_timeout: true
     amd:
       label: ":amd: (MI355) Miscellaneous Kernels"
       automatic_shard: true
@@ -963,6 +973,9 @@ steps:
   commands:
     - pytest -v -s tests/kernels/attention/test_minimax_m3.py
   mirror:
+    b300:
+      label: ":nvidia: (B300) MiniMax-M3 Attention Kernels"
+      gpu_memory_mib: 8192
     amd:
       automatic_shard: true
       label: ":amd: (MI355 DPX) MiniMax-M3 Attention Kernels"
@@ -1120,6 +1133,10 @@ steps:
     - pytest -v -s tests/kernels/mamba/test_gdn_prefill_cutedsl.py
     - pytest -v -s tests/models/bailing_v3/test_kda.py -k flashinfer
   mirror:
+    b300:
+      label: ":nvidia: (B300) Kernels"
+      gpu_memory_mib: 73728
+      skip_timeout: true
     amd:
       automatic_shard: true
       label: ":amd: (MI355) NVFP4 Emulation"

@@ -143,6 +143,10 @@ steps:
       pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py
       -k 'test_cutedsl_a2a_bit_exact_vs_cuda_op or test_cutedsl_a2a_empty_shards_get_zero_weight'
   mirror:
+    b300:
+      label: ":nvidia: (B300) V1 Attention"
+      gpu_memory_mib: 28672
+      skip_timeout: true
     amd:
       label: ":amd: (MI355 DPX) V1 Attention"
       dind: false

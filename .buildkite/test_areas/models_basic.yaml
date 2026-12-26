@@ -399,6 +399,9 @@ steps:
       --ignore=tests/models/kimi_k3/amd_specialized_decode
       tests/kernels/attention/test_kimi_k3_mla_fused_epilogue.py
   mirror:
+    b300:
+      label: ":nvidia: (B300) Kimi K3"
+      gpu_memory_mib: 6144
     amd:
       automatic_shard: true
       label: ":amd: (MI355) Kimi K3"
