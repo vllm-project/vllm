@@ -35,6 +35,7 @@ from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerMetadata,
     MiniMaxM3IndexerMetadataBuilder,
     MiniMaxM3IndexerPrefillMetadata,
+    ubatch_buffer,
 )
 
 # The single source of truth for whether the AITER attend was asked for; this
@@ -390,7 +391,9 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         rebuilds the table itself in that case.
         """
         kv_heads = self.num_kv_heads
-        if self.sparse_bt_buffer is None or self.sparse_ctx_buffer is None:
+        sparse_bt = ubatch_buffer(self.sparse_bt_buffer, 2)
+        sparse_ctx = ubatch_buffer(self.sparse_ctx_buffer, 1)
+        if sparse_bt is None or sparse_ctx is None:
             rows = (hi - lo) * kv_heads
             device = self.index_cache.kv_cache.device
             return (
@@ -402,8 +405,8 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                 torch.empty(rows, dtype=torch.int32, device=device),
             )
         return (
-            self.sparse_bt_buffer[lo * kv_heads : hi * kv_heads],
-            self.sparse_ctx_buffer[lo * kv_heads : hi * kv_heads],
+            sparse_bt[lo * kv_heads : hi * kv_heads],
+            sparse_ctx[lo * kv_heads : hi * kv_heads],
         )
 
     def _decode_cp_aiter(
