@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
@@ -16,7 +16,11 @@ from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
     required_sm120_sparse_topk,
 )
 from vllm.models.deepseek_v4.nvidia.ops.o_proj import compute_fp8_einsum_recipe
-from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+from vllm.models.deepseek_v41.attention import (
+    DeepseekV4Attention,
+    DeepseekV4Indexer,
+    DeepseekV4IndexerCache,
+)
 from vllm.models.deepseek_v41.common.ops import (
     build_flashinfer_mixed_sparse_indices,
     compute_global_topk_indices_and_lens,
@@ -24,6 +28,10 @@ from vllm.models.deepseek_v41.common.ops import (
 from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
     dsv41_o_proj,
     register_dsv41_o_proj_warmup,
+)
+from vllm.models.deepseek_v41.nvidia.ops.sm120_candidate_indexer import (
+    SM120Indexer,
+    SM120IndexerCache,
 )
 from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
@@ -578,6 +586,21 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
     backend_cls = DeepseekV4FlashInferMLASparseBackend
     swa_backend_cls = DeepseekSparseSWAFlashInferBackend
     use_fp8_ds_mla_layout: ClassVar[bool] = True
+
+    def _indexer_cache_cls(self) -> type[DeepseekV4IndexerCache]:
+        if (
+            current_platform.is_device_capability(120)
+            and get_current_vllm_config().attention_config.indexer_sparse_logits
+        ):
+            return SM120IndexerCache
+        return super()._indexer_cache_cls()
+
+    def _indexer_cls(
+        self, k_cache: DeepseekV4IndexerCache | None
+    ) -> type[DeepseekV4Indexer]:
+        if isinstance(k_cache, SM120IndexerCache):
+            return SM120Indexer
+        return super()._indexer_cls(k_cache)
 
     @staticmethod
     def _get_workspace(device: torch.device) -> torch.Tensor:

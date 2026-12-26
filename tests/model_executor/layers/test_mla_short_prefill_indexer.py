@@ -754,6 +754,103 @@ def _assert_same_selection(
         assert torch.equal(vg, ve), f"row {r}: selected values differ"
 
 
+@pytest.mark.skipif(
+    not sparse_indexer.current_platform.is_cuda()
+    or not sparse_indexer.current_platform.is_device_capability(120),
+    reason="requires SM120",
+)
+def test_sm120_candidate_indexer_keeps_paged_metadata(default_vllm_config):
+    from vllm.models.deepseek_v41.nvidia.ops.sm120_candidate_indexer import (
+        SM120IndexerCache,
+    )
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV41IndexerBackend
+
+    config = default_vllm_config
+    config.attention_config.indexer_sparse_logits = True
+    config.cache_config.block_size = 64
+    config.cache_config.cache_dtype = "fp8_ds_mla"
+    cache = SM120IndexerCache(132, torch.uint8, INDEXER_LAYER, config.cache_config)
+    assert cache.get_attn_backend() is DeepseekV41IndexerBackend
+    assert cache.get_kv_cache_config(config).spec.block_stride_alignment is None
+
+
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+def test_sm120_paged_candidate_topk(use_cuda_graph: bool):
+    from vllm.models.deepseek_v41.nvidia.ops.sm120_candidate_indexer import (
+        has_sm120_candidate_topk,
+        try_sm120_candidate_topk,
+    )
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_device_capability(120) or not has_sm120_candidate_topk():
+        pytest.skip("requires SM120 with the FlashInfer candidate indexer")
+
+    page_rows, head_dim, pages = 64, 128, 13
+    rows, top_k, candidate_block_size = 3, 512, 8
+    device = "cuda"
+    page_bytes = page_rows * (head_dim + 4)
+    backing = torch.zeros((pages, page_bytes + 16), device=device, dtype=torch.uint8)
+    kv_cache = backing[:, :page_bytes].view(pages, page_rows, head_dim + 4)
+    key_bytes = backing[:, : page_rows * head_dim].view(pages, page_rows, head_dim)
+    key_scores = torch.arange(pages * page_rows, device=device) % 7
+    key_bytes[:, :, 0].copy_(
+        key_scores.reshape(pages, page_rows).to(torch.float8_e4m3fn).view(torch.uint8)
+    )
+    backing[:, page_rows * head_dim : page_bytes].view(torch.float32).fill_(1)
+    query = torch.zeros((rows, 1, 32, head_dim), device=device)
+    query[..., 0] = 1
+    query = query.to(torch.float8_e4m3fn)
+    weights = torch.zeros((rows, 32), device=device)
+    weights[:, 0] = 1
+    lengths = torch.tensor([[0], [37], [771]], device=device, dtype=torch.int32)
+    block_table = torch.arange(pages, device=device, dtype=torch.int32).repeat(rows, 1)
+    candidates = torch.full((rows, 80), -1, device=device, dtype=torch.int32)
+    candidates[1, :5] = torch.arange(5, device=device, dtype=torch.int32)
+    candidates[2] = torch.arange(17, 97, device=device, dtype=torch.int32)
+    output = torch.empty((rows, top_k), device=device, dtype=torch.int32)
+
+    def run():
+        assert try_sm120_candidate_topk(
+            query,
+            kv_cache,
+            weights,
+            lengths,
+            block_table,
+            candidates,
+            candidate_block_size,
+            output,
+        )
+
+    run()
+    if use_cuda_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        candidates[2].sub_(1)
+        candidates[1, 5] = 5
+        lengths[1, 0] = 42
+        graph.replay()
+
+    short_len = 42 if use_cuda_graph else 37
+    expected_prefix = torch.arange(top_k, device=device, dtype=torch.int32)
+    assert torch.all(output[0] == -1)
+    assert torch.equal(
+        output[1], torch.where(expected_prefix < short_len, expected_prefix, -1)
+    )
+    visible = torch.arange(pages * page_rows, device=device) < lengths[2, 0]
+    allowed = _candidate_token_mask(
+        candidates[2:], candidate_block_size, visible.numel()
+    )
+    logits = (
+        key_scores.float().unsqueeze(0).masked_fill(~(allowed & visible), -torch.inf)
+    )
+    chosen = output[2:]
+    assert torch.all(chosen >= 0)
+    assert chosen.unique().numel() == top_k
+    assert torch.all(allowed.gather(1, chosen.long()))
+    _assert_same_selection(logits, chosen, _reference_topk(logits, top_k))
+
+
 def _sparse_scratch(rows: int, num_sparse: int, topk: int) -> dict:
     """Caller-owned buffers the sparse path writes into (the metadata builder
     owns these in production)."""
