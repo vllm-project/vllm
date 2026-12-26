@@ -348,3 +348,105 @@ def test_streaming_tool_call_with_large_steps(
     assert call.function.name == "manage_user_memory"
     args_dict = json.loads(call.function.arguments)
     assert args_dict == COMPLEX_ARGS_DICT
+
+
+@pytest.mark.parametrize(
+    "model_output_deltas, expected_content",
+    [
+        pytest.param(
+            [
+                f"{CONTENT_TEXT}<|function_",
+                f"call|>{SIMPLE_FUNCTION_JSON}",
+            ],
+            CONTENT_TEXT,
+            id="gigachat31_split_delimiter",
+        ),
+        pytest.param(
+            [
+                f"{CONTENT_TEXT}<",
+                f"|function_call|>{SIMPLE_FUNCTION_JSON}",
+            ],
+            CONTENT_TEXT,
+            id="gigachat31_split_angle_bracket",
+        ),
+        pytest.param(
+            [f"{CONTENT_TEXT}<|function_call|>{SIMPLE_FUNCTION_JSON}"],
+            CONTENT_TEXT,
+            id="gigachat31_single_chunk_with_content",
+        ),
+        pytest.param(
+            [
+                f"{CONTENT_TEXT}<|message_",
+                f"sep|>\n\n{TOOL_HEADER_GIGACHAT3}{SIMPLE_FUNCTION_JSON}",
+            ],
+            CONTENT_TEXT,
+            id="gigachat3_split_message_sep",
+        ),
+        pytest.param(
+            [
+                "func",
+                f"tion call{ROLE_SEP_TOKEN}{SIMPLE_FUNCTION_JSON}",
+            ],
+            "",
+            id="gigachat3_split_header_at_start",
+        ),
+        pytest.param(
+            list(MIXED_OUTPUT_GIGACHAT31),
+            CONTENT_TEXT,
+            id="gigachat31_char_by_char",
+        ),
+    ],
+)
+def test_streaming_split_delimiters(
+    model_output_deltas: list[str],
+    expected_content: str,
+    gigachat_tokenizer: TokenizerLike,
+):
+    """Test streaming extraction when delimiters are split across chunks."""
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("gigachat3")(
+        gigachat_tokenizer
+    )
+    reconstructor = run_tool_extraction_streaming(
+        tool_parser,
+        model_output_deltas,
+        assert_one_tool_per_delta=False,
+    )
+    assert reconstructor.other_content == expected_content
+    assert len(reconstructor.tool_calls) == 1
+    call = reconstructor.tool_calls[0]
+    assert call.type == "function"
+    assert call.function.name == SIMPLE_FUNCTION_CALL.name
+    assert json.loads(call.function.arguments) == SIMPLE_ARGS_DICT
+
+
+@pytest.mark.parametrize(
+    "model_output_deltas, expected_content",
+    [
+        pytest.param(
+            ["I'll check <|not_a_", "marker|> later"],
+            "I'll check <|not_a_marker|> later",
+            id="non_delimiter_angle_pipe",
+        ),
+        pytest.param(
+            ["Let's define a function"],
+            "Let's define a function",
+            id="trailing_word_function",
+        ),
+    ],
+)
+def test_streaming_false_prefix_not_dropped(
+    model_output_deltas: list[str],
+    expected_content: str,
+    gigachat_tokenizer: TokenizerLike,
+):
+    """Test partial-prefix buffering flushes non-delimiter text."""
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("gigachat3")(
+        gigachat_tokenizer
+    )
+    reconstructor = run_tool_extraction_streaming(
+        tool_parser,
+        model_output_deltas,
+        assert_one_tool_per_delta=False,
+    )
+    assert reconstructor.other_content == expected_content
+    assert len(reconstructor.tool_calls) == 0
