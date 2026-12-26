@@ -287,6 +287,7 @@ class PoolsideV1ToolParser(ToolParser):
 
             # Parse tool name first
             if not self.current_tool_name_sent:
+                self._buffer = self._buffer.lstrip()
                 nl = self._buffer.find("\n")
                 ak = self._buffer.find(self.arg_key_start)
                 end = self._buffer.find(self.tool_call_end_token)
