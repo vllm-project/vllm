@@ -14,6 +14,7 @@ from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
 from transformers import (
     Mistral3Config,
+    Qwen2VLConfig,
     Qwen3Config,
     Qwen3VLConfig,
     TokenizersBackend,
@@ -901,3 +902,130 @@ class TestScoreDataMediaIoKwargs:
 
         (loaded_image,) = prompt["multi_modal_data"]["image"]
         assert loaded_image.mode == "RGBA"
+
+
+def _make_colored_image_part(color: tuple[int, int, int], uuid: str):
+    return {
+        "type": "image_url",
+        "image_url": {"url": encode_image_url(Image.new("RGB", (4, 4), color))},
+        "uuid": uuid,
+    }
+
+
+@pytest.fixture
+def jina_vl_reranker_processor(tmp_path):
+    Qwen2VLConfig(
+        architectures=["JinaVLForRanking"], use_sep_token=False
+    ).save_pretrained(tmp_path)
+    vocab = {
+        "[UNK]": 0,
+        "<|vision_start|>": 1,
+        "<|image_pad|>": 2,
+        "<|vision_end|>": 3,
+        "query": 4,
+        "doc": 5,
+    }
+    tok_backend = Tokenizer(models.WordPiece(vocab, unk_token="[UNK]"))
+    tok_backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    TokenizersBackend(tokenizer_object=tok_backend, unk_token="[UNK]").save_pretrained(
+        tmp_path
+    )
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            runner="pooling",
+            max_model_len=512,
+            enforce_eager=True,
+        )
+    )
+    tokenizer = get_cached_tokenizer(TokenizersBackend.from_pretrained(tmp_path))
+    renderer = HfRenderer(config, tokenizer)
+    try:
+        yield CrossEncoderIOProcessor(config, renderer, ChatTemplateConfig())
+    finally:
+        renderer.shutdown()
+
+
+class TestJinaVLDocumentFirstScoring:
+    """Document-first score templates align `mm_data` and `mm_uuids` across images."""
+
+    @pytest.mark.parametrize(
+        ("query", "document", "expected_colors", "expected_uuids"),
+        [
+            (
+                "query",
+                [
+                    _make_colored_image_part((255, 0, 0), "d0"),
+                    _make_colored_image_part((0, 255, 0), "d1"),
+                ],
+                [(255, 0, 0), (0, 255, 0)],
+                ["d0", "d1"],
+            ),
+            (
+                [
+                    _make_colored_image_part((0, 0, 255), "q0"),
+                    _make_colored_image_part((255, 255, 0), "q1"),
+                ],
+                "doc",
+                [(0, 0, 255), (255, 255, 0)],
+                ["q0", "q1"],
+            ),
+            (
+                [
+                    _make_colored_image_part((0, 0, 255), "q0"),
+                    _make_colored_image_part((255, 255, 0), "q1"),
+                ],
+                [
+                    _make_colored_image_part((255, 0, 0), "d0"),
+                    _make_colored_image_part((0, 255, 0), "d1"),
+                ],
+                [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)],
+                ["d0", "d1", "q0", "q1"],
+            ),
+        ],
+    )
+    def test_preserves_within_role_order_and_rotates_doc_before_query(
+        self,
+        jina_vl_reranker_processor: CrossEncoderIOProcessor,
+        query: ScoreData,
+        document: ScoreData,
+        expected_colors: list[tuple[int, int, int]],
+        expected_uuids: list[str],
+    ):
+        prompt, engine_prompt = jina_vl_reranker_processor.get_score_prompt(
+            query, document, {}
+        )
+        assert prompt.startswith("**Document**:")
+        assert "\n**Query**:" in prompt
+        images = engine_prompt["multi_modal_data"]["image"]
+        assert [img.getpixel((0, 0)) for img in images] == expected_colors
+        assert engine_prompt["multi_modal_uuids"] == {"image": expected_uuids}
+
+    def test_template_fallback_also_orders_doc_before_query(
+        self, jina_vl_reranker_processor: CrossEncoderIOProcessor, monkeypatch
+    ):
+        from vllm.entrypoints.pooling.scoring import io_processor as score_io_mod
+
+        def _raise_template_error(*args, **kwargs):
+            raise score_io_mod.ChatTemplateResolutionError("fallback to default")
+
+        monkeypatch.setattr(
+            score_io_mod, "safe_apply_chat_template", _raise_template_error
+        )
+
+        _, engine_prompt = jina_vl_reranker_processor.get_score_prompt(
+            [_make_colored_image_part((0, 0, 255), "q0")],
+            [
+                _make_colored_image_part((255, 0, 0), "d0"),
+                _make_colored_image_part((0, 255, 0), "d1"),
+            ],
+            {},
+            chat_template="{{ messages }}",
+        )
+        images = engine_prompt["multi_modal_data"]["image"]
+        assert [img.getpixel((0, 0)) for img in images] == [
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+        ]
+        assert engine_prompt["multi_modal_uuids"] == {"image": ["d0", "d1", "q0"]}
