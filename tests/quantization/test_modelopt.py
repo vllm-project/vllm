@@ -1248,6 +1248,93 @@ def test_modelopt_w8a16_fp8_checkpoint(tmp_path, vllm_runner, backend):
     torch.testing.assert_close(logprobs[0], logprobs[1], rtol=0, atol=0.02)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not is_quant_method_supported("modelopt_fp4"),
+    reason="The W4A16 NVFP4 kernel (Marlin) needs an NVIDIA GPU",
+)
+@pytest.mark.parametrize("quant_method", ["modelopt", "compressed-tensors"])
+def test_nvfp4_global_scale_per_fused_shard(tmp_path, vllm_runner, quant_method):
+    """An NVFP4 checkpoint whose q/k/v and gate/up projections each have a weight
+    global scale of their own matches the checkpoint holding its dequantized
+    weights."""
+    from safetensors.torch import save_file
+
+    from tests.kernels.quantization.nvfp4_utils import break_fp4_bytes
+    from vllm import SamplingParams
+
+    if quant_method == "modelopt":
+        quantization: dict[str, Any] = {
+            "quant_algo": "W4A16_NVFP4",
+            "kv_cache_quant_algo": None,
+            "exclude_modules": ["lm_head"],
+        }
+    else:
+        weight_args = {
+            "num_bits": 4,
+            "type": "float",
+            "strategy": "tensor_group",
+            "group_size": 16,
+        }
+        quantization = {
+            "format": "nvfp4-pack-quantized",
+            "config_groups": {"nvfp4": {"targets": ["Linear"], "weights": weight_args}},
+            "ignore": ["lm_head"],
+        }
+    # Powers of two, so that one global scale can hold all shards exactly.
+    spread = {"k_proj": 4.0, "v_proj": 0.25, "gate_proj": 4.0, "up_proj": 0.25}
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        config, reference = _tiny_checkpoint(moe=False)
+        prompt = torch.randint(config.vocab_size, (48,)).tolist()
+        weights = dict(reference)
+        for key in [key for key in reference if key.endswith("_proj.weight")]:
+            name = key.removesuffix(".weight")
+            rows, cols = weights.pop(key).shape
+            codes = torch.randint(256, (rows, cols // 2), dtype=torch.uint8)
+            block_scale = torch.randint(8, 16, (rows, cols // 16)) * 16.0
+            scale = 2.0**-14 * spread.get(name.rsplit(".", 1)[-1], 1.0)
+            groups = break_fp4_bytes(codes, torch.float32).unflatten(-1, (-1, 16))
+            reference[key] = (groups * block_scale[..., None] * scale).flatten(-2)
+            reference[key] = reference[key].to(torch.bfloat16)
+            weights[f"{name}.weight_scale"] = block_scale.to(torch.float8_e4m3fn)
+            if quant_method == "modelopt":
+                weights[key] = codes
+                weights[f"{name}.weight_scale_2"] = torch.tensor(scale)
+            else:
+                weights[f"{name}.weight_packed"] = codes
+                weights[f"{name}.weight_global_scale"] = torch.tensor([1 / scale])
+
+    params = SamplingParams(max_tokens=1, prompt_logprobs=0)
+    logprobs = []
+    for name, state_dict in (("nvfp4", weights), ("reference", reference)):
+        model_path = tmp_path / name
+        config.__dict__.pop("quantization_config", None)
+        if state_dict is weights:
+            config.quantization_config = {"quant_method": quant_method, **quantization}
+        config.save_pretrained(model_path)
+        save_file(state_dict, model_path / "model.safetensors", {"format": "pt"})
+        with vllm_runner(
+            str(model_path),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            enforce_eager=True,
+            max_model_len=64,
+            max_num_seqs=1,
+            kv_cache_memory_bytes=16 << 20,
+        ) as llm:
+            output = llm.llm.generate([{"prompt_token_ids": prompt}], params)[0]
+        assert output.prompt_logprobs is not None
+        logprobs.append(
+            torch.tensor(
+                [
+                    position[token].logprob
+                    for position, token in zip(output.prompt_logprobs[1:], prompt[1:])
+                ]
+            )
+        )
+    torch.testing.assert_close(logprobs[0], logprobs[1], rtol=0, atol=0.02)
+
+
 def test_modelopt_nested_mixed_checkpoint(tmp_path, monkeypatch, vllm_runner):
     """Native and flattened ModelOpt metadata load the same FP8/BF16 weights."""
     from transformers import LlamaConfig, LlamaForCausalLM
