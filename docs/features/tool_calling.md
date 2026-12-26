@@ -422,6 +422,9 @@ Supported models:
 
 Flags: `--tool-call-parser deepseek_v31 --chat-template {see_above}`
 
+With the Python frontend, non-streaming tool responses preserve literal
+tool-call end markers inside JSON string arguments.
+
 ### DeepSeek-V3.2 Models (`deepseek_v32`)
 
 Supported models:
