@@ -4390,6 +4390,7 @@ async fn request_id_header_generates_uuid_hex_when_enabled() {
     let response = health_response(&app, None).await;
 
     assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("request-id"));
     let request_id = response
         .headers()
         .get("x-request-id")

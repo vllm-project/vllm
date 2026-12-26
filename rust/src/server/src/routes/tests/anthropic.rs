@@ -35,6 +35,57 @@ async fn call_messages(app: &axum::Router, body: serde_json::Value) -> Response 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn messages_request_id_header_matches_x_request_id() {
+    for incoming in [None, Some("")] {
+        let (mut app, _engine_task) = test_app_with_request_id_headers().await;
+        let mut request = Request::post("/v1/messages").header("content-type", "application/json");
+        if let Some(id) = incoming {
+            request = request.header("x-request-id", id);
+        }
+        let response = app
+            .call(request.body(Body::from(messages_request().to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = response.headers()["request-id"].to_str().unwrap();
+        assert!(!id.is_empty());
+        assert_eq!(id, &response.headers()["x-request-id"]);
+        let message_id = format!("msg_{id}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let message: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(message["id"], message_id);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn count_tokens_echoes_request_id_on_error() {
+    let (mut app, _engine_task) = test_app_with_request_id_headers().await;
+    for (incoming, expected, status) in [
+        (
+            &b" client-id "[..],
+            &b"client-id"[..],
+            StatusCode::NOT_FOUND,
+        ),
+        (&b"\xff"[..], &b"\xff"[..], StatusCode::BAD_REQUEST),
+    ] {
+        let request = Request::post("/v1/messages/count_tokens")
+            .header("content-type", "application/json")
+            .header("x-request-id", incoming)
+            .body(Body::from(
+                json!({"model": "missing", "messages": [{"role": "user", "content": "Hi"}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let response = app.call(request).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["request-id"].as_bytes(), expected);
+        assert_eq!(response.headers()["x-request-id"].as_bytes(), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn invalid_requests_use_the_messages_error_envelope() {
     let (mut app, _engine_task) = test_app().await;
     for (uri, body, status, kind, detail) in [
