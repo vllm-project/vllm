@@ -100,6 +100,7 @@
 /rust/src/bench @esmeetu
 /rust/src/server/src/routes/inference/generate.rs @aoshen02 @BugenZhao @njhill
 /rust/src/server/src/routes/inference/generate/ @aoshen02 @BugenZhao @njhill
+/rust/src/server/src/routes/rl/ @aoshen02 @BugenZhao
 /tools/build_rust.sh @BugenZhao @njhill
 /rust-toolchain.toml @BugenZhao @njhill
 /.buildkite/test_areas/rust* @BugenZhao @njhill
@@ -134,8 +135,7 @@
 /vllm/v1/attention/ops/pcp.py @LucasWilkinson @MatthewBonanni @pisceskkk
 /vllm/v1/attention/ops/shardq.py @LucasWilkinson @MatthewBonanni @pisceskkk
 /vllm/v1/core @WoosukKwon @robertgshaw2-redhat @njhill @ywang96 @alexm-redhat @heheda12345 @ApostaC @orozery @ivanium @ZJY0516
-/vllm/v1/sample @houseroad @njhill
-/vllm/v1/spec_decode @benchislett @MatthewBonanni
+/vllm/v1/metrics/spec_decode.py @benchislett @MatthewBonanni
 /vllm/v1/structured_output @mgoin @aarnphm @benchislett @arpera
 /vllm/v1/kv_cache_interface.py @heheda12345 @ivanium @ZJY0516 @wangxiyuan
 /vllm/v1/kv_offload @ApostaC @orozery
@@ -144,7 +144,6 @@
 /vllm/v1/engine @njhill
 /vllm/v1/executor @njhill
 /vllm/v1/worker @njhill
-/vllm/v1/worker/cp_utils.py @njhill @pisceskkk
 /vllm/v1/worker/mamba_utils.py @njhill @ZJY0516
 /vllm/v1/worker/encoder_cudagraph.py @shen-shanshan
 /vllm/v1/worker/encoder_cudagraph_defs.py @shen-shanshan
@@ -156,13 +155,16 @@
 /vllm/v1/worker/gpu/pcp_manager.py @WoosukKwon @njhill @yewentao256 @pisceskkk
 /vllm/v1/worker/gpu/pool @WoosukKwon @njhill @yewentao256 @taneem-ibrahim
 /vllm/v1/worker/gpu/model_states/mamba_hybrid.py @WoosukKwon @njhill @yewentao256 @ZJY0516
+/vllm/v1/worker/gpu/sample/topk_topp_* @WoosukKwon @njhill @yewentao256 @houseroad
 /vllm/v1/worker/gpu/spec_decode @WoosukKwon @njhill @yewentao256 @TheEpicDolphin
 
 # CI & building
-/.buildkite @Harry-Chen @khluu
+/.buildkite @khluu
+/.buildkite/scripts/generate-nightly-index.py @Harry-Chen @khluu
+/.buildkite/scripts/generate-and-upload-nightly-index.sh @Harry-Chen @khluu
 /docker/Dockerfile @Harry-Chen @khluu
 /pyproject.toml @khluu
-/setup.py @khluu
+/setup.py @khluu @Harry-Chen
 
 # Test ownership
 /.buildkite/lm-eval-harness @mgoin
@@ -290,7 +292,6 @@ mkdocs.yaml @hmellor
 # TPU
 /vllm/v1/worker/tpu* @NickLucche
 /vllm/platforms/tpu.py @NickLucche
-/vllm/v1/sample/tpu @NickLucche
 /vllm/tests/v1/tpu @NickLucche
 
 # KVConnector installation files

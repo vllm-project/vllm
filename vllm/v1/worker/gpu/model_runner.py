@@ -29,7 +29,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
@@ -45,7 +44,7 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
-    get_aux_output_connector,
+    attach_aux_output_connector,
 )
 from vllm.distributed.parallel_state import (
     get_dcp_group,
@@ -102,14 +101,12 @@ from vllm.v1.outputs import (
     ECConnectorOutput,
     ModelRunnerOutput,
 )
-from vllm.v1.sample.ops.topk_topp_sampler import maybe_reserve_topk_topp_workspace
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
     create_sampler_watermarker,
     speculative_target_watermark_key,
 )
-from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.extensible_kv_cache import (
     ExtensibleKVCache,
     kv_cache_export_handle_types,
@@ -131,7 +128,10 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
-from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+from vllm.v1.worker.gpu.cp_utils import (
+    check_attention_cp_compatibility,
+    prepare_dcp_local_seq_lens,
+)
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     ModelCudaGraphManager,
@@ -182,6 +182,9 @@ from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_proce
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
+    maybe_reserve_topk_topp_workspace,
+)
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
@@ -549,7 +552,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Speculative verification and seeded sampling use native top-k/top-p
             # masking even when target-only sampling uses FlashInfer's fused sampler.
             if current_platform.is_rocm() or current_platform.is_cuda():
-                from vllm.v1.sample.ops.topk_topp_sampler import (
+                from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
                     register_top_k_top_p_warmups,
                 )
 
@@ -948,12 +951,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
             # AuxOutput connector requires resolved kv_cache_config.
-            if self.vllm_config.aux_output_config.enabled:
-                if self.aux_output_connector is None:
-                    self.aux_output_connector = get_aux_output_connector(
-                        self.model, self.vllm_config
-                    )
-                self.aux_output_connector.initialize_output_storage(kv_cache_config)
+            if (connector := attach_aux_output_connector(self)) is not None:
+                connector.initialize_output_storage(kv_cache_config)
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
@@ -974,6 +973,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         skip_attn: bool = False,
         uniform_decode: bool = False,
         context_len: int = 0,
+        num_reqs: int | None = None,
         skip_eplb: bool = False,
         is_profile: bool = False,
         valid_dummy_state_slots: bool = False,
@@ -992,7 +992,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # accounts for these slots, while dummy runs bypass the scheduler.
         # Adjust the dummy token count only when the expanded draft batch
         # would exceed the token budget.
-        num_reqs = min(num_tokens, self.max_num_reqs)
+        requested_num_reqs = num_reqs
+        num_reqs = min(num_tokens, num_reqs or self.max_num_reqs, self.max_num_reqs)
         if uniform_decode:
             num_reqs = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
@@ -1059,6 +1060,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 skip_attn_for_dummy_run=skip_attn,
                 is_profile=is_profile,
                 context_len=context_len,
+                num_dummy_reqs=num_reqs if requested_num_reqs else None,
                 valid_dummy_state_slots=valid_dummy_state_slots,
                 randomize_inputs=randomize_inputs,
             )
@@ -1177,10 +1179,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
-        if self.vllm_config.aux_output_config.enabled:
-            self.aux_output_connector = get_aux_output_connector(
-                self.model, self.vllm_config
-            )
+        attach_aux_output_connector(self)
         if self.supports_mm_inputs and self.is_first_pp_rank:
             mm_config = self.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
@@ -1582,9 +1581,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
-        if envs.VLLM_MOE_SKIP_PADDING:
-            is_padding[:num_tokens].fill_(False)
-            is_padding[num_tokens:].fill_(True)
+        is_padding[:num_tokens].fill_(False)
+        is_padding[num_tokens:].fill_(True)
 
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
@@ -1963,6 +1961,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
         context_len: int = 0,
+        num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
@@ -2095,9 +2094,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # No actual tokens to run. A dummy run for DP or memory profiling.
             # DP padding can exceed max_model_len; split so each dummy request
             # fits a block-table row (bounded by max_num_reqs).
+            # A graph's request count is its worst case; callers that time a
+            # batch shape ask for fewer requests and the rest stay padding.
             needed_num_reqs = max(
-                batch_desc.num_reqs or num_reqs,
+                num_dummy_reqs or batch_desc.num_reqs or num_reqs,
                 cdiv(batch_desc.num_tokens, self.max_model_len),
+                # Padding must still fit the graph's per-request query bound.
+                cdiv(
+                    batch_desc.num_tokens,
+                    batch_desc.max_query_len or batch_desc.num_tokens,
+                ),
             )
             dummy_num_reqs = min(needed_num_reqs, self.max_num_reqs)
             partition_profile = (
@@ -2124,6 +2130,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Only PCP memory profiling without MoE token gathering needs
                 # fresh prefills so each rank profiles its own token shard.
                 is_prefill=partition_profile,
+                num_reqs_after_padding=batch_desc.num_reqs,
             )
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
@@ -2325,6 +2332,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
+                query_start_loc_cpu=torch.from_numpy(
+                    input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
+                ),
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
@@ -2499,8 +2509,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         pending_aux_output = None
         if self.aux_output_connector is not None:
+            aux_hidden = (
+                (hidden_states, aux_hidden_states)
+                if aux_hidden_states is not None
+                else hidden_states
+            )
             pending_aux_output = self.aux_output_connector.prepare_output(
-                input_batch, FieldCaptureContext(hidden_states=hidden_states)
+                input_batch, FieldCaptureContext(hidden_states=aux_hidden)
             )
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (

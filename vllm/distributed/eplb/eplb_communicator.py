@@ -31,7 +31,7 @@ from vllm.distributed.parallel_state import (
     is_local_first_rank,
 )
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
-from vllm.distributed.utils import is_weak_contiguous
+from vllm.distributed.utils import cpu_all_reduce_, is_weak_contiguous
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -120,6 +120,14 @@ class EplbCommunicator(ABC):
 
     def set_stream(self, stream: torch.Stream | None) -> None:
         self._stream = stream
+
+    def record_buffer_consumed(self) -> None:  # noqa: B027
+        """Called right after the copies out of the expert buffer are queued.
+
+        Backends whose receives are not stream-ordered (e.g. NIXL) record an
+        event here and wait for it before writing into the buffer again.
+        Default is a no-op.
+        """
 
     def _log_initialized(self) -> None:
         if is_local_first_rank():
@@ -392,6 +400,7 @@ class NixlEplbCommunicator(EplbCommunicator):
         # Per-rank expert_id -> physical row; set by set_transfer_context.
         self._expert_to_src_row: list[dict[int, int]] | None = None
         self._layer_idx: int | None = None
+        self._buffer_consumed_event: torch.Event | None = None
         self.set_stream(None)
 
         self._cuda_device_id = int(self._device.index or 0)
@@ -464,8 +473,9 @@ class NixlEplbCommunicator(EplbCommunicator):
         uid = uuid.uuid4().hex[:8]
         return f"eplb-{self._rank}{pp_suffix}-{uid}"
 
-    def set_stream(self, stream: torch.Stream | None) -> None:
-        self._stream = stream
+    def record_buffer_consumed(self) -> None:
+        self._buffer_consumed_event = torch.Event()
+        self._buffer_consumed_event.record()
 
     def add_send(
         self,
@@ -488,13 +498,12 @@ class NixlEplbCommunicator(EplbCommunicator):
             f"pending transfers from layer {self._layer_idx}; "
             f"execute() was not called after previous add_recv() calls"
         )
-        # NIXL READs bypass device streams; wait for pending copies out of
-        # the receive buffer before add_recv overwrites it.
-        if current_platform.is_rocm():
+        # NIXL READs bypass device streams; wait for the copies out of the
+        # receive buffer before add_recv overwrites it.
+        if self._buffer_consumed_event is not None:
             with gpu_sync_allowed():
-                torch.accelerator.current_stream().synchronize()
-                if self._stream is not None:
-                    self._stream.synchronize()
+                self._buffer_consumed_event.synchronize()
+            self._buffer_consumed_event = None
         self._layer_idx = layer_idx
         n = self._num_local_experts
         rank_experts = old_indices[: self._world_size * n].reshape(self._world_size, n)
@@ -673,19 +682,9 @@ class NixlEplbCommunicator(EplbCommunicator):
         return (local_handle, remote_handle, xfer_handle)
 
     def _post_read_barrier(self) -> None:
-        """Correctness fence: prevents overwrite-while-remote-read race.
-
-        We avoid `torch.distributed.monitored_barrier` because it
-        calls `get_backend(group)` which fails for stateless groups
-        (elastic EP).  An async `all_reduce` + `wait(timeout)`
-        works with both regular and stateless groups and provides
-        equivalent timeout detection.
-        """
-        _dummy = torch.zeros(1, dtype=torch.int32)
-        work = torch.distributed.all_reduce(
-            _dummy, group=self._cpu_group, async_op=True
-        )
-        work.wait(timeout=timedelta(minutes=5))
+        """Wait for all peers to finish reading before overwriting expert weights."""
+        dummy = torch.zeros(1, dtype=torch.int32, device="cpu")
+        cpu_all_reduce_(dummy, self._cpu_group, timeout=timedelta(minutes=5))
 
     def execute(self) -> None:
         assert self._layer_idx is not None or not self._xfer_entries, (

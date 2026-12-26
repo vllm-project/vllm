@@ -28,7 +28,9 @@ mod prefix_cache;
 mod spec_decode;
 mod state;
 
-pub use cudagraph::{CudagraphHandles, CudagraphLabels, CudagraphMetrics, CudagraphStats};
+pub use cudagraph::{
+    CudagraphHandles, CudagraphLabels, CudagraphMetrics, CudagraphRuntimeMode, CudagraphStats,
+};
 pub use engine_state::{
     EngineSleepStateHandles, EngineSleepStateLabels, EngineStateMetrics, LoraAdapterNames,
     LoraInfoExporter, LoraInfoLabels, SLEEP_STATES,

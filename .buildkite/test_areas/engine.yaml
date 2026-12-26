@@ -263,7 +263,8 @@ steps:
     - vllm/v1/worker/mamba_utils.py
     - vllm/v1/worker/replayssm_utils.py
     - vllm/v1/worker/extensible_kv_cache.py
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/
     - vllm/v1/worker/gpu_worker.py
   commands:
@@ -326,7 +327,8 @@ steps:
     - vllm/v1/worker/mamba_utils.py
     - vllm/v1/worker/replayssm_utils.py
     - vllm/v1/worker/extensible_kv_cache.py
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/
     - vllm/v1/worker/gpu_worker.py
   commands:
@@ -387,7 +389,8 @@ steps:
     - vllm/v1/worker/mamba_utils.py
     - vllm/v1/worker/replayssm_utils.py
     - vllm/v1/worker/extensible_kv_cache.py
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/
     - vllm/v1/worker/gpu_worker.py
   commands:
@@ -444,7 +447,8 @@ steps:
     - vllm/v1/worker/mamba_utils.py
     - vllm/v1/worker/replayssm_utils.py
     - vllm/v1/worker/extensible_kv_cache.py
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - vllm/v1/worker/gpu/
     - vllm/v1/worker/gpu_worker.py
   commands:

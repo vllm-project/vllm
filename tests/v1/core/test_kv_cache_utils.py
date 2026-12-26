@@ -1313,25 +1313,32 @@ def test_lora_name_and_cache_salt_block_hashes_do_not_collide(hash_fn):
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
-def test_lora_path_change_changes_block_hashes(hash_fn):
-    """Re-pointing a LoRA name at another adapter must not reuse its blocks."""
+def test_lora_path_or_version_change_changes_block_hashes(hash_fn):
+    """A LoRA name must not reuse blocks of another adapter or weight version."""
 
-    def make_lora_request(lora_path: str) -> Request:
+    def make_lora_request(lora_path: str, lora_version: str | None = None) -> Request:
         return Request(
-            request_id=lora_path,
+            request_id="lora",
             prompt_token_ids=[0, 1, 2],
             sampling_params=SamplingParams(max_tokens=1),
             pooling_params=None,
             lora_request=LoRARequest(
-                lora_name="foo", lora_int_id=1, lora_path=lora_path
+                lora_name="foo",
+                lora_int_id=1,
+                lora_path=lora_path,
+                lora_version=lora_version,
             ),
             block_hasher=get_request_block_hasher(3, hash_fn),
         )
 
-    first = make_lora_request("/path/to/lora_a")
-    second = make_lora_request("/path/to/lora_b")
+    requests = [
+        make_lora_request("/path/to/lora_a"),
+        make_lora_request("/path/to/lora_b"),
+        make_lora_request("/path/to/lora_a", "step-1"),
+        make_lora_request("/path/to/lora_a", "step-2"),
+    ]
 
-    assert first.block_hashes[0] != second.block_hashes[0]
+    assert len({request.block_hashes[0] for request in requests}) == len(requests)
 
 
 def test_to_event_extra_keys_keeps_untagged_event_format():

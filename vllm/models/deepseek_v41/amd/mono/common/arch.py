@@ -15,6 +15,8 @@ import os
 
 from flydsl.runtime.device import get_rocm_arch
 
+from .plan import BLOCKS, FAST_CTAS, one_cta_a_cu
+
 
 def target_arch() -> str:
     """The architecture FlyDSL compiles for, as FlyDSL's ROCm backend picks it."""
@@ -23,3 +25,10 @@ def target_arch() -> str:
 
 
 GFX942 = target_arch().startswith("gfx942")
+
+
+def k2_ctas(tp: int) -> int:
+    """K2's CTAs of a build for this GPU: BLOCKS, or one a CU
+    (`plan.FAST_CTAS`: the fast build, `plan.one_cta_a_cu`,
+    `layer.MonoBuild.fast`)."""
+    return FAST_CTAS if GFX942 and one_cta_a_cu(tp) else BLOCKS

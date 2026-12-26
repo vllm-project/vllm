@@ -73,16 +73,14 @@ logger = init_logger(__name__)
 # while their encoder or sampler transients are not. Measured on GB200: the
 # first prefill of an 8B model needed over 25% beyond its allocated peak before
 # the allocator could serve it, and adversarial workloads reached up to 45%.
-# ROCr also maps kernel scratch outside the allocator when a kernel first needs
-# it, so ROCm keeps a larger floor.
-KV_CACHE_MARGIN_FLOOR_BYTES = (2 if current_platform.is_rocm() else 1) << 30
+KV_CACHE_MARGIN_FLOOR_BYTES = 1 << 30
 KV_CACHE_MARGIN_FRACTION = 0.75
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
 # which scales with the transient where these do not: serving grew them by at
 # most 0.17 GiB on MI355 and not at all on GB200.
-KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 29
+KV_CACHE_NON_TORCH_RESERVE_BYTES = 1 << 29
 # Share of the headroom warmup leaves uncommitted, on top of the profiled
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
@@ -551,14 +549,6 @@ def extend_kv_cache(
             "The KV connector allocates the KV cache from its own memory pool, "
             "which the extensible KV cache cannot use. Disable it with "
             "--no-enable-extensible-kv-cache."
-        )
-    if num_blocks < kv_cache.num_committed_blocks:
-        # Warmup committed more than the measured budget fits (its transient
-        # peak exceeded the reserve); the contents are warmup garbage.
-        logger.info(
-            "Remapping the KV cache from %d to %d blocks to fit the measured budget.",
-            kv_cache.num_committed_blocks,
-            num_blocks,
         )
     kv_cache.commit(
         num_blocks,

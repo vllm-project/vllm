@@ -23,7 +23,6 @@ mod step5;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_utils;
 use std::collections::{BTreeMap, btree_map};
-use std::sync::Once;
 
 pub use arguments::JsonStyle;
 pub(crate) use arguments::OpenToolCall;
@@ -48,7 +47,6 @@ pub use seed_oss::SeedOssToolParser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use step5::Step5ToolParser;
-use tracing::warn;
 use vllm_tokenizer::{DecodedText, DynTokenizer};
 use xgrammar_structural_tag::ToolChoice;
 pub use xgrammar_structural_tag::builders::StructuralTagBuilder;
@@ -84,8 +82,9 @@ pub struct ToolCallDelta {
 /// One ordered event emitted while parsing assistant text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolParserEvent {
-    /// Plain assistant text that is not part of any tool call.
-    Text(String),
+    /// Plain assistant text that is not part of any tool call, with the
+    /// attributions of the generated tokens that produced it.
+    Text(DecodedText),
     /// A tool-call update extracted from assistant text.
     ToolCall(ToolCallDelta),
 }
@@ -98,16 +97,29 @@ pub struct ToolParserOutput {
 }
 
 impl ToolParserOutput {
-    /// Append one visible text event if `text` is non-empty.
-    pub fn push_text(&mut self, text: impl AsRef<str> + Into<String>) {
-        if text.as_ref().is_empty() {
+    /// Append one visible text event if its text is non-empty.
+    pub fn push_text(&mut self, delta: DecodedText) {
+        if delta.text.is_empty() {
             return;
         }
         if let Some(ToolParserEvent::Text(last_text)) = self.events.last_mut() {
-            last_text.push_str(text.as_ref());
+            last_text.append(delta);
             return;
         }
-        self.events.push(ToolParserEvent::Text(text.into()));
+        self.events.push(ToolParserEvent::Text(delta));
+    }
+
+    /// Append the prefix `[0, len)` of `text` as one visible text event if it
+    /// is non-empty, copying it into the last text event when possible.
+    pub fn push_text_prefix(&mut self, text: &DecodedText, len: usize) {
+        if len == 0 {
+            return;
+        }
+        if let Some(ToolParserEvent::Text(last_text)) = self.events.last_mut() {
+            last_text.append_prefix(text, len);
+            return;
+        }
+        self.events.push(ToolParserEvent::Text(text.prefix(len)));
     }
 
     /// Append one tool-call update event.
@@ -123,7 +135,7 @@ impl ToolParserOutput {
         self.events
             .iter()
             .filter_map(|event| match event {
-                ToolParserEvent::Text(text) => Some(text.as_str()),
+                ToolParserEvent::Text(piece) => Some(piece.text.as_str()),
                 ToolParserEvent::ToolCall(_) => None,
             })
             .collect()
@@ -166,18 +178,25 @@ impl ToolParserOutput {
     pub fn coalesce(self) -> Self {
         let mut merged = BTreeMap::<usize, ToolCallDelta>::new();
         let mut order = Vec::new();
-        let normal_text = self.normal_text();
+        let mut normal_text = DecodedText::default();
 
-        for call in self.calls() {
+        for event in self.events {
+            let call = match event {
+                ToolParserEvent::Text(text) => {
+                    normal_text.append(text);
+                    continue;
+                }
+                ToolParserEvent::ToolCall(call) => call,
+            };
             match merged.entry(call.tool_index) {
                 btree_map::Entry::Vacant(entry) => {
                     order.push(call.tool_index);
-                    entry.insert(call.clone());
+                    entry.insert(call);
                 }
                 btree_map::Entry::Occupied(mut entry) => {
                     let existing = entry.get_mut();
                     if existing.name.is_none() {
-                        existing.name = call.name.clone();
+                        existing.name = call.name;
                     }
                     existing.arguments.push_str(&call.arguments);
                 }
@@ -242,8 +261,9 @@ pub trait ToolParser: Send {
     /// Build the visible language with the request's answer constraint
     /// composed in, as the Python frontend does: an optional call becomes
     /// `Or[calls built as required, answer]`, and a tool choice that obliges a
-    /// call ignores the answer. Parsers override [`Self::build_call_format`]
-    /// instead.
+    /// call admits only the calls, per the visible-text contract of
+    /// [`UnifiedParser::build_output_grammar`](crate::unified::UnifiedParser::build_output_grammar).
+    /// Parsers override [`Self::build_call_format`] instead.
     fn build_visible_format(
         &self,
         ctx: &OutputGrammarContext<'_>,
@@ -261,13 +281,7 @@ pub trait ToolParser: Send {
                 })?;
                 Ok(calls.map(|calls| Format::or(vec![calls, answer.clone()])))
             }
-            None => {
-                let calls = self.build_call_format(ctx)?;
-                if calls.is_some() {
-                    warn_answer_ignored_once();
-                }
-                Ok(calls)
-            }
+            None => self.build_call_format(ctx),
         }
     }
 
@@ -291,7 +305,9 @@ pub trait ToolParser: Send {
     /// into `output`.
     ///
     /// The delta carries the attributions of the generated tokens that produced
-    /// it. Parsers that match markers by spelling alone read only `chunk.text`.
+    /// it. Parsers that match markers by spelling alone read only `chunk.text`,
+    /// but buffer and emit text as `DecodedText` pieces so the attributions
+    /// follow the text they cover.
     ///
     /// If this returns an error, any output already appended to `output`
     /// remains committed parser output. The parser must keep its uncommitted
@@ -308,7 +324,7 @@ pub trait ToolParser: Send {
     ///
     /// Callers may use this to recover any text that failed to parse after an error
     /// and output it as normal text.
-    fn reset(&mut self) -> String;
+    fn reset(&mut self) -> DecodedText;
 }
 
 /// The tool choice with an optional call made obligatory, or `None` when the
@@ -326,15 +342,6 @@ fn call_required(tool_choice: &ToolChoice) -> Option<ToolChoice> {
         _ => return None,
     }
     Some(required)
-}
-
-/// Warn that a request's answer constraint is ignored because its tool
-/// choice obliges a call, as the Python frontend does.
-pub(crate) fn warn_answer_ignored_once() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        warn!("structured outputs are ignored because tool_choice forces a tool call");
-    });
 }
 
 /// Extension methods for easily testing `ToolParser` implementations.

@@ -200,13 +200,13 @@ class NcclBroadcast(PPBroadcast):
     def can_defer_recv(self) -> bool:
         from vllm.distributed.parallel_state import get_pp_broadcast_group
 
-        # CPU broadcasts block the host and must precede the next send. The
-        # first receive on a device group initializes its communicator;
+        # CPU and XPU broadcasts block the host and must precede the next send.
+        # The first receive on a device group initializes its communicator;
         # deferring it can block an activation send on a peer that has not
         # joined yet.
         group = get_pp_broadcast_group().device_group
         received = self._recv_group is not None and self._recv_group() is group
-        return self.device.type != "cpu" and received
+        return self.device.type not in ("cpu", "xpu") and received
 
     def send(self, tensors: dict[str, torch.Tensor]) -> None:
         from vllm.distributed.parallel_state import get_pp_broadcast_group
@@ -236,7 +236,8 @@ def create_pp_transport(
 ) -> PPTransport | None:
     """Collective over the PP group. Returns None without PP, and NCCL under
     "nccl", under "auto" on ROCm, or under "auto" when copy engines are not
-    usable on some rank; every rank makes the same choice.
+    usable on some rank; every rank makes the same choice. "mori_io" is never
+    chosen automatically.
 
     Args:
         vllm_config: The engine config.
@@ -259,6 +260,10 @@ def create_pp_transport(
     mode = envs.VLLM_PP_TRANSPORT
     if mode == "nccl":
         return NcclTransport(pp_group, specs)
+    if mode == "mori_io":
+        from vllm.distributed.pp_transport.mori_io import MoriIOTransport
+
+        return MoriIOTransport(pp_group, persistent, specs)
     from vllm.distributed.pp_transport.copy_engine import (
         CopyEngineTransport,
         CopyEngineUnavailable,

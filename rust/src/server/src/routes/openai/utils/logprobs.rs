@@ -108,6 +108,7 @@ pub fn decoded_prompt_logprobs_to_openai(
 /// logprobs arrived: a one-token prompt has none to score, and a request that
 /// ended during prefill got none.
 pub fn prompt_logprobs_to_maps(prompt_logprobs: Option<&DecodedPromptLogprobs>) -> PromptLogprobs {
+    let detokenized = prompt_logprobs.is_some_and(|prompt_logprobs| prompt_logprobs.detokenized);
     let scored_positions =
         prompt_logprobs.map_or(&[][..], |prompt_logprobs| &prompt_logprobs.scored_positions);
     std::iter::once(None)
@@ -122,7 +123,7 @@ pub fn prompt_logprobs_to_maps(prompt_logprobs: Option<&DecodedPromptLogprobs>) 
                             PromptLogprob {
                                 logprob: clamp_logprob(entry.logprob),
                                 rank: entry.rank,
-                                decoded_token: entry.token.clone(),
+                                decoded_token: detokenized.then(|| entry.token.clone()),
                             },
                         )
                     })
@@ -207,7 +208,7 @@ pub fn collected_logprobs_to_openai(
 }
 
 /// Format a token entry as either its decoded string or `token_id:{id}`.
-fn format_token(entry: &DecodedTokenLogprob, as_token_id: bool) -> String {
+pub fn format_token(entry: &DecodedTokenLogprob, as_token_id: bool) -> String {
     if as_token_id {
         format!("token_id:{}", entry.token_id)
     } else {
@@ -297,6 +298,7 @@ mod tests {
         let prompt_logprobs = vllm_text::DecodedPromptLogprobs {
             first_token_id: 10,
             first_token: "first".to_string(),
+            detokenized: true,
             scored_positions: sample_logprobs().positions,
         };
 
@@ -323,6 +325,7 @@ mod tests {
         let prompt_logprobs = vllm_text::DecodedPromptLogprobs {
             first_token_id: 10,
             first_token: "first".to_string(),
+            detokenized: true,
             scored_positions,
         };
 
@@ -419,6 +422,7 @@ mod tests {
         let prompt_logprobs = vllm_text::DecodedPromptLogprobs {
             first_token_id: 10,
             first_token: "first".to_string(),
+            detokenized: true,
             scored_positions: colliding_logprobs().positions,
         };
 

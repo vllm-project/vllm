@@ -30,6 +30,8 @@ Use the same connector name on **both** sides: the two protocols are not
 interchangeable, and a mixed pair fails the request instead of transferring bytes
 neither side can interpret.
 
+See the [MooncakeConnector Compatibility Matrix](mooncake_connector_compatibility.md) for supported features and which settings must match between P and D.
+
 ### Prefiller Node (192.168.0.2)
 
 ```bash
@@ -303,3 +305,9 @@ Refer to these example scripts in the vLLM repository:
 
 - [run_mooncake_connector.sh](../../examples/disaggregated/mooncake_connector/run_mooncake_connector.sh)
 - [mooncake_connector_proxy.py](../../examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py)
+
+The single-host benchmark provides three profiles:
+
+- `demo` (default) runs Qwen2.5-7B-Instruct with TP1 prefill and TP1 decode.
+- `few-large-descriptors` runs Qwen3-32B with TP4 on both sides. Contiguous KV blocks can merge into larger descriptors.
+- `many-small-descriptors` runs Qwen3-32B with TP4 prefill and TP2 decode. Each sender writes part of each destination block, typically producing more, smaller descriptors.
