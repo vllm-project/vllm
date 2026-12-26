@@ -979,7 +979,11 @@ def get_kv_cache_coordinator(
     num_hash_lookahead_tokens: int = 0,
     allow_partial_hash_hits: bool = True,
 ) -> KVCacheCoordinator:
-    if not enable_caching:
+    # Groups that opt out of prefix caching (e.g. bounded-replay sliding
+    # window) can leave no cacheable prefix to look up.
+    if not enable_caching or not any(
+        group.prefix_cacheable for group in kv_cache_config.kv_cache_groups
+    ):
         return KVCacheCoordinatorNoPrefixCache(
             kv_cache_config,
             max_model_len,
