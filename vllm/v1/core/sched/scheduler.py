@@ -1992,6 +1992,24 @@ class Scheduler(SchedulerInterface):
                 len(num_scheduled_tokens)
             ]
 
+        # Only a single-stage engine holds off scheduling ahead of an uncapped
+        # lone-prefill chunk so an arriving request re-engages the cap. PP
+        # overlaps chunks across stages and DP can run lockstep dummy
+        # batches, so both keep schedule-ahead.
+        single_stage = (
+            self.parallel_config.pipeline_parallel_size == 1
+            and self.parallel_config.data_parallel_size == 1
+        )
+        has_uncapped_lone_prefill = (
+            single_stage
+            and self.scheduler_config.long_prefill_token_threshold > 0
+            and long_prefill_token_threshold == 0
+            and any(
+                n > self.scheduler_config.long_prefill_token_threshold
+                for n in num_scheduled_tokens.values()
+            )
+        )
+
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -2020,6 +2038,7 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
+            has_uncapped_lone_prefill=has_uncapped_lone_prefill,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:

@@ -784,8 +784,15 @@ class EngineCore:
         assert len(batch_queue) < self.batch_queue_size
 
         model_executed = False
+        deferred_scheduler_output = None
+        # When flagged, never schedule ahead of an uncapped lone-prefill chunk:
+        # the threshold can only re-engage once the queue drains far enough
+        # for the scheduler to see the new arrival.
+        can_schedule_ahead = self.deferred_step is None and not (
+            batch_queue and batch_queue[0][1].has_uncapped_lone_prefill
+        )
         # Workers need a deferred step's sample_tokens() before the next step.
-        if self.deferred_step is None and self.scheduler.should_schedule():
+        if can_schedule_ahead and self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
