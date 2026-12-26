@@ -500,7 +500,10 @@ def hc_up_gate_mix_triton(
     hidden = xn.shape[1] // 4
     rank = lowrank.shape[1]
     out = xn.new_empty(xn.shape[0], hidden)
-    block_m, block_n, block_k = 64, 128, 32
+    if (envs.VLLM_BATCH_INVARIANT or xn.shape[0] <= 256) and xn.shape[1] % 64 == 0:
+        block_m, block_n, block_k = 32, 64, 32
+    else:
+        block_m, block_n, block_k = 64, 128, 32
     grid = (triton.cdiv(xn.shape[0], block_m) * (xn.shape[1] // block_n),)
     _hc_up_gate_mix_triton_kernel[grid](
         lowrank,
