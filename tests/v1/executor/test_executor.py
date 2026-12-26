@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from torch.backends.cuda import cudnn_sdp_enabled, enable_cudnn_sdp
 
 from vllm.distributed.ec_transfer.ec_connector.utils import ECOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -17,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     KVOutputAggregator,
 )
 from vllm.engine.arg_utils import AsyncEngineArgs, EngineArgs
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.llm_engine import LLMEngine
@@ -124,6 +126,42 @@ class CustomMultiprocExecutor(MultiprocExecutor):
 
 CustomMultiprocExecutorAsync = CustomMultiprocExecutor
 MODEL = "Qwen/Qwen3-0.6B"
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only SDPA backend")
+@pytest.mark.parametrize("backend", ["uni", "mp"])
+def test_llm_keeps_caller_cudnn_sdp(vllm_runner, monkeypatch, tmp_path, backend):
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    config = LlamaConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    LlamaForCausalLM(config).save_pretrained(tmp_path)
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    previous = cudnn_sdp_enabled()
+    try:
+        enable_cudnn_sdp(True)
+        with vllm_runner(
+            str(tmp_path),
+            distributed_executor_backend=backend,
+            enforce_eager=True,
+            skip_tokenizer_init=True,
+            max_model_len=64,
+            max_num_seqs=1,
+            gpu_memory_utilization=0.1,
+            kv_cache_memory_bytes=16 * 1024**2,
+        ) as llm:
+            assert cudnn_sdp_enabled()
+            assert llm.collective_rpc(lambda worker: cudnn_sdp_enabled()) == [False]
+            assert cudnn_sdp_enabled()
+    finally:
+        enable_cudnn_sdp(previous)
 
 
 def test_custom_executor_type_checking():
