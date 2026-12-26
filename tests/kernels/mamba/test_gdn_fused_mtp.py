@@ -559,7 +559,7 @@ def test_forward_norms_strided_gate_like_per_head_rows(
         num_tokens, config.hidden_size, dtype=torch.bfloat16, device=device
     )
 
-    projections, norm_calls = [], []
+    projections, norm_calls, out_proj_inputs = [], [], []
     layer_norm_fwd = layernorm_guard.layer_norm_fwd
 
     def record_norm(x, *args, z, **kwargs):
@@ -592,16 +592,61 @@ def test_forward_norms_strided_gate_like_per_head_rows(
         layer.in_proj_qkvz.register_forward_hook(
             lambda module, args, output: projections.append(output[0])
         )
+        layer.out_proj.register_forward_pre_hook(
+            lambda module, args: out_proj_inputs.append(args[0])
+        )
         monkeypatch.setattr(layernorm_guard, "layer_norm_fwd", record_norm)
         layer.forward_cuda(hidden)
 
-    (qkvz,), ((x, z, out),) = projections, norm_calls
+    (qkvz,), ((x, z, out),), (out_proj_in,) = projections, norm_calls, out_proj_inputs
     assert z.data_ptr() == qkvz[:, CONV_DIM:].data_ptr()
     assert x.shape[0] == num_tokens
     if num_tokens > 1:
         assert z.stride(0) > HV * V
     n = metadata.num_actual_tokens
     torch.testing.assert_close(out.view_as(ref)[:n], ref[:n], atol=0, rtol=0)
+    torch.testing.assert_close(out_proj_in.view_as(ref)[:n], ref[:n], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")
+@torch.inference_mode()
+def test_strided_gated_norm_after_gate_matches_per_head_rows(monkeypatch) -> None:
+    """Strided 3D gate with `norm_before_gate=False` matches `[T * H, V]` rows."""
+    from vllm.model_executor.layers.layernorm import _fla_rms_norm_gated
+    from vllm.third_party.flash_linear_attention.ops import layernorm_guard
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    num_tokens = 8
+    qkvz = torch.randn(
+        num_tokens, CONV_DIM + HV * V, dtype=torch.bfloat16, device=device
+    )
+    gate = qkvz[:, CONV_DIM:].view(num_tokens, HV, V)
+    x = torch.randn(num_tokens, HV, V, dtype=torch.bfloat16, device=device)
+    weight = torch.randn(V, dtype=torch.bfloat16, device=device) + 1.0
+
+    seen_z = []
+    layer_norm_fwd = layernorm_guard.layer_norm_fwd
+
+    def record_norm(*args, z, **kwargs):
+        seen_z.append(z)
+        return layer_norm_fwd(*args, z=z, **kwargs)
+
+    monkeypatch.setattr(layernorm_guard, "layer_norm_fwd", record_norm)
+    out = _fla_rms_norm_gated(x, gate, weight, EPS, None, False, "silu")
+    ref = rmsnorm_fn(
+        x.view(-1, V),
+        weight,
+        None,
+        z=gate.reshape(-1, V).contiguous(),
+        eps=EPS,
+        norm_before_gate=False,
+        activation="silu",
+    ).view_as(x)
+    assert len(seen_z) == 1
+    assert seen_z[0].data_ptr() == gate.data_ptr()
+    assert seen_z[0].stride(0) > HV * V
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")

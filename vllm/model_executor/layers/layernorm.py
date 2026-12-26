@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Custom normalization layers."""
 
-from contextlib import nullcontext
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -508,6 +506,7 @@ def _fla_rms_norm_gated(
         and group_size is None
         and z is not None
         and x.ndim == 3
+        and x.shape[1] <= 65535
         and z.shape == x.shape
         and x.is_contiguous()
         and z.stride(-1) == 1
@@ -517,8 +516,7 @@ def _fla_rms_norm_gated(
     ):
         # A row per token, a group per head: reads a strided gate in place.
         num_tokens, num_heads, head_dim = x.shape
-        index = x.device.index
-        with nullcontext() if index is None else torch.accelerator.device_index(index):
+        with torch.accelerator.device_index(x.device.index):
             y, _, _ = layer_norm_fwd(
                 x.view(num_tokens, num_heads * head_dim),
                 weight.expand(num_heads, head_dim),
