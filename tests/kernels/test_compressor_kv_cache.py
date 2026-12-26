@@ -1479,6 +1479,330 @@ def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache
     assert not main_cache.view(torch.uint8).any()
 
 
+def _make_v41_test_compressor(compress_ratio: int, device: str, with_caches: bool):
+    from transformers import DeepseekV3Config
+
+    from tests.config_utils import create_test_vllm_config
+    from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+    from vllm.config import DeviceConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
+    from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
+    from vllm.models.deepseek_v41.compressor import DeepseekCompressor
+
+    hf_config = DeepseekV3Config(
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        qk_rope_head_dim=64,
+        rms_norm_eps=1e-6,
+    )
+    vllm_config = create_test_vllm_config(
+        hf_config,
+        model_config_kwargs={"dtype": torch.bfloat16},
+        device_config=DeviceConfig(device=device),
+    )
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        set_current_vllm_config(vllm_config),
+    ):
+        main_cache_layer = (
+            DeepseekV4IndexerCache(
+                head_dim=584,
+                dtype=torch.uint8,
+                prefix="attn",
+                cache_config=vllm_config.cache_config,
+                compress_ratio=compress_ratio,
+            )
+            if with_caches
+            else None
+        )
+        rotary = (
+            RotaryEmbedding(
+                head_size=512,
+                rotary_dim=64,
+                max_position_embeddings=64,
+                base=10000,
+                is_neox_style=False,
+                dtype=torch.float32,
+            ).to(device)
+            if with_caches
+            else None
+        )
+        compressor = DeepseekCompressor(
+            vllm_config,
+            compress_ratio=compress_ratio,
+            hidden_size=256,
+            head_dim=512,
+            prefix="attn.compressor",
+            k_cache_prefix="attn",
+        ).to(device)
+    return vllm_config, compressor, main_cache_layer, rotary
+
+
+@pytest.mark.parametrize("compress_ratio", [1, 2])
+def test_v41_compressor_zero_initializes_unmapped_latent_rows(compress_ratio: int):
+    """Unwritten rows of `DeepseekCompressor.forward` must be deterministic zeros,
+    not recycled `int32(-1)` (`-NaN` in BF16) allocator bytes."""
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.models.deepseek_v41.compressor import CompressorMetadata
+    from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadata
+
+    torch.manual_seed(0)
+    device = "cuda" if current_platform.is_cuda_alike() else "cpu"
+    _, compressor, _, _ = _make_v41_test_compressor(compress_ratio, device, False)
+
+    empty_i64 = torch.empty(0, dtype=torch.int64, device=device)
+    empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
+    query_start_loc = torch.zeros(1, dtype=torch.int32, device=device)
+    if compressor.state_cache is not None:
+        compressor.state_cache.bind_kv_cache(
+            torch.zeros(
+                (2, 1, compressor.state_cache.block_size, 1024),
+                dtype=torch.float32,
+                device=device,
+            )
+        )
+    metadata: dict[str, object] = {
+        "attn": DeepseekV4FlashMLAMetadata(
+            num_reqs=0,
+            max_query_len=0,
+            max_seq_len=0,
+            num_actual_tokens=0,
+            query_start_loc=query_start_loc,
+            slot_mapping=empty_i64,
+            block_table=torch.zeros((0, 1), dtype=torch.int32, device=device),
+            req_id_per_token=empty_i32,
+            block_size=64,
+            topk_tokens=64,
+        ),
+    }
+    if compressor.state_cache is not None:
+        metadata[compressor.state_cache.prefix] = CompressorMetadata(
+            slot_mapping=empty_i64,
+            query_start_loc=query_start_loc,
+            token_to_req_indices=empty_i32,
+        )
+
+    num_tokens = 4
+    kv_score = torch.randn(
+        num_tokens, 512 * compress_ratio, dtype=torch.float32, device=device
+    )
+    positions = torch.arange(num_tokens, dtype=torch.int64, device=device)
+    wk = torch.randn(128, 512, dtype=torch.bfloat16, device=device)
+
+    # Seed the allocator free list with int32(-1) (0xFFFFFFFF -> BF16 -NaN).
+    poison = [
+        torch.empty(num_tokens, 512, dtype=torch.bfloat16, device=device)
+        for _ in range(64)
+    ]
+    for buf in poison:
+        buf.view(torch.int32).fill_(-1)
+    del poison
+
+    with override_forward_context(ForwardContext({}, metadata, {})):
+        latent = compressor(kv_score, positions)
+
+    assert latent is not None
+    assert torch.isfinite(latent).all()
+    assert torch.equal(latent, torch.zeros_like(latent))
+    k_pre = torch.nn.functional.linear(latent, wk)
+    assert torch.isfinite(k_pre).all()
+    assert torch.equal(k_pre, torch.zeros_like(k_pre))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
+@pytest.mark.parametrize("compress_ratio", [1, 2])
+@pytest.mark.parametrize("use_graph", [False, True])
+def test_v41_compressor_null_block_latent_and_cache_writes_are_finite(
+    compress_ratio: int, use_graph: bool
+):
+    """Requests on null block 0 (`state_slot == -1`), open-group tokens, and
+    padded rows must produce zero latents and never inject NaNs into `wk` or
+    downstream compressed/indexer KV cache inserts."""
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.models.deepseek_v41.common.ops.indexer_k_store import (
+        indexer_k_norm_rope_store,
+    )
+    from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
+    from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadata
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    torch.manual_seed(0)
+    device = "cuda"
+    vllm_config, compressor, main_cache_layer, rotary = _make_v41_test_compressor(
+        compress_ratio, device, True
+    )
+    assert main_cache_layer is not None and rotary is not None
+
+    cache_block = 64
+    main_cache = torch.zeros((2, 1, cache_block, 584), dtype=torch.uint8, device=device)
+    main_cache_layer.bind_kv_cache(main_cache)
+    index_cache = torch.zeros(
+        (2, 1, cache_block, 132), dtype=torch.uint8, device=device
+    )
+
+    # Request 0: 4 tokens on null block 0 (warmup redirect_writes_to_null_block).
+    # Request 1: 2 tokens on physical block 1 (pos 0 open for CR2, pos 1 closed).
+    # Trailing 2 tokens: unmapped batch padding (num_actual_tokens=6 < 8).
+    num_actual, num_tokens = 6, 8
+    query_start_loc = torch.tensor([0, 4, 6], dtype=torch.int32, device=device)
+    positions = torch.tensor([0, 1, 2, 3, 0, 1, 0, 0], dtype=torch.int64, device=device)
+    req_ids = torch.tensor([0, 0, 0, 0, 1, 1], dtype=torch.int32, device=device)
+    block_table = torch.tensor([[0], [1]], dtype=torch.int32, device=device)
+
+    if compress_ratio == 2:
+        # Null-block warmup maps compressed/indexer slots into block 0 while
+        # _ring_slot_mapping_kernel sets state_slot = -1 for block 0.
+        main_slots = torch.tensor([-1, 0, -1, 1, -1, cache_block], device=device)
+    else:
+        main_slots = torch.tensor(
+            [-1, -1, -1, -1, cache_block, cache_block + 1], device=device
+        )
+    index_slots = torch.tensor(
+        [-1, 0, -1, 1, -1, cache_block]
+        if compress_ratio == 2
+        else [0, 1, 2, 3, cache_block, cache_block + 1],
+        dtype=torch.int64,
+        device=device,
+    )
+
+    metadata: dict[str, object] = {
+        "attn": DeepseekV4FlashMLAMetadata(
+            num_reqs=2,
+            max_query_len=4,
+            max_seq_len=4,
+            num_actual_tokens=num_actual,
+            query_start_loc=query_start_loc,
+            slot_mapping=main_slots,
+            block_table=block_table,
+            req_id_per_token=req_ids,
+            block_size=cache_block,
+            topk_tokens=64,
+        ),
+    }
+    if compressor.state_cache is not None:
+        capacity = compressor.state_cache.block_size
+        compressor.state_cache.bind_kv_cache(
+            torch.zeros((3, 1, capacity, 1024), dtype=torch.float32, device=device)
+        )
+        spec = compressor.state_cache.get_kv_cache_config(vllm_config).spec
+        builder = CompressorMetadataBuilder(
+            spec, [compressor.state_cache.prefix], vllm_config, torch.device(device)
+        )
+        common = CommonAttentionMetadata(
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc.cpu(),
+            seq_lens=torch.tensor([4, 2], dtype=torch.int32, device=device),
+            num_reqs=2,
+            num_actual_tokens=num_actual,
+            max_query_len=4,
+            max_seq_len=4,
+            block_table_tensor=block_table,
+            slot_mapping=torch.full(
+                (num_tokens,), -1, dtype=torch.int64, device=device
+            ),
+            positions=positions,
+        )
+        state_meta = builder.build(0, common)
+        assert state_meta.slot_mapping[:4].tolist() == [-1, -1, -1, -1]
+        assert state_meta.slot_mapping[6:].tolist() == [-1, -1]
+        metadata[compressor.state_cache.prefix] = state_meta
+
+    kv_score = torch.randn(
+        num_tokens, 512 * compress_ratio, dtype=torch.float32, device=device
+    )
+    wk = torch.randn(128, 512, dtype=torch.bfloat16, device=device)
+    k_norm_weight = torch.ones(128, dtype=torch.bfloat16, device=device)
+    latent_out = torch.empty(num_tokens, 512, dtype=torch.bfloat16, device=device)
+    k_pre_out = torch.empty(num_tokens, 128, dtype=torch.bfloat16, device=device)
+    context = ForwardContext({}, metadata, {})
+
+    def step():
+        poison = torch.empty(num_tokens, 512, dtype=torch.bfloat16, device=device)
+        poison.view(torch.int32).fill_(-1)
+        del poison
+        with override_forward_context(context):
+            latent = compressor(kv_score, positions)
+            assert latent is not None
+            compressor.insert_cache(latent, positions, rotary)
+        latent_out.copy_(latent)
+        k_pre = torch.nn.functional.linear(latent, wk)
+        k_pre_out.copy_(k_pre)
+        indexer_k_norm_rope_store(
+            k_pre,
+            positions,
+            rotary.cos_sin_cache,
+            k_norm_weight,
+            1e-6,
+            index_cache.squeeze(1),
+            index_slots,
+            compress_ratio,
+            use_fp4_cache=False,
+        )
+
+    step()
+    graph = None
+    if use_graph:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            step()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            step()
+
+    for _ in range(2):
+        kv_score.normal_()
+        main_cache.zero_()
+        index_cache.zero_()
+        if graph is None:
+            step()
+        else:
+            graph.replay()
+
+        assert torch.isfinite(latent_out).all()
+        assert torch.isfinite(k_pre_out).all()
+        valid_rows = [5] if compress_ratio == 2 else [4, 5]
+        unwritten = [t for t in range(num_tokens) if t not in valid_rows]
+        assert torch.equal(
+            latent_out[unwritten], torch.zeros_like(latent_out[unwritten])
+        )
+        assert torch.equal(k_pre_out[unwritten], torch.zeros_like(k_pre_out[unwritten]))
+
+        if compress_ratio == 2:
+            group = kv_score[4:6]
+            pooled = (group[:, :512] * group[:, 512:].softmax(0)).sum(0)
+        else:
+            pooled = kv_score[5]
+        expected = (
+            pooled
+            * torch.rsqrt(pooled.square().mean() + 1e-6)
+            * compressor.norm.weight.float()
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(latent_out[5], expected, rtol=4e-3, atol=1e-6)
+
+        # Null block 0 receives finite zero records (never NaN) in both caches.
+        main_page = main_cache[0, 0].view(-1)
+        for row in range(2):
+            null_rope = main_page[row * 576 + 448 : (row + 1) * 576].view(
+                torch.bfloat16
+            )
+            assert torch.isfinite(null_rope).all()
+            assert torch.equal(null_rope, torch.zeros_like(null_rope))
+        if compress_ratio == 2:
+            assert (
+                main_page[cache_block * 576 : cache_block * 576 + 7].tolist()
+                == [105] * 7
+            )
+        index_page = index_cache[0, 0].view(-1)
+        assert not index_page[: cache_block * 128].any()
+        assert index_page[cache_block * 128 : cache_block * 128 + 8].any()
+        assert index_cache[1, 0].any()
+
+
 def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
     """PCP compresses locally and publishes the gathered latent to both caches."""
     from vllm.forward_context import ForwardContext, override_forward_context
