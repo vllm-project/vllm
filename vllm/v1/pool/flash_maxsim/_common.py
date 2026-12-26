@@ -3,6 +3,8 @@
 """Shared utilities for flash-maxsim kernels: padding, autotune configs,
 and pruning."""
 
+import torch
+
 from vllm.triton_utils import triton
 
 
@@ -52,23 +54,33 @@ def _smem_budget() -> int:
 def _prune_configs(configs, named_args, **kwargs):
     """Reject configs that exceed the GPU's shared-memory budget.
 
-    BLOCK_Q and BLOCK_D load fp16 tiles of size [BLOCK_*, d_pad] — the
-    kernels index with `tl.arange(0, d_pad)`, so the estimate must use
-    the padded dimension, not the real one (d=513 pads to 1024 and
-    nearly doubles the tile) — and the [BLOCK_Q, BLOCK_D] score tile is
-    fp32.  Total:
-        (BLOCK_Q*d_pad + BLOCK_D*d_pad)*2 + BLOCK_Q*BLOCK_D*4 bytes.
+    The kernel loads padded query and document tiles before the fp16
+    dot product. Account for the source dtype of the document tile and
+    the fp32 score tile. For example, d=513 pads to 1024.
     """
     Lq = named_args.get("Lq", 32)
     d_pad = named_args.get("d_pad")
     if d_pad is None:
         d_pad = _next_pow2(max(named_args.get("d", 128), 16))
     smem_limit = _smem_budget()
+    docs = named_args.get("D_ptr")
+    doc_bytes = docs.element_size() if docs is not None else 2
 
     def _est(cfg):
         bq = cfg.kwargs["BLOCK_Q"]
         bd = cfg.kwargs["BLOCK_D"]
-        return (bq * d_pad + bd * d_pad) * 2 + bq * bd * 4
+        return (2 * bq + doc_bytes * bd) * d_pad + bq * bd * 4
+
+    # Only short, narrow queries pass non-fp16 documents. A single query
+    # block casts each tile once and avoids benchmarking on the first request.
+    if docs is not None and docs.dtype != torch.float16:
+        for cfg in configs:
+            if (
+                cfg.kwargs["BLOCK_Q"] == 32
+                and cfg.kwargs["BLOCK_D"] == 64
+                and _est(cfg) <= smem_limit
+            ):
+                return [cfg]
 
     pruned = []
     for cfg in configs:
