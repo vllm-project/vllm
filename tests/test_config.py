@@ -50,7 +50,7 @@ from vllm.config import (
 from vllm.config.compilation import CompilationMode, CUDAGraphMode, PassConfig
 from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
-from vllm.config.mamba import MambaBackendEnum
+from vllm.config.mamba import MambaBackendEnum, MambaConfig
 from vllm.config.profiler import ProfilerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
@@ -3182,6 +3182,55 @@ def test_engram_hash_tracks_execution_options():
         EngramConfig(disk_offload=True),
     ]
     assert len({hash_config(config) for config in configs}) == len(configs)
+
+
+def test_mamba_hash_tracks_execution_options(monkeypatch):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability_family",
+        lambda family, *args, **kwargs: family == 100,
+    )
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    configs = [
+        MambaConfig(),
+        MambaConfig(backend=MambaBackendEnum.FLASHINFER),
+        MambaConfig(backend=MambaBackendEnum.FLASHINFER, ssu_algorithm="simple"),
+        MambaConfig(enable_stochastic_rounding=True),
+        MambaConfig(stochastic_rounding_philox_rounds=4),
+        MambaConfig(prefill_backend=MambaBackendEnum.FLASHINFER),
+    ]
+    assert len({hash_config(config) for config in configs}) == len(configs)
+
+
+def test_vllm_config_hash_covers_mamba_config(monkeypatch):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability_family",
+        lambda family, *args, **kwargs: family == 100,
+    )
+    # Two configs that differ only in the Mamba settings select different
+    # selective-state-update kernels, so they must not share an AOT/compile
+    # cache identity. Without hashing mamba_config these collide.
+    base = VllmConfig()
+    flashinfer = VllmConfig(
+        mamba_config=MambaConfig(backend=MambaBackendEnum.FLASHINFER)
+    )
+    philox = VllmConfig(mamba_config=MambaConfig(stochastic_rounding_philox_rounds=4))
+    prefill = VllmConfig(
+        mamba_config=MambaConfig(prefill_backend=MambaBackendEnum.FLASHINFER)
+    )
+    hashes = {
+        hash_config(base),
+        hash_config(flashinfer),
+        hash_config(philox),
+        hash_config(prefill),
+    }
+    assert len(hashes) == 4
 
 
 @pytest.mark.parametrize("port", [1, 29550, 65535])
