@@ -1,15 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import pytest
+import requests
+from PIL import Image
 
 import vllm
 from tests.conftest import VllmRunner
+from tests.utils import RemoteOpenAIServer
 from vllm.assets.image import ImageAsset
 from vllm.lora.request import LoRARequest
+from vllm.multimodal.utils import encode_image_url
 from vllm.platforms import current_platform
 from vllm.sampling_params import BeamSearchParams
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
 @dataclass(slots=True)
@@ -277,6 +285,81 @@ def test_qwen3vl_vision_lora(
                 expected_outputs=EXPECTED_OUTPUTS,
                 lora_id=lora_id,
             )
+
+
+class _EncoderCacheInspection:
+    model_runner: "GPUModelRunner"
+
+    def encoder_cache_keys(self) -> list[str]:
+        cache = self.model_runner.encoder_cache
+        assert cache is not None
+        return list(cache.encoder_outputs)
+
+
+def test_static_language_loras_reuse_vision_encoder(
+    qwen25vl_lora_files, qwen25vl_vision_lora_files
+):
+    args = [
+        "--enforce-eager",
+        "--enable-lora",
+        "--enable-tower-connector-lora",
+        "--worker-extension-cls",
+        "tests.lora.test_qwenvl._EncoderCacheInspection",
+        "--enable-prefix-caching",
+        "--max-loras",
+        "3",
+        "--max-lora-rank",
+        "8",
+        "--max-num-seqs",
+        "2",
+        "--max-model-len",
+        "4096",
+        "--mm-processor-cache-gb",
+        "0",
+        "--limit-mm-per-prompt",
+        '{"image": 1, "video": 0}',
+        "--lora-modules",
+        f"first={qwen25vl_lora_files}",
+        f"second={qwen25vl_lora_files}",
+        f"vision={qwen25vl_vision_lora_files}",
+    ]
+    image_url = encode_image_url(Image.new("RGB", (224, 224), color="white"))
+    with RemoteOpenAIServer(
+        QWEN25VL_MODEL_PATH,
+        args,
+        env_dict={"VLLM_SERVER_DEV_MODE": "1", "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "0"},
+    ) as server:
+        client = server.get_client()
+        completions = {}
+        keys = {}
+        for adapter in ("first", "second", "vision"):
+            completion = client.chat.completions.create(
+                model=adapter,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                            {"type": "text", "text": "Describe the image."},
+                        ],
+                    }
+                ],
+                temperature=0,
+                max_tokens=1,
+                extra_body={"cache_salt": f"request-{adapter}"},
+            )
+            completions[adapter] = completion.choices[0].message.content
+            response = requests.post(
+                server.url_for("collective_rpc"),
+                json={"method": "encoder_cache_keys"},
+                timeout=30,
+            )
+            response.raise_for_status()
+            keys[adapter] = set(response.json()["results"][0])
+        assert len(keys["first"]) == 1
+        assert keys["second"] == keys["first"]
+        assert keys["second"] < keys["vision"]
+        assert completions["second"] == completions["first"]
 
 
 def test_qwen2vl_multiple_lora_types(
