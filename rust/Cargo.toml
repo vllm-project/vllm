@@ -160,6 +160,7 @@ tower-http = { version = "0.6.8", features = [
     "trace",
 ] }
 tracing = { version = "0.1.44", features = ["release_max_level_debug"] }
+tracing-appender = "0.2.6"
 tracing-log = "0.2.0"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 trait-set = "0.3.0"

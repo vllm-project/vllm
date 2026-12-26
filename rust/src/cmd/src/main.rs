@@ -147,13 +147,15 @@ fn main() -> ExitCode {
         .context("failed to build Tokio runtime")
         .and_then(|runtime| runtime.block_on(async_main(cli)));
 
-    match result {
+    let exit_code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!("process failed with error: {:#?}", error.as_report());
             ExitCode::FAILURE
         }
-    }
+    };
+    vllm_tracing::flush_tracing();
+    exit_code
 }
 
 /// The model families `vllm-rs` serves.

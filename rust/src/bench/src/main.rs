@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
         .build()
         .context("Failed to build tokio runtime")?;
 
-    match cli.command {
+    let result = match cli.command {
         Some(Command::MmProcessor(args)) => {
             let (timing_layer, timing_stats) = vllm_chat::mm_timing_layer();
             vllm_tracing::init_tracing_with("Bench", LogLevel::from_env(), timing_layer);
@@ -49,5 +49,7 @@ fn main() -> anyhow::Result<()> {
             vllm_tracing::init_tracing("Bench", LogLevel::from_env(), LogFormatter::Text);
             runtime.block_on(vllm_bench::run(cli.args))
         }
-    }
+    };
+    vllm_tracing::flush_tracing();
+    result
 }
