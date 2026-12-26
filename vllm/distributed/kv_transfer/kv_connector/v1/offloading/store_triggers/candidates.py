@@ -65,8 +65,9 @@ def select_store_candidates(
             not store yet.
 
     Returns:
-        The keys and positions of the reachable chunks, and the chunk range of
-        each group, or None if no group can advance.
+        Return None only for a running request when no group can advance.
+        Otherwise return the reachable chunks and each group's range. A drain
+        needs the ranges to report dropped chunks even when no keys remain.
 
     """
     blocks_per_chunk = config.blocks_per_chunk
@@ -84,8 +85,10 @@ def select_store_candidates(
     num_offloadable_tokens = req_status.num_offloadable_tokens(num_tokens_after_batch)
     # At finish, a sliding-window group can revisit an earlier tail.
     if not finished and all(
-        start >= num_offloadable_tokens // group.tokens_per_chunk
-        for group, start in zip(config.kv_group_configs, start_chunk_idxs)
+        start >= req_status.storable_chunks(group, state, num_offloadable_tokens)
+        for group, state, start in zip(
+            config.kv_group_configs, req_status.group_states, start_chunk_idxs
+        )
     ):
         return None
 

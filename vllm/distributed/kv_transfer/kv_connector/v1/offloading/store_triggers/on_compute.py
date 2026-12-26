@@ -179,9 +179,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         return next_idxs
 
     @staticmethod
-    def _advance_stored_idx(next_idxs: list[int], candidates: StoreCandidates) -> None:
+    def _advance_stored_idx(
+        next_idxs: list[int], group_store_ranges: Sequence[tuple[int, int]]
+    ) -> None:
         # The finish-time clamp can lower the end below the stored progress.
-        for i, (_, end) in enumerate(candidates.group_ranges):
+        for i, (_, end) in enumerate(group_store_ranges):
             next_idxs[i] = max(next_idxs[i], end)
 
     @override
@@ -287,6 +289,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             next_idxs,
         )
         if candidates is None:
+            # Only the drain path checks the done flag.
             return _OfferResult(True)
 
         dropped = (
@@ -298,7 +301,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         group_store_ranges = candidates.group_ranges
 
         if not new_offload_keys:
-            self._advance_stored_idx(next_idxs, candidates)
+            self._advance_stored_idx(next_idxs, group_store_ranges)
             return _OfferResult(True, dropped)
 
         store_output = sink.prepare_store(
@@ -337,7 +340,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 "A key is both stored and retried"
             )
 
-        self._advance_stored_idx(next_idxs, candidates)
+        self._advance_stored_idx(next_idxs, group_store_ranges)
         if not store_output.keys_to_store:
             return _OfferResult(not store_output.keys_to_retry, dropped)
 
