@@ -11,10 +11,12 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
 )
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import (
     get_mixture_of_experts_model,
     is_mixture_of_experts,
 )
+from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.models.deepseek_v4.nvidia.dspark import DSparkDeepseekV4ForCausalLM
 from vllm.models.deepseek_v4.nvidia.model import (
     DeepseekV4ForCausalLM,
@@ -236,6 +238,29 @@ def test_deepseek_v4_moe_preserves_configured_hash_layers(v41_moe_config):
     assert moe.gate.e_score_correction_bias is None
     with pytest.raises(ValueError, match="hash MoE routing requires input_ids"):
         moe(torch.zeros(1, 128))
+
+
+@pytest.mark.parametrize("invalid_id", [-1, 8])
+def test_deepseek_v4_rejects_out_of_range_hash_expert_ids(v41_moe_config, invalid_id):
+    config = v41_moe_config.model_config.hf_config
+    config.vocab_size = 32
+    with torch.device("cuda"):
+        moe = DeepseekV4MoE(
+            v41_moe_config, prefix="model.layers.0.ffn", num_hash_layers=1
+        )
+    table = moe.gate.tid2eid
+    valid_ids = torch.tensor([0, 7], dtype=table.dtype).expand_as(table).clone()
+
+    loader = AutoWeightsLoader(moe)
+    loader.load_weights([("gate.tid2eid", valid_ids)])
+    finalize_model_weights(moe)
+    torch.testing.assert_close(table.cpu(), valid_ids)
+
+    invalid_ids = valid_ids.clone()
+    invalid_ids[0, 0] = invalid_id
+    loader.load_weights([("gate.tid2eid", invalid_ids)])
+    with pytest.raises(ValueError, match=r"gate\.tid2eid expert IDs must be in"):
+        finalize_model_weights(moe)
 
 
 @requires_mega_moe_gpu
