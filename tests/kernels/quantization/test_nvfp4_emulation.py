@@ -1051,3 +1051,44 @@ def test_dequantize_nvfp4_moe_weights_chunked_matches_full(
     assert chunks[-1][0].stop == num_experts
     assert torch.equal(torch.cat([c[1] for c in chunks]), expected_w13)
     assert torch.equal(torch.cat([c[2] for c in chunks]), expected_w2)
+
+
+@pytest.mark.parametrize("k", [16, 32, 48, 64, 96, 352])
+def test_dequantize_swizzled_scale_padding(k: int):
+    # Row zero occupies the first four entries of each 128x4 scale tile.
+    blocks = k // 16
+    tiles = (blocks + 3) // 4
+    scales = torch.arange(4 * tiles, dtype=torch.float32) % 8 + 1
+    swizzled = torch.zeros(tiles, 128, 4, dtype=torch.float32)
+    swizzled[:, 0] = scales.view(tiles, 4)
+    # Each 0x22 byte holds two E2M1 values of +1.
+    actual = dequantize_to_dtype(
+        torch.full((1, k // 2), 0x22, dtype=torch.uint8),
+        swizzled.reshape(128, -1).to(torch.float8_e4m3fn),
+        torch.tensor(1.0),
+        torch.float32,
+    )
+    expected = scales[:blocks].repeat_interleave(16).unsqueeze(0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("m", [127, 128, 129])
+@pytest.mark.parametrize("k", [32, 64, 96])
+def test_dequantize_swizzled_batch_padding(m: int, k: int):
+    packed = torch.full((2, m, k // 2), 0x22, dtype=torch.uint8)
+    padded_m = (m + 127) // 128 * 128
+    padded_blocks = (k + 63) // 64 * 4
+    swizzled = torch.zeros(2, padded_m, padded_blocks)
+    # The first block of row zero starts each independently padded batch.
+    swizzled[:, 0, 0] = torch.tensor([1.0, 2.0])
+    swizzled = swizzled.to(torch.float8_e4m3fn)
+    scales = torch.tensor([1.0, 3.0])
+
+    expected = torch.stack(
+        [
+            dequantize_to_dtype(packed[i], swizzled[i], scales[i], torch.float32)
+            for i in range(2)
+        ]
+    )
+    actual = dequantize_to_dtype(packed, swizzled, scales, torch.float32)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
