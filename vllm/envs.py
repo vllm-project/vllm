@@ -352,6 +352,8 @@ if TYPE_CHECKING:
     VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
     VLLM_RELOAD_MODE: Literal["auto", "layerwise", "direct"] = "auto"
     VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS: int = 0
+    VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES: int = 28 * 1024
+    VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION: float = 0.0
     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
     VLLM_DISABLE_LOG_LOGO: bool = False
     VLLM_ENABLE_CUDA_COMPATIBILITY: bool = False
@@ -2467,6 +2469,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rocm 7.14/7.15 when batch copy is optimized; CUDA uncapped). Set >0 to override.
     "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS": lambda: int(
         os.getenv("VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS", "0")
+    ),
+    # CPU-to-GPU copies with a page size at or above this threshold use DMA.
+    # The default is 28 KiB.
+    "VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES": lambda: int(
+        os.getenv("VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES", str(28 * 1024))
+    ),
+    # By default (0), Triton launches 12 programs with 4 warps each.
+    # A positive fraction (e.g. 0.1) selects 8 warps and sizes the grid
+    # from the device's resident block budget, capped at 100%. Larger grids
+    # can speed up copies at the expense of concurrent GEMMs.
+    "VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION": lambda: float(
+        os.getenv("VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION", "0.0")
     ),
     # On WSL2 with a compatible kernel (>= 4.19.121), pinned memory is
     # supported but disabled by default due to a small performance regression.

@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -27,16 +28,24 @@ from vllm.v1.kv_offload.cpu.platforms.base import (
 
 logger = init_logger(__name__)
 
-# Triton fast path constants, tuned empirically on H100 (PCIe Gen5):
-#   NUM_SMS         - smallest SM slice within 5% of peak bandwidth at the
-#                     8-32 KB block sizes that matter in practice
-#   THRESHOLD_BYTES - max payload per descriptor where Triton beats DMA; above
-#                     this the C++ cuMemcpyBatchAsync path takes the lead
-#   MIN_N           - minimum batch size where Triton's per-launch cost is
-#                     amortized; below this DMA wins
-NUM_SMS = 12
-THRESHOLD_BYTES = 28 * 1024
+# Small batches cannot amortize the Triton launch cost.
+THRESHOLD_BYTES = envs.VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES
 MIN_N = 16
+OCCUPANCY_FRACTION = envs.VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION
+
+
+@functools.cache
+def _resolve_launch(device_index: int) -> tuple[int, int]:
+    """Return the program count and warps per program for CPU-to-GPU copies."""
+    if OCCUPANCY_FRACTION <= 0:
+        return 12, 4
+
+    props = torch.cuda.get_device_properties(device_index)
+    num_warps = 8
+    blocks_per_sm = max(1, props.max_threads_per_multi_processor // (32 * num_warps))
+    fraction = min(OCCUPANCY_FRACTION, 1.0)
+    programs = int(fraction * props.multi_processor_count * blocks_per_sm)
+    return max(1, programs), num_warps
 
 
 @triton.jit
@@ -86,12 +95,14 @@ def swap_blocks_batch(
             is_src_access_order_any=is_src_access_order_any,
         )
         return
-    _swap_blocks_kernel[(min(NUM_SMS, n),)](
+    programs, num_warps = _resolve_launch(torch.accelerator.current_device_index())
+    _swap_blocks_kernel[(min(programs, n),)](
         src_addrs.to("cuda", non_blocking=True),
         dst_addrs.to("cuda", non_blocking=True),
         sizes.to("cuda", non_blocking=True),
         n,
         BYTES_PER_CHUNK=bytes_per_chunk,
+        num_warps=num_warps,
     )
 
 
