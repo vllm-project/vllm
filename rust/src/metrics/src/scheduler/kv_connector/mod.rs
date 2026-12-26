@@ -293,8 +293,8 @@ mod tests {
         assert!(matches!(
             decode(umbp.clone()),
             KvConnectorStats::Umbp(stats)
-                if stats.0["load"].num_bytes == 4096
-                    && stats.0.contains_key("future_operation")
+                if stats.transfers["load"].num_bytes == 4096
+                    && stats.transfers.contains_key("future_operation")
         ));
         // A newer child payload must not drop its siblings.
         assert!(matches!(

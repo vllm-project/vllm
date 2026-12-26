@@ -32,6 +32,7 @@ from ..data import (
     TransferJobState,
     TransferJobStatus,
 )
+from ..stats import Rank, lookup_rpc_times
 from .base import IUMBPRuntime, UMBPSchedulerHandle, UMBPWorkerHandle
 from .factory import UMBPRuntimeConfig
 
@@ -212,12 +213,23 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
                 response += chunk
             return msgspec.json.decode(response or b"[]")
 
+    def _lookup_rank(self, rank: Rank, keys: Sequence[str]) -> Any:
+        path = self._paths[rank]
+        samples = lookup_rpc_times.get()
+        if samples is None:
+            return self._request(path, keys)
+        start = time.perf_counter_ns()
+        try:
+            return self._request(path, keys)
+        finally:
+            samples.append((rank, time.perf_counter_ns() - start))
+
     def lookup(self, keys: Sequence[str]) -> Sequence[bool | None]:
         unavailable: list[tuple[int, int, int, int]]
         if len(self._paths) == 1:
-            rank, path = next(iter(self._paths.items()))
+            rank = next(iter(self._paths))
             try:
-                values = self._request(path, keys)
+                values = self._lookup_rank(rank, keys)
                 if len(values) != len(keys):
                     raise ValueError("lookup returned an invalid result length")
                 return self._lookup_result(keys, [bool(value) for value in values], [])
@@ -243,9 +255,8 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
                 keys_by_rank.setdefault(key_rank, []).append((index, key))
         unavailable = []
         for rank, indexed_keys in keys_by_rank.items():
-            path = self._paths[rank]
             try:
-                values = self._request(path, [key for _, key in indexed_keys])
+                values = self._lookup_rank(rank, [key for _, key in indexed_keys])
                 if len(values) != len(indexed_keys):
                     raise ValueError("lookup returned an invalid result length")
                 for (index, _), value in zip(indexed_keys, values, strict=True):
@@ -254,11 +265,11 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
                 unavailable.append(rank)
                 for index, _ in indexed_keys:
                     result[index] = None
-        for path in self._paths.values():
+        for rank in self._paths:
             if not unrouted:
                 break
             try:
-                values = self._request(path, [key for _, key in unrouted])
+                values = self._lookup_rank(rank, [key for _, key in unrouted])
                 for (index, _), value in zip(unrouted, values, strict=True):
                     result[index] = result[index] or bool(value)
             except (OSError, ValueError):

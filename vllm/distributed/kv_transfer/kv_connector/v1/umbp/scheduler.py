@@ -71,6 +71,7 @@ from .data import (
     UMBPConnectorWorkerMetadata,
 )
 from .runtime import UMBPSchedulerHandle
+from .stats import LookupMetrics, Rank, UMBPStoreConnectorStats, lookup_rpc_times
 
 logger = init_logger(__name__)
 
@@ -274,6 +275,11 @@ class UMBPStoreConnectorScheduler:
             self.load_async = True
         self.enable_lookup = bool(extra.get("enable_lookup", True))
         self.lookup_async = bool(extra.get("lookup_async", False))
+        self._lookup_metrics = (
+            LookupMetrics("async" if self.lookup_async else "sync")
+            if extra.get("enable_lookup_metrics", False)
+            else None
+        )
         self.save_decode_cache = bool(extra.get("save_decode_cache", False))
         # A kv_consumer only restores from the pool, as with other store
         # connectors; it never offloads its own KV.
@@ -519,7 +525,7 @@ class UMBPStoreConnectorScheduler:
                 self._pending_lookups[request.request_id] = _PendingLookup(
                     context,
                     self._lookup_executor.submit(
-                        self._lookup_all_ranks, context.object_keys
+                        self._lookup_prefix, context.object_keys
                     ),
                 )
                 return None, False
@@ -532,7 +538,7 @@ class UMBPStoreConnectorScheduler:
                 for hit in (
                     pending.future.result()
                     if pending is not None
-                    else self._lookup_all_ranks(context.object_keys)
+                    else self._lookup_prefix(context.object_keys)
                 )
             ]
         except Exception as exc:
@@ -654,6 +660,26 @@ class UMBPStoreConnectorScheduler:
         return _LookupContext(
             request, local_tokens, request.num_tokens, hashes, full_only, objects, keys
         )
+
+    def get_kv_connector_stats(self) -> UMBPStoreConnectorStats | None:
+        return self._lookup_metrics.snapshot() if self._lookup_metrics else None
+
+    def _lookup_prefix(self, objects: Sequence[Sequence[str]]) -> list[bool | None]:
+        # Async calls enter here on an executor thread after dequeue. Polling a
+        # pending result never blocks the scheduler on the outstanding RPCs.
+        if not objects or self._lookup_metrics is None:
+            return self._lookup_all_ranks(objects)
+        samples: list[tuple[Rank, int]] = []
+        token = lookup_rpc_times.set(samples)
+        start_cpu = time.thread_time_ns()
+        start = time.perf_counter_ns()
+        try:
+            return self._lookup_all_ranks(objects)
+        finally:
+            wall_ns = time.perf_counter_ns() - start
+            cpu_ns = time.thread_time_ns() - start_cpu
+            lookup_rpc_times.reset(token)
+            self._lookup_metrics.record(wall_ns, cpu_ns, samples)
 
     def _lookup_all_ranks(self, objects: Sequence[Sequence[str]]) -> list[bool | None]:
         """Look up each object's rank keys, first rank first, as one flat list.
