@@ -1017,7 +1017,7 @@ mod tests {
             .parse_chunk("<tool_call>\n<function=get_weather>\n<parameter=location>SF</parameter>")
             .unwrap();
 
-        assert!(parser.finish().is_err());
+        parser.finish().unwrap_err();
     }
 
     #[test]

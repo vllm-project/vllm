@@ -402,7 +402,7 @@ mod tests {
         .unwrap();
         features.mm_hashes.get_mut(&MmModality::Image).unwrap().pop();
 
-        assert!(features.into_prepared().is_err());
+        features.into_prepared().unwrap_err();
     }
 
     #[test]
@@ -558,7 +558,7 @@ mod tests {
         let response = error.to_error_response();
         assert_eq!(response.error.param.as_deref(), Some("features"));
         assert!(response.error.message.contains("kwargs_refs"), "{error:?}");
-        assert!(with_refs(serde_json::Value::Null).is_ok());
+        with_refs(serde_json::Value::Null).unwrap();
     }
 
     #[test]

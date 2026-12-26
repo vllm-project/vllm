@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::TryFrom;
 use std::io::Cursor;
@@ -810,14 +811,12 @@ async fn coordinator_wave_control_tracks_pause_running_and_rebroadcasts() {
             let replay = recv_start_dp_wave(&mut coordinator.input_sub).await;
             assert_eq!(replay, (0, None));
 
-            assert!(
-                timeout(
-                    Duration::from_millis(200),
-                    recv_start_dp_wave(&mut coordinator.input_sub)
-                )
-                .await
-                .is_err()
-            );
+            timeout(
+                Duration::from_millis(200),
+                recv_start_dp_wave(&mut coordinator.input_sub),
+            )
+            .await
+            .unwrap_err();
 
             send_outputs(
                 &mut data_socket.push,
@@ -894,14 +893,12 @@ async fn coordinator_wave_control_tracks_pause_running_and_rebroadcasts() {
             assert_eq!(request.request_id, "req-2");
             assert_eq!(request.current_wave, 0);
 
-            assert!(
-                timeout(
-                    Duration::from_millis(200),
-                    recv_start_dp_wave(&mut coordinator.input_sub)
-                )
-                .await
-                .is_err()
-            );
+            timeout(
+                Duration::from_millis(200),
+                recv_start_dp_wave(&mut coordinator.input_sub),
+            )
+            .await
+            .unwrap_err();
 
             send_outputs(
                 &mut data_socket.push,
@@ -922,14 +919,12 @@ async fn coordinator_wave_control_tracks_pause_running_and_rebroadcasts() {
             let (wave, exclude_engine) = recv_start_dp_wave(&mut coordinator.input_sub).await;
             assert_eq!((wave, exclude_engine), (1, Some(0)));
 
-            assert!(
-                timeout(
-                    Duration::from_millis(200),
-                    recv_engine_message(&mut data_socket.dealer)
-                )
-                .await
-                .is_err()
-            );
+            timeout(
+                Duration::from_millis(200),
+                recv_engine_message(&mut data_socket.dealer),
+            )
+            .await
+            .unwrap_err();
 
             let _ = shutdown1_rx.await;
         }
@@ -1622,10 +1617,10 @@ async fn client_fail_closes_when_main_output_path_receives_dp_control() {
         .unwrap_err();
     assert!(is_unexpected_dispatcher_output(&error_1));
 
-    assert!(matches!(
+    assert_matches!(
         client.health_error().as_deref(),
         Some(error) if is_unexpected_dispatcher_output(error)
-    ));
+    );
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -1649,7 +1644,7 @@ async fn duplicate_request_ids_are_rejected_without_sending_a_second_add() {
                 let request_1: EngineCoreRequest = rmp_serde::from_slice(&add_1[1]).unwrap();
                 assert_eq!(request_1.request_id, "req-1");
 
-                assert!(timeout(Duration::from_millis(200), dealer.recv()).await.is_err());
+                timeout(Duration::from_millis(200), dealer.recv()).await.unwrap_err();
 
                 send_outputs(
                     push,
@@ -1687,10 +1682,10 @@ async fn duplicate_request_ids_are_rejected_without_sending_a_second_add() {
         Ok(_) => panic!("expected duplicate request error"),
         Err(error) => error,
     };
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::DuplicateRequestId { request_id } if request_id == "req-1"
-    ));
+    );
 
     let final_output =
         timeout(Duration::from_secs(1), stream.next()).await.unwrap().unwrap().unwrap();
@@ -1730,7 +1725,7 @@ async fn finished_requests_without_final_output_is_treated_as_unexpected_close()
                 )
                 .await;
 
-                assert!(timeout(Duration::from_millis(200), dealer.recv()).await.is_err());
+                timeout(Duration::from_millis(200), dealer.recv()).await.unwrap_err();
                 let _ = push;
             })
         },
@@ -1755,10 +1750,10 @@ async fn finished_requests_without_final_output_is_treated_as_unexpected_close()
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::RequestStreamClosed { request_id } if request_id == "req-1"
-    ));
+    );
     assert!(timeout(Duration::from_secs(1), stream.next()).await.unwrap().is_none());
 
     let _ = shutdown_tx.send(());
@@ -1871,9 +1866,9 @@ async fn dropping_multiple_live_streams_aborts_all_in_a_burst() {
                     ])
                 );
                 // No spurious extra aborts.
-                assert!(
-                    timeout(Duration::from_millis(100), recv_engine_message(dealer)).await.is_err()
-                );
+                timeout(Duration::from_millis(100), recv_engine_message(dealer))
+                    .await
+                    .unwrap_err();
             })
         },
     );
@@ -2135,14 +2130,14 @@ async fn call_utility_waits_for_all_engines_before_returning_error() {
 
     let _ = release_second_tx.send(());
     let error = call.await.unwrap().unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::UtilityCallFailed {
             method,
             message,
             ..
         } if method == "test_mutation" && message == "boom"
-    ));
+    );
 
     let _ = shutdown_tx_0.send(());
     let _ = shutdown_tx_1.send(());
@@ -2369,20 +2364,20 @@ async fn engine_core_dead_sentinel_marks_client_unhealthy_and_sticks() {
     .expect("wait for unhealthy client");
 
     assert!(!client.is_healthy());
-    assert!(matches!(
+    assert_matches!(
         client.health_error().as_deref(),
         Some(Error::EngineCoreDead)
-    ));
+    );
 
     let error = client.call_utility::<bool, _>("is_sleeping", ()).await.unwrap_err();
     assert!(
         is_dispatcher_closed(&error) || is_engine_core_dead(&error),
         "unexpected error: {error:?}"
     );
-    assert!(matches!(
+    assert_matches!(
         client.health_error().as_deref(),
         Some(Error::EngineCoreDead)
-    ));
+    );
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -2446,10 +2441,10 @@ async fn engine_disconnect_fails_in_flight_requests_and_marks_client_unhealthy()
         "unexpected error: {error:?}"
     );
     assert!(!client.is_healthy());
-    assert!(matches!(
+    assert_matches!(
         client.health_error().as_deref(),
         Some(Error::EngineDisconnected { .. })
-    ));
+    );
 
     let error = client
         .call(sample_request_with_id("req-after-disconnect"))
@@ -2750,7 +2745,7 @@ async fn client_sends_prompt_block_hashes_for_engine_prefix_hash_config() {
 
     let outputs = client.call(request).await.unwrap().into_outputs().collect::<Vec<_>>().await;
     assert_eq!(outputs.len(), 1);
-    assert!(outputs[0].is_ok());
+    outputs[0].as_ref().unwrap();
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -2830,7 +2825,7 @@ async fn client_sends_large_multimodal_tensor_as_aux_frame() {
 
     let outputs = client.call(request).await.unwrap().into_outputs().collect::<Vec<_>>().await;
     assert_eq!(outputs.len(), 1);
-    assert!(outputs[0].is_ok());
+    outputs[0].as_ref().unwrap();
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -3904,12 +3899,10 @@ async fn is_sleeping_returns_error_when_engines_disagree() {
     .await;
 
     let error = client.is_sleeping().await.unwrap_err();
-    assert!(
-        matches!(
-            &error,
-            Error::InconsistentUtilityResults { method, .. } if method == "is_sleeping"
-        ),
-        "expected InconsistentUtilityResults, got {error:?}",
+    assert_matches!(
+        &error,
+        Error::InconsistentUtilityResults { method, .. } if method == "is_sleeping",
+        "expected InconsistentUtilityResults, got {error:?}"
     );
 
     let _ = shutdown_tx_0.send(());
@@ -4352,43 +4345,43 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
 
     let nixl_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(nixl_stats_hex).unwrap()).unwrap();
-    assert!(matches!(nixl_stats, KvConnectorStats::Nixl(_)));
+    assert_matches!(nixl_stats, KvConnectorStats::Nixl(_));
 
     let mooncake_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(mooncake_stats_hex).unwrap()).unwrap();
-    assert!(matches!(
+    assert_matches!(
         mooncake_stats,
         KvConnectorStats::Mooncake(stats)
             if stats.0.contains_key("load_get") && stats.0.contains_key("lookup_lease")
-    ));
+    );
 
     let mooncake_transfer_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(mooncake_transfer_stats_hex).unwrap()).unwrap();
-    assert!(matches!(
+    assert_matches!(
         mooncake_transfer_stats,
         KvConnectorStats::MooncakeTransfer(stats) if stats.num_failed_transfers == [1]
-    ));
+    );
 
     let umbp_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(umbp_stats_hex).unwrap()).unwrap();
-    assert!(matches!(
+    assert_matches!(
         umbp_stats,
         KvConnectorStats::Umbp(stats) if stats.0["store"].num_bytes == 4096
-    ));
+    );
 
     let hisparse_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(hisparse_stats_hex).unwrap()).unwrap();
-    assert!(matches!(
+    assert_matches!(
         hisparse_stats,
         KvConnectorStats::HiSparse(stats) if stats.host_to_device_bytes == [8192, 4096]
-    ));
+    );
 
     let hf3fs_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(hf3fs_stats_hex).unwrap()).unwrap();
-    assert!(matches!(
+    assert_matches!(
         hf3fs_stats,
         KvConnectorStats::Hf3fs(stats) if stats.num_failed_load == 2
-    ));
+    );
 
     let multi_connector_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(multi_connector_stats_hex).unwrap()).unwrap();
@@ -4960,7 +4953,7 @@ async fn bootstrapped_connect_times_out_without_registration() {
         Ok(_) => panic!("bootstrapped connect should time out"),
         Err(error) => error,
     };
-    assert!(matches!(error, Error::InputRegistrationTimeout { .. }));
+    assert_matches!(error, Error::InputRegistrationTimeout { .. });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5051,14 +5044,12 @@ async fn bootstrapped_external_coordinator_updates_wave_ignores_counts_and_sends
     let mut stream = client.call(sample_request()).await.unwrap().into_outputs();
 
     // The engine that receives the request starts the wave, not the frontend.
-    assert!(
-        timeout(
-            Duration::from_millis(200),
-            recv_xpub_message(&mut stats_socket)
-        )
-        .await
-        .is_err()
-    );
+    timeout(
+        Duration::from_millis(200),
+        recv_xpub_message(&mut stats_socket),
+    )
+    .await
+    .unwrap_err();
 
     let add = recv_engine_message(&mut dealer).await;
     assert_eq!(add[0].as_ref(), &[0x00]);

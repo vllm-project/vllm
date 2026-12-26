@@ -390,6 +390,8 @@ impl UtilityOutput {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use rmpv::Value;
     use serde::Serialize;
 
@@ -497,14 +499,14 @@ mod tests {
         .into_typed_result::<bool>("is_sleeping")
         .unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::UtilityCallFailed {
                 method,
                 call_id,
                 message
             } if method == "is_sleeping" && call_id == 9 && message == "boom"
-        ));
+        );
     }
 
     #[test]

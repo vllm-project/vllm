@@ -144,8 +144,6 @@ mod tests {
     #[test]
     fn test_load_custom_dataset_missing_prompt_errors() {
         let path = write_temp_jsonl("custom-noprompt", r#"{"text": "hello"}"#);
-        assert!(
-            load_custom_dataset(&test_tokenizer(), &path, 1, 256, 0, "t-", true, true).is_err()
-        );
+        load_custom_dataset(&test_tokenizer(), &path, 1, 256, 0, "t-", true, true).unwrap_err();
     }
 }

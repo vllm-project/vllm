@@ -682,14 +682,14 @@ mod lora_module_path_tests {
 
     #[test]
     fn rejects_empty_name_or_path() {
-        assert!("=org/a".parse::<LoraModulePath>().is_err());
-        assert!("a=".parse::<LoraModulePath>().is_err());
+        "=org/a".parse::<LoraModulePath>().unwrap_err();
+        "a=".parse::<LoraModulePath>().unwrap_err();
     }
 
     #[test]
     fn rejects_bare_path_and_bad_json() {
-        assert!("org/a".parse::<LoraModulePath>().is_err());
-        assert!(r#"{"name": "a"}"#.parse::<LoraModulePath>().is_err());
-        assert!(r#"[{"name": "a", "path": "org/a"}]"#.parse::<LoraModulePath>().is_err());
+        "org/a".parse::<LoraModulePath>().unwrap_err();
+        r#"{"name": "a"}"#.parse::<LoraModulePath>().unwrap_err();
+        r#"[{"name": "a", "path": "org/a"}]"#.parse::<LoraModulePath>().unwrap_err();
     }
 }

@@ -312,6 +312,8 @@ impl Drop for EncodeCollector {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn sample_request() -> EncodeRequest {
@@ -367,9 +369,9 @@ mod tests {
         let mut request = sample_request();
         request.prompt_token_ids.clear();
 
-        assert!(matches!(
+        assert_matches!(
             request.prepare(true).unwrap_err(),
             Error::EmptyPromptTokenIds { request_id } if request_id == "embed-1"
-        ));
+        );
     }
 }

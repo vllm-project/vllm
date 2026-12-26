@@ -359,7 +359,7 @@ mod tests {
             hf_token: None,
         };
 
-        assert!(ResolvedModelFiles::from_sources(&sources(false)).await.is_err());
+        ResolvedModelFiles::from_sources(&sources(false)).await.unwrap_err();
 
         let files = ResolvedModelFiles::from_sources(&ModelFileSources {
             // Ignored when skipping, even if it does not exist.
@@ -381,7 +381,7 @@ mod tests {
         )
         .unwrap();
         assert!(!backend.has_tokenizer());
-        assert!(backend.tokenizer().encode("hi", false).is_err());
+        backend.tokenizer().encode("hi", false).unwrap_err();
         assert_eq!(backend.tokenizer_vocab_size(), 128);
         // Without a tokenizer, the primary EOS comes from the model config.
         let hints = backend.sampling_hints().unwrap();
@@ -610,7 +610,7 @@ mod tests {
             hints(GenerationConfigMode::Auto, overrides).unwrap(),
             hints(GenerationConfigMode::Vllm, overrides).unwrap(),
         ));
-        assert!(hints(GenerationConfigMode::Vllm, r#"{"temperature": "hot"}"#).is_err());
+        hints(GenerationConfigMode::Vllm, r#"{"temperature": "hot"}"#).unwrap_err();
         assert_eq!(
             hints(
                 GenerationConfigMode::Auto,

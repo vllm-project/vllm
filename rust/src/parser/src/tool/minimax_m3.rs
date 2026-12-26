@@ -657,6 +657,8 @@ fn malformed<T>() -> ModalResult<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use expect_test::expect;
     use serde_json::{Value, json};
     use thiserror_ext::AsReport;
@@ -850,8 +852,8 @@ mod tests {
         let parse = |depth| {
             parser().parse_complete(&build_tool_block(&[("convert", nested_element(depth))]))
         };
-        assert!(parse(MAX_PARSER_RECURSION_DEPTH).is_ok());
-        assert!(parse(MAX_PARSER_RECURSION_DEPTH + 1).is_err());
+        parse(MAX_PARSER_RECURSION_DEPTH).unwrap();
+        parse(MAX_PARSER_RECURSION_DEPTH + 1).unwrap_err();
     }
 
     #[test]
@@ -1088,7 +1090,7 @@ mod tests {
 
         assert_eq!(output.events.len(), 2);
         assert_eq!(output.normal_text(), "Let me check. ");
-        assert!(matches!(output.events[0], ToolParserEvent::Text(_)));
+        assert_matches!(output.events[0], ToolParserEvent::Text(_));
         let ToolParserEvent::ToolCall(call) = &output.events[1] else {
             panic!("expected tool-call event");
         };
@@ -1171,7 +1173,7 @@ mod tests {
         let mut parser = parser();
         let body = element("note", &format!("text {}", element("child", "value")));
 
-        assert!(parser.parse_complete(&build_tool_block(&[("create_order", body)])).is_err());
+        parser.parse_complete(&build_tool_block(&[("create_order", body)])).unwrap_err();
     }
 
     #[test]
@@ -1208,7 +1210,7 @@ mod tests {
             ))
             .unwrap();
 
-        assert!(parser.finish().is_err());
+        parser.finish().unwrap_err();
     }
 
     #[test]
@@ -1250,7 +1252,7 @@ mod tests {
         let mut parser = parser();
         parser.parse_into(partial, &mut ToolParserOutput::default()).unwrap();
 
-        assert!(parser.finish().is_err());
+        parser.finish().unwrap_err();
     }
 
     #[test]

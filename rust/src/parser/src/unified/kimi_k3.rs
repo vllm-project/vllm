@@ -869,6 +869,7 @@ fn xtml_error(label: &'static str) -> ErrMode<ContextError> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::Arc;
 
     use expect_test::expect;
@@ -1041,10 +1042,10 @@ mod tests {
             Err(error) => error,
         };
 
-        assert!(matches!(
+        assert_matches!(
             error,
             UnifiedParserError::MissingToken { token } if token == OPEN
-        ));
+        );
     }
 
     #[test]
@@ -1233,10 +1234,10 @@ mod tests {
         let second = parser.parse_chunk(&format!(" more{THINK_CLOSE}{RESPONSE_OPEN}ok")).unwrap();
         assert_eq!(second.reasoning_text(), " more");
         assert_eq!(second.normal_text(), "ok");
-        assert!(matches!(
+        assert_matches!(
             second.events.first(),
             Some(UnifiedParserEvent::Reasoning(_))
-        ));
+        );
     }
 
     #[test]

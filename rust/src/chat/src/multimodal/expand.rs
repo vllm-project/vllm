@@ -170,6 +170,8 @@ pub(super) fn replacement_range(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use llm_multimodal::TokenId;
     use vllm_engine_core_client::protocol::tensor::WireArrayData;
     use vllm_tokenizer::Tokenizer as _;
@@ -352,10 +354,10 @@ mod tests {
 
         let error = expand_prompt_token_ids(&mut prompt_token_ids, &prepared).unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::MissingMultimodalPlaceholder { remaining: 1, .. }
-        ));
+        );
     }
 
     #[test]
@@ -381,10 +383,10 @@ mod tests {
 
         let error = expand_prompt_token_ids(&mut prompt_token_ids, &prepared).unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::MissingMultimodalPlaceholder { remaining: 1, .. }
-        ));
+        );
         assert_eq!(prompt_token_ids, original_prompt_token_ids);
     }
 
@@ -400,8 +402,9 @@ mod tests {
 
         let error = expand_prompt_token_ids(&mut prompt_token_ids, &prepared).unwrap_err();
 
-        assert!(
-            matches!(error, Error::Multimodal(message) if message.contains("expanded to no tokens"))
+        assert_matches!(
+            error,
+            Error::Multimodal(message) if message.contains("expanded to no tokens")
         );
         assert_eq!(prompt_token_ids, original_prompt_token_ids);
     }
@@ -648,11 +651,11 @@ mod tests {
 
         let error = expand_prompt_token_ids(&mut prompt_token_ids, &prepared).unwrap_err();
 
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::MissingMultimodalPlaceholder { placeholder, remaining: 1, modality: Modality::Video }
                 if placeholder == "<|video_pad|>"
-        ));
+        );
         assert_eq!(prompt_token_ids, original_prompt_token_ids);
     }
 

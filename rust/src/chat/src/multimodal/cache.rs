@@ -149,6 +149,8 @@ pub(super) fn is_address_item(item: &MmKwargsItem) -> bool {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::assert_matches;
+
     use llm_multimodal::{FrameSampling, MediaContentPart, TransparencyPolicy, hasher};
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::dtype::ModelDtype;
@@ -643,11 +645,15 @@ pub(super) mod tests {
             ..ChatRequest::for_test()
         };
         let parts = extract_media_parts(&req, None).unwrap();
-        assert!(
-            matches!(&parts[0], MediaContentPart::AudioUrl { url, uuid } if url.is_empty() && uuid.as_deref() == Some("aud-uuid"))
+        assert_matches!(
+            &parts[0],
+            MediaContentPart::AudioUrl { url, uuid }
+                if url.is_empty() && uuid.as_deref() == Some("aud-uuid")
         );
-        assert!(
-            matches!(&parts[1], MediaContentPart::AudioUrl { url, uuid } if url.as_str() == "data:audio/wav;base64," && uuid.is_none())
+        assert_matches!(
+            &parts[1],
+            MediaContentPart::AudioUrl { url, uuid }
+                if url.as_str() == "data:audio/wav;base64," && uuid.is_none()
         );
     }
 }

@@ -443,6 +443,8 @@ fn local_file_path(url: &str) -> Result<Option<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -453,22 +455,22 @@ mod tests {
         for bad in [28, 28_000, 151] {
             let err = vid(bad).unwrap_err();
             assert!(err.kind().is_invalid_request());
-            assert!(matches!(
+            assert_matches!(
                 err,
                 crate::error::Error::Media(MultiModalError::Media(
                     MediaConnectorError::InvalidVideoLongSideCap { value, .. }
                 )) if value == bad
-            ));
+            );
         }
         for bad in [0, 29] {
             let err = img(bad).unwrap_err();
             assert!(err.kind().is_invalid_request());
-            assert!(matches!(
+            assert_matches!(
                 err,
                 crate::error::Error::Media(MultiModalError::Media(
                     MediaConnectorError::InvalidMaxLongSidePixel { value, .. }
                 )) if value == bad
-            ));
+            );
         }
         assert_eq!(vid(280).unwrap().max_long_side_pixel, Some(280));
         assert_eq!(img(280).unwrap().max_long_side_pixel, Some(280));

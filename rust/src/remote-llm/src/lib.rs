@@ -425,6 +425,8 @@ fn tokenizer_from_model_info(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use tonic_health::server::HealthReporter;
     use vllm_llm::GenerateOutputStreamExt as _;
 
@@ -589,9 +591,9 @@ mod tests {
     async fn terminal_count_must_match_streamed_tokens() {
         let frames = futures::stream::iter(terminal_frames(2));
         let mut decoded = generate_outputs_from_proto("test".into(), frames).boxed();
-        assert!(
-            matches!(decoded.next().await, Some(Err(Error::Remote { message }))
-            if message.contains("token count"))
+        assert_matches!(
+            decoded.next().await,
+            Some(Err(Error::Remote { message })) if message.contains("token count")
         );
     }
 
@@ -693,8 +695,9 @@ mod tests {
             .await
             .expect("status")
             .expect_err("terminal frame must wait for status");
-        assert!(
-            matches!(error, Error::Unavailable { message } if message.contains("worker stopped"))
+        assert_matches!(
+            error,
+            Error::Unavailable { message } if message.contains("worker stopped")
         );
     }
 }

@@ -292,6 +292,8 @@ fn raw_tensor_bytes(tensor: &WireTensor) -> Result<&[u8]> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use ndarray::{Array2, s};
 
@@ -376,7 +378,7 @@ mod tests {
                 ProtocolKwargValue::Int(512),
             ])
         );
-        assert!(image_sizes.batched_wire_value_at(2).is_err());
+        image_sizes.batched_wire_value_at(2).unwrap_err();
 
         let token_counts = KwargValue::from_model_specific(
             ModelSpecificValue::IntVec(vec![276, 400]),
@@ -393,7 +395,7 @@ mod tests {
             scalar.batched_wire_value_at(0).unwrap(),
             ProtocolKwargValue::Int(7)
         );
-        assert!(scalar.batched_wire_value_at(1).is_err());
+        scalar.batched_wire_value_at(1).unwrap_err();
     }
 
     #[test]
@@ -443,8 +445,9 @@ mod tests {
             WireTensor::from_raw(TensorDtype::F32, vec![2, 2], vec![0; 3 * size_of::<f32>()]);
         let error = slice_first_axis_range(&tensor, 0, 1, true).unwrap_err();
 
-        assert!(
-            matches!(error, Error::Multimodal(message) if message.contains("does not match expected 16"))
+        assert_matches!(
+            error,
+            Error::Multimodal(message) if message.contains("does not match expected 16")
         );
     }
 

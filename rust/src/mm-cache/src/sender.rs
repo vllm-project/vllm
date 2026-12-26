@@ -396,6 +396,8 @@ fn address_as_item(handle: SignedHandle) -> MmKwargsItem {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use vllm_engine_core_client::protocol::multimodal::{MmModality, PlaceholderRange};
     use vllm_engine_core_client::protocol::tensor::WireTensor;
@@ -599,16 +601,10 @@ mod tests {
                 feature("hash-a", &forged),
             ])
             .unwrap_err();
-        assert!(
-            matches!(error, Error::InvalidHandle { index: 2 }),
-            "{error:?}"
-        );
+        assert_matches!(error, Error::InvalidHandle { index: 2 }, "{error:?}");
         // A valid handle sent under another key, which workers would reject.
         let error = cache.hand_out(&[feature("hash-b", &item)]).unwrap_err();
-        assert!(
-            matches!(error, Error::InvalidHandle { index: 0 }),
-            "{error:?}"
-        );
+        assert_matches!(error, Error::InvalidHandle { index: 0 }, "{error:?}");
 
         // The valid handle was not counted either, so once unpinned it is
         // reclaimed for the next item.

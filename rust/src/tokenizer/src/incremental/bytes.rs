@@ -201,6 +201,8 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::{AddedTokens, TokenAnchor};
 
@@ -418,11 +420,12 @@ mod tests {
                         let so_far =
                             expected_text(&[prompt], &token_ids[..=i], skip_special_tokens);
                         let pending = so_far.strip_prefix(decoder.output());
-                        assert!(
-                            matches!(pending, Some("" | "\u{FFFD}")),
+                        assert_matches!(
+                            pending,
+                            Some("" | "\u{FFFD}"),
                             "prompt={prompt} ids={:?} output={:?} expected={so_far:?}",
                             &token_ids[..=i],
-                            decoder.output(),
+                            decoder.output()
                         );
                     }
                     let (last_chunk, full) = decoder.flush(None).unwrap();
