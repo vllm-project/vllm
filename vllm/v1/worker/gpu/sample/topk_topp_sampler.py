@@ -274,31 +274,20 @@ def flashinfer_sample(
     p: torch.Tensor | None,
     generators: dict[int, torch.Generator] = {},  # noqa
 ) -> torch.Tensor:
-    """Sample from the logits using FlashInfer.
+    """Filter logits with vLLM's tie rule, then sample with FlashInfer.
 
-    Statistically, this function is equivalent to top-k/top-p filtering followed by
-    weighted random sampling. However, this function is faster because it avoids
-    sorting the logits tensor via rejection sampling.
+    Using the shared mask first keeps tied logits consistent with the Triton
+    and rejection-sampling paths instead of relying on FlashInfer's fused
+    top-k/top-p tie semantics.
     """
+    # TODO(flashinfer-ai/flashinfer#7921): Re-evaluate the fused path once
+    # FlashInfer exposes a consistent tie mode across sampling, renorm, and
+    # mask kernels. Track the top-p-only overhead in #76302.
     import flashinfer
 
     assert not (k is None and p is None)
-    if k is None:
-        # Top-p only.
-        probs = logits.softmax(dim=-1, dtype=torch.float32)
-        next_token_ids = flashinfer.sampling.top_p_sampling_from_probs(
-            probs, p, deterministic=True
-        )
-    elif p is None:
-        # Top-k only.
-        probs = logits.softmax(dim=-1, dtype=torch.float32)
-        next_token_ids = flashinfer.sampling.top_k_sampling_from_probs(
-            probs, k, deterministic=True
-        )
-    else:
-        # Both top-k and top-p.
-        next_token_ids = flashinfer.sampling.top_k_top_p_sampling_from_logits(
-            logits, k, p, deterministic=True
-        )
-
+    processed_logits = apply_top_k_top_p(logits, k, p)
+    next_token_ids = flashinfer.sampling.sampling_from_logits(
+        processed_logits, deterministic=True
+    )
     return next_token_ids.view(-1)

@@ -1467,7 +1467,7 @@ class TestFlashInferDistributionMatch:
         )
 
         # FlashInfer dispatch path.
-        fi_tokens = flashinfer_sample(batch.contiguous(), k_batch, p_batch, {})
+        fi_tokens = flashinfer_sample(batch.clone(), k_batch, p_batch, {})
         fi_counts = torch.bincount(fi_tokens, minlength=self.VOCAB).cpu().numpy()
         self._chi2_check(
             fi_counts,
@@ -1516,6 +1516,75 @@ class TestFlashInferDistributionMatch:
             f"{label}: distribution differs from theoretical: "
             f"chi2={chi2:.2f} p_value={p_value:.2e} alpha={self.ALPHA}"
         )
+
+
+@pytest.mark.skipif(
+    not FLASHINFER_TOPK_TOPP_SUPPORTED,
+    reason="FlashInfer top-k/top-p sampler requires CUDA "
+    "and a GPU with FlashInfer support.",
+)
+@pytest.mark.parametrize(
+    "logits_values, top_k, top_p, expected_ids, vocab_size, n_samples",
+    [
+        pytest.param(
+            [10 - 0.25 * i for i in range(18)] + [5.0] * 5,
+            20,
+            1.0,
+            list(range(20)),
+            64,
+            1 << 16,
+            id="topk-cut",
+        ),
+        pytest.param(
+            [3.0, 2.0, 2.0, 2.0, 0.0],
+            20,
+            0.7,
+            [0, 1, 2],
+            64,
+            1 << 16,
+            id="topp-cut",
+        ),
+        pytest.param(
+            [0.0] * 69,
+            64,
+            1.0,
+            list(range(64)),
+            152064,
+            256,
+            id="topk-tied-large-vocab",
+        ),
+    ],
+)
+def test_flashinfer_sample_matches_triton_tie_support(
+    logits_values, top_k, top_p, expected_ids, vocab_size, n_samples
+):
+    from vllm.v1.worker.gpu.sample.topk_topp_sampler import flashinfer_sample
+
+    logits = torch.full(
+        (1, vocab_size),
+        -30.0,
+        dtype=torch.float32,
+        device=DEVICE_TYPE,
+    )
+    logits[0, : len(logits_values)] = torch.tensor(
+        logits_values, dtype=torch.float32, device=DEVICE_TYPE
+    )
+    k = torch.full((n_samples,), top_k, dtype=torch.int32, device=DEVICE_TYPE)
+    p = torch.full((n_samples,), top_p, dtype=torch.float32, device=DEVICE_TYPE)
+
+    processed = apply_top_k_top_p(logits.clone(), k[:1], p[:1])
+    kept_ids = (processed[0] != -float("inf")).nonzero(as_tuple=False).flatten()
+    assert kept_ids.tolist() == expected_ids
+
+    batch = logits.expand(n_samples, -1).contiguous()
+
+    tokens = flashinfer_sample(batch, k, p, {})
+    actual_ids = set(tokens.tolist())
+    unexpected_ids = actual_ids - set(expected_ids)
+    assert not unexpected_ids, (
+        f"FlashInfer sampled tied tokens outside the Triton support: "
+        f"{sorted(unexpected_ids)}"
+    )
 
 
 # =============================================================================
