@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.metadata
 import os
@@ -251,6 +252,13 @@ def _reduced_vocabulary(tokenizer: TokenizerLike) -> dict[bytes, list[int]]:
         v: k for k, v in convert_slow_tokenizer.bytes_to_unicode().items()
     }
 
+    # Only Llama-style decoders drop the space of a lone leading "▁" piece.
+    # Probed on first use, since byte-level decoders may reject "▁".
+    @functools.cache
+    def drops_leading_space() -> bool:
+        piece = file_utils.SPIECE_UNDERLINE + "a"
+        return tokenizer.convert_tokens_to_string([piece]) == "a"
+
     def convert_token_to_string(token: str) -> str:
         string = tokenizer.convert_tokens_to_string([token])
 
@@ -259,7 +267,7 @@ def _reduced_vocabulary(tokenizer: TokenizerLike) -> dict[bytes, list[int]]:
             type(token) is str
             and token.startswith(file_utils.SPIECE_UNDERLINE)
             or token == "<0x20>"
-        ):
+        ) and drops_leading_space():
             return " " + string
 
         return string
@@ -279,9 +287,7 @@ def _reduced_vocabulary(tokenizer: TokenizerLike) -> dict[bytes, list[int]]:
                 # by this point.
                 token_bytes = bytes(token_str)  # type: ignore[arg-type]
 
-            elif (token_str == "\ufffd" and token != "\ufffd") or (
-                "\ufffd" in token_str and not re_replacement_seq.match(token_str)
-            ):
+            elif "\ufffd" in token_str and not re_replacement_seq.match(token):
                 # Handle tokens with invalid UTF-8 sequences.
                 if re_llama_byte_token.match(token):
                     # Llama-like tokenizers use <0xXX> for incomplete sequences.

@@ -3,8 +3,14 @@
 
 import pytest
 
+from vllm.config import DeviceConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
-from vllm.v1.structured_output.backend_outlines import validate_regex_is_buildable
+from vllm.tokenizers import get_tokenizer
+from vllm.v1.structured_output.backend_outlines import (
+    OutlinesBackend,
+    validate_regex_is_buildable,
+)
+from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 
 pytestmark = pytest.mark.cpu_test
 
@@ -127,3 +133,27 @@ class TestValidateRegexIsBuildable:
             except VLLMValidationError:
                 ours_ok = False
             assert ours_ok == core_ok
+
+
+@pytest.mark.parametrize(
+    "model, prefix",
+    [
+        ("Qwen/Qwen3-0.6B", ""),
+        ("vllm/tiny-random-Gemma2ForCausalLM", ""),
+        # The vocabulary maps Llama's "▁hello" to " hello", also at the start.
+        ("vllm/tiny-random-LlamaForCausalLM", " "),
+    ],
+)
+def test_regex_accepts_the_tokens_of_its_match(model, prefix):
+    # Qwen splits "倀" into tokens holding part of a UTF-8 character. Gemma's
+    # decoder keeps the space of a lone "▁" piece, and Llama's drops it.
+    tokenizer = get_tokenizer(model)
+    backend = OutlinesBackend(
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        tokenizer,
+        len(tokenizer),
+    )
+    text = "hello world 倀"
+    grammar = backend.compile_grammar(StructuredOutputOptions.REGEX, prefix + text)
+    token_ids = tokenizer.encode(text, add_special_tokens=False)
+    assert grammar.accept_tokens("request", token_ids)
