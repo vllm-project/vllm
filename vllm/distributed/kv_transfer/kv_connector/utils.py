@@ -1115,6 +1115,11 @@ class CircuitBreaker:
         self.probe_window_s = probe_window_s
         self._failures = 0
         self._open_until = 0.0
+        self._epoch = 0
+
+    @property
+    def epoch(self) -> int:
+        return self._epoch
 
     @property
     def is_open(self) -> bool:
@@ -1126,12 +1131,16 @@ class CircuitBreaker:
             return False
         if self._failures >= self.failure_threshold:
             self._open_until = now + self.probe_window_s
+            self._epoch += 1
         return True
 
-    def record_failure(self) -> None:
+    def record_failure(self, epoch: int | None = None) -> None:
+        if epoch is not None and epoch < self._epoch:
+            return
         self._failures += 1
         if self._failures >= self.failure_threshold:
             self._open_until = time.monotonic() + self.cooldown_s
+            self._epoch += 1
             logger.warning(
                 "%s circuit breaker opened after %d consecutive failures; "
                 "skipping requests for %s seconds",
@@ -1140,7 +1149,9 @@ class CircuitBreaker:
                 self.cooldown_s,
             )
 
-    def record_success(self) -> None:
+    def record_success(self, epoch: int | None = None) -> None:
+        if epoch is not None and epoch < self._epoch:
+            return
         self._failures = 0
         self._open_until = 0.0
 

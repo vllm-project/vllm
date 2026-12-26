@@ -3088,6 +3088,7 @@ class LookupState:
     completed_at: float | None = None
     # Repeated reads of a cached outcome must not update the breaker again.
     result: MooncakeLookupResult | None = None
+    breaker_epoch: int = 0
 
     def __post_init__(self) -> None:
         self.future.add_done_callback(self._mark_completed)
@@ -3209,6 +3210,7 @@ class LookupKeyClient:
             # Only new lookups are gated; pending ones are bounded by deadline.
             if not self.circuit_breaker.allow():
                 return MooncakeLookupResult(0)
+            breaker_epoch = self.circuit_breaker.epoch
             deadline = now + self._lookup_timeout_s
             state = LookupState(
                 future=self.executor.submit(
@@ -3216,6 +3218,7 @@ class LookupKeyClient:
                 ),
                 signature=signature,
                 deadline=deadline,
+                breaker_epoch=breaker_epoch,
             )
             self._lookups[req_id] = state
         if state.result is None:
@@ -3224,14 +3227,14 @@ class LookupKeyClient:
                 return None
             try:
                 state.result = state.future.result(timeout=max(0, remaining_s))
-                self.circuit_breaker.record_success()
+                self.circuit_breaker.record_success(epoch=state.breaker_epoch)
             except Exception as e:
                 # Expiring queued behind other lookups says nothing about the
                 # store; cancel() is True only if the lookup never started.
                 if isinstance(e, self._LookupExpired) or state.future.cancel():
                     logger.debug("Mooncake lookup expired for %s", req_id)
                 else:
-                    self.circuit_breaker.record_failure()
+                    self.circuit_breaker.record_failure(epoch=state.breaker_epoch)
                     logger.error("Mooncake lookup failed for %s: %s", req_id, e)
                 state.result = MooncakeLookupResult(0)
         result = state.result
@@ -3252,6 +3255,7 @@ class LookupKeyClient:
         if not self.circuit_breaker.allow():
             slots.release()
             return False
+        breaker_epoch = self.circuit_breaker.epoch
         try:
             deadline = time.monotonic() + self._lookup_timeout_s
             future = self.executor.submit(
@@ -3265,6 +3269,7 @@ class LookupKeyClient:
             future=future,
             signature=_lookup_signature(num_tokens, block_hashes),
             deadline=deadline,
+            breaker_epoch=breaker_epoch,
         )
         return True
 
