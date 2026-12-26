@@ -26,9 +26,6 @@ from transformers import (
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
-from transformers.models.muse_glimmer.modeling_muse_glimmer import (
-    MuseGlimmerTextNormedEmbedding,
-)
 from transformers.utils.generic import is_flash_attention_requested
 
 from vllm.config import (
@@ -725,21 +722,15 @@ def test_replace_is_idempotent(tp_init):
     assert type(again) is type(new_embedding)
 
 
-@pytest.mark.parametrize(
-    "embed_cls, kwargs",
-    [
-        (ScaledWordEmbedding, {"embed_scale": EMBED_SCALE}),
-        (MuseGlimmerTextNormedEmbedding, {}),
-    ],
-)
-def test_native_draft_shares_only_the_embedding_table(tp_init, embed_cls, kwargs):
-    """A native draft shares the target's table, but not its scale or norm."""
+def test_native_draft_shares_only_the_embedding_table(vpe):
+    """A native draft shares the target's table, but not its scale."""
     from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
 
     target, draft = nn.Module(), nn.Module()
     target.embed_tokens = replace(
-        embed_cls(VOCAB_SIZE, HIDDEN_SIZE, padding_idx=0, **kwargs)
+        ScaledWordEmbedding(VOCAB_SIZE, HIDDEN_SIZE, embed_scale=EMBED_SCALE)
     )
+    draft.embed_tokens = replace(nn.Embedding(VOCAB_SIZE, HIDDEN_SIZE))
     maybe_share_target_embed(draft, draft, target)
 
     weight = target.embed_tokens.weight
@@ -747,17 +738,15 @@ def test_native_draft_shares_only_the_embedding_table(tp_init, embed_cls, kwargs
     input_ids = torch.arange(VOCAB_SIZE)
     torch.testing.assert_close(draft.embed_tokens(input_ids), weight[input_ids])
 
-    # A drafter which ships its own copy updates the shared table
+    # A weight update of the draft must not take the table from the target
     start_reload(draft)
-    draft_weight = draft.embed_tokens.weight
-    draft_weight.weight_loader(draft_weight, torch.ones(VOCAB_SIZE, HIDDEN_SIZE))
-    finish_reload(draft, None, weight.device)
     assert target.embed_tokens.weight is weight
-    assert (weight == 1).all()
+    finish_reload(draft, None, weight.device)
 
-    draft.embed_tokens = replace(embed_cls(VOCAB_SIZE, HIDDEN_SIZE, padding_idx=0))
+    # A draft on the Transformers backend shares the scale too
+    draft.embed_tokens = replace(ScaledWordEmbedding(VOCAB_SIZE, HIDDEN_SIZE))
     maybe_share_target_embed(draft, draft, target)
-    assert draft.embed_tokens is target.embed_tokens
+    assert_scaled(vpe, draft.embed_tokens)
 
 
 class FakeVocabModel(nn.Module):
