@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import cache
+
 import torch
 
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -292,6 +294,13 @@ _PER_TOKEN_HEAD_QUANT_PARAMS: dict[torch.dtype, tuple[float, float]] = {
 }
 
 
+@cache
+def _use_one_warp_on_sm89(device_id: int) -> bool:
+    return current_platform.is_cuda() and current_platform.is_device_capability(
+        89, device_id=device_id
+    )
+
+
 def triton_reshape_and_cache_flash_per_token_head_quant(
     key: torch.Tensor,  # [num_tokens, num_kv_heads, head_size]
     value: torch.Tensor,  # [num_tokens, num_kv_heads, head_size_v]
@@ -336,6 +345,7 @@ def triton_reshape_and_cache_flash_per_token_head_quant(
             f"{cache_dtype}.  Supported: {list(_PER_TOKEN_HEAD_QUANT_PARAMS)}"
         )
     quant_max, quant_min = quant_params
+    is_int_quant = cache_dtype == torch.int8
 
     num_tokens, num_kv_heads, head_size = key.shape
     head_size_v = value.shape[2]
@@ -345,6 +355,15 @@ def triton_reshape_and_cache_flash_per_token_head_quant(
 
     if current_platform.is_rocm() or current_platform.is_xpu():
         num_warps = 1 if ONE_WAVE_WRITE else 4
+    elif (
+        is_int_quant
+        and head_size == head_size_v == 128
+        and num_tokens * num_kv_heads >= 4096
+        and key.dtype == value.dtype == torch.bfloat16
+        and _use_one_warp_on_sm89(key.get_device())
+    ):
+        # Keep the absmax reduction within a warp for large SM89 writes.
+        num_warps = 1
     else:
         num_warps = min(16, max(1, head_size_padded // 32))
 
@@ -378,7 +397,7 @@ def triton_reshape_and_cache_flash_per_token_head_quant(
         HEAD_SIZE_PADDED=head_size_padded,
         QUANT_MAX=quant_max,
         QUANT_MIN=quant_min,
-        IS_INT_QUANT=cache_dtype == torch.int8,
+        IS_INT_QUANT=is_int_quant,
         num_warps=num_warps,
     )
 
