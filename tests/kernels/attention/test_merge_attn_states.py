@@ -11,6 +11,7 @@ from vllm._custom_ops import (
     scaled_fp8_quant,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.ops.merge_attn_states import _merge_attn_states_torch
 from vllm.v1.attention.ops.triton_merge_attn_states import (
     merge_attn_states as merge_attn_states_triton,
 )
@@ -58,8 +59,8 @@ def merge_attn_states_torch(
     out_se = p_lse_exp + s_lse_exp
     if output_lse is not None:
         output_lse = torch.log(out_se) + max_lse
-        output_lse[prefill_tokens_with_context:] = suffix_lse[
-            prefill_tokens_with_context:
+        output_lse[:, prefill_tokens_with_context:] = suffix_lse[
+            :, prefill_tokens_with_context:
         ]
     p_scale = p_lse_exp / out_se  # [NUM_HEADS, NUM_TOKENS]
     s_scale = s_lse_exp / out_se  # [NUM_HEADS, NUM_TOKENS]
@@ -109,6 +110,78 @@ def test_merge_attn_states_both_empty(merge_fn, output_dtype) -> None:
     merge_fn(output, prefix_output, prefix_lse, suffix_output, suffix_lse)
 
     assert not output.isnan().any()
+
+
+@pytest.mark.parametrize(
+    "merge_fn", [merge_attn_states_native, merge_attn_states_triton]
+)
+@pytest.mark.parametrize("output_dtype", [torch.float32, torch.half, torch.bfloat16])
+@pytest.mark.parametrize("with_output_lse", [True, False])
+def test_merge_attn_states_suffix_only_normalizes_pos_inf_lse(
+    merge_fn, output_dtype: torch.dtype, with_output_lse: bool
+) -> None:
+    """Context-free suffix tokens (token_idx >= prefill_tokens_with_context)
+    must normalize +inf suffix LSE (from FA2 empty sequences) to -inf,
+    matching the prefix-merged branch and _merge_attn_states_torch."""
+    torch.manual_seed(0)
+    num_tokens, num_heads, head_size = 6, 8, 128
+    prefill_tokens_with_context = 2
+
+    prefix_output = torch.randn(
+        num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
+    )
+    suffix_output = torch.randn(
+        num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
+    )
+    prefix_lse = torch.randn(num_heads, num_tokens, device=DEVICE)
+    suffix_lse = torch.randn(num_heads, num_tokens, device=DEVICE)
+
+    # Token 0 (merged): suffix +inf; Token 3 (suffix-only): suffix +inf;
+    # Token 4 (suffix-only): suffix -inf; Token 5 (suffix-only): finite.
+    suffix_lse[:, 0] = float("inf")
+    suffix_lse[:, 3] = float("inf")
+    suffix_lse[:, 4] = float("-inf")
+
+    output = torch.empty_like(prefix_output)
+    output_lse = (
+        torch.empty(num_heads, num_tokens, device=DEVICE, dtype=torch.float32)
+        if with_output_lse
+        else None
+    )
+    merge_fn(
+        output,
+        prefix_output,
+        prefix_lse,
+        suffix_output,
+        suffix_lse,
+        output_lse=output_lse,
+        prefill_tokens_with_context=prefill_tokens_with_context,
+    )
+
+    expected_output = torch.empty_like(prefix_output)
+    expected_lse = (
+        torch.empty(num_heads, num_tokens, device=DEVICE, dtype=torch.float32)
+        if with_output_lse
+        else None
+    )
+    _merge_attn_states_torch(
+        expected_output,
+        prefix_output,
+        prefix_lse,
+        suffix_output,
+        suffix_lse,
+        output_lse=expected_lse,
+        prefill_tokens_with_context=prefill_tokens_with_context,
+    )
+
+    atol, rtol = (1e-3, 1e-2) if output_dtype == torch.bfloat16 else (1e-3, 1e-3)
+    torch.testing.assert_close(output, expected_output, atol=atol, rtol=rtol)
+    if with_output_lse:
+        assert output_lse is not None and expected_lse is not None
+        assert not torch.isposinf(output_lse).any()
+        assert torch.isneginf(output_lse[:, 3]).all()
+        assert torch.isneginf(output_lse[:, 4]).all()
+        torch.testing.assert_close(output_lse, expected_lse, atol=1e-5, rtol=1e-5)
 
 
 def generate_markdown_table():
@@ -389,6 +462,12 @@ def test_merge_attn_states(
     print(f"(Native vs Triton): {_diff}")
     print("-" * 100)
 
+    torch.testing.assert_close(
+        output_lse_ref.float(), output_lse_torch.float(), atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(
+        output_lse_native.float(), output_lse_torch.float(), atol=atol, rtol=rtol
+    )
     torch.testing.assert_close(
         output_lse_native.float(), output_lse_ref.float(), atol=atol, rtol=rtol
     )
