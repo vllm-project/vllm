@@ -309,6 +309,11 @@ def configure_logging_if_needed(config: "LoggingConfig") -> None:
         configure_logging(config)
 
 
+def get_logging_config() -> "LoggingConfig | None":
+    """Return the configuration applied in this process, for a child to apply."""
+    return _last_configured_logging_config
+
+
 def configure_logging_from_args(args: Any) -> "LoggingConfig":
     """Apply parsed logging arguments and retain them for child processes."""
     from vllm.config.logging import LoggingConfig
