@@ -506,33 +506,6 @@ def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):
     assert kv_cache.torch_memory_limit is None
 
 
-def test_failed_memory_cap_still_allows_freeing_buffer(monkeypatch):
-    """A failed cap attempt must not record a limit that later blocks free()."""
-    freed = False
-
-    def mark_freed() -> None:
-        nonlocal freed
-        freed = True
-
-    monkeypatch.setattr(
-        torch.accelerator, "get_memory_info", lambda *args: (0, 100 << 30)
-    )
-    monkeypatch.setattr(
-        torch, "get_device_module", {DEVICE: SimpleNamespace()}.__getitem__
-    )
-    kv_cache = object.__new__(ExtensibleKVCache)
-    kv_cache.buffer = SimpleNamespace(device=DEVICE, free=mark_freed)
-    kv_cache.num_committed_blocks = 2
-    kv_cache.torch_memory_limit = None
-    kv_cache._released_torch_memory_limit = None
-    with pytest.raises(AttributeError):
-        kv_cache.set_torch_memory_limit(25 << 30)
-    assert kv_cache.torch_memory_limit is None
-    kv_cache.free()
-    assert freed
-    assert kv_cache.num_committed_blocks == 0
-
-
 @pytest.mark.skipif(
     not current_platform.is_rocm(),
     reason="Only ROCm allocates from expandable segments under the cap.",

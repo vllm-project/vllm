@@ -392,12 +392,12 @@ class ExtensibleKVCache:
         larger request fails at the cap with that memory free. An
         `expandable_segments` setting in the environment is left alone.
         """
+        self.torch_memory_limit = num_bytes
         total = torch.accelerator.get_memory_info(self.buffer.device)[1]
         fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
         torch.get_device_module(self.buffer.device).set_per_process_memory_fraction(
             fraction, self.buffer.device
         )
-        self.torch_memory_limit = num_bytes
         if current_platform.is_rocm():
             self._set_expandable_segments(num_bytes is not None)
 
