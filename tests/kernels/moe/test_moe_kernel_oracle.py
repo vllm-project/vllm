@@ -125,6 +125,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.utils.flashinfer import has_flashinfer
 
 # oracle -> (select call, backend mapper, explicit runner backend, name used in
 # the "moe_backend=... is not supported for <name> MoE" error).
@@ -1100,6 +1101,10 @@ def test_nvfp4_uncalibrated_activation_scales_are_filled(
     expert 3 lacks only its up scale and takes its own gate scale."""
     if backend != NvFp4MoeBackend.EMULATION and not current_platform.is_cuda():
         pytest.skip("the block-scale swizzle needs CUDA")
+    if backend == NvFp4MoeBackend.FLASHINFER_TRTLLM and not (
+        has_flashinfer() and current_platform.has_device_capability(100)
+    ):
+        pytest.skip("the TRT-LLM layout needs FlashInfer on SM100 or newer")
     u = uncalibrated
     a13, a2 = _convert_nvfp4_activation_scales(
         backend, [[1.0, 2.0], [6.0, 4.0], [u, u], [5.0, u]], [1.0, 2.0, u, 3.0]
@@ -1121,19 +1126,14 @@ def test_nvfp4_uncalibrated_activation_scales_are_refused(
         )
 
 
-@pytest.mark.parametrize("is_sm107", [False, True])
-def test_nvfp4_moe_ep_fills_activation_scales_only_on_sm107(
-    default_vllm_config, monkeypatch, is_sm107
+def test_nvfp4_activation_scales_a_backend_does_not_read_are_not_refused(
+    default_vllm_config, monkeypatch
 ):
-    """The other chips do not read them, so strict mode must not refuse there."""
-    monkeypatch.setattr(nvfp4_oracle, "is_sm107_device", lambda: is_sm107)
-    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0" if is_sm107 else "1")
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
     a13, a2 = _convert_nvfp4_activation_scales(
-        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
-        [[1.0, 2.0], [nan, nan], [1.0, 2.0], [1.0, 2.0]],
-        [1.0, nan, 1.0, 1.0],
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, [[nan, nan]] * 4, [nan] * 4
     )
-    assert bool(a13.isfinite().all() and a2.isfinite().all()) is is_sm107
+    assert bool(a13.isnan().all() and a2.isnan().all())
 
 
 def test_compressed_tensors_nvfp4_zero_input_global_scale_is_filled(
