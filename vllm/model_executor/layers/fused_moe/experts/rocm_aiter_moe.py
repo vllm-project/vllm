@@ -343,7 +343,9 @@ def _assert_topk1_for_router_weight_on_input(topk_weights: torch.Tensor) -> None
 
 
 def _write_moe_output(output: torch.Tensor, result: torch.Tensor) -> None:
-    # avoid redundant copy when output is a view of the result
+    # Adopt the result's storage instead of copying it, but only when `output`
+    # spans its whole storage: a slice of a larger buffer must be written
+    # through, and views taken under inference mode do not record `_base`.
     if (
         output.shape == result.shape
         and output.dtype == result.dtype
@@ -351,6 +353,8 @@ def _write_moe_output(output: torch.Tensor, result: torch.Tensor) -> None:
         and output.is_contiguous()
         and result.is_contiguous()
         and output._base is None
+        and output.storage_offset() == 0
+        and output.untyped_storage().nbytes() == output.numel() * output.element_size()
     ):
         output.set_(result)
     else:

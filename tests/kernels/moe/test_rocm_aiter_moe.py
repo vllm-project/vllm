@@ -1058,6 +1058,103 @@ def test_aiter_fp8_channel_tkw1_metadata_token_counts():
         run(with_counts)
 
 
+@pytest.mark.skipif(not on_gfx950(), reason="AITER MXFP8 MoE is gfx950 only")
+@pytest.mark.parametrize("output_kind", ["owned", "slice", "strided"])
+def test_aiter_mxfp8_experts_output_ownership(output_kind: str):
+    """`AiterMxfp8Experts` adopts AITER's result only for an output that owns its
+    whole storage. A slice or strided view of a larger buffer is written
+    through, leaving the rest of the buffer alone. Runs under inference mode,
+    where views do not record `_base`."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp8_moe import (
+        AiterMxfp8Experts,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+
+    _assert_aiter_supported()
+    set_random_seed(0)
+    num_experts, topk, num_tokens, hidden, inter = 8, 2, 16, 1024, 512
+    w13, w13_scale = mxfp8_e4m3_quantize(
+        torch.randn(num_experts, 2 * inter, hidden, device="cuda") / 16
+    )
+    w2, w2_scale = mxfp8_e4m3_quantize(
+        torch.randn(num_experts, hidden, inter, device="cuda") / 16
+    )
+    w13, w2, w13_scale, w2_scale = AiterMxfp8Experts.prepare_fp8_weights(
+        None, w13, w2, w13_scale, w2_scale, None, None
+    )
+    experts = AiterMxfp8Experts(
+        make_dummy_moe_config(
+            num_experts=num_experts,
+            experts_per_token=topk,
+            hidden_dim=hidden,
+            intermediate_size=inter,
+        ),
+        FusedMoEQuantConfig.make(
+            "mxfp8",
+            w1_scale=w13_scale,
+            w2_scale=w2_scale,
+            block_shape=[1, 32],
+            is_scale_swizzled=False,
+        ),
+    )
+    hidden_states = torch.randn(num_tokens, hidden, dtype=torch.bfloat16, device="cuda")
+    topk_weights = torch.rand(num_tokens, topk, device="cuda")
+    topk_ids = torch.randperm(num_experts, device="cuda")[:topk].repeat(num_tokens, 1)
+
+    results = []
+
+    def record_result(*args, **kwargs):
+        results.append(fused_moe(*args, **kwargs))
+        return results[-1]
+
+    fused_moe = rocm_aiter_ops.fused_moe
+    sentinel = -7.0
+    with (
+        torch.inference_mode(),
+        mock.patch.object(rocm_aiter_ops, "fused_moe", side_effect=record_result),
+    ):
+        if output_kind == "owned":
+            output = torch.empty_like(hidden_states)
+        elif output_kind == "slice":
+            parent = hidden_states.new_full((num_tokens + 4, hidden), sentinel)
+            output, rest = parent[:num_tokens], parent[num_tokens:]
+        else:
+            parent = hidden_states.new_full((num_tokens, 2 * hidden), sentinel)
+            output, rest = parent[:, :hidden], parent[:, hidden:]
+        output_ptr = output.data_ptr()
+        experts.apply(
+            output=output,
+            hidden_states=hidden_states,
+            w1=w13,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(0, device="cuda"),
+            workspace2=torch.empty(0, device="cuda"),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+
+    (result,) = results
+    if output_kind == "owned":
+        assert output.data_ptr() == result.data_ptr(), "result was copied"
+    else:
+        assert output.data_ptr() == output_ptr, "view was rebound, parent not written"
+        assert torch.equal(output, result)
+        assert torch.all(rest == sentinel), "write spilled outside the view"
+
+
 # Enum tests --------------------------------------------------------------
 
 

@@ -31,6 +31,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.experts.mxfp8_emulation_moe import (
     Mxfp8TritonExpertsBase,
 )
+from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+    _write_moe_output,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     mxfp8_e4m3fn_to_e4m3fnuz,
@@ -209,7 +212,7 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
             swiglu_limit=swiglu_limit,
             output_dtype=output.dtype,
         )
-        output.copy_(out.to(output.dtype))
+        _write_moe_output(output, out.to(output.dtype))
 
 
 _SIGMOID_ROUTING = (RoutingMethodType.DeepSeekV3, RoutingMethodType.MiniMax2)
