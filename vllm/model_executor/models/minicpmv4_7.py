@@ -627,7 +627,9 @@ def _compute_canvas_packed(
         # Two groups are "tightly adjacent" if the gap between them
         # contains only structural tokens and \n (no real text).
         # This handles both no-slice frames and frames-with-slices.
-        groups = []
+        # Each group is either a single image group (thumbnail + slices)
+        # or a video group (video_frames); both are plain dicts.
+        groups: list[dict[str, Any]] = []
         i_g = 0
         while i_g < len(raw_groups):
             video_frames = [raw_groups[i_g]]

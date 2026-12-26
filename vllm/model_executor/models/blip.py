@@ -303,9 +303,9 @@ class BlipVisionModel(nn.Module, SupportsQuant):
             )
         else:
             self.post_layernorm = None
-            self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | WeightsMapper(
-                orig_to_new_prefix={"post_layernorm.": None}
-            )
+            self.hf_to_vllm_mapper = (
+                self.hf_to_vllm_mapper or WeightsMapper()
+            ) | WeightsMapper(orig_to_new_prefix={"post_layernorm.": None})
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         hidden_states = self.embeddings(pixel_values)

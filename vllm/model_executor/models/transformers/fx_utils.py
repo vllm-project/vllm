@@ -15,7 +15,8 @@ import operator
 import textwrap
 from collections.abc import Callable
 from itertools import chain
-from typing import Any
+from types import FunctionType
+from typing import Any, cast
 from unittest import mock
 
 import torch
@@ -436,12 +437,16 @@ def forward_input_count(cls: type[nn.Module]) -> int:
 
 def compile_forward(funcdef: ast.FunctionDef, fn: Callable) -> Callable:
     """Compile `funcdef` in `fn`'s module so tracebacks point at the source."""
+    # `fn` is always a plain function here (it comes from `recover_forward`,
+    # which already reads `__code__`); the cast recovers `__code__` and
+    # `__globals__` for the bare `Callable` annotation.
+    func = cast(FunctionType, fn)
     module = ast.Module(body=[funcdef], type_ignores=[])
     ast.fix_missing_locations(module)
-    ast.increment_lineno(module, fn.__code__.co_firstlineno - 1)
-    code = compile(module, fn.__code__.co_filename, "exec")
+    ast.increment_lineno(module, func.__code__.co_firstlineno - 1)
+    code = compile(module, func.__code__.co_filename, "exec")
     namespace: dict = {}
-    exec(code, fn.__globals__, namespace)
+    exec(code, func.__globals__, namespace)
     return namespace[funcdef.name]
 
 

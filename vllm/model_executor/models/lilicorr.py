@@ -22,7 +22,11 @@ from vllm.model_executor.utils import refill_derived
 from vllm.models.nemotron_h.common.model import NemotronHMLP
 from vllm.v1.worker.gpu.spec_decode.lilicorr.config import LiLiCorrSpeculatorConfig
 
-from .qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
+from .qwen3_dflash import (
+    DFlashQwen3DecoderLayer,
+    DFlashQwen3ForCausalLM,
+    DFlashQwen3Model,
+)
 from .qwen3_dflash2 import DFlash2Qwen3DecoderLayer
 from .utils import AutoWeightsLoader, maybe_prefix
 
@@ -435,6 +439,11 @@ class LiLiCorrHead(nn.Module):
 
 
 class LiLiCorr(DFlashQwen3Model):
+    # The decoder layer class is chosen per draft config in __init__:
+    # the v2 layer is used when the draft enables conv taps. Declare the
+    # attribute with the base layer type so the v2 subclass can be assigned.
+    decoder_layer_cls: type[DFlashQwen3DecoderLayer] = DFlashQwen3DecoderLayer
+
     def __init__(
         self, *, vllm_config: VllmConfig, start_layer_id: int = 0, prefix: str = ""
     ):

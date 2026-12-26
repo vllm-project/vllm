@@ -690,7 +690,7 @@ class KimiK25ForConditionalGeneration(
         return torch.cat(embeddings, dim=0)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        scale_mapper = self.hf_to_vllm_mapper
+        scale_mapper = self.hf_to_vllm_mapper or WeightsMapper()
         if self.quant_config is not None:
             scale_mapper |= self.quant_config.get_cache_scale_mapper()
 

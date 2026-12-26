@@ -852,7 +852,7 @@ class DiffusionGemmaModelState(ModelState):
             "confidence_threshold": options.confidence_threshold,
             "stability_threshold": options.stability_threshold,
         }
-        self.gen_config = {
+        self.gen_config: dict[str, Any] = {
             **self.model_config.try_get_generation_config(),
             **{k: v for k, v in overrides.items() if v is not None},
         }

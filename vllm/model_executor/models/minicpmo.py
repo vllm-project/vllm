@@ -26,7 +26,7 @@
 
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast
 
 import torch
 from torch import nn
@@ -460,7 +460,9 @@ class MiniCPMOMultiModalProcessor(MiniCPMVMultiModalProcessor[MiniCPMOProcessing
                     assert isinstance(lens, int)
                     flat_feature_lens.append(lens)
             unpadded_audio_features = [
-                feat[:, :length]
+                # Each entry is one audio's 2-D feature tensor; the
+                # processor output is typed as nested tensors.
+                cast(torch.Tensor, feat)[:, :length]
                 for feat, length in zip(
                     audio_inputs["audio_features"],
                     flat_feature_lens,

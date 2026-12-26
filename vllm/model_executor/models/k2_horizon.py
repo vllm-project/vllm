@@ -1319,8 +1319,12 @@ class K2HorizonModel(nn.Module, EagleModelMixin):
                             )
 
                     param = params_dict[qk_name]
-                    weight_loader = getattr(
-                        param, "weight_loader", default_weight_loader
+                    # The fused qkv weight carries a sharded loader taking
+                    # the shard id; `getattr` alone resolves to the
+                    # 2-argument default loader for the type checker.
+                    weight_loader = typing.cast(
+                        Callable[..., bool],
+                        getattr(param, "weight_loader", default_weight_loader),
                     )
                     weight_loader(
                         param, loaded_weight, 0 if weight_name == "q_proj" else 1
@@ -1351,7 +1355,12 @@ class K2HorizonModel(nn.Module, EagleModelMixin):
                 if weight_loader == default_weight_loader:
                     weight_loader(param, loaded_weight)
                 else:
-                    weight_loader(param, loaded_weight, shard_id)
+                    # A sharded loader takes the shard id as a third
+                    # argument; `getattr` alone resolves to the 2-argument
+                    # default loader for the type checker.
+                    typing.cast(Callable[..., bool], weight_loader)(
+                        param, loaded_weight, shard_id
+                    )
                 break
             else:
                 is_expert_weight = False
