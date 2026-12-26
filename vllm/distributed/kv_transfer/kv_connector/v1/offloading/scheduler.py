@@ -2068,6 +2068,86 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return 0
         return local_prefix_tokens // group_config.tokens_per_block
 
+    @property
+    def supports_hybrid_backfill(self) -> bool:
+        return self.config.supports_hybrid_backfill
+
+    def get_hybrid_backfill_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int, int] | None:
+        """Find the deepest fully-backed boundary at or below a divergent hit.
+
+        Walks chunk boundaries downwards from `num_computed_tokens` and
+        commits the per-group chunk set of the deepest boundary the tiers can
+        serve. Returns `(num_local, num_external)` so the scheduler keeps the
+        local prefix below that boundary and loads just the boundary chunk,
+        which restores the lagging recurrent state. Returns `(0, 0)` when no
+        boundary is fully backed, or `None` when a boundary is committed but
+        not readable yet and the caller should retry on a later step.
+
+        Must be called after `get_num_new_matched_tokens()`, which refreshes
+        the per-group offload keys and releases any previous load plan.
+        """
+        if not self.supports_hybrid_backfill:
+            return (0, 0)
+        if (
+            request.skip_reading_external_kv
+            or not self._offloading_enabled
+            or not self.access_mode.can_read
+        ):
+            return (0, 0)
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None or req_status.load_failed or req_status.transfer_jobs:
+            return (0, 0)
+
+        tokens_per_chunk = self.config.kv_group_configs[0].tokens_per_chunk
+        top_boundary = num_computed_tokens // tokens_per_chunk
+        if top_boundary < 1:
+            return (0, 0)
+
+        original_local = req_status.num_locally_computed_tokens
+        original_hit_tokens = req_status.num_offload_hit_tokens
+        req_context = req_status.make_req_context()
+        self._release_plan(req_status)
+        self._report_request_keys(req_status)
+        for boundary in range(top_boundary, 0, -1):
+            if any(
+                len(group_state.offload_keys) < boundary
+                for group_state in req_status.group_states
+            ):
+                continue
+            num_cached = boundary * tokens_per_chunk
+            num_local = num_cached - tokens_per_chunk
+            req_status.num_locally_computed_tokens = num_local
+            batch = self._keys_to_commit(req_status, num_cached)
+            if not batch.keys:
+                continue
+            committed = self.manager.commit_hits(
+                batch.keys, batch.positions, req_context
+            )
+            if committed is None:
+                continue
+            if not committed.readable:
+                # Do not load a boundary whose chunks are still being
+                # promoted; release the plan and let the scheduler retry.
+                self.manager.commit_hits((), (), req_context)
+                req_status.num_locally_computed_tokens = original_local
+                req_status.num_offload_hit_tokens = original_hit_tokens
+                return None
+            req_status.load_sources = dict(committed.sources)
+            req_status.committed_plan = CommittedLoadPlan(
+                tuple(batch.keys),
+                tuple(batch.positions),
+                req_status.load_plan_inputs(req_status.last_max_num_new_tokens),
+            )
+            req_status.num_offload_hit_tokens = num_cached - num_local
+            req_status.update_num_hit_chunks(num_cached)
+            return (num_local, num_cached - num_local)
+
+        req_status.num_locally_computed_tokens = original_local
+        req_status.num_offload_hit_tokens = original_hit_tokens
+        return (0, 0)
+
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):

@@ -2687,3 +2687,37 @@ def test_multi_connector_mixed_hma_disables_hybrid_kv_cache(monkeypatch):
             assert mc._all_support_hma is False
         finally:
             llm.llm_engine.engine_core.shutdown()
+
+
+def test_hybrid_backfill_delegates_and_assigns_non_range(mc):
+    first, second = cast(list[MagicMock], mc._connectors)
+    request = MagicMock(request_id="request")
+    first.get_hybrid_backfill_tokens.return_value = (0, 0)
+    second.get_hybrid_backfill_tokens.return_value = (16, 16)
+
+    assert mc.get_hybrid_backfill_tokens(request, 48) == (16, 16)
+    assert mc._requests_to_connector["request"] == 1
+
+
+def test_hybrid_backfill_pending_child_defers_non_range(mc):
+    first, _ = cast(list[MagicMock], mc._connectors)
+    request = MagicMock(request_id="request")
+    first.get_hybrid_backfill_tokens.return_value = None
+
+    assert mc.get_hybrid_backfill_tokens(request, 48) is None
+    assert mc._requests_to_connector["request"] == 0
+
+
+@pytest.mark.cpu_test
+def test_hybrid_backfill_builds_range_load_plan():
+    connector = _range_connector([{"endpoint": 64}, {"endpoint": 96}])
+    request = MagicMock(request_id="request")
+    connector._connectors[1].get_hybrid_backfill_tokens = MagicMock(
+        return_value=(16, 16)
+    )
+
+    assert connector.get_hybrid_backfill_tokens(request, 48) == (16, 16)
+    plan = connector._load_plans["request"]
+    assert plan.is_async
+    assert plan.connector_indices == (1,)
+    assert plan.assignments[0].load_range == KVLoadRange(16, 32)
