@@ -85,6 +85,7 @@ def create_transfer_backend(
     protocol: str,
     device_name: str,
     transfer_timeout_s: float | None = None,
+    max_cached_segments: int | None = None,
     overrides: Mapping[str, Any] | None = None,
 ) -> TransferBackend:
     if kind == TE:
@@ -100,12 +101,22 @@ def create_transfer_backend(
             protocol=protocol,
             device_name=device_name,
         )
+    timeout = (
+        DEFAULT_TRANSFER_TIMEOUT_S if transfer_timeout_s is None else transfer_timeout_s
+    )
+    if max_cached_segments is None:
+        return TentTransferBackend(
+            hostname=hostname,
+            protocol=protocol,
+            device_name=device_name,
+            transfer_timeout_s=timeout,
+            overrides=overrides,
+        )
     return TentTransferBackend(
         hostname=hostname,
         protocol=protocol,
         device_name=device_name,
-        transfer_timeout_s=DEFAULT_TRANSFER_TIMEOUT_S
-        if transfer_timeout_s is None
-        else transfer_timeout_s,
+        transfer_timeout_s=timeout,
+        max_cached_segments=max_cached_segments,
         overrides=overrides,
     )
