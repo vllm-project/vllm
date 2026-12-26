@@ -257,7 +257,7 @@ def test_hybrid_gdn_remote_decode_truncates_prefill_before_cache_lookup():
     assert request.num_prompt_tokens == len(original_tokens) - 1
     assert request.max_tokens == 1
     assert request.kv_transfer_params is not None
-    assert request.kv_transfer_params["_p_side_truncated"] is True
+    assert request.prefill_truncated is True
 
     # Re-adding or rescheduling the request must not truncate another token.
     scheduler.on_new_request(request)

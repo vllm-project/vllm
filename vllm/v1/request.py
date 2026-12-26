@@ -107,6 +107,7 @@ class Request:
 
         # P/D: Connector-specific KV transfer parameters.
         self.kv_transfer_params: dict[str, Any] | None = None
+        self.prefill_truncated = False
         # Aux outputs: the object listing the final output carries.
         self.aux_objects: list[tuple[str, int, int]] | None = None
         # E/P/D: Connector-specific encoder-cache transfer parameters.
