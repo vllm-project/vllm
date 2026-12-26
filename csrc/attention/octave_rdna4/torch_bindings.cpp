@@ -15,12 +15,14 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "octave_rdna4_decode(Tensor(a!) out, Tensor query, Tensor cache, "
       "Tensor block_table, Tensor q_to_req, Tensor q_to_klen, "
       "Tensor(b!)? scratch, Tensor signs, float scale, int splits, int fmt, "
-      "bool use_geometry) -> ()");
+      "bool use_geometry, int window=0, Tensor? non_causal_lens=None) -> ()");
   ops.def(
       "octave_rdna4_prefill(Tensor(a!) out, Tensor query, Tensor key, "
       "Tensor value, Tensor cache, Tensor block_table, Tensor starts, "
       "Tensor lengths, Tensor(b!)? scratch, Tensor signs, float scale, "
-      "int splits, int fmt, bool use_geometry) -> ()");
+      "int splits, int fmt, bool use_geometry, int window=0, bool causal=True, "
+      "Tensor(c!)? tiles=None) "
+      "-> ()");
   ops.def(
       "octave_rdna4_prefill_expanded(Tensor(a!) out, Tensor query, Tensor key, "
       "Tensor value, Tensor cache, Tensor block_table, Tensor starts, "

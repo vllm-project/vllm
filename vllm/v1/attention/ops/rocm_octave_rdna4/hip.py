@@ -32,7 +32,7 @@ class HipOctave:
             )
         self.geometry = geometry
         self.head_dim, self.rope_dim = geometry.head_dim, geometry.rope_dim
-        self._geometry_only = geometry_only
+        self._geometry_only = geometry_only or self.head_dim == 128
 
     def layout(self, cache_dtype: str) -> OctaveFormat:
         return self.geometry.layout(cache_dtype)
@@ -56,7 +56,7 @@ class HipOctave:
         Direct-mapped tables use physical-slot tags. Collisions evict complete
         rows, so sparse attention can safely fall back to packed KV.
         """
-        if not self._geometry_only:
+        if not self._geometry_only or self.head_dim != 256:
             raise RuntimeError("Sparse Octave requires the geometry runtime")
         if wlocks is None or slocks is None:
             raise ValueError("Exact K/V stores require both entry-lock tables")
@@ -103,7 +103,7 @@ class HipOctave:
         positions. Missing or evicted tags use the packed cache. No prefix is
         expanded to a dense K/V tensor. All buffers may be supplied for capture.
         """
-        if not self._geometry_only:
+        if not self._geometry_only or self.head_dim != 256:
             raise RuntimeError("Sparse Octave requires the geometry runtime")
         out, scratch = self._buffers(query, splits, out, scratch, 1024)
         torch.ops._C.octave_rdna4_decode_sparse(
@@ -154,6 +154,8 @@ class HipOctave:
         signs,
         cache_dtype,
         *,
+        window=0,
+        non_causal_lens=None,
         scale=None,
         splits=1,
         out=None,
@@ -172,7 +174,11 @@ class HipOctave:
             self.head_dim**-0.5 if scale is None else scale,
             splits,
             self.layout(cache_dtype).kernel_code,
-            self._use_geometry(query, cache, block_table, False),
+            bool(window)
+            or non_causal_lens is not None
+            or self._use_geometry(query, cache, block_table, False),
+            window,
+            non_causal_lens,
         )
         return out
 
@@ -188,10 +194,13 @@ class HipOctave:
         signs,
         cache_dtype,
         *,
+        window=0,
+        causal=True,
         scale=None,
         splits=1,
         out=None,
         scratch=None,
+        tiles=None,
     ):
         out, scratch = self._buffers(query, splits, out, scratch, 256)
         torch.ops._C.octave_rdna4_prefill(
@@ -208,7 +217,12 @@ class HipOctave:
             self.head_dim**-0.5 if scale is None else scale,
             splits,
             self.layout(cache_dtype).kernel_code,
-            self._use_geometry(query, cache, block_table, True),
+            bool(window)
+            or not causal
+            or self._use_geometry(query, cache, block_table, True),
+            window,
+            causal,
+            tiles,
         )
         return out
 

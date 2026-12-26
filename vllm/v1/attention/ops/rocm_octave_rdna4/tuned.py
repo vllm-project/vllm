@@ -10,7 +10,7 @@ from vllm.utils.math_utils import cdiv, round_up
 
 from .geometry import OctaveGeometry
 from .hip import HipOctave
-from .splits import DEFAULT_WORKSPACE_BYTES, recommend_splits
+from .splits import DEFAULT_WORKSPACE_BYTES, packed_workspace_bytes, recommend_splits
 
 _DEFAULT_MAX_STREAMED_SPLITS = 16
 
@@ -49,6 +49,13 @@ def startup_scratch_bytes(
     """Budget shared by streamed, expanded, and split packed attention."""
     requests = min(tokens, requests)
     capacity = round_up(capacity, 32)
+    if dim == 128:
+        packed = packed_workspace_bytes(tokens, heads, kv, dim, capacity)
+        if heads == 32 and kv == 2:
+            # Reuse up to two full prefixes across requests in one call.
+            tiled = min(2, requests) * kv * capacity * dim * 4
+            return min(DEFAULT_WORKSPACE_BYTES, max(min(packed, 512 << 20), tiled))
+        return packed
     split_bytes = tokens * heads * (dim + 2) * 4
     streamed = _workspace_bytes(_streamed_aux_buffers(tokens, heads, kv, dim, requests))
     partials = _DEFAULT_MAX_STREAMED_SPLITS * round_up(split_bytes, 256)
@@ -65,12 +72,14 @@ def startup_scratch_bytes(
 
 
 class TunedHipOctave(HipOctave):
-    """Choose precompiled scalar/decode or matrix kernels for D=256/R=64."""
+    """Choose precompiled scalar/decode or matrix kernels for dense attention."""
 
     def __init__(self, head_dim: int, rope_dim: int, arch: str):
         super().__init__(OctaveGeometry(head_dim, rope_dim), arch, geometry_only=False)
 
     def _use_geometry(self, query, cache, table, prefill):
+        if self._geometry_only:
+            return True
         heads, kv_heads = query.shape[1], cache.shape[1]
         if kv_heads <= 0 or heads % kv_heads:
             return False
@@ -145,6 +154,7 @@ class TunedHipOctave(HipOctave):
         cache_dtype,
         *,
         prefill=False,
+        causal=True,
         context_capacity=None,
         budget=DEFAULT_WORKSPACE_BYTES,
     ):
@@ -161,6 +171,7 @@ class TunedHipOctave(HipOctave):
             page_size=cache.shape[2],
             cache_dtype=cache_dtype,
             prefill=prefill,
+            causal=causal,
             head_dim=self.head_dim,
             budget=budget,
             specialized_fast=not self._use_geometry(query, cache, block_table, prefill),
@@ -212,13 +223,45 @@ class TunedHipOctave(HipOctave):
         )
 
     def prefill_workspace(
-        self, query, cache, table, context_capacity, scale, budget, uniform_prefix=None
+        self,
+        query,
+        cache,
+        table,
+        context_capacity,
+        scale,
+        budget,
+        uniform_prefix=None,
+        *,
+        window=0,
     ):
         tokens, heads, dim = query.shape
         requests, pages = table.shape
         kv = cache.shape[1]
         if (
-            kv <= 0
+            dim == 128
+            and heads == 32
+            and kv == 2
+            and cache.shape[-1] == self.layout("octave_k3v4").slot_bytes
+            and requests > 0
+            and tokens >= 16 * requests
+            and isfinite(scale)
+            and scale > 0
+        ):
+            # Paged prefix and original-precision live chunk share a WMMA
+            # layout. A sliding layer only needs the visible tail.
+            capacity = pages * cache.shape[2]
+            if context_capacity is not None and context_capacity > 0:
+                capacity = min(capacity, context_capacity)
+            if window:
+                capacity = min(capacity, window + tokens - 1)
+            capacity = round_up(capacity, 32)
+            if capacity:
+                buffers = min(requests, budget // (kv * capacity * dim * 4))
+                if buffers:
+                    return "tiled", (((buffers, kv, capacity, 2 * dim), torch.float16),)
+        if (
+            self._geometry_only
+            or kv <= 0
             or heads <= 0
             or heads % kv != 0
             or not tokens

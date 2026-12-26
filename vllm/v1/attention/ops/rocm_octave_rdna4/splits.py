@@ -5,6 +5,10 @@
 import math
 
 DEFAULT_WORKSPACE_BYTES = 2 << 30
+_MATRIX_ROWS = 16
+_DRAFT_BLOCK_TARGET = 512
+# Upper query count and nominal context length per split.
+_GEOMETRY_SEGMENTS = ((255, 512), (1024, 2048), (math.inf, 8192))
 
 
 def _ceil2(value):
@@ -19,6 +23,19 @@ def _floor2(value):
     return 1 << max(0, int(value).bit_length() - 1)
 
 
+def packed_workspace_bytes(tokens, heads, kv_heads, head_dim, capacity):
+    """Bound the total query/split pairs for the packed geometry kernels."""
+    # An occupancy-driven grid has at most 16 queries per block. Rounding
+    # splits up to a power of two can double the target block count.
+    pairs = 2 * _MATRIX_ROWS * _DRAFT_BLOCK_TARGET
+    for limit, segment in _GEOMETRY_SEGMENTS:
+        pairs = max(pairs, min(tokens, limit) * _nearest2(capacity / segment))
+    if heads < 4 * kv_heads:
+        pairs = max(pairs, min(tokens, 128) * _nearest2(capacity / 128))
+    size = min(pairs, tokens * 256) * heads * (head_dim + 2) * 4
+    return min(DEFAULT_WORKSPACE_BYTES, size)
+
+
 def recommend_splits(
     *,
     tokens,
@@ -31,6 +48,7 @@ def recommend_splits(
     prefill=False,
     head_dim,
     specialized_fast,
+    causal=True,
     budget=DEFAULT_WORKSPACE_BYTES,
 ):
     """Return a power of two in 1..256 without reading device tensor values.
@@ -46,7 +64,31 @@ def recommend_splits(
     group = heads // kv_heads
     maximum = min(256, _floor2(budget // (tokens * heads * (head_dim + 2) * 4)))
     if not specialized_fast:
-        rows = 16
+        if (
+            head_dim == 128
+            and cache_dtype == "octave_k3v4"
+            and not prefill
+            and heads == 32
+            and page_size >= 16
+            and (page_size & (page_size - 1)) == 0
+            and (
+                (causal and group == 16)
+                or (not causal and group == 4 and tokens >= 8 * requests)
+            )
+        ):
+            if tokens < 8 * requests:
+                # A single wave owns the query and all sixteen heads.
+                target = 128 if capacity <= 2048 else 256
+                splits = min(_ceil2(target / tokens), _ceil2(capacity / 64))
+                return min(maximum, max(2, splits))
+            # Each wave handles one causal query or four bidirectional
+            # queries. Aim for 1024 waves in total.
+            tile = 8 if causal else 16
+            waves = 8 if causal else 4
+            blocks = math.ceil(tokens / tile) * kv_heads
+            splits = _ceil2(1024 / (blocks * waves))
+            return min(maximum, max(2, min(splits, _ceil2(capacity / 256))))
+        rows = _MATRIX_ROWS
         head_tile = min(group, rows)
         head_tiles = math.ceil(group / head_tile)
         tile_queries = (
@@ -54,6 +96,11 @@ def recommend_splits(
             if prefill and tokens >= 16 and tokens > requests
             else 1
         )
+        # A bidirectional GQA4 tile spans four queries. Count workgroups
+        # when choosing how much split parallelism to add.
+        draft_tile = head_dim == 128 and not prefill and not causal and group == 4
+        if draft_tile:
+            tile_queries = 4
         scalar = (
             head_dim < 32
             or (not prefill and group < 4)
@@ -75,10 +122,19 @@ def recommend_splits(
         # Keep enough matrix work per context partition to amortize that cost.
         if prefill and not scalar and group == 1 and tokens < 32:
             target = 128
+        if draft_tile:
+            target = _DRAFT_BLOCK_TARGET
         occupancy = _ceil2(target / blocks)
-        segment = 512 if tokens < 256 else 2048 if tokens <= 1024 else 8192
+        segment = next(size for limit, size in _GEOMETRY_SEGMENTS if tokens <= limit)
         if not prefill and group < 4 and 8 <= tokens <= 128 and tokens * heads <= 256:
             segment = 128
+        if head_dim == 128 and not prefill and group == 16:
+            # Single-token decode is limited by the small KV head grid.
+            # Verification has ample rows and is sensitive to merge traffic.
+            if tokens == 1:
+                segment = 64
+            elif tokens >= 16:
+                segment = max(segment, capacity // (32 if tokens <= 32 else 16))
         splits = max(occupancy, _nearest2(capacity / segment))
         splits = min(splits, _ceil2(capacity / 64), 8 if tokens >= 4096 else 256)
         return min(maximum, max(1, splits))

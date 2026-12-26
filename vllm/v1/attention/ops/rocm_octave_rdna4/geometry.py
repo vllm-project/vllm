@@ -15,10 +15,10 @@ class OctaveGeometry:
     rope_dim: int
 
     def __post_init__(self) -> None:
-        if (self.head_dim, self.rope_dim) != (256, 64):
+        if (self.head_dim, self.rope_dim) not in ((128, 128), (256, 64)):
             raise ValueError(
-                "RDNA4 Octave currently supports only head dimension 256 with "
-                f"64 RoPE dimensions; got D={self.head_dim}, RoPE={self.rope_dim}"
+                "RDNA4 Octave supports D=128/RoPE=128 or D=256/RoPE=64"
+                f"; got D={self.head_dim}, RoPE={self.rope_dim}"
             )
 
     def _blocked_dims(self) -> tuple[int, int]:

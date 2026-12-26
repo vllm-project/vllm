@@ -56,6 +56,9 @@ class RocmOctaveRdna4MetadataBuilder(RocmOctaveMetadataBuilder):
         fast_build: bool = False,
     ) -> RocmOctaveMetadata:
         md = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        if not isinstance(common_attn_metadata.causal, bool):
+            raise NotImplementedError("ROCM_OCTAVE needs uniform batch causality")
+        md.causal = common_attn_metadata.causal
         requests = md.query_start_loc.numel() - 1
         prefills = requests - md.num_decodes
         if (
@@ -93,14 +96,16 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
         if (
             alibi_slopes is not None
             or sinks is not None
-            or sliding_window is not None
             or logits_soft_cap
             or attn_type != "decoder"
         ):
             raise NotImplementedError(
-                "ROCM_OCTAVE (RDNA4) supports dense causal decoder attention "
-                "without sliding windows, ALiBi, sinks or soft caps"
+                "ROCM_OCTAVE (RDNA4) supports dense decoder attention "
+                "without ALiBi, sinks or soft caps"
             )
+        if sliding_window is not None and sliding_window <= 0:
+            raise ValueError("Sliding window must be positive")
+        self.window = sliding_window or 0
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads or num_heads
         if num_heads <= 0 or self.num_kv_heads <= 0 or num_heads % self.num_kv_heads:
@@ -110,13 +115,16 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         self.config = get_current_vllm_config()
         scheduler = self.config.scheduler_config
+        capacity = self.config.model_config.max_model_len
+        if self.window and head_size == 128:
+            capacity = min(capacity, self.window + scheduler.max_num_batched_tokens)
         self._scratch_workspace_bytes = startup_scratch_bytes(
             tokens=scheduler.max_num_batched_tokens,
             heads=self.num_heads,
             kv=self.num_kv_heads,
             dim=head_size,
             requests=scheduler.max_num_seqs,
-            capacity=self.config.model_config.max_model_len,
+            capacity=capacity,
         )
         rope_dim = sq.rope_dim_from_hf_config(
             self.config.model_config.hf_text_config, head_size
@@ -186,11 +194,16 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
         value=None,
         context_capacity=None,
         uniform_prefix=None,
+        non_causal_lens=None,
     ) -> None:
         q_shape = tuple(query.shape)
         workspace: tuple[tuple[tuple[int, ...], torch.dtype], ...]
         path, workspace = "packed", ()
-        if key is not None:
+        if (
+            key is not None
+            and (not self.window or self.head_size == 128)
+            and non_causal_lens is None
+        ):
             path, workspace = self.engine.prefill_workspace(
                 query,
                 cache,
@@ -199,6 +212,7 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
                 self.scale,
                 self._scratch_workspace_bytes,
                 uniform_prefix,
+                window=self.window,
             )
         if not workspace:
             splits = self.engine.suggest_splits(
@@ -207,7 +221,9 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
                 table,
                 self.kv_cache_dtype,
                 prefill=key is not None,
-                context_capacity=context_capacity if key is not None else None,
+                causal=non_causal_lens is None,
+                context_capacity=self.window
+                or (context_capacity if key is not None else None),
                 budget=self._scratch_workspace_bytes,
             )
             scratch_shape = (*query.shape[:2], splits, self.head_size + 2)
@@ -223,7 +239,18 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
         fp32 = buffers[0]
         signs = self._signs(query.device)
         args = (cache, table, mapping, lengths, signs, self.kv_cache_dtype)
-        if path == "streamed":
+        if path == "tiled":
+            self.engine.prefill(
+                query,
+                key,
+                value,
+                *args,
+                out=fp32,
+                scale=self.scale,
+                window=self.window,
+                tiles=buffers[1],
+            )
+        elif path == "streamed":
             logger.debug_once("ROCM_OCTAVE (RDNA4) prefill reads packed prefix tiles")
             self.engine.prefill_streamed(
                 query,
@@ -252,14 +279,19 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
         else:
             options = dict(
                 scale=self.scale,
+                window=self.window,
                 splits=splits,
                 out=fp32,
                 scratch=buffers[1] if splits > 1 else None,
             )
             if key is None:
-                self.engine.decode(query, *args, **options)
+                self.engine.decode(
+                    query, *args, non_causal_lens=non_causal_lens, **options
+                )
             else:
-                self.engine.prefill(query, key, value, *args, **options)
+                self.engine.prefill(
+                    query, key, value, *args, causal=non_causal_lens is None, **options
+                )
         out.copy_(fp32)
         stream = torch.cuda.current_stream(query.device)
         for tensor in (
@@ -269,6 +301,7 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
             cache,
             table,
             mapping,
+            non_causal_lens,
             lengths,
             *buffers,
         ):
@@ -309,6 +342,7 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
                 md.block_table,
                 md.q_to_req[:ndt],
                 md.q_to_klen[:ndt],
+                non_causal_lens=None if md.causal else md.seq_lens,
             )
         if ndt < n:
             nd = md.num_decodes
@@ -324,5 +358,6 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
                 value=value[ndt:n].view(n - ndt, self.num_kv_heads, self.head_size),
                 context_capacity=md.max_seq_len,
                 uniform_prefix=md.uniform_prefill_prefix,
+                non_causal_lens=None if md.causal else md.seq_lens[nd:reqs],
             )
         return output

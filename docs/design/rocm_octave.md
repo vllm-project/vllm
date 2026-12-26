@@ -1,7 +1,7 @@
 # Octave KV: a 3-bit KV cache for ROCm
 
 `ROCM_OCTAVE` is an attention backend for AMD GPUs that keeps the KV cache of
-full-attention layers at 3-4 bits per value, with native HIP kernels on RDNA3,
+decoder layers at 3-4 bits per value, with native HIP kernels on RDNA3,
 CDNA3, and RDNA4. Select it with `--kv-cache-dtype octave_k3v3_compact`,
 `octave_k3v3` or
 `octave_k3v4` (the backend is picked from the cache dtype;
@@ -26,17 +26,16 @@ multi-token verification (MTP / speculative decoding) as a first-class case.
 
 ## Supported models
 
-The format exploits *partial rotary embeddings*: models whose attention heads
-apply RoPE to a fraction of the head dims. The native kernels are built for
-head size 256 with 64 rotary dims (`partial_rotary_factor = 0.25`), the
-attention shape of the Qwen3-Next / Qwen3.5 / Qwen3.6 / Qwen3.8 family (dense
-and MoE, e.g. Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B). Like the MLA
-backends, which serve only models with multi-head latent attention, Octave KV is
-tied to an attention shape, not to a model.
+All three architectures support heads of size 256 with 64 rotary dimensions
+(`partial_rotary_factor = 0.25`), as used by the Qwen3-Next, Qwen3.5,
+Qwen3.6 and Qwen3.8 families.
 
-Models with full RoPE (Llama, Qwen3, Mistral, ...) or other head sizes are
-rejected with an explicit error. Sliding window, ALiBi, attention
-sinks, soft-capping and encoder attention are not supported.
+RDNA4 dense attention also supports heads of size 128 with a configured
+rotary width of 128, including the interleaved RoPE and NoPE layers of Muse
+Glimmer 1.5. The backend accepts full or sliding attention and a uniform
+causal or bidirectional mask per batch. RDNA3 and CDNA3 require causal full
+attention. ALiBi, attention sinks, attention soft-capping and encoder attention
+are unsupported. The RDNA4 sparse QSA path still requires D=256/RoPE=64.
 
 RDNA3 and CDNA3 decode support GQA groups of 1, 2, 4, 6, or 8 query heads per
 KV head. RDNA4 dense decode also supports these groups and has a generic
@@ -47,16 +46,25 @@ which all three tiers support.
 
 ## Format
 
-One slot per (token, KV head). V is always rotated as one 256-dim block
-(random signs, then a Walsh-Hadamard transform) and gets 3 or 4 bits per dim.
-K has two layouts:
+Each (token, KV head) occupies one slot. Random sign flips and a
+Walsh-Hadamard transform rotate V over the entire head before 3-bit or
+4-bit quantization. K has two layouts.
 
-- **Block K** (`octave_k3v3`, `octave_k3v4`): four 64-dim blocks, each rotated
-  on its own. The first block holds exactly the 64 rotary dims and gets 4 bits
-  per dim, the three NoPE blocks 3 bits; each block has its own scale.
-- **Compact K** (`octave_k3v3_compact`): rotated over all 256 dims like V,
-  3 bits per dim, one scale. The rotation spreads the rotary dims over the
-  whole head, so they need no extra bits; slots pad to 4 bytes instead of 8.
+- **Block K** (`octave_k3v3`, `octave_k3v4`) rotates and scales independent
+  64-dimensional blocks. D256 uses 4 bits for the first block and 3 for the
+  remaining three. D128 uses 4 bits for both blocks, including the target's
+  NoPE layers. This keeps one layout across layers. The model applies any
+  positional rotation before the cache write.
+- **Compact K** (`octave_k3v3_compact`) rotates the whole head like V and
+  uses 3 bits per dimension with one scale. Slots align to 4 bytes.
+
+| D128 cache | K bytes | V bytes | FP16 scales | Total bytes including padding |
+| --- | ---: | ---: | ---: | ---: |
+| `octave_k3v4` | 64 | 64 | 3 | 136 |
+| `octave_k3v3` | 64 | 48 | 3 | 120 |
+| `octave_k3v3_compact` | 48 | 48 | 2 | 100 |
+
+D256 uses the following byte offsets.
 
 | Bytes (block K) | Content |
 | --- | --- |
@@ -125,9 +133,9 @@ padding queries a K length of 0.
 
 ## Architecture contract
 
-Kernels are native: HIP or FlyDSL, never Triton. There is no fallback: an
-architecture without a required kernel is rejected at startup with an error
-naming what is missing. The kernels in this tree are HIP; a FlyDSL kernel
+Octave cache and attention kernels use native HIP or FlyDSL. An architecture
+without a required kernel is rejected at startup with an error naming what
+is missing. The kernels in this tree use HIP. A FlyDSL kernel
 (for example a CDNA prefill) must keep the same signature and semantics, pass
 the same tests, and report a clear error when `flydsl` is not installed.
 
@@ -176,6 +184,64 @@ To add an architecture:
 4. Run `tests/kernels/attention/test_rocm_octave.py`: every kernel is checked
    against the PyTorch reference, and `test_decode_matches_reference` runs
    both the fast and the portable decode tier.
+
+### D128 grouped decode and tiled prefill
+
+The RDNA4 build compiles the packed attention templates in `geometry.hip`
+separately for each head dimension. Grouped decode and tiled prefill share
+the D128 WMMA operations in `geometry_128.hip`. D256 dense attention and
+sparse QSA compile together in `geometry_256.hip`.
+
+At runtime `ops.cu` selects a launch from the attention geometry, mask,
+batch shape and available workspace. The general packed path handles
+other supported head counts and formats.
+
+For D128 `octave_k3v4` with 32 query heads and split workspace, grouped
+decode uses two layouts.
+
+| Mask | KV heads | Work per wave | Waves per workgroup |
+| --- | ---: | --- | --- |
+| Causal | 2 | 16 heads of one query | 1, 8 or 16 |
+| Bidirectional | 8 | 4 heads each of four queries | 4 |
+
+Up to 16 positions share one unpacked K/V tile. For a full 16-position
+causal block, eight waves load K and eight load V. Uneven grids use
+eight waves. Below eight tokens per request on average, causal decode
+uses a single wave and bidirectional decode uses the packed path.
+When a tile crosses a request boundary, the kernel processes each
+consecutive run separately. Padding produces empty partials without a page
+lookup.
+
+The block reads only the union of visible keys and masks the scores of
+each query independently. Page indices remain absolute. For
+position `p` and window `W`, the first visible key is `max(0, p-W+1)`.
+Causal attention ends at `p`. Bidirectional attention can read through
+`min(sequence_length-1, p+W-1)`. Full attention has no left bound beyond
+the start of the request.
+
+The verification kernel partitions the prefix in units of 16 keys. It
+prefetches two tiles for causal blocks and one for bidirectional blocks.
+The lanes decode the two nibble planes of each packed word and transpose V in
+shared memory. The small-batch causal path uses a single wave and feeds
+K directly into WMMA. Its graph can reserve up to 256 splits and choose
+the active count from the live sequence length on the GPU. The last
+kernel merges FP32 partials and inverts the value rotation once per row.
+
+For longer causal prefills with two KV heads and 32 query heads, a
+staging kernel restores packed prefix rows to the original basis and
+appends the current unquantized K/V
+chunk. The two matrices share an FP16 workspace in WMMA operand order.
+A sliding layer stages at most `W-1` prefix rows plus the chunk. Each
+staging buffer costs 1,024 bytes per position, rounded to 32 positions.
+Buffers are reused across requests within the shared workspace budget.
+Small chunks and calls that cannot fit one buffer use the packed path.
+The persistent page format is unchanged.
+
+Normalized queries can have large individual components. The D128
+kernel checks the magnitude of the rotated query used with packed keys.
+For raw keys, large FP16 and BF16 query values that fit FP16 can be used
+directly with FP32 accumulation. Rows outside the supported numerical range
+are recomputed in FP32.
 
 ## Results
 
@@ -226,3 +292,16 @@ python benchmarks/attention_benchmarks/benchmark.py \
     --model Qwen/Qwen3.8-27B --head-dim 256 --num-q-heads 6 --num-kv-heads 1 \
     --batch-specs q1s100k q4s100k q2ks100k
 ```
+
+### D128 dense attention on RDNA4
+
+For a supported D128 decoder, pass `--attention-backend ROCM_OCTAVE`
+and `--kv-cache-dtype octave_k3v4`. For a compatible DFlash2 assistant,
+also set `"attention_backend": "ROCM_OCTAVE"` in `--speculative-config`.
+Check the backend summaries for both models at startup. The choice of KV
+format is independent of the loader required by the checkpoint weights.
+
+To test a 262,144-token cached prefix, set `--max-model-len 266240`
+to leave 4,096 positions for the suffix and generated tokens. With prefix
+caching enabled, requests sharing a history can reuse full-attention pages.
+Independent histories require separate KV capacity.
