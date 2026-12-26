@@ -1556,6 +1556,7 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/moe/test_moe_layer.py
+    - pytest -v -s tests/kernels/moe/test_moe.py -k test_modular_marlin_applies_router_weight_once
     - pytest -v -s tests/kernels/moe/test_deepep_v2_moe.py
     - pytest -v -s tests/kernels/moe/test_deepep_v2_async_finalize.py
     - pytest -v -s tests/kernels/moe/test_expert_substitution.py
