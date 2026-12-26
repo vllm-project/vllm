@@ -7,6 +7,7 @@ import pytest
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.structured_output import StructuredOutputManager
 
 
@@ -252,3 +253,41 @@ def test_scheduler_passes_max_num_seqs_as_dsd_runtime_batch_limit():
     assert len(scheduler.dynamic_sd_lookup) == 17
     assert len(output.num_scheduled_tokens) == 16
     assert output.num_spec_tokens_to_schedule == 3
+
+
+@pytest.mark.parametrize(
+    "drafts, expected_padding",
+    [
+        ([[1, 2], [3, 4]], [-1, -1]),
+        ([[1, 2], [3]], []),
+        ([[1, 2], []], []),
+        ([[], []], []),
+    ],
+)
+def test_dynamic_sd_pads_new_decode_request_to_running_uniform_k(
+    drafts, expected_padding
+):
+    """Match the current verification width, even across a draft bucket change."""
+    scheduler = create_scheduler(
+        num_speculative_tokens=3,
+        num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 2, 2), (3, 16, 1)],
+        enable_prefix_caching=True,
+    )
+    first, second, joining = create_requests(3, num_tokens=33, same_prompt=True)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    prefill = scheduler.schedule()
+    ids = list(prefill.num_scheduled_tokens)
+    scheduler.update_from_output(
+        prefill, ModelRunnerOutput(req_ids=ids, sampled_token_ids=[[100], [101]])
+    )
+    scheduler.update_draft_token_ids(DraftTokenIds(ids, drafts))
+
+    # The new request hits 32 cached tokens and needs one real token.
+    scheduler.add_request(joining)
+    out = scheduler.schedule()
+    assert out.num_spec_tokens_to_schedule == 1
+    assert out.num_scheduled_tokens[joining.request_id] == 1 + len(expected_padding)
+    assert (
+        out.scheduled_spec_decode_tokens.get(joining.request_id, []) == expected_padding
+    )
