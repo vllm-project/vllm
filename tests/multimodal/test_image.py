@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import struct
+import zlib
 from io import BytesIO
 from pathlib import Path
 
@@ -188,3 +189,90 @@ def test_normalize_image_no_exif():
     result = normalize_image(img)
     assert result.size == img.size
     assert result.mode == img.mode
+
+
+def _reopen_png(mode: str, orientation: int | None = None) -> Image.Image:
+    if mode == "P":
+        img = Image.fromarray(np.arange(24, dtype=np.uint8).reshape(4, 6), mode="P")
+        img.putpalette([(i * 7) % 256 for i in range(768)])
+    else:
+        arr = np.arange(72, dtype=np.uint8).reshape(4, 6, 3)
+        img = Image.fromarray(arr, mode="RGB")
+    save_kwargs: dict[str, bytes] = {}
+    if orientation is not None:
+        exif = Image.Exif()
+        exif[0x0112], exif[270] = orientation, "desc"
+        save_kwargs["exif"] = exif.tobytes()
+    return _reopen(img, "PNG", **save_kwargs)
+
+
+@pytest.mark.parametrize("mode", ["RGB", "P"])
+@pytest.mark.parametrize("orientation", [None, 1, 0])
+def test_normalize_image_in_place_upright(mode: str, orientation: int | None):
+    img_ref = _reopen_png(mode, orientation)
+    img_in_place = _reopen_png(mode, orientation)
+    expected = normalize_image(img_ref)
+    actual = normalize_image(img_in_place, in_place=True)
+
+    assert type(actual) is Image.Image and actual is not img_in_place
+    assert (actual.mode, actual.size) == (expected.mode, expected.size)
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+    if mode == "P":
+        assert actual.getpalette() == expected.getpalette()
+    assert dict(actual.getexif()) == dict(expected.getexif())
+    assert actual.info == expected.info
+
+    marker = 255 if mode == "P" else (255, 255, 255)
+    assert img_in_place.getpixel((0, 0)) != marker
+    actual.putpixel((0, 0), marker)
+    assert img_in_place.getpixel((0, 0)) == marker
+    expected.putpixel((0, 0), marker)
+    assert img_ref.getpixel((0, 0)) != marker
+    mem_img = Image.new("RGB", (6, 4), (1, 2, 3))
+    assert normalize_image(mem_img, in_place=True) is mem_img
+
+
+@pytest.mark.parametrize("orientation", [2, 6])
+def test_normalize_image_in_place_transposed(orientation: int):
+    img_ref = _reopen_png("RGB", orientation)
+    img_in_place = _reopen_png("RGB", orientation)
+    img_in_place.load()
+    orig = (img_in_place.size, img_in_place.tobytes())
+
+    expected = normalize_image(img_ref)
+    actual = normalize_image(img_in_place, in_place=True)
+
+    assert type(actual) is Image.Image and actual is not img_in_place
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+    assert dict(actual.getexif()) == dict(expected.getexif())
+    assert 0x0112 not in actual.getexif()
+    assert (img_in_place.size, img_in_place.tobytes()) == orig
+    assert img_in_place.getexif().get(0x0112) == orientation
+
+
+def test_normalize_image_in_place_exif_rewrite_failure(monkeypatch):
+    img = _reopen_png("RGB", 6)
+    img.load()
+    orig = (img.size, img.tobytes())
+
+    def _boom(_self):
+        raise RuntimeError("EXIF serialize failed")
+
+    monkeypatch.setattr(Image.Exif, "tobytes", _boom)
+    out = normalize_image(img, in_place=True)
+    assert out is img and (out.size, out.tobytes()) == orig
+    assert out.getexif().get(0x0112) == 6
+
+
+def test_normalize_image_in_place_corrupt_exif():
+    buf = BytesIO()
+    Image.new("RGB", (6, 4), (10, 20, 30)).save(buf, format="PNG")
+    good, payload = buf.getvalue(), b"NOT_EXIF_DATA"
+    crc = zlib.crc32(b"eXIf" + payload)
+    chunk = struct.pack(">I", len(payload)) + b"eXIf" + payload + struct.pack(">I", crc)
+    corrupt = good[: 8 + 25] + chunk + good[8 + 25 :]
+
+    expected = normalize_image(Image.open(BytesIO(corrupt)))
+    actual = normalize_image(Image.open(BytesIO(corrupt)), in_place=True)
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+    assert dict(actual.getexif()) == dict(expected.getexif()) == {}

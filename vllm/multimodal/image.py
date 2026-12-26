@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import contextlib
 import struct
 from typing import Any
 
 import torch
-from PIL import Image, ImageOps
+from PIL import ExifTags, Image, ImageFile, ImageOps
 
 from vllm.logger import init_logger
 from vllm.utils.import_utils import PlaceholderModule, has_torchcodec_image_decoding
@@ -87,10 +86,35 @@ def rescale_image_size(
     return image
 
 
-def normalize_image(image: Image.Image) -> Image.Image:
-    """Normalize EXIF orientation so the pixel data matches visual display."""
-    with contextlib.suppress(Exception):
+_EXIF_TRANSPOSE_ORIENTATIONS: frozenset[int] = frozenset(range(2, 9))
+
+
+def normalize_image(image: Image.Image, *, in_place: bool = False) -> Image.Image:
+    """Normalize EXIF orientation so the pixel data matches visual display.
+
+    When `in_place=True`, skips `exif_transpose`'s full-image copy when no
+    orientation transform (`2..8`) is needed and detaches `ImageFile`
+    instances onto a plain `Image.Image` sharing the loaded `ImagingCore`,
+    while keeping the copy path when a transform is required so failed EXIF
+    metadata rewrites never leave rotated pixels with the original tag.
+    """
+    image.load()
+    try:
+        if (
+            in_place
+            and image.getexif().get(ExifTags.Base.Orientation, 1)
+            not in _EXIF_TRANSPOSE_ORIENTATIONS
+        ):
+            return (
+                image._new(image.im)
+                if isinstance(image, ImageFile.ImageFile)
+                else image
+            )
         image = ImageOps.exif_transpose(image)
+    except (Image.DecompressionBombError, MemoryError):
+        raise
+    except Exception:
+        pass
     return image
 
 
