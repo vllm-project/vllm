@@ -23,7 +23,9 @@ from vllm.models.qwen4_exp.amd.specialized_decode.mono.common.plan import (  # n
 
 _cus = torch.cuda.get_device_properties(0).multi_processor_count
 if _cus < BLOCKS:
-    pytest.fail(f"{_cus} CUs (a launch needs {BLOCKS}, a whole GPU)", pytrace=False)
+    pytest.skip(
+        f"{_cus} CUs (a launch needs {BLOCKS}, a whole GPU)", allow_module_level=True
+    )
 
 from vllm.models.qwen4_exp.amd.specialized_decode.mono import layout as LY  # noqa: E402
 from vllm.models.qwen4_exp.amd.specialized_decode.mono import packing  # noqa: E402
