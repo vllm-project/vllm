@@ -47,6 +47,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         """Start loading by triggering non-blocking nixl_xfer.
         We check for these trnxs to complete in each step().
         """
+        if not self._has_agent:
+            # Not restored yet: nothing was admitted, and without an agent P is
+            # not notified about a rejected request; its lease expires instead.
+            return
         # Heartbeats keep P's blocks alive while requests wait on D. Sent first so
         # replicated-PCP ranks > 0 (which return early) and this step's reads see
         # this round's renewals.
