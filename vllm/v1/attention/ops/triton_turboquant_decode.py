@@ -54,15 +54,15 @@ def _tq_decode_stage1(
     # Output (intermediate for stage2)
     Mid_o_ptr,  # [B, Hq, NUM_KV_SPLITS, D+1] float32
     # Strides
-    stride_qb,
-    stride_qh,  # Q strides: [B, Hq, D]
-    stride_cache_block,
-    stride_cache_pos,
-    stride_cache_head,  # KV cache
-    stride_bt_b,  # block_table stride per batch
-    stride_mid_b,
-    stride_mid_h,
-    stride_mid_s,  # mid_o strides
+    stride_qb: tl.int64,
+    stride_qh: tl.int64,  # Q strides: [B, Hq, D]
+    stride_cache_block: tl.int64,
+    stride_cache_pos: tl.int64,
+    stride_cache_head: tl.int64,  # KV cache
+    stride_bt_b: tl.int64,  # block_table stride per batch
+    stride_mid_b: tl.int64,
+    stride_mid_h: tl.int64,
+    stride_mid_s: tl.int64,  # mid_o strides
     # Constexpr dims
     NUM_KV_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -325,16 +325,16 @@ def _tq_full_dequant_kv(
     Centroids_ptr,
     K_out_ptr,  # [B, Hk, max_seq, D] float16
     V_out_ptr,  # [B, Hk, max_seq, D] float16
-    stride_ko_b,
-    stride_ko_h,
-    stride_ko_s,
-    stride_vo_b,
-    stride_vo_h,
-    stride_vo_s,
-    stride_cache_block,
-    stride_cache_pos,
-    stride_cache_head,
-    stride_bt_b,
+    stride_ko_b: tl.int64,
+    stride_ko_h: tl.int64,
+    stride_ko_s: tl.int64,
+    stride_vo_b: tl.int64,
+    stride_vo_h: tl.int64,
+    stride_vo_s: tl.int64,
+    stride_cache_block: tl.int64,
+    stride_cache_pos: tl.int64,
+    stride_cache_head: tl.int64,
+    stride_bt_b: tl.int64,
     HEAD_DIM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,

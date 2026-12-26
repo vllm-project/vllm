@@ -814,3 +814,84 @@ class TestStoreDecodeRoundTrip:
         assert not storage[0].any()
         assert storage[1, 0].any()
         assert not storage[1, 16].any()
+
+    def test_decode_stage1_int64_offsets(self):
+        """_tq_decode_stage1 must use int64 strides when mid_o exceeds 2^31 elements."""
+        from vllm.v1.attention.ops.triton_turboquant_decode import (
+            triton_turboquant_decode_attention,
+        )
+        from vllm.v1.attention.ops.triton_turboquant_store import (
+            triton_turboquant_store,
+        )
+
+        B, Hq, Hk, D, splits = 4096, 128, 8, 128, 32
+        block_size, seq_len = 16, 32
+        num_blocks = seq_len // block_size
+        # mid_o [B, Hq, splits, D+1] fp32 is ~8.06 GiB (> 2^31 elements); total ~8.8 GiB
+        need_bytes = B * Hq * splits * (D + 1) * 4 + B * Hq * D * 12
+        torch.accelerator.empty_cache()
+        free_bytes, _ = torch.accelerator.get_memory_info()
+        if free_bytes < need_bytes + (1 << 30):
+            pytest.skip("not enough free device memory for int64 offset test")
+
+        device = torch.device(DEVICE_TYPE)
+        cfg = TurboQuantConfig.from_cache_dtype("turboquant_4bit_nc", head_dim=D)
+        Pi = _build_hadamard(D, DEVICE_TYPE)
+        PiT = Pi.T.contiguous()
+        centroids = get_centroids(D, cfg.centroid_bits).float().to(device)
+        midpoints = ((centroids[:-1] + centroids[1:]) / 2).to(device)
+
+        torch.manual_seed(42)
+        kv_cache = torch.zeros(
+            num_blocks,
+            block_size,
+            Hk,
+            cfg.slot_size_aligned,
+            device=device,
+            dtype=torch.uint8,
+        )
+        k = torch.randn(seq_len, Hk, D, device=device, dtype=torch.float16)
+        v = torch.randn(seq_len, Hk, D, device=device, dtype=torch.float16)
+        triton_turboquant_store(
+            k,
+            v,
+            kv_cache,
+            torch.arange(seq_len, device=device, dtype=torch.int32),
+            PiT,
+            midpoints,
+            mse_bits=cfg.key_mse_bits,
+            key_packed_size=cfg.key_packed_size,
+            value_quant_bits=cfg.effective_value_quant_bits,
+            key_fp8=False,
+        )
+
+        q0 = torch.randn(1, Hq, D, device=device, dtype=torch.float16)
+        query = q0.expand(B, Hq, D).contiguous()
+        block_table = (
+            torch.arange(num_blocks, device=device, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(B, num_blocks)
+            .contiguous()
+        )
+        seq_lens = torch.full((B,), seq_len, device=device, dtype=torch.int32)
+
+        out = triton_turboquant_decode_attention(
+            query=query,
+            kv_cache=kv_cache,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            Pi=Pi,
+            centroids=centroids,
+            scale=1.0 / math.sqrt(D),
+            mse_bits=cfg.key_mse_bits,
+            key_packed_size=cfg.key_packed_size,
+            value_quant_bits=cfg.effective_value_quant_bits,
+            key_fp8=False,
+            norm_correction=cfg.norm_correction,
+            PiT=PiT,
+            max_num_kv_splits=splits,
+        )
+        # Rows at bid >= 4064 cross 2^31 float32 elements in mid_o.
+        torch.testing.assert_close(
+            out[4064:], out[:1].expand_as(out[4064:]), atol=0, rtol=0
+        )
