@@ -5680,6 +5680,75 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
     assert len(held) == num_held_blocks
 
 
+@pytest.mark.parametrize("sync_load", [False, True])
+@pytest.mark.parametrize(
+    ("num_tokens", "cached_draft_blocks"),
+    [
+        (34, [6, 7]),  # the 7 tokens before the request end start in block 6
+        (35, [7]),  # and here exactly at block 7
+        (44, [8, 9, 10]),  # the load ends below the window
+    ],
+)
+def test_dflash_drafter_load_caches_only_the_window_before_request_end(
+    sync_load, num_tokens, cached_draft_blocks
+):
+    """A connector's hit needs drafter KV only in the window before the request
+    end, so the loaded drafter blocks below it may be unwritten and must not be
+    cached. Blocks computed after the load and the other groups still are."""
+    block_size = 4
+    num_loaded_tokens = 32
+    spec_kwargs = dict(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["full"], AttentionSpec(**spec_kwargs)),
+            new_kv_cache_group(["window"], _swa_layer(sliding_window=8, **spec_kwargs)),
+            new_kv_cache_group(
+                ["draft"],
+                _dflash_layer(
+                    sliding_window=8, num_speculative_tokens=2, **spec_kwargs
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    req = make_request("0", list(range(num_tokens)), block_size, sha256)
+
+    def cached_blocks(group_id: int) -> list[int]:
+        return [
+            i
+            for i, block_hash in enumerate(req.block_hashes)
+            if manager.block_pool.get_cached_block(block_hash, [group_id])
+        ]
+
+    num_new_tokens = num_tokens - num_loaded_tokens
+    assert manager.allocate_slots(
+        req,
+        num_new_tokens if sync_load else 0,
+        num_external_computed_tokens=num_loaded_tokens,
+        delay_cache_blocks=not sync_load,
+    )
+    if not sync_load:
+        req.num_computed_tokens = num_loaded_tokens
+        manager.cache_blocks(req, num_loaded_tokens)
+        assert cached_blocks(1) == [6, 7]
+        assert cached_blocks(2) == [i for i in cached_draft_blocks if i < 8]
+        assert manager.allocate_slots(req, num_new_tokens)
+
+    num_blocks = num_tokens // block_size
+    assert cached_blocks(0) == list(range(num_blocks))
+    assert cached_blocks(1) == list(range(6, num_blocks))
+    assert cached_blocks(2) == cached_draft_blocks
+
+
 def test_hybrid_cache_blocks_clamped_to_lcm():
     """HybridKVCacheCoordinator.cache_blocks() clamps to scheduler_block_size.
     Chunks past the last lcm-aligned boundary can never participate in a
