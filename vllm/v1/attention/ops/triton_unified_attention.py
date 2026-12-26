@@ -16,6 +16,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.ops import triton_unified_attention_config as config_module
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
     apply_softcap,
@@ -415,6 +416,7 @@ def kernel_unified_attention(
     v_cache_delta: tl.int64 = 0,
     K_ALIGN: tl.constexpr = 1,
     V_ALIGN: tl.constexpr = 1,
+    MASK_PARTIAL_HEAD_GROUP: tl.constexpr = False,
 ):
     # Strides as visible multiples of the alignment found by kv_tile_alignment,
     # and V addressed from K, let the K/V tile loads compile to vector loads.
@@ -498,6 +500,8 @@ def kernel_unified_attention(
 
     dim_mask = tl.where(offs_d < HEAD_SIZE, 1, 0).to(tl.int1)
     query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
+    if MASK_PARTIAL_HEAD_GROUP:
+        query_mask_0 &= offs_m < BLOCK_Q * num_queries_per_kv
     query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
 
     # Q : (BLOCK_M, HEAD_SIZE_PADDED)
@@ -1680,7 +1684,7 @@ def unified_attention(
         grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
         tile_size = TILE_SIZE_DECODE
 
-    launch_kwargs: dict[str, int] = {}
+    launch_kwargs: dict[str, int | str] = {}
     # SM90 / SM100, window in the V load at head size 256 with BLOCK_M 16 and
     # the default 4 warps: up to 196 registers per thread leave two CTAs per
     # SM. Two stages and a 168-register cap keep three (168 * 128 * 3 <= 64K).
@@ -1705,6 +1709,45 @@ def unified_attention(
         launch_kwargs["num_warps"] = launch_num_warps
     if launch_num_stages is not None:
         launch_kwargs["num_stages"] = launch_num_stages
+
+    key = config_module.make_attention_key(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        seqused_k=seqused_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        window_size=window_size,
+        softcap=softcap,
+        use_td=use_td,
+        is_3d=use_3d,
+    )
+    profile_eligible = (
+        use_causal
+        and not use_per_seq_causal
+        and kv_quant_mode == KVQuantMode.NONE
+        and config_module.supports_profile_layout(q, k, v)
+        and out.is_contiguous()
+        and not use_alibi_slopes
+        and not use_qq_bias
+        and sinks is None
+        and mm_prefix_range is None
+        and not use_rswa
+        and chunk_lookback == -1
+        and output_scale is None
+        and not is_batch_invariant
+    )
+    config = config_module.resolve_config(key, q.device, eligible=profile_eligible)
+    if config is not None:
+        BLOCK_M = config.block_m
+        BLOCK_Q = BLOCK_M // num_queries_per_kv
+        tile_size = config.tile_size
+        launch_kwargs = config.launch_kwargs(q.device.type)
+        launch_kwargs["MASK_PARTIAL_HEAD_GROUP"] = BLOCK_M % num_queries_per_kv != 0
+        grid = (q.shape[0] // BLOCK_Q + num_seqs, num_kv_heads)
+        if use_3d:
+            grid += (num_segments,)
 
     k_align, v_align, v_cache_delta = 1, 1, 0
     if k_scale_cache is not None and not use_td:
@@ -1806,7 +1849,7 @@ def unified_attention(
             output_stride_0=out.stride(0),
             output_stride_1=out.stride(1),
             block_table_stride=block_table.stride(0),
-            TILE_SIZE=TILE_SIZE_DECODE,
+            TILE_SIZE=tile_size,
             HEAD_SIZE=head_size,
             HEAD_SIZE_PADDED=head_size_padded,
             query_start_len_ptr=cu_seqlens_q,
