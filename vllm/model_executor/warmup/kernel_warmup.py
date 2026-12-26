@@ -5,6 +5,7 @@ This is useful specifically for JIT'ed kernels as we don't want JIT'ing to
 happen during model execution.
 """
 
+import functools
 import gc
 import json
 import sys
@@ -463,11 +464,49 @@ def _flashinfer_deferred_moe_token_counts(
     return tuple(dict.fromkeys(token_counts))
 
 
+def _flashinfer_bf16_gemm_token_counts(
+    runner: "GPUModelRunner",
+) -> tuple[int, ...]:
+    """Return bounded token counts that exercise low-M FlashInfer BF16 GEMMs."""
+    if envs.VLLM_BATCH_INVARIANT:
+        return ()
+
+    from vllm.model_executor.layers.utils import (
+        _FLASHINFER_CUTEDSL_BF16_MAX_M,
+        cuda_flashinfer_bf16_gemm,
+    )
+
+    max_tokens = runner.scheduler_config.max_num_batched_tokens
+    models = [runner.get_model()]
+    get_draft_model = getattr(runner, "get_draft_model", None)
+    if callable(get_draft_model):
+        draft_model = get_draft_model()
+        if draft_model is not None:
+            models.append(draft_model)
+    for model in models:
+        for module in model.modules():
+            gemm_impl = getattr(
+                getattr(module, "quant_method", None), "_gemm_impl", None
+            )
+            if not (
+                isinstance(gemm_impl, functools.partial)
+                and gemm_impl.func is cuda_flashinfer_bf16_gemm
+                and gemm_impl.keywords.get("vllm_backend") == "flashinfer_cutedsl"
+            ):
+                continue
+            weight = getattr(module, "weight", None)
+            if isinstance(weight, torch.Tensor) and weight.dtype != torch.bfloat16:
+                continue
+            return (min(max_tokens, _FLASHINFER_CUTEDSL_BF16_MAX_M),)
+    return ()
+
+
 def _flashinfer_autotune_token_counts(runner: "GPUModelRunner") -> tuple[int, ...]:
     max_tokens = runner.scheduler_config.max_num_batched_tokens
     # Tune the widest bucket set first so bounded passes reuse its configs.
     token_counts = [max_tokens]
     token_counts.extend(_flashinfer_deferred_moe_token_counts(runner))
+    token_counts.extend(_flashinfer_bf16_gemm_token_counts(runner))
     return tuple(dict.fromkeys(token_counts))
 
 

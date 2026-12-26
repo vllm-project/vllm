@@ -226,6 +226,70 @@ def test_flashinfer_autotune_token_counts_are_bounded_and_deduplicated():
     assert token_counts == (32,)
 
 
+def test_flashinfer_autotune_token_counts_include_bf16_cutedsl_limit():
+    import functools
+
+    from vllm.model_executor.layers.utils import (
+        _FLASHINFER_CUTEDSL_BF16_MAX_M,
+        cuda_flashinfer_bf16_gemm,
+    )
+
+    cutedsl_layer = SimpleNamespace(
+        quant_method=SimpleNamespace(
+            _gemm_impl=functools.partial(
+                cuda_flashinfer_bf16_gemm,
+                vllm_backend="flashinfer_cutedsl",
+                pdl=True,
+            )
+        )
+    )
+    cudnn_layer = SimpleNamespace(
+        quant_method=SimpleNamespace(
+            _gemm_impl=functools.partial(
+                cuda_flashinfer_bf16_gemm,
+                vllm_backend="flashinfer_cudnn",
+                pdl=False,
+            )
+        )
+    )
+
+    runner = _make_runner([object(), cudnn_layer, cutedsl_layer], max_tokens=8192)
+    assert _flashinfer_autotune_token_counts(runner) == (
+        8192,
+        _FLASHINFER_CUTEDSL_BF16_MAX_M,
+    )
+
+    # Non-cutedsl BF16 backends do not add an extra low-M pass.
+    runner_cudnn = _make_runner([cudnn_layer], max_tokens=8192)
+    assert _flashinfer_autotune_token_counts(runner_cudnn) == (8192,)
+
+    # Bounded by max_tokens and deduplicated when max_tokens <= limit.
+    runner_small = _make_runner([cutedsl_layer], max_tokens=16)
+    assert _flashinfer_autotune_token_counts(runner_small) == (16,)
+
+    # Non-BF16 weights do not dispatch to flashinfer_cutedsl BF16 GEMM.
+    fp16_layer = SimpleNamespace(
+        weight=torch.empty((4, 4), dtype=torch.float16),
+        quant_method=cutedsl_layer.quant_method,
+    )
+    runner_fp16 = _make_runner([fp16_layer], max_tokens=8192)
+    assert _flashinfer_autotune_token_counts(runner_fp16) == (8192,)
+
+    # Draft-only BF16 cutedsl layers still trigger the low-M pass.
+    runner_draft = _make_runner([cudnn_layer], max_tokens=8192)
+    runner_draft.get_draft_model = lambda: SimpleNamespace(
+        modules=lambda: [cutedsl_layer]
+    )
+    assert _flashinfer_autotune_token_counts(runner_draft) == (
+        8192,
+        _FLASHINFER_CUTEDSL_BF16_MAX_M,
+    )
+
+    # Batch-invariant mode skips FlashInfer BF16 cutedsl GEMMs.
+    with patch("vllm.envs.VLLM_BATCH_INVARIANT", True):
+        assert _flashinfer_autotune_token_counts(runner) == (8192,)
+
+
 @pytest.mark.parametrize("skip_attn", [False, True])
 def test_flashinfer_autotune_uses_token_buckets_for_each_dummy_run(skip_attn):
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
