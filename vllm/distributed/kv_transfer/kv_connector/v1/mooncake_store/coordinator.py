@@ -278,7 +278,7 @@ class MooncakeStoreCoordinator:
             mask = g.manager_cls.reachable_block_mask(
                 start_block=start_block,
                 end_block=end_block,
-                alignment_tokens=self.lcm_block_size,
+                alignment_tokens=mask_alignment,
                 block_size=g.block_size,
                 manager_config=_coverage_config(g.manager_config),
                 retention_interval=retention_interval,
