@@ -108,7 +108,7 @@ Streaming chat completions are also supported for reasoning models. The `reasoni
                 "index": 0,
                 "delta": {
                     "role": "assistant",
-                    "reasoning": "is",
+                    "reasoning": "is"
                 },
                 "logprobs": null,
                 "finish_reason": null
