@@ -2117,6 +2117,203 @@ def test_async_pooling_cache_miss_does_not_fail_output_processor():
     assert not output_processor.has_unfinished_requests()
 
 
+@pytest.mark.parametrize("use_queue", [False, True])
+@pytest.mark.skip_global_cleanup
+def test_pooling_engine_abort_does_not_crash_output_processor(use_queue: bool):
+    """Engine-initiated abort (e.g. pause_generation(mode='abort') or shutdown)
+    sends FinishReason.ABORT with pooling_output=None; it must finish the
+    pooling request cleanly rather than raising AssertionError."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=True)
+    requests = [
+        EngineCoreRequest(
+            request_id=f"request-{idx}-int",
+            external_req_id=f"request-{idx}",
+            prompt_token_ids=[1, 2],
+            mm_features=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            sampling_params=None,
+            pooling_params=PoolingParams(task="embed"),
+        )
+        for idx in range(2)
+    ]
+    queues = [
+        RequestOutputCollector(RequestOutputKind.FINAL_ONLY, req.request_id)
+        if use_queue
+        else None
+        for req in requests
+    ]
+    for req, q in zip(requests, queues):
+        output_processor.add_request(req, prompt=None, queue=q)
+
+    processed = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id=requests[0].request_id,
+                new_token_ids=[],
+                finish_reason=FinishReason.ABORT,
+            ),
+            EngineCoreOutput(
+                request_id=requests[1].request_id,
+                new_token_ids=[],
+                pooling_output=torch.tensor([1.0, 2.0]),
+                finish_reason=FinishReason.STOP,
+            ),
+        ],
+        engine_core_timestamp=1.0,
+        iteration_stats=IterationStats(),
+    )
+
+    if use_queue:
+        assert processed.request_outputs == []
+        aborted = queues[0].get_nowait()
+        succeeded = queues[1].get_nowait()
+    else:
+        assert len(processed.request_outputs) == 2
+        aborted, succeeded = processed.request_outputs
+
+    assert isinstance(aborted, PoolingRequestOutput)
+    assert aborted.finished
+    assert aborted.error is None
+    assert aborted.outputs.data.numel() == 0
+    assert isinstance(succeeded, PoolingRequestOutput)
+    assert succeeded.finished
+    assert succeeded.error is None
+    assert torch.equal(succeeded.outputs.data, torch.tensor([1.0, 2.0]))
+    assert not output_processor.has_unfinished_requests()
+
+
+@pytest.mark.parametrize("use_queue", [False, True])
+@pytest.mark.skip_global_cleanup
+def test_pooling_engine_error_without_cache_miss_does_not_crash_output_processor(
+    use_queue: bool,
+):
+    """EngineCore FinishReason.ERROR without mm_cache_miss_hashes or explicit
+    error (e.g. preproc error or encoder cache mismatch) must surface a
+    RequestError on PoolingRequestOutput without crashing OutputProcessor."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=True)
+    requests = [
+        EngineCoreRequest(
+            request_id=f"request-{idx}-int",
+            external_req_id=f"request-{idx}",
+            prompt_token_ids=[1, 2],
+            mm_features=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            sampling_params=None,
+            pooling_params=PoolingParams(task="embed"),
+        )
+        for idx in range(2)
+    ]
+    queues = [
+        RequestOutputCollector(RequestOutputKind.FINAL_ONLY, req.request_id)
+        if use_queue
+        else None
+        for req in requests
+    ]
+    for req, q in zip(requests, queues):
+        output_processor.add_request(req, prompt=None, queue=q)
+
+    processed = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id=requests[0].request_id,
+                new_token_ids=[],
+                finish_reason=FinishReason.ERROR,
+            ),
+            EngineCoreOutput(
+                request_id=requests[1].request_id,
+                new_token_ids=[],
+                pooling_output=torch.tensor([3.0, 4.0]),
+                finish_reason=FinishReason.STOP,
+            ),
+        ],
+        engine_core_timestamp=1.0,
+        iteration_stats=IterationStats(),
+    )
+
+    if use_queue:
+        assert processed.request_outputs == []
+        failed = queues[0].get_nowait()
+        succeeded = queues[1].get_nowait()
+    else:
+        assert len(processed.request_outputs) == 2
+        failed, succeeded = processed.request_outputs
+
+    assert isinstance(failed, PoolingRequestOutput)
+    assert failed.finished
+    assert failed.error is not None
+    assert not failed.error.retryable
+    assert isinstance(succeeded, PoolingRequestOutput)
+    assert succeeded.error is None
+    assert torch.equal(succeeded.outputs.data, torch.tensor([3.0, 4.0]))
+    assert not output_processor.has_unfinished_requests()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RequestError(code="engine_paused", message="paused", retryable=True),
+        RequestError(code="validation_error", message="incompatible backend"),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_sync_pooling_request_error_preserves_error_without_crash(error: RequestError):
+    """Sync LLMEngine (queue=None) pooling requests rejected with an explicit
+    RequestError must preserve that error on PoolingRequestOutput."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=True)
+    requests = [
+        EngineCoreRequest(
+            request_id=f"request-{idx}-int",
+            external_req_id=f"request-{idx}",
+            prompt_token_ids=[1, 2],
+            mm_features=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            sampling_params=None,
+            pooling_params=PoolingParams(task="embed"),
+        )
+        for idx in range(2)
+    ]
+    for req in requests:
+        output_processor.add_request(req, prompt=None)
+
+    processed = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id=requests[0].request_id,
+                new_token_ids=[],
+                finish_reason=FinishReason.ERROR,
+                error=error,
+            ),
+            EngineCoreOutput(
+                request_id=requests[1].request_id,
+                new_token_ids=[],
+                pooling_output=torch.tensor([5.0, 6.0]),
+                finish_reason=FinishReason.STOP,
+            ),
+        ],
+        engine_core_timestamp=1.0,
+        iteration_stats=IterationStats(),
+    )
+
+    assert len(processed.request_outputs) == 2
+    failed, succeeded = processed.request_outputs
+    assert isinstance(failed, PoolingRequestOutput)
+    assert failed.finished
+    assert failed.error == error
+    assert isinstance(succeeded, PoolingRequestOutput)
+    assert succeeded.error is None
+    assert torch.equal(succeeded.outputs.data, torch.tensor([5.0, 6.0]))
+    assert not output_processor.has_unfinished_requests()
+
+
 @pytest.mark.parametrize(
     "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY]
 )
