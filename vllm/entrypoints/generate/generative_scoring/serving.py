@@ -217,9 +217,11 @@ class ServingGenerativeScoring(BaseServing):
             raise self.engine_client.dead_error
         self.engine_client.check_admission(len(request.items))
 
-        # Get tokenizer
         tokenizer = self.renderer.tokenizer
-        if tokenizer is None:
+        if tokenizer is None and (
+            isinstance(request.query, str)
+            or any(isinstance(item, str) for item in request.items)
+        ):
             return self.create_error_response(
                 "Tokenizer not available. Cannot process generative scoring request."
             )
@@ -356,7 +358,7 @@ class ServingGenerativeScoring(BaseServing):
     async def _build_prompts(
         self,
         request: GenerativeScoringRequest,
-        tokenizer: TokenizerLike,
+        tokenizer: TokenizerLike | None,
         max_model_len: int,
     ) -> tuple[list[EngineInput], list[int]]:
         """Build prompts by concatenating query and items.
@@ -366,7 +368,7 @@ class ServingGenerativeScoring(BaseServing):
 
         Args:
             request: The request containing query, items, and settings.
-            tokenizer: The tokenizer to use.
+            tokenizer: Required only for text inputs.
             max_model_len: Maximum model context length for truncation.
 
         Returns:
@@ -375,6 +377,7 @@ class ServingGenerativeScoring(BaseServing):
         """
         # Tokenize query if it's a string
         if isinstance(request.query, str):
+            assert tokenizer is not None
             query_token_ids = tokenizer.encode(
                 request.query,
                 add_special_tokens=request.add_special_tokens,
@@ -388,6 +391,7 @@ class ServingGenerativeScoring(BaseServing):
         for item in request.items:
             # Tokenize item if it's a string
             if isinstance(item, str):
+                assert tokenizer is not None
                 # Don't add special tokens for items to avoid duplicate BOS/EOS
                 item_token_ids = tokenizer.encode(
                     item,

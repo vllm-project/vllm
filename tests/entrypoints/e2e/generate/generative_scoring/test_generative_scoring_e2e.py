@@ -14,7 +14,7 @@ MODEL_NAME = "Qwen/Qwen3-0.6B"
 
 
 @pytest.fixture(scope="module")
-def server():
+def server(request):
     args = [
         "--dtype",
         "bfloat16",
@@ -26,6 +26,7 @@ def server():
         "--max-num-seqs",
         "32",
     ]
+    args.extend(getattr(request, "param", []))
     with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
         yield remote_server
 
@@ -158,6 +159,24 @@ class TestGenerativeScoringAPI:
             },
         )
         assert response.status_code == expected_status
+
+    @pytest.mark.parametrize("server", [["--skip-tokenizer-init"]], indirect=True)
+    def test_token_ids_without_tokenizer(self, server: RemoteOpenAIServer):
+        response = requests.post(
+            server.url_for("generative_scoring"),
+            json={
+                "model": MODEL_NAME,
+                "query": [100, 101],
+                "items": [[200], [300, 301]],
+                "label_token_ids": [13, 27],
+            },
+            timeout=60,
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert [item["index"] for item in data["data"]] == [0, 1]
+        assert all(0 <= item["score"] <= 1 for item in data["data"])
+        assert data["usage"]["prompt_tokens"] == 7
 
     @pytest.mark.asyncio
     async def test_score_consistency(self, server: RemoteOpenAIServer):
