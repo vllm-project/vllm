@@ -365,6 +365,7 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         self.options = config.kv_transfer_config.kv_connector_extra_config
         self.loads = []
         self.lookups = []
+        self.policy_ends: list[int] = []
         self.completions = KVConnectorTransferResults()
 
     @property
@@ -391,6 +392,10 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
 
     def get_loaded_kv_cache_group_ids(self, request):
         return tuple(self.options.get("groups", [0]))
+
+    def get_kv_load_failure_policy(self, request, end_token):
+        self.policy_ends.append(end_token)
+        return self.options.get("failure_policy")
 
     def get_loadable_window_group_ids(self, request, end_token):
         if "windows" in self.options:
@@ -557,6 +562,271 @@ def _range_loads(connector: MultiConnector):
 
 def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDULER):
     return MultiConnector(_range_config(options, policy), role, _range_cache())
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("initial_hit", [False, True])
+def test_sync_policy_follows_the_admitting_step(initial_hit):
+    """Preemption must neither retire a future load nor replace a pending one."""
+    config = create_vllm_config(
+        kv_connector="RangeTransport",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "lookup_responses": [0, 16, 16] if initial_hit else [16, 0, 16],
+            "async": False,
+            "failure_policy": "fail",
+        },
+        kv_load_failure_policy="recompute",
+        max_num_batched_tokens=16,
+    )
+    config.scheduler_config.async_scheduling = True
+    config.scheduler_config.async_scheduling_depth = 4
+    config.scheduler_config.scheduler_reserve_full_isl = False
+    config.cache_config.enable_prefix_caching = False
+    scheduler = create_scheduler(config, num_blocks=4 if initial_hit else 5)
+    a = create_request(num_tokens=1 if initial_hit else 17)
+    b = create_request(num_tokens=48)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    first, second, third = (scheduler.schedule() for _ in range(3))
+    assert b.request_id not in third.num_scheduled_tokens
+    if initial_hit:
+        target = first
+    else:
+        target = scheduler.schedule()
+        assert target.has_sync_kv_loads and b.request_id in target.num_scheduled_tokens
+        for step in (first, second):
+            output = create_model_runner_output([a, b])
+            output.sampled_token_ids[1] = []
+            scheduler.update_from_output(step, output)
+        scheduler.update_from_output(third, create_model_runner_output([a]))
+    scheduler.update_from_output(
+        target, create_model_runner_output([a, b], failed_sync_recving={b.request_id})
+    )
+    assert b.status == RequestStatus.FINISHED_ERROR
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize("by_block", [True, False])
+@pytest.mark.parametrize("default", ["fail", "recompute"])
+def test_mixed_load_failure_policies(is_async, by_block, default):
+    """Only the mandatory handoff fails. Retry the cache hit without another GET."""
+    config = _range_config(
+        [
+            {"lookup_responses": [32, 0], "async": is_async, "failure_policy": "fail"},
+            {"endpoint": 32, "async": is_async, "failure_policy": "recompute"},
+        ],
+        policy=None,
+    )
+    config.kv_transfer_config.kv_load_failure_policy = default
+    scheduler = create_scheduler(config)
+    required, optional = [create_request(num_tokens=64) for _ in range(2)]
+    scheduler.add_request(required)
+    scheduler.add_request(optional)
+    step = scheduler.schedule()
+    ids = {required.request_id, optional.request_id}
+    invalid = {scheduler.kv_cache_manager.get_block_ids(r)[0][0] for r in ids}
+    result = create_model_runner_output(
+        [] if is_async else [required, optional],
+        finished_recving=ids if is_async else None,
+        invalid_block_ids=invalid if by_block else None,
+        failed_recving=ids if is_async and not by_block else None,
+        failed_sync_recving=ids if not is_async and not by_block else None,
+    )
+    outputs = scheduler.update_from_output(step, result)
+    assert required.status == RequestStatus.FINISHED_ERROR
+    assert [o.request_id for o in outputs[0].outputs] == [required.request_id]
+    assert scheduler.schedule().num_scheduled_tokens == {optional.request_id: 64}
+    assert not optional.output_token_ids
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "end, second, expected",
+    [
+        (64, "fail", "recompute"),
+        (96, "fail", "fail"),
+        (96, None, None),
+        (96, "recompute", "recompute"),
+    ],
+)
+def test_failure_policy_uses_adopted_ranges(end, second, expected):
+    connector = _range_connector(
+        [
+            {"endpoint": 64, "failure_policy": "recompute"},
+            {"endpoint": 96, "failure_policy": second},
+        ]
+    )
+    request = create_request(num_tokens=128)
+    assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
+    assert connector.get_kv_load_failure_policy(request, end) == expected
+    connector.update_state_after_alloc(request, KVCacheBlocks(([],)), end)
+    assert bool(_range_loads(connector)[1][0]) == (end == 96)
+    first, last = connector.sub_connectors
+    assert isinstance(first, RangeTransport) and isinstance(last, RangeTransport)
+    assert first.policy_ends == [64]
+    assert last.policy_ends == ([96] if end == 96 else [])
+
+
+@pytest.mark.cpu_test
+def test_failure_policy_getter_is_pure_and_handles_empty_prefix():
+    """Querying a shorter or zero prefix must not corrupt _load_plans."""
+    connector = _range_connector(
+        [
+            {"endpoint": 64, "failure_policy": "recompute"},
+            {"endpoint": 96, "failure_policy": "fail"},
+        ]
+    )
+    request = create_request(num_tokens=128)
+    assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
+    assert connector.get_kv_load_failure_policy(request, 0) is None
+    assert connector.get_kv_load_failure_policy(request, 64) == "recompute"
+    # A subsequent query at the full 96 still sees the second child.
+    assert connector.get_kv_load_failure_policy(request, 96) == "fail"
+    connector.update_state_after_alloc(request, KVCacheBlocks(([],)), 96)
+    assert _range_loads(connector) == [[KVLoadRange(0, 64)], [KVLoadRange(64, 96)]]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("mode", [None, "range_aware"])
+@pytest.mark.parametrize("invalid", ["retry", False])
+def test_failure_policy_rejects_invalid_child_values(mode, invalid):
+    connector = _range_connector(
+        [
+            {"endpoint": 64, "failure_policy": invalid},
+            {"endpoint": 96, "failure_policy": "recompute"},
+        ],
+        policy=mode,
+    )
+    request = create_request(num_tokens=128)
+    assert connector.get_num_new_matched_tokens(request, 0)[0] > 0
+    with pytest.raises(ValueError, match="invalid policy"):
+        connector.get_kv_load_failure_policy(request, 96)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "inner_policies, expected",
+    [
+        (("recompute", "recompute"), "recompute"),
+        (("recompute", None), None),
+        (("recompute", "fail"), "fail"),
+    ],
+)
+def test_nested_multi_connector_failure_policy(inner_policies, expected):
+    inner_cfg = _range_config(
+        [
+            {"endpoint": 64, "failure_policy": inner_policies[0]},
+            {"endpoint": 96, "failure_policy": inner_policies[1]},
+        ]
+    ).kv_transfer_config
+    assert inner_cfg is not None
+    outer_cfg = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "MultiConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": inner_cfg.kv_connector_extra_config,
+                }
+            ]
+        },
+        max_num_batched_tokens=256,
+        max_model_len=256,
+    )
+    outer = MultiConnector(outer_cfg, KVConnectorRole.SCHEDULER, _range_cache())
+    request = create_request(num_tokens=128)
+    assert outer.get_num_new_matched_tokens(request, 0) == (96, True)
+    assert outer.get_kv_load_failure_policy(request, 96) == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("mode", [None, "range_aware"])
+def test_unmatched_load_inherits_policy(mode):
+    connector = _range_connector([{"endpoint": 0}], policy=mode)
+    request = create_request(num_tokens=64)
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert connector.get_kv_load_failure_policy(request, 0) is None
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("mode", [None, "range_aware"])
+@pytest.mark.parametrize("first, second, expected", [(0, 0, 0), (32, None, None)])
+def test_repeated_lookup_clears_stale_policy(mode, first, second, expected):
+    connector = _range_connector(
+        [
+            {"lookup_responses": [32, first], "failure_policy": "fail"},
+            {"lookup_responses": [0, second]},
+        ],
+        policy=mode,
+    )
+    request = create_request(num_tokens=64)
+    assert connector.get_num_new_matched_tokens(request, 0) == (32, True)
+    assert connector.get_kv_load_failure_policy(request, 32) == "fail"
+    # A miss or a pending lookup must not retain the previous load source.
+    assert connector.get_num_new_matched_tokens(request, 16) == (expected, False)
+    assert connector.get_kv_load_failure_policy(request, 16) is None
+
+
+@pytest.mark.cpu_test
+def test_mandatory_window_only_load():
+    config = _range_config(
+        [
+            {"endpoint": 96, "failure_policy": "recompute"},
+            {"endpoint": 32, "windows": {"96": [1]}, "failure_policy": "fail"},
+        ]
+    )
+    config.kv_transfer_config.kv_load_failure_policy = "recompute"
+    scheduler = create_scheduler(config, kv_cache_config=_range_cache("bounded"))
+    request = create_request(num_tokens=128)
+    scheduler.add_request(request)
+    step = scheduler.schedule()
+    ids = {request.request_id}
+    scheduler.update_from_output(
+        step, create_model_runner_output([], finished_recving=ids, failed_recving=ids)
+    )
+    assert request.status == RequestStatus.FINISHED_ERROR
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("by_block", [False, True])
+def test_shared_reader_cannot_override_a_required_load(by_block):
+    config = _range_config(
+        [
+            {
+                "lookup_responses": [16, 0, 0],
+                "async": False,
+                "failure_policy": "recompute",
+            },
+            {"endpoint": 48, "async": False, "failure_policy": "fail"},
+        ],
+        policy=None,
+    )
+    config.kv_transfer_config.kv_load_failure_policy = "fail"
+    scheduler = create_scheduler(config)
+    a, b, reader = [
+        create_request(num_tokens=n, common_prefix_len=p)
+        for n, p in ((17, 16), (49, 48), (65, 48))
+    ]
+    for request in (a, b, reader):
+        scheduler.add_request(request)
+    step = scheduler.schedule()
+    first, second, local = step.scheduled_new_reqs
+    assert local.block_ids[0][:3] == second.block_ids[0][:3]
+    assert local.block_ids[0][0] == first.block_ids[0][0]
+    scheduler.update_from_output(
+        step,
+        create_model_runner_output(
+            [a, b, reader],
+            invalid_block_ids=set(local.block_ids[0][:2]) if by_block else None,
+            failed_sync_recving=None if by_block else {a.request_id, b.request_id},
+        ),
+    )
+    assert a.status == RequestStatus.PREEMPTED
+    assert b.status == reader.status == RequestStatus.FINISHED_ERROR
 
 
 @pytest.mark.parametrize(
@@ -958,12 +1228,21 @@ def test_window_owner_is_independent_of_prefix_ranges(owner, kind):
     elif owner is not None:
         options[owner]["windows"] = {"96": [1]}
         if owner == 0:
+            options[0]["failure_policy"] = "fail"
             options[1]["windows"] = {"96": [1]}
     connector = MultiConnector(
         _range_config(options), KVConnectorRole.SCHEDULER, _range_cache(kind)
     )
     request = create_request(num_tokens=160)
     assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
+    if owner == 0:
+        assert connector.get_kv_load_failure_policy(request, 96) == "fail"
+        sources = connector.sub_connectors
+        assert [c.policy_ends for c in sources if isinstance(c, RangeTransport)] == [
+            [96],
+            [],
+            [],
+        ]
     connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 96)
     loads = [loads[0] for loads in _range_loads(connector)]
     if owner is None or owner == "sync_only":
@@ -1211,6 +1490,9 @@ def test_failed_load_model_recomputes(
                     "endpoint": endpoint,
                     "lookup_log": str(log),
                     "failure_signal": failure_signal,
+                    "failure_policy": "recompute"
+                    if load_policy == "range_aware"
+                    else None,
                 },
             }
             for endpoint, log in zip((64, 96), logs)
@@ -1221,7 +1503,7 @@ def test_failed_load_model_recomputes(
     transfer = KVTransferConfig(
         kv_connector="MultiConnector",
         kv_role="kv_consumer",
-        kv_load_failure_policy="recompute",
+        kv_load_failure_policy="fail" if load_policy == "range_aware" else "recompute",
         kv_connector_extra_config=extra,
     )
     with vllm_runner(MODEL_NAME, kv_transfer_config=transfer, **kwargs) as recovering:
@@ -1537,10 +1819,11 @@ def test_multi_example_connector_consistency():
     storage2_scheduler_events = _events_from_request(
         _ignore_event_collection(events["storage2-SCHEDULER"])
     )
-    assert storage1_scheduler_events[:5] == [
+    assert storage1_scheduler_events[:6] == [
         "on_new_request",
         "get_num_new_matched_tokens 0",
         f"get_loaded_kv_cache_group_ids_for_prefix {expected_num_matched_tokens}",
+        f"get_kv_load_failure_policy {expected_num_matched_tokens}",
         (
             "update_state_after_alloc "
             f"num_blocks=[{expected_num_blocks}] {expected_num_matched_tokens}"
@@ -1581,10 +1864,11 @@ def test_multi_example_connector_consistency():
         f"update_state_after_alloc num_blocks=[{expected_num_blocks}] 0",
         "build_connector_meta",
     ]
-    assert storage2_scheduler_events[:5] == [
+    assert storage2_scheduler_events[:6] == [
         "on_new_request",
         "get_num_new_matched_tokens 0",
         f"get_loaded_kv_cache_group_ids_for_prefix {expected_num_matched_tokens}",
+        f"get_kv_load_failure_policy {expected_num_matched_tokens}",
         (
             "update_state_after_alloc "
             f"num_blocks=[{expected_num_blocks}] {expected_num_matched_tokens}"

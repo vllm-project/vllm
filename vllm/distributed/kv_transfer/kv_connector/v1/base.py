@@ -48,7 +48,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
-from vllm.config.kv_transfer import KVCacheAccess
+from vllm.config.kv_transfer import KVCacheAccess, KVLoadFailurePolicy
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -646,6 +646,25 @@ class KVConnectorBase_V1(ABC):
         """Groups restored at the adopted endpoint, before block allocation."""
         return self.get_loaded_kv_cache_group_ids(request)
 
+    def get_kv_load_failure_policy(
+        self, request: "Request", end_token: int
+    ) -> KVLoadFailurePolicy | None:
+        """Override the failure policy for an admitted sync or async load.
+
+        The scheduler queries before block allocation and
+        `update_state_after_alloc`, and skips loads with zero external tokens.
+        It may be called again if a step cannot allocate blocks.
+        `MultiConnector` may short-circuit child queries. The policy covers all
+        assigned groups, including any sliding windows. `end_token` is the
+        highest exclusive token covered by this source, including any assigned
+        sliding window endpoint.
+
+        Return `"fail"` for a required handoff, `"recompute"` for a best-effort
+        load, or `None` to inherit the instance policy. Do not consume load
+        hints.
+        """
+        return None
+
     def get_loadable_window_group_ids(
         self, request: "Request", end_token: int
     ) -> tuple[int, ...]:
@@ -1009,3 +1028,16 @@ class KVConnectorBase_V1(ABC):
         )
 
         return None
+
+
+def resolve_kv_load_failure_policy(
+    connector: KVConnectorBase_V1, request: "Request", end_token: int
+) -> KVLoadFailurePolicy | None:
+    """Validate a connector's override before combining it with other sources."""
+    policy = connector.get_kv_load_failure_policy(request, end_token)
+    if policy not in (None, "fail", "recompute"):
+        raise ValueError(
+            f"{type(connector).__name__}.get_kv_load_failure_policy "
+            f"returned invalid policy: {policy!r}"
+        )
+    return policy
