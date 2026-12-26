@@ -1911,6 +1911,16 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         self._mono: MonoDecode | None = None
         if vllm_config.kernel_config.monokernel:
             self._init_monokernel(vllm_config)
+            if (decode := self.specialized_decode_config) is not None:
+                # gfx942: the FFN launch reads its own copy of the experts,
+                # made when the weights load
+                from .specialized_decode.runtime.weights import (
+                    capture_gfx942_copies,
+                )
+
+                capture_gfx942_copies(
+                    self.layers, decode.first_layer, decode.last_layer
+                )
         self.akr_arnorm = False
         if akr_config.on("norm"):
             self._plan_akr_arnorm(vllm_config)

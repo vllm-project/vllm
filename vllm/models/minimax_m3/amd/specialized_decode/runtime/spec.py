@@ -65,6 +65,9 @@ class DecodeConfig:
         speculative = config.speculative_config
         if speculative is not None and speculative.method != "eagle3":
             reasons.append("supports only EAGLE3 speculative decoding")
+        elif speculative is not None and _on_gfx942():
+            # EAGLE3 verify steps are not validated on MI300X
+            reasons.append("does not support speculative decoding on gfx942 yet")
         if config.model_config.enable_sleep_mode:
             reasons.append("does not support sleep mode")
         if config.weight_transfer_config is not None:
@@ -101,6 +104,12 @@ class DecodeConfig:
             )
 
         return reasons
+
+
+def _on_gfx942() -> bool:
+    from .weights import launch_arch
+
+    return launch_arch() == "gfx942"
 
 
 DECODE_CONFIG = DecodeConfig()
