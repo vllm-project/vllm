@@ -941,13 +941,27 @@ def _tp2_worker(rank: int, port: int, layout: str | None = None) -> None:
         cleanup_dist_env_and_memory()
 
 
+def _spawn_tp2(layout: str | None = None) -> None:
+    """Run `_tp2_worker` on two ranks, each with at most 16 CPU threads and at
+    most half the CPUs this process may use, unless `OMP_NUM_THREADS` is set:
+    at torch's default of one a core, the two ranks oversubscribe the host and
+    the float64 reference's small CPU ops wait on spinning threads."""
+    from vllm.utils.network_utils import get_open_port
+    from vllm.utils.system_utils import set_env_var
+    from vllm.utils.torch_utils import startup_omp_num_threads
+
+    port = get_open_port()
+    threads = str(min(16, startup_omp_num_threads(2)))
+    # Under a CPU quota the harness sizes the test's own process, never the ranks; a
+    # spawned rank reads OMP_NUM_THREADS on import, as vLLM's engine startup relies on.
+    with set_env_var("OMP_NUM_THREADS", os.environ.get("OMP_NUM_THREADS", threads)):
+        mp.spawn(_tp2_worker, args=(port, layout), nprocs=2, join=True)
+
+
 @multi_gpu_test(num_gpus=2)
 def test_tp2_specialized_decode_layers():
     """Run the 3-layer TP2 specialized-decode verification across 2 GPUs."""
-    from vllm.utils.network_utils import get_open_port
-
-    port = get_open_port()
-    mp.spawn(_tp2_worker, args=(port,), nprocs=2, join=True)
+    _spawn_tp2()
 
 
 @multi_gpu_test(num_gpus=2)
@@ -957,7 +971,4 @@ def test_tp2_replicated_moe_specialized_decode_layers(layout: str):
     kernels read the TP2 shards (`copy`) or each rank's share of the whole
     experts (`shares`) at widths up to 192, and stock steps run the whole
     experts."""
-    from vllm.utils.network_utils import get_open_port
-
-    port = get_open_port()
-    mp.spawn(_tp2_worker, args=(port, layout), nprocs=2, join=True)
+    _spawn_tp2(layout)
