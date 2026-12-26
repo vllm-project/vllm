@@ -311,6 +311,40 @@ def test_grouped_topk(
 
 
 @pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="CUDA routes through the fused kernel."
+)
+@pytest.mark.timeout(120, method="thread")
+@pytest.mark.parametrize("num_experts", [160, 384])
+def test_grouped_topk_single_group_compiles_on_rocm(num_experts: int):
+    """The bias is a Parameter, as in the models, so its size is a constant while
+    compiling. GLM-4.6 has 160 experts and Kimi-K2 has 384."""
+    set_random_seed(0)
+    bias = torch.nn.Parameter(
+        torch.randn(num_experts, device="cuda"), requires_grad=False
+    )
+    router = GroupedTopKRouter(
+        top_k=8,
+        global_num_experts=num_experts,
+        num_expert_group=1,
+        topk_group=1,
+        scoring_func="sigmoid",
+        e_score_correction_bias=bias,
+    )
+    for num_tokens in (256, 100, 1):
+        logits = torch.randn((num_tokens, num_experts), device="cuda")
+        weights, ids = router._compute_routing(logits[:, :0], logits, torch.int32)
+        expected_weights, expected_ids = _single_group_reference(
+            logits, bias, 8, scoring_func="sigmoid", renormalize=True
+        )
+        ids, order = ids.sort()
+        expected_ids, expected_order = expected_ids.sort()
+        assert torch.equal(ids, expected_ids)
+        torch.testing.assert_close(
+            weights.gather(1, order), expected_weights.gather(1, expected_order)
+        )
+
+
+@pytest.mark.skipif(
     not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
 )
 def test_grouped_topk_single_group_large_batch():

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import operator
 from functools import partial
 
 import torch
@@ -122,6 +123,11 @@ def grouped_topk(
         )
 
     assert hidden_states.size(0) == gating_output.size(0), "Number of tokens mismatch"
+
+    # Specialize topk. As a symbolic int it is only bounded by the expert count, and
+    # Inductor unrolls the renormalizing sum up to that bound, which takes LLVM minutes
+    # to compile for AMDGPU.
+    topk = operator.index(topk)
 
     if scoring_func == "softmax":
         scores = torch.softmax(gating_output, dim=-1)
