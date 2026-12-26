@@ -650,6 +650,9 @@ class OutputProcessor:
         also.
         """
         internal_req_ids = []
+        if internal:
+            # Remove each internal ID from the external mapping only once.
+            request_ids = dict.fromkeys(request_ids)
         for request_id in request_ids:
             if internal:
                 # Internal ID - this may be a parent request
@@ -689,11 +692,16 @@ class OutputProcessor:
                 ):
                     req_state.queue.put(request_output)
             elif parent := self.parent_requests.get(request_id):
-                # Abort children prior to removing the parent.
-                if parent.child_requests:
-                    child_reqs = list(parent.child_requests)
-                    child_reqs = self.abort_requests(child_reqs, internal=True)
-                    request_ids_to_abort.extend(child_reqs)
+                # Explicitly listed children already had their mapping removed.
+                child_ids = [
+                    child_id
+                    for child_id in parent.child_requests
+                    if not internal or child_id not in request_ids
+                ]
+                if child_ids:
+                    request_ids_to_abort.extend(
+                        self.abort_requests(child_ids, internal=True)
+                    )
                 self.parent_requests.pop(request_id, None)
         self._update_admission_stats()
         return request_ids_to_abort
