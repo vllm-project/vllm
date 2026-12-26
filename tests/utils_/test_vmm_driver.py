@@ -24,19 +24,13 @@ _MAPS = [
 ]
 
 
-def test_platform_driver_takes_precedence(monkeypatch):
+def test_vmm_driver_dispatch(monkeypatch):
     from vllm.platforms import current_platform
     from vllm.utils.vmm_driver import get_vmm_driver
 
     monkeypatch.setattr(current_platform, "get_vmm_driver_cls", lambda: "builtins.dict")
     monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
-    # Exercise dispatch without caching the stand-in for later tests.
     assert get_vmm_driver.__wrapped__() == {}
-
-
-def test_unsupported_platform_without_vmm_driver_raises(monkeypatch):
-    from vllm.platforms import current_platform
-    from vllm.utils.vmm_driver import get_vmm_driver
 
     monkeypatch.setattr(current_platform, "get_vmm_driver_cls", lambda: None)
     monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
@@ -44,6 +38,20 @@ def test_unsupported_platform_without_vmm_driver_raises(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", None)
     with pytest.raises(RuntimeError, match="No VMM driver available"):
         get_vmm_driver.__wrapped__()
+
+
+def test_extensible_tensor_accelerator_device(monkeypatch):
+    from vllm.utils.extensible_tensor import ExtensibleTensor
+
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda: torch.device("hpu")
+    )
+    monkeypatch.setattr("vllm.utils.extensible_tensor._VirtualBuffer", lambda *a: None)
+    for dev in ("hpu:2", torch.device("hpu:2")):
+        assert ExtensibleTensor(4096, device=dev).device == torch.device("hpu:2")
+    for bad in ("cpu", "meta", "cuda:0"):
+        with pytest.raises(ValueError, match="accelerator"):
+            ExtensibleTensor(4096, device=bad)
 
 
 def test_find_loaded_library_matches_the_file_name_not_a_substring():

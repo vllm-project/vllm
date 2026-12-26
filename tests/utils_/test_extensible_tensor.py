@@ -15,28 +15,10 @@ from vllm.utils.vmm_driver import vmm_unavailable_reason
 # Each test runs in its own process: touching the driver here would initialize
 # the device in the pytest parent and break later fork-based tests in the shard.
 DEVICE = current_platform.device_type
-requires_vmm_device = pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="requires CUDA or XPU",
 )
-
-
-@pytest.mark.parametrize("device", ["hpu:2", torch.device("hpu:2")])
-def test_extensible_tensor_accelerator_device(monkeypatch, device):
-    monkeypatch.setattr(
-        torch.accelerator, "current_accelerator", lambda: torch.device("hpu")
-    )
-    monkeypatch.setattr("vllm.utils.extensible_tensor._VirtualBuffer", lambda *a: None)
-    assert ExtensibleTensor(4096, device=device).device == torch.device("hpu:2")
-
-
-@pytest.mark.parametrize("device", ["cpu", "meta", "cuda:0"])
-def test_extensible_tensor_rejects_non_accelerator(monkeypatch, device):
-    monkeypatch.setattr(
-        torch.accelerator, "current_accelerator", lambda: torch.device("hpu")
-    )
-    with pytest.raises(ValueError, match="accelerator"):
-        ExtensibleTensor(4096, device=device)
 
 
 def _skip_unless_vmm() -> None:
@@ -44,7 +26,6 @@ def _skip_unless_vmm() -> None:
         pytest.skip(f"VMM unavailable: {reason}")
 
 
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_extensible_tensor_grows_without_moving() -> None:
     _skip_unless_vmm()
@@ -70,7 +51,6 @@ def test_extensible_tensor_grows_without_moving() -> None:
         buffer.free()
 
 
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_views_survive_shared_pycapsule_new_restype_change() -> None:
     """Other libraries (e.g. FlashInfer's MNNVL helpers) reset the shared
@@ -87,7 +67,6 @@ def test_views_survive_shared_pycapsule_new_restype_change() -> None:
         buffer.free()
 
 
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_extensible_tensor_rejects_shrink_and_overflow() -> None:
     _skip_unless_vmm()
@@ -102,7 +81,6 @@ def test_extensible_tensor_rejects_shrink_and_overflow() -> None:
         buffer.free()
 
 
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_segments_grow_in_lockstep_and_zero_new() -> None:
     _skip_unless_vmm()
@@ -146,7 +124,6 @@ def test_segments_grow_in_lockstep_and_zero_new() -> None:
         et.free()
 
 
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_segments_at_granularity_scale() -> None:
     _skip_unless_vmm()
@@ -184,7 +161,6 @@ def test_segments_at_granularity_scale() -> None:
         et.free()
 
 
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_unequal_segments_grow_independently() -> None:
     _skip_unless_vmm()
@@ -216,7 +192,6 @@ def test_unequal_segments_grow_independently() -> None:
         ExtensibleTensor(max_num_bytes=100, device=DEVICE, segment_capacities=[50])
 
 
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_invalid_usage_raises() -> None:
     _skip_unless_vmm()
@@ -236,7 +211,6 @@ def test_invalid_usage_raises() -> None:
         et.free()
 
 
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_release_physical_keeps_addresses() -> None:
     _skip_unless_vmm()
@@ -263,7 +237,6 @@ def test_release_physical_keeps_addresses() -> None:
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA driver export")
 @pytest.mark.parametrize("posix_fd_importer", [False, True])
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_only_posix_fd_importers_get_a_posix_fd(posix_fd_importer: bool) -> None:
     """LMCache MP imports the committed memory through POSIX file descriptors;
@@ -336,7 +309,6 @@ class _FailingDriver:
         self._driver.set_access(ptr, size, device_index)
 
 
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_failed_commit_leaves_no_inaccessible_granules() -> None:
     _skip_unless_vmm()
@@ -371,7 +343,6 @@ def test_failed_commit_leaves_no_inaccessible_granules() -> None:
         et.free()
 
 
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_views_survive_interpreter_teardown() -> None:
     _skip_unless_vmm()
@@ -392,7 +363,6 @@ sys._extkv_test_view = et.segment_view(0)
     assert result.returncode == 0, result.stderr[-2000:]
 
 
-@requires_vmm_device
 @create_new_process_for_each_test("spawn")
 def test_vmm_probe_reports_usable_driver() -> None:
     reason = vmm_unavailable_reason()
