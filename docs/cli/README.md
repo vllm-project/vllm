@@ -307,30 +307,20 @@ See [vllm run-batch](./run-batch.md) for the full reference of all available arg
 
 ## preload
 
-Launch weight cache daemons (one per GPU) that hold the post-quantized,
-TP-sharded weights in GPU memory and serve CUDA IPC handles to vLLM engines
-over a Unix domain socket. Restarting engines then map the weights via
-zero-copy IPC instead of reloading from disk, enabling fast engine restarts.
+Launch a lightweight, zero-CUDA `WeightVault` keepalive server that holds exported VMM/memfd file descriptors over a local Unix socket so restarting vLLM engines map post-processed weights zero-copy without reloading from disk.
 
 ```bash
-# Launch one daemon per GPU
-vllm preload --model meta-llama/Llama-3.2-1B-Instruct --tensor-parallel-size 4
+# Start the zero-CUDA WeightVault
+vllm preload
 
-# Engines then load from the daemons
-vllm serve meta-llama/Llama-3.2-1B-Instruct --tensor-parallel-size 4 \
+# Engines load and deposit weights via ipc_cache
+vllm serve Qwen/Qwen4-35B-A3B --tensor-parallel-size 4 \
     --load-format ipc_cache
 ```
 
-The daemon accepts the standard engine arguments (model, dtype, quantization,
-tensor-parallel-size, ...) plus `--weight-cache-socket-dir` to override the
-directory holding the per-GPU Unix sockets, and `--weight-cache-master-port` /
-`--weight-cache-draft-master-port` to pin the daemon rendezvous ports for
-multi-node and speculative-decoding setups. Tensor, expert and data
-parallelism are supported; pipeline parallelism is rejected at launch.
+Pass `--weight-cache-socket-dir` to override the directory holding the vault Unix socket.
 
-See [Preload](../features/preload.md) for how it works, cache modes, and
-limitations, and [vllm preload](./preload.md) for the full reference of all
-available arguments.
+See [Fast Start](../features/fast_start.md) for the architecture overview, and [vllm preload](./preload.md) for the full reference of available arguments.
 
 ## More Help
 

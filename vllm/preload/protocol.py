@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""WeightCacheKey fingerprinting and socket protocol for the weight cache daemon.
+"""WeightCacheKey fingerprinting and socket protocol for the weight vault.
 
 The protocol uses pickle over a Unix domain socket and is only intended for
 communication between trusted local processes owned by the same user. The
-sockets live in a per-user private directory (mode 0700) and the daemon
-restricts the socket file permissions to the owner (0600). Both the daemon and
+sockets live in a per-user private directory (mode 0700) and the vault
+restricts the socket file permissions to the owner (0600). Both the vault and
 the engine verify that the directory and socket are owned by the current user
 and are not group/world accessible before trusting them, so a different local
 user cannot pre-plant a malicious socket at a predictable path.
@@ -18,8 +18,9 @@ import socket
 import stat
 import struct
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass, fields
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import torch
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
@@ -29,14 +30,16 @@ from vllm.config import CacheConfig, KernelConfig, ModelConfig, VllmConfig
 from vllm.config.utils import normalize_value
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.platforms import current_platform
-from vllm.preload.ipc_backends.base import StorageRecord
-from vllm.preload.ipc_backends.serial_utils import _LEN_STRUCT, _recv_exact
-from vllm.preload.utils import format_socket_role_suffix
+from vllm.preload.ipc_backends.base import StorageEntry, StorageRecord
+from vllm.preload.ipc_backends.serial_utils import (
+    _LEN_STRUCT,
+    SharedFileDescriptor,
+    _recv_exact,
+)
 from vllm.utils.hashing import safe_hash
-from vllm.utils.network_utils import split_host_port
 
-SOCKET_NAME_TEMPLATE = "vllm_weight_cache_{gpu_uuid}{role}.sock"
 SOCKET_DIR_TEMPLATE = "vllm_weight_cache_{uid}"
+VAULT_SOCKET_NAME = "vllm_weight_vault.sock"
 
 # Bound for one JSON message on the remote D2D control plane. A remote peer
 # is authenticated before any payload is decoded, so that plane must not be
@@ -155,23 +158,9 @@ def get_socket_dir(socket_dir: str | None = None) -> str:
     )
 
 
-def get_socket_path(
-    gpu_uuid: str,
-    socket_dir: str | None = None,
-    *,
-    is_draft: bool = False,
-) -> str:
-    """Socket path of a daemon group; `is_draft=False` is the target.
-
-    The GPU uuid is hashed to keep the name well under the AF_UNIX path
-    limit (~108 bytes) even with the draft role suffix.
-    """
-    gpu_id = safe_hash(gpu_uuid.encode()).hexdigest()
-    name = SOCKET_NAME_TEMPLATE.format(
-        gpu_uuid=gpu_id,
-        role=format_socket_role_suffix(is_draft),
-    )
-    return os.path.join(get_socket_dir(socket_dir), name)
+def get_vault_socket_path(socket_dir: str | None = None) -> str:
+    """Return the Unix socket path for the local WeightVault."""
+    return os.path.join(get_socket_dir(socket_dir), VAULT_SOCKET_NAME)
 
 
 def ensure_private_socket_dir(directory: str, strict_perms: bool = True) -> None:
@@ -474,11 +463,34 @@ class WeightCacheState(NamedTuple):
     """Python-side flags set by load_weights, e.g. EAGLE ownership flags."""
 
 
-def parse_seed_address(address: str) -> str | tuple[str, int]:
-    """Split a seed address into a Unix socket path or a `(host, port)`."""
-    if "/" in address or ":" not in address:
-        return os.path.expanduser(address)
-    return split_host_port(address)
+VaultSlot = tuple[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class VaultEntry:
+    cache_key: WeightCacheKey
+    manifest: dict[str, Any]
+    storages: list[StorageEntry]
+    aliases: dict[str, str]
+    attrs: dict[str, bool]
+    memory_bytes: int
+
+    def close(self) -> None:
+        for storage in self.storages:
+            if isinstance(fd := getattr(storage, "fd", None), SharedFileDescriptor):
+                with suppress(OSError):
+                    fd.close()
+
+
+@dataclass(frozen=True, slots=True)
+class VaultRequest:
+    op: Literal["put", "get", "memory"]
+    slot: VaultSlot
+    entry: VaultEntry | None = None
+    cache_key: WeightCacheKey | None = None
+
+
+VaultResponse = VaultEntry | WeightCacheKey | int | None | Exception
 
 
 def send_json(sock: socket.socket, obj: Any) -> None:
