@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
+import types
 from unittest.mock import MagicMock
 
 import pytest
@@ -435,3 +437,108 @@ def test_rocm_unquantized_gemm_gfx950_wvsplitkrc_fits_reported_cus(
     grids = [call.args[2] for call in wvsplitkrc_mock.call_args_list]
     assert grids == ([cu_count] if takes_wvsplitkrc else [])
     assert torch.equal(out, ref)
+
+
+def _patch_rocm_skinny_platform(monkeypatch):
+    monkeypatch.setattr(utils, "use_aiter_triton_gemm", lambda *args: False)
+    monkeypatch.setattr(utils.envs, "VLLM_ROCM_USE_SKINNY_GEMM", True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1x", lambda: False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx9", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1250", lambda: False)
+    monkeypatch.setattr(utils, "num_compute_units", lambda: 120)
+
+
+def _decode_branch_mocks(monkeypatch, capturing: bool, in_graph_capture=False):
+    """Stand-in aiter `tgemm` (no aiter build needed) and wvSplitK mocks."""
+    _patch_rocm_skinny_platform(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(utils, "in_graph_capture", lambda: in_graph_capture)
+    monkeypatch.setattr(
+        utils.rocm_aiter_ops, "has_tuned_decode_gemm", lambda *args: True
+    )
+    tgemm = MagicMock()
+    tgemm.mm.side_effect = lambda x_view, w, b: torch.nn.functional.linear(x_view, w, b)
+    tuned_gemm = types.ModuleType("aiter.tuned_gemm")
+    tuned_gemm.tgemm = tgemm  # ty: ignore[missing-attribute]
+    monkeypatch.setitem(sys.modules, "aiter", types.ModuleType("aiter"))
+    monkeypatch.setitem(sys.modules, "aiter.tuned_gemm", tuned_gemm)
+    wvsplitk_mock = MagicMock(side_effect=lambda w, x_view, _, __: x_view @ w.t())
+    monkeypatch.setattr(utils.ops, "wvSplitK", wvsplitk_mock)
+    return tgemm, wvsplitk_mock
+
+
+def test_rocm_unquantized_gemm_aiter_decode_under_capture(monkeypatch):
+    # A column slice of a wider activation must reach aiter without a copy.
+    x = torch.randn(4, 96, dtype=torch.bfloat16)[:, :64]
+    weight = torch.randn(128, 64, dtype=torch.bfloat16)
+    tgemm, wvsplitk_mock = _decode_branch_mocks(monkeypatch, capturing=True)
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None)
+
+    wvsplitk_mock.assert_not_called()
+    assert tgemm.mm.call_args.args[0].data_ptr() == x.data_ptr()
+    torch.testing.assert_close(out, torch.nn.functional.linear(x, weight))
+
+
+def test_rocm_unquantized_gemm_capture_warmup_takes_aiter_path(monkeypatch):
+    # The warmup run before a capture is eager but inside graph_capture(); it
+    # must take the same path as the capture, so aiter JIT-compiles there.
+    x = torch.randn(4, 64, dtype=torch.bfloat16)
+    weight = torch.randn(128, 64, dtype=torch.bfloat16)
+    tgemm, wvsplitk_mock = _decode_branch_mocks(
+        monkeypatch, capturing=False, in_graph_capture=True
+    )
+
+    utils.rocm_unquantized_gemm_impl(x, weight, None)
+
+    tgemm.mm.assert_called_once()
+    wvsplitk_mock.assert_not_called()
+
+
+def test_rocm_unquantized_gemm_eager_keeps_wvsplitk(monkeypatch):
+    x = torch.randn(4, 64, dtype=torch.bfloat16)
+    weight = torch.randn(128, 64, dtype=torch.bfloat16)
+    tgemm, wvsplitk_mock = _decode_branch_mocks(monkeypatch, capturing=False)
+
+    utils.rocm_unquantized_gemm_impl(x, weight, None)
+
+    tgemm.mm.assert_not_called()
+    wvsplitk_mock.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "libtype,kernel_name,expected",
+    [
+        (
+            "flydsl",
+            "flydsl_hgemm_abf16_wbf16_bf16_t4x1x8x1_ks1_w1x12x2_bias0_ktail0_gm1_bnt_eu2_psmbm_gfx942",
+            True,
+        ),
+        (
+            "flydsl",
+            "flydsl_hgemm_abf16_wbf16_bf16_t64x64x64x8_ks8_w4x2x1_bias0_ktail0_gm0_pft_gfx950",
+            False,
+        ),
+        ("hipblaslt", "", False),
+    ],
+)
+def test_has_tuned_decode_gemm_matches_aiter_small_m_rows(
+    monkeypatch, libtype, kernel_name, expected
+):
+    """Only FlyDSL small-M rows, as aiter's kernel-name parser reads them, count."""
+    gemm_kernels = pytest.importorskip("aiter.ops.flydsl.gemm_kernels")
+    if not hasattr(gemm_kernels, "SMALL_M_POLICIES"):
+        pytest.skip("aiter has no small-M FlyDSL kernels")
+    tuned_gemm = pytest.importorskip("aiter.tuned_gemm")
+    monkeypatch.setattr(utils.rocm_aiter_ops, "is_linear_enabled", lambda: True)
+    monkeypatch.setattr(
+        tuned_gemm,
+        "get_GEMM_A16W16_config",
+        lambda *args: {"libtype": libtype, "kernelName": kernel_name},
+    )
+
+    has_row = utils.rocm_aiter_ops.has_tuned_decode_gemm(
+        1, 2048, 4096, torch.bfloat16, False
+    )
+    assert has_row is expected

@@ -1784,6 +1784,17 @@ def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
     return comm is not None and comm.registers_graph_buffers
 
 
+_IN_GRAPH_CAPTURE = False
+
+
+def in_graph_capture() -> bool:
+    """True inside `graph_capture()`, i.e. during the warmup runs before each
+    CUDA graph capture as well as during the capture itself. Kernels that must
+    take the same path in warmup and capture (so JIT compilation and one-time
+    setup happen in warmup) can check this instead of the capturing stream."""
+    return _IN_GRAPH_CAPTURE
+
+
 @contextmanager
 def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None):
     """`graph_capture` is a context manager which should surround the code that
@@ -1803,6 +1814,7 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
     from vllm.device_allocator.alloc_conf import non_expandable_allocations
     from vllm.platforms import current_platform
 
+    global _IN_GRAPH_CAPTURE
     tp, pp, dp = get_tp_group(), get_pp_group(), get_dp_group()
     context = GraphCaptureContext(stream or torch.cuda.Stream(device=device))
     # Let AITER all-reduce register captured buffers instead of copying them.
@@ -1812,13 +1824,17 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
         and _aiter_registers_graph_buffers(tp)
         and not _aiter_registers_graph_buffers(dp)
     )
-    with (
-        non_expandable_allocations() if non_expandable else nullcontext(),
-        tp.graph_capture(context),
-        pp.graph_capture(context),
-        dp.graph_capture(context),
-    ):
-        yield context
+    previous, _IN_GRAPH_CAPTURE = _IN_GRAPH_CAPTURE, True
+    try:
+        with (
+            non_expandable_allocations() if non_expandable else nullcontext(),
+            tp.graph_capture(context),
+            pp.graph_capture(context),
+            dp.graph_capture(context),
+        ):
+            yield context
+    finally:
+        _IN_GRAPH_CAPTURE = previous
 
 
 logger = init_logger(__name__)
