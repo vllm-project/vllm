@@ -15,6 +15,7 @@ from vllm.model_executor.kernels.linear import (
     _POSSIBLE_NVFP4_KERNELS,
 )
 from vllm.model_executor.kernels.linear.fp8.aiter import (
+    AiterFp8BlockLinearKernel,
     AiterHipbMMPerTokenFp8LinearKernel,
     AiterPerTokenFp8LinearKernel,
     AiterPreshuffledPerTokenFp8LinearKernel,
@@ -129,6 +130,8 @@ SUPPORTING = {
 }
 if current_platform.is_cuda():
     SUPPORTING.add(TorchMxFp8LinearKernel)
+if not current_platform.is_fp8_fnuz():
+    SUPPORTING.add(AiterFp8BlockLinearKernel)
 
 
 def _all_kernel_classes() -> list[type]:
@@ -164,6 +167,8 @@ def _probe(cls: type):
             input_dtype=torch.bfloat16,
             out_dtype=torch.bfloat16,
         )
+        if issubclass(cls, AiterFp8BlockLinearKernel):
+            obj.use_bpreshuffle = False
     else:
         obj.config = Fp8LinearLayerConfig(
             weight_quant_key=kFp8StaticTensorSym,
@@ -189,6 +194,22 @@ def test_rowwise_torch_fp8_dynamic_token_contract_is_aiter_independent():
     assert kernel.input_quant_key() == kFp8DynamicTokenSym
 
     kernel.config.activation_quant_key = kFp8StaticTensorSym
+    assert kernel.input_quant_key() is None
+
+
+def test_aiter_block_fp8_contract_excludes_column_major_and_ue8m0_scales():
+    """AITER's block-FP8 linear takes row-major fp32 group scales only: the
+    B-preshuffle GEMM reads column-major ones and UE8M0 needs its own quant.
+    FNUZ FP8 keeps quantizing in the kernel."""
+    kernel = _probe(AiterFp8BlockLinearKernel)
+    expected = None if current_platform.is_fp8_fnuz() else kFp8Dynamic128Sym
+    assert kernel.input_quant_key() == expected
+
+    kernel.use_bpreshuffle = True
+    assert kernel.input_quant_key() is None
+
+    kernel.use_bpreshuffle = False
+    kernel.config.activation_scale_ue8m0 = True
     assert kernel.input_quant_key() is None
 
 
