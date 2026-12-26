@@ -10,11 +10,11 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use vllm_chat::{ChatTemplateContentFormatOption, ParserSelection, RendererSelection};
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -39,11 +39,23 @@ struct TestLlm {
     health: watch::Sender<bool>,
     readiness: watch::Sender<bool>,
     shut_down: Arc<AtomicBool>,
+    /// When set, the generation readiness check ends only once `abort` is
+    /// called, like a request that is still generating.
+    aborted: Option<Arc<Notify>>,
+    /// Notified when a generation readiness check starts waiting for `abort`.
+    entered: Arc<Notify>,
+    /// Whether `abort` was called for every request (no request ids).
+    aborted_all: Arc<AtomicBool>,
 }
 
 impl TestLlm {
     /// The `Llm`, and a flag that turns `true` once it is shut down.
     fn tracked() -> (Box<dyn Llm>, Arc<AtomicBool>) {
+        let (llm, shut_down) = Self::build(None);
+        (Box::new(llm), shut_down)
+    }
+
+    fn build(aborted: Option<Arc<Notify>>) -> (Self, Arc<AtomicBool>) {
         let shut_down = Arc::new(AtomicBool::new(false));
         let llm = Self {
             info: LlmInfo {
@@ -68,8 +80,11 @@ impl TestLlm {
             health: watch::channel(true).0,
             readiness: watch::channel(true).0,
             shut_down: shut_down.clone(),
+            aborted,
+            entered: Arc::new(Notify::new()),
+            aborted_all: Arc::new(AtomicBool::new(false)),
         };
-        (Box::new(llm), shut_down)
+        (llm, shut_down)
     }
 }
 
@@ -91,6 +106,11 @@ impl Llm for TestLlm {
         &self,
         _timeout: std::time::Duration,
     ) -> Result<(), vllm_llm::NotReady> {
+        if let Some(aborted) = &self.aborted {
+            self.entered.notify_one();
+            aborted.notified().await;
+            return Ok(());
+        }
         self.health.send_replace(false);
         // Answer only once the server has reacted to the failure.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -107,7 +127,11 @@ impl Llm for TestLlm {
         })
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+    async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<usize> {
+        if let Some(aborted) = &self.aborted {
+            self.aborted_all.store(external_ids.is_empty(), Ordering::SeqCst);
+            aborted.notify_one();
+        }
         Ok(0)
     }
 
@@ -261,6 +285,59 @@ async fn engine_death_answers_in_flight_requests_before_exit() {
     );
     let error = server.join().expect("join server").expect_err("engine death is fatal");
     assert_eq!(error.to_string(), "LLM became permanently unhealthy");
+}
+
+/// A request still running at the drain deadline is aborted and gets its
+/// response, and the server stops without waiting out the abort grace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_deadline_aborts_in_flight_requests() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let mut config = server_config(model_dir.path(), &socket);
+    let drain = Duration::from_millis(300);
+    config.shutdown_timeout = drain;
+    let (llm, _) = TestLlm::build(Some(Arc::new(Notify::new())));
+    let entered = llm.entered.clone();
+    let aborted_all = llm.aborted_all.clone();
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(
+        Server::new(
+            config,
+            LlmSource::Provided(Box::new(llm)),
+            crate::builtin_registry(),
+        )
+        .serve(shutdown.clone()),
+    );
+
+    assert_eq!(status_over_unix(&socket, "GET", "/health", "").await, 200);
+    let request = tokio::spawn({
+        let socket = socket.clone();
+        async move { status_over_unix(&socket, "GET", "/health_generate", "").await }
+    });
+    entered.notified().await;
+
+    let started = Instant::now();
+    shutdown.cancel();
+
+    let status = tokio::time::timeout(Duration::from_secs(3), request)
+        .await
+        .expect("the request ends once it is aborted")
+        .expect("join request");
+    assert_eq!(status, 200);
+    assert!(aborted_all.load(Ordering::SeqCst));
+    // Aborted at the deadline, not earlier.
+    assert!(started.elapsed() >= drain, "{:?}", started.elapsed());
+
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("the server stops once the request ends, before the grace ends")
+        .expect("join server")
+        .expect("serve");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
