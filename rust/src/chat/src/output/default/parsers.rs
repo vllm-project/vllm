@@ -254,6 +254,19 @@ impl ResolvedParsers {
         }
     }
 
+    /// Whether the parser of this request tells content apart from the rest of
+    /// the output, rather than passing everything through as content.
+    pub(super) fn separates_content(&self, request: &ChatRequest) -> bool {
+        match &self.parsers {
+            Parsers::Unified(_) => true,
+            Parsers::Split { tool, reasoning } => {
+                reasoning.is_some()
+                    || matches!(tool, ToolParsing::Parser(_))
+                        && !request.callable_tools().is_empty()
+            }
+        }
+    }
+
     /// Build the parser for one request, given its tools.
     pub(super) fn create(&self, request: &ChatRequest) -> Result<Box<dyn UnifiedParser>> {
         match &self.parsers {

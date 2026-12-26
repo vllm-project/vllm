@@ -294,9 +294,9 @@ pub enum AbortCause {
     /// engine output.
     #[default]
     DroppedStream,
-    /// The frontend matched a stop string locally and intentionally stopped
-    /// consuming the stream.
-    StopStringMatched,
+    /// The caller has all the output it wants, such as up to a stop string it
+    /// matched itself, and the request finished normally.
+    CallerFinished,
 }
 
 task_local::task_local! {

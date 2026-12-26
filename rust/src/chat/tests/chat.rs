@@ -40,6 +40,8 @@ use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 
 const SPECIAL_STOP_TOKEN_ID: u32 = 256;
 const UNKNOWN_DECODE_TOKEN_ID: u32 = 10_000;
+const FIRST_TOKEN_ID: u32 = 1000;
+const TOOLBOX_TOKEN_ID: u32 = 1001;
 
 /// The registry with the model families built into `vllm-chat`.
 fn builtin_registry() -> ModelRegistry {
@@ -1618,4 +1620,278 @@ async fn processor_excludes_request_tools_for_tool_choice_none_when_configured()
         render(ChatToolChoice::Auto, true).await,
         "tools: get_weather,lookup"
     );
+}
+
+/// What a chat request returns, whatever the updates its events come from.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    content: Vec<AssistantContentBlock>,
+    /// Positions of the logprobs that the deltas of each block carry.
+    block_logprobs: Vec<Vec<usize>>,
+    token_ids: Vec<u32>,
+    /// Positions of the per-update logprobs.
+    logprobs: Vec<usize>,
+    output_tokens: usize,
+    reasoning_tokens: usize,
+    finish_reason: FinishReason,
+}
+
+/// Run `request` with an engine that generates `updates` and then ends at its
+/// length limit. The token at position `i` has logprob `-i`.
+async fn run_chat(
+    backend: FakeChatBackend,
+    mut request: ChatRequest,
+    updates: Vec<Vec<u32>>,
+) -> (Outcome, Vec<ChatEvent>) {
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let request_id = request.request_id.clone();
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-chat-stop".to_vec(),
+        |dealer, push| {
+            Box::pin(async move {
+                let _ = recv_engine_message(dealer).await;
+                let last = updates.len() - 1;
+                let mut position = 0;
+                let outputs = updates.into_iter().enumerate().map(|(index, token_ids)| {
+                    let positions = token_ids
+                        .iter()
+                        .map(|&token_id| {
+                            position += 1;
+                            PositionLogprobs {
+                                entries: vec![TokenLogprob {
+                                    token_id,
+                                    logprob: 1.0 - position as f32,
+                                    rank: 1,
+                                }],
+                            }
+                        })
+                        .collect();
+                    request_output_with_logprobs(
+                        &request_id,
+                        token_ids,
+                        (index == last).then_some(EngineCoreFinishReason::Length),
+                        None,
+                        Some(Logprobs { positions }),
+                        None,
+                    )
+                });
+                let outputs = RequestBatchOutputs {
+                    outputs: outputs.collect(),
+                    ..Default::default()
+                };
+                send_outputs(push, outputs.into()).await;
+            })
+        },
+    );
+    let chat = connect_chat_llm_with_ipc(
+        EngineCoreClientConfig::new_single(handshake_address),
+        &ipc,
+        Arc::new(backend),
+    )
+    .await;
+    request.sampling_params.logprobs = Some(1);
+    request.attach_logprobs_to_blocks = true;
+
+    let events: Vec<ChatEvent> =
+        chat.chat(request).await.unwrap().map(Result::unwrap).collect().await;
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    chat.shutdown().await.unwrap();
+    (outcome(&events), events)
+}
+
+fn outcome(events: &[ChatEvent]) -> Outcome {
+    let positions = |rows: &[DecodedPositionLogprobs]| -> Vec<usize> {
+        rows.iter().map(|row| -row.entries[0].logprob as usize).collect()
+    };
+    let mut block_logprobs = Vec::new();
+    let mut token_ids = Vec::new();
+    let mut update_logprobs = Vec::new();
+    for event in events {
+        match event {
+            ChatEvent::BlockStart { .. } => block_logprobs.push(Vec::new()),
+            ChatEvent::BlockDelta {
+                index, logprobs, ..
+            } => block_logprobs[*index].extend(positions(logprobs)),
+            ChatEvent::LogprobsDelta {
+                logprobs,
+                token_ids: update,
+            } => {
+                token_ids.extend(update);
+                if let Some(logprobs) = logprobs {
+                    update_logprobs.extend(positions(&logprobs.positions));
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(ChatEvent::Done {
+        message,
+        usage,
+        finish_reason,
+        ..
+    }) = events.last()
+    else {
+        panic!("expected Done, got {:?}", events.last());
+    };
+    Outcome {
+        content: message.content.clone(),
+        block_logprobs,
+        token_ids,
+        logprobs: update_logprobs,
+        output_tokens: usage.output_token_count,
+        reasoning_tokens: usage.reasoning_tokens,
+        finish_reason: finish_reason.clone(),
+    }
+}
+
+/// The Qwen3 reasoning parser and, for requests with tools, its tool parser.
+fn qwen3_backend() -> FakeChatBackend {
+    FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B").with_tokenizer(Arc::new(
+        fake_chat_tokenizer()
+            .with_regular_token("First", FIRST_TOKEN_ID)
+            .with_regular_token("toolbox", TOOLBOX_TOKEN_ID),
+    ))
+}
+
+fn stop_request(mut request: ChatRequest, stop: &[&str]) -> ChatRequest {
+    request.decode_options.stop_strings = Some(stop.iter().map(|stop| stop.to_string()).collect());
+    request
+}
+
+/// A stop string in the content ends the output at the token that lets the
+/// parser release the text completing it, however the engine groups the tokens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn content_stop_string_ends_at_the_same_token_in_any_grouping() {
+    let tokens = |text: &str| qwen3_backend().tokenizer.encode(text, false).unwrap();
+    let tool = || sample_tool_request("chat-stop");
+    let plain = || sample_request("chat-stop");
+    let min_tokens = |mut request: ChatRequest, min_tokens| {
+        request.decode_options.min_tokens = min_tokens;
+        request
+    };
+    let text = |text: &str| AssistantContentBlock::Text {
+        text: text.to_string(),
+        phase: None,
+    };
+    let reasoning = |text: &str| AssistantContentBlock::Reasoning {
+        text: text.to_string(),
+    };
+    let stop = |stop: &str| FinishReason::Stop(Some(StopReason::Text(stop.to_string())));
+    for (name, request, output, content, output_tokens, finish_reason) in [
+        (
+            "the tool parser holds the newline until `toolbox`",
+            stop_request(tool(), &["\n"]),
+            tokens("First\n<toolbox>"),
+            vec![text("First")],
+            4,
+            stop("\n"),
+        ),
+        (
+            "a skipped token after `toolbox` is cut",
+            stop_request(tool(), &["\n"]),
+            tokens("First\n<toolbox<stop>>"),
+            vec![text("First")],
+            4,
+            stop("\n"),
+        ),
+        (
+            "`toolbox` is one of the first `min_tokens` tokens",
+            min_tokens(stop_request(tool(), &["\n"]), 4),
+            tokens("First\n<toolbox>\n."),
+            vec![text("First\n<toolbox>")],
+            7,
+            stop("\n"),
+        ),
+        (
+            "the newline is released at the end of the output",
+            stop_request(tool(), &["\n"]),
+            tokens("First\n"),
+            vec![text("First")],
+            2,
+            stop("\n"),
+        ),
+        (
+            "reasoning is not content",
+            stop_request(plain(), &["b"]),
+            tokens("<think>ab</think>abc"),
+            vec![reasoning("ab"), text("a")],
+            6,
+            stop("b"),
+        ),
+        (
+            "content on the two sides of reasoning is not one text",
+            stop_request(plain(), &["ab"]),
+            tokens("a<think>r</think>bc"),
+            vec![text("a"), reasoning("r"), text("bc")],
+            6,
+            FinishReason::Length,
+        ),
+        (
+            "reasoning without text leaves the content one text",
+            stop_request(plain(), &["ab"]),
+            tokens("a<think><stop></think>bc"),
+            vec![],
+            5,
+            stop("ab"),
+        ),
+    ] {
+        let grouped = |sizes: Vec<usize>| {
+            let mut rest = &output[..];
+            let updates = sizes.into_iter().map(|size| {
+                let (update, tail) = rest.split_at(size);
+                rest = tail;
+                update.to_vec()
+            });
+            run_chat(qwen3_backend(), request.clone(), updates.collect())
+        };
+        let len = output.len();
+        let (at_once, events) = grouped(vec![len]).await;
+        assert_eq!(at_once.content, content, "{name}");
+        assert_eq!(at_once.output_tokens, output_tokens, "{name}");
+        assert_eq!(at_once.token_ids, output[..output_tokens], "{name}");
+        assert_eq!(at_once.logprobs, Vec::from_iter(0..output_tokens), "{name}");
+        assert_eq!(at_once.finish_reason, finish_reason, "{name}");
+        // One update gives one delta for each block.
+        let deltas = events.iter().filter(|event| matches!(event, ChatEvent::BlockDelta { .. }));
+        assert_eq!(deltas.count(), content.len(), "{name}");
+        for sizes in [vec![1; len], vec![1, len - 1], vec![len - 1, 1]] {
+            let (outcome, _) = grouped(sizes.clone()).await;
+            assert_eq!(outcome, at_once, "{name}: {sizes:?}");
+        }
+    }
+}
+
+/// With a parser that finds only content, stop strings end the output exactly
+/// where they do without a parser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn content_stop_string_matches_like_the_text_layer() {
+    let output = token_ids("one, two, one<stop> two, 你");
+    for (stop, min_tokens, include) in [
+        (&["two"][..], 0, false),
+        (&["two"], 0, true),
+        (&["two", ", "], 0, false),
+        (&["one"], 3, false),
+        (&["one two"], 0, true),
+        (&["你"], 0, false),
+        (&["absent"], 0, false),
+    ] {
+        let mut request = stop_request(sample_request("chat-stop"), stop);
+        request.decode_options.min_tokens = min_tokens;
+        request.decode_options.include_stop_str_in_output = include;
+        for size in [1, 4, output.len()] {
+            let updates: Vec<_> = output.chunks(size).map(<[u32]>::to_vec).collect();
+            let without_parser = FakeChatBackend::new()
+                .with_parser_selections(ParserSelection::None, ParserSelection::None);
+            let (expected, _) = run_chat(without_parser, request.clone(), updates.clone()).await;
+            let (outcome, _) = run_chat(qwen3_backend(), request.clone(), updates).await;
+            assert_eq!(
+                outcome, expected,
+                "{stop:?}, {min_tokens}, {include}, {size}"
+            );
+        }
+    }
 }

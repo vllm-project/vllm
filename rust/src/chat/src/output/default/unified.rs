@@ -9,17 +9,46 @@
 //! assistant events.
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use futures::{StreamExt as _, pin_mut};
+use futures::StreamExt as _;
 use thiserror_ext::AsReport;
 use tracing::warn;
 use vllm_parser::unified::{Phase, UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
-use vllm_text::output::{DecodedLogprobs, DecodedText, DecodedTextEvent, SampledDelta};
+use vllm_text::output::{
+    DecodedLogprobs, DecodedText, DecodedTextEvent, DecodedTextStream, SampledDelta,
+    StopStringMatcher, TextDecodeOptions,
+};
 
 use crate::Result;
 use crate::error::Error;
 use crate::event::{AssistantBlockKind, ChatTokenUsage};
 use crate::output::pending_logprobs::PendingLogprobs;
-use crate::output::{AssistantEvent, DecodedTextEventStream, generate_tool_call_id};
+use crate::output::{AssistantEvent, generate_tool_call_id};
+
+/// Matches the stop strings of one request on its content.
+pub(super) struct ContentStop {
+    matcher: StopStringMatcher,
+    min_tokens: usize,
+    /// Number of output tokens up to the one being parsed.
+    token_count: usize,
+    /// The phase of the text the matcher holds.
+    phase: Option<Phase>,
+    /// The stop string that ended the output, at `token_count`.
+    matched: Option<String>,
+}
+
+impl ContentStop {
+    /// `None` without stop strings.
+    pub(super) fn new(options: &TextDecodeOptions) -> Option<Self> {
+        let stops = options.stop_strings.clone().filter(|stops| !stops.is_empty())?;
+        Some(Self {
+            matcher: StopStringMatcher::new(stops, options.include_stop_str_in_output),
+            min_tokens: options.min_tokens as usize,
+            token_count: 0,
+            phase: None,
+            matched: None,
+        })
+    }
+}
 
 /// Per-stream unified parsing state.
 struct UnifiedParserState {
@@ -47,11 +76,18 @@ struct UnifiedParserState {
     text_emitted: bool,
     /// The phase of the parser event before, if it was visible text.
     text_phase: Option<Phase>,
+    /// The stop strings to match on visible text, if this layer does.
+    content_stop: Option<ContentStop>,
 }
 
 impl UnifiedParserState {
     /// Create one fresh unified parsing state for a new streamed response.
-    fn new(parser: Box<dyn UnifiedParser>, attach_logprobs: bool, label_commentary: bool) -> Self {
+    fn new(
+        parser: Box<dyn UnifiedParser>,
+        attach_logprobs: bool,
+        label_commentary: bool,
+        content_stop: Option<ContentStop>,
+    ) -> Self {
         Self {
             parser,
             parser_failed: false,
@@ -61,28 +97,71 @@ impl UnifiedParserState {
             label_commentary,
             text_emitted: false,
             text_phase: None,
+            content_stop,
         }
+    }
+
+    /// Whether a stop string has ended the output.
+    fn stopped(&self) -> bool {
+        self.content_stop.as_ref().is_some_and(|stop| stop.matched.is_some())
+    }
+
+    /// Take the stop string that ended the output, with the number of tokens up
+    /// to the one that completed it.
+    fn take_stop(&mut self) -> Option<(usize, String)> {
+        let stop = self.content_stop.as_mut()?;
+        Some((stop.token_count, stop.matched.take()?))
     }
 
     /// Process one decoded update: queue its rows, parse its text, flush the
     /// parser when the update ends the stream, then drop the rows no later
-    /// text can take.
+    /// text can take. A stop string in the content ends the processing.
+    ///
+    /// `finished` is the number of output tokens, when the update is the last.
     fn process_update(
         &mut self,
         decoded: DecodedText,
         logprobs: Option<&DecodedLogprobs>,
-        finished: bool,
+        finished: Option<usize>,
     ) -> Result<Vec<AssistantEvent>> {
         // Rows go in before the update's text, which may show their tokens.
         if let (Some(pending), Some(logprobs)) = (&mut self.pending_logprobs, logprobs) {
             pending.push(logprobs);
         }
-        let mut events = self.process_delta(decoded)?;
-        if finished {
+        let mut events = if self.content_stop.is_some() {
+            self.process_tokens(&decoded)?
+        } else {
+            self.process_delta(decoded)?
+        };
+        if let Some(token_count) = finished
+            && !self.stopped()
+        {
+            if let Some(stop) = &mut self.content_stop {
+                stop.token_count = token_count;
+            }
             events.extend(self.finish()?);
         }
         if let Some(pending) = &mut self.pending_logprobs {
             pending.trim();
+        }
+        Ok(events)
+    }
+
+    /// Parse an update token by token up to the one that completes a stop
+    /// string, so that where the output ends does not depend on how its tokens
+    /// are grouped into updates.
+    fn process_tokens(&mut self, decoded: &DecodedText) -> Result<Vec<AssistantEvent>> {
+        let mut events = Vec::new();
+        for piece in decoded.token_pieces() {
+            if let (Some(stop), Some(last)) = (&mut self.content_stop, piece.attributions.last()) {
+                stop.token_count = last.position as usize + 1;
+            }
+            for event in self.process_delta(piece)? {
+                push_joined(&mut events, event);
+            }
+            if self.stopped() {
+                break;
+            }
         }
         Ok(events)
     }
@@ -92,7 +171,7 @@ impl UnifiedParserState {
         if self.parser_failed {
             self.open_call_index = None;
             let mut events = Vec::new();
-            self.push_piece_delta(&mut events, AssistantBlockKind::Text { phase: None }, delta);
+            self.push_content(&mut events, None, delta);
             return Ok(events);
         }
 
@@ -122,17 +201,9 @@ impl UnifiedParserState {
 
                 let recovered = self.parser.reset();
                 if recovered.text.is_empty() && events.is_empty() {
-                    self.push_piece_delta(
-                        &mut events,
-                        AssistantBlockKind::Text { phase: None },
-                        fallback,
-                    );
+                    self.push_content(&mut events, None, fallback);
                 } else {
-                    self.push_piece_delta(
-                        &mut events,
-                        AssistantBlockKind::Text { phase: None },
-                        recovered,
-                    );
+                    self.push_content(&mut events, None, recovered);
                 }
                 Ok(events)
             }
@@ -144,6 +215,7 @@ impl UnifiedParserState {
         let mut events = Vec::new();
 
         if self.parser_failed {
+            self.flush_content(&mut events);
             return Ok(events);
         }
 
@@ -164,13 +236,10 @@ impl UnifiedParserState {
                 self.parser_failed = true;
                 self.open_call_index = None;
                 let recovered = self.parser.reset();
-                self.push_piece_delta(
-                    &mut events,
-                    AssistantBlockKind::Text { phase: None },
-                    recovered,
-                );
+                self.push_content(&mut events, None, recovered);
             }
         }
+        self.flush_content(&mut events);
 
         Ok(events)
     }
@@ -182,6 +251,9 @@ impl UnifiedParserState {
         events: &mut Vec<AssistantEvent>,
     ) -> Result<()> {
         for event in output.events {
+            if self.stopped() {
+                break;
+            }
             match event {
                 UnifiedParserEvent::Text { text, phase } => {
                     self.open_call_index = None;
@@ -194,10 +266,16 @@ impl UnifiedParserState {
                     // the client as reasoning, so the parser-failure fallback
                     // needs no special handling.
                     self.reasoning_tokens += piece.attributions.len();
-                    self.push_piece_delta(events, AssistantBlockKind::Reasoning, piece);
+                    // Without text, such as for a skipped token, it does not
+                    // interrupt the content around it.
+                    if !piece.text.is_empty() {
+                        self.flush_content(events);
+                        self.push_piece_delta(events, AssistantBlockKind::Reasoning, piece);
+                    }
                 }
                 UnifiedParserEvent::ToolCall(item) => {
                     self.text_phase = None;
+                    self.flush_content(events);
                     self.process_tool_item(item, events)?;
                 }
             }
@@ -228,7 +306,37 @@ impl UnifiedParserState {
             (text, None)
         };
         self.text_emitted |= !text.text.is_empty();
+        self.push_content(events, phase, text);
+    }
+
+    /// Push content, up to a stop string and without text that may begin one.
+    fn push_content(
+        &mut self,
+        events: &mut Vec<AssistantEvent>,
+        phase: Option<Phase>,
+        mut text: DecodedText,
+    ) {
+        if self.stopped() {
+            return;
+        }
+        // Text of another phase starts a new block.
+        if self.content_stop.as_ref().is_some_and(|stop| stop.phase != phase) {
+            self.flush_content(events);
+        }
+        if let Some(stop) = &mut self.content_stop {
+            stop.phase = phase;
+            (text, stop.matched) = stop.matcher.push(text, stop.token_count > stop.min_tokens);
+        }
         self.push_piece_delta(events, AssistantBlockKind::Text { phase }, text);
+    }
+
+    /// Push the content held for a stop string, which the next text does not
+    /// continue.
+    fn flush_content(&mut self, events: &mut Vec<AssistantEvent>) {
+        if let Some(stop) = &mut self.content_stop {
+            let (phase, held) = (stop.phase, stop.matcher.flush());
+            self.push_piece_delta(events, AssistantBlockKind::Text { phase }, held);
+        }
     }
 
     /// Push one delta of `kind` for `piece`, with the rows of the tokens whose
@@ -304,18 +412,50 @@ impl UnifiedParserState {
     }
 }
 
+/// Push the event of a later token of the same update, as a part of the last one
+/// if they are deltas of one kind, so that an update of many tokens gives no more
+/// events than when it is parsed whole.
+fn push_joined(events: &mut Vec<AssistantEvent>, event: AssistantEvent) {
+    match (events.last_mut(), event) {
+        (
+            Some(AssistantEvent::TextDelta {
+                kind,
+                delta,
+                token_count,
+                logprobs,
+            }),
+            AssistantEvent::TextDelta {
+                kind: later_kind,
+                delta: later_delta,
+                token_count: later_token_count,
+                logprobs: later_logprobs,
+            },
+        ) if *kind == later_kind => {
+            delta.push_str(&later_delta);
+            *token_count += later_token_count;
+            logprobs.extend(later_logprobs);
+        }
+        (
+            Some(AssistantEvent::ToolCallArgumentsDelta { delta }),
+            AssistantEvent::ToolCallArgumentsDelta { delta: later_delta },
+        ) => delta.push_str(&later_delta),
+        (_, event) => events.push(event),
+    }
+}
+
 /// Wrap one decoded-text stream into the internal unified assistant stream.
 #[try_stream]
 pub(crate) async fn unified_event_stream(
-    decoded_stream: impl DecodedTextEventStream,
+    mut decoded_stream: DecodedTextStream,
     parser: Box<dyn UnifiedParser>,
     attach_logprobs: bool,
     label_commentary: bool,
+    content_stop: Option<ContentStop>,
     mut y: TryYielder<AssistantEvent, Error>,
 ) -> Result<()> {
-    pin_mut!(decoded_stream);
-
-    let mut state = UnifiedParserState::new(parser, attach_logprobs, label_commentary);
+    let mut state =
+        UnifiedParserState::new(parser, attach_logprobs, label_commentary, content_stop);
+    let mut output_token_count = 0;
     let mut first_content_token_ts = None;
 
     while let Some(event) = decoded_stream.next().await.transpose()? {
@@ -336,19 +476,35 @@ pub(crate) async fn unified_event_stream(
             DecodedTextEvent::PrefillProgress(_) => {}
             DecodedTextEvent::TextDelta {
                 decoded,
-                sampled:
-                    SampledDelta {
-                        timestamp,
-                        token_ids,
-                        logprobs,
-                        ..
-                    },
-                finished,
+                mut sampled,
+                mut finished,
             } => {
+                let previous_token_count = output_token_count;
+                output_token_count += sampled.token_ids.len();
                 // The blocks take copies of the rows; the per-update event
                 // keeps the originals.
-                let events =
-                    state.process_update(decoded, logprobs.as_ref(), finished.is_some())?;
+                let events = state.process_update(
+                    decoded,
+                    sampled.logprobs.as_ref(),
+                    finished.is_some().then_some(output_token_count),
+                )?;
+                if let Some((token_count, stop_str)) = state.take_stop() {
+                    // The token can be of an earlier update, when its text came late.
+                    let num_tokens = token_count.saturating_sub(previous_token_count);
+                    sampled.truncate(num_tokens);
+                    let mut cut = match finished {
+                        Some(finished) => finished,
+                        None => decoded_stream.finish()?,
+                    };
+                    cut.cut_at_stop_string(previous_token_count + num_tokens, stop_str)?;
+                    finished = Some(cut);
+                }
+                let SampledDelta {
+                    timestamp,
+                    token_ids,
+                    logprobs,
+                    ..
+                } = sampled;
                 for next in events {
                     next.record_first_content_token(timestamp, &mut first_content_token_ts);
                     y.yield_ok(next).await;
@@ -389,13 +545,13 @@ mod tests {
     use std::sync::Arc;
 
     use expect_test::expect;
-    use futures::{StreamExt as _, stream};
+    use futures::StreamExt as _;
     use vllm_parser::reasoning::ReasoningError;
     use vllm_parser::tool::{Tool, ToolCallDelta};
     use vllm_parser::unified::{
         Gemma4UnifiedParser, Phase, UnifiedParserError, UnifiedParserOutput,
     };
-    use vllm_text::{DecodedText, DecodedTextEvent};
+    use vllm_text::{DecodedText, DecodedTextEvent, DecodedTextStream};
     use vllm_tokenizer::test_utils::TestTokenizer;
     use vllm_tokenizer::{TokenAnchor, TokenAttribution};
 
@@ -518,8 +674,8 @@ mod tests {
         parser: ScriptedParser,
         events: Vec<vllm_text::output::DecodedTextEvent>,
     ) -> Vec<AssistantEvent> {
-        let stream = stream::iter(events.into_iter().map(Ok));
-        unified_event_stream(stream, Box::new(parser), false, false)
+        let stream = DecodedTextStream::for_test(events);
+        unified_event_stream(stream, Box::new(parser), false, false, None)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -690,9 +846,10 @@ mod tests {
             "#]],
             ),
         ] {
-            let stream = stream::iter(updates().into_iter().map(Ok));
+            let stream = DecodedTextStream::for_test(updates());
             let parser = ScriptedParser::new(steps());
-            let parsed = unified_event_stream(stream, Box::new(parser), false, label_commentary);
+            let parsed =
+                unified_event_stream(stream, Box::new(parser), false, label_commentary, None);
             let events = structured_chat_event_stream(parsed, None)
                 .collect::<Vec<_>>()
                 .await
@@ -717,8 +874,9 @@ mod tests {
                 vec![decoded_delta(prefix), finished_delta(suffix)],
                 vec![finished_delta(&format!("{prefix}{suffix}"))],
             ] {
-                let stream = stream::iter(chunks.into_iter().map(Ok));
-                let parsed = unified_event_stream(stream, Box::new(hermes_parser()), false, false);
+                let stream = DecodedTextStream::for_test(chunks);
+                let parsed =
+                    unified_event_stream(stream, Box::new(hermes_parser()), false, false, None);
                 let events = structured_chat_event_stream(parsed, None)
                     .collect::<Vec<_>>()
                     .await
@@ -762,8 +920,8 @@ mod tests {
             r#"<tool_call>{"name":"get_time","arguments":{"tz":"UTC"}}</tool_call>"#,
         );
 
-        let stream = stream::iter(vec![d1, d2].into_iter().map(Ok));
-        let events = unified_event_stream(stream, Box::new(parser), false, false)
+        let stream = DecodedTextStream::for_test(vec![d1, d2]);
+        let events = unified_event_stream(stream, Box::new(parser), false, false, None)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -1232,8 +1390,8 @@ mod tests {
                 decoded_delta("content:<|\"|>hello "),
                 finished_delta("world<|\"|>"),
             ];
-            let stream = stream::iter(events.into_iter().map(Ok));
-            let events = unified_event_stream(stream, Box::new(parser), false, false)
+            let stream = DecodedTextStream::for_test(events);
+            let events = unified_event_stream(stream, Box::new(parser), false, false, None)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
@@ -1284,15 +1442,21 @@ mod tests {
             let (last, rest) = deltas.split_last().unwrap();
             let events: Vec<_> = rest
                 .iter()
-                .map(|delta| Ok(decoded_delta(delta)))
-                .chain([Ok(finished_delta(last))])
+                .map(|delta| decoded_delta(delta))
+                .chain([finished_delta(last)])
                 .collect();
-            let events = unified_event_stream(stream::iter(events), Box::new(parser), false, false)
-                .collect::<Vec<_>>()
-                .await
-                .into_iter()
-                .collect::<crate::Result<Vec<_>>>()
-                .unwrap();
+            let events = unified_event_stream(
+                DecodedTextStream::for_test(events),
+                Box::new(parser),
+                false,
+                false,
+                None,
+            )
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<crate::Result<Vec<_>>>()
+            .unwrap();
 
             let text: String = events
                 .iter()

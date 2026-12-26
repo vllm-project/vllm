@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use fastokens::{AddedTokenConfig, AddedTokenPolicy};
@@ -647,10 +647,10 @@ impl Tokenizer for TiktokenTokenizer {
     }
 
     fn create_decode_stream(
-        &self,
+        self: Arc<Self>,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
-    ) -> Box<dyn IncrementalDecoder + '_> {
+    ) -> Box<dyn IncrementalDecoder> {
         Box::new(ByteDecodeStream::new(
             self,
             prompt_token_ids,
@@ -686,6 +686,7 @@ fn bpe_pattern(model_type: Option<&str>) -> &'static str {
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use base64::Engine as _;
     use tempfile::TempDir;
@@ -1174,7 +1175,7 @@ mod tests {
             let text = "你好世界"; // 4 CJK characters
             let ids = backend.encode(text, false).unwrap();
 
-            let mut decoder = backend.create_decode_stream(&[], false);
+            let mut decoder = Arc::new(backend).create_decode_stream(&[], false);
             let mut output = String::new();
             for &id in &ids {
                 decoder.push_token(id).unwrap();
@@ -1201,7 +1202,7 @@ mod tests {
             let text = "Hello 你好 World 🌍";
             let ids = backend.encode(text, false).unwrap();
 
-            let mut decoder = backend.create_decode_stream(&[], false);
+            let mut decoder = Arc::new(backend).create_decode_stream(&[], false);
             let mut output = String::new();
             for &id in &ids {
                 decoder.push_token(id).unwrap();

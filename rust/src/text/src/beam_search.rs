@@ -29,11 +29,11 @@ use vllm_llm::{
 };
 use vllm_metrics::{METRICS, RenderRequestType};
 
+use crate::TextLlm;
 use crate::error::{Error, Result};
 use crate::lower::{EffectiveSampling, PreparedTextRequest, resolve_max_tokens};
-use crate::output::{TextDecodeOptions, decoded_text_event_stream};
+use crate::output::{DecodedTextStream, TextDecodeOptions, decoded_text_event_stream};
 use crate::request::{SamplingParams, TextRequest};
-use crate::{TextLlm, TextOutputStream};
 
 /// Parameters that only beam search reads; the rest come from the request.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -540,7 +540,7 @@ impl TextLlm {
         &self,
         request: TextRequest,
         params: BeamSearchParams,
-    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+    ) -> Result<Vec<DecodedTextStream>> {
         let render_start = Instant::now();
         let prepared = self.prepare_beam_search(request, params)?;
         METRICS.renderer.observe_request_render_duration(
@@ -618,7 +618,7 @@ impl TextLlm {
             sampling,
             mut search,
         }: PreparedBeamSearch,
-    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+    ) -> Result<Vec<DecodedTextStream>> {
         let prompt_token_ids: Arc<[u32]> = step_template.prompt_token_ids.as_slice().into();
         let registered = self.beam_searches.register(step_template.request_id.clone());
         for _ in 0..sampling.max_tokens {
@@ -703,7 +703,7 @@ impl TextLlm {
         text_request: &TextRequest,
         beam: FinishedBeam,
         prompt_token_ids: &Arc<[u32]>,
-    ) -> impl TextOutputStream + use<> {
+    ) -> DecodedTextStream {
         let FinishedBeam {
             token_ids,
             logprobs,

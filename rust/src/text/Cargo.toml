@@ -9,7 +9,6 @@ test-util = []
 
 [dependencies]
 anyhow.workspace = true
-asynk-strim-attr.workspace = true
 easy-ext.workspace = true
 enum-as-inner.workspace = true
 fs-err.workspace = true
