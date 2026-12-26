@@ -172,6 +172,11 @@ pub struct EngineCoreReadyResponse {
     /// step, so a request needing more could never be scheduled.
     #[serde(default)]
     pub max_mm_embeds_per_request: Option<u64>,
+    /// Encoder cache tokens one multimodal item may need: the encoder cache
+    /// size. Set for multimodal models, also with chunked prefill, since an
+    /// item needing more could never be scheduled.
+    #[serde(default)]
+    pub max_mm_embeds_per_item: Option<u64>,
     /// `DeviceConfig.device_type` of this engine, e.g. `cuda` or `cpu`;
     /// `None` from engines that predate the field.
     #[serde(default)]

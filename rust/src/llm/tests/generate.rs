@@ -889,6 +889,103 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
     llm.shutdown().await.unwrap();
 }
 
+/// When the engine reports a limit on the encoder cache tokens one multimodal
+/// item may need, a request with a larger item fails before submission, also
+/// with chunked prefill on, where items that fit one at a time reach the
+/// engine even when they exceed the limit together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mm_item_exceeding_encoder_cache_rejected_before_submission() {
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task_with_ready(
+        handshake_address.clone(),
+        b"engine-chunked-prefill".to_vec(),
+        EngineCoreReadyResponse {
+            max_mm_embeds_per_item: Some(1000),
+            ..default_ready_response()
+        },
+        |dealer, push| {
+            Box::pin(async move {
+                let add = recv_engine_message(dealer).await;
+                let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                assert_eq!(request.external_req_id.as_deref(), Some("req-fits"));
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![request_output(
+                            &request.request_id,
+                            vec![1],
+                            Some(EngineCoreFinishReason::Length),
+                        )],
+                        finished_requests: Some(BTreeSet::from([request.request_id])),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    );
+
+    let llm = connect_async_llm_with_ipc(handshake_address, 0, "test-model", &ipc).await;
+
+    let mm_request = |request_id: &str, lengths: [usize; 2]| {
+        let mut request = sample_generate_request(request_id, 1);
+        request.prompt_token_ids = vec![11; 2400];
+        request.mm_features = Some(
+            [("a", 0), ("b", 1200)]
+                .into_iter()
+                .zip(lengths)
+                .map(|((identifier, offset), length)| MmFeatureSpec {
+                    data: None,
+                    modality: MmModality::Image,
+                    identifier: identifier.to_string(),
+                    mm_position: PlaceholderRange {
+                        offset,
+                        length,
+                        is_embed: None,
+                    },
+                    mm_hash: None,
+                    is_metadata_only: false,
+                })
+                .collect(),
+        );
+        request
+    };
+
+    let error = llm
+        .generate(mm_request("req-too-large", [600, 1100]))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::MmItemExceedsEncoderCache {
+                modality: "image",
+                num_embeds: 1100,
+                max_embeds: 1000
+            }
+        ),
+        "{error:?}"
+    );
+
+    let output = llm
+        .generate(mm_request("req-fits", [600, 900]))
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.finish_reason, Some(FinishReason::Length));
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    llm.shutdown().await.unwrap();
+}
+
 /// When the engine reports that it does not compute prompt logprobs (under
 /// `--kv-sharing-fast-prefill`), requests asking for them fail before
 /// submission, including `prompt_logprobs=0`; other requests still reach the
