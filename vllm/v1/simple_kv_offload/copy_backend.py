@@ -9,6 +9,7 @@ import threading
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
@@ -17,6 +18,45 @@ from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     build_params,
     copy_blocks,
 )
+
+logger = init_logger(__name__)
+
+
+class CopyFailures:
+    """What the copy thread saw fail: load block ids, store event indices.
+
+    One object rather than a set per kind: the thread holds this object for its
+    lifetime while the worker drains it, so the drained sets are always the
+    live ones.
+    """
+
+    __slots__ = ("loads", "stores", "load_events", "lock")
+
+    def __init__(self) -> None:
+        self.loads: set[int] = set()
+        self.stores: set[int] = set()
+        self.load_events: set[int] = set()
+        self.lock = threading.Lock()
+
+
+class _CompletedEvent:
+    """Stand-in for an event whose transfer never had work to wait for.
+
+    Used when a stream event cannot be created: the item still has to complete
+    or the copy thread and its waiters stop moving.
+    """
+
+    def record(self, stream: torch.cuda.Stream) -> None:
+        pass
+
+    def query(self) -> bool:
+        return True
+
+    def synchronize(self) -> None:
+        pass
+
+
+_COMPLETED_EVENT = _CompletedEvent()
 
 
 class DmaCopyBackend:
@@ -30,6 +70,11 @@ class DmaCopyBackend:
         self._queue: queue.SimpleQueue | None = None
         self._thread: threading.Thread | None = None
         self._shutdown: bool = False
+        # Copies that raised. A failed copy must not read as a landed one: the
+        # scheduler needs the load block ids to recompute instead of trusting a
+        # hole, and the store event indices to avoid caching data that was
+        # never written. Written by the copy thread, drained by the worker.
+        self._failures = CopyFailures()
 
     def init(
         self,
@@ -60,10 +105,44 @@ class DmaCopyBackend:
         self._queue = queue.SimpleQueue()
         self._thread = threading.Thread(
             target=self._copy_loop,
-            args=(self._queue, device, load_stream, store_stream),
+            args=(
+                self._queue,
+                device,
+                load_stream,
+                store_stream,
+                self._failures,
+            ),
             daemon=True,
         )
         self._thread.start()
+
+    def take_load_failures(self) -> set[int]:
+        """Drain the block ids whose load copy failed (GPU blocks)."""
+        with self._failures.lock:
+            # Copy and clear in place: the background copy loop holds the
+            # containing object, so rebinding a set would orphan later
+            # failures.
+            failed = set(self._failures.loads)
+            self._failures.loads.clear()
+            return failed
+
+    def take_store_failures(self) -> set[int]:
+        """Drain the event indices whose store copy failed."""
+        with self._failures.lock:
+            failed = set(self._failures.stores)
+            self._failures.stores.clear()
+            return failed
+
+    def take_failed_load_events(self) -> set[int]:
+        """Drain the event indices whose load copy failed.
+
+        The worker maps these back to request ids, so a request whose restore
+        never landed is reported as failed recving.
+        """
+        with self._failures.lock:
+            failed = set(self._failures.load_events)
+            self._failures.load_events.clear()
+            return failed
 
     def launch_copy(
         self,
@@ -103,6 +182,7 @@ class DmaCopyBackend:
         device: torch.device,
         load_stream: torch.cuda.Stream,
         store_stream: torch.cuda.Stream,
+        failures: CopyFailures,
     ) -> None:
         current_platform.set_device(device)
         while True:
@@ -119,9 +199,38 @@ class DmaCopyBackend:
                 wait_event,
             ) = item
             stream = store_stream if is_store else load_stream
-            if wait_event is not None:
-                stream.wait_event(wait_event)
-            copy_blocks(src_blocks, dst_blocks, params)
-            event = torch.Event()
-            event.record(stream)
+            # The sentinel queries complete, so an item whose event cannot be
+            # created still completes and no waiter blocks forever.
+            event: torch.Event | _CompletedEvent = _COMPLETED_EVENT
+            try:
+                if wait_event is not None:
+                    stream.wait_event(wait_event)
+                event = torch.Event()
+                copy_blocks(src_blocks, dst_blocks, params)
+                event.record(stream)
+            except Exception:
+                # copy_blocks queued work on this stream before the raise, and
+                # the engine reuses these blocks as soon as the failure is
+                # reported, so wait that work out first. The raise may be the
+                # record itself, so no event is available to wait on.
+                try:
+                    stream.synchronize()
+                except Exception:
+                    logger.exception("KV copy stream failed to synchronise")
+                # Ending this thread would silently strand every later copy, so
+                # report the blocks and complete the item instead: an event
+                # that stays unrecorded, or the sentinel, queries complete.
+                logger.exception(
+                    "KV copy failed (%s of %d blocks); reporting them invalid",
+                    "store" if is_store else "load",
+                    len(dst_blocks),
+                )
+                with failures.lock:
+                    if is_store:
+                        # Against the event, not the CPU blocks: the manager
+                        # must drop the whole transfer, not cache part of it.
+                        failures.stores.add(event_idx)
+                    else:
+                        failures.loads.update(dst_blocks)
+                        failures.load_events.add(event_idx)
             events_list.append((event_idx, event))
