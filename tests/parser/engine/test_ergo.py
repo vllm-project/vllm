@@ -121,9 +121,9 @@ def test_tool_call_arguments_stream_as_generated(tokenizer, content):
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
-        ('{"x":"5","path":"a.py"}', '{"x":"5","path":"a.py"}'),
-        ('{"path":"a.py","x":"5"}', '{"path":"a.py","x":"5"}'),
-        ('{"x":"5"}', '{"x": 5}'),
+        ('{"x":"5","path":"a.py"}', '{"x":5,"path":"a.py"}'),
+        ('{"path":"a.py","x":"5"}', '{"path":"a.py","x":5}'),
+        ('{"x":"5"}', '{"x":5}'),
     ],
 )
 def test_schema_coercion_keeps_streamed_arguments_complete(tokenizer, args, expected):

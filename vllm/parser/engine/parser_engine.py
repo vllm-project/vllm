@@ -50,6 +50,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_JSON_WS = " \t\r\n"
+_JSON_DECODER = json.JSONDecoder()
+
 
 class ReasoningEnd(NamedTuple):
     """Where reasoning ends in a token sequence."""
@@ -75,6 +78,8 @@ class ToolCallSlot:
         "_name_parts_seen",
         "_json_name",
         "arg_scan",
+        "coerced_raw_prefix",
+        "coerced_fixed_prefix",
     )
 
     def __init__(self) -> None:
@@ -93,6 +98,8 @@ class ToolCallSlot:
         self._name_parts_seen = 0
         self._json_name: str | None = None
         self.arg_scan: JsonMemberScan | None = None
+        self.coerced_raw_prefix: str = ""
+        self.coerced_fixed_prefix: str = ""
 
     @property
     def args(self) -> str:
@@ -503,35 +510,170 @@ class ParserEngine(Parser):
                 streamable.add(key)
         return streamable
 
-    def _fix_arg_types(self, args_json: str, func_name: str, streamed: str = "") -> str:
+    def _fix_arg_types(
+        self,
+        args_json: str,
+        func_name: str,
+        streamed: str = "",
+        *,
+        partial: bool = False,
+        slot: ToolCallSlot | None = None,
+    ) -> str:
         """Correct parameter types using the tool schema.
 
-        String values are coerced via `coerce_to_schema_type`.
-        Nested objects and arrays are recursed into when the schema
-        defines `properties` or `items`.  Without a schema, values
-        stay as strings.  *args_json* is kept when the corrected JSON would
-        rewrite `streamed`, the JSON already sent for this call.
+        Rewrites only coerced top-level member values in place so untouched
+        prefixes and formatting stay byte-identical across streaming ticks.
+        With `partial=True`, coerces members already delimited by `,` or `}`
+        and leaves any open trailing member untouched. *args_json* is kept
+        when the corrected JSON would rewrite `streamed`, the JSON already
+        sent for this call. When `slot` is provided, caches the
+        already-coerced comma-delimited prefix so earlier members are not
+        re-decoded or re-coerced as later fields grow.
         """
         if not self._tools or not func_name:
             return args_json
-        try:
-            args = json.loads(args_json)
-        except (json.JSONDecodeError, ValueError):
-            return args_json
-        if not isinstance(args, dict):
-            return args_json
-
         properties = find_tool_properties(self._tools, func_name)
         if not properties:
             return args_json
 
-        _, changed = self._coerce_dict(args, properties)
+        n = len(args_json)
 
-        if changed:
-            fixed = json.dumps(args, ensure_ascii=False)
-            if fixed.startswith(streamed):
-                return fixed
-        return args_json
+        def skip_ws(pos: int) -> int:
+            while pos < n and args_json[pos] in _JSON_WS:
+                pos += 1
+            return pos
+
+        prefix_raw = ""
+        prefix_fixed = ""
+        if (
+            slot is not None
+            and slot.coerced_raw_prefix
+            and args_json.startswith(slot.coerced_raw_prefix)
+        ):
+            prefix_raw = slot.coerced_raw_prefix
+            prefix_fixed = slot.coerced_fixed_prefix
+            i = len(prefix_raw)
+            expect_member = True
+        else:
+            if slot is not None and slot.coerced_raw_prefix:
+                slot.coerced_raw_prefix = ""
+                slot.coerced_fixed_prefix = ""
+            i = skip_ws(0)
+            if i >= n or args_json[i] != "{":
+                return args_json
+            i += 1
+            expect_member = False
+
+        replacements: list[tuple[int, int, str]] = []
+        last_comma_end = len(prefix_raw)
+        closed = False
+        while i < n:
+            i = skip_ws(i)
+            if i >= n:
+                break
+            if args_json[i] == "}":
+                if expect_member or skip_ws(i + 1) < n:
+                    return args_json
+                closed = True
+                break
+            if args_json[i] != '"':
+                return args_json
+            try:
+                key, i = _JSON_DECODER.raw_decode(args_json, i)
+            except (json.JSONDecodeError, ValueError):
+                break
+            expect_member = False
+
+            i = skip_ws(i)
+            if i >= n:
+                break
+            if args_json[i] != ":":
+                return args_json
+            i = skip_ws(i + 1)
+            if i >= n:
+                break
+
+            val_start = i
+            try:
+                val, val_end = _JSON_DECODER.raw_decode(args_json, val_start)
+            except (json.JSONDecodeError, ValueError):
+                break
+
+            j = skip_ws(val_end)
+            if j >= n:
+                break
+            delim = args_json[j]
+            if delim not in (",", "}"):
+                return args_json
+
+            prop = properties.get(key)
+            if isinstance(prop, dict):
+                coerced, val_changed = self._coerce_value(val, prop)
+                if val_changed:
+                    replacements.append(
+                        (val_start, val_end, json.dumps(coerced, ensure_ascii=False))
+                    )
+
+            if delim == "}":
+                if skip_ws(j + 1) < n:
+                    return args_json
+                closed = True
+                break
+            expect_member = True
+            i = j + 1
+            last_comma_end = i
+
+        if not partial and not closed:
+            return args_json
+
+        prefix_changed = prefix_fixed != prefix_raw
+        new_prefix_raw = prefix_raw
+        new_prefix_fixed = prefix_fixed
+        tail_replacements = replacements
+        if slot is not None and last_comma_end > len(prefix_raw):
+            raw_prefix = args_json[:last_comma_end]
+            if not prefix_changed and (
+                not replacements or replacements[0][1] > last_comma_end
+            ):
+                new_prefix_raw = raw_prefix
+                new_prefix_fixed = raw_prefix
+            else:
+                parts = [prefix_fixed] if prefix_fixed else []
+                pos = len(prefix_raw)
+                split = 0
+                for start, end, new_val in replacements:
+                    if end > last_comma_end:
+                        break
+                    parts.append(args_json[pos:start])
+                    parts.append(new_val)
+                    pos = end
+                    split += 1
+                parts.append(args_json[pos:last_comma_end])
+                new_prefix_raw = raw_prefix
+                new_prefix_fixed = "".join(parts)
+                tail_replacements = replacements[split:]
+            prefix_changed = new_prefix_fixed != new_prefix_raw
+
+        if not tail_replacements and not prefix_changed:
+            if slot is not None and new_prefix_raw != prefix_raw:
+                slot.coerced_raw_prefix = new_prefix_raw
+                slot.coerced_fixed_prefix = new_prefix_fixed
+            return args_json
+
+        out = [new_prefix_fixed] if new_prefix_fixed else []
+        pos = len(new_prefix_raw)
+        for start, end, new_val in tail_replacements:
+            out.append(args_json[pos:start])
+            out.append(new_val)
+            pos = end
+        out.append(args_json[pos:])
+        fixed = "".join(out)
+        if streamed and not fixed.startswith(streamed):
+            return args_json
+        if slot is not None and new_prefix_raw != prefix_raw:
+            slot.coerced_raw_prefix = new_prefix_raw
+            slot.coerced_fixed_prefix = new_prefix_fixed
+        return fixed
 
     def _is_valid_tool_name(self, name: str) -> bool:
         if not self.parser_engine_config.validate_tool_names:
@@ -1173,14 +1315,13 @@ class ParserEngine(Parser):
         scan.feed(text)
         return scan
 
-    def _streaming_args_json(self, slot: ToolCallSlot) -> tuple[str, bool]:
-        """The converted args of a streaming call, and False when they are
-        known to be incomplete JSON (so type coercion cannot apply)."""
+    def _streaming_args_json(self, slot: ToolCallSlot) -> str:
+        """The converted args of a streaming call."""
         scan = self._arg_scan(slot)
         if scan is not None:
-            return scan.span(slot.args) or "", scan.end >= 0
+            return scan.span(slot.args) or ""
         assert self._arg_converter is not None
-        return self._arg_converter(slot.args, True), True
+        return self._arg_converter(slot.args, True)
 
     def _safe_streaming_prefix(
         self, slot: ToolCallSlot, current_json: str
@@ -1228,7 +1369,7 @@ class ParserEngine(Parser):
             return None
 
         try:
-            current_json, maybe_complete = self._streaming_args_json(slot)
+            current_json = self._streaming_args_json(slot)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (streaming): %s", slot.args[:80])
             return None
@@ -1237,9 +1378,13 @@ class ParserEngine(Parser):
             self._hold_open_value(slot)
             return None
 
-        if slot.name and maybe_complete:
+        if slot.name:
             current_json = self._fix_arg_types(
-                current_json, slot.name, slot.streamed_json
+                current_json,
+                slot.name,
+                slot.streamed_json,
+                partial=True,
+                slot=slot,
             )
 
         prev = slot.streamed_json
@@ -1276,7 +1421,9 @@ class ParserEngine(Parser):
             return None
 
         if final_json:
-            final_json = self._fix_arg_types(final_json, slot.name, slot.streamed_json)
+            final_json = self._fix_arg_types(
+                final_json, slot.name, slot.streamed_json, slot=slot
+            )
 
         prev = slot.streamed_json
         if final_json and len(final_json) > len(prev):
