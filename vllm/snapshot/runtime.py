@@ -45,6 +45,11 @@ from vllm.snapshot.attachments import (
     rollback_attachments,
     sha256_file,
 )
+from vllm.snapshot.device_map import (
+    CRIU_PLUGIN_OPTION,
+    DeviceMap,
+    normalize_gpu_uuid,
+)
 from vllm.snapshot.manifest import (
     ReadyMarker,
     SnapshotManifest,
@@ -258,6 +263,14 @@ class LocalSnapshotTools:
             validate_artifact_root(artifact, creating=False)
         else:
             validate_artifact_root(artifact, creating=True)
+
+    def require_device_map_support(self) -> None:
+        """Reject a CRIU that cannot pass the CUDA plugin its device map."""
+        help_text = self._run([self.criu, "--help"], timeout=10).stdout
+        if "--plugin-option" not in help_text:
+            raise SnapshotRestoreError(
+                "snapshot restore --device-map requires CRIU 4.3 or newer"
+            )
 
     def create_work_dir(
         self, requested: str | None, artifact: Path, *, portable: bool
@@ -536,6 +549,8 @@ class LocalSnapshotTools:
         command = [
             *self._privileged(),
             "env",
+            "-u",
+            "CUDA_VISIBLE_DEVICES",
             f"PATH={env['PATH']}",
             f"VLLM_SNAPSHOT_IGNORED_FD_MAP={env['VLLM_SNAPSHOT_IGNORED_FD_MAP']}",
             f"RIG_CRIU_IGNORED_FD_MAP={env['RIG_CRIU_IGNORED_FD_MAP']}",
@@ -856,7 +871,32 @@ class LocalSnapshotTools:
             ]
         ).stdout.strip()
         name, uuid, driver = (item.strip() for item in output.split(",", 2))
-        return name, uuid, driver
+        return name, normalize_gpu_uuid(uuid), driver
+
+    def visible_gpu_uuids(self) -> tuple[str, ...]:
+        """Return visible GPU UUIDs sorted by PCI bus ID."""
+        output = self._run(
+            [
+                self.nvidia_smi,
+                "--query-gpu=pci.bus_id,uuid",
+                "--format=csv,noheader",
+            ]
+        ).stdout
+        entries: list[tuple[str, str]] = []
+        for line in output.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            bus_id, separator, raw_uuid = stripped.partition(",")
+            bus_id = bus_id.strip()
+            raw_uuid = raw_uuid.strip()
+            if not separator or not bus_id or not raw_uuid:
+                raise RuntimeError(
+                    f"unexpected nvidia-smi GPU inventory line: {stripped}"
+                )
+            entries.append((bus_id.lower(), normalize_gpu_uuid(raw_uuid)))
+        entries.sort(key=lambda item: item[0])
+        return tuple(uuid for _bus_id, uuid in entries)
 
     def _artifact_bytes(self, workdir: Path) -> int:
         return sum(path.stat().st_size for path in workdir.rglob("*") if path.is_file())
@@ -891,6 +931,7 @@ class LocalSnapshotTools:
         if work_dir is None:
             work_dir = Path(os.path.abspath(artifact))
         identity = self.current_identity(inventory.gpu_uuid)
+        gpu_inventory = self.visible_gpu_uuids()
         redacted_argv = list(engine_argv)
         redact_api_keys = False
         for index, argument in enumerate(redacted_argv):
@@ -936,6 +977,7 @@ class LocalSnapshotTools:
             model_revision=revision,
             tokenizer_revision=tokenizer_revision,
             engine_argv=engine_argv,
+            gpu_inventory=gpu_inventory,
             process_tree=inventory.process_tree,
             cuda_holders=inventory.cuda_holders,
             external_cache_files=inventory.external_cache_files,
@@ -1227,7 +1269,13 @@ class LocalSnapshotTools:
                 ) from error
         return work_dir
 
-    def restore(self, artifact: Path, manifest: SnapshotManifest) -> int:
+    def restore(
+        self,
+        artifact: Path,
+        manifest: SnapshotManifest,
+        *,
+        device_map: DeviceMap | None = None,
+    ) -> int:
         # This is necessarily a best-effort TOCTOU check. CRIU restore and the
         # rollback below remain authoritative if a PID is claimed after it.
         for pid in manifest.process_tree:
@@ -1264,6 +1312,11 @@ class LocalSnapshotTools:
                     f"{error}; attachments left behind: {', '.join(leftovers)}"
                 ) from error
             raise
+        device_map_options = (
+            ["--plugin-option", f"{CRIU_PLUGIN_OPTION}={device_map.option}"]
+            if device_map is not None
+            else []
+        )
         try:
             staged_remaps = self._restore_link_remaps(artifact)
             self._criu(
@@ -1277,6 +1330,7 @@ class LocalSnapshotTools:
                     "--log-file",
                     "restore.log",
                     *_COMMON_CRIU_OPTIONS,
+                    *device_map_options,
                     "--restore-detached",
                     "--pidfile",
                     str(pidfile),
@@ -1299,7 +1353,14 @@ class LocalSnapshotTools:
             )
         return restored_pid
 
-    def release(self, work_dir: Path, host: str | None, port: int) -> None:
+    def release(
+        self,
+        work_dir: Path,
+        host: str | None,
+        port: int,
+        *,
+        target_gpu_uuid: str | None = None,
+    ) -> None:
         if not 1 <= port <= 65535:
             raise SnapshotRestoreError(f"snapshot restore port is invalid: {port}")
         family = socket.AF_INET6 if host and ":" in host else socket.AF_INET
@@ -1313,11 +1374,10 @@ class LocalSnapshotTools:
                     f"snapshot restore address is already in use: {address}"
                 ) from error
 
-        _write_json_atomic(
-            work_dir / "release.json",
-            {"release": True, "host": host, "port": port},
-            overwrite=True,
-        )
+        marker: dict[str, object] = {"release": True, "host": host, "port": port}
+        if target_gpu_uuid is not None:
+            marker["target_gpu_uuid"] = target_gpu_uuid
+        _write_json_atomic(work_dir / "release.json", marker, overwrite=True)
 
     def _connect_host(self, host: str | None) -> str:
         if not host or host == "0.0.0.0":

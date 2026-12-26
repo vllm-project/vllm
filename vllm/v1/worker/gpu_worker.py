@@ -435,6 +435,15 @@ class Worker(WorkerBase):
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_restore()
 
+    def apply_snapshot_device_map(self, gpu_uuid: str) -> None:
+        from vllm.platforms.interface import remap_assigned_physical_gpu_ids
+
+        physical_id = current_platform.device_control_id_to_physical_device_id(gpu_uuid)
+        visible_id = self.device.index if self.device and self.device.index else 0
+        remap_assigned_physical_gpu_ids([physical_id], [visible_id])
+        self.parallel_config.assigned_physical_gpu_ids = [physical_id]
+        self.parallel_config.assigned_visible_device_ids = [visible_id]
+
     def weight_checker_conflict(
         self, model: WeightCheckerModel, reset: bool
     ) -> str | None:

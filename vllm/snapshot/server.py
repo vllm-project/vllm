@@ -30,6 +30,7 @@ class SnapshotBarrierError(RuntimeError):
 class ListenerConfig:
     host: str | None
     port: int
+    target_gpu_uuid: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +66,9 @@ def read_release_marker(path: Path) -> ListenerConfig:
         raise SnapshotBarrierError(
             f"release marker is invalid: {_validation_path(error)}"
         ) from error
-    return ListenerConfig(host=marker.host, port=marker.port)
+    return ListenerConfig(
+        host=marker.host, port=marker.port, target_gpu_uuid=marker.target_gpu_uuid
+    )
 
 
 def parse_control_args(argv: list[str]) -> tuple[ControlArgs, list[str]]:
@@ -158,8 +161,18 @@ async def run_vllm_snapshot_child(control: ControlArgs, args: Any) -> None:
             )
             args.host = listener.host
             args.port = listener.port
-            phase = "recover"
             error_file.unlink(missing_ok=True)
+            if listener.target_gpu_uuid is not None:
+                phase = "recovery: device map"
+                await asyncio.wait_for(
+                    engine.collective_rpc(
+                        "apply_snapshot_device_map",
+                        timeout=control.release_timeout_s,
+                        args=(listener.target_gpu_uuid,),
+                    ),
+                    timeout=control.release_timeout_s,
+                )
+            phase = "recover"
             await session.restore()
         except BaseException as error:
             try:
