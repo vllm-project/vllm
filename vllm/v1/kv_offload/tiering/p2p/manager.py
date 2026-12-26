@@ -1369,6 +1369,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 self._finished_jobs.append(
                     JobResult(job_id=sr.job_id, success=sr.success)
                 )
+            for kid in result.finished_outbound_ids:
+                if self._kv_to_session.get(kid) is session:
+                    del self._kv_to_session[kid]
             if draining:
                 if result.new_fetch_ids:
                     self._drain_session_stores(session, result.new_fetch_ids)
@@ -1405,11 +1408,12 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                             JobResult(job_id=batch.job_id, success=False)
                         )
                     continue
-                self._kv_to_session[kv_request_id] = session
                 for batch in self._unbound_stores.pop(kv_request_id, ()):
                     session.add_stored_blocks(
                         kv_request_id, batch.keys, batch.block_ids, batch.job_id
                     )
+                if session.has_active_pd_outbound(kv_request_id):
+                    self._kv_to_session[kv_request_id] = session
 
         self._reap_dead_sessions()
         # After the reap: a reconnecting peer's new connection replaces the
