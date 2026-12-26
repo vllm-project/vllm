@@ -78,6 +78,7 @@ async def test_non_streaming_cancel_aborts_engine_requests(
         max_completion_tokens=None,
         language="en",
         prompt="",
+        priority=0,
         to_sampling_params=Mock(return_value=object()),
     )
     raw_request = SimpleNamespace(
@@ -154,6 +155,7 @@ async def test_non_streaming_cancel_advances_all_chunk_generators(monkeypatch):
         max_completion_tokens=None,
         language="en",
         prompt="",
+        priority=0,
         to_sampling_params=Mock(return_value=object()),
     )
     raw_request = SimpleNamespace(
@@ -278,6 +280,7 @@ async def test_temperature_fallback_preserves_data_parallel_rank(monkeypatch):
         max_completion_tokens=None,
         language="en",
         prompt="",
+        priority=0,
         to_sampling_params=Mock(return_value=SamplingParams(temperature=0.0)),
     )
     raw_request = SimpleNamespace(
