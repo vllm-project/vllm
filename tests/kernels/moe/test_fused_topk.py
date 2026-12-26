@@ -77,6 +77,38 @@ def test_fused_topk_empty_input(scoring_func: str, indices_type: torch.dtype):
         assert tensor.device == hidden_states.device
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="This test is skipped on non-CUDA platform.",
+)
+@pytest.mark.parametrize("scoring_func", ["softmax", "sigmoid"])
+@pytest.mark.parametrize(
+    "num_experts", [16, 513], ids=["fused-dispatch", "unfused-dispatch"]
+)
+def test_topk_empty_batch_does_not_launch_zero_sized_kernels(
+    scoring_func: str, num_experts: int
+):
+    """Direct top-k ops must safely handle empty batches on both launcher paths."""
+    gating_output = torch.empty((0, num_experts), dtype=torch.float32, device="cuda")
+    topk_weights = torch.empty((0, 1), dtype=torch.float32, device="cuda")
+    topk_ids = torch.empty((0, 1), dtype=torch.int32, device="cuda")
+    token_expert_indices = torch.empty_like(topk_ids)
+    topk_func = ops.topk_softmax if scoring_func == "softmax" else ops.topk_sigmoid
+
+    topk_func(
+        topk_weights,
+        topk_ids,
+        token_expert_indices,
+        gating_output,
+        renormalize=True,
+    )
+    torch.cuda.synchronize()
+
+    for tensor in (topk_weights, topk_ids, token_expert_indices):
+        assert tensor.shape == (0, 1)
+        assert tensor.numel() == 0
+
+
 def test_fused_topk_empty_input_rejects_unsupported_scoring():
     device = current_platform.device_type
     hidden_states = torch.empty((0, 128), device=device)

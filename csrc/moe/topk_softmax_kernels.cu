@@ -887,6 +887,12 @@ void topkGatingKernelLauncher(
     const double routed_scaling_factor,
     cudaStream_t stream,
     const bool* is_padding) {
+    // No work is required for an empty batch. Return before dispatch so both
+    // the fused and unfused paths avoid zero-sized CUDA kernel launches.
+    if (num_tokens == 0) {
+        return;
+    }
+
     static constexpr int WARPS_PER_TB = 4;
     static constexpr int BYTES_PER_LDG_POWER_OF_2 = 16;
 #ifndef USE_ROCM
