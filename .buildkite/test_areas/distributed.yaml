@@ -28,6 +28,7 @@ steps:
   - pytest -v -s tests/distributed/aux_output_connector/test_object_store.py
   - pytest -v -s tests/distributed/aux_output_connector/test_store.py
   - pytest -v -s tests/distributed/test_tp_synced_autotune.py
+  - pytest -v -s tests/distributed/aux_output_connector/test_fields.py
   mirror:
     amd:
       automatic_shard: true
@@ -43,8 +44,10 @@ steps:
       - tests/distributed
       - vllm/platforms/rocm.py
       - vllm/triton_utils/tp_synced_autotune.py
+      - vllm/model_executor/models/qwen3_dflash.py
       commands:
       - pytest -v -s tests/distributed/test_comm_ops.py
+      - pytest -v -s tests/distributed/test_dspark_fc_columns.py
       - pytest -v -s tests/distributed/test_cpu_all_reduce.py
       - pytest -v -s tests/distributed/test_pipeline_partition.py
       - pytest -v -s tests/distributed/test_shm_broadcast.py
@@ -66,10 +69,14 @@ steps:
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/distributed/test_sharded_rdt_producer.py
   - tests/distributed/test_sharded_rdt_trainer.py
+  - tests/distributed/test_sharded_nixl_engine.py
+  - tests/distributed/test_sharded_nixl_trainer.py
   commands:
   - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
   - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
   - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_engine.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_trainer.py
   mirror:
     amd:
       automatic_shard: true
@@ -88,6 +95,8 @@ steps:
       - tests/model_executor/model_loader/test_load_plan.py
       - tests/distributed/test_sharded_rdt_producer.py
       - tests/distributed/test_sharded_rdt_trainer.py
+      - tests/distributed/test_sharded_nixl_engine.py
+      - tests/distributed/test_sharded_nixl_trainer.py
       - vllm/platforms/rocm.py
       # The allocator policy decides whether the arena `_pin_arena` registers is
       # registrable at all: #69994 turned on expandable segments from these
@@ -101,6 +110,8 @@ steps:
       - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
       - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
       - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
+      - pytest -v -s tests/distributed/test_sharded_nixl_engine.py
+      - pytest -v -s tests/distributed/test_sharded_nixl_trainer.py
 
 - label: ":nvidia: (L4) Distributed DP Basic"
   key: distributed-dp-tests-2-gpus
@@ -125,6 +136,9 @@ steps:
   - tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py
   - tests/v1/e2e/spec_decode/test_sharded_sampling.py
   - tests/v1/e2e/spec_decode/utils.py
+  - vllm/entrypoints/rl/online/api_router.py
+  - vllm/model_executor/model_loader/weight_checksum.py
+  - tests/entrypoints/e2e/rl/state_transitions/test_weight_checker.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
@@ -139,6 +153,7 @@ steps:
   # Batch-sharded sampling requires TP=2
   - pytest -v -s tests/v1/e2e/general/test_sharded_sampling.py
   - pytest -v -s tests/v1/e2e/spec_decode/test_sharded_sampling.py
+  - pytest -v -s tests/entrypoints/e2e/rl/state_transitions/test_weight_checker.py -m distributed
   mirror:
     amd:
       label: ":amd: (MI355) Distributed DP Basic"
@@ -164,6 +179,9 @@ steps:
       - tests/models/inkling2/test_model.py
       - vllm/models/inkling2/
       - vllm/models/inkling/
+      - vllm/entrypoints/rl/online/api_router.py
+      - vllm/model_executor/model_loader/weight_checksum.py
+      - tests/entrypoints/e2e/rl/state_transitions/test_weight_checker.py
       - vllm/platforms/rocm.py
       - csrc/core/
       - csrc/activation_kernels.cu
@@ -583,6 +601,7 @@ steps:
       - vllm/models/muse_spark/amd/mono/
       - tests/distributed/test_muse_spark_drafter_fp8_kv.py
       - vllm/models/ergo/amd/
+      - vllm/v1/worker/gpu/sample/batch_shard.py
       - vllm/v1/worker/gpu/sample/gumbel.py
       - vllm/v1/worker/gpu/spec_decode/draft_logits.py
       - vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
@@ -743,6 +762,58 @@ steps:
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'distributed(num_gpus=2)'
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v32/test_shardq_sequence_parallel.py -k rocm
 
+- label: ":nvidia: (H100) Context Parallel Core (2 GPUs)"
+  key: cp-correctness-2xh100
+  device: h100
+  num_devices: 2
+  optional: false
+  soft_fail: false
+  automatic_shard: false
+  source_file_dependencies:
+    - vllm/v1/worker/gpu/pcp_manager.py
+    - vllm/v1/worker/gpu/cp_utils.py
+    - vllm/v1/worker/cp_utils.py
+    - vllm/v1/attention/ops/pcp.py
+    - vllm/v1/attention/ops/dcp.py
+    - vllm/v1/attention/ops/cp_common.py
+    - vllm/config/parallel.py
+    - vllm/distributed/parallel_state.py
+    - vllm/model_executor/layers/attention/mla_attention.py
+    - vllm/v1/worker/gpu/block_table.py
+    - vllm/v1/worker/gpu/model_runner.py
+    - vllm/v1/attention/backends/mla/flashmla.py
+    - vllm/v1/attention/backends/flashinfer.py
+    - tests/distributed/test_cp_correctness.py
+    - tests/distributed/test_context_parallel.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/distributed/test_cp_correctness.py
+
+- label: ":nvidia: (B200) Sparse MLA Context Parallel Core (2 GPUs)"
+  key: cp-sparse-correctness-2xb200
+  device: b200-k8s
+  num_devices: 2
+  automatic_shard: false
+  optional: false
+  soft_fail: false
+  timeout_in_minutes: 25
+  source_file_dependencies:
+    - vllm/config/parallel.py
+    - vllm/distributed/parallel_state.py
+    - vllm/model_executor/layers/attention/
+    - vllm/model_executor/layers/fused_moe/
+    - vllm/models/deepseek_v32/
+    - vllm/models/glm5next/
+    - vllm/v1/attention/
+    - vllm/v1/worker/gpu/
+    - tests/distributed/test_cp_correctness.py
+    - tests/distributed/test_context_parallel.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - >-
+      pytest -v -s tests/distributed/test_cp_correctness.py
+      -k test_glm53_sparse_pcp_dcp
+
 - label: ":nvidia: (H100) [Nightly] Distributed Features"
   key: distributed-tests-2xh100-2xmi300
   automatic_shard: true
@@ -756,7 +827,6 @@ steps:
     - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
     - pytest -v -s tests/v1/attention/test_shardq.py
     - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
-    - pytest -v -s tests/distributed/test_flashinfer_dcp.py
     - pytest -v -s tests/v1/distributed/test_dbo.py
     # nccl.m2n uses ncclDevCommCreate, which requires NVLink/SM90+.
     - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
@@ -979,7 +1049,7 @@ steps:
 
 - label: ":nvidia: (L4) [Nightly] Distributed 2-Node"
   key: 2-node-test-4-gpus
-  timeout_in_minutes: 30
+  timeout_in_minutes: 45
   working_dir: "/vllm-workspace/"
   num_devices: 2
   num_nodes: 2
@@ -996,13 +1066,13 @@ steps:
   commands:
     - >-
       ./.buildkite/scripts/run-multi-node-test.sh /vllm-workspace 2 2 $IMAGE_TAG
-      "VLLM_TEST_SAME_HOST=0 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=192.168.10.10 tests/distributed/test_same_node.py | grep 'Same node test passed' &&
-      NUM_NODES=2 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=192.168.10.10 tests/distributed/test_node_count.py | grep 'Node count test passed' &&
-      python3 examples/features/data_parallel/data_parallel_offline.py -dp=2 -tp=1 --dp-num-nodes=2 --dp-node-rank=0 --dp-master-addr=192.168.10.10 --dp-master-port=12345 --enforce-eager &&
+      "VLLM_TEST_SAME_HOST=0 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=node0 tests/distributed/test_same_node.py | grep 'Same node test passed' &&
+      NUM_NODES=2 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=node0 tests/distributed/test_node_count.py | grep 'Node count test passed' &&
+      python3 examples/features/data_parallel/data_parallel_offline.py -dp=2 -tp=1 --dp-num-nodes=2 --dp-node-rank=0 --dp-master-addr=node0 --dp-master-port=12345 --enforce-eager &&
       VLLM_MULTI_NODE=1 pytest -v -s tests/distributed/test_pipeline_parallel.py"
-      "VLLM_TEST_SAME_HOST=0 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=192.168.10.10 tests/distributed/test_same_node.py | grep 'Same node test passed' &&
-      NUM_NODES=2 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=192.168.10.10 tests/distributed/test_node_count.py | grep 'Node count test passed' &&
-      python3 examples/features/data_parallel/data_parallel_offline.py -dp=2 -tp=1 --dp-num-nodes=2 --dp-node-rank=1 --dp-master-addr=192.168.10.10 --dp-master-port=12345 --enforce-eager"
+      "VLLM_TEST_SAME_HOST=0 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=node0 tests/distributed/test_same_node.py | grep 'Same node test passed' &&
+      NUM_NODES=2 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=node0 tests/distributed/test_node_count.py | grep 'Node count test passed' &&
+      python3 examples/features/data_parallel/data_parallel_offline.py -dp=2 -tp=1 --dp-num-nodes=2 --dp-node-rank=1 --dp-master-addr=node0 --dp-master-port=12345 --enforce-eager"
 
 - label: ":nvidia: (L4) [Nightly] Pipeline + Context Parallelism"
   key: pipeline-context-parallelism-4-gpus

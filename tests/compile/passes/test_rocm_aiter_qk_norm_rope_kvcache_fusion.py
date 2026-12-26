@@ -807,21 +807,38 @@ _BACKEND_LAYOUTS = [
     ),
 ]
 
+# Block size only changes the KV cache page, so it is swept across every layout
+# on one head shape; the other shapes use the default block size.
+_SHAPE_BLOCK_SIZES = [
+    pytest.param(*shape.values, block_size, id=f"{shape.id}-bs{block_size}")
+    for shape, block_size in [
+        *((p, 16) for p in _FUSION_CONFIGS),
+        (_FUSION_CONFIGS[0], 32),
+        (_FUSION_CONFIGS[0], 64),
+    ]
+]
+
+# On ROCm the RoPE custom op only picks the in-place or out-of-place IR node the
+# pattern must match, and the AITER triton RoPE only replaces the unfused
+# reference kernel, so the two are paired instead of crossed.
+_ROPE_SETTINGS = [
+    pytest.param("+rms_norm", False, id="rope_op_off-native_rope"),
+    pytest.param("+rotary_embedding", True, id="rope_op_on-aiter_triton_rope"),
+]
+
 
 @pytest.mark.parametrize(
-    "num_heads, num_kv_heads, head_size, rotary_dim, is_neox",
-    _FUSION_CONFIGS,
+    "num_heads, num_kv_heads, head_size, rotary_dim, is_neox, block_size",
+    _SHAPE_BLOCK_SIZES,
 )
 @pytest.mark.parametrize(
     "attn_backend, use_shuffle_kv_layout, kv_layout", _BACKEND_LAYOUTS
 )
 @pytest.mark.parametrize("num_tokens", [5, 2048])
-@pytest.mark.parametrize("enable_aiter_triton_rope", [True, False])
-@pytest.mark.parametrize("block_size", [16, 32, 64])
+@pytest.mark.parametrize("custom_op, enable_aiter_triton_rope", _ROPE_SETTINGS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 @pytest.mark.parametrize("rms_norm_eps", [1e-6])
-@pytest.mark.parametrize("custom_op", ["+rotary_embedding", "+rms_norm"])
 @pytest.mark.skipif(
     not IS_AITER_FOUND,
     reason="Requires AITER",

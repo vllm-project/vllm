@@ -102,12 +102,10 @@ _ampere_all_gather: "AmpereAllGather | None" = None
 
 def init_ampere_all_gather(vllm_config: VllmConfig) -> None:
     """Build the Lamport all-gather of the row-sharded decode top-k.
-    Collective over the TP group; the model calls it where it builds the SM80
-    boundaries' all-reduce, whose conditions (TP 2, 4 or 8 with full peer
-    access) it needs."""
+    Collective over the TP group; it needs TP 2, 4 or 8 with full peer
+    access."""
     global _ampere_all_gather
-    from .all_gather import AmpereAllGather
-    from .all_reduce import MAX_ROWS
+    from .all_gather import MAX_ROWS, AmpereAllGather
 
     group = get_tp_group()
     # int32 indices; a rank's share of at most MAX_ROWS rows.
@@ -716,12 +714,16 @@ class AmpereIndexer(DeepseekV4Indexer):
         self,
         qr: torch.Tensor | QuantizedActivation,
         qr_scale: torch.Tensor | None,
-        indexer_weights: torch.Tensor,
+        indexer_weights: torch.Tensor | None,
         positions: torch.Tensor,
         rotary_emb: nn.Module,
+        hidden_states: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """MXFP4 indexer queries: values `[T, H, 64]`, scales as one int32
         per (token, head), and the FP32 head weights."""
+        if indexer_weights is None:
+            assert hidden_states is not None
+            indexer_weights, _ = self.weights_proj(hidden_states)
         q = self._wq_b_proj(qr, qr_scale).view(-1, self.n_head, self.head_dim)
         values, scales, weights = indexer_q_rope_quant(
             positions,
