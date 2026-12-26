@@ -400,6 +400,7 @@ def test_profile_cudagraph_memory_frees_throwaway_pool(monkeypatch):
     runner.cache_config = SimpleNamespace(num_gpu_blocks=1)
     runner.kv_caches = []
     runner.attn_groups = []
+    runner._tree_attn_layers = []
     runner.kv_cache_config = SimpleNamespace()
     runner.lora_config = None
     runner.maybe_remove_all_loras = lambda _: None
@@ -460,6 +461,7 @@ def test_teardown_profiling_state_clears_mamba_align_metadata(monkeypatch):
     runner.cache_config = SimpleNamespace(num_gpu_blocks=1)
     runner.kv_caches = []
     runner.attn_groups = []
+    runner._tree_attn_layers = []
     runner.kv_cache_config = SimpleNamespace()
     runner.cudagraph_manager = object()
     runner.lora_config = None

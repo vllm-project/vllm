@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
+    VLLM_SPEC_DECODE_MODE: str = ""
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
@@ -1186,6 +1187,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
     ),
+    # Optional diagnostic override for unified speculative proposal mode
+    # ("", "auto", "tree", "chain", or "skip").
+    "VLLM_SPEC_DECODE_MODE": lambda: os.getenv("VLLM_SPEC_DECODE_MODE", ""),
     # Deprecated: use --keep-alive-on-engine-death instead.
     # This environment variable will be removed in v0.36.0.
     # If set, the OpenAI API server will stay alive even after the underlying
@@ -2653,6 +2657,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_USE_MODELSCOPE",
         "VLLM_RINGBUFFER_WARNING_INTERVAL",
         "VLLM_DEBUG_DUMP_PATH",
+        # Runtime host-side diagnostic/ablation override; does not affect
+        # compiled graphs.
+        "VLLM_SPEC_DECODE_MODE",
         # Expert-load dump directory; the counting runs in eager or CUDA graph
         # regions only (DeepSeek-V4.1 on ROCm is not torch.compiled).
         "VLLM_DSV41_EXPERT_COUNTS",

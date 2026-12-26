@@ -45,6 +45,7 @@ from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.verification_plan import ProposalMode
 from vllm.v1.worker.utils import (
     AttentionGroup,
     clear_layer_kv_caches,
@@ -85,6 +86,19 @@ class BaseSpeculator(ABC):
 
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
+    enable_adaptive_verification: bool = False
+    draft_token_confidence_probs: torch.Tensor | None = None
+    chain_num_drafts: int = 0
+    last_draft_cg_mode: CUDAGraphMode = CUDAGraphMode.NONE
+    # True for dual-mode tree drafters that switch dynamically between TREE and
+    # CHAIN heads via `propose_for_mode()`.
+    supports_dual_chain_mode: bool = False
+    # Optional persistent tree metadata populated by tree-capable speculators.
+    tree_spec_config: Any = None
+    tree_parents_out: torch.Tensor | None = None
+    # True for drafters (e.g. DFlash-family) that read only aux_hidden_states
+    # when available, allowing tree compaction to skip unused final hidden rows.
+    consumes_only_aux_hidden_states: bool = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
@@ -128,15 +142,76 @@ class BaseSpeculator(ABC):
     ) -> torch.Tensor:
         pass
 
+    def propose_for_mode(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync_state: DPSyncState | None = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: bool = False,
+        num_speculative_tokens: int | None = None,
+        proposal_mode: ProposalMode | None = None,
+    ) -> torch.Tensor:
+        """Typed dual-mode proposal hook; non-dual speculators forward cleanly."""
+        del proposal_mode
+        return self.propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            dp_sync_state=dp_sync_state,
+            dummy_run=dummy_run,
+            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+            mm_inputs=mm_inputs,
+            is_profile=is_profile,
+            num_speculative_tokens=num_speculative_tokens,
+        )
+
     def prepare_watermarking(
         self, sampler: "GPUWatermarkSampler", idx_mapping: torch.Tensor
     ) -> None:
         """Prepare draft-side watermarking before `propose`. No-op by default."""
         return
 
+    def prepare_propose(
+        self,
+        input_batch: InputBatch,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        sampler: "Sampler",
+    ) -> None:
+        """Per-step work between verification and `propose`. No-op by default."""
+        return
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         """A new or resumed request was assigned request-state slot
         `req_index`, e.g. to reset per-slot state. No-op by default."""
+        return
+
+    def warmup_estimators(self) -> None:
+        """Warm up online acceptance estimators before strict JIT monitoring."""
+        return
+
+    def on_dp_reconfigured(self, dp_size: int, dp_rank: int) -> None:
+        """Update cached DP topology coordinates after an elastic DP resize."""
         return
 
     def on_requests_finished(self, finished_req_ids: set[str]) -> None:
@@ -147,6 +222,31 @@ class BaseSpeculator(ABC):
     def reset_state(self) -> None:
         """Forget anything learned across requests, called after the warmup
         requests have finished. No-op by default."""
+        return
+
+    def step_tree_estimator(
+        self,
+        input_batch: InputBatch,
+        prefill_len: torch.Tensor,
+        *,
+        num_eligible_reqs: int | None = None,
+        force_probe_refit: bool = False,
+        bank_obs_counts: tuple[int, ...] | None = None,
+    ) -> None:
+        """Fold the verified tree step into the online estimator. No-op by default."""
+        return
+
+    def step_chain_estimator(
+        self,
+        input_batch: InputBatch,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        *,
+        num_eligible_reqs: int | None = None,
+        force_probe_refit: bool = False,
+        bank_obs_counts: tuple[int, ...] | None = None,
+    ) -> None:
+        """Fold the verified chain step into the 2-bank chain estimator. No-op."""
         return
 
     def update_max_model_len(self, max_model_len: int) -> None:
@@ -167,6 +267,7 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+    draft_token_confidence_probs: torch.Tensor
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -248,7 +349,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.arange_np = np.arange(self.max_num_reqs + 1, dtype=np.int32)
         self.draft_is_prefilling = torch.zeros(self.max_num_reqs, dtype=torch.bool)
 
-        self.draft_token_confidence_probs = torch.empty_like(
+        self.draft_token_confidence_probs: torch.Tensor = torch.empty_like(
             self.draft_tokens, dtype=torch.float32
         )
         self.enable_adaptive_verification = (
@@ -293,6 +394,19 @@ class DraftModelSpeculator(BaseSpeculator):
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len_gpu.fill_(max_model_len)
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        if self.acceptance_estimator is not None:
+            self.acceptance_estimator.clear_slot(req_index)
+
+    def warmup_estimators(self) -> None:
+        if self.acceptance_estimator is not None:
+            self.acceptance_estimator.warmup()
+
+    def on_dp_reconfigured(self, dp_size: int, dp_rank: int) -> None:
+        self.dp_size = dp_size
+        self.dp_rank = dp_rank
 
     @abstractmethod
     def load_draft_model(

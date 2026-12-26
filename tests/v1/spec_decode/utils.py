@@ -28,7 +28,15 @@ def fake_speculative_config(
     that aren't fields are taken from the speculator config, like
     SpeculativeConfig's shortcuts to its properties.
     """
-    spec = _FakeSpeculativeConfig(**{"custom_method": None, **fields})
+    spec = _FakeSpeculativeConfig(
+        **{
+            "custom_method": None,
+            "tree_num_drafts": None,
+            "dspark_tree_num_drafts": None,
+            "dspark_tree_beam_widths": None,
+            **fields,
+        }
+    )
     if speculator_config_cls is None:
         probe = SimpleNamespace(
             method=fields["method"],

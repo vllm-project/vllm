@@ -941,7 +941,8 @@ class Worker(WorkerBase):
                 profile_result.transient_peak_headroom += shortfall
                 profile_result.non_kv_cache_memory += shortfall
 
-        self.total_consumed = profile_result.total_consumed
+        tree_scratch_bytes = self.model_runner.get_tree_scratch_memory_bytes()
+        self.total_consumed = profile_result.total_consumed + tree_scratch_bytes
         self.peak_activation_memory = (
             profile_result.transient_peak_headroom + cudagraph_memory_estimate
         )
@@ -950,6 +951,7 @@ class Worker(WorkerBase):
         self.available_kv_cache_memory_bytes = (
             self.requested_memory
             - profile_result.non_kv_cache_memory
+            - tree_scratch_bytes
             - cudagraph_memory_estimate
         )
 
@@ -1171,10 +1173,11 @@ class Worker(WorkerBase):
         """Commit the final size of an extensible KV cache."""
         extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
         self.cache_config.num_gpu_blocks = num_blocks
-        if getattr(self.model_runner, "adaptive_verification", None) is not None:
+        if self.model_runner.adaptive_verification is not None:
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
+        self._maybe_activate_jit_monitor()
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -1399,7 +1402,11 @@ class Worker(WorkerBase):
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
-        self._maybe_activate_jit_monitor()
+        # Under extensible KV cache, final block commitment and deferred AV
+        # profiling still run in `extend_kv_cache()`, which activates the
+        # monitor once they succeed.
+        if not self.cache_config.enable_extensible_kv_cache:
+            self._maybe_activate_jit_monitor()
 
         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
         # then refreeze so that GC won't scan static objects (model weights, KV caches,

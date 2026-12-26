@@ -164,6 +164,8 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
         ),
         target_model_config=SimpleNamespace(hf_config=hf_config, architectures=[]),
         dspark_draft_topk=None,
+        dspark_tree_num_drafts=None,
+        dspark_tree_beam_widths=None,
         use_confidence_head=None,
         quantization=None,
         draft_lm_head_quantization=None,
@@ -206,6 +208,8 @@ def test_dspark_target_lm_head_quantization_needs_tp2_on_gfx950(
             tensor_parallel_size=tp_size, enable_elastic_ep=elastic_ep
         ),
         dspark_draft_topk=None,
+        dspark_tree_num_drafts=None,
+        dspark_tree_beam_widths=None,
         use_confidence_head=None,
         quantization=None,
         draft_lm_head_quantization=QuantizationConfigArgs(
@@ -451,6 +455,7 @@ def _sampling_replay_config(
             method=speculative_method,
             enable_adaptive_verification=adaptive,
             rejection_sample_method=rejection_sample_method,
+            tree_num_drafts=None,
         )
     return SimpleNamespace(
         model_config=SimpleNamespace(
@@ -2009,10 +2014,17 @@ def test_resolve_cudagraph_mode_skips_mamba_block_check_while_profiling():
 )
 def test_adaptive_verification_requires_full_cudagraphs(graph_mode, should_raise):
     config = SimpleNamespace(
-        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
+        speculative_config=SimpleNamespace(
+            enable_adaptive_verification=True,
+            speculator_config=SimpleNamespace(supports_adaptive_verification=True),
+        ),
         lora_config=None,
         compilation_config=CompilationConfig(cudagraph_mode=graph_mode),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            use_ubatching=False,
+        ),
     )
 
     if should_raise:

@@ -995,18 +995,19 @@ def _dispatch_dp_pair(manager, batches, parallel_config=None):
     allow_ubatching = parallel_config is not None
     votes = []
     for num_reqs, num_tokens, query_len in batches:
-        desc = manager.dispatch(num_reqs, num_tokens, query_len, num_active_loras=0)
-        # Tokens, mode, uniform length, max query length, ubatching, requests, drafts.
+        # Tokens, replay permission, uniform length, max query length,
+        # ubatching, requests, drafts, active/layout vote.
         votes.append(
             torch.tensor(
                 [
                     num_tokens,
-                    desc.cg_mode.value,
+                    int(manager.graphs_ready),
                     query_len,
                     -1,
                     int(allow_ubatching),
                     num_reqs,
                     0,
+                    1,
                 ],
                 dtype=torch.int32,
             )
@@ -1214,14 +1215,13 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
         tensor[:, 1] = torch.tensor(
             [
                 16,
-                CUDAGraphMode.PIECEWISE.value
-                if peer_query_len is None
-                else CUDAGraphMode.FULL.value,
+                int(target.graphs_ready),
                 peer_query_len or 0,
                 peer_query_len or -1,
                 0,
                 4,
                 0,
+                1,
             ]
         )
 

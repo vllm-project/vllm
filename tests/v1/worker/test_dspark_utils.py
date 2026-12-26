@@ -420,6 +420,8 @@ def test_dspark_draft_logits_stay_replicated_under_pcp(monkeypatch, pcp_size: in
     speculative_config = SimpleNamespace(
         draft_decode_context_parallel_size=1,
         enable_adaptive_verification=False,
+        dspark_tree_num_drafts=None,
+        dspark_tree_beam_widths=None,
     )
     speculative_config.speculator_config = DSparkSpeculatorConfig(speculative_config)
     target_config = SimpleNamespace(
@@ -477,6 +479,8 @@ def test_dspark_pcp_dummy_run_resets_block_tables(monkeypatch):
     speculator.draft_kv_cache_group_id = 0
     speculator.draft_kv_cache_group_ids = []
     speculator.draft_tokens = torch.zeros((4, 4), dtype=torch.int32)
+    speculator.tree_acceptance_estimator = None
+    speculator.chain_acceptance_estimator = None
     speculator.block_tables = SimpleNamespace(
         get_dummy_block_tables=lambda n: dummy_calls.append(n)
     )

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from collections.abc import Set
 from contextlib import nullcontext
 from typing import Any, ClassVar, cast
 
@@ -41,9 +42,58 @@ class ModelSpecificAttnMetadata:
         return {}
 
 
+class TreeKV(ABC):
+    """Opt-in grouped model-level tree KV scratch and commit provider."""
+
+    @abstractmethod
+    def validate_tree_kv(
+        self,
+        vllm_config: VllmConfig,
+        dtype: torch.dtype,
+        draft_layer_names: Set[str],
+    ) -> None:
+        """Validate grouped model-level tree KV compatibility."""
+
+    @abstractmethod
+    def tree_kv_scratch_bytes(
+        self,
+        max_num_tokens: int,
+        dtype: torch.dtype,
+    ) -> int:
+        """Return persistent GPU scratch bytes for model-level tree KV."""
+
+    @abstractmethod
+    def allocate_tree_kv_scratch(
+        self,
+        max_num_tokens: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        """Allocate persistent scratch buffers for model-level tree KV."""
+
+    @abstractmethod
+    def commit_accepted_tree_kv(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any] | None,
+        block_tables: tuple[torch.Tensor, ...],
+        commit_path_len: torch.Tensor,
+    ) -> None:
+        """Commit accepted-path tree KV entries into paged KV cache."""
+
+
 class ModelState(ABC):
     supports_prompt_embeds: ClassVar[bool] = False
     """Whether this state implements user-provided prompt embeddings."""
+
+    supports_spec_tree_verify: ClassVar[bool] = False
+    """Whether this state supports causal speculative tree verification."""
+
+    supports_mixed_prefill_tree_verify: ClassVar[bool] = True
+    """Whether target attention supports TREE verification alongside prefill."""
+
+    tree_kv: TreeKV | None = None
+    """Optional grouped model-level tree KV provider."""
 
     positions_depend_on_encoder: bool = False
     """Whether the positions this state prepares depend on encoder outputs.

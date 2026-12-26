@@ -343,6 +343,10 @@ def test_markov_chain_matches_adding_bias_first(
     def speculator() -> DSparkSpeculator:
         spec = DSparkSpeculator.__new__(DSparkSpeculator)
         spec.model = model
+        spec.tree_spec_config = None
+        spec._output_logit_transform = (
+            model.apply_output_logit_transform if transform else None
+        )
         spec.num_speculative_steps = num_steps
         spec.use_confidence_head = False
         spec.acceptance_estimator = None

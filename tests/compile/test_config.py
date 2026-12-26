@@ -1071,10 +1071,19 @@ def test_adaptive_verification_sees_the_resolved_decode_sizes(
     )
     VllmConfig._set_cudagraph_sizes(config)
     validated = SimpleNamespace(
-        speculative_config=SimpleNamespace(enable_adaptive_verification=adaptive),
+        speculative_config=SimpleNamespace(
+            enable_adaptive_verification=adaptive,
+            speculator_config=SimpleNamespace(supports_adaptive_verification=True),
+        ),
         lora_config=None,
         compilation_config=compilation_config,
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            use_ubatching=False,
+        ),
+        uniform_decode_query_len=4,
+        get_varlen_decode_cudagraph_token_sizes=lambda q: [4, 8],
     )
     with pytest.raises(ValueError, match=error) if error else nullcontext():
         VllmConfig._validate_adaptive_verification(validated)

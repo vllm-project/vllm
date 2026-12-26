@@ -484,6 +484,20 @@ def _one_sided_model_unsupported_reason(model_config: "ModelConfig") -> str | No
     return f"quantization={quantization!r}"
 
 
+def _resolved_decode_cudagraph_token_cap(
+    compilation_config: CompilationConfig, fallback: int = 0
+) -> int:
+    """Effective decode token ceiling frozen before prefill-grid union."""
+    resolved = compilation_config.resolved_decode_cudagraph_token_limit
+    if resolved is not None:
+        return int(resolved)
+    return int(
+        compilation_config.max_decode_cudagraph_capture_tokens
+        or compilation_config.max_cudagraph_capture_size
+        or fallback
+    )
+
+
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class VllmConfig:
     """Dataclass which contains all vllm-related configuration. This
@@ -890,21 +904,91 @@ class VllmConfig:
             max_requests,
         )
 
+    def get_multitoken_draft_decode_cudagraph_request_sizes(
+        self, draft_query_len: int
+    ) -> list[int]:
+        """Request counts of FULL graphs for multi-token parallel drafters
+        (DFlash / DSpark) whose physical query width `draft_query_len` can be
+        much smaller than target `1 + N_tree`.
+
+        Deriving the drafter's request grid from its own `draft_query_len`
+        prevents wide tree target capacities (`1 + N_tree`) from truncating
+        the drafter's FULL graph request coverage below high-concurrency `B`
+        (e.g., `B=64` with `Qd=5/7` fits 512/640 tokens even when target
+        `R_cfg = floor(512/16) = 32`). Respects explicit user request caps.
+        """
+        sizes = self.compilation_config.decode_cudagraph_capture_request_sizes
+        has_explicit_cap = bool(self.compilation_config.has_explicit_decode_request_cap)
+        if draft_query_len <= 0 or (not sizes and has_explicit_cap):
+            return []
+        # Bound drafter decode graphs by the frozen decode token budget
+        # (independent of prefill-only overrides) and max_num_batched_tokens.
+        decode_tok_cap = _resolved_decode_cudagraph_token_cap(self.compilation_config)
+        max_tokens = min(
+            decode_tok_cap,
+            int(self.scheduler_config.max_num_batched_tokens),
+        )
+        if max_tokens <= 0:
+            return []
+        max_draft_reqs = min(
+            int(self.scheduler_config.max_num_seqs),
+            max_tokens // int(draft_query_len),
+        )
+        if max_draft_reqs < 1:
+            return []
+        if has_explicit_cap:
+            return [r for r in (sizes or ()) if 1 <= r <= max_draft_reqs]
+        if sizes and max_draft_reqs <= max(sizes):
+            return [r for r in sizes if 1 <= r <= max_draft_reqs]
+        grid = current_platform.get_decode_cudagraph_capture_grid(max_draft_reqs)
+        valid = [r for r in grid if r * draft_query_len <= max_tokens]
+        if not valid:
+            return [r for r in (sizes or ()) if 1 <= r <= max_draft_reqs]
+        return validate_cudagraph_capture_grid(valid, max_draft_reqs)
+
     def get_varlen_decode_cudagraph_token_sizes(
         self, decode_query_len: int
     ) -> list[int]:
         """Token counts of the FULL decode graphs for adaptive verification,
-        whose decode batches mix query lengths up to `decode_query_len`: the
-        token-count grid up to `max_decode_cudagraph_capture_requests` requests
-        of `decode_query_len` tokens each, within the decode token budget."""
+        whose decode batches mix query lengths up to `decode_query_len`.
+
+        When the user did not set an explicit request cap, honor the frozen
+        decode token budget directly so sparse legacy request grids (e.g.
+        `floor(640 / 13) * 13 = 637`, stride-16 `48 * 13 = 624`, or
+        `40 * 13 = 520`) do not silently shrink varlen decode graph coverage,
+        and independent prefill-only overrides cannot inflate it.
+        """
         max_requests = self.compilation_config.max_decode_cudagraph_capture_requests
         assert max_requests is not None
-        max_tokens = min(
-            max_requests * decode_query_len,
-            self.scheduler_config.max_num_batched_tokens,
-            self.compilation_config.max_decode_cudagraph_capture_tokens
-            or max_requests * decode_query_len,
-        )
+        if self.compilation_config.has_explicit_decode_request_cap:
+            if max_requests <= 0:
+                return []
+            req_tokens = max_requests * decode_query_len
+            resolved = self.compilation_config.resolved_decode_cudagraph_token_limit
+            tok_cap = (
+                int(resolved)
+                if resolved is not None
+                else int(
+                    self.compilation_config.max_decode_cudagraph_capture_tokens
+                    or req_tokens
+                )
+            )
+            max_tokens = min(
+                req_tokens,
+                self.scheduler_config.max_num_batched_tokens,
+                tok_cap,
+            )
+        else:
+            tok_budget = _resolved_decode_cudagraph_token_cap(
+                self.compilation_config, fallback=max_requests * decode_query_len
+            )
+            max_tokens = min(
+                self.scheduler_config.max_num_seqs * decode_query_len,
+                self.scheduler_config.max_num_batched_tokens,
+                tok_budget,
+            )
+        if max_tokens <= 0:
+            return []
         return validate_cudagraph_capture_grid(
             current_platform.get_varlen_decode_cudagraph_capture_grid(
                 max_tokens, self.performance_mode == "interactivity"
@@ -1445,14 +1529,17 @@ class VllmConfig:
             raise ValueError("AuxOutput Connector only supports MoE models.")
         if not self.cache_config.enable_prefix_caching:
             raise ValueError("AuxOutput Connector requires prefix caching.")
-        if (
-            self.speculative_config is not None
-            and self.speculative_config.enable_adaptive_verification
-        ):
-            raise ValueError(
-                "AuxOutput Connector is incompatible with "
-                "adaptive speculative verification."
-            )
+        if self.speculative_config is not None:
+            if self.speculative_config.enable_adaptive_verification:
+                raise ValueError(
+                    "AuxOutput Connector is incompatible with "
+                    "adaptive speculative verification."
+                )
+            if self.speculative_config.tree_num_drafts is not None:
+                raise ValueError(
+                    "AuxOutput Connector is incompatible with "
+                    "tree speculative verification."
+                )
         if (
             self.aux_output_config.enable_return_routed_experts
             and self.parallel_config.pipeline_parallel_size > 1
@@ -1572,15 +1659,18 @@ class VllmConfig:
         if model_config is None or not model_config.return_sampling_mask:
             return
         speculative_config = self.speculative_config
-        if (
-            speculative_config is not None
-            and speculative_config.enable_adaptive_verification
-        ):
-            raise ValueError(
-                "sampling distribution replay with speculative decoding "
-                "requires fixed verification boundaries; disable adaptive "
-                "verification"
-            )
+        if speculative_config is not None:
+            if speculative_config.enable_adaptive_verification:
+                raise ValueError(
+                    "sampling distribution replay with speculative decoding "
+                    "requires fixed verification boundaries; disable "
+                    "adaptive verification"
+                )
+            if speculative_config.tree_num_drafts is not None:
+                raise ValueError(
+                    "sampling distribution replay with speculative decoding "
+                    "requires fixed linear verification; disable tree verification"
+                )
         if model_config.is_diffusion:
             raise ValueError(
                 "sampling distribution replay does not support diffusion models"
@@ -3030,6 +3120,10 @@ class VllmConfig:
         max_prefill_tokens = compilation_config.max_prefill_cudagraph_capture_tokens
         decode_sizes = compilation_config.decode_cudagraph_capture_request_sizes
         max_decode_requests = compilation_config.max_decode_cudagraph_capture_requests
+        if compilation_config.has_explicit_decode_request_cap is None:
+            compilation_config.has_explicit_decode_request_cap = (
+                decode_sizes is not None or max_decode_requests is not None
+            )
         uses_split_sizes = any(
             x is not None
             for x in (
@@ -3061,6 +3155,30 @@ class VllmConfig:
             compilation_config.max_decode_cudagraph_capture_tokens = (
                 defaults.max_decode_tokens
             )
+        # Freeze the effective decode token budget BEFORE unioning with
+        # `prefill_sizes`, so an independent prefill-only override (e.g.
+        # `prefill_cudagraph_capture_token_sizes=[1024]` over a 512 default)
+        # cannot inflate varlen/drafter decode budgets on subsequent config
+        # re-resolutions (e.g. `replace(vllm_config, ...)` during draft load),
+        # and an explicit legacy ceiling still bounds `max_decode_tokens`.
+        if compilation_config.resolved_decode_cudagraph_token_limit is None:
+            user_decode_tok_cap = compilation_config.max_decode_cudagraph_capture_tokens
+            if legacy_sizes and not uses_split_sizes:
+                eff_decode_cap = (
+                    min(shared_max, user_decode_tok_cap)
+                    if user_decode_tok_cap is not None
+                    else shared_max
+                )
+            elif user_decode_tok_cap is not None:
+                eff_decode_cap = user_decode_tok_cap
+            elif not compilation_config.has_explicit_decode_request_cap:
+                eff_decode_cap = shared_max
+            else:
+                eff_decode_cap = None
+            if eff_decode_cap is not None:
+                compilation_config.resolved_decode_cudagraph_token_limit = min(
+                    int(eff_decode_cap), int(max_num_tokens)
+                )
 
         def explicit(
             sizes: list[int], limit: int, cap: int | None, name: str, cap_name: str
@@ -3774,9 +3892,18 @@ class VllmConfig:
 
         cudagraph_mode = self.compilation_config.cudagraph_mode
         decode_sizes = self.compilation_config.decode_cudagraph_capture_request_sizes
+        varlen_sizes = (
+            self.get_varlen_decode_cudagraph_token_sizes(self.uniform_decode_query_len)
+            if self.compilation_config.max_decode_cudagraph_capture_requests is not None
+            else []
+        )
         if (
             decode_sizes is not None
             and not decode_sizes
+            and (
+                bool(self.compilation_config.has_explicit_decode_request_cap)
+                or not varlen_sizes
+            )
             and cudagraph_mode.separate_routine()
             and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         ):
@@ -3796,6 +3923,29 @@ class VllmConfig:
             raise ValueError(
                 "Adaptive verification is not currently compatible "
                 "with pipeline parallelism"
+            )
+
+        if self.parallel_config.prefill_context_parallel_size > 1:
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with prefill context parallelism (PCP > 1)."
+            )
+
+        from vllm.v1.worker.ubatch_utils import get_num_ubatches
+
+        if (
+            self.parallel_config.use_ubatching
+            and get_num_ubatches(self.parallel_config) > 1
+        ):
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with dual-batch overlap / microbatching (num_ubatches > 1)."
+            )
+
+        if not spec_config.speculator_config.supports_adaptive_verification:
+            raise ValueError(
+                "Adaptive verification is not supported with speculative method "
+                f"{spec_config.custom_method or spec_config.method!r}."
             )
 
     def _validate_kv_checksum(self) -> None:

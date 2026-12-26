@@ -77,6 +77,7 @@ def _uniform_token_count(
         num_scheduled_tokens={req_id: query_len for req_id in req_states},
         total_num_scheduled_tokens=query_len * len(req_states),
         scheduled_spec_decode_tokens={},
+        has_structured_output_requests=False,
     )
     runner = _make_runner(req_states, decode_query_len=query_len)
     _, uniform_tok_count = runner.gather_batch_req_state(scheduler_output, dummy_run)
@@ -92,20 +93,32 @@ def test_spec_decode_batch_is_uniform_decode():
 def test_adaptive_verification_sizes_only_batches_with_drafts():
     decodes = {"d0": (16, 16), "d1": (16, 16)}
     runner = _make_runner(decodes, decode_query_len=8)
-    manager = SimpleNamespace(
-        get_num_tokens=lambda scheduled, drafts, slots: int((scheduled - drafts).sum())
-    )
+    seen_eligible: list[bool | None] = []
+
+    def _get_num_tokens(
+        scheduled,
+        drafts,
+        slots,
+        *,
+        decode_graph_eligible: bool | None = None,
+    ):
+        seen_eligible.append(decode_graph_eligible)
+        return int((scheduled - drafts).sum())
+
+    manager = SimpleNamespace(get_num_tokens=_get_num_tokens)
     runner.adaptive_verification = manager
     scheduler_output = SimpleNamespace(
         num_scheduled_tokens={req_id: 8 for req_id in decodes},
         total_num_scheduled_tokens=16,
         scheduled_spec_decode_tokens={},
+        has_structured_output_requests=False,
     )
 
     state, uniform_tok_count = runner.gather_batch_req_state(scheduler_output, False)
     assert state is not None
     assert state.num_tokens == 16
     assert uniform_tok_count == 8
+    assert seen_eligible == []
 
     scheduler_output.scheduled_spec_decode_tokens = {
         req_id: [1, 2] for req_id in decodes
@@ -114,6 +127,7 @@ def test_adaptive_verification_sizes_only_batches_with_drafts():
     assert state is not None
     assert state.num_tokens == 12
     assert uniform_tok_count is None
+    assert seen_eligible == [True]
 
 
 def test_prompt_chunk_of_decode_query_len_is_not_uniform_decode():

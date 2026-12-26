@@ -285,7 +285,15 @@ def run_mixed_prefill_decode_warmup(
     max_prefill_len = model_runner.max_model_len - 1
     # The decode request verifies a full set of drafts, as in serving: some
     # backends allocate their largest decode workspace only to verify.
+    # Decode-only tree backends that cannot verify branching trees alongside
+    # prefill rows warm mixed batches with an ordinary 1-root decode row.
     num_spec_steps = model_runner.vllm_config.num_scheduled_spec_tokens
+    if (
+        num_spec_steps
+        and model_runner.spec_tree_inputs is not None
+        and not model_runner.supports_mixed_prefill_tree_verify
+    ):
+        num_spec_steps = 0
     decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
     num_draft_slots = _num_draft_slots(model_runner)
     if spread_prefills:
@@ -677,14 +685,37 @@ def warmup_kernels(
             _warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
+        # Dual Tree+Chain AV can dynamically switch into ordinary causal
+        # verification + linear RejectionSampler at runtime; compile filtered
+        # stochastic (FP32, mask=True), unfiltered temperature-only stochastic
+        # (FP32, mask=False), and greedy (model dtype, mask=False) kernels
+        # before JIT monitor activation.
+        if (
+            model_runner.speculator is not None
+            and model_runner.speculator.supports_dual_chain_mode
+        ):
+            with model_runner.ordinary_verify_warmup():
+                _warmup_kernels(
+                    model_runner, worker_execute_model, worker_sample_tokens
+                )
+                _warmup_kernels(
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                    # Unfiltered stochastic warmup (temp>0, no top_p/top_k mask).
+                    sampling_params_override=SamplingParams(temperature=0.7),
+                )
+                _warmup_kernels(
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                    greedy=True,
+                )
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
         adaptive_verification.warmup_budget_kernel()
-    acceptance_estimator = getattr(
-        model_runner.speculator, "acceptance_estimator", None
-    )
-    if acceptance_estimator is not None:
-        acceptance_estimator.warmup()
+    if model_runner.speculator is not None:
+        model_runner.speculator.warmup_estimators()
 
 
 def _warmup_kernels(
@@ -692,6 +723,7 @@ def _warmup_kernels(
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     greedy: bool = False,
+    sampling_params_override: SamplingParams | None = None,
 ) -> None:
     if model_runner.vllm_config.is_mm_encoder_only:
         return
@@ -704,9 +736,15 @@ def _warmup_kernels(
     prompt_len = decode_query_len + 1
     prompt_token_ids = list(range(prompt_len))
     # Upper bound on the decode steps built in `decode_steps` below.
+    warm_mixed_tree = (
+        not model_runner.is_pooling_model
+        and num_spec_steps > 0
+        and getattr(model_runner, "spec_tree_inputs", None) is not None
+        and bool(getattr(model_runner, "supports_mixed_prefill_tree_verify", True))
+    )
     num_decode_steps = 1
     if not model_runner.is_pooling_model:
-        num_decode_steps = 5 if num_spec_steps > 0 else 3
+        num_decode_steps = (6 if warm_mixed_tree else 5) if num_spec_steps > 0 else 3
     # Size the block allocation for the worst case: every request advancing
     # decode_query_len tokens on every decode step.
     decode_len = prompt_len + num_decode_steps * decode_query_len
@@ -770,9 +808,13 @@ def _warmup_kernels(
         pooling_params.verify(model_runner.model_config)
     else:
         sampling_params = (
-            SamplingParams(temperature=0)
-            if greedy
-            else SamplingParams.for_sampler_warmup()
+            sampling_params_override
+            if sampling_params_override is not None
+            else (
+                SamplingParams(temperature=0)
+                if greedy
+                else SamplingParams.for_sampler_warmup()
+            )
         )
         pooling_params = None
 
@@ -792,11 +834,15 @@ def _warmup_kernels(
         for i in range(num_reqs)
     ]
 
+    run_mixed_tree_step = warm_mixed_tree and num_reqs >= 2
+    initial_new_reqs = new_reqs[:-1] if run_mixed_tree_step else new_reqs
+    initial_req_ids = req_ids[:-1] if run_mixed_tree_step else req_ids
+
     prefill_output = SchedulerOutput.make_empty()
     prefill_output.num_spec_tokens_to_schedule = num_spec_steps
-    prefill_output.scheduled_new_reqs = new_reqs
-    prefill_output.num_scheduled_tokens = {rid: prompt_len for rid in req_ids}
-    prefill_output.total_num_scheduled_tokens = prompt_len * num_reqs
+    prefill_output.scheduled_new_reqs = initial_new_reqs
+    prefill_output.num_scheduled_tokens = {rid: prompt_len for rid in initial_req_ids}
+    prefill_output.total_num_scheduled_tokens = prompt_len * len(initial_req_ids)
 
     # Disable KV connector for warmup run.
     model_runner.kv_connector.set_disabled(True)
@@ -812,12 +858,13 @@ def _warmup_kernels(
             vocab_size = model_runner.model_config.get_vocab_size()
             bitmask_width = (vocab_size + 31) // 32
             grammar_bitmask = np.full(
-                (len(req_ids) * model_runner.decode_query_len, bitmask_width),
+                (len(initial_req_ids) * model_runner.decode_query_len, bitmask_width),
                 fill_value=-1,
                 dtype=np.int32,
             )
             grammar_output = GrammarOutput(
-                structured_output_request_ids=req_ids, grammar_bitmask=grammar_bitmask
+                structured_output_request_ids=initial_req_ids,
+                grammar_bitmask=grammar_bitmask,
             )
 
         worker_sample_tokens(grammar_output)
@@ -825,6 +872,42 @@ def _warmup_kernels(
         # Per-request state carried across the decode steps.
         req_computed = [prompt_len] * num_reqs
         req_blocks = [list(prefill_block_counts) for _ in range(num_reqs)]
+
+        if run_mixed_tree_step:
+            # Warm mixed prefill + tree decode so slot-masking and mixed
+            # dual-plane tree kernels compile before the JIT monitor activates,
+            # independent of FlashInfer or extensible KV cache sizing.
+            mixed_cached = CachedRequestData.make_empty()
+            mixed_cached.req_ids = [req_ids[0]]
+            mixed_cached.num_computed_tokens = [req_computed[0]]
+            mixed_cached.num_output_tokens = [1]
+            after0 = req_computed[0] + decode_query_len
+            deltas0 = [
+                block_count(after0, spec) - held
+                for spec, held in zip(kv_cache_groups, req_blocks[0])
+            ]
+            mixed_cached.new_block_ids = [
+                tuple(map(list, blocks.alloc(deltas0))) if any(deltas0) else None
+            ]
+            req_blocks[0] = [
+                held + delta for held, delta in zip(req_blocks[0], deltas0)
+            ]
+
+            mixed_output = SchedulerOutput.make_empty()
+            mixed_output.num_spec_tokens_to_schedule = num_spec_steps
+            mixed_output.scheduled_new_reqs = [new_reqs[-1]]
+            mixed_output.scheduled_cached_reqs = mixed_cached
+            mixed_output.num_scheduled_tokens = {
+                req_ids[0]: decode_query_len,
+                req_ids[-1]: prompt_len,
+            }
+            mixed_output.scheduled_spec_decode_tokens = {
+                req_ids[0]: [0] * num_spec_steps
+            }
+            mixed_output.total_num_scheduled_tokens = decode_query_len + prompt_len
+            worker_execute_model(mixed_output)
+            worker_sample_tokens(None)
+            req_computed[0] += decode_query_len
 
         def _run_decode_step(indices: list[int], spec_flags: list[bool]) -> None:
             """Decode `indices`, spec-decoding the ones flagged in `spec_flags`."""

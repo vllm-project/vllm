@@ -32,6 +32,8 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     # resolve_draft_dtype). DFlashSpeculator casts at the target/draft
     # boundary; drafts loaded without load_dflash_model opt out.
     runs_bf16_draft_with_fp16_target = True
+    supports_adaptive_verification = True
+    supports_skip_drafts = True
 
     def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
         from vllm.v1.worker.gpu.spec_decode.dflash2.config import (
