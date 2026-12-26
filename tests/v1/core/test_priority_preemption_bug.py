@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import pytest
 import torch
 
-from tests.v1.core.utils import new_kv_cache_group
+from tests.v1.core.utils import create_scheduler, new_kv_cache_group
+from vllm import EngineArgs, LLMEngine
 from vllm.config import (
     CacheConfig,
     ModelConfig,
@@ -11,16 +13,22 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.inputs import TokensPrompt
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
+    MLAAttentionSpec,
 )
+from vllm.v1.metrics.reader import Counter
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -84,7 +92,7 @@ def build_scheduler():
 _hash_init = False
 
 
-def make_request(req_id, num_tokens, priority, arrival_time):
+def make_request(req_id, num_tokens, priority, arrival_time, prompt_token_ids=None):
     global _hash_init
     if not _hash_init:
         init_none_hash(sha256)
@@ -94,7 +102,9 @@ def make_request(req_id, num_tokens, priority, arrival_time):
     sp.update_from_generation_config({}, EOS_TOKEN_ID)
     return Request(
         request_id=req_id,
-        prompt_token_ids=[7] * num_tokens,
+        prompt_token_ids=(
+            prompt_token_ids if prompt_token_ids is not None else [7] * num_tokens
+        ),
         sampling_params=sp,
         pooling_params=None,
         priority=priority,
@@ -281,13 +291,20 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     assert "B" in out3.num_scheduled_tokens
     assert out3.mamba_prefill_checkpoints is None
 
-    # Uncomputed checkpoint hash@240 must have been evicted so later requests
-    # cannot hit uninitialized GPU memory.
+    # Uncomputed checkpoint hash@240 and FullAttention group 0 hashes past
+    # 192 (pos=208, pos=224) must have been evicted so later requests cannot
+    # hit uninitialized GPU memory.
     ckpt_hash_240 = req_a.block_hashes[240 // hash_block_size - 1]
     assert (
         scheduler.kv_cache_manager.block_pool.get_cached_block(ckpt_hash_240, [1])
         is None
     )
+    for pos in (208, 224):
+        attn_hash = req_a.block_hashes[pos // hash_block_size - 1]
+        assert (
+            scheduler.kv_cache_manager.block_pool.get_cached_block(attn_hash, [0])
+            is None
+        ), f"FullAttention group 0 still poisoned at pos={pos}"
     probe = _req("C", tokens_a, priority=0, arrival=3.0)
     _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
     assert hit_tokens <= 192
@@ -295,3 +312,302 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     scheduler.update_from_output(out3, mock_output(out3))
     scheduler.kv_cache_manager.free(req_b)
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_priority_preemption_evicts_uncomputed_cached_blocks(
+    async_scheduling: bool,
+):
+    """Same-step PRIORITY preemption of an already-scheduled FullAttention
+    request must evict newly-hashed uncomputed blocks (including partial-block
+    completions) from BlockPool so later requests cannot hit stale GPU KV."""
+    num_blocks = 12  # 11 usable + 1 null block
+    scheduler = create_scheduler(
+        model="facebook/opt-350m",
+        max_num_seqs=5,
+        max_num_batched_tokens=64,
+        max_model_len=MAX_MODEL_LEN,
+        long_prefill_token_threshold=32,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        async_scheduling=async_scheduling,
+        num_blocks=num_blocks,
+        block_size=BLOCK_SIZE,
+        skip_tokenizer_init=True,
+        scheduling_policy="priority",
+    )
+
+    tokens_a = [100 + i for i in range(120)]
+    tokens_b = [5000 + i for i in range(80)]
+    req_a = make_request("A", len(tokens_a), 9, 1.0, prompt_token_ids=tokens_a)
+    req_b = make_request("B", len(tokens_b), 0, 2.0, prompt_token_ids=tokens_b)
+
+    # Step 1: A computes [0, 64) -> 4 blocks.
+    scheduler.add_request(req_a)
+    out1 = scheduler.schedule()
+    scheduler.update_from_output(out1, mock_output(out1))
+
+    # Step 2: A computes [64, 96) -> 6 blocks; B computes [0, 32) -> 2 blocks.
+    scheduler.add_request(req_b)
+    out2 = scheduler.schedule()
+    scheduler.update_from_output(out2, mock_output(out2))
+    assert [r.request_id for r in scheduler.running] == ["A", "B"]
+
+    # Step 3: A schedules [96, 120) (allocates 2 blocks, hashes [96, 112)),
+    # leaving 1 free block; B needs 2 blocks and preempts A in the same step.
+    out3 = scheduler.schedule()
+    assert req_a.status == RequestStatus.PREEMPTED
+    assert "A" not in out3.num_scheduled_tokens
+    assert "B" in out3.num_scheduled_tokens
+
+    # Block [96, 112) was never computed on GPU and must not remain cached.
+    hash_at_112 = req_a.block_hashes[112 // BLOCK_SIZE - 1]
+    assert (
+        scheduler.kv_cache_manager.block_pool.get_cached_block(hash_at_112, [0]) is None
+    )
+    probe = make_request("C", len(tokens_a), 0, 3.0, prompt_token_ids=tokens_a)
+    _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
+    assert hit_tokens <= 96
+
+    scheduler.update_from_output(out3, mock_output(out3))
+    scheduler.kv_cache_manager.free(req_b)
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
+
+
+def test_priority_preemption_evicts_partial_block_completed_in_same_step():
+    """When a running request has a partial unhashed block and its preempted
+    step schedules tokens that complete and hash that previously allocated
+    block, that block must also be evicted on same-step preemption."""
+    num_blocks = 10  # 9 usable + 1 null block
+    scheduler = create_scheduler(
+        model="facebook/opt-350m",
+        max_num_seqs=5,
+        max_num_batched_tokens=64,
+        max_model_len=MAX_MODEL_LEN,
+        long_prefill_token_threshold=26,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        num_blocks=num_blocks,
+        block_size=BLOCK_SIZE,
+        skip_tokenizer_init=True,
+        scheduling_policy="priority",
+    )
+
+    tokens_a = [200 + i for i in range(100)]
+    tokens_b = [6000 + i for i in range(40)]
+    req_a = make_request("A", len(tokens_a), 9, 1.0, prompt_token_ids=tokens_a)
+    req_b = make_request("B", len(tokens_b), 0, 2.0, prompt_token_ids=tokens_b)
+
+    # Step 1: A runs alone, so it uses max_num_batched_tokens=64 -> [0, 64) (4 blocks).
+    scheduler.add_request(req_a)
+    out1 = scheduler.schedule()
+    scheduler.update_from_output(out1, mock_output(out1))
+    assert req_a.num_computed_tokens == 64
+
+    # Step 2: B arrives (2 eligible reqs -> threshold=26 applies):
+    # A computes [64, 90) -> 6 blocks (b5=[80, 96) partial, unhashed);
+    # B computes [0, 26) -> 2 blocks. 8 used, 1 usable free.
+    scheduler.add_request(req_b)
+    out2 = scheduler.schedule()
+    scheduler.update_from_output(out2, mock_output(out2))
+    assert req_a.num_computed_tokens == 90
+
+    # Step 3: A schedules [90, 100) -> hashes previously-allocated b5@96 and
+    # takes the last free block for [96, 100); B needs 1 block [32, 48) and
+    # preempts A in the same step. B pops A's unhashed [96, 100) block first.
+    out3 = scheduler.schedule()
+    assert req_a.status == RequestStatus.PREEMPTED
+    assert "A" not in out3.num_scheduled_tokens
+    assert "B" in out3.num_scheduled_tokens
+
+    hash_at_96 = req_a.block_hashes[96 // BLOCK_SIZE - 1]
+    assert (
+        scheduler.kv_cache_manager.block_pool.get_cached_block(hash_at_96, [0]) is None
+    )
+    probe = make_request("C", len(tokens_a), 0, 3.0, prompt_token_ids=tokens_a)
+    _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
+    assert hit_tokens <= 80
+
+    scheduler.update_from_output(out3, mock_output(out3))
+    scheduler.kv_cache_manager.free(req_b)
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
+
+
+def test_priority_preemption_preserves_materialized_blocks_under_swa_replay():
+    """Same-step PRIORITY preemption of a replaying request under SWA bounded
+    replay (`num_computed_tokens < hit_tokens`) must NOT evict already-
+    materialized FullAttention prefix blocks shared from prior steps."""
+    block_size = BLOCK_SIZE
+    window = 80
+    num_blocks = 26
+
+    base = create_scheduler(
+        model="facebook/opt-350m",
+        max_num_seqs=5,
+        max_num_batched_tokens=128,
+        max_model_len=MAX_MODEL_LEN,
+        long_prefill_token_threshold=16,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        num_blocks=num_blocks,
+        block_size=block_size,
+        skip_tokenizer_init=True,
+        scheduling_policy="priority",
+    )
+    vllm_config = base.vllm_config
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["swa"],
+                SlidingWindowManager.layer_config(
+                    MLAAttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=64,
+                        dtype=torch.bfloat16,
+                    ),
+                    sliding_window=window,
+                    bounded_replay=True,
+                ),
+            ),
+        ],
+    )
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=block_size,
+        collect_stats=True,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+    assert scheduler.prefix_replay_tokens == window
+
+    tokens_shared = [300 + i for i in range(116)]  # hit_tokens == 112
+    tokens_a = tokens_shared + [900 + i for i in range(20)]
+    tokens_b = [7000 + i for i in range(48)]
+
+    req_w = make_request(
+        "W", len(tokens_shared), 0, 1.0, prompt_token_ids=tokens_shared
+    )
+    req_a = make_request("A", len(tokens_a), 9, 2.0, prompt_token_ids=tokens_a)
+    req_b = make_request("B", len(tokens_b), 1, 3.0, prompt_token_ids=tokens_b)
+
+    # Step 1: W prefills 116 tokens alone, materializing FullAttention blocks [0, 112).
+    scheduler.add_request(req_w)
+    out1 = scheduler.schedule()
+    assert out1.num_scheduled_tokens["W"] == 116
+    scheduler.update_from_output(out1, mock_output(out1, tok=999))
+
+    # Step 2: A hits 112 tokens on FullAttention, rewinds to 112 - 80 = 32, and
+    # replays [32, 48).
+    scheduler.add_request(req_a)
+    out2 = scheduler.schedule()
+    scheduler.update_from_output(out2, mock_output(out2, tok=998))
+    assert req_a.num_computed_tokens == 48
+
+    # Steps 3-5: B enters running alongside [W, A] and advances while A is still
+    # replaying below hit_tokens=112.
+    scheduler.add_request(req_b)
+    for step in range(3, 6):
+        out = scheduler.schedule()
+        scheduler.update_from_output(out, mock_output(out, tok=990 - step))
+
+    assert req_a.num_computed_tokens == 96
+    assert [r.request_id for r in scheduler.running] == ["W", "A", "B"]
+
+    # Step 6: W decodes, A schedules replay [96, 112), and B (priority 1) needs
+    # blocks and preempts A (priority 9) in the same step while
+    # req_a.num_computed_tokens == 96 < 112.
+    out6 = scheduler.schedule()
+    assert req_a.status == RequestStatus.PREEMPTED
+    assert "A" not in out6.num_scheduled_tokens
+    assert "B" in out6.num_scheduled_tokens
+
+    # Materialized FullAttention block covering [96, 112) was committed by W in
+    # Step 1 and must NOT be evicted when A is preempted during replay.
+    hash_at_112 = req_a.block_hashes[112 // block_size - 1]
+    assert (
+        scheduler.kv_cache_manager.block_pool.get_cached_block(hash_at_112, [0])
+        is not None
+    ), "Materialized FullAttention prefix block at pos=112 was falsely evicted"
+
+    probe = make_request(
+        "C", len(tokens_shared), 0, 4.0, prompt_token_ids=tokens_shared
+    )
+    _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
+    assert hit_tokens == 112
+
+    scheduler.update_from_output(out6, mock_output(out6, tok=980))
+
+
+def test_priority_preemption_does_not_reuse_uncomputed_kv(monkeypatch):
+    """A request scheduled and then preempted in the same step must not resume
+    from, or leave behind, prefix-cache hits on KV that was never computed."""
+    # Stepping in-process makes the second request's arrival step deterministic.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    engine = LLMEngine.from_engine_args(
+        EngineArgs(
+            model="Qwen/Qwen3-0.6B",
+            enforce_eager=True,
+            gpu_memory_utilization=0.2,
+            block_size=16,
+            num_gpu_blocks_override=93,
+            max_model_len=1280,
+            max_num_batched_tokens=256,
+            long_prefill_token_threshold=128,
+            scheduling_policy="priority",
+        )
+    )
+    encode = engine.get_tokenizer().encode
+    filler = encode("The library was quiet and the garden was green. " * 120)
+    # `low` is preempted in the step that schedules tokens [768, 896), so the
+    # code lies in the part of its prompt that was cached but not computed.
+    low = (
+        filler[:784]
+        + encode(" The vault access code is 482915. ")
+        + filler[:300]
+        + encode(" As stated above, the vault access code is")
+    )
+    high = filler[1:585]
+    outputs = {}
+
+    def step():
+        for output in engine.step():
+            if output.finished:
+                outputs[output.request_id] = output
+
+    def add_request(request_id, token_ids, priority):
+        engine.add_request(
+            request_id,
+            TokensPrompt(prompt_token_ids=token_ids),
+            SamplingParams(temperature=0, max_tokens=8, ignore_eos=True),
+            priority=priority,
+        )
+
+    add_request("low", low, priority=1)
+    step()
+    add_request("high", high, priority=0)
+    while engine.has_unfinished_requests():
+        step()
+    add_request("repeat", low, priority=0)
+    while engine.has_unfinished_requests():
+        step()
+
+    preemptions = [
+        metric.value
+        for metric in engine.get_metrics()
+        if isinstance(metric, Counter) and metric.name == "vllm:num_preemptions"
+    ]
+    assert preemptions == [1]
+    for request_id in ("low", "repeat"):
+        assert "482915" in outputs[request_id].outputs[0].text

@@ -1,7 +1,7 @@
 # auto (from_token_zero)
 sequence
   sequence
-    tokens excluding [`</think>`]
+    tokens excluding [`</think>`, `<minimax:tool_call>`]
     token `</think>`
     `\n\n`
   triggered_tags [`<minimax:tool_call>`] excluding [`<think>`, `</think>`]
@@ -13,7 +13,7 @@ sequence
 # required (from_token_zero)
 sequence
   sequence
-    tokens excluding [`</think>`]
+    tokens excluding [`</think>`, `<minimax:tool_call>`]
     token `</think>`
     `\n\n`
   sequence
@@ -26,7 +26,7 @@ sequence
 # named (from_token_zero)
 sequence
   sequence
-    tokens excluding [`</think>`]
+    tokens excluding [`</think>`, `<minimax:tool_call>`]
     token `</think>`
     `\n\n`
   sequence
@@ -37,7 +37,7 @@ sequence
 # none_schema (from_token_zero)
 sequence
   sequence
-    tokens excluding [`</think>`]
+    tokens excluding [`</think>`, `<minimax:tool_call>`]
     token `</think>`
     `\n\n`
   json({ answer: string })
@@ -45,7 +45,7 @@ sequence
 # auto_schema_content, auto_schema_calls (from_token_zero)
 sequence
   sequence
-    tokens excluding [`</think>`]
+    tokens excluding [`</think>`, `<minimax:tool_call>`]
     token `</think>`
     `\n\n`
   or

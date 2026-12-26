@@ -36,6 +36,7 @@ class ECFileIOCompletion:
     queue_time: float
     transfer_time: float
     error: str | None = None
+    file_not_found: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class _PendingJob:
     start_time: float | None = None
     transfer_time: float = 0.0
     error: str | None = None
+    file_not_found: bool = False
 
 
 class ECFileIOExecutor:
@@ -71,7 +73,7 @@ class ECFileIOExecutor:
         if n_read_threads <= 0 or n_write_threads <= 0:
             raise ValueError("filesystem I/O thread counts must be positive")
 
-        self._pool = DualQueueThreadPool(
+        self._pool: DualQueueThreadPool[int] = DualQueueThreadPool(
             n_read_threads=n_read_threads,
             n_write_threads=n_write_threads,
             thread_name_prefix="vllm_ec_fs",
@@ -183,6 +185,7 @@ class ECFileIOExecutor:
                     task_factory()
                 except Exception as exc:
                     with self._lock:
+                        job.file_not_found = isinstance(exc, FileNotFoundError)
                         job.error = f"{type(exc).__name__}: {exc}"
                     raise
                 finally:
@@ -211,6 +214,12 @@ class ECFileIOExecutor:
         """Return current pending counts, bytes, and oldest queue ages."""
         now = time.monotonic()
         with self._lock:
+            oldest_submit: dict[ECFileIOOperation, float] = {}
+            for job in self._pending.values():
+                if job.start_time is None:
+                    prev = oldest_submit.get(job.operation)
+                    if prev is None or job.submit_time < prev:
+                        oldest_submit[job.operation] = job.submit_time
             return ECFileIOStats(
                 pending_read_jobs=self._pending_read_jobs,
                 pending_read_bytes=self._pending_read_bytes,
@@ -218,9 +227,9 @@ class ECFileIOExecutor:
                 pending_write_bytes=self._pending_write_bytes,
                 pending_delete_jobs=self._pending_delete_jobs,
                 pending_delete_bytes=self._pending_delete_bytes,
-                oldest_read_queue_age=self._oldest_queue_age("read", now),
-                oldest_write_queue_age=self._oldest_queue_age("write", now),
-                oldest_delete_queue_age=self._oldest_queue_age("delete", now),
+                oldest_read_queue_age=now - oldest_submit.get("read", now),
+                oldest_write_queue_age=now - oldest_submit.get("write", now),
+                oldest_delete_queue_age=now - oldest_submit.get("delete", now),
             )
 
     def drain(self) -> None:
@@ -241,23 +250,24 @@ class ECFileIOExecutor:
             self._shutdown = True
 
     def _collect_completed(self) -> None:
-        for job_id, success, _ in self._pool.get_finished():
-            job = self._pending.pop(job_id, None)
+        for finished in self._pool.get_finished():
+            job = self._pending.pop(finished.job_id, None)
             if job is None:
                 continue
             self._decrement_pending(job.operation, job.file_size_bytes)
             assert job.start_time is not None
             self._completed.append(
                 ECFileIOCompletion(
-                    job_id=job_id,
+                    job_id=finished.job_id,
                     operation=job.operation,
                     cache_key=job.cache_key,
-                    success=success,
+                    success=finished.success,
                     file_size_bytes=job.file_size_bytes,
                     submit_time=job.submit_time,
                     queue_time=job.start_time - job.submit_time,
                     transfer_time=job.transfer_time,
                     error=job.error,
+                    file_not_found=job.file_not_found,
                 )
             )
 
@@ -286,12 +296,3 @@ class ECFileIOExecutor:
         else:
             self._pending_delete_jobs -= 1
             self._pending_delete_bytes -= file_size_bytes
-
-    def _oldest_queue_age(self, operation: ECFileIOOperation, now: float) -> float:
-        submit_times = (
-            job.submit_time
-            for job in self._pending.values()
-            if job.operation == operation and job.start_time is None
-        )
-        oldest_submit_time = min(submit_times, default=now)
-        return now - oldest_submit_time

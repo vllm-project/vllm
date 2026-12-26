@@ -136,8 +136,11 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        *,
+        pcp_max_num_segments: int | None = None,
     ) -> CompressorMetadata:
-        num_tokens = common_attn_metadata.slot_mapping.numel() // self.pcp_size
+        pcp_size = self.pcp_size if common_attn_metadata.pcp_partitioned else 1
+        num_tokens = common_attn_metadata.slot_mapping.numel() // pcp_size
         positions = common_attn_metadata.positions
         assert positions is not None
         token_to_req_indices = common_attn_metadata.token_to_req_indices(
@@ -161,12 +164,22 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             query_start_loc=common_attn_metadata.query_start_loc,
             token_to_req_indices=token_to_req_indices,
         )
-        if self.pcp_size > 1:
-            self._link_pcp_chunks(metadata, common_attn_metadata.num_reqs, positions)
+        if common_attn_metadata.pcp_partitioned:
+            self._link_pcp_chunks(
+                metadata,
+                common_attn_metadata.num_reqs,
+                positions,
+                pcp_max_num_segments=pcp_max_num_segments,
+            )
         return metadata
 
     def _link_pcp_chunks(
-        self, metadata: CompressorMetadata, num_reqs: int, positions: torch.Tensor
+        self,
+        metadata: CompressorMetadata,
+        num_reqs: int,
+        positions: torch.Tensor,
+        *,
+        pcp_max_num_segments: int | None = None,
     ) -> None:
         """Link ratio-2 groups split across PCP chunks and pick the ring writes.
 
@@ -174,8 +187,10 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         speculative decoding, retain a full ring so rejected tokens can roll back.
         """
         num_tokens = metadata.slot_mapping.numel()
-        # Equal on every rank, so the gathers line up.
         num_rows = min(num_tokens, 2 * self.vllm_config.scheduler_config.max_num_seqs)
+        if pcp_max_num_segments is not None:
+            assert num_reqs <= pcp_max_num_segments <= num_rows
+            num_rows = pcp_max_num_segments
         num_reqs = min(num_reqs, num_rows)
         query_start_loc = metadata.query_start_loc.long()
         starts = query_start_loc[:num_reqs].clamp(max=num_tokens - 1)
@@ -383,8 +398,9 @@ class DeepseekCompressor(nn.Module):
         prev_rows = prev_row_indices = ring_write_slots = None
         if self.state_cache is None:
             state_cache = query_start_loc = token_to_req_indices = None
-            slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
-            if self.pcp_size > 1:
+            cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+            slot_mapping = cache_metadata.slot_mapping
+            if cache_metadata.pcp_partitioned:
                 slot_mapping = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
         else:
             state_metadata = cast(
@@ -394,8 +410,7 @@ class DeepseekCompressor(nn.Module):
             slot_mapping = state_metadata.slot_mapping
             query_start_loc = state_metadata.query_start_loc
             token_to_req_indices = state_metadata.token_to_req_indices
-            if self.pcp_size > 1:
-                assert state_metadata.gather_tokens is not None
+            if state_metadata.gather_tokens is not None:
                 prev_rows = get_pcp_group().all_gather(
                     kv_score[state_metadata.gather_tokens], dim=0
                 )
@@ -403,12 +418,14 @@ class DeepseekCompressor(nn.Module):
                 ring_write_slots = state_metadata.ring_write_slots
 
         kv_cache = kv_slot_mapping = cos_sin_cache = None
-        if rotary_emb is not None and self.pcp_size == 1:
-            main_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
-            main_slots = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
-            if main_cache.dtype == torch.uint8 and main_cache.shape[-1] == 584:
-                kv_cache, kv_slot_mapping = main_cache, main_slots
-                cos_sin_cache = rotary_emb.cos_sin_cache
+        if rotary_emb is not None:
+            cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+            if not cache_metadata.pcp_partitioned:
+                main_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
+                main_slots = cache_metadata.slot_mapping
+                if main_cache.dtype == torch.uint8 and main_cache.shape[-1] == 584:
+                    kv_cache, kv_slot_mapping = main_cache, main_slots
+                    cos_sin_cache = rotary_emb.cos_sin_cache
 
         latent = torch.empty(
             kv_score.shape[0],

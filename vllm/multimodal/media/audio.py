@@ -17,11 +17,7 @@ from vllm.utils.import_utils import PlaceholderModule
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import MiB_bytes
 from vllm.utils.serial_utils import tensor2base64
-from vllm.utils.sparse_utils import (
-    check_sparse_tensor_invariants_threadsafe,
-    load_torch_payload,
-    safe_to_dense,
-)
+from vllm.utils.sparse_utils import load_torch_payload
 
 from .base import MediaDecodedBudget, MediaIO
 
@@ -202,6 +198,10 @@ def load_audio_pyav(
                         chunks.append(arr)
                 else:
                     arr = frame.to_ndarray()
+                    if not frame.format.is_planar:
+                        # Packed frames are (1, samples * channels) with
+                        # interleaved channels; deinterleave to (channels, samples).
+                        arr = arr.reshape(-1, frame.layout.nb_channels).T
                     total_samples += arr.shape[-1]
                     total_decode_bytes += arr.nbytes
                     chunks.append(arr)
@@ -441,8 +441,9 @@ def load_audio_torchcodec(
 
     if mono and audio.ndim > 1:
         # Same reduction as load_audio_pyav, so both backends agree at the
-        # native sample rate, which is what AudioMediaIO requests.
-        audio = np.mean(audio, axis=0)
+        # native sample rate, which is what AudioMediaIO requests. The mean
+        # over a single channel is that channel, so skip the pass over it.
+        audio = audio[0] if audio.shape[0] == 1 else np.mean(audio, axis=0)
 
     return audio, out_sr
 
@@ -718,9 +719,7 @@ class AudioEmbeddingMediaIO(MediaIO[torch.Tensor]):
         return self.load_bytes(pybase64.b64decode(data, validate=True))
 
     def load_file(self, filepath: Path) -> torch.Tensor:
-        with check_sparse_tensor_invariants_threadsafe():
-            tensor = torch.load(filepath, weights_only=True)
-            return safe_to_dense(tensor, parameter="audio_embeds")
+        return self.load_bytes(filepath.read_bytes())
 
     def encode_base64(self, media: torch.Tensor) -> str:
         return tensor2base64(media)

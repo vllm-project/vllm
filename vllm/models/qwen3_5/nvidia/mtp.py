@@ -11,15 +11,13 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms
-from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
-    fused_allreduce_gemma_rms_norm,
-)
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload import weight_update_active
 from vllm.model_executor.models.interfaces import (
     LocalArgmaxMixin,
     MultiModalEmbeddings,
@@ -141,6 +139,10 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         if mtp_layer.mlp_output_is_partial:
             # The MTP layer's MLP/MoE output is an un-reduced TP partial;
             # fuse its all-reduce into the final norm.
+            from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                fused_allreduce_gemma_rms_norm,
+            )
+
             hidden_states, _ = fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.norm
             )
@@ -258,18 +260,29 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        num_mtp_weights = 0
+
         def remap_weight_names(weights):
+            nonlocal num_mtp_weights
             for name, weight in weights:
                 if self.is_unused_checkpoint_weight(name):
                     continue
                 if name.startswith("mtp."):
+                    num_mtp_weights += 1
                     name = name.replace("mtp.", "model.")
                 elif "embed_tokens" in name:
                     name = name.replace("language_model.", "")
                 yield name, weight
 
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(remap_weight_names(weights))
+        loaded_params = loader.load_weights(remap_weight_names(weights))
+        # A weight update may send the MTP weights in another call.
+        if num_mtp_weights == 0 and not weight_update_active():
+            raise ValueError(
+                "MTP speculative decoding needs the checkpoint's `mtp.*` weights, "
+                "but it has none (quantization tools may drop them)"
+            )
+        return loaded_params
 
 
 class Qwen3_5MoeMTP(Qwen3_5MTP, QwenNextMixtureOfExperts):

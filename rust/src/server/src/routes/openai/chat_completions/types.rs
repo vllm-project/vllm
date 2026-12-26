@@ -131,7 +131,7 @@ pub struct ChatCompletionRequest {
     pub repetition_penalty: Option<f32>,
 
     /// Length penalty for beam search
-    pub length_penalty: Option<f32>,
+    pub length_penalty: Option<f64>,
 
     /// Specific token IDs to use as stop conditions
     pub stop_token_ids: Option<Vec<u32>>,
@@ -241,8 +241,7 @@ pub struct ChatCompletionRequest {
     /// Include token IDs alongside generated text
     pub return_token_ids: Option<bool>,
 
-    /// Include the chat-templated prompt string in the response. Not supported
-    /// yet.
+    /// Include the chat-templated prompt string in the response.
     pub return_prompt_text: Option<bool>,
 
     /// Include the weight-version spans that sampled each choice's output

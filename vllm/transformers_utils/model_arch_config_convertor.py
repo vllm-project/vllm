@@ -265,6 +265,7 @@ class ModelArchConfigConvertorBase:
                         "FP8",
                         "FP8_PER_CHANNEL_PER_TOKEN",
                         "FP8_PB_WO",
+                        "W8A16_FP8",
                     }:
                         quant_cfg["quant_method"] = "modelopt"
                     elif quant_algo_upper == "NVFP4":
@@ -325,6 +326,7 @@ class ModelArchConfigConvertorBase:
             "deepseek_v4",
             "deepseek_v41",
             "dots3_note",
+            "eka_v1",
             "deepseek_mtp",
             "k3_dspark",
             "glm5_next",
@@ -384,6 +386,7 @@ class ModelArchConfigConvertorBase:
             "bagel",
             "gemma3",
             "molmo2",
+            "molmo3",
             "moondream3",
             "paligemma",
             "shieldgemma2",
@@ -486,6 +489,8 @@ class ModelArchConfigConvertorBase:
 
 
 class CohereAsrModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    # Version-2 checkpoints (model_type cohere_asr_v2) use the base convertor:
+    # their Transformers config carries the standard attention fields.
     def get_vocab_size(self) -> int:
         return self.hf_text_config.head["num_classes"]
 
@@ -640,6 +645,27 @@ class MimoV2ModelArchConfigConvertor(ModelArchConfigConvertorBase):
         _strip_mimo_v2_attention_chunk_size(hf_config, hf_text_config)
 
 
+def _select_joint_schema_head(
+    hf_config: PreTrainedConfig, revision: str | None, architecture: str
+) -> bool:
+    """Route a checkpoint that ships a Clef joint schema head to `architecture`.
+
+    Clef checkpoints keep their backbone's config and add the head's config
+    file. Mutate hf_config (like the deepseek_v4/mimo_v2 rewrites above)
+    because model-class resolution reads hf_config.architectures.
+    """
+    model_path = hf_config.name_or_path
+    if not model_path or not file_or_path_exists(
+        model_path, "joint_head_config.json", revision
+    ):
+        return False
+    hf_config.architectures = [architecture]
+    hf_config.joint_head_config = get_hf_file_to_dict(
+        "joint_head_config.json", model_path, revision
+    )
+    return True
+
+
 class Qwen3_5ModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def __init__(
         self,
@@ -650,15 +676,12 @@ class Qwen3_5ModelArchConfigConvertor(ModelArchConfigConvertorBase):
         if getattr(hf_config, "architectures", None) == [
             "Qwen3_5ForConditionalGeneration"
         ]:
-            model_path = hf_config.name_or_path
-            if model_path and file_or_path_exists(
-                model_path, "joint_head_config.json", revision
-            ):
-                hf_config.architectures = ["ClefFlashForJointSchema"]
-                hf_config.joint_head_config = get_hf_file_to_dict(
-                    "joint_head_config.json", model_path, revision
+            if (
+                not _select_joint_schema_head(
+                    hf_config, revision, "ClefFlashForJointSchema"
                 )
-            elif getattr(hf_config, "modeling_overrides", None) is not None:
+                and getattr(hf_config, "modeling_overrides", None) is not None
+            ):
                 hf_config.architectures = ["Qwen3_5ForSlotDecision"]
         elif getattr(hf_config, "architectures", None) == ["Qwen3_5Model"]:
             # Decision 3.0 checkpoints are a bare backbone plus a code readout
@@ -681,21 +704,25 @@ class Qwen3OmniMoeModelArchConfigConvertor(ModelArchConfigConvertorBase):
         hf_text_config: PreTrainedConfig,
         revision: str | None = None,
     ):
-        # Clef-Omni keeps Qwen3-Omni's config and adds a joint schema head;
-        # route to its wrapper class when the head's config file is present.
-        # Mutate hf_config (like the deepseek_v4/mimo_v2 rewrites above)
-        # because model-class resolution reads hf_config.architectures.
         if getattr(hf_config, "architectures", None) == [
             "Qwen3OmniMoeThinkerForConditionalGeneration"
         ]:
-            model_path = hf_config.name_or_path
-            if model_path and file_or_path_exists(
-                model_path, "joint_head_config.json", revision
-            ):
-                hf_config.architectures = ["ClefOmniForJointSchema"]
-                hf_config.joint_head_config = get_hf_file_to_dict(
-                    "joint_head_config.json", model_path, revision
-                )
+            _select_joint_schema_head(hf_config, revision, "ClefOmniForJointSchema")
+        super().__init__(hf_config, hf_text_config, revision)
+
+
+class Qwen4ExpModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def __init__(
+        self,
+        hf_config: PreTrainedConfig,
+        hf_text_config: PreTrainedConfig,
+        revision: str | None = None,
+    ):
+        if getattr(hf_config, "architectures", None) in (
+            ["Qwen4MoeForConditionalGeneration"],
+            ["Qwen4ExpForConditionalGeneration"],
+        ):
+            _select_joint_schema_head(hf_config, revision, "Clef2ForJointSchema")
         super().__init__(hf_config, hf_text_config, revision)
 
 
@@ -902,6 +929,7 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "qwen3_5_mtp": Qwen3_5MTPModelArchConfigConvertor,
     "qwen3_omni_moe_thinker": Qwen3OmniMoeModelArchConfigConvertor,
     "qwen3_next_mtp": Qwen3NextMTPModelArchConfigConvertor,
+    "qwen4_exp": Qwen4ExpModelArchConfigConvertor,
     "qwen4_exp_mtp": Qwen4ExpMTPModelArchConfigConvertor,
     "step3p5_mtp": Step3p5MTPModelArchConfigConvertor,
     "timm_wrapper": TerratorchModelArchConfigConvertor,

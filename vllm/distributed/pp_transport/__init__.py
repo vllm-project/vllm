@@ -4,6 +4,7 @@
 the next stage (NCCL, or an alternative selected by `VLLM_PP_TRANSPORT`), and the
 last stage's per-step broadcasts to the earlier stages."""
 
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -181,31 +182,50 @@ class PPBroadcast(ABC):
     def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
         """Other ranks: receive this step's tensors into new ones of `shapes`."""
 
+    def can_defer_recv(self) -> bool:
+        """Whether the next `recv` may be posted after the last rank's sends of
+        later steps."""
+        return False
+
 
 class NcclBroadcast(PPBroadcast):
-    """`PPBroadcast` over a device process group."""
+    """`PPBroadcast` over the PP broadcast group."""
 
-    def __init__(
-        self,
-        group: torch.distributed.ProcessGroup,
-        src: int,
-        specs: dict[str, BroadcastSpec],
-        device: torch.device,
-    ) -> None:
-        self.group, self.src, self.device = group, src, device
+    def __init__(self, specs: dict[str, BroadcastSpec], device: torch.device) -> None:
+        self.device = device
         self.dtypes = {k: dtype for k, (dtype, _) in specs.items()}
+        # The device group of the last `recv`, which a platform may re-create.
+        self._recv_group: weakref.ref[torch.distributed.ProcessGroup] | None = None
+
+    def can_defer_recv(self) -> bool:
+        from vllm.distributed.parallel_state import get_pp_broadcast_group
+
+        # CPU and XPU broadcasts block the host and must precede the next send.
+        # The first receive on a device group initializes its communicator;
+        # deferring it can block an activation send on a peer that has not
+        # joined yet.
+        group = get_pp_broadcast_group().device_group
+        received = self._recv_group is not None and self._recv_group() is group
+        return self.device.type not in ("cpu", "xpu") and received
 
     def send(self, tensors: dict[str, torch.Tensor]) -> None:
+        from vllm.distributed.parallel_state import get_pp_broadcast_group
+
+        group = get_pp_broadcast_group()
         for t in tensors.values():
-            torch.distributed.broadcast(t.contiguous(), src=self.src, group=self.group)
+            group.broadcast(t.contiguous(), src=group.world_size - 1)
 
     def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
+        from vllm.distributed.parallel_state import get_pp_broadcast_group
+
+        group = get_pp_broadcast_group()
+        self._recv_group = weakref.ref(group.device_group)
         out = {
             k: torch.empty(shape, dtype=self.dtypes[k], device=self.device)
             for k, shape in shapes.items()
         }
         for t in out.values():
-            torch.distributed.broadcast(t, src=self.src, group=self.group)
+            group.broadcast(t, src=group.world_size - 1)
         return out
 
 
@@ -216,7 +236,8 @@ def create_pp_transport(
 ) -> PPTransport | None:
     """Collective over the PP group. Returns None without PP, and NCCL under
     "nccl", under "auto" on ROCm, or under "auto" when copy engines are not
-    usable on some rank; every rank makes the same choice.
+    usable on some rank; every rank makes the same choice. "mori_io" is never
+    chosen automatically.
 
     Args:
         vllm_config: The engine config.
@@ -239,6 +260,10 @@ def create_pp_transport(
     mode = envs.VLLM_PP_TRANSPORT
     if mode == "nccl":
         return NcclTransport(pp_group, specs)
+    if mode == "mori_io":
+        from vllm.distributed.pp_transport.mori_io import MoriIOTransport
+
+        return MoriIOTransport(pp_group, persistent, specs)
     from vllm.distributed.pp_transport.copy_engine import (
         CopyEngineTransport,
         CopyEngineUnavailable,

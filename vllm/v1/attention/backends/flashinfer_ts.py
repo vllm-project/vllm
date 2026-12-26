@@ -61,7 +61,6 @@ if TYPE_CHECKING:
 _TS_PAGE_SIZES = (16, 32, 64, 128)
 _TS_HEAD_DIMS = (64, 128, 256)
 _TS_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
-_TS_MAX_HEAD_RATIO = 128
 
 
 def _require_prims_ts():

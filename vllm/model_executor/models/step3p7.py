@@ -9,7 +9,7 @@ from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 
 from .interfaces import supports_pp
-from .step3_vl import Step3VLForConditionalGeneration
+from .step3_vl import Step3VLForConditionalGeneration, build_step3_input_norm
 from .step_vl import PerceptionEncoder
 from .utils import WeightsMapper, init_vllm_registered_model, maybe_prefix
 from .vision import run_dp_sharded_vision_model
@@ -53,6 +53,7 @@ class Step3p7ForConditionalGeneration(Step3VLForConditionalGeneration):
                 get_act_fn(config.vision_config.hidden_act),
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "vision_model"),
+                input_norm=build_step3_input_norm(multimodal_config),
             )
             self.vit_large_projector = ColumnParallelLinear(
                 config.vision_config.width * 4,

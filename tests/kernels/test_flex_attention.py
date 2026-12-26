@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from tests.utils import set_random_seed
+from tests.utils import set_random_seed, spawn_new_process_for_each_test
 from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
@@ -208,7 +208,9 @@ def windowed_causal_mask_mod(b, h, q_idx, kv_idx):
     not torch.cuda.is_available(),
     reason="CUDA not available",
 )
+@spawn_new_process_for_each_test
 def test_flex_attention_custom_mask_full_cudagraphs(vllm_runner, monkeypatch):
+    # The mask patch requires an in-process engine. Release its CUDA state on exit.
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setattr(
         Attention,

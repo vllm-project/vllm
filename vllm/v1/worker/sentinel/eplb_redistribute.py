@@ -23,7 +23,7 @@ from vllm.logger import init_logger
 from vllm.v1.worker.sentinel.expert_reload import _placement_weight_loader
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.distributed.eplb.eplb_state import EplbState
 
 logger = init_logger(__name__)
 
@@ -264,17 +264,21 @@ def reload_experts_from_disk(
     )
 
 
-def reset_eplb_async_state(model_runner: GPUModelRunner) -> None:
+def reset_eplb_async_state(eplb_state: EplbState | None) -> None:
     """Clear stale EPLB async state after fault or scale-down."""
-    eplb_state = model_runner.eplb_state
     if eplb_state is None:
         return
 
-    # Increment the epoch first, so an async worker that publishes a result
-    # after this point sees the change and discards it.
-    eplb_state.ft_reset_epoch += 1
+    # Stop first, so a cycle that starts after the epoch change transfers
+    # nothing.
     for ms in eplb_state.model_states.values():
         ms.rebalanced = False
+    # Increment the epoch before the sweep, so an async worker that publishes
+    # a result or stores an error after this point sees the change and
+    # discards it.
+    eplb_state.ft_reset_epoch += 1
+    eplb_state.async_worker_recoverable_error = None
+    for ms in eplb_state.model_states.values():
         result = ms.pending_result
         ms.pending_result = None
         if result is not None:

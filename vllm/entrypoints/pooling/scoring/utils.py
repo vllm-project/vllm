@@ -207,7 +207,7 @@ def _ensure_str(content: list[ConversationMessage]) -> str:
     assert len(content) == 1
     prompt = content[0]["content"]
     if prompt is not None and isinstance(prompt, str):
-        return cast(str, prompt)
+        return prompt
     raise ValueError(f"Only string content is supported, but got {content}.")
 
 

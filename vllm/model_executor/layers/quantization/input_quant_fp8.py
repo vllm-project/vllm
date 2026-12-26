@@ -6,6 +6,7 @@ import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
@@ -122,6 +123,8 @@ class QuantFP8(CustomOp):
             and scale_ub.numel() == 1
         )
 
+        if scale is None:
+            scale = self._padding_masked_scale(x)
         return ops.scaled_fp8_quant(
             x,
             scale,
@@ -151,6 +154,8 @@ class QuantFP8(CustomOp):
         if use_aiter_per_group_quant:
             return rocm_aiter_ops.group_fp8_quant(x, self.group_size)
         if use_aiter_per_tensor_quant:
+            if scale is None:
+                scale = self._padding_masked_scale(x)
             return rocm_aiter_ops.per_tensor_quant(x, _FP8_DTYPE, scale)
         if use_aiter_per_token_quant:
             return rocm_aiter_ops.per_token_quant(x, _FP8_DTYPE, scale)
@@ -200,6 +205,8 @@ class QuantFP8(CustomOp):
         )
 
         if scale is None:
+            scale = self._padding_masked_scale(x)
+        if scale is None:
             if self.group_shape == GroupShape.PER_TOKEN:
                 x_max = x.abs().amax(dim=-1)
                 x_max = x_max.unsqueeze(-1).to(torch.float32)
@@ -230,6 +237,21 @@ class QuantFP8(CustomOp):
 
         return out, scale
 
+    def _padding_masked_scale(self, x: torch.Tensor) -> torch.Tensor | None:
+        """Dynamic per-tensor scale over the non-padding rows of x.
+
+        CUDA graph padding rows hold undefined values, which must not set the
+        scale shared with the real tokens. None when no padding mask matches x.
+        """
+        if not self.group_shape.is_per_tensor() or not is_forward_context_available():
+            return None
+        is_padding = get_forward_context().is_padding
+        if is_padding is None or is_padding.shape[0] != x.shape[0]:
+            return None
+        row_max = torch.linalg.vector_norm(x, float("inf"), dim=-1)
+        x_max = row_max.masked_fill(is_padding, 0.0).max().to(torch.float32)
+        return (x_max / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR).view(1)
+
     def _quantize_group_native(
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -243,7 +265,12 @@ class QuantFP8(CustomOp):
             x = F.pad(x, (0, padding), mode="constant", value=0.0)
 
         x_grouped = x.view(-1, num_groups, self.group_size)
-        absmax = x_grouped.abs().amax(dim=-1, keepdim=True).float()
+        x_abs = x_grouped.abs()
+        if current_platform.is_cuda():
+            # Match the CUDA kernel's fmaxf. NaNs in CUDA graph padding
+            # would otherwise reach DeepGEMM's UE8M0 packer.
+            x_abs = x_abs.nan_to_num(nan=0.0, posinf=float("inf"))
+        absmax = x_abs.amax(dim=-1, keepdim=True).float()
         scales_raw = (absmax / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR)
         scales = (
             torch.exp2(torch.ceil(torch.log2(scales_raw)))

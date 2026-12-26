@@ -8,7 +8,6 @@ Covers:
 - _optimize_hf_multimodal_tower Gemma4VisionAttention component swap
 - Batched vision pooler for image and video inputs (including identity pooling)
 - _get_device_memory_info OOT/meta/CPU safety and error propagation
-- _clear_mm_prefix_for_full_attn_layers memoization and clearing logic
 """
 
 from __future__ import annotations
@@ -207,63 +206,6 @@ def test_vision_attention_component_swap(default_vllm_config):
 
     # 3. Global transformers module function is untouched
     assert modeling_gemma4.apply_multidimensional_rope is orig_rope_fn
-
-
-def test_clear_mm_prefix_for_full_attn_layers_memoization():
-    """Verify _clear_mm_prefix_for_full_attn_layers correctly filters full attention
-    layers, memoizes lookup keys, and handles cache eviction."""
-
-    class DummyModel:
-        def __init__(self):
-            self._full_attn_layer_idxs = frozenset([0, 2])
-            self._cached_full_attn_layer_names = {}
-
-    dummy = DummyModel()
-    clear_func = (
-        Gemma4ForConditionalGeneration._clear_mm_prefix_for_full_attn_layers.__get__(
-            dummy
-        )
-    )
-
-    class MockMetadata:
-        def __init__(self, prefix):
-            self.mm_prefix_range = prefix
-            self.mm_prefix_range_tensor = prefix
-            self.mm_prefix_query_range_tensor = prefix
-
-    layer_metadata = {
-        "model.layers.0.self_attn": MockMetadata([0, 10]),
-        "model.layers.1.self_attn": MockMetadata([0, 10]),  # sliding layer
-        "model.layers.2.self_attn": MockMetadata([0, 10]),
-    }
-
-    mock_fc = MagicMock()
-    mock_fc.attn_metadata = layer_metadata
-
-    with patch("vllm.forward_context.get_forward_context", return_value=mock_fc):
-        clear_func()
-
-        # Layers 0 and 2 should have prefixes cleared
-        assert layer_metadata["model.layers.0.self_attn"].mm_prefix_range is None
-        assert layer_metadata["model.layers.2.self_attn"].mm_prefix_range is None
-        # Layer 1 (sliding window) must retain its prefix
-        assert layer_metadata["model.layers.1.self_attn"].mm_prefix_range == [0, 10]
-
-        # Verify memoization
-        keys_tuple = tuple(layer_metadata.keys())
-        assert keys_tuple in dummy._cached_full_attn_layer_names
-        cached = dummy._cached_full_attn_layer_names[keys_tuple]
-        assert "model.layers.0.self_attn" in cached
-        assert "model.layers.2.self_attn" in cached
-        assert "model.layers.1.self_attn" not in cached
-
-        # Verify cache bounding: simulate 9 different key sets
-        for i in range(9):
-            dummy_dict = {f"model.layers.{i}.self_attn": MockMetadata([0, 5])}
-            mock_fc.attn_metadata = dummy_dict
-            clear_func()
-
-        assert len(dummy._cached_full_attn_layer_names) <= 8
 
 
 def test_batched_vision_pooler_image_and_video_processing():

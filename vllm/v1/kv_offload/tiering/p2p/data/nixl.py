@@ -36,6 +36,7 @@ version gate, the way `capture_telemetry` does.
 from __future__ import annotations
 
 import itertools
+import os
 import threading
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -46,8 +47,10 @@ import numpy as np
 from vllm.distributed.nixl_utils import NixlWrapper as _NixlAgent
 from vllm.distributed.nixl_utils import nixl_agent_config as _NixlAgentConfig
 from vllm.logger import init_logger
+from vllm.v1.kv_offload.tiering.nixl_params import to_nixl_param
 from vllm.v1.kv_offload.tiering.p2p.data.base import (
     CancelMode,
+    ConnectCompatField,
     DataTransport,
     PollResult,
 )
@@ -63,6 +66,17 @@ _EMPTY_POLL_RESULT: PollResult = PollResult(done=(), failed=())
 # a peer (see "Failure model" in data/base.py).
 _MAX_CONSECUTIVE_TRANSFER_FAILURES = 3
 
+# UCX settings for the UCX-only agent, one KEY=VALUE per ','-separated item
+# (NIXL splits on ',', so a value cannot contain one).
+# - TLS=^rc_gda: the tier moves host memory only. UCX otherwise also wires up
+#   rc_gda GPU lanes to every peer, and their connect fails after a peer stalls
+#   or is replaced, leaving that peer unreachable until restart.
+# - REG_NONBLOCK_MEM_TYPES= (empty): pin the registered host region. UCX's
+#   ucx.conf turns on on-demand-paging registration of host memory on NVIDIA
+#   Grace and Vera CPUs, so pulls page-fault through the NIC. Empty is already
+#   the default on other CPUs.
+_UCX_ENGINE_CONFIG = "TLS=^rc_gda,REG_NONBLOCK_MEM_TYPES="
+
 # NIXL errors that fault the peer's registration at once, even when raised
 # at submission, by exception name → status: the remote endpoint is gone,
 # or the remote agent is unknown.
@@ -70,6 +84,26 @@ _PEER_FAULT_ERRORS = {
     "nixlRemoteDisconnectError": "NIXL_ERR_REMOTE_DISCONNECT",
     "nixlNotFoundError": "NIXL_ERR_NOT_FOUND",
 }
+
+# UCX backend init params the transport owns, so user-provided
+# `ucx_backend_params` may not override them:
+#   - engine_config carries the load-bearing "TLS=^rc_gda" (see _init);
+#   - num_threads is the tier's first-class `num_threads` option;
+#   - num_workers would break the one-shared-UCX-worker invariant the
+#     threading model above relies on.
+_RESERVED_UCX_BACKEND_PARAMS = frozenset(
+    {"engine_config", "num_threads", "num_workers"}
+)
+
+# ConnectMsg wire key of the UCX error handling mode — the one connect-compat
+# field this transport declares (see DataTransport.connect_compat_fields).
+UCX_ERROR_HANDLING_MODE_KEY = "ucx_error_handling_mode"
+
+# NIXL's config setting for the UCX error handling mode. NIXL consults it
+# before the backend param and uses it when it parses, so it decides the mode
+# the process runs. The handshake must advertise that mode, not only the
+# configured param.
+_ENV_UCX_ERROR_HANDLING_MODE = "NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE"
 
 
 def _peer_fault_status(exc: Exception) -> str | None:
@@ -134,11 +168,28 @@ class NixlTransport(DataTransport):
         config_fields: dict | None = None,
         backends: list[str] | None = None,
         num_threads: int = 4,
+        ucx_backend_params: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(view, config_fields=config_fields)
         self._agent_name = agent_name
         self._backends = list(backends) if backends else ["UCX"]
         self._num_threads = num_threads
+        self._ucx_backend_params = self._validate_ucx_backend_params(
+            ucx_backend_params, self._backends
+        )
+        # NIXL lets the environment override the backend param, so this is the
+        # mode the process runs and the handshake advertises.
+        self._ucx_error_handling_mode = self._effective_ucx_error_handling_mode()
+        if self._ucx_only and self._ucx_error_handling_mode == "none":
+            logger.warning(
+                "NixlTransport %s: ucx_error_handling_mode=none disables "
+                "the UCX endpoint error handler, so a peer dying mid-"
+                "transfer no longer surfaces as NIXL_ERR_REMOTE_DISCONNECT. "
+                "Peer failures are then detected only by the control-plane "
+                "heartbeat, and a stalled transfer holds its blocks until "
+                "the retained-transfer deadline.",
+                self._agent_name,
+            )
         self._agent: Any = None
         self._reg: Any = None
         self._local_dlist: Any = None
@@ -182,6 +233,76 @@ class NixlTransport(DataTransport):
     def available(self) -> bool:
         return self._agent is not None
 
+    @property
+    def _ucx_only(self) -> bool:
+        return all(backend == "UCX" for backend in self._backends)
+
+    def _effective_ucx_error_handling_mode(self) -> str:
+        """The mode the handshake advertises: the env override, else the param."""
+        override = os.environ.get(_ENV_UCX_ERROR_HANDLING_MODE)
+        if override:
+            return override
+        return self._ucx_backend_params.get(UCX_ERROR_HANDLING_MODE_KEY, "peer")
+
+    @property
+    def connect_compat_fields(self) -> dict[str, ConnectCompatField]:
+        """The UCX error handling mode, which peers must agree on.
+
+        UCX wireup rejects endpoints whose modes differ (UCS_ERR_UNSUPPORTED,
+        "asymmetric endpoint configuration") on every transport, including
+        cross-host tcp, so the mode is a connect-compat field rather than
+        left to fail at first transfer. The advertised value follows NIXL's
+        precedence: a NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE override, else the
+        configured param. An override NIXL cannot parse is advertised as
+        given, so it fails the peer check instead of being silently ignored.
+        Peers that omit the field predate it and run UCX's default "peer".
+        """
+        if not self._ucx_only:
+            return {}
+        return {
+            UCX_ERROR_HANDLING_MODE_KEY: ConnectCompatField(
+                value=self._ucx_error_handling_mode,
+                absent_default="peer",
+            )
+        }
+
+    def _validate_ucx_backend_params(
+        self, params: dict[str, Any] | None, backends: list[str]
+    ) -> dict[str, str]:
+        """Check user UCX params and render them as NIXL param strings.
+
+        Raises:
+            ValueError: If `params` is not a dict, overrides a key the
+                transport owns, or is set while a non-UCX backend is also
+                requested (the UCX backend is then created inside NIXL,
+                where these params never reach).
+
+        """
+        if params is None:
+            return {}
+        if not isinstance(params, dict):
+            raise ValueError(
+                f"ucx_backend_params must be a dict, got {type(params).__name__}"
+            )
+        # JSON null means unset: drop the key rather than render "None",
+        # which would pass an equal-value handshake on both sides and then
+        # fail at UCX wireup with an opaque error.
+        params = {key: value for key, value in params.items() if value is not None}
+        if params and any(b != "UCX" for b in backends):
+            raise ValueError(
+                "ucx_backend_params is only supported with UCX-only "
+                "backends; with a non-UCX backend the UCX backend is "
+                "created inside NIXL and these params never reach it."
+            )
+        reserved = _RESERVED_UCX_BACKEND_PARAMS.intersection(params)
+        if reserved:
+            raise ValueError(
+                "ucx_backend_params cannot override the transport-owned "
+                f"keys: {sorted(reserved)}. Use the tier's num_threads "
+                "option instead of the UCX num_threads/num_workers params."
+            )
+        return {key: to_nixl_param(value) for key, value in params.items()}
+
     def _init(self, view: memoryview) -> None:
         if _NixlAgent is None:
             return
@@ -203,13 +324,19 @@ class NixlTransport(DataTransport):
             )
         self._agent = _NixlAgent(self._agent_name, cfg)
         if not non_ucx_backends:
-            # The tier moves host memory only. UCX otherwise also wires up
-            # rc_gda GPU lanes to every peer, and their connect fails after a
-            # peer stalls or is replaced, leaving that peer unreachable until
-            # restart. UCX_* env vars win over engine_config.
-            params = {"engine_config": "TLS=^rc_gda"}
+            # UCX_* env vars win over engine_config.
+            env_reg_nb = os.environ.get("UCX_REG_NONBLOCK_MEM_TYPES")
+            if env_reg_nb is not None:
+                logger.info(
+                    "NixlTransport %s: UCX_REG_NONBLOCK_MEM_TYPES=%r from the "
+                    "environment overrides pinned host registration",
+                    self._agent_name,
+                    env_reg_nb,
+                )
+            params = {"engine_config": _UCX_ENGINE_CONFIG}
             if self._num_threads > 0:
                 params["num_threads"] = str(self._num_threads)
+            params.update(self._ucx_backend_params)
             self._agent.create_backend("UCX", params)
 
         total_size = self._num_blocks * self._block_len

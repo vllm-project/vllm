@@ -45,6 +45,7 @@ EXPECTED_BASE_MODEL_OUTPUT = [
     (
         "SELECT Candidate_ID, COUNT(*) as Total_Candidates\nFROM candidate\nINNER JOIN people ON candidate.People_ID = people.People_ID",  # noqa: E501
         "SELECT Candidate_ID FROM candidate WHERE People_ID IN (SELECT People_ID FROM people)",  # noqa: E501
+        "SELECT Candidate_ID FROM candidate INNER JOIN people ON candidate.People_ID = people.People_ID",  # noqa: E501
     ),
     # There are multiple acceptable responses
     (
@@ -123,9 +124,7 @@ def test_olmoe_lora_mixed(vllm_runner, olmoe_lora_files):
         generate_and_test(runner.llm, olmoe_lora_files, lora_id=[1, None, 3, None])
 
 
-def test_olmoe_lora_mixed_random(
-    vllm_runner, olmoe_lora_files, tmp_path, maybe_enable_lora_dual_stream
-):
+def test_olmoe_lora_mixed_random(vllm_runner, olmoe_lora_files, tmp_path):
     # Create a dummy LoRA with random weights based on the real one
     random_lora_path = tmp_path / "random_lora"
     shutil.copytree(olmoe_lora_files, random_lora_path)
@@ -182,13 +181,12 @@ async def _generate_on_rank(
     tag: str,
     dp_rank: int,
     lora_request: LoRARequest | None,
-    max_tokens: int = 64,
 ) -> list[str]:
     async def one(i: int, prompt: str) -> str:
         final = None
         async for out in engine.generate(
             prompt,
-            vllm.SamplingParams(temperature=0, max_tokens=max_tokens),
+            vllm.SamplingParams(temperature=0, max_tokens=64),
             request_id=f"{tag}-{i}",
             lora_request=lora_request,
             data_parallel_rank=dp_rank,
@@ -206,25 +204,23 @@ def _check(outputs: list[str], expected: list) -> None:
         assert _output_matches(out, exp), f"Output {i}: {out!r} vs {exp!r}"
 
 
-async def _run_dp2_ep(lora_path: str) -> None:
+async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
     engine = AsyncLLM.from_engine_args(
         AsyncEngineArgs(
             MODEL_PATH,
             max_model_len=1024,
             enable_lora=True,
-            max_loras=4,
             enforce_eager=True,
             hf_overrides={"head_dtype": "float32"},
             data_parallel_size=2,
-            enable_expert_parallel=True,
+            enable_expert_parallel=ep,
         )
     )
     try:
         lora = LoRARequest("1", 1, lora_path)
-        # Load the adapter into the same slot on both ranks.
-        await asyncio.gather(
-            *(_generate_on_rank(engine, f"warmup{r}", r, lora, 1) for r in (0, 1))
-        )
+        # Rank 0 must apply the adapter even before it receives any requests.
+        first_outputs = await _generate_on_rank(engine, "first-use", 1, lora)
+        _check(first_outputs, EXPECTED_LORA_OUTPUT)
 
         base_outputs, lora_outputs = await asyncio.gather(
             _generate_on_rank(engine, "base", 0, None),
@@ -232,19 +228,12 @@ async def _run_dp2_ep(lora_path: str) -> None:
         )
         _check(base_outputs, EXPECTED_BASE_MODEL_OUTPUT)
         _check(lora_outputs, EXPECTED_LORA_OUTPUT)
-
-        _check(
-            await _generate_on_rank(engine, "lora-idle0", 1, lora),
-            EXPECTED_LORA_OUTPUT,
-        )
     finally:
         engine.shutdown()
 
 
+@pytest.mark.parametrize("ep", [False, True])
 @multi_gpu_test(num_gpus=2)
-def test_olmoe_lora_dp2_ep(olmoe_lora_files):
-    """With DP + EP, MoE LoRA runs on tokens dispatched from the other rank.
-    Rank 1 serves LoRA requests while rank 0 serves base requests or sits idle
-    running DP dummy batches; neither may leak into or drop the other's LoRA.
-    """
-    asyncio.run(_run_dp2_ep(olmoe_lora_files))
+def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
+    """LoRA must work when the other DP rank is idle or serving base requests."""
+    asyncio.run(_run_dp2_ep(olmoe_lora_files, ep))

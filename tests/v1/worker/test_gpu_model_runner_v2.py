@@ -82,6 +82,49 @@ class _StopAfterDummyBatch(Exception):
     pass
 
 
+def _build_dummy_batch(
+    monkeypatch, batch_desc, tokens_per_req, max_model_len, max_num_reqs, **kwargs
+):
+    runner = Mock(
+        lora_config=None,
+        is_encoder_decoder=False,
+        pcp_manager=None,
+        max_model_len=max_model_len,
+        max_num_reqs=max_num_reqs,
+        input_buffers=InputBuffers(
+            max_num_reqs=max_num_reqs,
+            max_num_tokens=batch_desc.num_tokens,
+            device=torch.device("cpu"),
+        ),
+    )
+    runner.gather_batch_req_state = partial(
+        GPUModelRunner.gather_batch_req_state, runner
+    )
+    dummy_batches = []
+
+    def stop(input_batch, *args):
+        dummy_batches.append(input_batch)
+        raise _StopAfterDummyBatch
+
+    runner.prepare_dummy_attn.side_effect = stop
+    monkeypatch.setattr(
+        model_runner_module,
+        "dispatch_cg_and_sync_dp",
+        Mock(return_value=(batch_desc, None)),
+    )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {
+        f"_dummy_req_{i}": n for i, n in enumerate(tokens_per_req)
+    }
+    scheduler_output.total_num_scheduled_tokens = sum(tokens_per_req)
+
+    with pytest.raises(_StopAfterDummyBatch):
+        GPUModelRunner.execute_model(runner, scheduler_output, dummy_run=True, **kwargs)
+
+    (batch,) = dummy_batches
+    return batch
+
+
 @pytest.mark.parametrize(
     "padded_tokens,max_model_len,max_num_reqs,expected_num_reqs",
     [
@@ -99,48 +142,43 @@ def test_idle_dp_dummy_batch_respects_max_model_len(
     """An idle DP rank schedules one dummy request, which the DP sync pads to
     the token count its peers agreed on. Kept as one request past
     max_model_len, its attention reads past its block-table row."""
-    runner = Mock(
-        lora_config=None,
-        is_encoder_decoder=False,
-        pcp_manager=None,
-        max_model_len=max_model_len,
-        max_num_reqs=max_num_reqs,
-        input_buffers=InputBuffers(
-            max_num_reqs=max_num_reqs,
-            max_num_tokens=padded_tokens,
-            device=torch.device("cpu"),
-        ),
-    )
-    runner.gather_batch_req_state.return_value = (None, 1)
-    dummy_batches = []
-
-    def stop(input_batch, *args):
-        dummy_batches.append(input_batch)
-        raise _StopAfterDummyBatch
-
-    runner.prepare_dummy_attn.side_effect = stop
     # A PIECEWISE descriptor leaves num_reqs to the caller.
     padded_desc = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=padded_tokens, num_reqs=None
     )
-    monkeypatch.setattr(
-        model_runner_module,
-        "dispatch_cg_and_sync_dp",
-        Mock(return_value=(padded_desc, None)),
-    )
     # What GPUWorker.execute_dummy_batch schedules: one request, one token.
-    scheduler_output = SchedulerOutput.make_empty()
-    scheduler_output.num_scheduled_tokens = {"_dummy_req_0": 1}
-    scheduler_output.total_num_scheduled_tokens = 1
-
-    with pytest.raises(_StopAfterDummyBatch):
-        GPUModelRunner.execute_model(runner, scheduler_output, dummy_run=True)
-
-    (batch,) = dummy_batches
+    batch = _build_dummy_batch(
+        monkeypatch, padded_desc, [1], max_model_len, max_num_reqs
+    )
     seq_lens = batch.seq_lens.tolist()
     assert sum(seq_lens) == padded_tokens
     assert max(seq_lens) <= max(max_model_len, -(-padded_tokens // max_num_reqs))
     assert batch.num_reqs == len(seq_lens) == expected_num_reqs
+
+
+@pytest.mark.parametrize("tokens_per_req", [[2], [3, 4], [4, 4]])
+def test_dummy_batch_covers_full_graph_rows(monkeypatch, tokens_per_req):
+    """Adaptive verification times a FULL graph with fewer requests than it was
+    captured with. The replay still reads every captured row, so a row left out
+    of the batch keeps its capture-time length and indexes past the tokens."""
+    num_tokens = sum(tokens_per_req)
+    graph_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=num_tokens,
+        num_reqs=num_tokens,
+        max_query_len=4,
+    )
+    batch = _build_dummy_batch(
+        monkeypatch,
+        graph_desc,
+        tokens_per_req,
+        max_model_len=1024,
+        max_num_reqs=8,
+        num_dummy_reqs=len(tokens_per_req),
+    )
+    padding = [0] * (num_tokens - len(tokens_per_req))
+    assert batch.num_reqs == len(tokens_per_req)
+    assert batch.seq_lens.tolist() == tokens_per_req + padding
 
 
 def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
@@ -163,7 +201,10 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
     )
     postprocess_state = Mock()
     runner.model_state = SimpleNamespace(postprocess_state=postprocess_state)
-    runner.kv_connector = SimpleNamespace(post_forward=Mock(return_value=None))
+    runner.kv_connector = SimpleNamespace(
+        post_forward=Mock(return_value=None),
+        add_kv_checksums=lambda output: output,
+    )
     runner.eplb = SimpleNamespace(step=Mock())
     runner.execute_model_state = ExecuteModelState(
         input_batch=local_batch,
@@ -272,6 +313,7 @@ def test_dummy_run_requests_fit_in_budget(
     runner.max_num_tokens = max_num_tokens
     runner.max_num_reqs = max_num_reqs
     runner.max_model_len = max_model_len
+    runner.num_speculative_steps = 0
     runner.speculator = None
     if spec is not None:
         num_query_per_req, draft_slots = spec

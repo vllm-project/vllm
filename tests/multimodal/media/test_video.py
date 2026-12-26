@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import io
+import os
 import sys
 import tracemalloc
 from pathlib import Path
@@ -20,6 +21,7 @@ from vllm.assets.video import (
     video_to_ndarrays,
     video_to_pil_images_list,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.media import ImageMediaIO, VideoMediaIO
 from vllm.multimodal.media.base import MediaDecodedBudget
 from vllm.multimodal.video import (
@@ -31,6 +33,7 @@ from vllm.multimodal.video_decoders.pynvvideocodec import (
     PyNvVideoCodecVideoBackendMixin,
     _pynvvc_frames_to_nhwc,
 )
+from vllm.utils.mem_constants import MiB_bytes
 
 from ..utils import cosine_similarity, create_video_from_image, normalize_image
 
@@ -61,6 +64,29 @@ def test_video_request_budget_counts_torch_frames(monkeypatch: pytest.MonkeyPatc
 
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
         video_io.load_bytes(b"video")
+
+
+@pytest.mark.skip_global_cleanup
+def test_video_media_io_max_filesize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB", 1)
+    image_io = ImageMediaIO()
+    assert VideoMediaIO(image_io).get_max_bytes() == MiB_bytes
+    assert VideoMediaIO(image_io, max_filesize_mb=0).get_max_bytes() is None
+
+    oversized = b"\x00" * (MiB_bytes + 1)
+    video_path = tmp_path / "oversized.mp4"
+    video_path.write_bytes(oversized)
+    video_io = VideoMediaIO(image_io, max_filesize_mb=1)
+
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb") as exc_info:
+        video_io.load_bytes(oversized)
+    assert exc_info.value.parameter == "max_filesize_mb"
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb"):
+        video_io.load_base64("video/mp4", pybase64.b64encode(oversized).decode())
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb"):
+        video_io.load_file(video_path)
 
 
 def _write_opencv_test_video(tmp_path: Path, side: int, num_frames: int) -> bytes:
@@ -255,6 +281,37 @@ def test_opencv_video_metadata_matches_sampled_frame_timeline(tmp_path):
     assert metadata["total_num_frames"] == 4
 
 
+def _media_opencv_decode_worker_abort(*args, **kwargs):
+    """Module-level abort so spawn can pickle the worker for VideoMediaIO tests."""
+    os._exit(1)
+
+
+def test_video_media_io_survives_opencv_decode_worker_abort(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """VideoMediaIO rejects a crashed OpenCV child instead of dying itself."""
+    from vllm.multimodal.video_decoders import opencv as opencv_decoders
+
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    opencv_decoders._reset_decode_pool()
+
+    data = _write_opencv_test_video(tmp_path, side=8, num_frames=6)
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(ImageMediaIO(decoded_budget=budget), num_frames=4)
+    with monkeypatch.context() as m:
+        m.setattr(
+            opencv_decoders, "_decode_opencv_worker", _media_opencv_decode_worker_abort
+        )
+        with pytest.raises(ValueError, match="terminated unexpectedly"):
+            video_io.load_bytes(data)
+    assert budget.used == 0
+
+    frames, metadata = video_io.load_bytes(data).media
+    assert frames.shape[0] == 4
+    assert budget.used == frames.nbytes
+    assert metadata["video_backend"] == "opencv"
+
+
 NUM_FRAMES = 10
 FAKE_OUTPUT_1 = np.random.rand(NUM_FRAMES, 1280, 720, 3)
 FAKE_OUTPUT_2 = np.random.rand(NUM_FRAMES, 1280, 720, 3)
@@ -434,6 +491,40 @@ def test_load_base64_jpeg_returns_metadata(fps_kwargs: dict):
     # Default fps=1 → duration == num_frames
     assert metadata["fps"] == 1.0
     assert metadata["duration"] == float(num_test_frames)
+
+
+def test_load_base64_jpeg_sets_io_config():
+    """Decode settings that altered the frames must travel with the item so
+    they participate in the processor cache key (see `MediaWithBytes`)."""
+    data = ",".join(_make_jpeg_b64_frames(2))
+
+    default = VideoMediaIO(ImageMediaIO(), num_frames=2)
+    default_item = default.load_base64("video/jpeg", data)
+    assert default_item.io_config is not None
+    assert default_item.io_config["num_frames"] == 2
+    assert default_item.io_config["video_backend"] == default.video_loader_backend
+    assert default_item.io_config["image_io"]["image_mode"] == "RGB"
+
+    # Same payload, different frame decoding options: the decoded frames may
+    # differ, so the item must not share a cache key with the default one.
+    no_convert = VideoMediaIO(ImageMediaIO(image_mode=None), num_frames=2)
+    assert no_convert.load_base64("video/jpeg", data).io_config != (
+        default_item.io_config
+    )
+
+
+def test_load_bytes_sets_io_config():
+    """The video loader's sampling options must be recorded on the item."""
+    videoio = VideoMediaIO(ImageMediaIO(), num_frames=4, fps=2.0)
+    videoio.video_loader = SimpleNamespace(
+        load_bytes=lambda data, **kwargs: np.zeros((4, 8, 8, 3), dtype=np.uint8)
+    )
+
+    item = videoio.load_bytes(b"encoded video")
+
+    assert item.io_config is not None
+    assert item.io_config["num_frames"] == 4
+    assert item.io_config["video_kwargs"] == {"fps": 2.0}
 
 
 def test_load_base64_jpeg_enforces_num_frames_limit():

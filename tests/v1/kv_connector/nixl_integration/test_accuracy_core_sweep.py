@@ -117,7 +117,8 @@ ARCH_CONFIGS = [
     # combined with cross-layer KV sharing (gemma-4-E2B-it declares
     # num_kv_shared_layers in its HF config). Configs mirror the nightly
     # sweeps; the gemma config was previously unreachable, as no CI step
-    # selects SW_ATTN.
+    # selects SW_ATTN. GDN is also pulled from a P TP1xPP2 whose second stage
+    # starts on a full-attention layer, sharing GPU0 with D.
     pytest.param(
         {
             "GPU_MEMORY_UTILIZATION": "0.8",
@@ -141,6 +142,17 @@ ARCH_CONFIGS = [
             "MODEL_NAMES": "Qwen/Qwen3.5-0.8B",
         },
         id="gdn-qwen3.5-0.8b",
+    ),
+    pytest.param(
+        {
+            "KV_CONNECTOR": "NixlConnector",
+            "VLLM_SSM_CONV_STATE_LAYOUT": "DS",
+            "GPU_MEMORY_UTILIZATION": "0.35",
+            "MODEL_NAMES": "Qwen/Qwen3.5-0.8B",
+            "PREFILLER_PP_SIZE": "2",
+            "VLLM_PP_LAYER_PARTITION": "7,17",
+        },
+        id="pull-gdn-qwen3.5-0.8b-p-pp2",
     ),
     pytest.param(
         {

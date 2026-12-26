@@ -56,7 +56,7 @@ def zmq_ctx(socket_type: Any, addr: str) -> Generator[zmq.Socket]:
 
 
 def get_representative_spec_type(group: KVCacheGroup) -> type[KVCacheSpec]:
-    return type(group.distinct_specs[0])
+    return type(next(iter(group.kv_cache_specs.values())))
 
 
 def get_dcp_replicated_group_ids(groups: Sequence[KVCacheGroup]) -> set[int]:

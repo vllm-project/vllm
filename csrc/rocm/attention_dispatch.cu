@@ -23,7 +23,7 @@
 // set onto a single core. Those translation units, their prototypes and the
 // dispatch below are all emitted from the variant list in
 // csrc/rocm/generate_paged_attn.py.
-#include <torch/all.h>
+#include <string>
 
 #include "attention_kernels.cuh"
 #include "ops.h"
@@ -31,50 +31,52 @@
 // One prototype per generated entry point.
 #include "attention_paged_attn_entries.inc"
 
-// gfx11/gfx12 (RDNA) need a different kernel set than gfx9 (CDNA). Keep this
-// predicate in sync with the arch filter in CMakeLists.txt, which defines
-// VLLM_ROCM_ATTN_NO_NAVI when no Navi arch is targeted.
-bool is_navi_gpu() {
-  static bool is_cached = false;
-  static bool result;
-
-  if (!is_cached) {
+static const std::string& gcn_arch_name() {
+  static const std::string arch = [] {
     int device_id;
     hipDeviceProp_t deviceProp;
     hipGetDevice(&device_id);
     hipGetDeviceProperties(&deviceProp, device_id);
+    return std::string(deviceProp.gcnArchName);
+  }();
+  return arch;
+}
 
-    std::string arch = deviceProp.gcnArchName;
-    result = arch.find("gfx11") == 0 || arch.find("gfx12") == 0;
-    is_cached = true;
-  }
-
-  return result;
+// gfx11/gfx12 (RDNA) need a different kernel set than gfx9 (CDNA). Keep this
+// predicate in sync with the arch filter in CMakeLists.txt, which defines
+// VLLM_ROCM_ATTN_NO_NAVI when no Navi arch is targeted.
+bool is_navi_gpu() {
+  const std::string& arch = gcn_arch_name();
+  return arch.find("gfx11") == 0 || arch.find("gfx12") == 0;
 }
 
 // clang-format off
 void paged_attention(
-    torch::Tensor& out,         // [num_seqs, num_heads, head_size]
-    torch::Tensor& exp_sums,    // [num_seqs, num_heads, max_num_partitions]
-    torch::Tensor& max_logits,  // [num_seqs, num_heads, max_num_partitions]
-    torch::Tensor& tmp_out,     // [num_seqs, num_heads, max_num_partitions, head_size]
-    torch::Tensor& query,       // [num_seqs, num_heads, head_size]
-    torch::Tensor& key_cache,   // [num_blocks, num_heads, head_size/x, block_size, x]
-    torch::Tensor& value_cache, // [num_blocks, num_heads, head_size, block_size]
+    torch::stable::Tensor& out,         // [num_seqs, num_heads, head_size]
+    torch::stable::Tensor& exp_sums,    // [num_seqs, num_heads, max_num_partitions]
+    torch::stable::Tensor& max_logits,  // [num_seqs, num_heads, max_num_partitions]
+    torch::stable::Tensor& tmp_out,     // [num_seqs, num_heads, max_num_partitions, head_size]
+    torch::stable::Tensor& query,       // [num_seqs, num_heads, head_size]
+    torch::stable::Tensor& key_cache,   // [num_blocks, num_heads, head_size/x, block_size, x]
+    torch::stable::Tensor& value_cache, // [num_blocks, num_heads, head_size, block_size]
     int64_t num_kv_heads, 
     double scale,
-    torch::Tensor& block_tables, // [num_seqs, max_num_blocks_per_seq]
-    torch::Tensor& seq_lens, // [num_seqs]
-    const std::optional<torch::Tensor>& query_start_loc, // [num_seqs]
+    torch::stable::Tensor& block_tables, // [num_seqs, max_num_blocks_per_seq]
+    torch::stable::Tensor& seq_lens, // [num_seqs]
+    const std::optional<torch::stable::Tensor>& query_start_loc, // [num_seqs]
     int64_t block_size, int64_t max_seq_len,
-    const std::optional<torch::Tensor>& alibi_slopes,
-    const std::string& kv_cache_dtype, torch::Tensor& k_scale,
-    torch::Tensor& v_scale,
-    const std::optional<torch::Tensor>& fp8_out_scale,
+    const std::optional<torch::stable::Tensor>& alibi_slopes,
+    const std::string& kv_cache_dtype, torch::stable::Tensor& k_scale,
+    torch::stable::Tensor& v_scale,
+    const std::optional<torch::stable::Tensor>& fp8_out_scale,
     const std::string& mfma_type,
     bool use_interleaved_v_cache) {
   // clang-format on
   bool is_navi = is_navi_gpu();
+  STD_TORCH_CHECK(!use_interleaved_v_cache || !is_navi ||
+                      gcn_arch_name().find("gfx1250") == 0,
+                  "Reading interleaved V-cache layout from paged decode "
+                  "attention not supported on RDNA GPUs");
   const int head_size = query.size(2);
   // clang-format off
   #include "attention_paged_attn_dispatch.inc"

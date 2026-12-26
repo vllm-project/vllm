@@ -32,6 +32,16 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         self.moe_kernel: mk.FusedMoEKernel | None = None
 
     @property
+    def supports_expert_substitution(self) -> bool:
+        """Whether constant novice experts can replace expert weight rows.
+
+        Requires every per-expert tensor (weights and scales)
+        to load through the expert-ID mapping so compact physical rows stay
+        consistent. Execution backend capabilities are checked separately.
+        """
+        return False
+
+    @property
     def supports_internal_mk(self) -> bool:
         # NOTE(rob): temporary attribute to indicate support for
         # completed migration to the new internal MK interface.

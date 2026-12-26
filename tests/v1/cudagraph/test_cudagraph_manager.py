@@ -3,6 +3,7 @@
 
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -12,6 +13,7 @@ from transformers import Gemma3Config
 
 from vllm.config import (
     CompilationConfig,
+    CompilationMode,
     CUDAGraphMode,
     ModelConfig,
     ParallelConfig,
@@ -24,6 +26,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
 from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -132,6 +135,137 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
         manager.capture(create_forward_fn)
 
     mock_cuda_graph.assert_called_once()
+
+
+@pytest.mark.parametrize("once", [False, True])
+def test_descs_to_warm_preserves_each_regime(monkeypatch, once):
+    monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", str(int(once)))
+    config = CompilationConfig(mode=CompilationMode.NONE)
+    full = CUDAGraphMode.FULL
+    pw = CUDAGraphMode.PIECEWISE
+    base = BatchExecutionDescriptor(full, 8, 8, uniform_token_count=1)
+    largest = [
+        replace(base, cg_mode=pw, num_reqs=None, uniform_token_count=None),
+        base,
+        replace(base, num_reqs=4, uniform_token_count=2),
+        replace(base, num_active_loras=1),
+        replace(base, num_ubatches=2),
+        replace(base, uniform_token_count=None, max_query_len=2),
+        spec_cudagraph_utils.SpeculatorBatchDescriptor(
+            **vars(base), num_speculative_tokens=2
+        ),
+        spec_cudagraph_utils.SpeculatorBatchDescriptor(
+            **vars(base), num_speculative_tokens=4
+        ),
+    ]
+    smaller = [
+        replace(d, num_tokens=4, num_reqs=d.num_reqs // 2 if d.num_reqs else None)
+        for d in largest
+    ]
+    descs = largest + smaller
+
+    selected = descs_to_warm(descs, config, max_num_reqs=8)
+    assert selected == set(largest if once else descs)
+
+
+def test_descs_to_warm_distinguishes_compiled_shapes_and_mixed_dummy_batches(
+    monkeypatch,
+):
+    monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "1")
+    config = CompilationConfig(
+        mode=CompilationMode.VLLM_COMPILE,
+        compile_ranges_endpoints=[8, 16],
+        compile_sizes=[12],
+    )
+    pw_descs = [
+        BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, n, None)
+        for n in (16, 12, 10, 8, 4, 2)
+    ]
+    # 16 covers range [9, 16] (skipping 10); 12 is an exact compile size;
+    # 8 (> max_num_reqs) and 4 (one token per req) split range [1, 8] (skipping 2).
+    assert descs_to_warm(pw_descs, config, max_num_reqs=4) == {
+        pw_descs[0],
+        pw_descs[1],
+        pw_descs[3],
+        pw_descs[4],
+    }
+
+    mixed = BatchExecutionDescriptor(CUDAGraphMode.FULL, 8, 4)
+    mixed_descs = [mixed, replace(mixed, num_tokens=6)]
+    assert descs_to_warm(mixed_descs, config, max_num_reqs=4) == set(mixed_descs)
+
+    twin = replace(mixed, uniform_token_count=2, num_ubatches=2)
+    dbo_descs = [twin, replace(twin, num_tokens=6, num_reqs=3)]
+    assert descs_to_warm(dbo_descs, config, max_num_reqs=4) == set(dbo_descs)
+
+    stock_config = CompilationConfig(mode=CompilationMode.STOCK_TORCH_COMPILE)
+    stock_descs = [pw_descs[0], pw_descs[3]]
+    assert descs_to_warm(stock_descs, stock_config, max_num_reqs=4) == set(stock_descs)
+
+
+@pytest.mark.parametrize(
+    ("cg_mode", "breakable", "expected_warmed", "expected_skipped"),
+    [
+        (
+            CUDAGraphMode.PIECEWISE,
+            False,
+            ["prepare", CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE],
+            ["prepare", CUDAGraphMode.PIECEWISE],
+        ),
+        (
+            CUDAGraphMode.PIECEWISE,
+            True,
+            ["prepare", CUDAGraphMode.NONE, "prepare", CUDAGraphMode.PIECEWISE],
+            ["prepare", CUDAGraphMode.PIECEWISE],
+        ),
+        (
+            CUDAGraphMode.FULL,
+            False,
+            ["prepare", CUDAGraphMode.NONE, "prepare", CUDAGraphMode.FULL],
+            ["prepare", CUDAGraphMode.FULL],
+        ),
+        (
+            CUDAGraphMode.FULL,
+            True,
+            ["prepare", CUDAGraphMode.NONE, "prepare", CUDAGraphMode.FULL],
+            ["prepare", CUDAGraphMode.FULL],
+        ),
+    ],
+)
+def test_capture_prepare_order_for_warmed_and_skipped_descs(
+    monkeypatch, cg_mode, breakable, expected_warmed, expected_skipped
+):
+    manager = _make_spec_decode_manager(monkeypatch)
+    manager.compilation_config.mode = CompilationMode.NONE
+    manager.use_breakable_cg = breakable
+    monkeypatch.setattr(manager.vllm_config, "use_cumem_cudagraph_pool", False)
+    monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "1")
+    if cg_mode == CUDAGraphMode.FULL:
+        warmed = BatchExecutionDescriptor(cg_mode, 8, 8, uniform_token_count=1)
+        skipped = BatchExecutionDescriptor(cg_mode, 4, 4, uniform_token_count=1)
+    else:
+        warmed = BatchExecutionDescriptor(cg_mode, 8, None)
+        skipped = BatchExecutionDescriptor(cg_mode, 4, None)
+    manager._capture_descs = {cg_mode: [warmed, skipped]}
+    calls = defaultdict(list)
+
+    def prepare(desc):
+        calls[desc].append("prepare")
+        return calls[desc].append
+
+    with (
+        patch.object(
+            gpu_cudagraph_utils, "graph_capture", return_value=nullcontext(MagicMock())
+        ),
+        patch.object(gpu_cudagraph_utils, "current_stream", MagicMock()),
+        patch.object(gpu_cudagraph_utils, "get_offloader", MagicMock()),
+        patch.object(torch.cuda, "CUDAGraph"),
+        patch.object(torch.cuda, "graph", return_value=nullcontext()),
+    ):
+        manager.capture(prepare)
+
+    assert calls[warmed] == expected_warmed
+    assert calls[skipped] == expected_skipped
 
 
 def test_piecewise_capture_uses_pcp_dummy_slot_mappings():
@@ -394,6 +528,9 @@ def test_capture_inputs_match_execute_model(
             if self_supplies_embeds:
                 return {"inputs_embeds": embeds[:n]}
             return {}
+
+        def full_graph_returns_outputs(self) -> bool:
+            return False
 
     model_state = _RecordingModelState()
     calls = []
@@ -752,9 +889,10 @@ def test_varlen_decode_graphs_take_the_decode_cap_as_a_token_budget(monkeypatch)
             if d.max_query_len is not None
         )
 
-    assert varlen_tokens([8, 64]) == varlen_tokens([24]) == [1, 2, 4, 8, 10, 12, 14, 16]
+    expected = [*range(1, 9), 10, 12, 14, 16]
+    assert varlen_tokens([8, 64]) == varlen_tokens([24]) == expected
     # The decode token budget bounds them like uniform decode graphs.
-    assert varlen_tokens([24], max_decode_tokens=10) == [1, 2, 4, 8, 10]
+    assert varlen_tokens([24], max_decode_tokens=10) == [*range(1, 9), 10]
 
 
 def test_decode_graphs_stay_within_the_recorded_max(monkeypatch):
@@ -1122,6 +1260,7 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
         last_token_indices=None,
         current_draft_step=None,
         input_buffers=None,
+        early_exit=None,
         _copy_request_inputs=lambda *a, **kw: None,
     )
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
@@ -1287,10 +1426,10 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
     monkeypatch.setattr(gpu_cudagraph_utils.CudaGraphManager, "capture", capture)
     manager = spec_cudagraph_utils.SpeculatorCudaGraphManager(
         _create_decode_vllm_config(
-            capture_sizes=[4],
+            capture_sizes=[8],
             num_speculative_tokens=4,
             dynamic_spec_schedule=[(1, 2, 4), (3, 4, 2), (5, 6, 1), (7, 8, 0)],
-            decode_sizes=[4],
+            decode_sizes=[1, 4, 8],
         ),
         device=torch.device("cpu"),
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -1305,23 +1444,28 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
         MagicMock(),
         specialize_spec_tokens=specialize,
     )
-    captured_widths = [4, 2] if specialize else [4]
-    assert [c.kwargs["num_speculative_steps"] for c in forward.call_args_list] == (
-        captured_widths
-    )
+    # Batch 2 pads to 4, so that graph needs both K=4 and K=2. Batches
+    # padding to 8 only use K=0 or K=1 and never enter multi-step decode.
+    captured = [
+        (c.args[0], c.kwargs["num_speculative_steps"]) for c in forward.call_args_list
+    ]
+    if specialize:
+        assert captured == [(4, 4), (4, 2), (1, 4)]
+    else:
+        assert captured == [(8, 4), (4, 4), (1, 4)]
 
-    for k in (2, 4, 2, 3):
+    for n, k in [(3, 2), (2, 4), (4, 2), (3, 3)]:
         desc, _ = dispatch_cg_and_sync_dp(
             manager,
-            num_reqs=3,
-            num_tokens=3,
+            num_reqs=n,
+            num_tokens=n,
             uniform_token_count=1,
             dp_size=1,
             dp_rank=0,
         )
         desc = manager.specialize_spec_tokens(desc, k)
         captured_k = k if specialize else 4
-        if captured_k in captured_widths:
+        if (4, captured_k) in captured:
             assert desc.cg_mode == CUDAGraphMode.FULL
             assert desc.num_tokens == 4
             manager.run_fullgraph(desc)

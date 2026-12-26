@@ -17,7 +17,7 @@
 """Transformers modeling backend mixin for causal language models."""
 
 import copy
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -102,7 +102,7 @@ def _new(cls, *args, **kwargs):
 
 
 @contextmanager
-def stub_base_model(base_model: nn.Module) -> Iterator[None]:
+def stub_base_model(base_model: nn.Module) -> Generator[None]:
     """Make the class of `base_model` build `_OpaqueBaseModel(base_model)` instead,
     so that a `ForCausalLM` can be built without building its base model again.
 
@@ -323,6 +323,13 @@ class CausalMixin(VllmModelForTextGeneration, Base):
                 self.compute_logits_local = lambda hidden_states: self.logits_processor(
                     self.lm_head, hidden_states, self.lm_head.bias, skip_gather=True
                 )
+                # Local argmax drafting checks for this. MTP drafts pass their step,
+                # but their layers share the LM head.
+                self.get_top_tokens = lambda hidden_states, spec_step_idx=0: (
+                    self.logits_processor.get_top_tokens(
+                        self.lm_head, hidden_states, self.lm_head.bias
+                    )
+                )
             case HeadKind.PRE_HEAD:
                 assert spec.pre_head is not None
                 self._init_pre_head(spec.pre_head)
@@ -341,7 +348,7 @@ class CausalMixin(VllmModelForTextGeneration, Base):
             quant_config=self.quant_config,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
-        if self._get_tie_word_embeddings():
+        if self.config.tie_word_embeddings:
             for module in self.model.get_input_embeddings().modules():
                 if isinstance(module, VocabParallelEmbedding):
                     self.lm_head = self.lm_head.tie_weights(module)

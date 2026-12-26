@@ -19,6 +19,7 @@ from tests.v1.kv_connector.umbp_test_utils import (
     _SchedulerHandle,
     _vllm_config,
     complete_store,
+    make_kv_cache_manager,
     make_scheduler_output,
 )
 from tests.v1.kv_connector.unit.utils import create_vllm_config, set_mtp_config
@@ -72,20 +73,23 @@ def lazy_scheduler(clock):
         num_gpu_blocks=8,
         **extra,
     ):
+        kv_cfg = kv_cache_config or _kv_cache_config()
         scheduler = UMBPStoreConnectorScheduler(
             vllm_config
             or _vllm_config({"mode": "embedded", "lazy_offload": True, **extra}),
-            kv_cache_config or _kv_cache_config(),
+            kv_cfg,
             _SchedulerHandle({}) if handle is None else handle,
             codec or BlockIdentityCodec(UMBPNamespace("lazy")),
             topology,
         )
         made.append(scheduler)
-        pool = BlockPool(
-            num_gpu_blocks, enable_caching=True, hash_block_size=_BLOCK_SIZE
+        kv_cache_manager = make_kv_cache_manager(
+            kv_cfg,
+            num_gpu_blocks=num_gpu_blocks,
+            hash_block_size=_BLOCK_SIZE,
         )
-        scheduler.bind_gpu_block_pool(pool)
-        return scheduler, pool
+        scheduler.bind_kv_cache_manager(kv_cache_manager)
+        return scheduler, kv_cache_manager.block_pool
 
     yield make
     for scheduler in made:
