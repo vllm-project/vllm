@@ -9,6 +9,7 @@ import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
+from vllm.v1.core.sched.remaining_prefill import RemainingPrefillAsyncScheduler
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
@@ -1015,3 +1016,85 @@ def test_pp_microbatch_cap_progress(unchunked: str | None):
         steps.append(scheduler.schedule().total_num_scheduled_tokens)
     assert sum(steps) == 400 and 0 not in steps
     assert not unchunked or steps == [400]
+
+
+def _remaining_prefill_scheduler(**kwargs):
+    return create_scheduler(
+        async_scheduling=True, scheduler_cls=RemainingPrefillAsyncScheduler, **kwargs
+    )
+
+
+@pytest.mark.parametrize("scheduler_cls", [None, RemainingPrefillAsyncScheduler])
+def test_remaining_prefill_admits_shorter_prompt_first(scheduler_cls):
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        max_num_seqs=1,
+        max_num_batched_tokens=64,
+        max_model_len=256,
+        scheduler_cls=scheduler_cls,
+    )
+    long = create_requests(1, 96, req_ids=["long"])[0]
+    short = create_requests(1, 16, req_ids=["short"])[0]
+    scheduler.add_request(long)
+    scheduler.add_request(short)
+    assert list(scheduler.schedule().num_scheduled_tokens) == [
+        "short" if scheduler_cls else "long"
+    ]
+
+
+def test_remaining_prefill_uses_gpu_prefix_credit():
+    scheduler = _remaining_prefill_scheduler(enable_prefix_caching=True, max_num_seqs=1)
+    seed, warm = create_requests(2, 64, same_prompt=True, req_ids=["seed", "warm"])
+    cold = create_requests(2, 32, req_ids=["unused", "cold"])[1]
+    scheduler.add_request(seed)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, _make_model_runner_output(output))
+    scheduler.finish_requests("seed", RequestStatus.FINISHED_ABORTED)
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(warm) == 48
+    scheduler.add_request(cold)
+    scheduler.add_request(warm)
+    assert scheduler.schedule().num_scheduled_tokens == {"warm": 16}
+
+
+def test_remaining_prefill_preserves_ineligible_slots_and_workload_tally():
+    scheduler = _remaining_prefill_scheduler(enable_logging_iteration_details=True)
+    long = create_requests(1, 96, req_ids=["long"])[0]
+    blocked, started, short = create_requests(
+        3, 64, req_ids=["blocked", "started", "short"]
+    )
+    for request in (long, blocked, started, short):
+        scheduler.add_request(request)
+    blocked.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    started.num_computed_tokens = 16
+    for request in (blocked, started):
+        scheduler.queued_workload_tally.refresh(request)
+    before = scheduler.queued_workload_tally.summary()
+    scheduler._reorder_waiting()
+    assert list(scheduler.waiting) == [short, blocked, started, long]
+    assert scheduler.queued_workload_tally.summary() == before
+
+
+def test_remaining_prefill_breaks_ties_by_arrival_then_queue_position():
+    scheduler = _remaining_prefill_scheduler()
+    first, second, late = create_requests(3, 16)
+    second.arrival_time = first.arrival_time
+    late.arrival_time = first.arrival_time + 1
+    for request in (late, first, second):
+        scheduler.add_request(request)
+    assert list(scheduler.schedule().num_scheduled_tokens) == [
+        first.request_id,
+        second.request_id,
+        late.request_id,
+    ]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"scheduling_policy": "priority"},
+        {"enable_prefix_caching": True, "cache_aware_admission_window": 4},
+    ],
+)
+def test_remaining_prefill_rejects_conflicting_scheduling(kwargs):
+    with pytest.raises(ValueError, match="Remaining-prefill"):
+        _remaining_prefill_scheduler(**kwargs)
