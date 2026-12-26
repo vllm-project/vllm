@@ -447,7 +447,9 @@ def test_write_prefill_holds_every_block_it_sends(n, mode):
         )
         scheduler.add_request(request)
         output = scheduler.schedule()
-        (meta,) = output.kv_connector_metadata.reqs_to_save.values()
+        connector_metadata = output.kv_connector_metadata
+        assert isinstance(connector_metadata, moriio_common.MoRIIOConnectorMetadata)
+        (meta,) = connector_metadata.reqs_to_save.values()
         scheduler.update_from_output(output, create_model_runner_output([request]))
         assert request.is_finished()
         held = scheduler.kv_cache_manager.get_block_ids(request.request_id)
