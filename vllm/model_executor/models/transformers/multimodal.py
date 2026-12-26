@@ -708,16 +708,22 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
         return owned
 
-    def _get_slice_dim(self, data: torch.Tensor, total_rows: int) -> int:
+    def _get_slice_dim(
+        self, hf_inputs: "BatchFeature", data: torch.Tensor, total_rows: int
+    ) -> int:
         """Which dimension of a field holds the rows belonging to each item.
 
         Some processors (e.g., Idefics3) return image fields with a leading batch
-        dimension, putting the rows one dimension further in. A 2-D field's columns
-        are features (e.g., Molmo2's grids and pooling indices).
+        dimension, putting the rows one dimension further in. In any other field that
+        dimension holds channels or features (e.g., Molmo2's grids).
         """
-        if data.ndim < 3:
-            return 0
-        if data.shape[0] != total_rows and data.shape[1] == total_rows:
+        pixels = hf_inputs.get("pixel_values")
+        is_nested = (
+            isinstance(pixels, torch.Tensor)
+            and pixels.ndim > 4  # (batch, rows, channels, height, width)
+            and data.shape[:2] == pixels.shape[:2]
+        )
+        if is_nested and data.shape[0] != total_rows and data.shape[1] == total_rows:
             return 1
         return 0
 
@@ -827,7 +833,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             return MultiModalFieldConfig.batched(modality, keep_on_cpu=keep_on_cpu)
 
         total = int(sizes.sum())
-        dim = self._get_slice_dim(data, total)
+        dim = self._get_slice_dim(hf_inputs, data, total)
         rows = data.shape[dim]
         # Rows matching both items and patches: flat for images, whose rows can sit
         # in dimension 1, batched for videos
@@ -1053,7 +1059,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         image_data = hf_inputs.get("pixel_values", hf_inputs.get("image_patches"))
         if isinstance(image_data, torch.Tensor):
             total = int(num_patches.sum())
-            rows = image_data.shape[self._get_slice_dim(image_data, total)]
+            rows = image_data.shape[self._get_slice_dim(hf_inputs, image_data, total)]
             if rows != total:
                 raise ValueError(
                     f"{type(self.info.get_hf_processor()).__name__} returned "

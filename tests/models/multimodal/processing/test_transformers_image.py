@@ -320,15 +320,29 @@ def test_image_rows_counted_with_request_kwargs():
             [(100, 120), (130, 100)],
             {"pixel_values": [(1, 17, 3, 512, 512), (1, 17, 3, 512, 512)]},
         ),
+        # Granite Docling nests a 2-D mask of its tiles
+        pytest.param(
+            "ibm-granite/granite-docling-v2-500m",
+            [(640, 480), (64, 64)],
+            {"pixel_attention_mask": [(1, 13), (1, 1)]},
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.23.0"),
+                reason="Granite Docling needs Transformers 5.23",
+            ),
+        ),
         # Molmo2: one grid per image and one pooling row per image token, beside a
         # row per crop. Two two-crop images make the grids' 4 columns match 4 crops
-        (
+        pytest.param(
             "allenai/Molmo2-8B",
             [(100, 120), (130, 100)],
             {
                 "image_grids": [(4,), (4,)],
                 "image_token_pooling": [(392, 4), (392, 4)],
             },
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.20.0"),
+                reason="Molmo2 needs Transformers 5.20",
+            ),
         ),
         # One merge size per image
         (
@@ -373,6 +387,23 @@ def test_per_image_rows_stay_with_their_image(model_id, image_sizes, shapes):
         key: [tuple(torch.as_tensor(item[key].data).shape) for item in items]
         for key in shapes
     } == shapes
+
+
+def test_color_channels_are_not_image_rows():
+    """MiniCPM-V 4.6 packs all images into one row with 3 channels."""
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(
+            model="hf-internal-testing/tiny-processor-minicpmv4_6",
+            model_impl="transformers",
+        )
+    )
+    images = [ImageAsset("cherry_blossom").pil_image] * 3
+    with pytest.raises(ValueError, match="1 row.* of image data for 3 image"):
+        mm_processor(
+            prompt=mm_processor.dummy_inputs.get_dummy_text({"image": 3}),
+            mm_items=mm_processor.info.parse_mm_data({"image": images}),
+            hf_processor_mm_kwargs={},
+        )
 
 
 @pytest.mark.parametrize(
