@@ -224,9 +224,19 @@ def apply_top_k_top_p(
 
         return apply_top_k_top_p_cpu(logits, k, p)
 
+    if current_platform.is_xpu():
+        assert logits.dtype == torch.float32
+        logger.info_once("Using the XPU kernel for top-p & top-k filtering.")
+        logits = logits.contiguous()
+        k = k.to(torch.int32).contiguous() if k is not None else None
+        p = p.to(torch.float32).contiguous() if p is not None else None
+        torch.ops.vllm.xpu_topk_topp_filter(logits, k, p)
+        return logits
+
     if HAS_TRITON and topk_topp_triton.is_supported(logits.shape[-1]):
         return topk_topp_triton.apply_top_k_top_p_triton(logits, k, p)
 
+    logger.info_once("Using PyTorch top-k/top-p filtering.")
     return apply_top_k_top_p_pytorch(logits, k, p)
 
 
