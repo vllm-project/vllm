@@ -19,6 +19,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    get_offloading_group_ids,
+)
+from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -65,6 +69,59 @@ def _offload_load_bytes() -> float:
         for sample in metric.samples
         if sample.name == "vllm:kv_offload_load_bytes_total"
     )
+
+
+def _check_import_under_pressure(
+    runner: VllmRunner, scheduler: Scheduler, prompt: list[int], expected: list[int]
+) -> None:
+    """A local hit must remain readable from host when an import cannot pin it."""
+    llm = runner.llm
+    manager = scheduler.kv_cache_manager
+    coord = get_hisparse_coordinator(manager)
+    deadline = time.monotonic() + 30
+    while scheduler.has_requests():
+        assert time.monotonic() < deadline
+        llm.llm_engine.step()
+
+    # Leave a local prefix but force a real load of the final indexer block.
+    params = SamplingParams(temperature=0, max_tokens=len(expected) - len(prompt))
+    [request_id] = llm.enqueue([{"prompt_token_ids": prompt}], params, use_tqdm=False)
+    request = scheduler.requests[request_id]
+    cached, prefix, _ = manager.get_computed_blocks(request)
+    indexer = get_offloading_group_ids(manager.kv_cache_config)[0]
+    manager.evict_blocks({cached.blocks[indexer][-1].block_id})
+    while request_id not in scheduler.finished_recving_kv_req_ids:
+        assert time.monotonic() < deadline
+        assert not llm.llm_engine.step()
+
+    stats = request.prefill_stats
+    assert stats is not None and stats.num_cached_tokens == prefix
+    assert 0 < stats.num_external_cached_tokens < prefix
+    assert coord.gpu_pool.get_num_free_blocks() <= coord.read_from_host_watermark
+    for device in coord.device_managers:
+        row = device.get_residency_row(request_id)
+        assert all(block.is_null for block in row[:-1])
+        assert not row[-1].is_null
+
+    # Check the gathered KV while the request still owns its hot blocks.
+    while request.num_output_tokens < 2:
+        assert time.monotonic() < deadline
+        assert not llm.llm_engine.step()
+    worker = _get_hisparse_worker(runner)
+    with gpu_sync_allowed():
+        state = int(worker.request_state_indices[0].item())
+        assert state >= 0
+        for runtime in worker.leader_runtimes:
+            rows = runtime.index_group.device_global_indices[state].cpu()
+            (slots,) = torch.where(rows >= 0)
+            assert slots.numel() > 0
+            size = runtime.hot.block_size
+            blocks = runtime.hot_block_table[0].cpu()[slots // size]
+            hot = runtime.hot.cache[blocks, slots % size].cpu()
+            assert torch.equal(hot, runtime.host_cache[rows[slots]])
+
+    [output] = llm.wait_for_completion(output_type=RequestOutput, use_tqdm=False)
+    assert prompt + list(output.outputs[0].token_ids) == expected
 
 
 @pytest.fixture(autouse=True)
@@ -273,6 +330,11 @@ def test_hisparse_write_back_and_prefix_restore(
         assert verified_rows["target"] > 0
         assert verified_rows["draft"] > 0
         assert copied_nonzero_kv
+
+        if with_offloading:
+            _check_import_under_pressure(
+                runner, engine_core.scheduler, target, expected[0][0]
+            )
 
         runner.generate_greedy(pressure, max_tokens=8)
 

@@ -897,6 +897,63 @@ def test_hisparse_import_promotes_host_pages_when_pool_has_room(has_room):
     assert not coordinator.has_pending_work()
 
 
+@pytest.mark.parametrize(
+    "pinned,spare,device_pages,remaining",
+    [
+        (False, 0, [3], 0),
+        (False, 3, [0, 3], 1),
+        (False, 6, [0, 1, 2, 3], 0),
+        (True, 0, [0, 1, 3], 0),
+    ],
+)
+def test_hisparse_import_respects_watermark_on_local_hit(
+    pinned, spare, device_pages, remaining
+):
+    """Pages 0 and 1 hit locally, page 2 can be promoted, page 3 is writable."""
+    manager = make_hisparse_kv_cache_manager(
+        64, 16, enable_caching=True, num_device_groups=2
+    )
+    size = HISPARSE_BLOCK_SIZE
+    tokens = list(range(3 * size + 1))
+    original = make_request("original", tokens[: 2 * size], size, sha256)
+    assert _allocate_scheduled(manager, original, 2 * size) is not None
+    _publish_hisparse_pages(manager)
+    if not pinned:
+        manager.free(original)
+
+    request = make_request("import", tokens, size, sha256)
+    computed, local, _ = manager.get_computed_blocks(request)
+    assert local == 2 * size
+    allocated = _allocate_scheduled(
+        manager,
+        request,
+        num_new_tokens=0,
+        num_new_computed_tokens=local,
+        new_computed_blocks=computed,
+        num_external_computed_tokens=len(tokens) - local,
+        delay_cache_blocks=True,
+        full_sequence_must_fit=True,
+    )
+    assert allocated is not None
+
+    coordinator = get_hisparse_coordinator(manager)
+    pool = manager.block_pool
+    watermark = coordinator.read_from_host_watermark
+    pool.get_new_blocks(pool.get_num_free_blocks() - watermark - spare)
+    coordinator.finish_host_import(request.request_id, failed=False)
+
+    assert pool.get_num_free_blocks() == watermark + remaining
+    for device in coordinator.device_managers:
+        row = device.get_residency_row(request.request_id)
+        assert [i for i, block in enumerate(row) if not block.is_null] == device_pages
+    # Only the imported suffix needs a transfer.
+    host = manager.get_blocks(request.request_id).blocks[0]
+    transfers = _build_transfer_command(manager).page_transfers
+    assert {t.host_block_id for t in transfers} == {
+        host[i].block_id for i in device_pages if i >= 2
+    }
+
+
 def test_hisparse_import_promotion_keeps_cached_prefixes():
     """Promoting an import takes no block that holds a cached prefix.
 
