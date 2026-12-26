@@ -180,7 +180,9 @@ impl Error {
                 LlmError::Unavailable { .. }
                 | LlmError::QueueFull
                 | LlmError::PrefillBacklogFull => ErrorKind::Unavailable,
-                LlmError::SamplingMaskTokenCountMismatch { .. }
+                LlmError::SpecDecodeWidthChanged { .. }
+                | LlmError::InvalidSpecDecodeCount { .. }
+                | LlmError::SamplingMaskTokenCountMismatch { .. }
                 | LlmError::EngineRequestFailed { .. }
                 | LlmError::InvalidPoolingOutput { .. }
                 | LlmError::AuxOutputRows(_)

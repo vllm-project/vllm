@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass, field
 from functools import partial
 
+import msgspec
 import numpy as np
 import prometheus_client
 
@@ -13,6 +14,15 @@ from vllm.logger import init_logger
 from vllm.v1.metrics.utils import create_metric_per_engine
 
 logger = init_logger(__name__)
+
+
+class SpecDecodeOutputStats(msgspec.Struct, array_like=True):  # type: ignore[call-arg]
+    """Verification steps for one request since its previous engine output."""
+
+    num_spec_tokens: int
+    detailed: bool
+    # (drafted, accepted, verified) for each verification in order.
+    steps: list[tuple[int, int, int]]
 
 
 @dataclass(slots=True)
