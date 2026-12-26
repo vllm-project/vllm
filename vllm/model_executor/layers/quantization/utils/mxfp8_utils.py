@@ -344,7 +344,9 @@ def dequant_mxfp8_to_bf16(x: torch.Tensor, scales: torch.Tensor) -> torch.Tensor
     num_blocks = x.shape[-1] // MXFP8_BLOCK_SIZE
     x_blocked = x_float.view(*x.shape[:-1], num_blocks, MXFP8_BLOCK_SIZE)
 
-    descale = torch.exp2(scales.to(torch.float32) - 127.0)
+    # Not torch.exp2: its CUDA kernel is compiled at run time by NVRTC, which
+    # can reject newer GPU archs (SM107 with CUDA 13.2).
+    descale = torch.pow(2.0, scales.to(torch.float32) - 127.0)
 
     dequantized = x_blocked * descale.unsqueeze(-1)
 
