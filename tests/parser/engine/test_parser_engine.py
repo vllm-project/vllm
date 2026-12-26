@@ -40,7 +40,7 @@ from vllm.parser.engine.parser_engine_config import (
 )
 from vllm.parser.glm47_moe import glm47_moe_config
 from vllm.parser.parser_manager import ParserManager
-from vllm.parser.qwen3 import Qwen3Parser
+from vllm.parser.qwen3 import Qwen3Parser, qwen3_config
 
 # ── Shared test configs ──────────────────────────────────────────────
 
@@ -675,6 +675,80 @@ class TestPostToolContentDeferral:
         assert flush is not None
         assert flush.content == "\n"
         assert not flush.tool_calls
+
+    def test_deferred_content_emitted_before_next_call(self):
+        engine = _make_engine()
+        engine._events_to_delta(
+            [
+                SemanticEvent(EventType.TOOL_CALL_START, tool_index=0),
+                SemanticEvent(EventType.TOOL_NAME, "f", tool_index=0),
+                SemanticEvent(EventType.ARG_VALUE_CHUNK, "{}", tool_index=0),
+                SemanticEvent(EventType.TOOL_CALL_END, tool_index=0),
+                SemanticEvent(EventType.TEXT_CHUNK, "between"),
+            ]
+        )
+
+        delta = engine._events_to_delta(
+            [
+                SemanticEvent(EventType.TOOL_CALL_START, tool_index=1),
+                SemanticEvent(EventType.TOOL_NAME, "g", tool_index=1),
+                SemanticEvent(EventType.ARG_VALUE_CHUNK, '{"n":', tool_index=1),
+            ]
+        )
+        assert delta is not None
+        assert delta.content == "between"
+        assert [tc.function.name for tc in delta.tool_calls] == ["g"]
+
+    def test_deferred_content_not_emitted_inside_next_call(self):
+        """A delta without argument output must not release the text while the
+        next call is still open: the Responses API would close that call and
+        open a second, nameless one for the remaining arguments."""
+        engine = _make_engine()
+        engine._events_to_delta(
+            [
+                SemanticEvent(EventType.TOOL_CALL_START, tool_index=0),
+                SemanticEvent(EventType.TOOL_NAME, "f", tool_index=0),
+                SemanticEvent(EventType.ARG_VALUE_CHUNK, "{}", tool_index=0),
+                SemanticEvent(EventType.TOOL_CALL_END, tool_index=0),
+                SemanticEvent(EventType.TEXT_CHUNK, "between"),
+                SemanticEvent(EventType.TOOL_CALL_START, tool_index=1),
+                SemanticEvent(EventType.TOOL_NAME, "g", tool_index=1),
+                SemanticEvent(EventType.ARG_VALUE_CHUNK, '{"n":', tool_index=1),
+            ]
+        )
+
+        assert engine._events_to_delta([]) is None
+        delta = engine._events_to_delta(
+            [
+                SemanticEvent(EventType.ARG_VALUE_CHUNK, " 1}", tool_index=1),
+                SemanticEvent(EventType.TOOL_CALL_END, tool_index=1),
+            ]
+        )
+        assert delta is not None
+        assert delta.content is None
+        assert delta.tool_calls[0].function.arguments == " 1}"
+
+        flush = engine.finish_streaming()
+        assert flush is not None
+        assert flush.content == "between"
+
+    def test_deferred_content_kept_when_stream_ends_inside_call(self, mock_request):
+        """Ending the stream closes the open call and emits its last arguments,
+        which must not drop the text held back before that call."""
+        engine = _make_engine(qwen3_config(thinking=False))
+        engine._streaming_initialized = True
+        first = "<tool_call><function=f></function></tool_call>"
+        second = "<tool_call><function=g>\n"
+        delta = engine.parse_delta(
+            first + "between" + second, [], mock_request, finished=False
+        )
+        assert delta is not None
+        assert delta.content is None
+
+        flush = engine.finish_streaming()
+        assert flush is not None
+        assert flush.tool_calls
+        assert flush.content == "between"
 
 
 # ── TestFixArgTypes ──────────────────────────────────────────────────

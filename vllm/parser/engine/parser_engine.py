@@ -194,6 +194,7 @@ class ParserEngine(Parser):
 
         self._tool_slots: list[ToolCallSlot] = []
         self._deferred_content: str = ""
+        self._in_tool_call = False
         self._deferred_reasoning: str = ""
         self._content_has_nonws: bool = False
         self._suppress_tool_calls: bool = False
@@ -306,9 +307,17 @@ class ParserEngine(Parser):
 
     def finish_streaming(self) -> DeltaMessage | None:
         events = self._engine.finish()
-        if events or self._deferred_content:
-            return self._events_to_delta(events, finished=True)
-        return None
+        if not events and not self._deferred_content:
+            return None
+        delta = self._events_to_delta(events, finished=True)
+        if self._deferred_content:
+            # Closing an open call holds text back again, and no delta follows.
+            rest = self._events_to_delta([], finished=True)
+            if delta is None:
+                return rest
+            if rest is not None and rest.content:
+                delta.content = (delta.content or "") + rest.content
+        return delta
 
     def _reset(self, initial_state: ParserState | None = None) -> None:
         prompt_closed = initial_state is None and self._prompt_closes_reasoning
@@ -318,6 +327,7 @@ class ParserEngine(Parser):
         self._reasoning_ended = not self._has_reasoning or prompt_closed
         self._tool_slots.clear()
         self._deferred_content = ""
+        self._in_tool_call = False
         self._deferred_reasoning = ""
         self._content_has_nonws = False
         self._prompt_streaming_prepared = False
@@ -947,6 +957,7 @@ class ParserEngine(Parser):
         for event in events:
             match event.type:
                 case EventType.TEXT_CHUNK:
+                    self._in_tool_call = False
                     if seen_tool_event:
                         self._deferred_content += event.value
                     else:
@@ -958,6 +969,7 @@ class ParserEngine(Parser):
                 case EventType.TOOL_CALL_START:
                     if not suppress:
                         seen_tool_event = True
+                        self._in_tool_call = True
                         self._ensure_slot(event.tool_index)
                 case EventType.TOOL_NAME:
                     if not suppress:
@@ -970,6 +982,7 @@ class ParserEngine(Parser):
                 case EventType.TOOL_CALL_END:
                     if not suppress:
                         seen_tool_event = True
+                        self._in_tool_call = False
                         self._handle_tool_end(event, tool_call_deltas)
                 case EventType.REASONING_START:
                     pass  # no delta-level effect
@@ -977,7 +990,16 @@ class ParserEngine(Parser):
         if len(tool_call_deltas) > 1:
             tool_call_deltas = self._coalesce_tool_call_deltas(tool_call_deltas)
 
-        if self._deferred_content and (not seen_tool_event or not tool_call_deltas):
+        first_call = tool_call_deltas[0].function if tool_call_deltas else None
+        if carried_deferred and first_call is not None and first_call.name:
+            # This delta opens a call, so the carried text comes before it.
+            content_parts.insert(0, carried_deferred)
+            self._deferred_content = self._deferred_content[len(carried_deferred) :]
+        elif (
+            self._deferred_content
+            and not tool_call_deltas
+            and (finished or not self._announced_call_is_open())
+        ):
             # Deferred content carried in from a previous delta precedes this
             # delta's content; content deferred during this call (text after
             # an unpromoted tool event) follows it.
@@ -1016,6 +1038,10 @@ class ParserEngine(Parser):
                 kwargs["tool_calls"] = tool_call_deltas
             return DeltaMessage(**kwargs)
         return None
+
+    def _announced_call_is_open(self) -> bool:
+        """Return whether text emitted now would split a call already sent."""
+        return self._in_tool_call and self._tool_slots[-1].name_sent
 
     def _ensure_slot(self, idx: int) -> None:
         while len(self._tool_slots) <= idx:
