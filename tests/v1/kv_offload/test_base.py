@@ -123,12 +123,17 @@ def test_boundary_type_fields_are_msgpack_native(boundary_type: type):
             lambda spec: (spec.block_ids.dtype, spec.block_ids.tolist()),
         ),
         (
+            PrepareStoreOutput[CPULoadStoreSpec],
+            CPULoadStoreSpec([7, 3], rank_chunk_ids=[[7, 3], [8, 4]]),
+            lambda spec: (spec.rank_chunk_ids.dtype, spec.rank_chunk_ids.tolist()),
+        ),
+        (
             PrepareStoreOutput[FSLoadStoreSpec],
             FSLoadStoreSpec(_KEYS),
             lambda spec: spec.keys,
         ),
     ],
-    ids=["CPULoadStoreSpec", "FSLoadStoreSpec"],
+    ids=["CPULoadStoreSpec", "CPULoadStoreSpec-ranks", "FSLoadStoreSpec"],
 )
 def test_prepare_store_output_round_trips_through_vllm_msgpack(
     output_type: Any, spec: Any, contents: Callable[[Any], Any]

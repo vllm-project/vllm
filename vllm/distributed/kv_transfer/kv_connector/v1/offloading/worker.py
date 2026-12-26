@@ -62,6 +62,27 @@ def _supports_block_error_recovery(kv_cache_config: KVCacheConfig) -> bool:
     return not is_mamba_prefix_caching_group(group)
 
 
+def _joined_span(
+    spans: list[KVCacheBlockSpan], sizes: list[int]
+) -> KVCacheBlockSpan | None:
+    """One span for pages that sit back to back in each block, or None."""
+    order = sorted(range(len(spans)), key=lambda i: spans[i].offset)
+    first = spans[order[0]]
+    end = first.offset
+    for i in order:
+        span = spans[i]
+        if (span.pool, span.block_stride, span.offset) != (
+            first.pool,
+            first.block_stride,
+            end,
+        ):
+            return None
+        end += sizes[i]
+    return KVCacheBlockSpan(
+        first.pool, first.offset, first.block_stride, end - first.offset
+    )
+
+
 class OffloadingConnectorWorker:
     """Implementation of Worker side methods."""
 
@@ -80,6 +101,10 @@ class OffloadingConnectorWorker:
         parallel = self.spec.config.parallel
         self._is_store_writer = (
             not self.spec.replicated_layout
+            or (
+                not self.spec.config.replicated_layout
+                and any(g.replicated_layout for g in self.spec.config.groups)
+            )
             or self.spec.config.canonical_layout
             or parallel.rank == 0
             or (
@@ -142,10 +167,17 @@ class OffloadingConnectorWorker:
                 unpadded_page_size_bytes[layer_name] = unpadded // len(spans)
 
         # Packed layouts (e.g. DSv4) place several layers' pages in the block
-        # slots of the only segment. Offload the whole slot as one transfer region.
+        # slots of the only segment. Offload the whole slot as one transfer region,
+        # unless groups need separate CPU offsets.
         pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
-        if len(segments) == 1 and len(pages) > 1:
+        if (
+            len(segments) == 1
+            and len(pages) > 1
+            and not (
+                self.spec.replicated_layout and not self.spec.config.replicated_layout
+            )
+        ):
             (segment,) = segments
             stride = segment.block_stride
             packed = memory.span_view(
@@ -161,13 +193,42 @@ class OffloadingConnectorWorker:
 
         block_tensors: list[CanonicalKVCacheTensor] = []
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
+        # Groups with their own CPU offsets: copy a group's pages as one region
+        # when they sit back to back, so each block is one copy, not one per layer.
+        joined_refs: dict[int, CanonicalKVCacheRef] = {}
+        if self.spec.replicated_layout and not self.spec.config.replicated_layout:
+            for group_id in selected_group_ids:
+                names = kv_cache_config.kv_cache_groups[group_id].layer_names
+                if any(len(memory.layer_spans[n]) != 1 for n in names):
+                    continue
+                span = _joined_span(
+                    [memory.layer_spans[n][0] for n in names],
+                    [unpadded_page_size_bytes[n] for n in names],
+                )
+                if span is None:
+                    continue
+                num_blocks = kv_cache_config.pool_num_blocks(span.pool)
+                block_tensors.append(
+                    CanonicalKVCacheTensor(
+                        memory.span_view(span, num_blocks), span.length
+                    )
+                )
+                joined_refs[group_id] = CanonicalKVCacheRef(
+                    len(block_tensors) - 1, span.length
+                )
+        joined_layers = {
+            n
+            for group_id in joined_refs
+            for n in kv_cache_config.kv_cache_groups[group_id].layer_names
+        }
         # Layers that alias the same bytes (cache groups overlay each other) have
         # equal spans and share one transfer region.
         aliased_layers: dict[tuple[KVCacheBlockSpan, ...], list[str]] = defaultdict(
             list
         )
         for layer_name in tensors_per_block:
-            aliased_layers[memory.layer_spans[layer_name]].append(layer_name)
+            if layer_name not in joined_layers:
+                aliased_layers[memory.layer_spans[layer_name]].append(layer_name)
 
         for tensor_layer_names in aliased_layers.values():
             first_layer_name = tensor_layer_names[0]
@@ -196,6 +257,9 @@ class OffloadingConnectorWorker:
 
         group_data_refs: list[list[CanonicalKVCacheRef]] = []
         for group_id in selected_group_ids:
+            if group_id in joined_refs:
+                group_data_refs.append([joined_refs[group_id]])
+                continue
             group_refs: list[CanonicalKVCacheRef] = []
             for layer_name in kv_cache_config.kv_cache_groups[group_id].layer_names:
                 group_refs += block_data_refs[layer_name]

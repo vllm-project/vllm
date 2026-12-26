@@ -35,6 +35,8 @@ class LRUCachePolicy(CachePolicy):
     class and rank. Updates avoid full rebuilds of the eviction order.
     """
 
+    counts_slots = True
+
     def __init__(self, cache_capacity: int):
         super().__init__(cache_capacity)
         self.chunks: dict[OffloadKey, ChunkStatus] = {}
@@ -168,14 +170,16 @@ class LRUCachePolicy(CachePolicy):
             return []
 
         selected: list[OffloadKey] = []
+        num_slots = 0
         for _, key in self._iter_evictable():
             if key in protected:
                 continue
             assert self.chunks[key].ref_cnt == 0
             selected.append(key)
-            if len(selected) == n:
+            num_slots += self.chunks[key].num_slots
+            if num_slots >= n:
                 break
-        if len(selected) < n:
+        if num_slots < n:
             return None
 
         candidates: list[tuple[OffloadKey, ChunkStatus]] = []
