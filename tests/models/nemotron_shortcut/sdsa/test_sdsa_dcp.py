@@ -85,6 +85,7 @@ class Ranks:
         """fn(rank) on every rank, in its workspace lane; results by rank."""
         results: list = [None] * self.world
         errors: list[BaseException] = []
+        stream = torch.cuda.current_stream()
 
         def body(rank: int) -> None:
             self.local.rank = rank
@@ -92,7 +93,11 @@ class Ranks:
             current_platform.set_device(torch.device("cuda", 0))
             with self.lock:
                 try:
-                    with torch.inference_mode(), workspace.use_workspace_lane(rank):
+                    with (
+                        torch.cuda.stream(stream),
+                        torch.inference_mode(),
+                        workspace.use_workspace_lane(rank),
+                    ):
                         results[rank] = fn(rank)
                 except BaseException as error:
                     errors.append(error)

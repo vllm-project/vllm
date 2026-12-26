@@ -13,7 +13,7 @@ from weakref import WeakKeyDictionary
 import torch
 from torch.nn import Module, Parameter
 
-from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.quantization import QuantSpec
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearKernel,
@@ -21,6 +21,7 @@ from vllm.model_executor.kernels.linear import (
     choose_mp_linear_kernel,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -265,7 +266,10 @@ def lm_head_quant_config(quantization: QuantSpec) -> "OnlineQuantizationConfig":
         OnlineQuantizationConfig,
     )
 
-    return OnlineQuantizationConfig(QuantizationConfigArgs(lm_head=quantization))
+    config_cls = get_quantization_config("online")
+    if issubclass(config_cls, OnlineQuantizationConfig):
+        return config_cls.for_draft_lm_head(quantization)
+    return OnlineQuantizationConfig.for_draft_lm_head(quantization)
 
 
 def lm_head_padding_size(tp_size: int) -> int:

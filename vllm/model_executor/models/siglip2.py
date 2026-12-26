@@ -16,6 +16,7 @@ from transformers import (
 )
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
@@ -91,8 +92,11 @@ class Siglip2NaFlexVisionTransformer(Siglip2VisionTransformer):
         config: Siglip2VisionConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        input_norm: nn.Module | None = None,
     ) -> None:
-        super().__init__(config, quant_config=quant_config, prefix=prefix)
+        super().__init__(
+            config, quant_config=quant_config, prefix=prefix, input_norm=input_norm
+        )
         self.head = SiglipMultiheadAttentionPoolingHead(
             config,  # type: ignore[arg-type]
             quant_config=quant_config,
@@ -110,14 +114,12 @@ class Siglip2NaFlexVisionTransformer(Siglip2VisionTransformer):
     dummy_inputs=SiglipDummyInputsBuilder,
 )
 class Siglip2EmbeddingModel(SiglipEmbeddingModel):
-    # NaFlex images are patchified and normalized by the HF processor.
-    supports_mm_device_do_normalize = False
-
     def _init_vision_model(self, vllm_config: VllmConfig, prefix: str) -> nn.Module:
         return Siglip2NaFlexVisionTransformer(
             self.config.vision_config,
             quant_config=vllm_config.quant_config,
             prefix=prefix,
+            input_norm=build_mm_input_norm(vllm_config.model_config),
         )
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:

@@ -72,12 +72,6 @@ from .model import (
     prepare_mega_gate_routing_metadata,
 )
 from .ops.fused_markov import FusedMarkovSampler
-from .ops.mhc import (
-    ampere_all_reduce_ready,
-    boundary_all_reduce,
-    mhc_all_reduce_ready,
-    supports_ampere_mhc_overlap,
-)
 from .specialized_decode import decode_backend, register_draft
 from .specialized_decode.ampere import is_ampere
 
@@ -144,22 +138,6 @@ class DSparkDeepseekV4Model(nn.Module):
         run_gemm_rs = maybe_init_gemm_rs(
             current_vllm_config, self.use_sequence_parallel
         )
-        # SM80 computes the draft layers' mHC coefficients on a side stream
-        # too, as the target's.
-        mhc_stream = (
-            torch.cuda.Stream()
-            if supports_ampere_mhc_overlap(current_vllm_config)
-            else None
-        )
-        # The draft layers' boundaries take the TP all-reduce with the
-        # target's kernel: SM80's two-shot one. Their MoE (top-3) finalizes
-        # itself: the kernels' fused top-k finalize is built for the target's
-        # top-6.
-        self.fuse_mhc_all_reduce = (
-            mhc_stream is not None
-            and not self.use_sequence_parallel
-            and (ampere_all_reduce_ready() or mhc_all_reduce_ready())
-        )
         self.layers = nn.ModuleList(
             [
                 DeepseekV4DecoderLayer(
@@ -167,8 +145,6 @@ class DSparkDeepseekV4Model(nn.Module):
                     prefix=maybe_prefix(prefix, f"layers.{self.num_hidden_layers + i}"),
                     topk_indices_buffer=self.topk_indices_buffer,
                     run_gemm_rs=run_gemm_rs,
-                    mhc_stream=mhc_stream,
-                    fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
                 )
                 for i in range(self.num_dspark_layers)
             ]
@@ -209,11 +185,7 @@ class DSparkDeepseekV4Model(nn.Module):
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        x = self.embed_tokens(input_ids)
-        # The target's embedding leaves the shards' sum to its caller on SM80.
-        if not self.embed_tokens.reduce_results:
-            x = boundary_all_reduce(x)
-        return x
+        return self.embed_tokens(input_ids)
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         """main_x = main_norm(main_proj(concat of target aux hidden states)).
@@ -302,8 +274,6 @@ class DSparkDeepseekV4Model(nn.Module):
                 residual,
                 mega_gate_metadata=mega_gate_metadata,
             )
-        if self.fuse_mhc_all_reduce:
-            hidden_states = boundary_all_reduce(hidden_states)
         hidden_states = mhc_post_tilelang(hidden_states, residual, post_mix, res_mix)
         # Collapse the hc copies with the pre-mix from the last layer's FFN
         # mixes — the mix the reference forward_head applies (hc_pre with the

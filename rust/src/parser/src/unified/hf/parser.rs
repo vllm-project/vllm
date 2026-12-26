@@ -653,8 +653,8 @@ fn call_parts(call: Value, tool_schemas: &ToolSchemas) -> Result<(String, String
 /// schema: top-level strings, and string lists collected from duplicate keys
 /// (`merge_duplicates`).
 ///
-/// Deeper values are the content parser's own JSON and are kept, as in
-/// Transformers' `_coerce_tool_calls`.
+/// Deeper values are the content parser's own JSON and are kept, and so is an
+/// array where the schema admits one, as in Transformers' `_coerce_tool_calls`.
 fn convert_text_arguments(
     tool_schemas: &ToolSchemas,
     function_name: &str,
@@ -662,6 +662,7 @@ fn convert_text_arguments(
 ) {
     for (name, value) in arguments.iter_mut() {
         let values = match value {
+            Value::Array(_) if tool_schemas.admits_array(function_name, name) => continue,
             Value::Array(items) => items.as_mut_slice(),
             value => std::slice::from_mut(value),
         };

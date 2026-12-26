@@ -3,15 +3,41 @@
 
 import numpy as np
 import pytest
+import torch
 from PIL import Image
 
 from vllm.config import SchedulerConfig, VllmConfig
+from vllm.distributed.ec_transfer.ec_connector.utils import (
+    PlaceholderMetadataResolver,
+    collect_ec_item_metadata,
+)
+from vllm.models.muse_glimmer.common.model import MuseGlimmerMultiModalDataParser
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import MultiModalBudget
+from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
 
 from ...utils import build_model_context
 
 MODEL_ID = "meta-models/Muse-Glimmer-30B"
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+@pytest.mark.parametrize("allow_missing", [False, True])
+def test_rejects_supplied_embeddings(modality: str, allow_missing: bool):
+    parser = MuseGlimmerMultiModalDataParser(
+        spatial_merge_size=2,
+        expected_hidden_size=16,
+        allow_missing_mm_embeddings=allow_missing,
+    )
+    grid = torch.tensor([[1, 4, 4]])
+    embeds = torch.zeros(4, 16)
+    data = {f"{modality}_grid_thw": grid, f"{modality}_embeds": embeds}
+    if modality == "video":
+        data["video_group_timestamps"] = torch.tensor([5.0])
+    for item in (data, embeds.unsqueeze(0)):
+        with pytest.raises(ValueError, match=f"Muse Glimmer.*{modality}_grid_thw"):
+            parser.parse_mm_data({modality: item})
 
 
 def _video(num_frames: int, height: int, width: int) -> tuple[np.ndarray, dict]:
@@ -26,6 +52,49 @@ def _video(num_frames: int, height: int, width: int) -> tuple[np.ndarray, dict]:
             "do_sample_frames": False,
         },
     )
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_metadata_only_roundtrip(modality: str):
+    ctx = build_model_context(MODEL_ID, limit_mm_per_prompt={modality: 1})
+    mm_config = ctx.model_config.get_multimodal_config()
+    mm_config.enable_mm_embeds = True
+    producer = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    prompt = producer.dummy_inputs.get_dummy_text({modality: 1})
+    if modality == "image":
+        item = Image.new("RGB", (224, 224))
+    else:
+        item = _video(8, 224, 224)
+        item[1]["frames_indices"] = list(range(10, 18))
+    raw = producer(prompt, mm_items=producer.info.parse_mm_data({modality: [item]}))
+
+    feature = MultiModalFeatureSpec(
+        data=raw["mm_kwargs"][modality][0],
+        modality=modality,
+        identifier=raw["mm_hashes"][modality][0],
+        mm_position=raw["mm_placeholders"][modality][0],
+    )
+    published = collect_ec_item_metadata(
+        [feature], PlaceholderMetadataResolver(ctx.model_config)
+    )
+    metadata = published[feature.identifier]["metadata"]
+    key = f"{modality}_grid_thw"
+    fields = feature.data.get_data()
+    grid = fields[key]
+    assert isinstance(grid, torch.Tensor)
+    assert metadata[key] == grid.tolist()
+    if modality == "video":
+        assert metadata["video_group_timestamps"][0] == 5.0
+
+    data = {modality: _get_embeds_data(modality, [metadata], producer)}
+    with pytest.raises(ValueError, match="EC consumer"):
+        producer.info.parse_mm_data(data)
+
+    mm_config.allow_missing_mm_embeddings = True
+    consumer = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    remote = consumer(prompt, mm_items=consumer.info.parse_mm_data(data))
+    assert remote["prompt_token_ids"] == raw["prompt_token_ids"]
+    assert remote["mm_placeholders"] == raw["mm_placeholders"]
 
 
 def _budget_and_dummy(

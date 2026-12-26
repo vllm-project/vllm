@@ -882,6 +882,35 @@ def test_limit_mm_per_prompt_apply(model_id, num_images, limit, is_valid):
         )
 
 
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen2.5-VL-3B-Instruct"])
+@pytest.mark.parametrize("mm_device_do_normalize", [None, True, False])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_device_normalize_rejects_non_uint8_pixels(
+    model_id, mm_device_do_normalize, dtype, modality
+):
+    model_config = ModelConfig(
+        model=model_id, mm_device_do_normalize=mm_device_do_normalize
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(model_config)
+
+    pixels = np.zeros((2, 28, 28, 3), dtype=dtype)
+    mm_data = (
+        {"video": (torch.from_numpy(pixels), {"fps": 1.0})}
+        if modality == "video"
+        else {"image": pixels[0]}
+    )
+
+    exc_ctx = (
+        pytest.raises(VLLMValidationError, match="--no-mm-device-do-normalize")
+        if mm_device_do_normalize is not False and dtype is np.float32
+        else nullcontext()
+    )
+
+    with exc_ctx:
+        processor.info.parse_mm_data(mm_data)
+
+
 @pytest.mark.parametrize("model_id", ["llava-hf/llava-v1.6-mistral-7b-hf"])
 @pytest.mark.parametrize(
     ("user_limit", "supported_limit"),

@@ -85,6 +85,12 @@ const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// responses are left to send.
 const UNHEALTHY_MIN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Hidden entry point for `benches/validate_media_uri.rs`.
+#[doc(hidden)]
+pub fn bench_validate_media_uri(value: &str) -> Result<(), tonic::Status> {
+    grpc::validate_media_uri(0, "data_uri", value, &["data"])
+}
+
 async fn monitor_llm_health(
     mut health: watch::Receiver<bool>,
     shutdown: CancellationToken,
@@ -254,6 +260,7 @@ async fn build_state(
         .with_model_path(config.model.clone())
         .with_api_server_options(config.api_server_options)
         .with_api_keys(config.api_keys.clone())
+        .context("failed to hash configured API keys")?
         .with_cors(config.cors.clone())
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)

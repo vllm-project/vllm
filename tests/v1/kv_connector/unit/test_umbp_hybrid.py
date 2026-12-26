@@ -17,10 +17,12 @@ from tests.v1.kv_connector.umbp_test_utils import (
     _SchedulerHandle,
     _vllm_config,
     _WorkerHandle,
+    make_kv_cache_manager,
     make_request,
     make_scheduler_output,
     mori_has_umbp,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
     scheduler as umbp_scheduler,
 )
@@ -50,14 +52,19 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import KVCacheBlock, make_block_hash_with_group_id
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheTensor, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheTensor,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 
 mori_available = importlib.util.find_spec("mori") is not None
 
@@ -290,11 +297,12 @@ def test_external_chunked_local_hit_preserves_absolute_positions(
     scheduler = UMBPStoreConnectorScheduler(
         _vllm_config({"lookup_async": lookup_async}), config, handle, codec
     )
-    pool = BlockPool(8, True, 16)
+    kv_cache_manager = make_kv_cache_manager(config, num_gpu_blocks=8)
+    pool = kv_cache_manager.block_pool
     for group_id in (0, 1):
         identity = make_block_hash_with_group_id(hashes[0], group_id)
         pool.cached_block_hash_to_block.insert(identity, pool.blocks[group_id + 1])
-    scheduler.bind_gpu_block_pool(pool)
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
     request = make_request(
         "chunked",
         num_tokens=81,
@@ -431,16 +439,15 @@ def test_hybrid_external_hit_keeps_local_sparse_checkpoint(
         handle,
         codec,
     )
-    pool = BlockPool(8, True, 16)
+    kv_cache_manager = make_kv_cache_manager(config, num_gpu_blocks=8)
+    pool = kv_cache_manager.block_pool
     for block_id, (group_id, block_hash) in enumerate(
         [(0, b"a"), (0, b"b"), (2, b"b")],
         start=1,
     ):
         identity = make_block_hash_with_group_id(block_hash, group_id)
         pool.cached_block_hash_to_block.insert(identity, pool.blocks[block_id])
-    scheduler.bind_local_cache_lookup(
-        lambda group_id, block_hash: bool(pool.get_cached_block(block_hash, [group_id]))
-    )
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
     request = make_request(
         "hybrid",
         num_tokens=65,
@@ -661,8 +668,8 @@ def test_scheduler_accepts_only_computed_hash_aligned_tail(boundary, monkeypatch
         0,
     )
 
-    pool = BlockPool(8, True, 4)
-    scheduler.bind_gpu_block_pool(pool)
+    kv_cache_manager = make_kv_cache_manager(num_gpu_blocks=8)
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
     assert not scheduler.register_finished_partial_tail(
         request, ([7],), [(0, 7, boundary)]
     )
@@ -832,8 +839,11 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
         0,
     )
 
-    pool = BlockPool(16, True, 4)
-    scheduler.bind_gpu_block_pool(pool)
+    kv_cache_manager = make_kv_cache_manager(
+        _hybrid_kv_cache_config(), num_gpu_blocks=16, hash_block_size=4
+    )
+    pool = kv_cache_manager.block_pool
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
     blocks = [pool.blocks[7], pool.blocks[9]]
     pool.touch(blocks)
     assert not scheduler.register_finished_partial_tail(
@@ -974,8 +984,11 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
     worker = UMBPStoreConnectorWorker(
         runtime.create_worker_handle("tail", topology, descriptor), layout
     )
-    pool = BlockPool(8, True, 4)
-    scheduler.bind_gpu_block_pool(pool)
+    kv_cache_manager = make_kv_cache_manager(
+        config, num_gpu_blocks=8, hash_block_size=4
+    )
+    pool = kv_cache_manager.block_pool
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
     caches = {
         group.layer_names[0]: torch.zeros(
             (8, group.page_size_bytes), dtype=torch.uint8, device=device
@@ -1206,3 +1219,82 @@ def test_several_cache_groups_report_failed_loads_per_request(several_groups):
     assert worker.get_finished(set()) == (None, {"req"})
     assert worker.get_failed_recving() == ({"req"} if several_groups else set())
     assert worker.get_block_ids_with_load_errors() == (set() if several_groups else {3})
+
+
+def test_remote_range_loads_only_assigned_full_blocks():
+    """D owns [0,16), the pool covers [16,48), and P restores state at 64."""
+    codec = BlockIdentityCodec(UMBPNamespace("range"))
+    hashes = [bytes([i]) for i in range(16)]
+    keys = [codec.key(h, 0) for h in hashes[3::4]]
+    handle = _SchedulerHandle(dict.fromkeys(keys, True))
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"range_aware_load": True}, prefix_match_unit=4),
+        _hybrid_kv_cache_config(),
+        handle,
+        codec,
+    )
+    req = make_request(
+        num_tokens=65,
+        block_hashes=hashes,
+        kv_transfer_params={"do_remote_prefill": True},
+    )
+    try:
+        assert scheduler.get_num_new_matched_tokens(req, 16) == (32, True)
+        assert handle.queries == [keys[1:3]]
+        blocks = KVCacheBlocks(([KVCacheBlock(i) for i in range(1, 5)], []))
+        scheduler.update_state_after_alloc_for_range(req, blocks, KVLoadRange(16, 32))
+        meta = scheduler.build_connector_meta(make_scheduler_output())
+        load = meta.load_requests[req.request_id]
+        assert (load.keys, load.block_ids) == ([keys[1]], [2])
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("range_aware,matched", [(False, 16), (True, 0)])
+def test_divergent_hit_cannot_reuse_a_stale_window(range_aware, matched):
+    """A divergent hit gets fresh window blocks, so the old [16,32) is lost."""
+    config = _hybrid_kv_cache_config()
+    swa = SlidingWindowManager.layer_config(
+        uniform_spec(config.kv_cache_groups[0]), sliding_window=32
+    )
+    config.kv_cache_groups.insert(1, new_kv_cache_group(["swa"], swa))
+    codec = BlockIdentityCodec(UMBPNamespace("divergent"))
+    handle = _SchedulerHandle({codec.key(b"c", g): True for g in range(3)})
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"range_aware_load": range_aware}), config, handle, codec
+    )
+    kv_cache_manager = make_kv_cache_manager(config, num_gpu_blocks=8)
+    pool = kv_cache_manager.block_pool
+    for block_id, (group_id, block_hash) in enumerate(
+        [(0, b"a"), (0, b"b"), (1, b"b")],
+        start=1,
+    ):
+        identity = make_block_hash_with_group_id(block_hash, group_id)
+        pool.cached_block_hash_to_block.insert(identity, pool.blocks[block_id])
+    scheduler.bind_kv_cache_manager(kv_cache_manager)
+    req = make_request(num_tokens=64, block_hashes=[b"a", b"b", b"c"])
+    try:
+        assert scheduler.get_num_new_matched_tokens(req, 32)[0] == matched
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("block_size,allowed", [(16, True), (32, False)])
+def test_divergent_hit_needs_one_full_attention_lookup(block_size, allowed):
+    """A load range starts at the one local hit that core reports for every
+    full-attention group."""
+    config = _hybrid_kv_cache_config()
+    full = AttentionSpec(
+        block_size=block_size, num_kv_heads=2, head_size=8, dtype=torch.float16
+    )
+    config.kv_cache_groups.append(new_kv_cache_group(["full2"], full))
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"range_aware_load": True}),
+        config,
+        _SchedulerHandle({}),
+        BlockIdentityCodec(UMBPNamespace("lookups")),
+    )
+    try:
+        assert scheduler.completes_divergent_hits is allowed
+    finally:
+        scheduler.close()

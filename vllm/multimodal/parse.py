@@ -593,17 +593,19 @@ def _normalize_torch_image(image: torch.Tensor) -> torch.Tensor:
 def _is_image_tensor(data: Any) -> bool:
     """Whether a tensor holds image pixels rather than image embeddings.
 
-    A 3-D tensor is normally an embeddings batch. A CPU uint8 HWC tensor can
-    only be an image, so it is routed to the image path instead. Device
-    tensors keep the embeddings path because the parser does not copy data
-    between devices.
+    A 3-D tensor is normally an embeddings batch. A CPU uint8 tensor in HWC
+    or CHW layout can only be an image, so it is routed to the image path
+    instead. Device tensors keep the embeddings path because the parser does
+    not copy data between devices.
     """
+    # HWC images have a small last dimension; CHW images have a small first
+    # dimension (e.g. torchvision's decode_image returns (C, H, W)).
     return (
         isinstance(data, torch.Tensor)
         and data.device.type == "cpu"
         and data.dtype == torch.uint8
         and data.ndim == 3
-        and data.shape[2] in (1, 2, 3, 4)
+        and (data.shape[2] in (1, 2, 3, 4) or data.shape[0] in (1, 2, 3, 4))
     )
 
 

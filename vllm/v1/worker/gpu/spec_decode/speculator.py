@@ -628,11 +628,21 @@ class DraftModelSpeculator(BaseSpeculator):
         draft_logits: DraftLogitsCache | None,
         spec_step_idx: int = 0,
         num_steps: int = 1,
+        *,
+        logits_as_input: bool = False,
     ) -> torch.Tensor:
-        if draft_logits is None and self.use_local_argmax_reduction:
+        if (
+            draft_logits is None
+            and not logits_as_input
+            and self.use_local_argmax_reduction
+        ):
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
-        logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+        logits = (
+            hidden_states
+            if logits_as_input
+            else self.compute_draft_logits(hidden_states, spec_step_idx)
+        )
         if draft_logits is not None and self.draft_watermarker is not None:
             sampled = self.draft_watermarker.sample(
                 logits,

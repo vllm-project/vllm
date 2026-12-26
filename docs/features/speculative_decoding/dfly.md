@@ -54,8 +54,21 @@ target's KV storage, so the decode instance drafts from the transferred KV. Run
 the prefill and decode instances with the same speculative config.
 
 DFly currently rejects LoRA, microbatching, other KV connectors,
-heterogeneous vocabularies, adaptive verification, and a separate draft
-attention backend.
+heterogeneous vocabularies, and a separate draft attention backend.
+
+### Adaptive verification
+
+HY4 and HY4 Flash support [adaptive verification](adaptive_verification.md)
+on NVIDIA GPUs with BF16 or `fp8_ds_mla` KV caches. Enable it with:
+
+```bash
+vllm serve tencent/Hy4-FP8 \
+    --tensor-parallel-size 8 \
+    --dtype bfloat16 \
+    --speculative-config '{"method":"dfly","num_speculative_tokens":5,"enable_adaptive_verification":true}'
+```
+
+### ROCm
 
 On ROCm, DFly is validated with HY4 FP8 (`tencent/Hy4-FP8`), HY4 Flash FP8
 (`tencent/Hy4-flash-FP8`) and HY4 Flash BF16 (`tencent/Hy4-flash`) on eight

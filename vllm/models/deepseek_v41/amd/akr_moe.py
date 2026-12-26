@@ -62,8 +62,9 @@ def shared_takes_codes(m: int) -> bool:
     return plan == "stock" or (plan == "swiglu" and m <= SWIGLU_CODES_MAX_ROWS)
 
 
-def router_topk(moe, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """fp32 top-k weights and int32 expert ids, or None for the stock router."""
+def router_topk(moe, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
+    """fp32 top-k weights, int32 expert ids and whether those ids are already
+    EPLB physical slots, or None for the stock router."""
     from vllm.model_executor.layers.fused_moe.router.base_router import (
         get_moe_padding_mask,
     )
@@ -78,11 +79,20 @@ def router_topk(moe, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | Non
     ):
         return None
     pad = get_moe_padding_mask(x.shape[0])
-    return router(
+    # The router maps to EPLB replicas and records their load in its top-k
+    # kernel, which saves MegaMoE's separate placement launch per layer.
+    eplb = moe.experts.router_eplb_args() if getattr(router, "eplb", False) else None
+    kwargs = {}
+    if eplb is not None:
+        kwargs["eplb"] = eplb
+        logger.info_once("amd_kernels router: EPLB placement in the router")
+    topk_weights, topk_ids = router(
         x,
         float(moe.routed_scaling_factor),
         is_padding=None if pad is None else pad.contiguous(),
+        **kwargs,
     )
+    return topk_weights, topk_ids, eplb is not None
 
 
 class SharedExpert:

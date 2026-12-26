@@ -563,7 +563,7 @@ fn parse_gemma4_scalar(value: &str) -> Value {
     if matches!(value, "null" | "none" | "nil" | "NULL" | "None" | "NIL") {
         return Value::Null;
     }
-    if value.contains('.') {
+    if value.contains(['.', 'e', 'E']) {
         if let Ok(parsed) = value.parse::<f64>()
             && let Some(number) = Number::from_f64(parsed)
         {
@@ -638,7 +638,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(piece) => Some(piece.text.as_str()),
+                    UnifiedParserEvent::Text { text: piece, .. } => Some(piece.text.as_str()),
                     UnifiedParserEvent::Reasoning(_) | UnifiedParserEvent::ToolCall(_) => None,
                 })
                 .collect()
@@ -649,7 +649,7 @@ mod tests {
                 .iter()
                 .filter_map(|event| match event {
                     UnifiedParserEvent::Reasoning(piece) => Some(piece.text.as_str()),
-                    UnifiedParserEvent::Text(_) | UnifiedParserEvent::ToolCall(_) => None,
+                    UnifiedParserEvent::Text { .. } | UnifiedParserEvent::ToolCall(_) => None,
                 })
                 .collect()
         }
@@ -658,7 +658,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(_) | UnifiedParserEvent::Reasoning(_) => None,
+                    UnifiedParserEvent::Text { .. } | UnifiedParserEvent::Reasoning(_) => None,
                     UnifiedParserEvent::ToolCall(call) => Some(call),
                 })
                 .collect()
@@ -1040,6 +1040,20 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&first_call(&output).arguments).unwrap(),
             json!({ "count": 42 })
+        );
+    }
+
+    #[test]
+    fn gemma4_parses_numbers_with_an_exponent() {
+        let output = collect_stream(&[
+            "<|tool_call>",
+            "call:set{small:1e-05,large:[1e+21,2E3],name:eel}",
+            "<tool_call|>",
+        ]);
+
+        assert_eq!(
+            serde_json::from_str::<Value>(&first_call(&output).arguments).unwrap(),
+            json!({ "small": 1e-5, "large": [1e21, 2000.0], "name": "eel" })
         );
     }
 

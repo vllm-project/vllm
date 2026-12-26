@@ -6,12 +6,13 @@ import torch.nn as nn
 from vllm.config import VllmConfig, replace
 from vllm.config.quantization import QuantSpec
 from vllm.lora.layers.base import BaseLayerWithLoRA
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
 )
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
-from vllm.model_executor.models.utils import PPMissingLayer
+from vllm.model_executor.models.utils import PPMissingLayer, resolve_lm_head
 from vllm.utils.mem_utils import device_memory_info
 
 
@@ -52,6 +53,10 @@ def share_target_lm_head(
     """Install the target lm_head, or its quantized copy, on a drafter that
     shares it. Returns the installed head, or None if the drafter keeps its own.
     """
+    if quantization is not None:
+        for module in draft_model.modules():
+            if isinstance(module, LogitsProcessor):
+                module.allow_quantized_head = True
     if quantization is not None and getattr(
         draft_model, "quantizes_own_lm_head", False
     ):
@@ -81,9 +86,7 @@ def share_target_lm_head(
 def get_target_lm_head(target_model: nn.Module, target_language_model: nn.Module):
     """The target's lm_head — from get_language_model() for
     *ForConditionalGeneration targets, else the top-level module."""
-    return getattr(target_language_model, "lm_head", None) or getattr(
-        target_model, "lm_head", None
-    )
+    return resolve_lm_head(target_model, target_language_model)
 
 
 def maybe_share_target_embed(

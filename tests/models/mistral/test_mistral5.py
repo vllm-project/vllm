@@ -502,6 +502,39 @@ def test_mistral5_kv_connector_and_ar_wide_geometry():
             assert 32 <= th <= 1024 and th % 32 == 0
 
 
+def test_mistral5_fused_ar_wide_residual_needs_symmetric_memory(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """TP ranks without a shared symmetric-memory fabric (e.g. multi-node over
+    RoCE) keep the unfused path instead of rendezvousing across nodes."""
+    from vllm.distributed.device_communicators.nvlink_fabric import (
+        SymmetricMemoryTopology,
+    )
+    from vllm.models.mistral.mistral5.nvidia import all_reduce_wide_residual as fused
+
+    group = SimpleNamespace(world_size=4, device_group=object(), cpu_group=object())
+    monkeypatch.setattr(fused, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(fused, "get_tp_group", lambda: group)
+    monkeypatch.setattr(fused, "get_dcp_world_size_and_rank", lambda: (1, 0))
+    monkeypatch.setattr(
+        fused, "is_fused_allreduce_wide_residual_enabled", lambda *a, **k: True
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    classified = []
+
+    def topology(cpu_group):
+        classified.append(cpu_group)
+        return SymmetricMemoryTopology.UNSUPPORTED
+
+    monkeypatch.setattr(fused, "get_symmetric_memory_topology", topology)
+    monkeypatch.setattr(fused, "_WORKSPACE_CACHE", {})
+
+    assert fused._get_or_create_workspace(5632, 3) is None
+    # Later steps reuse the decision without another collective.
+    assert fused._get_or_create_workspace(5632, 3) is None
+    assert classified == [group.cpu_group]
+
+
 # Model-variant coverage: behavior that differs between Mistral 5 nano and flash, and
 # vLLM-native helper plumbing.
 
@@ -760,6 +793,23 @@ def test_mistral5_moe_tactics_are_shared_by_board_variants(
     for hidden, intermediate in ((768, 4096), (768, 2048), (1536, 1792)):
         name = tactics.tactics_file_name("w4a8", 512, 10, hidden, intermediate)
         assert (tactics.load_tactics(name) is not None) == ("B300" in device_name)
+
+
+def test_moe_tactic_tables_leave_out_hanging_tactics():
+    """In FlashInfer < 0.7.8 their FC1 can wait forever (flashinfer#10950)."""
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_tactics as tactics,
+    )
+
+    hanging = [
+        (path.name, bucket)
+        for path in tactics.CONFIGS_DIR.glob("*.json")
+        for bucket, (route_tile, (_, cluster, _), _, k_steps, _) in (
+            tactics.load_tactics(path.name).items()
+        )
+        if route_tile == 16 and cluster == (2, 1) and k_steps[0] == 4
+    ]
+    assert not hanging
 
 
 @pytest.mark.parametrize("max_seq_len", [335872, 1048576])

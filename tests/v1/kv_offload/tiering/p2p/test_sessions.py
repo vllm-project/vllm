@@ -30,7 +30,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
 )
 from vllm.v1.kv_offload.tiering.base import ClaimResult
-from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
+from vllm.v1.kv_offload.tiering.manager import JobKind, TieringTransferJob
 from vllm.v1.kv_offload.tiering.p2p.data.base import ConnectCompatField
 from vllm.v1.kv_offload.tiering.p2p.data.nixl import UCX_ERROR_HANDLING_MODE_KEY
 from vllm.v1.kv_offload.tiering.p2p.session import (
@@ -315,15 +315,19 @@ class FakeParent:
         self.calls.append(("on_new_request", ctx.req_id))
         return RequestOffloadingContext()
 
-    def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
-        self.calls.append(("lookup", key, ctx.req_id))
-        if key in self.pending:
-            return LookupResult.HIT_PENDING
-        if key in self.retry:
-            return LookupResult.RETRY
-        if key in self.stored:
-            return LookupResult.HIT
-        return LookupResult.MISS
+    def lookup(self, keys: Sequence[OffloadKey], ctx: ReqContext) -> list[LookupResult]:
+        results: list[LookupResult] = []
+        for key in keys:
+            self.calls.append(("lookup", key, ctx.req_id))
+            if key in self.pending:
+                results.append(LookupResult.HIT_PENDING)
+            elif key in self.retry:
+                results.append(LookupResult.RETRY)
+            elif key in self.stored:
+                results.append(LookupResult.HIT)
+            else:
+                results.append(LookupResult.MISS)
+        return results
 
     def claim_hits(
         self,
@@ -351,7 +355,7 @@ class FakeParent:
                 job_id=job_id,
                 keys=claimed,
                 chunk_ids=chunk_ids,
-                is_promotion=False,
+                kind=JobKind.SERVE,
                 req_context=ctx,
             )
         return ClaimResult(job, pending, missing, rejected)
@@ -593,6 +597,7 @@ class TestConnectHandshake:
         session.poll()
         assert "peer:8000" not in transport._remote_peers
         assert not session.alive
+        assert conn._sent[-1][TYPE_KEY] == DisconnectMsg.TYPE
 
     def test_config_fingerprint_mismatch_marks_dead(self):
         """Mismatched config fingerprint rejects peer."""
@@ -4308,6 +4313,7 @@ class TestHandshakeDeadline:
 
         session.poll()
         assert not session.alive
+        assert conn._sent[-1][TYPE_KEY] == DisconnectMsg.TYPE
 
     def test_no_timeout_when_ready(self, monkeypatch):
         monkeypatch.setenv("VLLM_P2P_HANDSHAKE_TIMEOUT_S", "1")

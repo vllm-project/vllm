@@ -20,7 +20,7 @@ use itertools::Either;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use vllm_chat::AllowedToolsMode;
+use vllm_chat::{AllowedToolsMode, Phase};
 
 /// Responses API `input` field: either a plain string (single user message)
 /// or a list of input/output items.
@@ -458,8 +458,8 @@ pub enum ResponseInputItem {
     Reasoning(ResponseInputReasoning),
     AgentMessage(ResponseInputAgentMessage),
     /// Tools declared in the input instead of in `tools`, as Codex does.
-    /// They are moved into the request tools before the input is converted;
-    /// see `tools.rs`.
+    /// They join the request tools before the input is converted; see
+    /// `tools.rs`.
     AdditionalTools(ResponseInputAdditionalTools),
     ItemReference {},
 }
@@ -498,6 +498,10 @@ pub struct ResponseInputMessage {
     /// in the Python frontend).
     #[serde(default)]
     pub status: Option<ResponseItemStatus>,
+    /// Whether an assistant message is commentary or the answer, as output
+    /// messages report it.
+    #[serde(default)]
+    pub phase: Option<Phase>,
 }
 
 /// Message content: either a plain string or a list of typed parts.
@@ -742,6 +746,9 @@ pub enum ResponseOutputItem {
         role: AssistantRole,
         status: ResponseItemStatus,
         content: Vec<ResponseOutputContentPart>,
+        /// Whether the message is commentary or the answer, for models whose
+        /// format names it; omitted otherwise, as OpenAI does.
+        phase: Option<Phase>,
     },
     FunctionCall {
         id: String,
@@ -1102,6 +1109,7 @@ mod tests {
                     annotations: vec![],
                     logprobs: vec![],
                 }],
+                phase: None,
             }],
             parallel_tool_calls: true,
             previous_response_id: None,
