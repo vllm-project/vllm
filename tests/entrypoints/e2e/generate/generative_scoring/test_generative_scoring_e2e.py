@@ -38,13 +38,7 @@ class TestGenerativeScoringAPI:
         "label_token_ids",
         [
             pytest.param([9454, 2753], id="yes-no"),
-            pytest.param(
-                list(range(32, 53)),
-                marks=pytest.mark.skip_rust_frontend(
-                    "Rust scoring still requests top-k logprobs for explicit labels"
-                ),
-                id="more-labels-than-max-logprobs",
-            ),
+            pytest.param(list(range(32, 53)), id="more-labels-than-max-logprobs"),
         ],
     )
     async def test_basic_score_and_response_structure(

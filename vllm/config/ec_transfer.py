@@ -29,7 +29,8 @@ class ECTransferConfig:
     Built-in options include `ECExampleConnector` (shared filesystem via
     safetensors) and `ECMooncakeConnector` (Mooncake TransferEngine RDMA;
     requires `mooncake-transfer-engine` and matching producer/consumer
-    `ec_connector_extra_config`; see `mooncake_ec_connector` module docstring).
+    `ec_connector_extra_config`; see the `ec_connector.mooncake.connector`
+    module docstring).
     Set `cross_encoder_cache` in Mooncake extra config to reuse shared
     Encoder outputs from Store before encoding, retaining P2P delivery.
     """

@@ -37,6 +37,8 @@ pub struct DefaultChatOutputProcessor {
     /// Token-level reasoning scope derived from the initialized parser, used to
     /// keep stop strings dormant until reasoning ends.
     stop_string_scope: Option<StopStringScope>,
+    /// Whether visible text keeps its phase, in blocks of its own.
+    label_commentary: bool,
     /// Request facts the initialized parser needs to build its output grammar.
     /// Absent for the plain-text-only processor, which never builds one.
     grammar_inputs: Option<GrammarInputs>,
@@ -54,6 +56,8 @@ struct GrammarInputs {
     /// into the output grammar. The original stays on the request until an
     /// output grammar replaces it.
     answer: Option<Format>,
+    /// The format of commentary the route labels apart from the answer.
+    commentary: Option<Format>,
 }
 
 impl DefaultChatOutputProcessor {
@@ -82,12 +86,15 @@ impl DefaultChatOutputProcessor {
             max_tool_calls: request.max_tool_calls(),
             attach_logprobs: request.attach_logprobs_to_blocks,
             stop_string_scope: None,
+            label_commentary: request.label_commentary,
             grammar_inputs: Some(GrammarInputs {
                 tools: request.callable_tools().to_vec(),
                 tool_choice: request.tool_choice().into(),
                 tool_strict_level,
                 parallel_tool_calls: request.parallel_tool_calls(),
                 answer: request.sampling_params.structured_outputs.as_ref().and_then(answer_format),
+                // A route that labels commentary leaves its text free.
+                commentary: request.label_commentary.then(Format::any_text),
             }),
         })
     }
@@ -103,6 +110,7 @@ impl DefaultChatOutputProcessor {
             max_tool_calls: None,
             attach_logprobs: false,
             stop_string_scope: None,
+            label_commentary: false,
             grammar_inputs: None,
         }
     }
@@ -139,6 +147,7 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
                 tool_strict_level: inputs.tool_strict_level,
                 parallel_tool_calls: inputs.parallel_tool_calls,
                 answer: inputs.answer.as_ref(),
+                commentary: inputs.commentary.as_ref(),
             })
             .map_err(|error| Error::OutputGrammar {
                 error: Box::new(error),
@@ -152,7 +161,12 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
     /// 1. [`unified_event_stream`] — reasoning and tool-call parsing
     /// 2. [`structured_chat_event_stream`] — final block assembly
     fn process(self: Box<Self>, decoded: DynDecodedTextEventStream) -> Result<DynChatEventStream> {
-        let parsed = unified_event_stream(decoded, self.parser, self.attach_logprobs);
+        let parsed = unified_event_stream(
+            decoded,
+            self.parser,
+            self.attach_logprobs,
+            self.label_commentary,
+        );
         let structured = structured_chat_event_stream(parsed, self.max_tool_calls);
 
         Ok(structured.boxed())

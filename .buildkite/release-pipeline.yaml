@@ -709,7 +709,7 @@ steps:
       DOCKERHUB_USERNAME: "vllm"
 
   # =============================================================================
-  # Publish to DockerHub and PyPI (at the end so all builds complete first)
+  # Publish to DockerHub (at the end so all builds complete first)
   # =============================================================================
 
   - block: "Publish release images to DockerHub"
@@ -756,23 +756,3 @@ steps:
     env:
       DOCKER_BUILDKIT: "1"
       DOCKERHUB_USERNAME: "vllm"
-
-  - group: "Publish wheels"
-    key: "publish-wheels"
-    steps:
-      - block: "Confirm update release wheels to PyPI (experimental, use with caution)?"
-        key: block-upload-release-wheels
-        depends_on:
-          - input-release-version
-          - build-wheels
-          - build-additional-wheels
-          - generate-additional-wheel-indices
-
-      - label: "Upload release wheels to PyPI"
-        depends_on:
-          - block-upload-release-wheels
-        id: upload-release-wheels
-        agents:
-          queue: small_cpu_queue_release
-        commands:
-          - "bash .buildkite/scripts/upload-release-wheels-pypi.sh"

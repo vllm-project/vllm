@@ -1128,6 +1128,7 @@ class _FakeMooncakeNative:
         self.events = events
         self.mr_put_calls = self.put_batch_calls = 0
         self.buf_get_calls = self.get_into_calls = 0
+        self.transient_errors: dict[str, list[int]] = {}
         self.closed = False
 
     def register_buffer(self, ptr: int, size: int) -> int:
@@ -1178,6 +1179,9 @@ class _FakeMooncakeNative:
         self.get_into_calls += 1
         rcs: list[int] = []
         for k, p, cap in zip(keys, ptrs, sizes, strict=True):
+            if errs := self.transient_errors.get(k):
+                rcs.append(errs.pop(0))
+                continue
             val = self.objects.get(k)
             if val is None:
                 rcs.append(_MC_KEY_NOT_FOUND)
@@ -1369,19 +1373,25 @@ def test_read_aux_spans_batch_pipelined_mr_get_into_and_oversized_fallback():
         spans_list.append(spans)
     wait_for_writer(writer)
 
-    # Trigger -600 oversized fallback on first read by setting a tiny slot cap
+    # Trigger -600 oversized fallback and transient -703 (REPLICA_IS_NOT_READY) retry.
     store._read_slot_cap = 32
+    native.transient_errors["job/g/s0/b0"] = [-703]
     prealloc = np.empty_like(expected)
     res = read_aux_spans_batch(
         store, spans_list, field="routed_experts", timeout_s=5.0, out=prealloc
     )
     assert native.get_into_calls >= 1
+    assert not native.transient_errors["job/g/s0/b0"]
+    assert native.buf_get_calls >= 1
     assert len(res) == n_seqs
     for s, (rows, r_tids, r_pos, _) in enumerate(res):
         np.testing.assert_array_equal(rows, expected[s])
         np.testing.assert_array_equal(r_tids, tids)
         np.testing.assert_array_equal(r_pos, np.arange(len(tids), dtype=np.int64))
     assert store._read_slot_cap > 32
+    native.transient_errors["job/g/s0/b0"] = [-701]
+    with pytest.raises(RuntimeError, match="-701"):
+        store.get_batch_into_mr(["job/g/s0/b0"], 0)
     writer.close()
     assert not native.registered
 

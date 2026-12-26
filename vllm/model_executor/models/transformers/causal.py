@@ -323,6 +323,13 @@ class CausalMixin(VllmModelForTextGeneration, Base):
                 self.compute_logits_local = lambda hidden_states: self.logits_processor(
                     self.lm_head, hidden_states, self.lm_head.bias, skip_gather=True
                 )
+                # Local argmax drafting checks for this. MTP drafts pass their step,
+                # but their layers share the LM head.
+                self.get_top_tokens = lambda hidden_states, spec_step_idx=0: (
+                    self.logits_processor.get_top_tokens(
+                        self.lm_head, hidden_states, self.lm_head.bias
+                    )
+                )
             case HeadKind.PRE_HEAD:
                 assert spec.pre_head is not None
                 self._init_pre_head(spec.pre_head)
