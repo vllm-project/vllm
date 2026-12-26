@@ -35,6 +35,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
     build_embedding_namespace,
     make_embedding_key,
 )
+from vllm.multimodal.inputs import PlaceholderRange
 
 pytestmark = pytest.mark.cpu_test
 KEY = (
@@ -45,24 +46,35 @@ SPEC = TensorSpec((2, 2), "torch.float32", 16)
 
 
 def test_push_shapes_follow_each_modality(monkeypatch):
-    """Each push is sized at its modality's measured encoder output width."""
+    """Each push is sized at its modality's measured encoder output width.
+    Items that bypass the encoder have no width and are not pushed."""
     from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler
 
     monkeypatch.setattr(scheduler, "ensure_mooncake_available", lambda: None)
     widths = {"image": 8192, "audio": 2048}
     config = create_ec_vllm_config(ec_role="ec_producer", encoder_output_widths=widths)
+    config.model_config.multimodal_config = MultiModalConfig(
+        limit_per_prompt={"video": 0}
+    )
+    modalities = [*widths, "video", "prompt_embeds"]
     request = SimpleNamespace(
         request_id="mixed",
-        mm_features=[SimpleNamespace(identifier=m, modality=m) for m in widths],
+        mm_features=[
+            SimpleNamespace(
+                identifier=m, modality=m, mm_position=PlaceholderRange(i, length=1)
+            )
+            for i, m in enumerate(modalities)
+        ],
         get_num_encoder_embeds=lambda index: 2,
         ec_transfer_params={
             "consumer_zmq": "tcp://consumer:1234",
-            "ec_items": [{"mm_hash": m, "transfer_id": m} for m in widths],
+            "ec_items": [{"mm_hash": m, "transfer_id": m} for m in modalities],
         },
     )
     instance = scheduler.ECMooncakeScheduler(config)
     try:
-        for index in range(len(widths)):
+        assert instance.ensure_cache_available(request, 0)
+        for index in range(len(modalities)):
             instance.update_state_after_alloc(request, index)
         metadata = instance.build_connector_meta(
             SimpleNamespace(free_encoder_mm_hashes=[], preempted_req_ids=set())

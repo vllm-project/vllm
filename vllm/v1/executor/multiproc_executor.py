@@ -1011,7 +1011,9 @@ class WorkerProc:
         destroy_model_parallel()
         destroy_distributed_environment()
 
-    def monitor_death_pipe(self, death_pipe, shutdown_requested: threading.Event):
+    def monitor_death_pipe(
+        self, death_pipe, shutdown_requested: threading.Event, dump_on_termination: bool
+    ):
         if death_pipe is None:
             return
 
@@ -1021,7 +1023,8 @@ class WorkerProc:
                 death_pipe.recv()
             except EOFError:
                 logger.info_once("Parent process exited, terminating worker queues")
-                get_watch_dog().handle_failure("shutdown")
+                if dump_on_termination:
+                    get_watch_dog().handle_failure("shutdown")
                 shutdown_requested.set()
                 for mq in queues_to_shutdown:
                     if mq is not None:
@@ -1041,7 +1044,8 @@ class WorkerProc:
     def worker_main(*args, **kwargs):
         """Worker initialization and execution loops.
         This runs a background process"""
-        if logging_config := getattr(kwargs["vllm_config"], "logging_config", None):
+        vllm_config = kwargs["vllm_config"]
+        if logging_config := getattr(vllm_config, "logging_config", None):
             configure_logging(logging_config)
 
         # Signal handler used for graceful termination.
@@ -1056,7 +1060,10 @@ class WorkerProc:
                 logger.debug(
                     "WorkerProc handling signal %d, raising SystemExit", signum
                 )
-                if signum == signal.SIGTERM:
+                if (
+                    signum == signal.SIGTERM
+                    and vllm_config.watchdog_config.dump_on_termination
+                ):
                     get_watch_dog().handle_failure(signal.Signals(signum).name)
                 raise SystemExit()
 
@@ -1066,7 +1073,6 @@ class WorkerProc:
 
         # Publish the logical-to-physical mapping early so topology helpers
         # work before init_device (needed by set_worker_net_device below).
-        vllm_config = kwargs["vllm_config"]
         assigned_physical_gpu_ids = (
             vllm_config.parallel_config.assigned_physical_gpu_ids
         )
@@ -1109,7 +1115,11 @@ class WorkerProc:
             if kwargs["vllm_config"].parallel_config.numa_bind:
                 numa_utils.log_current_affinity_state(f"Worker_{worker.rank}")
 
-            worker.monitor_death_pipe(death_pipe, shutdown_requested)
+            worker.monitor_death_pipe(
+                death_pipe,
+                shutdown_requested,
+                vllm_config.watchdog_config.dump_on_termination,
+            )
 
             # Send READY once we know everything is loaded
             ready_writer.send(
