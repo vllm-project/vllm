@@ -52,6 +52,61 @@ it can satisfy a resident hit directly and is the required staging tier for
 secondary-to-GPU loads. Consequently, an empty tier list allows CPU hits but
 does not query any secondary tier.
 
+## Prefetch hints
+
+A request can carry a `KvHintsEnvelope` with a `cpu.prefetch` action that names
+offloaded KV, so the manager can start moving it into the CPU primary tier while
+the request that will read it is still on its way:
+
+```json
+{
+  "protocol_version": "0.1",
+  "message_id": "hint-1",
+  "actions": [
+    {
+      "action_id": "prefetch-1",
+      "action_type": "cpu.prefetch",
+      "action_version": "1.0",
+      "payload": {"block_hashes": ["<hex block hash>", "..."]}
+    }
+  ]
+}
+```
+
+The payload lists prefix block hashes in token order. A hint is expressed as
+the load it precedes: the connector names the chunks the load path itself would
+read for a load ending at the hinted prefix, per KV cache group, and hands them
+to the offloading manager. A group that loads only its sliding window (hybrid
+models) is keyed over that window alone, so its first chunks are not asked for;
+a DFlash group is skipped because its anchor depends on the full request length,
+which a hint does not carry. Only the first four `cpu.prefetch` actions in a
+request are considered, an action naming more than 1024 block hashes is cut to
+its first 1024, and at most 32 hint jobs stay open at once; further hints are
+dropped until earlier jobs settle. A connector that does not read offloaded KV ignores
+prefetch hints, and only a tiering manager
+promotes: a CPU-only, filesystem-direct, or write-only connector has nothing to
+promote and does not count the hint as applied. The manager's `prefetch()` owns
+the job from then on, so it starts promoting the chunks from secondary tiers
+into the CPU primary tier ahead of the request. The job keeps the carrier's
+tier restriction and clears its hints, so its retains are not applied a second
+time. It also clears the carrier's p2p routing parameters, so hints only
+promote from hash-addressable tiers such as CPU memory or filesystems; a p2p
+tier's lookups miss without those parameters. A hint that leaves no whole chunk
+opens no job. The job closes once its
+promotions have settled, on cache reset, or when its lookups keep answering
+RETRY past a bounded wait. Nothing is loaded into GPU memory and no GPU block is
+reserved: the request later loads the chunks through the ordinary load path.
+
+The manager probes each hinted key once and re-probes only keys still answering
+RETRY on each step until the bounded wait, then commits the whole key set once
+every key settles; a key that is gone declines the hint. A hint that arrives
+while the offloading workers are not ready yet is dropped. Valid hints dropped
+by a bound or declined during planning are counted as `ignored`. The `applied`
+outcome is counted where a tiering manager accepts the hand-over.
+
+!!! warning
+    Prefetch hints are experimental and subject to change.
+
 ## Terminology: Chunks
 
 The unit of operation is a **chunk** — a fixed-size piece of KV data covering a group of tokens. By default, a chunk maps to a single accelerator block. A configurable `blocks_per_chunk` parameter allows larger chunks, yielding larger I/Os to the host and secondary tiers.
@@ -296,13 +351,13 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 
 ## KV hint action metrics
 
-`vllm:kv_offload_hint_actions` counts the KV hint actions the CPU tier acted on, labeled by `action_type` and `outcome`. The `action_type` label is `cpu.retain`, `cpu.release`, `cpu.invalidate`, or `cpu.unknown` for a `cpu.*` type this tier does not know; caller-provided text never becomes a label value.
+`vllm:kv_offload_hint_actions` counts the KV hint actions the offloading managers acted on, labeled by `action_type` and `outcome`. The `action_type` label is `cpu.retain`, `cpu.release`, `cpu.invalidate`, `cpu.prefetch`, or `cpu.unknown` for a `cpu.*` type this tier does not know; caller-provided text never becomes a label value. Malformed or ignored retain, release, and invalidate actions are counted where the CPU tier parses them. A valid `cpu.prefetch` is counted at the tiering hand-over: `applied` when the manager accepts it, and `ignored` when the plan is empty or a cap drops it. A connector with no tiering manager never counts it.
 
 | Outcome | Meaning |
 | --- | --- |
-| `applied` | The action parsed and was accepted; a later release can still cancel a pending retain. |
-| `ignored` | Unknown action type, unsupported action or protocol version, or a duplicate `action_id`. |
-| `rejected` | Malformed payload: invalid lease id, scope or TTL. |
+| `applied` | The action parsed and was accepted: a retain's lease holds the key, an invalidate drops it now or once its transfers finish, or a tiering manager took the prefetch hint. A later release can still cancel a pending retain. |
+| `ignored` | Unknown action type, unsupported action or protocol version, a duplicate `action_id`, a valid prefetch hint declined during planning, or a valid prefetch hint dropped by an action or job cap. |
+| `rejected` | Malformed payload: invalid lease id, scope, TTL, or `block_hashes`. |
 
 ## KV hint key metrics
 

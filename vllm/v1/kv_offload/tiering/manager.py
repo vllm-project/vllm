@@ -22,8 +22,9 @@ Key Design Principles:
 import functools
 import threading
 import time
+import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from itertools import chain
 from typing import Any, NamedTuple
@@ -93,6 +94,12 @@ _TIER_POLL_BACKOFF_S = 1.0
 _TIER_POLL_ERROR_LOG_INTERVAL_S = 30.0
 # How long shutdown() waits for the thread to finish its round.
 _TIER_POLL_JOIN_TIMEOUT_S = 5.0
+# How long a hint's lookup may keep answering RETRY before the hint is dropped.
+# A hint only warms the cache; a tier that never settles must not keep the
+# hint's job (and its request state) open forever.
+_PREFETCH_RETRY_TIMEOUT_S = 10.0
+# How many hint jobs may be open at once.
+_MAX_OPEN_PREFETCH_JOBS = 32
 
 
 @dataclass(slots=True)
@@ -123,6 +130,20 @@ class RequestState:
 
     # Promotion jobs submitted on account of this request.
     promotion_job_ids: set[JobId] = field(default_factory=set)
+
+
+@dataclass(slots=True)
+class PrefetchJob:
+    """A hint's job: its synthetic request and the keys it promotes."""
+
+    req_context: ReqContext
+    keys: tuple[OffloadKey, ...]
+    positions: tuple[int, ...]
+    # Drop the hint if its lookups still answer RETRY at this monotonic time.
+    retry_deadline: float
+    committed: bool = False
+    # Keys still answering RETRY; only these are probed again.
+    retry_keys: tuple[OffloadKey, ...] = ()
 
 
 PrimaryAllocFn = Callable[
@@ -585,6 +606,8 @@ class TieringOffloadingManager(OffloadingManager):
         # Requests whose promotion failed to allocate primary slots
         # atleast once. Request discarded in _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
+        # Open prefetch hints, keyed by the synthetic request id owning each.
+        self._prefetch_jobs: dict[str, PrefetchJob] = {}
 
     @override
     def on_workers_ready(self) -> None:
@@ -1194,15 +1217,21 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-        if (
-            to_promote or adds_keys_among_pending_promotions
-        ) and not self._admit_promotions(
-            state,
-            [key for _, key in to_promote],
-            self._count_pending_evictable_residents(wanted),
-        ):
-            self._release_plan(req_id)
-            return None
+        if to_promote or adds_keys_among_pending_promotions:
+            promotion_keys = [key for _, key in to_promote]
+            num_pending_residents = self._count_pending_evictable_residents(wanted)
+            if not self._admit_promotions(state, promotion_keys, num_pending_residents):
+                if (
+                    req_id not in self._prefetch_jobs
+                    and self._prefetch_jobs
+                    and not self._promotion_blocked_without_capacity(
+                        req_id, promotion_keys
+                    )
+                ):
+                    self._close_prefetch_jobs()
+                    return self.commit_hits(keys, positions, req_context)
+                self._release_plan(req_id)
+                return None
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, position_of[key], req_context)
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
@@ -1215,6 +1244,109 @@ class TieringOffloadingManager(OffloadingManager):
             {key: state.plan_sources[key] for key in wanted},
             readable=len(state.commit_pins) == len(wanted),
         )
+
+    @override
+    def prefetch(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        """Warm the offloaded cache for a request that has not arrived yet.
+
+        The hint names the keys a future load will read, and may name a longer
+        prefix than the tiers can serve. A manager that cannot serve a hint
+        declines it. This manager converges lookups that answer RETRY for a
+        bounded wait, then commits the hint's whole key set or declines it; it
+        never commits a subset. A committed hint is promoted, and its job
+        closes once its keys are readable, once its promotion settles, when its
+        lookups stop settling, or on cache reset. The job keeps the carrier's
+        tier restriction but not its hints or p2p session fields, so a hint
+        only promotes from hash-addressable tiers. An open-job cap drops new
+        hints.
+        """
+        if not keys or not self.secondary_tiers:
+            self._metrics.on_prefetch_hint_ignored()
+            return
+        assert len(keys) == len(positions)
+        if len(self._prefetch_jobs) >= _MAX_OPEN_PREFETCH_JOBS:
+            logger.debug(
+                "Dropping prefetch hint: %d hint jobs are already open",
+                len(self._prefetch_jobs),
+            )
+            self._metrics.on_prefetch_hint_ignored()
+            return
+        # The id is unguessable so no client request can collide with a hint.
+        # The job keeps the carrier's tier filter but not its hints or p2p
+        # session fields: those belong to the carrier, not to this synthetic
+        # request.
+        job_context = replace(
+            req_context,
+            req_id=f"kv-prefetch-{uuid.uuid4().hex}",
+            kv_hints=None,
+            kv_transfer_params=None,
+        )
+        self.on_new_request(job_context)
+        self._prefetch_jobs[job_context.req_id] = PrefetchJob(
+            req_context=job_context,
+            keys=tuple(keys),
+            positions=tuple(positions),
+            retry_deadline=time.monotonic() + _PREFETCH_RETRY_TIMEOUT_S,
+        )
+        self._metrics.on_prefetch_hint_accepted()
+
+    def _advance_prefetch_jobs(self) -> None:
+        """Converge, commit, promote, and close every open hint's job."""
+        for req_id, job in list(self._prefetch_jobs.items()):
+            if not job.committed:
+                self._resolve_prefetch_job(req_id, job)
+            elif self._prefetch_job_done(req_id):
+                self._close_prefetch_job(req_id)
+
+    def _resolve_prefetch_job(self, req_id: str, job: PrefetchJob) -> None:
+        """Look the hint's keys up and commit them all or none.
+
+        The hint names the key set one load to its end reads, load windows
+        included, so that set is what the job promotes: a shorter prefix
+        could need window chunks the hint never named. Each key is probed
+        once; a key answering RETRY is probed again on each step until
+        the retry deadline. A key that is gone closes it.
+        """
+        ctx = job.req_context
+        lookup_keys = job.retry_keys or job.keys
+        results = list(zip(lookup_keys, self.lookup(lookup_keys, ctx)))
+        if any(result is LookupResult.MISS for _, result in results):
+            self._close_prefetch_job(req_id)
+            return
+        retry_keys = tuple(
+            key for key, result in results if result is LookupResult.RETRY
+        )
+        job.retry_keys = retry_keys
+        if retry_keys:
+            if time.monotonic() >= job.retry_deadline:
+                self._close_prefetch_job(req_id)
+                return
+            return
+        committed = self.commit_hits(job.keys, job.positions, ctx)
+        if committed is None or committed.readable:
+            self._close_prefetch_job(req_id)
+            return
+        job.committed = True
+
+    def _prefetch_job_done(self, req_id: str) -> bool:
+        """Whether the hint's own work is over.
+
+        A hint holding commit pins is kept open by the `on_schedule_end`
+        release loop, which retains the pins while `_plan_has_pending_key`
+        reports unpinned keys in the plan, including a promotion another
+        request started. Keys outside its plan are not waited on.
+        """
+        state = self._req_state[req_id]
+        return not state.promotion_job_ids and not state.commit_pins
+
+    def _close_prefetch_job(self, req_id: str) -> None:
+        job = self._prefetch_jobs.pop(req_id)
+        self.on_request_finished(job.req_context)
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
         """Pin the plan's `keys` that are readable and not pinned yet."""
@@ -1368,6 +1500,23 @@ class TieringOffloadingManager(OffloadingManager):
         """
         return self.primary_tier.is_invalidated(key)
 
+    def _promotion_blocked_without_capacity(
+        self, req_id: str, keys: Collection[OffloadKey]
+    ) -> bool:
+        """Whether promoting `keys` is refused for a reason closing hints
+        cannot fix."""
+        return bool(keys) and (
+            req_id in self._promotion_failed_requests
+            or any(self._promotion_cannot_hit(key) for key in keys)
+        )
+
+    def _close_prefetch_jobs(self) -> None:
+        for req_id in list(self._prefetch_jobs):
+            self._close_prefetch_job(req_id)
+
+    def _has_open_prefetch_jobs(self) -> bool:
+        return bool(self._prefetch_jobs)
+
     def _count_pending_evictable_residents(
         self,
         residents: Collection[OffloadKey] = (),
@@ -1406,16 +1555,16 @@ class TieringOffloadingManager(OffloadingManager):
         tier fits them besides the promotions yet to claim a slot.
         `num_pending_residents` counts the evictable residents of this request
         and other plans with unmaterialized promotions, since each claim pins
-        its plan's residents before allocating. An earlier failed promotion
-        refuses the request only if `keys` is non-empty."""
-        if keys and state.req_context.req_id in self._promotion_failed_requests:
+        its plan's residents before allocating. Hint promotions count in the
+        budget. An earlier failed promotion refuses the request only if `keys`
+        is non-empty."""
+        if self._promotion_blocked_without_capacity(state.req_context.req_id, keys):
             return False
-        if any(self._promotion_cannot_hit(key) for key in keys):
-            return False
-        num_needed = (
-            len(keys) + num_pending_residents + len(self._unallocated_promotion_keys)
+        unallocated = len(self._unallocated_promotion_keys)
+        return (
+            len(keys) + num_pending_residents + unallocated
+            <= self.primary_tier.get_num_available_chunks()
         )
-        return num_needed <= self.primary_tier.get_num_available_chunks()
 
     def _queue_promotion(
         self,
@@ -2041,10 +2190,11 @@ class TieringOffloadingManager(OffloadingManager):
             self._register_job(job, tier_idx)
 
         rejected: list[OffloadKey] = []
-        # A key the primary tier cannot fit is rejected.
-        num_pending_residents = (
-            self._count_pending_evictable_residents() if to_promote else 0
-        )
+        # A key the primary tier cannot fit is rejected. Count pending
+        # residents once for the whole claim.
+        num_pending_residents = 0
+        if to_promote:
+            num_pending_residents = self._count_pending_evictable_residents()
         for source_tier, key in to_promote:
             if self._initiate_promotion(
                 source_tier,
@@ -2054,8 +2204,26 @@ class TieringOffloadingManager(OffloadingManager):
                 num_pending_residents=num_pending_residents,
             ):
                 pending.append(key)
-            else:
-                rejected.append(key)
+                continue
+            if (
+                req_context.req_id not in self._prefetch_jobs
+                and self._prefetch_jobs
+                and not self._promotion_blocked_without_capacity(
+                    req_context.req_id, [key]
+                )
+            ):
+                self._close_prefetch_jobs()
+                num_pending_residents = self._count_pending_evictable_residents()
+                if self._initiate_promotion(
+                    source_tier,
+                    key,
+                    positions.get(key),
+                    req_context,
+                    num_pending_residents=num_pending_residents,
+                ):
+                    pending.append(key)
+                    continue
+            rejected.append(key)
         return ClaimResult(job, pending, missing, rejected)
 
     @override
@@ -2071,20 +2239,35 @@ class TieringOffloadingManager(OffloadingManager):
         Record request-level and cascade opt-out decisions separately.
         """
         state = RequestState(req_context=req_context)
-        self._metrics.on_new_request(req_context)
-        for tier_idx, tier in enumerate(self.secondary_tiers):
-            if tier_idx == exclude_tier_idx:
-                continue
-            tier_ctx = tier.on_new_request(req_context)
-            if not tier_ctx.receives_stores:
-                if state.skip_cascade_tiers is None:
-                    state.skip_cascade_tiers = set()
-                state.skip_cascade_tiers.add(tier_idx)
-            if tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL:
-                if state.request_level_tiers is None:
-                    state.request_level_tiers = set()
-                state.request_level_tiers.add(tier_idx)
-        self.primary_tier.on_new_request(req_context)
+        finishers: list[Callable[[ReqContext], None]] = []
+        try:
+            self._metrics.on_new_request(req_context)
+            finishers.append(self._metrics.on_request_finished)
+            for tier_idx, tier in enumerate(self.secondary_tiers):
+                if tier_idx == exclude_tier_idx:
+                    continue
+                tier_ctx = tier.on_new_request(req_context)
+                finishers.append(tier.on_request_finished)
+                if not tier_ctx.receives_stores:
+                    if state.skip_cascade_tiers is None:
+                        state.skip_cascade_tiers = set()
+                    state.skip_cascade_tiers.add(tier_idx)
+                if tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL:
+                    if state.request_level_tiers is None:
+                        state.request_level_tiers = set()
+                    state.request_level_tiers.add(tier_idx)
+            self.primary_tier.on_new_request(req_context)
+            finishers.append(self.primary_tier.on_request_finished)
+        except Exception:
+            for finish in reversed(finishers):
+                try:
+                    finish(req_context)
+                except Exception:
+                    logger.exception(
+                        "Failed to roll back registration of request %s",
+                        req_context.req_id,
+                    )
+            raise
         self._req_state[req_context.req_id] = state
 
         policy = (
@@ -2231,6 +2414,7 @@ class TieringOffloadingManager(OffloadingManager):
         # so a promotion finds the space those pins held.
         try:
             self._process_ready_lookups()
+            self._advance_prefetch_jobs()
             flushed = self._flush_pending_promotions()
             self._issued_lookups.difference_update(flushed)
         finally:
@@ -2270,11 +2454,14 @@ class TieringOffloadingManager(OffloadingManager):
             if thread is None or not thread.is_alive() or len(self.secondary_tiers) > 1:
                 return True
             # Promotions emit stored events; see StepResult.pending.
-            return any(
-                state.pending_cascade_keys for state in self._req_state.values()
-            ) or any(job.transfer_job.is_promotion for job in self._jobs.values())
+            return (
+                self._has_open_prefetch_jobs()
+                or any(state.pending_cascade_keys for state in self._req_state.values())
+                or any(job.transfer_job.is_promotion for job in self._jobs.values())
+            )
         return (
-            bool(self._jobs)
+            self._has_open_prefetch_jobs()
+            or bool(self._jobs)
             or bool(self._deferred_releases)
             or any(state.pending_cascade_keys for state in self._req_state.values())
             or any(tier.has_pending_work() for tier in self.secondary_tiers)
@@ -2340,10 +2527,14 @@ class TieringOffloadingManager(OffloadingManager):
         self._pending_load_submissions.clear()
         self._ready_lookups.clear()
         self._issued_lookups.clear()
+        # Close open hint jobs through the normal request-finished path so
+        # every tier releases the synthetic request's bookkeeping. Their
+        # promotions were drained above.
+        self._close_prefetch_jobs()
+        self._promotion_failed_requests.clear()
         for state in self._req_state.values():
             state.plan_sources.clear()
             state.commit_pins.clear()
-        self._promotion_failed_requests.clear()
         self._metrics.assert_idle()
 
         finished_req_ids = []

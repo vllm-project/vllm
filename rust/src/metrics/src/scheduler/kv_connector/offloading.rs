@@ -180,7 +180,7 @@ const DEFINITIONS: &[Definition] = &[
     // `CPUOffloadingSpec.build_metric_definitions`.
     Definition {
         name: "vllm:kv_offload_hint_actions",
-        help: "KV hint actions the CPU offloading tier acted on, labeled by action type and \
+        help: "KV hint actions offloading managers acted on, labeled by action type and \
                outcome (applied, ignored, rejected)",
         labels: &["action_type", "outcome"],
         kind: Kind::Counter,

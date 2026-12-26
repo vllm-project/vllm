@@ -3118,6 +3118,26 @@ class TestTieringOffloadingManager:
         assert claim.rejected_keys == [second]
         assert count_residents.call_count == 1
 
+    def test_claim_reclaims_hint_reservations_for_live_request(self, manager_setup):
+        hint_keys = to_keys([1, 2, 3, 4])
+        live_keys = to_keys([5, 6])
+        for key in hint_keys + live_keys:
+            self.secondary_tier2.chunks[key] = True
+        carrier = ReqContext("carrier")
+        live = ReqContext("live")
+        self._start_request(carrier)
+        self._start_request(live)
+
+        self.manager.prefetch(hint_keys, positions_for(hint_keys), carrier)
+        self.manager._advance_prefetch_jobs()
+        assert self.manager._prefetch_jobs
+
+        claim = self.manager._claim(live_keys, {}, live, 0, kind=JobKind.SERVE)
+
+        assert claim.pending_keys == live_keys
+        assert not claim.rejected_keys
+        assert self.manager._prefetch_jobs == {}
+
     def test_claim_with_promote_false_reports_missing(self, manager_setup, monkeypatch):
         chunk = to_keys([43])[0]
         self.secondary_tier1.chunks[chunk] = True
@@ -3193,6 +3213,40 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits([resident], [16], _CTX).sources == {
             resident: CacheHitSource.HOST
         }
+
+    def test_failed_request_keeps_hints_open(self, manager_setup, monkeypatch):
+        """A request whose promotion failed does not close hint jobs when its
+        commit or claim is refused."""
+        failed_key, commit_key, claim_key = to_keys([44, 45, 46])
+        hint_keys = to_keys([1, 2])
+        for key in (failed_key, commit_key, claim_key):
+            self.secondary_tier2.chunks[key] = True
+        for key in hint_keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+
+        def submit_failing(job_metadata):
+            self.secondary_tier2.completed_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+
+        monkeypatch.setattr(self.secondary_tier2, "submit_load", submit_failing)
+        self._commit_promotion([failed_key])
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.lookup([failed_key], _CTX)[0] is LookupResult.MISS
+
+        carrier = ReqContext("carrier")
+        self._start_request(carrier)
+        self.manager.prefetch(hint_keys, positions_for(hint_keys), carrier)
+        self.manager._advance_prefetch_jobs()
+        assert self.manager.has_pending_work()
+
+        assert self.manager.commit_hits([commit_key], [16], _CTX) is None
+        assert self.manager.has_pending_work()
+        claim = self.manager._claim([claim_key], {}, _CTX, 0, kind=JobKind.SERVE)
+        assert claim.rejected_keys == [claim_key]
+        assert self.manager.has_pending_work()
 
     def test_failed_request_can_wait_on_a_shared_promotion(self, manager_setup):
         """A failed request can still use a promotion another request started."""
@@ -4983,6 +5037,429 @@ def _make_hint_tiering(num_chunks: int):
     return TieringOffloadingManager(
         lock=lock, primary_tier=primary, secondary_tiers=[sec]
     ), sec
+
+
+def _make_hint_tiering_with_tiers(num_chunks: int, tier_types: list[str]):
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=num_chunks, mmap_region=_mock_mmap_region(num_chunks)
+    )
+    lock = threading.Lock()
+    view = primary.get_kv_memoryview()
+    tiers = [
+        MetricsSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(view, lock),
+            tier_type=tier_type,
+        )
+        for tier_type in tier_types
+    ]
+    return TieringOffloadingManager(
+        lock=lock, primary_tier=primary, secondary_tiers=tiers
+    ), tiers
+
+
+_PREFETCH_STEP = ScheduleEndContext((), (), ())
+
+
+def _prefetch_ctx() -> ReqContext:
+    """A carrier request context for a prefetch hint."""
+    return ReqContext("carrier")
+
+
+def _finish_promotions(sec):
+    """Let the fake tier materialize and finish every submitted promotion."""
+    jobs = list(sec.submitted_loads)
+    sec.submitted_loads.clear()
+    for job in jobs:
+        assert job.materialize()
+        sec.finished_jobs.append(JobResult(job_id=job.job_id, success=True))
+    return jobs
+
+
+def _promoted_keys(jobs):
+    return {key for job in jobs for key in job.keys}
+
+
+def test_prefetch_retries_each_step_then_promotes_and_closes():
+    mgr, sec = _make_hint_tiering(2)
+    keys = to_keys([1, 2])
+    sec.lookup_result = LookupResult.RETRY
+
+    mgr.prefetch(keys, [16, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    # The tier has not answered yet: nothing is committed and the job needs
+    # another step to probe again.
+    assert sec.submitted_loads == []
+    (hint_id,) = mgr._prefetch_jobs
+    assert hint_id.startswith("kv-prefetch-")
+    assert mgr.has_pending_work()
+
+    sec.lookup_result = LookupResult.HIT
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    jobs = _finish_promotions(sec)
+    assert _promoted_keys(jobs) == set(keys)
+    assert mgr.has_pending_work()
+
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    assert mgr._prefetch_jobs == {}
+    assert not mgr.has_pending_work()
+    assert hint_id not in mgr._req_state
+    # What the hint warmed is now part of the primary tier for any request.
+    ctx = ReqContext("next")
+    mgr.on_new_request(ctx)
+    assert mgr.lookup(keys, ctx) == [LookupResult.HIT] * 2
+
+
+def test_prefetch_drops_a_hint_that_keeps_answering_retry(monkeypatch):
+    from vllm.v1.kv_offload.tiering import manager as manager_module
+
+    monkeypatch.setattr(manager_module, "_PREFETCH_RETRY_TIMEOUT_S", 0.0)
+    mgr, sec = _make_hint_tiering(2)
+    sec.lookup_result = LookupResult.RETRY
+
+    mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
+    hint_id = next(iter(mgr._prefetch_jobs))
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    assert sec.submitted_loads == []
+    assert mgr._prefetch_jobs == {}
+    assert hint_id not in mgr._req_state
+    assert not mgr.has_pending_work()
+
+
+def test_prefetch_promotes_a_windowed_group_with_the_full_attention_group():
+    mgr, sec = _make_hint_tiering(6)
+    full = [make_offload_key(bytes([i]), 0) for i in range(4)]
+    windowed = [make_offload_key(bytes([i]), 1) for i in (2, 3)]
+    sec.lookup_result = LookupResult.HIT
+
+    # Group 0 (full attention) names positions 8, 16, 24, 32; group 1
+    # (sliding window) names only the last two chunks it loads, 16 and 32.
+    mgr.prefetch(full + windowed, [8, 16, 24, 32, 16, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    jobs = _finish_promotions(sec)
+    assert _promoted_keys(jobs) == set(full + windowed)
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    assert mgr._prefetch_jobs == {}
+    assert not mgr.has_pending_work()
+
+
+def test_prefetch_declines_the_whole_hint_when_a_chunk_is_gone():
+    mgr, sec = _make_hint_tiering(6)
+    full = [make_offload_key(bytes([i]), 0) for i in range(4)]
+    windowed = [make_offload_key(bytes([i]), 1) for i in (2, 3)]
+    sec.lookup = lambda keys, ctx: [
+        LookupResult.MISS if key == windowed[1] else LookupResult.HIT for key in keys
+    ]
+
+    mgr.prefetch(full + windowed, [8, 16, 24, 32, 16, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    # The hint names the keys one load to its end reads: a shorter prefix
+    # would need window chunks the hint never named.
+    assert sec.submitted_loads == []
+    assert mgr._prefetch_jobs == {}
+    assert not mgr.has_pending_work()
+
+
+def test_prefetch_closes_when_no_chunk_is_servable():
+    mgr, sec = _make_hint_tiering(2)
+
+    mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
+    hint_id = next(iter(mgr._prefetch_jobs))
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    assert mgr._prefetch_jobs == {}
+    assert hint_id not in mgr._req_state
+    assert sec.submitted_loads == []
+    assert not mgr.has_pending_work()
+
+
+def test_prefetch_closes_when_a_promotion_finishes_without_its_key():
+    mgr, sec = _make_hint_tiering(2)
+    keys = to_keys([1, 2])
+    sec.lookup_result = LookupResult.HIT
+
+    mgr.prefetch(keys, [16, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    jobs = list(sec.submitted_loads)
+    sec.submitted_loads.clear()
+    for job in jobs:
+        assert job.materialize()
+        sec.finished_jobs.append(JobResult(job_id=job.job_id, success=False))
+
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    # The chunks are still on the secondary tier; the hint gives up instead
+    # of re-promoting the same prefix on every step.
+    assert sec.lookup_result is LookupResult.HIT
+    assert mgr._prefetch_jobs == {}
+    assert not mgr.has_pending_work()
+
+
+def test_reset_cache_closes_an_open_prefetch_job():
+    mgr, sec = _make_hint_tiering(2)
+    sec.lookup_result = LookupResult.RETRY
+
+    mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    assert mgr._prefetch_jobs
+    hint_id = next(iter(mgr._prefetch_jobs))
+
+    mgr.reset_cache()
+
+    assert mgr._prefetch_jobs == {}
+    assert hint_id not in mgr._req_state
+    assert hint_id not in mgr.primary_tier._request_accesses
+    assert not mgr.has_pending_work()
+
+
+def test_prefetch_keeps_the_carrier_tier_filter_and_drops_its_hints():
+    mgr, sec = _make_hint_tiering(2)
+    sec.locality = Locality.REMOTE
+    retain = KvHintAction("r", "cpu.retain", "1.0", {"lease_id": "L1"})
+    carrier = ReqContext(
+        "carrier",
+        kv_hints=KvHintsEnvelope("0.1", "carrier", [retain]),
+        kv_transfer_params={"remote_decoder": "p2p"},
+        load_tier_filter=TierFilter(matchers=(TierMatcher(locality=Locality.LOCAL),)),
+    )
+    looked_up = []
+    sec.lookup = lambda key, ctx: looked_up.append(key) or LookupResult.HIT
+
+    mgr.prefetch(to_keys([1, 2]), [16, 32], carrier)
+    (job,) = mgr._prefetch_jobs.values()
+    assert job.req_context.load_tier_filter is carrier.load_tier_filter
+    assert job.req_context.kv_hints is None
+    assert job.req_context.kv_transfer_params is None
+    assert job.req_context.session_id is carrier.session_id
+
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    # The carrier may only load from LOCAL; the REMOTE tier stays out of its
+    # hint, and the carrier's retain is not re-applied to the hint's request.
+    assert looked_up == []
+    assert sec.submitted_loads == []
+    assert mgr._prefetch_jobs == {}
+
+
+def test_live_commit_reclaims_hint_slots_only_when_needed():
+    mgr, sec = _make_hint_tiering(4)
+    sec.lookup_result = LookupResult.HIT
+    mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    live = ReqContext("live")
+    mgr.on_new_request(live)
+    assert mgr.commit_hits(to_keys([3]), [16], live) is not None
+    assert len(mgr._prefetch_jobs) == 1
+
+    other = ReqContext("other")
+    mgr.on_new_request(other)
+    assert mgr.commit_hits(to_keys([4, 5]), [16, 32], other) is not None
+    assert mgr._prefetch_jobs == {}
+
+
+def test_live_commit_closes_hints_even_when_the_retry_does_not_fit():
+    mgr, sec = _make_hint_tiering(4)
+    sec.lookup_result = LookupResult.HIT
+    first = ReqContext("first")
+    mgr.on_new_request(first)
+    assert mgr.commit_hits(to_keys([1, 2, 3]), [16, 32, 48], first) is not None
+
+    mgr.prefetch(to_keys([4]), [64], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    assert len(mgr._prefetch_jobs) == 1
+
+    live = ReqContext("live")
+    mgr.on_new_request(live)
+    assert mgr.commit_hits(to_keys([5, 6]), [16, 32], live) is None
+    assert mgr._prefetch_jobs == {}
+
+
+def test_live_commit_keeps_hints_when_an_invalidated_chunk_blocks_promotion():
+    """An invalidated primary chunk refuses a promotion for a reason that
+    closing hints cannot fix."""
+    mgr, sec = _make_hint_tiering(4)
+    hint_keys = to_keys([1, 2])
+    (target,) = to_keys([4])
+    sec.lookup_result = LookupResult.RETRY
+    mgr.prefetch(hint_keys, [16, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    assert mgr.has_pending_work()
+
+    trigger = StoreTrigger.ON_COMPUTE
+    writer = _invalidate_request_ctx("writer")
+    mgr.on_new_request(writer)
+    out = mgr.prepare_store([target], [64], writer, trigger=trigger)
+    assert out is not None and out.keys_to_store == [target]
+    mgr.complete_store([target], [64], writer, trigger=trigger)
+    sec.finished_jobs.extend(
+        JobResult(job_id=job.job_id, success=True) for job in sec.submitted_stores
+    )
+    sec.submitted_stores.clear()
+    mgr.on_schedule_end(_PREFETCH_STEP)
+    assert mgr.primary_tier.lookup([target], writer)[0] is LookupResult.HIT
+
+    reader = ReqContext("reader")
+    mgr.on_new_request(reader)
+    assert mgr.commit_hits([target], [64], reader) is not None
+    mgr.on_request_finished(writer)
+    assert mgr.primary_tier.is_invalidated(target)
+    assert mgr.has_pending_work()
+
+    sec.lookup_result = LookupResult.HIT
+    live = ReqContext("live")
+    mgr.on_new_request(live)
+    assert mgr.commit_hits([target], [64], live) is None
+    assert mgr.has_pending_work()
+
+
+def test_prefetch_probes_each_key_once_and_reprobes_only_retry_keys():
+    mgr, sec = _make_hint_tiering(4)
+    keys = to_keys([1, 2, 3, 4])
+    retry_keys = (keys[1], keys[3])
+    sec.lookup = lambda keys, ctx: [
+        LookupResult.RETRY if key in retry_keys else LookupResult.HIT for key in keys
+    ]
+    lookup = mgr.lookup
+    calls = []
+
+    def spy(keys, req_context, *, record_sync=True):
+        calls.extend((key, record_sync) for key in keys)
+        return lookup(keys, req_context, record_sync=record_sync)
+
+    mgr.lookup = spy
+    mgr.prefetch(keys, [8, 16, 24, 32], _prefetch_ctx())
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    assert calls == [(key, True) for key in keys]
+    calls.clear()
+
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    # Retries need no time gate; settled keys are not looked up again.
+    assert calls == [(key, True) for key in retry_keys]
+
+
+def test_on_new_request_rolls_back_only_registered_tiers(monkeypatch):
+    mgr, (first, failing) = _make_hint_tiering_with_tiers(
+        2, ["test_metrics_0", "test_metrics_1"]
+    )
+    finished = []
+
+    def fail_on_new_request(ctx):
+        raise RuntimeError("registration failed")
+
+    monkeypatch.setattr(failing, "on_new_request", fail_on_new_request)
+    original_finish = first.on_request_finished
+
+    def finish_first(ctx):
+        finished.append(("secondary", ctx.req_id))
+        original_finish(ctx)
+
+    monkeypatch.setattr(first, "on_request_finished", finish_first)
+    monkeypatch.setattr(
+        failing,
+        "on_request_finished",
+        lambda ctx: finished.append(("failing", ctx.req_id)),
+    )
+    monkeypatch.setattr(
+        mgr.primary_tier,
+        "on_request_finished",
+        lambda ctx: finished.append(("primary", ctx.req_id)),
+    )
+
+    with pytest.raises(RuntimeError, match="registration failed"):
+        mgr.on_new_request(ReqContext("carrier"))
+
+    assert finished == [("secondary", "carrier")]
+    assert "carrier" not in mgr._req_state
+    assert "carrier" not in mgr._metrics._request_states
+    assert "carrier" not in mgr.primary_tier._request_accesses
+    assert not mgr.has_pending_work()
+    stats = mgr.get_stats()
+    assert stats is None or (
+        CPUOffloadingMetrics.HINT_ACTIONS not in stats.data["data"]
+    )
+
+
+def test_prefetch_rollback_contains_cleanup_errors(monkeypatch):
+    mgr, (first, failing) = _make_hint_tiering_with_tiers(
+        2, ["test_metrics_0", "test_metrics_1"]
+    )
+    hint_ids = []
+
+    def fail_on_new_request(ctx):
+        hint_ids.append(ctx.req_id)
+        raise RuntimeError("registration failed")
+
+    def fail_cleanup(ctx):
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(failing, "on_new_request", fail_on_new_request)
+    monkeypatch.setattr(first, "on_request_finished", fail_cleanup)
+
+    with pytest.raises(RuntimeError, match="registration failed"):
+        mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
+
+    (hint_id,) = hint_ids
+    assert hint_id not in mgr._metrics._request_states
+    assert hint_id not in mgr._req_state
+    assert mgr._prefetch_jobs == {}
+    assert not mgr.has_pending_work()
+
+
+def test_prefetch_caps_open_hint_jobs(monkeypatch):
+    from vllm.v1.kv_offload.tiering import manager as manager_module
+
+    mgr, sec = _make_hint_tiering(2)
+    monkeypatch.setattr(manager_module, "_MAX_OPEN_PREFETCH_JOBS", 1)
+
+    mgr.prefetch(to_keys([1]), [16], _prefetch_ctx())
+    mgr.prefetch(to_keys([2]), [32], _prefetch_ctx())
+
+    assert len(mgr._prefetch_jobs) == 1
+    stats = mgr.get_stats()
+    assert stats is not None
+    assert stats.data["data"][CPUOffloadingMetrics.HINT_ACTIONS] == {
+        ("cpu.prefetch", "applied"): 1,
+        ("cpu.prefetch", "ignored"): 1,
+    }
+
+
+def test_prefetch_counts_an_empty_plan_as_ignored():
+    mgr, sec = _make_hint_tiering(2)
+
+    mgr.prefetch([], [], _prefetch_ctx())
+
+    assert mgr._prefetch_jobs == {}
+    stats = mgr.get_stats()
+    assert stats is not None
+    assert stats.data["data"][CPUOffloadingMetrics.HINT_ACTIONS] == {
+        ("cpu.prefetch", "ignored"): 1
+    }
+
+
+def test_prefetch_counts_applied_only_at_the_tiering_handover():
+    mgr, sec = _make_hint_tiering(2)
+    sec.lookup_result = LookupResult.RETRY
+
+    mgr.prefetch(to_keys([1, 2]), [16, 32], _prefetch_ctx())
+
+    stats = mgr.get_stats()
+    assert stats is not None
+    assert stats.data["data"][CPUOffloadingMetrics.HINT_ACTIONS] == {
+        ("cpu.prefetch", "applied"): 1
+    }
+    # The count belongs to the hand-over and is reported once.
+    drained = mgr.get_stats()
+    assert drained is None or (
+        CPUOffloadingMetrics.HINT_ACTIONS not in drained.data["data"]
+    )
 
 
 def _invalidate_request_ctx(req_id: str) -> ReqContext:

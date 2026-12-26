@@ -503,6 +503,28 @@ class OffloadingManager(ABC):
         """
         pass
 
+    def prefetch(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        """Warm the offloaded cache for a request that has not arrived yet.
+
+        The caller names the keys a future load will read. This is a hint, not
+        a request: the manager owns any bookkeeping and may decline it without
+        failing the carrier. `keys` and `positions` are parallel, as for
+        commit_hits(), and may name a longer prefix than the tiers can serve.
+        `req_context` is the carrier's context.
+
+        Args:
+            keys: Keys to warm, in load order.
+            positions: Each key's end-token position, parallel to `keys`.
+            req_context: Context of the request that carries the hint.
+
+        """
+        return
+
     @abstractmethod
     def prepare_load(
         self,

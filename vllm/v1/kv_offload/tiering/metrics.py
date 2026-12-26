@@ -12,6 +12,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
+from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.hints import (
+    OUTCOME_APPLIED,
+    OUTCOME_IGNORED,
+    PREFETCH_ACTION_TYPE,
+)
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     SecondaryTierManager,
@@ -73,6 +79,18 @@ class TieringMetricsTracker:
 
     def on_new_request(self, req_context: ReqContext) -> None:
         self._request_states[req_context.req_id] = _RequestMetricsState()
+
+    def on_prefetch_hint_accepted(self) -> None:
+        self._stats.increase_counter(
+            CPUOffloadingMetrics.HINT_ACTIONS,
+            labelvalues=(PREFETCH_ACTION_TYPE, OUTCOME_APPLIED),
+        )
+
+    def on_prefetch_hint_ignored(self) -> None:
+        self._stats.increase_counter(
+            CPUOffloadingMetrics.HINT_ACTIONS,
+            labelvalues=(PREFETCH_ACTION_TYPE, OUTCOME_IGNORED),
+        )
 
     def on_request_allocated(self, req_context: ReqContext) -> None:
         state = self._request_states.get(req_context.req_id)
