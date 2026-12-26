@@ -19,6 +19,9 @@ class WaitingPrefillEstimator:
         self.prefix_replay_tokens = prefix_replay_tokens
         # (num_tokens, prefix-cache hit, probed cached prefix) of waiting requests.
         self._cached_tokens = weakref.WeakKeyDictionary[Request, tuple[int, int, int]]()
+        self._cache_invalidation_count = (
+            kv_cache_manager.block_pool.prefix_cache_invalidation_count
+        )
 
     def num_prefill_tokens(self, request: Request) -> int:
         """Estimated tokens left to prefill for a waiting request: those not
@@ -34,6 +37,11 @@ class WaitingPrefillEstimator:
         """`get_num_cached_tokens`, redone only when num_tokens changes
         (preemption) or more of the request's prefix has been cached since."""
         kv_cache_manager = self.kv_cache_manager
+        # The extension probe can see new hits but cannot detect lost ones.
+        invalidation_count = kv_cache_manager.block_pool.prefix_cache_invalidation_count
+        if invalidation_count != self._cache_invalidation_count:
+            self._cached_tokens.clear()
+            self._cache_invalidation_count = invalidation_count
         cached = self._cached_tokens.get(request)
         if cached is not None and cached[0] == request.num_tokens:
             _, num_cached, prefix = cached
