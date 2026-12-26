@@ -4,5 +4,5 @@
 from vllm.parser.engine.registered_adapters import MiMoParserToolAdapter
 
 
-class MiMoToolParser(MiMoParserToolAdapter):  # type: ignore[valid-type, misc]
+class MiMoToolParser(MiMoParserToolAdapter):
     structural_tag_model = "mimo"

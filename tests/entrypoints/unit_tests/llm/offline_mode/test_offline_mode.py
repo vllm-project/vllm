@@ -8,6 +8,7 @@ import sys
 import pytest
 import regex as re
 import urllib3
+import urllib3.connection
 
 MODEL_CONFIGS = [
     {

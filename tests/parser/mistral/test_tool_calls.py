@@ -65,9 +65,9 @@ def mistral_pre_v11_tokenizer():
 
 
 @pytest.fixture(scope="module")
-def mistral_tokenizer():
+def mistral_tokenizer() -> MistralTokenizer:
     MODEL = "mistralai/Mistral-Small-3.2-24B-Instruct-2506"
-    return get_tokenizer(tokenizer_name=MODEL, tokenizer_mode="mistral")
+    return MistralTokenizer.from_pretrained(MODEL)
 
 
 @pytest.fixture
@@ -140,8 +140,8 @@ def fix_tool_call_tokenization(
     vocab = mistral_tokenizer.get_vocab()
     markers: list[tuple[str, int]] = [
         (
-            mistral_tool_parser._parser_engine.bot_token,
-            mistral_tool_parser._parser_engine.bot_token_id,
+            mistral_tool_parser.bot_token,
+            mistral_tool_parser.bot_token_id,
         )
     ]
     args_id = vocab.get("[ARGS]")
@@ -1866,13 +1866,14 @@ def _adjusted_grammar(parser: MistralToolParser, request: ChatCompletionRequest)
     ],
 )
 def test_adjust_request_grammar_factory(
+    mistral_tokenizer: MistralTokenizer,
     mistral_tool_parser: MistralToolParser,
     request_kwargs: dict,
     expected_tool_choice: MistralToolChoice,
     expected_parallel: bool,
 ) -> None:
     request = _make_request(**request_kwargs)
-    factory = mistral_tool_parser.model_tokenizer.grammar_factory
+    factory = mistral_tokenizer.grammar_factory
 
     with patch.object(
         factory,
@@ -2028,6 +2029,7 @@ def test_adjust_request_unsupported_response_format(
     ids=["json_object", "json_str", "json_dict"],
 )
 def test_adjust_request_structured_outputs_generates_grammar(
+    mistral_tokenizer: MistralTokenizer,
     mistral_tool_parser: MistralToolParser,
     so_kwargs: dict,
     expected_response_format_type: MistralResponseFormats,
@@ -2036,7 +2038,7 @@ def test_adjust_request_structured_outputs_generates_grammar(
     request = _make_request(
         structured_outputs=StructuredOutputsParams(**so_kwargs),
     )
-    factory = mistral_tool_parser.model_tokenizer.grammar_factory
+    factory = mistral_tokenizer.grammar_factory
 
     with patch.object(
         factory,
@@ -2107,6 +2109,7 @@ _RESPONSE_SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}}
     ids=["json_object", "json_schema", "json_schema_strict"],
 )
 def test_adjust_request_response_format_generates_grammar(
+    mistral_tokenizer: MistralTokenizer,
     mistral_tool_parser: MistralToolParser,
     response_format_kwargs: dict,
     expected_response_format_type: MistralResponseFormats,
@@ -2116,7 +2119,7 @@ def test_adjust_request_response_format_generates_grammar(
     """The client's response_format, `strict` included, reaches mistral-common
     unchanged; the grammar then follows mistral-common's defaults."""
     request = _make_request(response_format=response_format_kwargs)
-    factory = mistral_tool_parser.model_tokenizer.grammar_factory
+    factory = mistral_tokenizer.grammar_factory
 
     with patch.object(
         factory,
@@ -2192,6 +2195,7 @@ def test_adjust_request_invalid_response_format_is_validation_error(
     ids=["none_with_json_schema", "auto_with_json_schema"],
 )
 def test_adjust_request_tool_choice_with_json_schema_factory_routing(
+    mistral_tokenizer: MistralTokenizer,
     mistral_tool_parser: MistralToolParser,
     tool_choice: str,
     expected_tool_choice: MistralToolChoice,
@@ -2200,7 +2204,7 @@ def test_adjust_request_tool_choice_with_json_schema_factory_routing(
         tool_choice=tool_choice,
         structured_outputs=StructuredOutputsParams(json='{"type": "object"}'),
     )
-    factory = mistral_tool_parser.model_tokenizer.grammar_factory
+    factory = mistral_tokenizer.grammar_factory
 
     with patch.object(
         factory,

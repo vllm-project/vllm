@@ -4,6 +4,6 @@
 from vllm.parser.engine.registered_adapters import Plamo3ParserToolAdapter
 
 
-class Plamo3EngineToolParser(Plamo3ParserToolAdapter):  # type: ignore[valid-type, misc]
+class Plamo3EngineToolParser(Plamo3ParserToolAdapter):
     structural_tag_model = "plamo3"
     supports_required_and_named = False

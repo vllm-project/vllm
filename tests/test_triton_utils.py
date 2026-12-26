@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import importlib
+import importlib.machinery
 import sys
 import types
 from unittest import mock

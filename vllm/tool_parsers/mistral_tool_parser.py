@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 
 
-class MistralToolParser(MistralParserToolAdapter):  # type: ignore[valid-type, misc]
+class MistralToolParser(MistralParserToolAdapter):
     # Marked so is_mistral_tool_parser() in vllm.utils.mistral recognises
     # this adapter and lets adjust_request() fire for tool_choice="none"
     # on grammar-capable Mistral tokenizers.
