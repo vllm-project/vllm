@@ -132,21 +132,24 @@ def test_is_hma_required(swa_enabled, disable_hma, expected_is_hma):
 
 
 # ---------------------------------------------------------------------------
-#  test_get_sw_clipped_blocks: sliding-window clipping logic
+#  Block selection for external KV transfer
 # ---------------------------------------------------------------------------
 @pytest.mark.cpu_test
-def test_get_sw_clipped_blocks():
-    """get_sw_clipped_blocks clips SWA group but keeps FA group intact."""
+@pytest.mark.parametrize("mode", ["request", "layerwise"])
+@pytest.mark.parametrize("disable_hma", [False, True])
+def test_get_exchange_clipped_blocks(mode, disable_hma):
+    """Only layerwise D drops the previous Mamba state, even without scratch."""
     block_size = 16
     vllm_config = create_vllm_config(
         kv_connector="MooncakeConnector",
-        kv_role="kv_both",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={"transfer_mode": mode},
         block_size=block_size,
     )
-    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = disable_hma
     # SW=128 tokens → 128/16 = 8 blocks + 1 = 9 blocks_per_sw
     kv_cache_config = make_kv_cache_config(
-        block_size=block_size, swa_enabled=True, sw_size=128
+        block_size=block_size, swa_enabled=True, sw_size=128, mamba_enabled=True
     )
 
     assert vllm_config.kv_transfer_config is not None
@@ -156,25 +159,24 @@ def test_get_sw_clipped_blocks():
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
     )
-    assert scheduler.blocks_per_sw == [0, 9]
+    assert scheduler.blocks_per_sw == [0, 9, 0]
 
     # FA group: 20 blocks, SW group: 20 blocks (exceeds window)
     fa_blocks = list(range(20))
     sw_blocks = list(range(100, 120))
-    block_ids = (fa_blocks, sw_blocks)
+    mamba_blocks = [120, 121]
+    block_ids = (fa_blocks, sw_blocks, mamba_blocks)
 
-    clipped = scheduler.get_sw_clipped_blocks(block_ids)
+    clipped = scheduler.get_exchange_clipped_blocks(block_ids)
 
-    # FA: untouched (blocks_per_sw[0] = 0)
     assert clipped[0] == fa_blocks
-    # SW: clipped to last 9 blocks
-    assert clipped[1] == sw_blocks[-9:]
-    assert len(clipped[1]) == 9
+    assert clipped[1] == (sw_blocks if disable_hma else sw_blocks[-9:])
+    assert clipped[2] == ([121] if mode == "layerwise" else mamba_blocks)
 
 
 @pytest.mark.cpu_test
-def test_get_sw_clipped_blocks_noop_no_hma():
-    """get_sw_clipped_blocks is a no-op when HMA is not required."""
+def test_get_exchange_clipped_blocks_noop_for_full_attention():
+    """Full attention keeps all blocks."""
     block_size = 16
     vllm_config = create_vllm_config(
         kv_connector="MooncakeConnector",
@@ -194,7 +196,7 @@ def test_get_sw_clipped_blocks_noop_no_hma():
     assert scheduler._is_hma_required is False
 
     block_ids = ([1, 2, 3],)
-    clipped = scheduler.get_sw_clipped_blocks(block_ids)
+    clipped = scheduler.get_exchange_clipped_blocks(block_ids)
     assert clipped == [[1, 2, 3]]
 
 

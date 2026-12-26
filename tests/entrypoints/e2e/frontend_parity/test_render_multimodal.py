@@ -272,6 +272,8 @@ CHECKPOINTS = [
     Checkpoint(
         "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
         ("image", "video", "audio"),
+        # The model's own video loader, which Python does not pick by default yet.
+        ("--media-io-kwargs", '{"video": {"video_backend": "muse_spark"}}'),
         known={
             "image images: layout": MUSE_FLAT,
             "image images: dtype": MUSE_FLAT,
@@ -287,11 +289,7 @@ CHECKPOINTS = [
             "video video_target_hw: only in Rust": MUSE_FLAT,
             "video video_frame_counts: only in Rust": MUSE_FLAT,
             "video video_pixel_counts: only in Rust": RUST_SIZES,
-            "video token IDs": "see video_clip_timestamps",
-            "video video_clip_timestamps: values": (
-                "Rust assumes evenly spaced frames, Python uses their source times"
-            ),
-            "video video_clip_timestamps: layout": PROMPT_ONLY,
+            "video video_clip_timestamps: only in Python": PROMPT_ONLY,
             "audio input_features: layout": (
                 "Rust sends flat samples, the model splits them by audio_sample_counts"
             ),

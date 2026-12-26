@@ -182,6 +182,15 @@ impl TryFrom<u32> for SleepLevel {
     }
 }
 
+/// One worker's answer to the `staging_status` worker method, a `(done,
+/// error)` pair: whether its last `stage_weights` has finished, and the
+/// `repr` of the error that failed it.
+#[derive(Debug, Deserialize_tuple)]
+pub struct StagingStatus {
+    pub done: bool,
+    pub error: Option<String>,
+}
+
 /// Utility call id as carried on the engine-core MessagePack wire.
 ///
 /// Python emits utility ids as MessagePack integers, including values that may

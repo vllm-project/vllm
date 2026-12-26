@@ -16,8 +16,13 @@
 //!   <https://github.com/vllm-project/vllm/blob/main/vllm/utils/hashing.py>
 
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::ptr;
 
-use sha2::{Digest, Sha256};
+use foreign_types::ForeignType;
+use openssl::error::ErrorStack;
+use openssl::md::Md;
+use openssl::md_ctx::MdCtx;
 
 use crate::protocol::handshake::PrefixHashConfig;
 use crate::protocol::request::BlockHash;
@@ -27,6 +32,7 @@ use crate::protocol::request::BlockHash;
 pub struct LoraKey<'a> {
     pub name: &'a str,
     pub path: &'a str,
+    pub version: Option<&'a str>,
 }
 
 /// Inputs to prefix hashing.
@@ -66,7 +72,7 @@ enum ExtraKey<'a> {
 /// The request-level inputs to `generate_block_hash_extra_keys` that this
 /// frontend encodes.
 struct RequestExtraKeys<'a> {
-    /// `("lora", lora_name, lora_path)`, on every block.
+    /// `("lora", lora_name, lora_path)`, then any `lora_version`, on every block.
     lora: Option<ExtraKey<'a>>,
     /// A non-empty cache salt, keyed on the first block only.
     cache_salt: Option<&'a str>,
@@ -123,7 +129,7 @@ impl PromptBlockHasher {
     }
 
     /// Return the request's prompt block hashes, or `None` if the engine has to
-    /// compute them because they need inputs this frontend doesn't encode.
+    /// compute them because this frontend cannot encode or hash the keys.
     pub fn hash(&self, request: HashRequest<'_>) -> Option<Vec<BlockHash>> {
         // TODO: encode multimodal extra keys, `("mm", identifier, offset)` per
         // item overlapping the block, and the prompt-embeds keys of mixed-mode
@@ -136,17 +142,16 @@ impl PromptBlockHasher {
         let lora = request.lora;
         // Python adds no cache-salt key for an empty salt.
         let cache_salt = request.cache_salt.filter(|salt| !salt.is_empty());
-        let strings = (lora.into_iter()).flat_map(|lora| [lora.name, lora.path]).chain(cache_salt);
+        let strings = (lora.into_iter())
+            .flat_map(|lora| [lora.name, lora.path].into_iter().chain(lora.version))
+            .chain(cache_salt);
         if self.encoding == KeyEncoding::Pickle && may_share_pickled_objects(strings) {
             return None;
         }
         let keys = RequestExtraKeys {
             lora: lora.map(|lora| {
-                ExtraKey::Tuple(vec![
-                    ExtraKey::Str("lora"),
-                    ExtraKey::Str(lora.name),
-                    ExtraKey::Str(lora.path),
-                ])
+                let fields = ["lora", lora.name, lora.path].into_iter().chain(lora.version);
+                ExtraKey::Tuple(fields.map(ExtraKey::Str).collect())
             }),
             cache_salt,
         };
@@ -155,7 +160,7 @@ impl PromptBlockHasher {
 
     /// Hash each full block of `token_ids` whose lookahead tokens are also in
     /// the prompt, chained from the engine's `NONE_HASH`. Returns `None` for a
-    /// key this frontend can't encode exactly.
+    /// key this frontend cannot encode or hash exactly.
     fn hash_prompt(
         &self,
         token_ids: &[u32],
@@ -185,11 +190,45 @@ impl PromptBlockHasher {
                         encode_cbor_key(&mut key, &parent, &token_ids[start..end], &extra_keys)
                     }
                 }
-                parent = Sha256::digest(&key).to_vec();
+                parent = sha256(&key).ok()?.to_vec();
                 Some(BlockHash(parent.clone()))
             })
             .collect()
     }
+}
+
+/// Hash `data` with OpenSSL's SHA-256.
+///
+/// OpenSSL 3 looks up the provider implementation whenever a context is set up,
+/// which contends across threads, so each thread reuses one context.
+fn sha256(data: &[u8]) -> Result<[u8; 32], ErrorStack> {
+    thread_local! {
+        static CONTEXT: Cell<Option<MdCtx>> = const { Cell::new(None) };
+    }
+    let mut ctx = match CONTEXT.take() {
+        Some(ctx) => ctx,
+        None => {
+            let mut ctx = MdCtx::new()?;
+            ctx.digest_init(Md::sha256())?;
+            ctx
+        }
+    };
+    ctx.digest_update(data)?;
+    let mut digest = [0; 32];
+    // `MdCtx::digest_final` would reset the context, so call EVP directly.
+    //
+    // SAFETY: `ctx` is set up for SHA-256, whose digest fits in `digest`. A null
+    // digest type restarts the same algorithm.
+    unsafe {
+        if openssl_sys::EVP_DigestFinal_ex(ctx.as_ptr(), digest.as_mut_ptr(), ptr::null_mut()) != 1
+            || openssl_sys::EVP_DigestInit_ex(ctx.as_ptr(), ptr::null(), ptr::null_mut()) != 1
+        {
+            return Err(ErrorStack::get());
+        }
+    }
+    // An error above drops the context instead of putting it back.
+    CONTEXT.set(Some(ctx));
+    Ok(digest)
 }
 
 /// Whether pickle may write one of these strings as a reference to an
@@ -375,6 +414,39 @@ pub(crate) mod tests {
     pub(crate) const SHA256_CBOR_NONE_HASH: &str =
         "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0";
 
+    #[test]
+    fn unavailable_sha256_leaves_hashing_to_the_engine() {
+        if openssl::version::number() < 0x3000_0000 {
+            return; // Provider properties require OpenSSL 3.
+        }
+        const CHILD: &str = "VLLM_TEST_UNAVAILABLE_SHA256";
+        if std::env::var_os(CHILD).is_some() {
+            for algo in ["sha256", "sha256_cbor"] {
+                assert_eq!(hasher(algo, 2, 0).hash(request(&[1, 2, 3, 4])), None);
+            }
+            return;
+        }
+
+        // OpenSSL reads its provider configuration once per process.
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            "openssl_conf = init\n[init]\nalg_section = alg\n[alg]\ndefault_properties = provider=missing\n",
+        )
+        .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "prompt_block_hasher::tests::unavailable_sha256_leaves_hashing_to_the_engine",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OPENSSL_CONF", config.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     fn hasher(hash_algo: &str, block_size: u64, lookahead: u64) -> PromptBlockHasher {
         let none_hash = match hash_algo {
             "sha256" => SHA256_NONE_HASH,
@@ -463,7 +535,11 @@ pub(crate) mod tests {
         // Pickle might write these strings as references to an earlier object:
         // repeated shared strings, or one that could be a key literal.
         let lora = |name, path, cache_salt| HashRequest {
-            lora: Some(LoraKey { name, path }),
+            lora: Some(LoraKey {
+                name,
+                path,
+                version: None,
+            }),
             cache_salt,
             ..request(&ids)
         };
