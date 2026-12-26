@@ -303,6 +303,7 @@ steps:
   - vllm/config/quantization.py
   - vllm/config/compilation.py
   - vllm/v1/worker/gpu/cudagraph_utils.py
+  - vllm/compilation/breakable_cudagraph.py
   - vllm/v1/worker/gpu/model_states/
   - vllm/v1/attention/backends/rocm_aiter_fa.py
   - vllm/model_executor/model_loader/reload/
@@ -326,7 +327,7 @@ steps:
   - pytest -v -s tests/models/ergo/amd/test_mono_numerics.py
   # a whole step of ErgoModel.forward with the launch against the stock layers
   - pytest -v -s tests/models/ergo/amd/test_mono_layers.py
-  # the engine: greedy decodes with --monokernel on and off
+  # the engine: greedy decodes with --monokernel on and off; breakable graphs
   - pytest -v -s tests/models/ergo/amd/test_mono_model.py
 
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"

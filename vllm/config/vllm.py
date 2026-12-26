@@ -989,8 +989,18 @@ class VllmConfig:
         return any(shape in table for shape in shapes)
 
     def _maybe_enable_breakable_cudagraph(self) -> bool:
+        requested = self.compilation_config.use_breakable_cudagraph
         if "VLLM_USE_BREAKABLE_CUDAGRAPH" in os.environ:
             enabled = envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+            if requested is not None and requested != enabled:
+                logger.warning_once(
+                    "VLLM_USE_BREAKABLE_CUDAGRAPH=%d overrides "
+                    "use_breakable_cudagraph=%s in the compilation config.",
+                    enabled,
+                    requested,
+                )
+        elif requested is not None:
+            enabled = requested
         elif self._uses_breakable_cudagraph_by_default():
             enabled = True
             logger.info_once(

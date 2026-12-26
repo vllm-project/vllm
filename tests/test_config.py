@@ -1802,28 +1802,39 @@ def test_breakable_cudagraph_resolution_is_per_config(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("architecture", "env_value", "expected"),
+    ("architecture", "env_value", "config_value", "expected"),
     [
         # Explicit opt-out wins over the breakable-by-default architecture.
-        ("Qwen3_5ForCausalLM", "0", False),
-        ("Qwen3_5ForCausalLM", "1", True),
+        ("Qwen3_5ForCausalLM", "0", None, False),
+        ("Qwen3_5ForCausalLM", "1", None, True),
         # Explicit opt-in enables breakable graphs for any architecture.
-        ("Qwen2_5_VLForConditionalGeneration", "1", True),
-        ("Qwen2_5_VLForConditionalGeneration", "0", False),
+        ("Qwen2_5_VLForConditionalGeneration", "1", None, True),
+        ("Qwen2_5_VLForConditionalGeneration", "0", None, False),
+        # The compilation config does too; the environment variable wins.
+        ("Qwen3_5ForCausalLM", None, False, False),
+        ("Qwen2_5_VLForConditionalGeneration", None, True, True),
+        ("Qwen3_5ForCausalLM", "1", False, True),
+        ("Qwen2_5_VLForConditionalGeneration", "0", True, False),
     ],
 )
 def test_breakable_cudagraph_env_override(
-    monkeypatch, architecture, env_value, expected
+    monkeypatch, architecture, env_value, config_value, expected
 ):
     from vllm.config.vllm import default_breakable_cudagraph_architectures
 
-    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", env_value)
+    if env_value is None:
+        monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", env_value)
     monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     default_breakable_cudagraph_architectures.cache_clear()
 
     try:
         config = _breakable_resolution_stub(architecture)
+        # Set after construction, as model config hooks do.
+        config.compilation_config.use_breakable_cudagraph = config_value
         assert VllmConfig._maybe_enable_breakable_cudagraph(config) is expected
         assert config.compilation_config.use_breakable_cudagraph is expected
         if expected:

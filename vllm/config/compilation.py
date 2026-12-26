@@ -769,11 +769,11 @@ class CompilationConfig:
     instead of torch.compile FX graph splitting).
 
     Resolved by VllmConfig.__post_init__: an explicit
-    VLLM_USE_BREAKABLE_CUDAGRAPH env var takes precedence, otherwise it is
-    auto-enabled for breakable-by-default architectures (and for tuned
-    batch-invariant setups). None means unresolved; readers fall back to
-    envs.VLLM_USE_BREAKABLE_CUDAGRAPH so standalone CompilationConfig users
-    keep working. Stored per-config (and pickled to workers) rather than
+    VLLM_USE_BREAKABLE_CUDAGRAPH env var takes precedence, then a value set
+    here, otherwise it is auto-enabled for breakable-by-default architectures
+    (and for tuned batch-invariant setups). None means unresolved; readers fall
+    back to envs.VLLM_USE_BREAKABLE_CUDAGRAPH so standalone CompilationConfig
+    users keep working. Stored per-config (and pickled to workers) rather than
     written back to os.environ."""
     cudagraph_num_of_warmups: int = 0
     """Number of warmup runs for cudagraph.

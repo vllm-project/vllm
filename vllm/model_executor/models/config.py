@@ -489,7 +489,6 @@ class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def _configure_v2(vllm_config: "VllmConfig") -> None:
-        from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
         from vllm.platforms import current_platform
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -503,7 +502,12 @@ class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
             )
         vllm_config.cache_config.enable_extensible_kv_cache = False
         compilation = vllm_config.compilation_config
-        breakable = is_breakable_cudagraph_enabled()
+        # VllmConfig resolves the flag after this hook; mirror its precedence.
+        breakable = (
+            envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+            if envs.is_set("VLLM_USE_BREAKABLE_CUDAGRAPH")
+            else bool(compilation.use_breakable_cudagraph)
+        )
         if not vllm_config.model_config.enforce_eager:
             if compilation.mode:
                 raise ValueError("Unlimited-OCR-2 currently requires compile mode NONE")
@@ -1026,6 +1030,10 @@ ERGO_STRICT_THINKING = (
 
 
 class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
+    # Largest prefill CUDA graph on ROCm, where only breakable CUDA graphs
+    # capture Ergo's prefill batches: wider ones gain little and take KV cache.
+    ROCM_MAX_PREFILL_GRAPH_TOKENS = 1536
+
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         # Ergo is served with strict thinking; it reads the Ergo tokenizer.
@@ -1034,6 +1042,22 @@ class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
         processors = list(model_config.logits_processors or [])
         if ERGO_STRICT_THINKING not in processors:
             model_config.logits_processors = [*processors, ERGO_STRICT_THINKING]
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        compilation_config = vllm_config.compilation_config
+        if current_platform.is_rocm() and all(
+            getattr(compilation_config, name) is None
+            for name in (
+                "cudagraph_capture_sizes",
+                "max_cudagraph_capture_size",
+                "prefill_cudagraph_capture_token_sizes",
+                "max_prefill_cudagraph_capture_tokens",
+            )
+        ):
+            compilation_config.max_prefill_cudagraph_capture_tokens = (
+                ErgoForCausalLMConfig.ROCM_MAX_PREFILL_GRAPH_TOKENS
+            )
 
 
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
