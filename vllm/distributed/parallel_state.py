@@ -1508,6 +1508,21 @@ class GroupCoordinator:
         else:
             return hidden_states, topk_weights, topk_ids
 
+    def dispatch_packed(
+        self,
+        pack: Callable[[], torch.Tensor],
+        num_tokens: int,
+        is_sequence_parallel: bool = False,
+    ) -> torch.Tensor | None:
+        """Gather the per-token rows `pack()` builds in one collective, or
+        return None (without calling `pack`) when the tensors should be
+        dispatched separately. See `All2AllManagerBase.dispatch_packed`."""
+        if self.device_communicator is None:
+            return None
+        return self.device_communicator.dispatch_packed(
+            pack, num_tokens, is_sequence_parallel
+        )
+
     def combine(
         self, hidden_states, is_sequence_parallel: bool = False
     ) -> torch.Tensor:

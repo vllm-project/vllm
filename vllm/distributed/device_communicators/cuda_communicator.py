@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 
 import torch
@@ -1176,6 +1176,24 @@ class CudaCommunicator(DeviceCommunicatorBase):
             is_sequence_parallel,
             extra_tensors=extra_tensors,
         )
+
+    def dispatch_packed(
+        self,
+        pack: Callable[[], torch.Tensor],
+        num_tokens: int,
+        is_sequence_parallel: bool = False,
+    ) -> torch.Tensor | None:
+        assert self.all2all_manager is not None
+        return self.all2all_manager.dispatch_packed(
+            pack, num_tokens, is_sequence_parallel
+        )
+
+    def all_gatherv_is_per_tensor(self, sizes: list[int] | None) -> bool:
+        # NCCL / RCCL group a list's gathers; the AITER custom all-gather runs
+        # one per tensor.
+        if sizes is not None and all(s == sizes[0] for s in sizes):
+            sizes = None
+        return self._can_use_aiter_ag_rs(sizes)
 
     def combine(
         self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False

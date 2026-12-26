@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -149,6 +149,22 @@ class AgRsAll2AllManager(All2AllManagerBase):
             return hidden_states, topk_weights, topk_ids
 
         return hidden_states, topk_weights, topk_ids, gathered_tensors[3:]
+
+    def dispatch_packed(
+        self,
+        pack: Callable[[], torch.Tensor],
+        num_tokens: int,
+        is_sequence_parallel: bool = False,
+    ) -> torch.Tensor | None:
+        """Gather one tensor of per-token rows from all dp ranks, only when the
+        separate gathers would each be a collective of their own."""
+        dist_group = self._get_comm_group(is_sequence_parallel)
+        sizes = self._get_sizes(num_tokens, dist_group)
+        assert sizes[dist_group.rank_in_group] == num_tokens
+        comm = dist_group.device_communicator
+        if comm is None or not comm.all_gatherv_is_per_tensor(sizes):
+            return None
+        return dist_group.all_gatherv(pack(), dim=0, sizes=sizes)
 
     def combine(
         self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False
