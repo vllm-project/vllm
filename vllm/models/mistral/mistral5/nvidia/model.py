@@ -103,6 +103,7 @@ from vllm.models.mistral.mistral5.nvidia.wide_residual import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 
 _SUBLAYER_WEIGHT = re.compile(r"^layers\.(\d+)\.(.+)$")
 _CONNECTION_LOGIT = re.compile(
@@ -280,6 +281,15 @@ class Mistral5DecoderLayer(nn.Module):
         self.spec = spec
         self.layer_idx = layer_idx
         self.fuse_wide_ar = fuse_wide_ar
+        local_mixer = (
+            fuse_wide_ar or vllm_config.parallel_config.world_size_across_dp == 1
+        )
+        # A top-k kernel with a grid-wide spin barrier can deadlock with MegaMoE.
+        topk = vllm_config.kernel_config.sparse_indexer_topk_backend
+        self.can_overlap_mixer = local_mixer and (
+            not spec.has_indexer
+            or topk in ("auto", "cooperative", "deep_select", "per_row")
+        )
         num_streams = config.num_residual_streams
         max_forget = config.wide_residual_max_forget
 
@@ -300,6 +310,7 @@ class Mistral5DecoderLayer(nn.Module):
                     config=config,
                     prefix=f"{prefix}.mlp",
                     reduce_results=not self.fuse_wide_ar,
+                    can_overlap_mixer=self.can_overlap_mixer,
                 )
             else:
                 self.mlp = ClampedReLU2FeedForward(
@@ -429,13 +440,32 @@ class Mistral5DecoderLayer(nn.Module):
         else:
             normed, linear_input = block_input[0]
 
-        if isinstance(self.self_attn, MistralGDPAttention):
-            assert normed is not None
-            mixer_output = self.self_attn(
-                positions, normed, qkv_gate_input=linear_input
+        def mixer() -> torch.Tensor:
+            if isinstance(self.self_attn, MistralGDPAttention):
+                assert normed is not None
+                return self.self_attn(positions, normed, qkv_gate_input=linear_input)
+            return self.self_attn(linear_input, normed_hidden_states=normed)
+
+        routed_latent = None
+        mlp = self.mlp
+        if (
+            not sp_residual
+            and isinstance(mlp, MistralLatentMoE)
+            and mlp.mega_moe_routing is not None
+            and self.can_overlap_mixer
+            and (stream := mlp.overlap_stream(num_tokens)) is not None
+        ):
+            # Reuse the main stream's capture pool for the attention workspace.
+            shortcut_input, proj_input = block_input[1]
+            assert shortcut_input is not None
+            mixer_output, routed_latent = maybe_execute_in_parallel(
+                mixer,
+                lambda: mlp.route_shortcut(shortcut_input, proj_input, overlap=True),
+                *mlp._shared_events,
+                stream,
             )
         else:
-            mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
+            mixer_output = mixer()
 
         connection = self.attention_wide_residual
         update = (
@@ -486,7 +516,7 @@ class Mistral5DecoderLayer(nn.Module):
                 )
                 if gather is not None:
                     shortcut = stored_normed(block_input[1])
-                    if not use_local_moe:
+                    if not use_local_moe and self.mlp.mega_moe_routing is None:
                         shortcut = gather(shortcut)
                     down_proj_input: torch.Tensor | QuantizedActivation = shortcut
                 else:
@@ -499,6 +529,7 @@ class Mistral5DecoderLayer(nn.Module):
                     down_proj_input,
                     scatter=scatter,
                     gather_routed=gather if use_local_moe else None,
+                    routed_latent=routed_latent,
                 )
                 if scatter is not None:
                     shared_output = maybe_scatter_sublayer(
@@ -812,15 +843,11 @@ class Mistral5ForCausalLM(
         self.num_expert_groups = int(getattr(self.config, "n_group", 1))
         self.num_shared_experts = int(getattr(self.config, "n_shared_experts", 0))
         if example_moe is not None:
-            moe_cfg = example_moe.experts.moe_config
             num_experts = int(getattr(self.config, "n_routed_experts", 0))
-            redundant = int(
-                getattr(
-                    example_moe.experts.expert_map_manager,
-                    "num_redundant_experts",
-                    0,
-                )
-            )
+            experts = example_moe.experts
+            moe_cfg = getattr(experts, "moe_config", experts)
+            manager = getattr(experts, "expert_map_manager", None)
+            redundant = int(getattr(manager, "num_redundant_experts", 0))
             self.num_routed_experts = num_experts
             self.num_logical_experts = num_experts
             self.num_physical_experts = moe_cfg.num_experts

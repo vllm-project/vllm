@@ -5,14 +5,20 @@
 from collections.abc import Callable
 from functools import partial
 from typing import Literal, assert_never
+from weakref import WeakSet
 
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
-from vllm import ir
+from vllm import envs, ir
 from vllm.config import VllmConfig
-from vllm.distributed import get_tp_group
+from vllm.distributed import get_ep_group, get_tp_group
+from vllm.distributed.device_communicators.nvlink_fabric import (
+    SymmetricMemoryTopology,
+    get_symmetric_memory_topology,
+)
+from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     _AR_RESIDUAL_RMS_NORM,
     _can_use_flashinfer,
@@ -23,17 +29,36 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     RoutedScaleMode,
 )
+from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+    MEGA_MOE_MXFP4,
+    DeepGemmMegaMoEExperts,
+    MegaMoEActivation,
+)
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+    sp_padding_mask,
+    sp_shard,
+)
 from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral5.nvidia.wide_residual import WideResidualReadout
+from vllm.models.mistral.mistral5.quant_config import Mistral5QuantConfig
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.math_utils import cdiv
+from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
+from vllm.utils.torch_utils import (
+    LayerNameType,
+    _encode_layer_name,
+    _resolve_layer_name,
+    aux_stream,
+    direct_register_custom_op,
+)
 
 RouterBiasSpace = Literal["logit", "score"]
 
@@ -233,6 +258,61 @@ direct_register_custom_op(
 )
 
 
+class Mistral5MegaMoEExperts(DeepGemmMegaMoEExperts):
+    _warmed_buffers: WeakSet[object] = WeakSet()
+
+    def _padding_mask(self, num_tokens: int) -> None:
+        # The router already masked TP-local ids. The forward context is global.
+        return None
+
+
+def _mistral5_mega_moe(
+    x: torch.Tensor,
+    weights: torch.Tensor,
+    ids: torch.Tensor,
+    layer_name: LayerNameType,
+    local_input: bool,
+    overlap: bool,
+) -> torch.Tensor:
+    ctx = get_forward_context()
+    experts = ctx.no_compile_layers[_resolve_layer_name(layer_name)]
+    tp_size = get_tp_group().world_size
+    num_tokens = x.shape[0]
+    tiny = num_tokens < tp_size and num_tokens <= experts.max_num_tokens
+    # With fewer tokens than ranks, replicate the rows to skip the all-gather.
+    shard = tp_size > 1 and not local_input and not tiny
+    if shard:
+        if pad := -num_tokens % tp_size:
+            ids = torch.nn.functional.pad(ids, (0, 0, 0, pad), value=-1)
+        x, weights, ids = sp_shard(x), sp_shard(weights), sp_shard(ids)
+    out = experts(x, weights, ids, overlap=overlap)
+    if (
+        tp_size > 1
+        and ctx.attn_metadata is None
+        and envs.VLLM_DEEP_GEMM_WARMUP != "skip"
+        and experts.capture_fn is None
+    ):
+        # Profile the smaller tiles once per symmetric buffer, shared across layers.
+        buffer = experts.get_symm_buffer()
+        if buffer not in experts._warmed_buffers:
+            # Keep the smallest example of each tile, including a single row.
+            sizes = {experts.get_block_m(m): m for m in range(x.shape[0], 0, -1)}
+            for m in sizes.values():
+                if m < x.shape[0]:
+                    experts(x[:m], weights[:m], ids[:m])
+            experts._warmed_buffers.add(buffer)
+    return sp_all_gather(out)[:num_tokens] if shard else out
+
+
+direct_register_custom_op(
+    op_name="mistral5_mega_moe",
+    op_func=_mistral5_mega_moe,
+    fake_impl=lambda x, weights, ids, layer_name, local_input, overlap: (
+        torch.empty_like(x)
+    ),
+)
+
+
 class MistralLatentMoE(nn.Module):
     """Shortcut latent MoE with clamped squared-ReLU routed & shared experts."""
 
@@ -245,6 +325,7 @@ class MistralLatentMoE(nn.Module):
         reduce_results: bool = True,
         has_shortcut: bool = True,
         uses_wide_residual: bool = True,
+        can_overlap_mixer: bool = False,
     ) -> None:
         super().__init__()
         quant_config = vllm_config.quant_config
@@ -308,6 +389,73 @@ class MistralLatentMoE(nn.Module):
             assert bias_space == "score", f"{bias_space=} needs sigmoid scores"
             score_bias, routing_function = self.router_biases, None
 
+        self.shared_experts = ClampedReLU2FeedForward(
+            hidden_size=hidden_size,
+            intermediate_size=config.moe_intermediate_size * num_shared,
+            clamp_scale=clamp_scale,
+            quant_config=quant_config,
+            prefix=f"{prefix}.shared_experts",
+            reduce_results=reduce_results,
+        )
+
+        self.mega_moe_routing = None
+        if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe":
+            ep = get_ep_group()
+            parallel = vllm_config.parallel_config
+            tp_size = parallel.tensor_parallel_size
+            if (
+                ep.world_size not in (tp_size, parallel.data_parallel_size)
+                or (ep.world_size > 1 and not parallel.enable_expert_parallel)
+                or parallel.enable_eplb
+                or parallel.expert_placement_strategy != "linear"
+                or num_experts % ep.world_size
+                or (
+                    ep.world_size > 1
+                    and get_symmetric_memory_topology(ep.cpu_group)
+                    is SymmetricMemoryTopology.UNSUPPORTED
+                )
+            ):
+                raise NotImplementedError(
+                    "Mistral 5 MegaMoE requires EP equal to TP or DP, one NVLink "
+                    "domain, evenly partitioned contiguous experts and no EPLB."
+                )
+            local_experts = num_experts // ep.world_size
+            if not isinstance(quant_config, Mistral5QuantConfig):
+                raise NotImplementedError("Mistral 5 MegaMoE requires MXFP4 experts.")
+            if routing_function is None or not getattr(config, "norm_topk_prob", True):
+                raise NotImplementedError(
+                    "Mistral 5 MegaMoE requires normalized sigmoid routing."
+                )
+            self.mega_moe_routing = routing_function
+            # The shortcut shards tokens across TP ranks before MegaMoE.
+            self._overlap_tp_size = tp_size if can_overlap_mixer else 1
+            self._shared_stream = (
+                None
+                if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
+                # cudaMallocAsync can free the output before the main stream reads it.
+                or torch.cuda.memory.get_allocator_backend() != "native"
+                or parallel.decode_context_parallel_size != 1
+                or (tp_size > 1 and reduce_results)
+                else aux_stream()
+            )
+            self._shared_events = torch.cuda.Event(), torch.cuda.Event()
+            self.experts = Mistral5MegaMoEExperts(
+                vllm_config,
+                num_experts=num_experts,
+                num_local_experts=local_experts,
+                experts_start_idx=ep.rank_in_group * local_experts,
+                max_num_tokens=cdiv(
+                    vllm_config.scheduler_config.max_num_batched_tokens, tp_size
+                ),
+                top_k=config.num_experts_per_tok,
+                hidden_size=latent_size,
+                intermediate_size=config.moe_intermediate_size,
+                activation=MegaMoEActivation("relu2", clamp=clamp_scale),
+                weight_format=MEGA_MOE_MXFP4,
+                prefix=f"{prefix}.experts",
+            )
+            return
+
         parallel_config = vllm_config.parallel_config
         self.fuse_routed_ar_norm = (
             parallel_config.tensor_parallel_size > 1
@@ -334,14 +482,48 @@ class MistralLatentMoE(nn.Module):
             router_logits_dtype=torch.float32,
             reduce_results=not self.fuse_routed_ar_norm,
         )
-        self.shared_experts = ClampedReLU2FeedForward(
-            hidden_size=hidden_size,
-            intermediate_size=config.moe_intermediate_size * num_shared,
-            clamp_scale=clamp_scale,
-            quant_config=quant_config,
-            prefix=f"{prefix}.shared_experts",
-            reduce_results=reduce_results,
+
+    def route_shortcut(
+        self,
+        x: torch.Tensor,
+        down_input: torch.Tensor | QuantizedActivation,
+        full_input: torch.Tensor | QuantizedActivation | None = None,
+        *,
+        overlap: bool = False,
+    ) -> torch.Tensor:
+        assert self.mega_moe_routing is not None
+        if full_input is None:
+            logits, _ = self.gate(x)
+            padding = None
+        else:
+            logits = local_router_logits(self.gate, x)
+            full = (
+                full_input.data
+                if isinstance(full_input, QuantizedActivation)
+                else full_input
+            )
+            padding = sp_padding_mask(get_moe_padding_mask(full.shape[0]), full)
+        routed, _ = self.routed_expert_down_proj(down_input)
+        weights, ids = self.mega_moe_routing(
+            routed, logits, self.experts.top_k, True, is_padding=padding
         )
+        return torch.ops.vllm.mistral5_mega_moe(
+            routed,
+            weights,
+            ids,
+            _encode_layer_name(self.experts.prefix),
+            full_input is not None,
+            overlap,
+        )
+
+    def overlap_stream(self, num_tokens: int) -> torch.cuda.Stream | None:
+        if torch.compiler.is_compiling() or in_piecewise_cudagraph():
+            return None
+        if num_tokens >= self._overlap_tp_size:
+            num_tokens = cdiv(num_tokens, self._overlap_tp_size)
+        if num_tokens > envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD:
+            return None
+        return self._shared_stream
 
     def forward(
         self,
@@ -351,7 +533,27 @@ class MistralLatentMoE(nn.Module):
         *,
         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        routed_latent: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.mega_moe_routing is not None:
+
+            def routed() -> torch.Tensor:
+                latent = routed_latent
+                if latent is None:
+                    latent = self.route_shortcut(
+                        router_input,
+                        down_proj_input,
+                        ffn_input if scatter is not None else None,
+                    )
+                latent = self.routed_expert_norm(latent)
+                return self.routed_expert_up_proj(latent)[0]
+
+            return maybe_execute_in_parallel(
+                routed,
+                lambda: self.shared_experts(ffn_input),
+                *self._shared_events,
+                self.overlap_stream(router_input.shape[0]) if scatter is None else None,
+            )
         if gather_routed is not None:
             router_logits = local_router_logits(self.gate, router_input)
             routed_input, _ = self.routed_expert_down_proj(down_proj_input)

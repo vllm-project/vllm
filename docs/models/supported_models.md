@@ -694,6 +694,14 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR | T + I<sup>+</sup> | `baidu/Unlimited-OCR`, etc. | ✅︎ | ✅︎ |
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR-2 | T + I<sup>+</sup> | `baidu/Unlimited-OCR-2` | | |
 
+!!! note "Mistral 5 NemoChonk on NVIDIA Blackwell"
+
+    On B200 and B300, Nano and Flash can use `--moe-backend deep_gemm_mega_moe`
+    for MXFP4 routed experts. This requires DeepGEMM with clamped ReLU² support.
+    The shared expert runs separately. Multi-GPU use requires one NVLink domain
+    with native peer atomics. Add `--enable-expert-parallel` and use either
+    tensor or data parallelism.
+
 !!! note "Inkling 2 on NVIDIA Rubin"
 
     Inkling 2 automatically selects Rubin-specific expert GEMM kernels on

@@ -304,7 +304,7 @@ def _partial_sum_switches(
             if isinstance(linear, str):
                 return linear
             linears.append((module, linear))
-        if layer.spec.is_moe:
+        if layer.spec.is_moe and layer.mlp.mega_moe_routing is None:
             moe_config = layer.mlp.experts.moe_config
             if moe_config.is_sequence_parallel:
                 return f"layer {layer.layer_idx} experts use sequence parallel"
