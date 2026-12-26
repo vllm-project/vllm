@@ -101,6 +101,17 @@ def test_flash_swa_layer_rejects_nvfp4_ds_mla(dist_init, default_vllm_config):
         _flash_swa_layer(CacheConfig(cache_dtype="nvfp4_ds_mla"))
 
 
+def test_flash_swa_layer_honors_sliding_window_skip(
+    dist_init, workspace_init, default_vllm_config
+):
+    """`sliding_window` in `kv_cache_dtype_skip_layers` keeps window layers in
+    the model dtype, so the quantized dtype never reaches the window check."""
+    cache_config = CacheConfig(
+        cache_dtype="nvfp4_ds_mla", kv_cache_dtype_skip_layers=["sliding_window"]
+    )
+    assert _flash_swa_layer(cache_config).kv_cache_dtype == "auto"
+
+
 def _hisparse_config(
     use_hisparse, kv_cache_dtype="bfloat16", num_speculative_tokens=0, mixed=False
 ):
