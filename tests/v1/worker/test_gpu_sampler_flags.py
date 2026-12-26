@@ -166,6 +166,21 @@ def test_logits_processing_cache_is_overwritten_when_slot_is_reused():
     assert not sampler.needs_logits_processing[3]
 
 
+def test_sampling_state_updates_preserve_inflight_seed_and_temperature():
+    states = SamplingStates(2, VOCAB_SIZE)
+    states.add_request(0, SamplingParams(temperature=0.5, seed=2**40))
+    states.add_request(1, SamplingParams(temperature=1.0, seed=7))
+    states.apply_staged_writes()
+    before = states.seeds.gpu.clone(), states.temperature.gpu.clone()
+
+    states.add_request(0, SamplingParams(temperature=0.0, seed=2**40 + 1))
+    states.apply_staged_writes()
+    assert before[0].tolist() == [2**40, 7]
+    assert before[1].tolist() == [0.5, 1.0]
+    assert states.seeds.gpu.tolist() == [2**40 + 1, 7]
+    assert states.temperature.gpu.tolist() == [0.0, 1.0]
+
+
 class _GateProcessor(LogitsProcessor):
     """Reports a fixed admission decision from add_request()."""
 
