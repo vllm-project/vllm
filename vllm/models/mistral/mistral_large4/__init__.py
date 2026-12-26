@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mistral Large 4 platform entry point.
 
-The implementation lives under `nvidia/` and `amd/`; this module picks the
+The implementation lives under `nvidia/`, `amd/` and `xpu/`; this module picks the
 right one for the current platform and re-exports the model class used by the
 model registry.
 """
@@ -28,7 +28,14 @@ elif current_platform.is_rocm():
     from .amd.model import MistralLarge4ForCausalLM  # type: ignore[assignment]
 
     __all__.append("MistralLarge4DSparkForCausalLM")
+elif current_platform.is_xpu():
+    from .xpu.dspark import (
+        MistralLarge4DSparkForCausalLM,  # type: ignore[assignment]  # noqa: F401
+    )
+    from .xpu.model import MistralLarge4ForCausalLM  # type: ignore[assignment]
+
+    __all__.append("MistralLarge4DSparkForCausalLM")
 else:
     raise NotImplementedError(
-        "Mistral Large 4 is only supported on NVIDIA and AMD GPUs."
+        "Mistral Large 4 is only supported on NVIDIA, AMD and Intel GPUs."
     )
