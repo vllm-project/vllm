@@ -51,6 +51,31 @@ def test_models(
         )
 
 
+@pytest.mark.parametrize("bidirectional", [False, True])
+def test_gemma3_text(
+    hf_runner, vllm_runner, example_prompts, bidirectional: bool
+) -> None:
+    model = "hfmlsoc/ncii-prompt-guard-3c"
+    config = {"use_bidirectional_attention": bidirectional}
+
+    with vllm_runner(
+        model, max_model_len=512, dtype="float", hf_overrides=config
+    ) as vllm_model:
+        vllm_outputs = vllm_model.classify(example_prompts)
+
+    with hf_runner(
+        model,
+        dtype="float",
+        auto_cls=AutoModelForSequenceClassification,
+        model_kwargs=config,
+    ) as hf_model:
+        hf_outputs = hf_model.classify(example_prompts)
+
+    assert torch.allclose(
+        torch.tensor(vllm_outputs), torch.tensor(hf_outputs), rtol=2e-3, atol=1e-4
+    )
+
+
 @pytest.mark.core_model
 def test_bert_model_runner_v2(hf_runner, vllm_runner) -> None:
     model = "cross-encoder/ms-marco-TinyBERT-L-2-v2"

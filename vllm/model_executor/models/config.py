@@ -2338,6 +2338,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,
     "ErgoForCausalLM": ErgoForCausalLMConfig,
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
+    "Gemma3TextForSequenceClassification": Gemma3TextModelConfig,
     "Gemma3TextModel": Gemma3TextModelConfig,
     "Gemma4ForCausalLM": Gemma4Config,
     "Gemma4ForConditionalGeneration": Gemma4ForConditionalGenerationConfig,

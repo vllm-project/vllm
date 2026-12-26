@@ -803,6 +803,9 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
         },
         max_model_len=4096,
     ),
+    "Gemma3TextForSequenceClassification": _HfExamplesInfo(
+        "hfmlsoc/ncii-prompt-guard-3c"
+    ),
     "GPT2ForSequenceClassification": _HfExamplesInfo(
         "vllm/sentiment-polish-gpt2-small"
     ),
