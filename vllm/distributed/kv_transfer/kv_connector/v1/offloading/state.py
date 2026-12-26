@@ -348,11 +348,15 @@ class _ChunkKeys(Sequence[OffloadKey]):
         group_idx: int,
         stride: int,
         indices: range | None = None,
+        built: dict[bytes, OffloadKey] | None = None,
     ):
         self.hashes = hashes
         self.group_idx = group_idx
         self.stride = stride
         self.indices = indices
+        # Keys built so far, shared by every slice of the sequence. Keyed by
+        # hash, since a streaming turn can rewrite a suffix in place.
+        self.built = {} if built is None else built
 
     def _range(self) -> range:
         if self.indices is not None:
@@ -362,8 +366,16 @@ class _ChunkKeys(Sequence[OffloadKey]):
     def __len__(self) -> int:
         return len(self._range())
 
+    def _key(self, i: int) -> OffloadKey:
+        block_hash = self.hashes[i]
+        key = self.built.get(block_hash)
+        if key is None:
+            key = make_offload_key(block_hash, self.group_idx)
+            self.built[block_hash] = key
+        return key
+
     def __iter__(self) -> Iterator[OffloadKey]:
-        return (make_offload_key(self.hashes[i], self.group_idx) for i in self._range())
+        return (self._key(i) for i in self._range())
 
     @overload
     def __getitem__(self, idx: int) -> OffloadKey: ...
@@ -373,8 +385,10 @@ class _ChunkKeys(Sequence[OffloadKey]):
     def __getitem__(self, idx: int | slice) -> "OffloadKey | _ChunkKeys":
         index = self._range()[idx]
         if isinstance(index, range):
-            return _ChunkKeys(self.hashes, self.group_idx, self.stride, index)
-        return make_offload_key(self.hashes[index], self.group_idx)
+            return _ChunkKeys(
+                self.hashes, self.group_idx, self.stride, index, self.built
+            )
+        return self._key(index)
 
 
 class KeyBatch(NamedTuple):
