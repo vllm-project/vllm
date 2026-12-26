@@ -4,6 +4,7 @@
 import json
 from types import SimpleNamespace
 
+import anyio
 import numpy as np
 import pybase64
 import pytest
@@ -13,7 +14,10 @@ from vllm.entrypoints.pooling.embed.protocol import CohereEmbedRequest
 from vllm.entrypoints.pooling.embed.serving import ServingEmbedding
 from vllm.entrypoints.pooling.pooling.protocol import IOProcessorResponse
 from vllm.entrypoints.pooling.pooling.serving import ServingPooling
-from vllm.entrypoints.pooling.utils import encode_pooling_output_float_or_ndarray
+from vllm.entrypoints.pooling.utils import (
+    build_pooling_bytes_streaming_response,
+    encode_pooling_output_float_or_ndarray,
+)
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
 
@@ -67,6 +71,27 @@ def pooling_outputs():
             finished=True,
         )
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding_format", ["bytes", "bytes_only"])
+async def test_pooling_bytes_stream_without_worker_thread(
+    pooling_outputs, encoding_format
+):
+    response = build_pooling_bytes_streaming_response(
+        pooling_outputs * 2, "req", 123, "model", encoding_format, "float32", "little"
+    )
+    # AnyIO disallows borrowing a second worker token in the same task.
+    async with anyio.to_thread.current_default_thread_limiter():
+        chunks = [chunk async for chunk in response.body_iterator]
+    expected = np.array([1.25, -2.5, 0.0, 3.0], dtype="<f4").tobytes()
+    assert chunks == [expected, expected]
+    if encoding_format == "bytes":
+        metadata = json.loads(response.headers["metadata"])
+        assert [row["start"] for row in metadata["data"]] == [0, len(expected)]
+        assert metadata["usage"]["total_tokens"] == 4
+    else:
+        assert "metadata" not in response.headers
 
 
 @pytest.mark.parametrize("encoding_format", ["float", "base64"])

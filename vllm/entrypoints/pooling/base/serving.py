@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Sequence
 from concurrent.futures import Executor
 from http import HTTPStatus
+from threading import Event
 from typing import ClassVar
 
 import torch
@@ -29,8 +30,14 @@ from vllm.renderers.chat_utils.item_tracker import (
 from vllm.utils.async_utils import make_async, merge_async_iterators
 
 from ...serve.engine.protocol import ErrorResponse
-from ..pooling.protocol import IOProcessorRequest
-from ..types import AnyPoolingRequest, AnyRenderParam, PoolingServeContext
+from ..embed.protocol import EmbeddingCompletionRequest
+from ..pooling.protocol import IOProcessorRequest, PoolingCompletionRequest
+from ..types import (
+    AnyPoolingRequest,
+    AnyRenderParam,
+    PoolingEngineInput,
+    PoolingServeContext,
+)
 from .io_processor import PoolingIOProcessor
 
 
@@ -61,6 +68,7 @@ class PoolingBaseServing(ABC, BaseServing):
         self.chat_template_config = chat_template_config
 
         self._executor: Executor = self.renderer._executor
+        self._byte_render_lock = asyncio.Lock()
         postprocessing_executor = (
             self.renderer.pooling_postprocessing_executor
             if envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S > 0
@@ -137,6 +145,38 @@ class PoolingBaseServing(ABC, BaseServing):
 
         if len(requests) == 0:
             raise ValueError("You must pass at least one prompt")
+
+        if (
+            len(requests) > 1
+            and self.model_config.renderer_num_workers == 1
+            and isinstance(
+                ctx.request, (EmbeddingCompletionRequest, PoolingCompletionRequest)
+            )
+            and ctx.request.encoding_format in ("bytes", "bytes_only")
+        ):
+            # Submit one batch at a time so later batches cannot queue ahead
+            # of postprocessing when the executor is shared.
+            cancelled = Event()
+
+            def render_batch() -> list[PoolingEngineInput]:
+                results = []
+                with use_media_request_budgets(budgets):
+                    for request in requests:
+                        if cancelled.is_set():
+                            break
+                        results.append(io_processor.render(request))
+                return results
+
+            async with self._byte_render_lock:
+                try:
+                    loop = asyncio.get_running_loop()
+                    ctx.engine_inputs = await loop.run_in_executor(
+                        self._executor, render_batch
+                    )
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+            return
 
         ctx.engine_inputs = await asyncio.gather(
             *(io_processor.render_async(request, budgets) for request in requests)
