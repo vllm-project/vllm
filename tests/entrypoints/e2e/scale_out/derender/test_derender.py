@@ -1702,13 +1702,23 @@ async def test_e2e_parser_uses_caller_prompt_token_ids(qwen3_client):
             "</function>\n</tool_call><tool_call>\n<function=get",
         ),
         ("get_weather", {"city": "Paris"}, "</tool_call>"),
+        ("get_weather", {"city": "Paris"}, "</tool_call>\n<tool_call>"),
+        ("get_weather", {"city": "Paris"}, "</tool_call>\n<tool_call>\n<function"),
+        ("get_weather", {"city": "Paris"}, "</tool_call>Done."),
         (
             "write_file",
             {"content": "Use </tool_call> on its own line.", "path": "notes.md"},
             "</function>\n</tool_call>",
         ),
     ],
-    ids=["truncated-name", "missing-function-end", "literal-tool-end"],
+    ids=[
+        "truncated-name",
+        "missing-function-end",
+        "next-opener",
+        "next-prefix",
+        "trailing-prose",
+        "literal-tool-end",
+    ],
 )
 async def test_qwen3_tool_call_boundaries(
     qwen3_client, stream, name, parameters, ending
@@ -1741,7 +1751,11 @@ async def test_qwen3_tool_call_boundaries(
     data = resp.json()
     choice = (data["chunk"] if stream else data)["choices"][0]
     message = choice["delta" if stream else "message"]
-    assert not message.get("content")
+    # Batch content stops at the first call. Streaming forwards later text.
+    if stream and ending.endswith("Done."):
+        assert message["content"] == "Done."
+    else:
+        assert not message.get("content")
     calls = message["tool_calls"]
     if stream:
         assert {call["index"] for call in calls} == {0}

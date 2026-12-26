@@ -192,12 +192,14 @@ non-streaming responses in automatic mode. They keep the text before the
 call and any earlier complete calls.
 
 Qwen3 Coder and Step 3.5 treat `</tool_call>` inside a parameter as text.
-If the model omits `</function>`, a final `</tool_call>` can still close
-the call after the last parameter or an empty argument list.
+If the model omits `</function>`, `</tool_call>` can still close the call
+after the last parameter or an empty argument list. A cut in the next
+call leaves the previous call intact.
 
 Hermes and LongCat accept a complete JSON object without a closing tag.
-In non-streaming mode they also keep an opening tag followed by ordinary
-prose, such as `Use a <tool_call> tag.`
+In non-streaming mode they keep literal examples such as
+`Use <tool_call> { ... } for a request.` A bare opening tag or a JSON
+object cut short can still signal an unfinished call.
 
 When the token limit cuts a response short, `finish_reason` is `"length"`
 even if the response contains a complete call. Streaming clients may already

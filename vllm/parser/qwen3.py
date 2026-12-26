@@ -32,6 +32,7 @@ from vllm.parser.engine.parser_engine_config import (
 )
 
 if TYPE_CHECKING:
+    from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
     from vllm.entrypoints.openai.chat_completion.protocol import (
         ChatCompletionRequest,
     )
@@ -186,16 +187,6 @@ def _qwen3_arg_value_extender(
     return _param_value_extender(raw_args, trim_newlines=True, closed=closed)
 
 
-def _qwen3_complete_at_eof(raw_args: str, *, tool_end: str) -> bool:
-    # Without </function>, only a wrapper after the last parameter closes
-    # the call. The same tag inside a value is literal text.
-    args = raw_args.rstrip()
-    if not args.endswith(tool_end):
-        return False
-    args = args.removesuffix(tool_end).rstrip()
-    return not args or args.endswith(PARAM_END)
-
-
 @functools.cache
 def qwen3_config(
     thinking: bool = True,
@@ -222,7 +213,7 @@ def qwen3_config(
             "FUNC_PREFIX": FUNC_PREFIX,
             "FUNC_END": FUNC_END,
             "PARAM_START": PARAM_START,
-            "PARAM_END": PARAM_END,
+            "PARAM_END": (PARAM_END, "</parameter >"),
             "CLOSE_ANGLE": ">",
         },
         token_id_terminals={
@@ -304,19 +295,28 @@ def qwen3_config(
                 ParserState.TOOL_BETWEEN,
                 (EventType.TOOL_CALL_END,),
             ),
+            (ParserState.TOOL_ARGS, "TOOL_END"): Transition(
+                ParserState.CONTENT,
+                (EventType.TOOL_CALL_END,),
+            ),
             # regression issue 58227
             # <function=abc>...<function=
             (ParserState.TOOL_ARGS, "FUNC_PREFIX"): Transition(
                 ParserState.TOOL_NAME,
                 (EventType.TOOL_CALL_END, EventType.TOOL_CALL_START),
             ),
+            # A wrapper inside an open parameter is part of its value.
             (ParserState.TOOL_ARGS, "PARAM_START"): Transition(
+                ParserState.TOOL_ARG_VALUE,
+                (EventType.ARG_VALUE_CHUNK,),
+            ),
+            (ParserState.TOOL_ARG_VALUE, "PARAM_END"): Transition(
                 ParserState.TOOL_ARGS,
                 (EventType.ARG_VALUE_CHUNK,),
             ),
-            (ParserState.TOOL_ARGS, "PARAM_END"): Transition(
-                ParserState.TOOL_ARGS,
-                (EventType.ARG_VALUE_CHUNK,),
+            (ParserState.TOOL_ARG_VALUE, "FUNC_END"): Transition(
+                ParserState.TOOL_BETWEEN,
+                (EventType.TOOL_CALL_END,),
             ),
             (ParserState.TOOL_BETWEEN, "TOOL_END"): Transition(
                 ParserState.CONTENT,
@@ -333,9 +333,7 @@ def qwen3_config(
             ),
         },
         arg_converter=_qwen3_arg_converter,
-        tool_call_complete_at_eof=functools.partial(
-            _qwen3_complete_at_eof, tool_end=tool_end
-        ),
+        require_tool_call_end=True,
         arg_value_extender=_qwen3_arg_value_extender,
         stream_arg_deltas=True,
         strip_trailing_reasoning_whitespace=False,
@@ -393,6 +391,19 @@ class Qwen3Parser(ParserEngine):
             self._arg_value_extender = functools.partial(
                 _qwen3_arg_value_extender, closed=closed
             )
+
+    def extract_tool_calls_from_content(
+        self, content: str, request: ChatCompletionRequest
+    ) -> ExtractedToolCallInformation:
+        result = super().extract_tool_calls_from_content(content, request)
+        if not result.tools_called:
+            # A bare function example in prose has no wrapper. A cut can
+            # also stop in the preamble before the function name starts.
+            _, marker, tail = content.rpartition(self.TOOL_START)
+            result.content_is_final = bool(marker) and (
+                result.content_is_final or FUNC_PREFIX.startswith(tail.lstrip())
+            )
+        return result
 
     def extract_reasoning(
         self,

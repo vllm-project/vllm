@@ -315,12 +315,7 @@ class StreamingParserEngine:
             self._args_buffer = ""
             self._args_safe_end = 0
 
-        if self.state in (
-            ParserState.TOOL_PREAMBLE,
-            ParserState.TOOL_ARGS,
-            ParserState.TOOL_NAME,
-            ParserState.TOOL_BETWEEN,
-        ):
+        if self.state in self._TOOL_STATES:
             # In collection mode a closed element has already emitted its
             # TOOL_CALL_END; only a truncated (still-open) element needs one.
             end_open_call = (
@@ -329,14 +324,15 @@ class StreamingParserEngine:
                 else True
             )
             if end_open_call and self.tool_index >= 0:
-                check_eof = (
-                    self.config.tool_call_complete_at_eof is not None
-                    and self.state in (ParserState.TOOL_NAME, ParserState.TOOL_ARGS)
+                incomplete = self.config.require_tool_call_end and self.state in (
+                    ParserState.TOOL_NAME,
+                    ParserState.TOOL_ARGS,
+                    ParserState.TOOL_ARG_VALUE,
                 )
                 events.append(
                     SemanticEvent(
-                        EventType.TOOL_CALL_EOF
-                        if check_eof
+                        EventType.TOOL_CALL_INCOMPLETE
+                        if incomplete
                         else EventType.TOOL_CALL_END,
                         tool_index=self.tool_index,
                     )
@@ -387,6 +383,7 @@ class StreamingParserEngine:
             ParserState.TOOL_PREAMBLE,
             ParserState.TOOL_NAME,
             ParserState.TOOL_ARGS,
+            ParserState.TOOL_ARG_VALUE,
             ParserState.TOOL_BETWEEN,
         }
     )

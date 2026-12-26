@@ -17,7 +17,7 @@ class EventType(Enum):
     TOOL_NAME = auto()
     ARG_VALUE_CHUNK = auto()
     TOOL_CALL_END = auto()
-    TOOL_CALL_EOF = auto()
+    TOOL_CALL_INCOMPLETE = auto()
 
 
 @dataclass(slots=True)

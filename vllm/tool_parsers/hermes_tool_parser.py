@@ -5,6 +5,7 @@ import json
 from collections.abc import Sequence
 
 import regex as re
+from pydantic_core import from_json
 
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
@@ -29,6 +30,17 @@ from vllm.tool_parsers.utils import is_complete_json, partial_tag_overlap
 from vllm.utils.mistral import is_mistral_tokenizer
 
 logger = init_logger(__name__)
+
+
+def _is_tool_call_prefix(body: str) -> bool:
+    if not body.startswith("{"):
+        return re.fullmatch(r"<function=[\w.-]*", body, partial=True) is not None
+    # Only an unexpected EOF can be repaired by appending more tokens.
+    try:
+        from_json(body)
+    except ValueError as exc:
+        return str(exc).startswith("EOF while parsing")
+    return False
 
 
 class Hermes2ProToolParser(ToolParser):
@@ -69,50 +81,44 @@ class Hermes2ProToolParser(ToolParser):
         model_output: str,
         request: ChatCompletionRequest,
     ) -> ExtractedToolCallInformation:
-        content, marker, body = model_output.partition(self.tool_call_start_token)
-        body = body.lstrip()
-        # A bare opener or a partial JSON/XML call can be a cut. Keep prose
-        # that mentions the tag literally.
-        if not marker or not (
-            body.startswith(("{", "<function=")) or "<function=".startswith(body)
-        ):
-            return ExtractedToolCallInformation(
-                tools_called=False, tool_calls=[], content=model_output
-            )
-
-        else:
-            try:
-                raw_function_calls = [
-                    json.loads(body)
-                    for body, complete in self._extract_tool_call_jsons(model_output)
-                    if complete
-                ]
-                tool_calls = [
-                    ToolCall(
-                        type="function",
-                        function=FunctionCall(
-                            name=function_call["name"],
-                            # function call args are JSON but as a string
-                            arguments=json.dumps(
-                                function_call["arguments"], ensure_ascii=False
-                            ),
-                        ),
-                    )
-                    for function_call in raw_function_calls
-                ]
-
-                return ExtractedToolCallInformation(
-                    tools_called=bool(tool_calls),
-                    tool_calls=tool_calls,
-                    content=content or None,
-                    content_is_final=True,
-                )
-
-            except Exception:
-                logger.exception("Error in extracting tool call from response.")
+        try:
+            regions = self._extract_tool_call_jsons(model_output)
+            raw_function_calls = [
+                json.loads(body) for body, complete in regions if complete
+            ]
+            if not raw_function_calls and (
+                not regions or not _is_tool_call_prefix(regions[0][0])
+            ):
                 return ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=model_output
                 )
+            content = model_output.partition(self.tool_call_start_token)[0]
+            tool_calls = [
+                ToolCall(
+                    type="function",
+                    function=FunctionCall(
+                        name=function_call["name"],
+                        # function call args are JSON but as a string
+                        arguments=json.dumps(
+                            function_call["arguments"], ensure_ascii=False
+                        ),
+                    ),
+                )
+                for function_call in raw_function_calls
+            ]
+
+            return ExtractedToolCallInformation(
+                tools_called=bool(tool_calls),
+                tool_calls=tool_calls,
+                content=content or None,
+                content_is_final=True,
+            )
+
+        except (ValueError, KeyError, TypeError, RecursionError):
+            logger.debug("Invalid tool call in response.", exc_info=True)
+            return ExtractedToolCallInformation(
+                tools_called=False, tool_calls=[], content=model_output
+            )
 
     def _extract_content(self, current_text: str) -> str | None:
         """Return unsent non-tool-call text, or None.

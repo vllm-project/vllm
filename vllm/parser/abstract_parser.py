@@ -484,8 +484,7 @@ class DelegatingParser(Parser):
                 # Preserve the raw fallback unless the parser deliberately
                 # removed unfinished tool markup.
                 if tool_call_info is not None and (
-                    tool_parser.engine_based_streaming
-                    or tool_call_info.content_is_final
+                    self._engine_based or tool_call_info.content_is_final
                 ):
                     return None, tool_call_info.content or None
                 return None, content
