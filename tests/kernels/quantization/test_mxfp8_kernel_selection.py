@@ -13,6 +13,7 @@ import torch
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.kernel import KernelConfig
+from vllm.config.quantization import QuantSpec
 from vllm.model_executor.kernels.linear import (
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
@@ -26,6 +27,11 @@ from vllm.model_executor.kernels.linear import (
     RocmDotScaledMxfp8LinearKernel,
     TorchMxFp8LinearKernel,
     init_mxfp8_linear_kernel,
+)
+from vllm.model_executor.layers.quantization.modelopt import (
+    CkptCtx,
+    RuntimeDtypes,
+    select_linear_kernel,
 )
 from vllm.model_executor.layers.quantization.quark.schemes.quark_ocp_mx import (
     QuarkOCP_MX,
@@ -262,6 +268,40 @@ def test_init_mxfp8_linear_kernel_rocm_monokernel():
         kernel = init_mxfp8_linear_kernel(weight_shape=_AITER_TUNED_SHAPE)
 
     assert isinstance(kernel, RocmDotScaledMxfp8LinearKernel)
+
+
+@pytest.mark.parametrize(
+    ("linear_backend", "flydsl_rows", "expected_kernel_cls"),
+    [
+        ("auto", {(1536, 6144, None)}, RocmDotScaledMxfp8LinearKernel),
+        ("auto", {(768, 6144, 2)}, RocmDotScaledMxfp8LinearKernel),
+        ("auto", set(), AiterTritonMxfp8LinearKernel),
+        ("aiter", {(1536, 6144, None)}, AiterTritonMxfp8LinearKernel),
+    ],
+)
+def test_modelopt_mxfp8_32x32_blocks_rocm(
+    linear_backend, flydsl_rows, expected_kernel_cls
+):
+    """A ModelOpt checkpoint with 32x32 scale blocks (DeepSeek V4.1) stays on the
+    native kernel, which keeps the blocks, when AITER has tuned FlyDSL block-scaled
+    rows for the shape, plain or batched over N (grouped `wo_a`), unless
+    --linear-backend=aiter forces AITER."""
+    spec = QuantSpec(weight=kMxfp8Static, activation=kMxfp8Dynamic)
+    rt = RuntimeDtypes(torch.bfloat16, torch.bfloat16)
+    ctx = CkptCtx(scale_block_size=(32, 32))
+    with (
+        _patch_rocm_platform(linear_backend),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.aiter.rocm_aiter_ops."
+            "is_mxfp8_block32_bpreshuffle_gemm_tuned",
+            side_effect=lambda n, k, batch=None: (n, k, batch) in flydsl_rows,
+        ),
+    ):
+        kernel = select_linear_kernel(
+            spec, torch.nn.Module(), rt, _AITER_TUNED_SHAPE, ctx
+        )
+
+    assert isinstance(kernel, expected_kernel_cls)
 
 
 def test_aiter_mxfp8_not_supported_when_batch_invariant():
