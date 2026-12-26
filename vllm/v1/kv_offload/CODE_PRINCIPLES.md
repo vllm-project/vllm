@@ -57,6 +57,8 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
   component must not import the caller's domain types.
 - Return only what the caller needs; do not make it derive state the owner
   already has.
+- Keep physical batching inside the worker. Preserve waits and byte counts
+  per job and count a shared transfer's duration only once.
 - No budgets, capacities, or algorithm constraints across a boundary; no
   boolean mode flags or anonymous boolean returns.
 - Cross a boundary through public accessors only; never read another

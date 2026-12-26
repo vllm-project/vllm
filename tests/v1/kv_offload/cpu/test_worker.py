@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
 import logging
 import random
 import time
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import replace
 from unittest.mock import MagicMock
 
@@ -20,6 +22,8 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    CanonicalPageMapping,
+    CopyRun,
     DevicePointers,
     GPULoadStoreSpec,
     TransferResult,
@@ -34,9 +38,11 @@ from vllm.v1.kv_offload.cpu.engines.base import (
 )
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
+from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.worker import (
     CPUOffloadingWorker,
@@ -62,6 +68,7 @@ class FakeCopyStream(CopyStream):
         self.ready = False
         self.synchronized = 0
         self.elapsed_called = False
+        self.elapsed: float | None = 0.002
         self.waited_compute = 0
         self.compute_waited = 0
         self.waited_for: list[FakeCopyStream] = []
@@ -100,9 +107,9 @@ class FakeCopyStream(CopyStream):
         if self.synchronize_error is not None:
             raise self.synchronize_error
 
-    def elapsed_seconds(self) -> float:
+    def elapsed_seconds(self) -> float | None:
         self.elapsed_called = True
-        return 0.002
+        return self.elapsed
 
 
 class FakeCopyEngine(CopyEngine):
@@ -110,9 +117,12 @@ class FakeCopyEngine(CopyEngine):
 
     def __init__(self, submit_fn=None) -> None:
         self.submit_fn = submit_fn
+        self.streams: list[FakeCopyStream] = []
 
     def new_stream(self) -> FakeCopyStream:
-        return FakeCopyStream(self.submit_fn)
+        stream = FakeCopyStream(self.submit_fn)
+        self.streams.append(stream)
+        return stream
 
     def new_batch(self, num_ops: int) -> CopyBatch:
         return CopyBatch(
@@ -120,6 +130,20 @@ class FakeCopyEngine(CopyEngine):
             dst_ptrs=np.zeros(num_ops, dtype=np.uint64),
             sizes=np.zeros(num_ops, dtype=np.int64),
         )
+
+
+class FakeRuntime(DeviceRuntime):
+    def __init__(self) -> None:
+        self.store_engine = FakeCopyEngine()
+
+    def create_copy_engine(
+        self,
+        *,
+        device_to_cpu: bool,
+        host_memory_is_pinned: bool,
+        page_sizes: Sequence[int],
+    ) -> FakeCopyEngine:
+        return self.store_engine if device_to_cpu else FakeCopyEngine()
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-specific test")
@@ -376,6 +400,212 @@ def _submit(handler, job_id: int) -> bool:
     return handler.transfer_async(job_id, device_ptrs, cpu_spec)
 
 
+def _store(job_id: int, chunks: list[int], size: int = 8, *, blocks_per_chunk: int = 1):
+    from vllm.v1.kv_offload.base import StoreJob
+
+    n = len(chunks) * blocks_per_chunk
+    pointers = DevicePointers(
+        np.arange(n, dtype=np.uint64) * size + 0x1000,
+        np.full(n, size, dtype=np.uint64),
+        (n,),
+        (1,),
+        (0,),
+    )
+    return StoreJob(job_id, pointers, CPULoadStoreSpec(chunks))
+
+
+@pytest.mark.parametrize("elapsed", [0.002, None])
+def test_store_batch_copies_each_layer_and_charges_time_once(elapsed):
+    from vllm.v1.kv_offload.base import StoreJob
+
+    tensors = list(torch.arange(64, dtype=torch.int8, device="cpu").view(2, 4, 8))
+    caches = CanonicalKVCaches(
+        [CanonicalKVCacheTensor(t, 8) for t in tensors],
+        [[CanonicalKVCacheRef(0, 4), CanonicalKVCacheRef(1, 8)]],
+    )
+    runtime = FakeRuntime()
+    endpoint = LocalCPUEndpoint(caches, 1, 4, runtime=runtime)
+    worker = CPUOffloadingWorker(endpoint)
+    try:
+        jobs = []
+        for i, (src, dst) in enumerate([([2, 0], [1, 3]), ([], []), ([1], [0])]):
+            spec = GPULoadStoreSpec(src, (len(src),), (0,))
+            jobs.append(
+                StoreJob(
+                    i, resolve_device_pointers(spec, caches), CPULoadStoreSpec(dst)
+                )
+            )
+
+        assert worker.submit_stores(jobs) == []
+        (stream,) = runtime.store_engine.streams
+        assert stream.waited_compute == 1
+        ((batch, n),) = stream.submitted
+        assert n == 6
+        rows = endpoint.cpu_rows
+        descriptors = list(
+            zip(
+                batch.src_ptrs[:n].tolist(),
+                batch.dst_ptrs[:n].tolist(),
+                batch.sizes[:n].tolist(),
+            )
+        )
+        assert sorted(descriptors) == sorted(
+            (tensor[src].data_ptr(), row.base + dst * row.stride, size)
+            for tensor, row, size in zip(tensors, rows, (4, 8))
+            for src, dst in [(2, 1), (0, 3), (1, 0)]
+        )
+        for src, dst, size in descriptors:
+            ctypes.memmove(dst, src, size)
+        for tensor, row, size in zip(tensors, rows, (4, 8)):
+            actual = ctypes.string_at(row.base, row.stride * 4)
+            expected = torch.zeros_like(tensor)
+            expected[[1, 3, 0], :size] = tensor[[2, 0, 1], :size]
+            assert actual == expected.numpy().tobytes()
+
+        worker.wait({0, 2})
+        worker.make_compute_wait({2})
+        assert stream.synchronized == stream.compute_waited == 1
+        assert worker.get_finished() == []
+        stream.elapsed = elapsed
+        stream.ready = True
+        assert worker.get_finished() == [
+            TransferResult(0, True, 24, elapsed),
+            TransferResult(1, True, 0, None if elapsed is None else 0.0),
+            TransferResult(2, True, 12, None if elapsed is None else 0.0),
+        ]
+        assert worker.get_finished() == []
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.parametrize(("size", "limit"), [(8, 1024), (16 << 20, 4)])
+def test_store_batch_limits_and_subset_fences(size: int, limit: int):
+    engine = FakeCopyEngine()
+    handler = SingleDirectionOffloadingHandler(
+        [TensorRows(0, size, size, limit * 4)],
+        1,
+        [[CanonicalKVCacheRef(0, size)]],
+        device_to_cpu=True,
+        engine=engine,
+    )
+    counts = [limit - 1, 1, 1, limit + 1, 1]
+    start = 0
+    stores = []
+    for i, n in enumerate(counts):
+        stores.append(_store(i, list(range(start, start + n)), size))
+        start += n
+    assert handler.submit_stores(stores) == []
+    streams = engine.streams
+    assert [n for s in streams for _, n in s.submitted] == [limit, 1, limit + 1, 1]
+    assert [s.waited_for for s in streams] == [
+        [],
+        [streams[0]],
+        [streams[1]],
+        [streams[2]],
+    ]
+    handler.make_compute_wait({0, 2})
+    handler.wait({1, 3})
+    assert [s.compute_waited for s in streams] == [0, 1, 0, 0]
+    assert [s.synchronized for s in streams] == [1, 0, 1, 0]
+    for s in streams:
+        s.ready = True
+    assert [r.transfer_size for r in handler.get_finished()] == [
+        n * size for n in counts
+    ]
+    handler.shutdown()
+
+
+def test_store_batch_expands_each_direct_chunk() -> None:
+    engine = FakeCopyEngine()
+    handler = SingleDirectionOffloadingHandler(
+        [TensorRows(0x2000, 32, 16, 3)],
+        2,
+        [[CanonicalKVCacheRef(0, 8)]],
+        device_to_cpu=True,
+        engine=engine,
+    )
+    jobs = [_store(1, [2], blocks_per_chunk=2), _store(2, [0, 1], blocks_per_chunk=2)]
+    assert handler.submit_stores(jobs) == []
+    (stream,) = engine.streams
+    ((batch, n),) = stream.submitted
+    assert n == 6
+    src = batch.src_ptrs[:n].tolist()
+    dst = batch.dst_ptrs[:n].tolist()
+    assert src == [0x1000, 0x1008, 0x1000, 0x1008, 0x1010, 0x1018]
+    assert dst == [0x2040, 0x2048, 0x2000, 0x2008, 0x2020, 0x2028]
+    assert batch.sizes[:n].tolist() == [8] * n
+    stream.ready = True
+    assert handler.get_finished() == [
+        TransferResult(1, True, 16, 0.002),
+        TransferResult(2, True, 32, 0.0),
+    ]
+    handler.shutdown()
+
+
+def test_store_batch_accounts_for_writer_rotation():
+    engine = FakeCopyEngine()
+    mapping = CanonicalPageMapping(8, 8, (CopyRun(0, 0, 4, 2, 4, 4),), 2, 0, True)
+    handler = SingleDirectionOffloadingHandler(
+        [TensorRows(0x2000, 8, 8, 8)],
+        1,
+        [[CanonicalKVCacheRef(0, 8, mapping)]],
+        device_to_cpu=True,
+        canonical_layout=True,
+        engine=engine,
+    )
+    assert (
+        handler.submit_stores([_store(1, [1]), _store(2, [2, 3]), _store(3, [4])]) == []
+    )
+    (stream,) = engine.streams
+    ((batch, n),) = stream.submitted
+    assert batch.dst_ptrs[:n].tolist() == [0x2010, 0x2014, 0x2020, 0x2024]
+    stream.ready = True
+    assert [r.transfer_size for r in handler.get_finished()] == [0, 8, 8]
+    handler.shutdown()
+
+
+@pytest.mark.parametrize("error", [RuntimeError, TimeoutError])
+def test_store_batch_failure_drains_or_quarantines_all_members(error):
+    def fail_submit(batch, num_ops):
+        if num_ops == 2:
+            raise error("partial submit")
+
+    size = 32 << 20
+    engine = FakeCopyEngine(fail_submit)
+    handler = SingleDirectionOffloadingHandler(
+        [TensorRows(0, size, size, 3)],
+        1,
+        [[CanonicalKVCacheRef(0, size)]],
+        device_to_cpu=True,
+        engine=engine,
+    )
+    fatal = error is TimeoutError
+    rejected = handler.submit_stores(_store(i, [i], size) for i in range(3))
+    assert rejected == ([2] if fatal else [])
+    stream = engine.streams[0]
+    expected = [TransferResult(i, success=False, fatal=fatal) for i in (0, 1)]
+    if not fatal:
+        following = engine.streams[1]
+        assert following.waited_for == [stream]
+        assert following.submitted[0][0] is not stream.submitted[0][0]
+        assert stream.aborted == 1
+        following.ready = True
+        assert handler.get_finished() == []
+        handler.make_compute_wait({1})
+        assert stream.compute_waited == 1
+        stream.ready = True
+        expected.append(TransferResult(2, True, size, 0.002))
+    assert handler.get_finished() == expected
+    assert handler.get_finished() == []
+    assert not stream.elapsed_called
+    if fatal:
+        assert handler.submit_stores([_store(3, [3])]) == [3]
+        with pytest.raises(TimeoutError):
+            handler.shutdown()
+    else:
+        handler.shutdown()
+
+
 def test_fatal_submit_error_disables_the_direction() -> None:
     """A stalled peer is fatal, but it must not escape the worker step."""
 
@@ -403,11 +633,11 @@ def test_fatal_submit_error_disables_the_direction() -> None:
 def test_fatal_poll_error_reports_fatal_and_quarantines() -> None:
     handler = _bare_handler(device_to_cpu=False)
     failing = MagicMock()
-    failing.job_id = 7
+    failing.job_bytes = {7: 128}
     failing.failed = False
     failing.stream.done.side_effect = TimeoutError("peer stalled")
     queued = MagicMock()
-    queued.job_id = 8
+    queued.job_bytes = {8: 128}
     queued.failed = False
     handler._transfers = deque([failing, queued])
     handler._job_transfers = {7: failing, 8: queued}
@@ -425,7 +655,6 @@ def test_fatal_wait_error_disables_the_direction() -> None:
     handler = _bare_handler(device_to_cpu=False)
     transfer = MagicMock()
     transfer.failed = False
-    transfer.num_bytes = 8
     transfer.stream.synchronize.side_effect = TimeoutError("peer stalled")
     handler._job_transfers = {7: transfer}
 
@@ -433,7 +662,6 @@ def test_fatal_wait_error_disables_the_direction() -> None:
         handler.wait({7})
 
     assert transfer.failed
-    assert transfer.num_bytes == 0
     assert _submit(handler, 8) is False
     with pytest.raises(TimeoutError, match="peer stalled"):
         handler.shutdown()
@@ -445,7 +673,7 @@ def test_fatal_store_direction_reports_its_jobs_failed() -> None:
     handler = _bare_handler()
     handler._fatal = TimeoutError("peer stalled")
     stuck = MagicMock()
-    stuck.job_id = 7
+    stuck.job_bytes = {7: 8}
     stuck.failed = True
     handler._transfers = deque([stuck])
     handler._job_transfers = {7: stuck}
@@ -463,13 +691,11 @@ def test_wait_does_not_raise_a_fatal_store() -> None:
     handler._fatal = TimeoutError("peer stalled")
     transfer = MagicMock()
     transfer.failed = False
-    transfer.num_bytes = 8
     handler._job_transfers = {7: transfer}
 
     handler.wait({7})
 
     assert transfer.failed
-    assert transfer.num_bytes == 0
 
 
 @pytest.mark.parametrize("device_to_cpu", [True, False])
@@ -548,7 +774,7 @@ def test_submit_failure_is_not_reported_until_stream_drains() -> None:
 
     assert stream.aborted == 1
     (transfer,) = handler._transfers
-    assert (transfer.job_id, transfer.stream, transfer.failed) == (7, stream, True)
+    assert transfer.stream is stream and transfer.failed
     assert handler._job_transfers == {7: transfer}
     assert not handler._stream_pool
     assert not handler._buffer_pool
@@ -610,19 +836,23 @@ def test_submit_failure_propagates_when_the_stream_cannot_be_aborted() -> None:
     with pytest.raises(RuntimeError, match="device lost"):
         _submit(handler, 7)
 
+    assert not _submit(handler, 8)
+    assert handler.get_finished() == [TransferResult(7, success=False, fatal=True)]
+    with pytest.raises(CopyShutdownError):
+        handler.shutdown()
+
 
 def test_get_finished_reports_failure_when_poll_raises() -> None:
     """A device error latched after submit surfaces at poll time, not as a raise."""
     handler = _bare_handler()
     failing = MagicMock()
     failing.stream.done.side_effect = RuntimeError("device lost")
-    failing.job_id = 3
+    failing.job_bytes = {3: 128}
     ready = MagicMock()
-    ready.job_id = 4
+    ready.job_bytes = {4: 512}
     ready.failed = False
     ready.stream.done.return_value = True
     ready.stream.elapsed_seconds.return_value = 0.002
-    ready.num_bytes = 512
     handler._transfers.extend([failing, ready])
     handler._job_transfers = {3: failing, 4: ready}
 
@@ -645,13 +875,12 @@ def test_get_finished_succeeds_when_transfer_timing_is_unavailable() -> None:
     """
     handler = _bare_handler()
     ready = MagicMock()
-    ready.job_id = 4
+    ready.job_bytes = {4: 512}
     ready.failed = False
     ready.stream.done.return_value = True
     ready.stream.elapsed_seconds.side_effect = RuntimeError(
         "expected other to be a torch.Event object"
     )
-    ready.num_bytes = 512
     handler._transfers.append(ready)
     handler._job_transfers = {4: ready}
 
@@ -673,7 +902,7 @@ def test_get_finished_contains_non_runtime_errors() -> None:
     """
     handler = _bare_handler(device_to_cpu=False)
     broken = MagicMock()
-    broken.job_id = 5
+    broken.job_bytes = {5: 128}
     broken.failed = False
     broken.stream.done.side_effect = AttributeError("no such op")
     handler._transfers.append(broken)
@@ -716,7 +945,7 @@ def test_wait_failure_is_reported_by_the_next_poll() -> None:
     stream.synchronize.side_effect = RuntimeError("device lost")
     stream.done.return_value = True
     stream.elapsed_seconds.return_value = 0.002
-    transfer = MagicMock(job_id=9, num_bytes=512, failed=False)
+    transfer = MagicMock(job_bytes={9: 512}, failed=False)
     transfer.stream = stream
     handler._job_transfers[9] = transfer
     handler._transfers.append(transfer)
@@ -725,8 +954,7 @@ def test_wait_failure_is_reported_by_the_next_poll() -> None:
 
     stream.synchronize.assert_called_once_with()
     assert transfer.failed
-    assert transfer.num_bytes == 0
-    assert [(r.job_id, r.success) for r in handler.get_finished()] == [(9, False)]
+    assert handler.get_finished() == [TransferResult(9, success=False)]
 
 
 @pytest.mark.parametrize("device_sync_fails", [False, True])
@@ -935,13 +1163,13 @@ def test_transfer(
         assert worker.submit_store(1, device_ptrs, cpu_spec)
     else:
         assert worker.submit_load(1, cpu_spec, device_ptrs)
-    assert {x.job_id for x in handler._transfers} == {1}
 
     # wait for transfer to complete
     end_time = time.time() + 10
     while time.time() < end_time:
         finished = worker.get_finished()
         if finished:
+            assert len(finished) == 1
             assert finished[0].job_id == 1
             assert finished[0].success
             assert finished[0].transfer_size == (
@@ -1163,12 +1391,12 @@ def test_transfer_multi_group(
         assert worker.submit_store(1, device_ptrs, cpu_spec)
     else:
         assert worker.submit_load(1, cpu_spec, device_ptrs)
-    assert {x.job_id for x in handler._transfers} == {1}
 
     end_time = time.time() + 10
     while time.time() < end_time:
         finished = worker.get_finished()
         if finished:
+            assert len(finished) == 1
             assert finished[0].job_id == 1
             assert finished[0].success
             expected_bytes = sum(

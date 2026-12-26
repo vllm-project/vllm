@@ -1106,6 +1106,22 @@ def test_logging_writes_no_line_for_an_info_only_payload():
     assert kv_logging.transfer_stats_accumulator is None
 
 
+def test_store_batch_reports_one_duration_and_each_job_size(request_runner):
+    runner = request_runner(block_size=4, num_gpu_blocks=10, async_scheduling=False)
+    scheduler = runner.connector_scheduler
+    meta = OffloadingWorkerMetadata()
+    meta.transfer_stats.store.record(16, 0.25)
+    meta.transfer_stats.store.record(8, 0.0)
+    scheduler.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=meta))
+
+    stats = scheduler.get_stats()
+    assert stats is not None
+    values = stats.data[_StatsKey.DATA]
+    assert _unlabeled(values, STORE_BYTES) == 24
+    assert _unlabeled(values, STORE_TIME) == 0.25
+    assert _unlabeled(values, STORE_SIZE) == [16, 8]
+
+
 def test_scheduler_sends_the_config_info_once(request_runner):
     """MockOffloadingSpec publishes no fact, so the payload holds one empty
     mapping, which still yields the metric."""
