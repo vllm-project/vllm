@@ -1145,17 +1145,11 @@ def write_report_group_first(
     if excel_engine == "xlsxwriter" and util.find_spec("xlsxwriter") is None:
         excel_engine = "openpyxl"
 
-    excel_engine_kwargs = {}
-    if excel_engine == "xlsxwriter":
-        # Reduce memory pressure & usually faster writes.
-        excel_engine_kwargs = {"options": {"constant_memory": True}}
-
+    # pandas writes by column, but XlsxWriter's constant_memory flushes earlier rows.
     xw_ctx = (
         nullcontext(None)
         if disable_excel
-        else pd.ExcelWriter(
-            excel_path, engine=excel_engine, engine_kwargs=excel_engine_kwargs
-        )
+        else pd.ExcelWriter(excel_path, engine=excel_engine)
     )
     with xw_ctx as xw:
         used_sheets: set[str] = set()
