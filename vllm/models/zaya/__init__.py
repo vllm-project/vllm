@@ -2,11 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ZAYA1 model entry point.
 
-The implementation lives under `nvidia/` (Blackwell and Hopper kernels, with
-generic Triton/PyTorch paths elsewhere); this module re-exports the classes the
-model registry uses.
+This module re-exports the model class for the current platform.
 """
 
-from .nvidia.model import ZayaForCausalLM
+from typing import TYPE_CHECKING
+
+from vllm.platforms import current_platform
+
+if TYPE_CHECKING or not current_platform.is_xpu():
+    from .nvidia.model import ZayaForCausalLM
+else:
+    from .xpu.model import ZayaForCausalLM
 
 __all__ = ["ZayaForCausalLM"]

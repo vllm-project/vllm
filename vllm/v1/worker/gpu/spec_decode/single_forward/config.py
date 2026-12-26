@@ -148,7 +148,9 @@ class SingleForwardSpeculatorConfig(SpeculatorConfig):
     # projection and Markov bias) as FP8 rows
     supported_options = frozenset({"speculator_options", "draft_lm_head_quantization"})
     speculator_class = (
-        "vllm.models.zaya.nvidia.single_forward_speculator.SingleForwardSpeculator"
+        "vllm.models.zaya.xpu.single_forward_speculator.SingleForwardSpeculator"
+        if current_platform.is_xpu()
+        else "vllm.models.zaya.nvidia.single_forward_speculator.SingleForwardSpeculator"
     )
     OPTIONS: ClassVar[frozenset[str]] = frozenset(_SCALE_KEYS)
     # Drafts per step unless num_speculative_tokens is set
