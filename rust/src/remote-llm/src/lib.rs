@@ -211,11 +211,6 @@ impl Llm for GrpcLlm {
 }
 
 fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
-    if request.mm_features.is_some() {
-        return Err(Error::Unsupported {
-            field: "multimodal inputs",
-        });
-    }
     if request.lora_request.is_some() {
         return Err(Error::Unsupported {
             field: "lora_request",

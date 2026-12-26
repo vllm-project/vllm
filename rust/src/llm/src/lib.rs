@@ -40,7 +40,7 @@ pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
     GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
 };
-pub use request::{GenerateRequest, StopStrings};
+pub use request::{EncodedImage, GenerateRequest, MmInputs, StopStrings};
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
 pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
@@ -64,8 +64,8 @@ pub type BoxGenerateOutputStream = BoxStream<'static, Result<GenerateOutput>>;
 pub struct LlmInfo {
     /// Effective context length, after the engine auto-fitted its KV cache.
     pub max_model_len: u32,
-    /// Effective model dtype, used to encode multimodal tensors. `None` when
-    /// it is not reported, which disables multimodal inputs.
+    /// Effective model dtype, used to encode multimodal tensors. `None` for an
+    /// [`Llm`] that takes [`MmInputs::Images`], whose worker encodes them.
     pub model_dtype: Option<ModelDtype>,
     /// Whether the engine was started with LoRA support.
     pub supports_lora: bool,
@@ -344,7 +344,6 @@ impl EngineCoreLlm {
         n: NonZeroU32,
     ) -> Result<Vec<GenerateOutputStream>> {
         self.check_prompt_logprobs_supported(&req.sampling_params)?;
-        self.check_mm_embeds_fit(req.mm_features.as_ref())?;
 
         // Clamp the request's stream interval to the frontend-level one, like
         // Python. Engine-core ignores it; the client batches deliveries by it.
@@ -356,6 +355,7 @@ impl EngineCoreLlm {
             (stream_interval > NonZeroU32::MIN).then_some(stream_interval);
 
         let prepared = req.prepare(self.randomize_request_id)?;
+        self.check_mm_embeds_fit(prepared.engine_request.mm_features.as_ref())?;
         let remote_prefill_cached_tokens = prepared.remote_prefill_cached_tokens();
         let prompt_token_ids = prepared.prompt_token_ids;
         let engine_request = prepared.engine_request;
