@@ -984,6 +984,7 @@ class MoRIIOConnectorScheduler:
         self._reqs_need_recv: dict[ReqId, tuple[Request, BlockIds]] = {}
         self._reqs_need_save: dict[ReqId, tuple[Request, BlockIds]] = {}
         self._failed_read_block_ids_to_zero: set[int] = set()
+        self._invalidated_peers: set[EngineId] = set()
         self._reqs_need_abort: dict[ReqId, ReqMeta] = {}
         # Snapshot of kv_transfer_params for chunked prefill recovery.
         self._req_kv_params: dict[ReqId, dict] = {}
@@ -2024,6 +2025,9 @@ class MoRIIOConnectorScheduler:
                     b for b in new_block_ids_to_zero if b not in read_dst_block_ids
                 ]
             scheduler_output.new_block_ids_to_zero = new_block_ids_to_zero
+        if getattr(self, "_invalidated_peers", None):
+            meta.invalidated_peers = set(self._invalidated_peers)
+            self._invalidated_peers.clear()
         meta.order_reads_after_compute_stream = (
             self._compute_stream_writes_read_destinations(scheduler_output)
         )
@@ -2406,6 +2410,10 @@ class MoRIIOConnectorScheduler:
             if worker_meta is not None:
                 assert isinstance(worker_meta, MoRIIOConnectorWorkerMetadata)
                 self._failed_read_block_ids_to_zero |= worker_meta.blocks_to_zero
+                if worker_meta.invalidated_peers:
+                    if not hasattr(self, "_invalidated_peers"):
+                        self._invalidated_peers = set()
+                    self._invalidated_peers |= worker_meta.invalidated_peers
             return
 
         if self._wait_for_decode_alloc:
@@ -2703,6 +2711,7 @@ class MoRIIOConnectorWorker:
         # Used by _pop_done_transfers to abort transfers whose RDMA
         # completion is lost, instead of hanging forever.
         self._recving_transfers_start: dict[str, float] = {}
+        self._recving_transfers_engine_id: dict[ReqId, EngineId] = {}
         # Destination attention blocks per in-flight recv. Failed non-HMA reads
         # report these to the scheduler's single-group recovery path.
         self._recving_local_blocks: dict[ReqId, list[int]] = {}
@@ -2713,6 +2722,7 @@ class MoRIIOConnectorWorker:
         self._failed_sync_recving: set[ReqId] = set()
         self._unzeroed_read_block_ids: set[int] = set()
         self._failed_read_block_ids_to_zero: set[int] = set()
+        self._peers_to_invalidate: set[EngineId] = set()
         # This step's posted reads, awaited in start_load_kv before the forward.
         self._reads_issued_this_step: list = []
 
@@ -2838,52 +2848,122 @@ class MoRIIOConnectorWorker:
         self._writer.schedule_write(task)
 
     def _get_built_session(self, remote_engine_id):
-        if remote_engine_id not in self.built_write_session:
+        lock = getattr(self, "_handshake_lock", None)
+        ctx = lock if lock is not None else contextlib.nullcontext()
+        with ctx:
+            sessions = self.built_write_session.get(remote_engine_id)
+            if sessions is not None:
+                return sessions, self.remote_moriio_metadata[remote_engine_id]
             remote_layer_map = self.layer_name_to_remote_kv_cache_metadata[
                 remote_engine_id
             ]
-            cur_remote_engine_sessions: list[Any] = []
-            for ln, local_metas in self.layer_name_to_local_kv_cache_metadata.items():
-                remote_metas = remote_layer_map[ln]
-                if len(remote_metas) != len(local_metas):
-                    # Sessions are addressed by region index, so a peer that
-                    # registered a different number of regions for this layer
-                    # would not just lose a region to zip(): every later index
-                    # would point into the wrong layer's session.
+
+        cur_remote_engine_sessions: list[Any] = []
+        for ln, local_metas in self.layer_name_to_local_kv_cache_metadata.items():
+            remote_metas = remote_layer_map[ln]
+            if len(remote_metas) != len(local_metas):
+                # Sessions are addressed by region index, so a peer that
+                # registered a different number of regions for this layer
+                # would not just lose a region to zip(): every later index
+                # would point into the wrong layer's session.
+                raise MoRIIOError(
+                    f"peer {remote_engine_id} registered "
+                    f"{len(remote_metas)} region(s) for layer {ln}, this "
+                    f"engine has {len(local_metas)}; the two sides must run "
+                    "the same model and KV cache layout"
+                )
+            # One session per registered region, in registration order:
+            # attention layers have a single region; KDA layers have two
+            # (conv then ssm). This flat layout is indexed via
+            # _region_session_indices(layer_name).
+            for local_meta, remote_mem_meta in zip(local_metas, remote_metas):
+                unpacked_local_memory_meta = (
+                    self.moriio_wrapper.get_unpack_memory_metadata(local_meta)
+                )
+                unpacked_remote_memory_meta = (
+                    self.moriio_wrapper.get_unpack_memory_metadata(remote_mem_meta)
+                )
+                session = self.moriio_wrapper.build_session(
+                    unpacked_local_memory_meta, unpacked_remote_memory_meta
+                )
+                if session is None:
                     raise MoRIIOError(
-                        f"peer {remote_engine_id} registered "
-                        f"{len(remote_metas)} region(s) for layer {ln}, this "
-                        f"engine has {len(local_metas)}; the two sides must run "
-                        "the same model and KV cache layout"
+                        f"MoRI could not open a session from layer {ln} to "
+                        f"peer {remote_engine_id} (region "
+                        f"{len(cur_remote_engine_sessions)}, local "
+                        f"{_describe_memory(unpacked_local_memory_meta)}, "
+                        "remote "
+                        f"{_describe_memory(unpacked_remote_memory_meta)})"
                     )
-                # One session per registered region, in registration order:
-                # attention layers have a single region; KDA layers have two
-                # (conv then ssm). This flat layout is indexed via
-                # _region_session_indices(layer_name).
-                for local_meta, remote_meta in zip(local_metas, remote_metas):
-                    unpacked_local_memory_meta = (
-                        self.moriio_wrapper.get_unpack_memory_metadata(local_meta)
-                    )
-                    unpacked_remote_memory_meta = (
-                        self.moriio_wrapper.get_unpack_memory_metadata(remote_meta)
-                    )
-                    session = self.moriio_wrapper.build_session(
-                        unpacked_local_memory_meta, unpacked_remote_memory_meta
-                    )
-                    if session is None:
-                        raise MoRIIOError(
-                            f"MoRI could not open a session from layer {ln} to "
-                            f"peer {remote_engine_id} (region "
-                            f"{len(cur_remote_engine_sessions)}, local "
-                            f"{_describe_memory(unpacked_local_memory_meta)}, "
-                            "remote "
-                            f"{_describe_memory(unpacked_remote_memory_meta)})"
-                        )
-                    cur_remote_engine_sessions.append(session)
-            self.built_write_session[remote_engine_id] = cur_remote_engine_sessions
-        return self.built_write_session[remote_engine_id], self.remote_moriio_metadata[
-            remote_engine_id
-        ]
+                cur_remote_engine_sessions.append(session)
+
+        with ctx:
+            remote_meta = self.remote_moriio_metadata[remote_engine_id]
+            if (
+                self.layer_name_to_remote_kv_cache_metadata.get(remote_engine_id)
+                is remote_layer_map
+            ):
+                self.built_write_session[remote_engine_id] = cur_remote_engine_sessions
+        return cur_remote_engine_sessions, remote_meta
+
+    @staticmethod
+    def _matches_peer_engine_id(key: EngineId, remote_engine_id: EngineId) -> bool:
+        return key == remote_engine_id or key.startswith(f"{remote_engine_id}_dp")
+
+    def _invalidate_peer(self, remote_engine_id: EngineId) -> bool:
+        """Evict cached handshake metadata and RDMA sessions for a failed peer
+        so the next transfer re-handshakes."""
+        if not remote_engine_id:
+            return False
+        lock = getattr(self, "_handshake_lock", None)
+        ctx = lock if lock is not None else contextlib.nullcontext()
+        removed = False
+        with ctx:
+            eager = getattr(self, "_eager_handshaked_engines", None)
+            if eager is not None and remote_engine_id in eager:
+                eager.discard(remote_engine_id)
+                removed = True
+            for flag_name in ("load_ready_flag", "write_ready_flags"):
+                flags = getattr(self, flag_name, None)
+                if flags is not None and flags.pop(remote_engine_id, None) is not None:
+                    removed = True
+            for cache_name in (
+                "_remote_agents",
+                "layer_name_to_remote_kv_cache_metadata",
+                "remote_moriio_metadata",
+                "built_write_session",
+            ):
+                cache = getattr(self, cache_name, None)
+                if not cache:
+                    continue
+                stale_keys = [
+                    key
+                    for key in cache
+                    if self._matches_peer_engine_id(key, remote_engine_id)
+                ]
+                for key in stale_keys:
+                    cache.pop(key, None)
+                    removed = True
+        if removed:
+            logger.warning(
+                "Invalidated cached MoRIIO sessions and metadata for peer %s; "
+                "the next transfer will re-handshake.",
+                remote_engine_id,
+            )
+        return removed
+
+    def _record_failed_peer(self, remote_engine_id: EngineId | None) -> None:
+        if not remote_engine_id:
+            return
+        # Multi-rank TP workers broadcast invalidation through scheduler
+        # metadata so every rank drops the peer together before the eager
+        # handshake all_reduce.
+        if getattr(self, "world_size", 1) <= 1:
+            self._invalidate_peer(remote_engine_id)
+            return
+        if not hasattr(self, "_peers_to_invalidate"):
+            self._peers_to_invalidate = set()
+        self._peers_to_invalidate.add(remote_engine_id)
 
     def _start_heartbeat(self) -> MoRIIOHeartbeat:
         payload = {
@@ -3081,10 +3161,15 @@ class MoRIIOConnectorWorker:
             if len(received_frame) != 2 or received_frame[0] != b"":
                 raise HandshakeError(f"unexpected frame! {received_frame = }")
             buf = received_frame[1]
-            self.layer_name_to_remote_kv_cache_metadata[expected_engine_id] = (
-                msgpack.loads(buf)
-            )
-            self.remote_moriio_metadata[expected_engine_id] = metadata
+            lock = getattr(self, "_handshake_lock", None)
+            with lock if lock is not None else contextlib.nullcontext():
+                self.layer_name_to_remote_kv_cache_metadata[expected_engine_id] = (
+                    msgpack.loads(buf)
+                )
+                self.remote_moriio_metadata[expected_engine_id] = metadata
+                built = getattr(self, "built_write_session", None)
+                if built is not None:
+                    built.pop(expected_engine_id, None)
             setup_agent_time = time.perf_counter()
             logger.debug(
                 "MoRIIO handshake: add agent took: %s",
@@ -3770,7 +3855,9 @@ class MoRIIOConnectorWorker:
 
     def _pop_done_transfers(self) -> set[str]:
         done_req_ids: set[str] = set()
+        failed_peers: set[EngineId] = set()
         _xfer_timeout = self.moriio_config.recv_abort_timeout
+        recving_engine_ids = getattr(self, "_recving_transfers_engine_id", None)
         with self.moriio_wrapper.lock:
             to_remove = []
             for req_id, status_by_layer in self._recving_transfers.items():
@@ -3801,6 +3888,10 @@ class MoRIIOConnectorWorker:
                         failed_status.Code() if failed_status else "unknown",
                     )
                     self._record_failed_recv(req_id)
+                    if recving_engine_ids is not None and (
+                        peer_id := recving_engine_ids.get(req_id)
+                    ):
+                        failed_peers.add(peer_id)
                     host, ports, xfer_id = self._recving_transfers_callback_addr[req_id]
                     try:
                         self._send_read_release(xfer_id, host, ports)
@@ -3828,14 +3919,23 @@ class MoRIIOConnectorWorker:
                             _xfer_timeout,
                         )
                         self._record_failed_recv(req_id)
+                        if recving_engine_ids is not None and (
+                            peer_id := recving_engine_ids.get(req_id)
+                        ):
+                            failed_peers.add(peer_id)
                         to_remove.append(req_id)
             for req_id in to_remove:
                 del self._recving_transfers[req_id]
                 del self._recving_transfers_callback_addr[req_id]
                 self._recving_transfers_start.pop(req_id, None)
                 self._recving_local_blocks.pop(req_id, None)
+                if recving_engine_ids is not None:
+                    recving_engine_ids.pop(req_id, None)
 
-            return done_req_ids
+        for peer_id in failed_peers:
+            self._record_failed_peer(peer_id)
+
+        return done_req_ids
 
     def _await_reads_issued_this_step(self) -> None:
         """Block until every READ posted this step has landed.
@@ -3957,11 +4057,21 @@ class MoRIIOConnectorWorker:
             with wrapper.lock:
                 allocated = set(wrapper.new_allocated_transfer_ids or ())
                 wrapper.new_allocated_transfer_ids = []
-        if not self._failed_read_block_ids_to_zero and not allocated:
+        blocks = getattr(self, "_failed_read_block_ids_to_zero", None)
+        peers = getattr(self, "_peers_to_invalidate", None)
+        if not blocks and not allocated and not peers:
             return None
-        blocks_to_zero = self._failed_read_block_ids_to_zero
-        self._failed_read_block_ids_to_zero = set()
-        return MoRIIOConnectorWorkerMetadata(blocks_to_zero, allocated)
+        blocks_to_zero = set(blocks) if blocks else set()
+        if blocks:
+            blocks.clear()
+        invalidated_peers = set(peers) if peers else set()
+        if peers:
+            peers.clear()
+        return MoRIIOConnectorWorkerMetadata(
+            blocks_to_zero=blocks_to_zero,
+            allocated_transfer_ids=allocated,
+            invalidated_peers=invalidated_peers,
+        )
 
     def save_kv_layer(
         self,
@@ -4269,6 +4379,9 @@ class MoRIIOConnectorWorker:
         if self.mode == MoRIIOMode.WRITE:
             return
         self._unzeroed_read_block_ids = metadata.unzeroed_read_block_ids
+
+        for peer_id in getattr(metadata, "invalidated_peers", ()):
+            self._invalidate_peer(peer_id)
 
         # Handshake every referenced remote prefill rank up front, before any
         # read enters the forward pass. A lazy per-rank handshake on the read
@@ -5254,6 +5367,9 @@ class MoRIIOConnectorWorker:
                     notify_ports,
                     transfer_id,
                 )
+                if not hasattr(self, "_recving_transfers_engine_id"):
+                    self._recving_transfers_engine_id = {}
+                self._recving_transfers_engine_id[request_id] = dst_engine_id
 
     def _read_notify_ports(
         self,
