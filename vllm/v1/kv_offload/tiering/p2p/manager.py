@@ -842,7 +842,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             self._finished_jobs.append(JobResult(job_id=job_id, success=True))
             return
         keys = list(job_metadata.keys)
-        block_ids = job_metadata.chunk_ids
+        block_ids = job_metadata.chunk_ids.tolist()
 
         source = _parse_source(job_metadata.req_context.kv_transfer_params)
         logger.debug(
@@ -1492,13 +1492,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 success = lr.success
                 successful_keys = lr.successful_keys
                 if sentinel is not None:
-                    claimed_keys = (
-                        sentinel.keys if success else (successful_keys or ())
-                    )
+                    claimed_keys = sentinel.keys if success else (successful_keys or ())
                     remaining = set(self._remaining_load_sentinels(sentinel))
-                    failed_keys = tuple(
-                        key for key in claimed_keys if key in remaining
-                    )
+                    failed_keys = tuple(key for key in claimed_keys if key in remaining)
                     if failed_keys:
                         if success and sentinel.is_promotion:
                             failed_set = set(failed_keys)

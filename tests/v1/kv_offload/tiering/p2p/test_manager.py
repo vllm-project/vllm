@@ -877,6 +877,33 @@ class TestSubmitLoad:
         assert mgr._load_sentinels == {}
         assert mgr._load_job_to_req_id == {}
 
+    def test_partial_peer_success_cannot_publish_untouched_destination(
+        self, monkeypatch
+    ):
+        """A peer-reported partial prefix still needs its claimed chunk written."""
+        mgr, view, session = _make_real_load_manager(monkeypatch)
+        key1 = OffloadKey(b"k1")
+        key2 = OffloadKey(b"k2")
+        job = _job_metadata(
+            job_id=104,
+            keys=[key1, key2],
+            chunk_ids=[0, 1],
+            kv_params=_remote_prefiller_kv_params(),
+            is_promotion=True,
+        )
+        mgr.submit_load(job)
+        session._loads = [
+            LoadResult(
+                104,
+                "req-1",
+                False,
+                successful_keys=[key2],
+            )
+        ]
+
+        assert list(mgr.get_finished_jobs()) == [JobResult(104, False)]
+        assert mgr._destination_validation_failures["10.0.0.1:8000"] == 1
+
     def test_fully_overwritten_destinations_pass_sentinel_validation(self, monkeypatch):
         mgr, view, session = _make_real_load_manager(monkeypatch)
         job = _job_metadata(
@@ -1048,7 +1075,7 @@ class TestSubmitLoad:
         session._loads = [LoadResult(104, "req-1", True)]
         tiering._process_finished_jobs()
 
-        assert primary.lookup(key, ctx) is LookupResult.MISS
+        assert primary.lookup([key], ctx)[0] is LookupResult.MISS
 
     @pytest.mark.parametrize("symmetric", [False, True])
     @pytest.mark.parametrize("empty", [False, True])
@@ -5194,6 +5221,7 @@ class TestFailedRequestIsolation:
         session.flush_pending_lookups()
         _answer_lookup(session, conn, dict.fromkeys(keys, True))
         mgr.submit_load(_job_metadata(7, keys, kv_params=params))
+        _fill_chunks(mgr._primary_kv_view, mgr._block_size_bytes, [0], b"R")
         conn.enqueue(
             {
                 TYPE_KEY: TransferDoneMsg.TYPE,
@@ -5419,7 +5447,13 @@ class TestFailedRequestIsolation:
         )
         with caplog.at_level(logging.ERROR):
             mgr.submit_load(
-                _job_metadata(job_id=2, keys=[key], kv_params=params, req_id="req-B")
+                _job_metadata(
+                    job_id=2,
+                    keys=[key],
+                    chunk_ids=[1],
+                    kv_params=params,
+                    req_id="req-B",
+                )
             )
 
         assert "no active probes" in caplog.text
@@ -5472,7 +5506,13 @@ class TestFailedRequestIsolation:
         )
         with caplog.at_level(logging.ERROR):
             mgr.submit_load(
-                _job_metadata(job_id=2, keys=[key], kv_params=params, req_id="req-B")
+                _job_metadata(
+                    job_id=2,
+                    keys=[key],
+                    chunk_ids=[1],
+                    kv_params=params,
+                    req_id="req-B",
+                )
             )
         assert "no active probes" in caplog.text
         assert list(mgr.get_finished_jobs()) == [JobResult(job_id=2, success=False)]
@@ -5530,6 +5570,7 @@ class TestFailedRequestIsolation:
         mgr, session, conn, ctx_a, ctx_b, _ = self._shared_kv_id_double_fetch(caplog)
         mgr.on_request_finished(ctx_b)
         results = list(mgr.get_finished_jobs())
+        _fill_chunks(mgr._primary_kv_view, mgr._block_size_bytes, [0], b"R")
         conn.enqueue(
             {
                 TYPE_KEY: TransferDoneMsg.TYPE,
