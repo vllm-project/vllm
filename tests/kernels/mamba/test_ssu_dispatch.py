@@ -794,8 +794,7 @@ def test_replayssm_mixer_selects_mtp_layout(
     mixer.cache_config = SimpleNamespace(
         mamba_block_size=16, enable_prefix_caching=False
     )
-    mixer.conv_weights = torch.empty(0)
-    mixer.conv1d = SimpleNamespace(bias=None)
+    mixer.conv1d = SimpleNamespace(weight=torch.empty(0, 1, 0), bias=None)
     mixer.activation = "silu"
     mixer.A = torch.empty(2)
     mixer.dt_bias = torch.empty(2)

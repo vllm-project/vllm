@@ -57,6 +57,18 @@ def test_cpu_offload_online_quantization():
     )
 
 
+@pytest.mark.parametrize(
+    "offload_args", [["--cpu-offload-gb", "1"], ["--offload-group-size", "1"]]
+)
+def test_mamba2_weight_offloading(offload_args):
+    """Mamba-2 layers must compute with the offloaded convolution weights, not
+    with the GPU memory they had before offloading."""
+    args = ["--load-format", "auto", "--max-num-seqs", "2"]
+    compare_two_settings(
+        "tiiuae/Falcon-H1-Tiny-90M-Instruct", args, args + offload_args
+    )
+
+
 def test_uva_offloader_skips_meta_weights():
     """Weights online quantization will create are not offloaded."""
     offloader = UVAOffloader(cpu_offload_max_bytes=1 << 30)
