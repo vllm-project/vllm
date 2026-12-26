@@ -1023,3 +1023,55 @@ class TestBareAndMalformedOpeners:
 
         assert result.tools_called is True
         assert result.tool_calls[0].function.name == "set_status"
+
+
+class TestGemma4DelimitedKeysAndPartialArrayStrings:
+    def test_delimited_key_containing_colon(self):
+        args_str = (
+            '<|"|>http:url<|"|>:<|"|>https://example.com<|"|>,'
+            '<|"|>ns:meta<|"|>:{<|"|>a:b<|"|>:42},'
+            "count:3"
+        )
+        assert _parse_gemma4_args(args_str) == {
+            "http:url": "https://example.com",
+            "ns:meta": {"a:b": "42"},
+            "count": "3",
+        }
+
+    def test_extract_tool_calls_delimited_key_with_colon(self, parser, mock_request):
+        model_output = (
+            "<|tool_call>call:fetch{"
+            '<|"|>http:url<|"|>:<|"|>https://example.com<|"|>}'
+            "<tool_call|>"
+        )
+        result = parser.extract_tool_calls(model_output, mock_request)
+
+        assert result.tools_called is True
+        assert len(result.tool_calls) == 1
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "http:url": "https://example.com"
+        }
+
+    def test_streaming_delimited_key_with_colon(self, parser, mock_request):
+        helper = TestStreamingExtraction()
+        chunks = [
+            "<|tool_call>",
+            "call:fetch{",
+            '<|"|>http:url<|"|>:',
+            '<|"|>https://example.com<|"|>}',
+            "<tool_call|>",
+        ]
+        results = helper._simulate_streaming(parser, mock_request, chunks)
+        streamed_args = "".join(
+            tc.function.arguments
+            for delta, _ in results
+            if delta is not None and delta.tool_calls
+            for tc in delta.tool_calls
+            if tc.function and tc.function.arguments
+        )
+        assert json.loads(streamed_args) == {"http:url": "https://example.com"}
+
+    def test_partial_array_strips_trailing_partial_delim(self):
+        assert _parse_gemma4_array('<|"|>hello<|"', partial=True) == ["hello"]
+        assert _parse_gemma4_array('<|"|>hello<|', partial=True) == ["hello"]
+        assert _parse_gemma4_array('<|"|>hello<|"', partial=False) == ['hello<|"']
