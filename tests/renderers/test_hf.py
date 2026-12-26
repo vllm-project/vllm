@@ -28,6 +28,7 @@ from vllm.renderers.hf import (
     safe_apply_chat_template,
 )
 from vllm.tokenizers import get_tokenizer
+from vllm.tokenizers.kimi_audio import KimiAudioTokenizer
 
 from ..models.registry import HF_EXAMPLE_MODELS
 from ..utils import VLLM_PATH
@@ -1256,3 +1257,19 @@ class TestGranite20bFcSystemMessage:
             add_generation_prompt=True,
         )
         assert result.rstrip().endswith("ASSISTANT:")
+
+
+def test_kimi_audio_renders_all_messages_in_one_prompt(tmp_path):
+    vocab = tmp_path / "tiktoken.model"
+    vocab.write_text("YQ== 0\nYg== 1\n")
+    tokenizer = KimiAudioTokenizer.from_pretrained(tmp_path)
+
+    prompt = tokenizer.apply_chat_template(
+        conversation=[
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+        ],
+        chat_template="{% for message in messages %}{{ message.content }}{% endfor %}",
+        tokenize=False,
+    )
+    assert prompt == "ab"

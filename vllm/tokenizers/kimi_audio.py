@@ -405,7 +405,7 @@ class KimiAudioTokenizer(TokenizerLike, SupportsPromptOffsets):
         # Use render_jinja_template instead of apply_chat_template
         # Note: render_jinja_template returns ([prompts], [generation_indices])
         rendered, _ = hf_chat_utils.render_jinja_template(
-            conversation,
+            [conversation],
             chat_template=template,
             tools=tools,
             **kwargs,
