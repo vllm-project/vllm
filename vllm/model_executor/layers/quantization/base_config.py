@@ -271,7 +271,10 @@ class QuantizationConfig(ABC):
 
     @staticmethod
     def get_checkpoint_weight_mapper() -> "WeightsMapper":
-        """Discard activation-order metadata unused by supported kernels."""
+        """Discard activation-order metadata unused by supported kernels.
+
+        Must be idempotent: the Transformers backend and the loader both apply it.
+        """
         from vllm.model_executor.models.utils import WeightsMapper
 
         return WeightsMapper(orig_to_new_suffix={".g_idx": None})
