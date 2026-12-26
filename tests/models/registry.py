@@ -502,6 +502,8 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "tiny-random": "TitanML/tiny-mixtral",
         },
     ),
+    # MobileLLM-R2 checkpoint is gated (FAIR Noncommercial license).
+    "MobileLLMR2ForCausalLM": _HfExamplesInfo("facebook/MobileLLM-R2-2.5B"),
     "ModernBertDecoderForCausalLM": _HfExamplesInfo("jhu-clsp/ettin-decoder-17m"),
     "NemotronForCausalLM": _HfExamplesInfo("nvidia/Minitron-8B-Base"),
     "NemotronForDecision": _HfExamplesInfo(

@@ -190,6 +190,7 @@ _TEXT_GENERATION_MODELS = {
     "MiMoForCausalLM": ("mimo", "MiMoForCausalLM"),
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
     "MiMoV2ForCausalLM": ("mimo_v2", "MiMoV2ForCausalLM"),
+    "MobileLLMR2ForCausalLM": ("mobilellm_r2", "MobileLLMR2ForCausalLM"),
     "NemotronForCausalLM": ("nemotron", "NemotronForCausalLM"),
     "NemotronForDecision": ("nemotron_decision", "NemotronForDecision"),
     "NemotronHForCausalLM": ("vllm.models.nemotron_h", "NemotronHForCausalLM"),
