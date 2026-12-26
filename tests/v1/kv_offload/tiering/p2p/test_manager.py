@@ -1214,6 +1214,7 @@ class _FakeSession:
         self.ready = True
         self.death_reason = "control connection lost"
         self.data_plane_fault: str | None = None
+        self.handshake_rejection: str | None = None
         self._loads = loads or []
         self._stores = stores or []
         self._new_fetch_ids = new_fetch_ids or []
@@ -3617,7 +3618,12 @@ class TestReconnectBackoff:
 
     PEER = "10.0.0.1:8000"
 
-    def _reap(self, mgr: P2PSecondaryTierManager, fault: str | None) -> None:
+    def _reap(
+        self,
+        mgr: P2PSecondaryTierManager,
+        fault: str | None = None,
+        handshake_rejection: str | None = None,
+    ) -> None:
         class FakeData:
             def remove_remote_peer(self, pid):
                 pass
@@ -3625,6 +3631,7 @@ class TestReconnectBackoff:
         mgr._data = FakeData()
         session = _FakeSession(peer_id=self.PEER, alive=False, connected=True)
         session.data_plane_fault = fault
+        session.handshake_rejection = handshake_rejection
         mgr._sessions[self.PEER] = session
         mgr._reap_dead_sessions()
 
@@ -3718,6 +3725,91 @@ class TestReconnectBackoff:
         mgr._accept_new_peers([conn])  # type: ignore[list-item]
         assert conn.sent == [{TYPE_KEY: DisconnectMsg.TYPE}]
         assert conn.close_calls == 1
+        assert self.PEER not in mgr._sessions
+
+    def test_handshake_rejection_doubles_backoff_without_counting_data_plane_fault(
+        self, monkeypatch
+    ):
+        warnings: list[str] = []
+
+        def record_warning(msg, *args, **_kwargs):
+            warnings.append(msg % args if args else msg)
+
+        monkeypatch.setattr(manager_module.logger, "warning", record_warning)
+        mgr = _make_manager()
+        waits = []
+        for _ in range(4):
+            self._reap(mgr, handshake_rejection="rejected peer connect: bad block_len")
+            waits.append(mgr._reconnect_backoff[self.PEER][0])
+
+        assert waits == [0.0, 1.0, 2.0, 4.0]
+        assert self.PEER not in mgr._data_plane_faults
+        assert "data-plane fault" not in warnings[0]
+        assert warnings[1].endswith("; reconnect backoff 1s")
+        assert "data-plane fault" not in warnings[1]
+
+        class NoConnect:
+            def connect(self, peer_id):
+                raise AssertionError("connect() during reconnect backoff")
+
+        mgr._control = NoConnect()
+        assert mgr._get_or_create_session(self.PEER) is None
+
+        class Conn(_RecordingConn):
+            def __init__(self, peer_id: str) -> None:
+                super().__init__(peer_id)
+                self.sent: list[dict] = []
+
+            def send(self, msg: dict) -> None:
+                self.sent.append(msg)
+
+        conn = Conn(self.PEER)
+        mgr._accept_new_peers([conn])  # type: ignore[list-item]
+        assert conn.sent == [{TYPE_KEY: DisconnectMsg.TYPE}]
+        assert conn.close_calls == 1
+        assert self.PEER not in mgr._sessions
+
+    def test_real_session_handshake_rejection_triggers_backoff(self):
+        from tests.v1.kv_offload.tiering.p2p.test_sessions import (
+            FakeConnection,
+            FakeDataTransport,
+            _peer_connect_msg,
+        )
+        from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
+
+        class Conn(_RecordingConn):
+            def __init__(self, peer_id: str) -> None:
+                super().__init__(peer_id)
+                self.sent: list[dict] = []
+
+            def send(self, msg: dict) -> None:
+                self.sent.append(msg)
+
+        mgr = _make_manager()
+        mgr._data = FakeDataTransport()
+        for _ in range(2):
+            conn = FakeConnection(peer_id=self.PEER)
+            session = P2PSession(
+                peer_id=self.PEER,
+                local_id=mgr._local_id,
+                transport=mgr._data,
+                local_block_len=4096,
+                local_hash_seed="0",
+                conn=conn,
+            )
+            conn.enqueue(_peer_connect_msg(block_len=8192))
+            session.poll()
+            assert not session.alive
+            assert session.handshake_rejection is not None
+            mgr._sessions[self.PEER] = session
+            mgr._reap_dead_sessions()
+
+        assert mgr._reconnect_wait(self.PEER) > 0
+        assert self.PEER not in mgr._data_plane_faults
+        inbound = Conn(self.PEER)
+        mgr._accept_new_peers([inbound])  # type: ignore[list-item]
+        assert inbound.sent == [{TYPE_KEY: DisconnectMsg.TYPE}]
+        assert inbound.close_calls == 1
         assert self.PEER not in mgr._sessions
 
 
