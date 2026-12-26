@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from vllm import envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.weight_transfer.base import (
@@ -24,6 +25,7 @@ from vllm.v1.engine import (
     EngineCoreRequest,
     KVCacheGroupMetadata,
 )
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
 from vllm.v1.kv_hints import KvHintsEnvelope
@@ -293,6 +295,28 @@ class EngineClient(ABC):
     ) -> None:
         """Scale the engine."""
         raise NotImplementedError
+
+    async def check_health_gpu(self) -> bool:
+        """Check whether the engine can serve requests.
+
+        An idle engine runs a dummy forward pass, except under MoE data
+        parallelism, where only liveness and sleep state are checked.
+
+        Returns:
+            Whether the engine is ready. False if it is alive but sleeping or
+            paused, or its dummy forward pass failed or timed out.
+
+        Raises:
+            EngineDeadError: If the engine is dead.
+
+        """
+        try:
+            await self.check_health_generate(envs.VLLM_HEALTH_CHECK_GPU_TIMEOUT)
+        except (EngineDeadError, NotImplementedError):
+            raise
+        except Exception:
+            return False
+        return True
 
     async def get_external_elastic_ep_status(
         self,
