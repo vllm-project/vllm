@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Correctness of the gfx1250 router GEMM (aiter tgemm behind
-fp32_router_gemm_dispatch) for BF16 router weights."""
+"""Correctness of the gfx1250 router GEMM behind fp32_router_gemm_dispatch:
+aiter tgemm for BF16 router weights, the native Triton kernel for FP32 ones."""
 
 import pytest
 import torch
@@ -59,11 +59,44 @@ def test_gfx1250_router_gemm_matches_reference(
     assert torch.equal(got[clear], want[clear])
 
 
-def test_gfx1250_router_gemm_rejects_fp32_weight() -> None:
+# MiniMax-M3 (FP32 gate weights), plus wider routers.
+@pytest.mark.parametrize(
+    ("hidden_size", "num_experts"), [(6144, 128), (4096, 256), (7168, 384)]
+)
+@pytest.mark.parametrize("num_tokens", [0, 1, 7, 32, 33, 256])
+def test_gfx1250_fp32_weight_router_gemm_matches_reference(
+    hidden_size: int, num_experts: int, num_tokens: int
+) -> None:
+    from vllm.model_executor.layers.fused_moe.router import gate_linear  # noqa: F401
     from vllm.model_executor.layers.fused_moe.router.rocm_fp32_router_gemm import (
         can_use_rocm_fp32_router_gemm,
     )
 
-    x = torch.randn(4, 1024, device="cuda", dtype=torch.bfloat16)
-    w = torch.randn(64, 1024, device="cuda", dtype=torch.float32)
+    torch.manual_seed(0)
+    x = torch.randn(num_tokens, hidden_size, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(num_experts, hidden_size, device="cuda") * 0.02
+    assert can_use_rocm_fp32_router_gemm(x, w)
+
+    out = torch.ops.vllm.fp32_router_gemm_dispatch(x, w, False)
+    ref = x.double() @ w.double().T
+    assert out.dtype == torch.float32
+    assert out.shape == (num_tokens, num_experts)
+    if num_tokens == 0:
+        return
+    # FP32 weights and accumulation: far tighter than the BF16-weight path.
+    torch.testing.assert_close(out.double(), ref, atol=1e-5, rtol=1e-5)
+
+
+def test_gfx1250_fp32_weight_router_gemm_token_limit() -> None:
+    from vllm.model_executor.layers.fused_moe.router.rocm_fp32_router_gemm import (
+        _GFX1250_FP32_MAX_TOKENS,
+        can_use_rocm_fp32_router_gemm,
+    )
+
+    w = torch.randn(128, 6144, device="cuda", dtype=torch.float32)
+    x = torch.randn(_GFX1250_FP32_MAX_TOKENS, 6144, device="cuda", dtype=torch.bfloat16)
+    assert can_use_rocm_fp32_router_gemm(x, w)
+    x = torch.randn(
+        _GFX1250_FP32_MAX_TOKENS + 1, 6144, device="cuda", dtype=torch.bfloat16
+    )
     assert not can_use_rocm_fp32_router_gemm(x, w)
