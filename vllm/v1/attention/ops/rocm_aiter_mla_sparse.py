@@ -42,6 +42,7 @@ if current_platform.is_rocm():
         _ON_GFX1250,
         _ON_RDNA,
         get_cdna_version,
+        on_mi300x,
     )
 else:
     _ON_GFX942 = False
@@ -51,6 +52,9 @@ else:
 
     def get_cdna_version() -> int:
         return 0
+
+    def on_mi300x() -> bool:
+        return False
 
 
 logger = init_logger(__name__)
@@ -112,8 +116,8 @@ def get_aiter_mla_sparse_decode(
     from vllm._aiter_ops import rocm_aiter_ops
 
     if (
-        not _ON_GFX942
-        or not rocm_aiter_ops.is_mla_enabled()
+        not rocm_aiter_ops.is_mla_enabled()
+        or not on_mi300x()
         or attn_sink is None
         or inv_rope_positions is None
         or output is None

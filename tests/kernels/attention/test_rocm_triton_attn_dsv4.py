@@ -2073,6 +2073,15 @@ def test_sparse_attn_decode_aiter_needs_mla_enabled(
 
 
 @requires_gfx942
+def test_sparse_attn_decode_aiter_mi300x_only(
+    monkeypatch, resolve_aiter_decode
+) -> None:
+    device = staticmethod(lambda device_id=0: "AMD_Instinct_MI325X")
+    monkeypatch.setattr(type(current_platform), "get_device_name", device)
+    assert resolve_aiter_decode(_aiter_sparse_decode_inputs(4, 16, 64)) is None
+
+
+@requires_gfx942
 @pytest.mark.parametrize("name", ["main_cache", "extra_cache"])
 def test_sparse_attn_decode_aiter_too_many_blocks(resolve_aiter_decode, name) -> None:
     inputs = _aiter_sparse_decode_inputs(4, 16, 64)
