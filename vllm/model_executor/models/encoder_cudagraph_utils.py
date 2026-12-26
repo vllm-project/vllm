@@ -104,22 +104,11 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         axis_keys: tuple[Hashable, ...] | None = None,
     ) -> EncoderCudaGraphCaptureInputs:
         m = self.visual.spatial_merge_size
-        # Ceil so one item using the full budget fits the captured buffers.
-        per_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-        frames_per_item = max_frames_per_batch // max_batch_size
-        if frames_per_item > 1:
-            # Video layout (T > 1) so cu_seqlens, with one entry per frame, is
-            # sized for video replays. Ceil keeps frames_per_item *
-            # tokens_per_frame >= per_item_output.
-            tokens_per_frame = (
-                per_item_output + frames_per_item - 1
-            ) // frames_per_item
-            grid_config = [
-                [frames_per_item, m, tokens_per_frame * m]
-                for _ in range(max_batch_size)
-            ]
-        else:
-            grid_config = [[1, m, per_item_output * m] for _ in range(max_batch_size)]
+        # A replay runs every captured patch, so split the budget exactly.
+        tokens, extra = divmod(token_budget, max_batch_size)
+        grid_config = [
+            [1, m, (tokens + (i < extra)) * m] for i in range(max_batch_size)
+        ]
 
         # Overwritten on replay; uint8 when normalization is fused on-device.
         patch_embed = self.visual.patch_embed

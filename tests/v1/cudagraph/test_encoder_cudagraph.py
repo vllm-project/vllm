@@ -1251,16 +1251,15 @@ class TestQwen2VLEncoderCudaGraphMixin:
         assert empty["pixel_values_videos"].shape == (0, 1)
 
     @pytest.mark.parametrize(
-        ("token_budget", "max_batch_size", "max_frames_per_batch", "grid_row"),
+        ("token_budget", "max_batch_size", "max_frames_per_batch", "widths"),
         [
-            # ceil(10 / 2) = 5 tokens per item, spread over 3 frames of 2 tokens.
-            (10, 2, 6, [3, 2, 4]),
-            # Image layout; 324 / 8 does not divide, so items round up to 41.
-            (324, 8, 0, [1, 2, 82]),
+            (10, 2, 6, [10, 10]),
+            # 324 / 8 does not divide, so the remainder is spread over the items.
+            (324, 8, 0, [82] * 4 + [80] * 4),
         ],
     )
-    def test_capture_buffers_cover_budget(
-        self, token_budget, max_batch_size, max_frames_per_batch, grid_row
+    def test_capture_buffers_match_budget(
+        self, token_budget, max_batch_size, max_frames_per_batch, widths
     ):
         host = _Qwen2VLHost()
         values = host.prepare_encoder_cudagraph_capture_inputs(
@@ -1272,12 +1271,11 @@ class TestQwen2VLEncoderCudaGraphMixin:
         ).values
 
         ((grid, kwargs),) = host.visual.metadata_calls
-        assert grid == [grid_row] * max_batch_size
-        t, h, w = grid_row
-        # The captured buffers must fit one item that uses the full budget.
-        assert t * (h // 2) * (w // 2) * max_batch_size >= token_budget
+        assert grid == [[1, 2, w] for w in widths]
+        # The tower pads cu_seqlens to one entry per frame for video replays.
+        assert kwargs["max_frames_per_batch"] == max_frames_per_batch
         assert kwargs["max_seqlen_override"] == token_budget * 4
-        assert values["pixel_values"].shape == (max_batch_size * t * h * w, 12)
+        assert values["pixel_values"].shape == (token_budget * 4, 12)
         assert list(values) == ["cu_seqlens", "pixel_values"]
 
 
