@@ -673,6 +673,8 @@ class CompilationConfig:
     If None (default), auto-inferred as encoder_cudagraph_max_vision_items_per_batch
     * max_frames_per_video (model-specific value according to processing_info).
     Positive value overrides auto-inference and applies to all budget levels.
+    Each graph caps it at one frame per 16 tokens of its budget. A batch that needs
+    more frame slots than its graph has runs eagerly.
     If we limit the video count per prompt to `0`, it will also be set to `0`
     (i.e., fall back to image-only mode)."""
 
