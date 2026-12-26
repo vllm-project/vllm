@@ -441,9 +441,13 @@ def test_parameters_are_separated_by_at_most_a_newline(strict, separator, accept
     assert accepts(req, THOUGHT + call("write", separator + body)) is accepted
 
 
-def test_forced_calls_in_prefilled_reasoning_start_after_it():
+@pytest.mark.parametrize("include_reasoning", [True, False])
+def test_forced_calls_in_prefilled_reasoning_start_after_it(include_reasoning):
+    # Hiding the reasoning only filters the response; the engine still gates
+    # the grammar on the reasoning's end.
     req = adjust(
-        chat_request(tool_choice="required"), PROMPT_TOKEN_IDS + [201, 101, 202, 103]
+        chat_request(tool_choice="required", include_reasoning=include_reasoning),
+        PROMPT_TOKEN_IDS + [201, 101, 202, 103],
     )
 
     assert not req._grammar_from_parser

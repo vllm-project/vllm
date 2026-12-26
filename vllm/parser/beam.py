@@ -204,14 +204,11 @@ class BeamParser(ResponseTemplateParser):
         # free answer. Inside open reasoning, the grammar needs the reasoning
         # gate to defer it to the reasoning's end.
         open_field = _open_field(self.response_template, self._prefix)
-        reasoning_gated = (
-            self._reasoning_parser is not None and request.include_reasoning
-        )
         tag = None
         if open_field == CONTENT_FIELD:
             if always_constrain and output is None:
                 tag = answer_rest_structural_tag(fields[CONTENT_FIELD])
-        elif open_field != REASONING_FIELD or reasoning_gated:
+        elif open_field != REASONING_FIELD or self._reasoning_parser is not None:
             functions = []
             if tools_enabled:
                 tools = _as_tool_dicts(constrained_tools or request.tools)
