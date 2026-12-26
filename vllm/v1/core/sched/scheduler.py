@@ -191,6 +191,8 @@ class Scheduler(SchedulerInterface):
         # Whether a preempted request's in-flight output must be dropped; see
         # KVConnectorBase_V1.requires_kv_delivery.
         self.requires_kv_delivery = False
+        # See KVConnectorBase_V1.num_receiver_computed_tokens.
+        self.num_receiver_computed_tokens = 0
         kv_transfer_config = self.vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
             assert not self.is_encoder_decoder, (
@@ -223,6 +225,9 @@ class Scheduler(SchedulerInterface):
             )
 
             self.requires_kv_delivery = self.connector.requires_kv_delivery
+            self.num_receiver_computed_tokens = (
+                self.connector.num_receiver_computed_tokens
+            )
 
         self.kv_event_publisher = EventPublisherFactory.create(
             self.kv_events_config,
@@ -4072,10 +4077,14 @@ class Scheduler(SchedulerInterface):
 
         # Free any out-of-window prefix blocks before we hand the block table to
         # the connector, on the processed-token basis (see `allocate_slots`).
+        # Keep the window of the tokens that the receiver computes itself.
         self.kv_cache_manager.remove_skipped_blocks(
             request_id=request.request_id,
             processed_computed_tokens=max(
-                0, request.num_computed_tokens - request.num_in_flight_tokens
+                0,
+                request.num_computed_tokens
+                - request.num_in_flight_tokens
+                - self.num_receiver_computed_tokens,
             ),
             num_prompt_tokens=request.num_prompt_tokens,
         )

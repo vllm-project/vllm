@@ -277,6 +277,16 @@ class KVConnectorBase_V1(ABC):
         """
         return self._kv_transfer_config.is_kv_consumer
 
+    @property
+    def num_receiver_computed_tokens(self) -> int:
+        """Prompt tokens at the end that the receiver of a hand-off computes.
+
+        A finished request keeps the sliding-window blocks that these tokens
+        attend to until the connector has sent them. The scheduler reads this
+        once, when it starts. Defaults to 0.
+        """
+        return 0
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Whether the connector can follow the KV cache remap of sleep mode."""
