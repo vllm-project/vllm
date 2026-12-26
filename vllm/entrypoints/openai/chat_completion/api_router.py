@@ -17,6 +17,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import (
+    create_model_json_response,
     json_or_sse_responses,
     load_aware_call,
     validate_json_request,
@@ -69,9 +70,8 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
         )
 
     elif isinstance(generator, ChatCompletionResponse):
-        return JSONResponse(
-            content=generator.model_dump(),
-            headers=metrics_header(metrics_header_format),
+        return await create_model_json_response(
+            generator, headers=metrics_header(metrics_header_format)
         )
 
     args = getattr(raw_request.app.state, "args", None)
