@@ -14,10 +14,12 @@ import torch
 from tests.v1.kv_connector.umbp_test_utils import _hybrid_kv_cache_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
+    MockKVConnector,
     create_model_runner_output,
     create_request,
     create_scheduler,
     create_vllm_config,
+    make_kv_cache_config,
     maybe_update_block_size,
     set_mtp_config,
 )
@@ -50,6 +52,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlKVConnectorStats,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingWorkerMetadata,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -557,6 +562,102 @@ def _range_loads(connector: MultiConnector):
 
 def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDULER):
     return MultiConnector(_range_config(options, policy), role, _range_cache())
+
+
+class HMAMockKVConnector(MockKVConnector, SupportsHMA):
+    def request_finished_all_groups(self, request, block_ids):
+        return False, None
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+@pytest.mark.parametrize("store_done_with_report", [True, False])
+@pytest.mark.parametrize(
+    "report,multi_group",
+    [
+        ("failed_sync_recving", False),
+        ("failed_sync_recving", True),
+        ("invalid_block_ids", False),
+    ],
+)
+def test_failed_sync_load_is_not_offloaded(
+    report, multi_group, store_done_with_report, policy
+):
+    """KV computed from a sibling's failed synchronous load must not be served
+    from the offload tier, and the prefix must be stored again once recomputed."""
+    offloading = {
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"cpu_bytes_to_use": 1 << 24},
+    }
+    sync_loader = {
+        "kv_connector": "HMAMockKVConnector",
+        "kv_connector_module_path": __name__,
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"matched_tokens": 32, "is_async": False},
+    }
+    scheduler = create_scheduler(
+        create_vllm_config(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": [offloading, sync_loader]},
+            kv_load_failure_policy=policy,
+        ),
+        num_blocks=100,
+        kv_cache_config=make_kv_cache_config(block_size=16, swa_enabled=multi_group),
+    )
+
+    def offload_metadata(output):
+        assert isinstance(output.kv_connector_metadata, MultiKVConnectorMetadata)
+        return output.kv_connector_metadata.metadata[0]
+
+    def update(output, **kv_connector_output):
+        reqs = [scheduler.requests[req_id] for req_id in output.num_scheduled_tokens]
+        scheduler.update_from_output(
+            output, create_model_runner_output(reqs, **kv_connector_output)
+        )
+
+    def add_request(request_id):
+        scheduler.add_request(
+            create_request(
+                request_id, num_tokens=50, common_prefix_len=50, max_tokens=1
+            )
+        )
+
+    add_request(1)
+    output = scheduler.schedule()
+    stores = offload_metadata(output).store_jobs
+    assert stores
+    loaded_block_ids = scheduler.kv_cache_manager.get_block_ids("id-1")[0][:2]
+    failed = {
+        "failed_sync_recving": {"id-1"},
+        "invalid_block_ids": set(loaded_block_ids),
+    }
+    # The worker completes the store with the failure report or a step later.
+    store_done = {
+        "kv_connector_worker_meta": MultiKVConnectorWorkerMetadata(
+            (OffloadingWorkerMetadata(dict.fromkeys(stores, 1)), None)
+        )
+    }
+    update(
+        output,
+        **{report: failed[report]},
+        **(store_done if store_done_with_report else {}),
+    )
+    # Under the recompute policy, the request is recomputed in this step, and
+    # stores the prefix again if the dropped store is already done.
+    output = scheduler.schedule()
+    stored_again = bool(offload_metadata(output).store_jobs)
+    assert stored_again == (policy == "recompute" and store_done_with_report)
+    update(output, **({} if store_done_with_report else store_done))
+    assert not scheduler.requests
+
+    # Without the GPU prefix cache, only the offload tier could serve the prompt.
+    assert scheduler.reset_prefix_cache()
+    add_request(2)
+    offload_meta = offload_metadata(scheduler.schedule())
+    assert not offload_meta.load_jobs
+    assert bool(offload_meta.store_jobs) != stored_again
 
 
 @pytest.mark.parametrize(
