@@ -275,6 +275,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     tcp_store_group,
                     device_group=self.device_group,
                 )
+            elif self.all2all_backend == "mooncake_ep_v2":
+                from .all2all import MooncakeEPV2All2AllManager
+
+                self.all2all_manager = MooncakeEPV2All2AllManager(
+                    self.cpu_group,
+                    tcp_store_group,
+                    device_group=self.device_group,
+                )
             elif self.all2all_backend == "moonep":
                 from .all2all import MoonEPAll2AllManager
 
