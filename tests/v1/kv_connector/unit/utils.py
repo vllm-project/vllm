@@ -53,6 +53,7 @@ from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -1120,10 +1121,10 @@ def remote_stage(worker: Any, engine_id: str, pp_rank: int = 0) -> "_RemoteStage
 
 
 def transfer_kv(
-    src_spec: AttentionSpec,
+    src_spec: KVCacheSpec,
     src_caches: list[tuple[torch.Tensor, torch.Tensor]],
     src_tp: int,
-    dst_spec: AttentionSpec,
+    dst_spec: KVCacheSpec,
     dst_cache: tuple[torch.Tensor, torch.Tensor],
     dst_tp: int,
     dst_rank: int,
@@ -1182,6 +1183,28 @@ def _mamba_layer_spec(layer_cls: Any):
 # (dim, state_len), 1 for (state_len, dim).
 mamba2_spec = _mamba_layer_spec(MambaMixer2)
 gdn_spec = _mamba_layer_spec(GatedDeltaNetAttention)
+
+
+def gdn_replayssm_spec(
+    block_size: int,
+    tp: int,
+    num_spec: int,
+    page_size_padded: int | None = None,
+    num_v_heads: int = 16,
+) -> MambaSpec:
+    """Qwen GDN page with 16 key heads and a 16-token replay window."""
+    return gdn_spec(
+        conv_dim=0 if mamba_utils.is_conv_state_dim_first() else 1,
+        block_size=block_size,
+        shapes=mamba_utils.MambaStateShapeCalculator.gated_delta_net_state_shape(
+            tp, 16, num_v_heads, 128, 128, 4, num_spec, replayssm_buffer_len=16
+        ),
+        dtypes=mamba_utils.MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+            torch.bfloat16, "auto", "float32", use_replayssm=True
+        ),
+        page_size_padded=page_size_padded,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
 
 
 # Small Mamba layers by name: their conv state's `(global channels, replicated

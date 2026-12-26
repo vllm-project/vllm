@@ -520,6 +520,85 @@ def test_sampling_replay_config(config, message):
             VllmConfig._verify_sampling_replay_config(config)
 
 
+@pytest.mark.parametrize(
+    "connector,kwargs,allowed",
+    [
+        ("NixlPullConnector", {}, True),
+        ("NixlPushConnector", {}, True),
+        (
+            "NixlConnector",
+            {"kv_connector_extra_config": {"transfer_mode": "push"}},
+            True,
+        ),
+        (
+            "NixlConnector",
+            {"kv_connector_extra_config": {"bidirectional_kv_xfer": True}},
+            False,
+        ),
+        (
+            "NixlPullConnector",
+            {
+                "kv_connector_module_path": (
+                    "vllm.distributed.kv_transfer.kv_connector.v1.nixl"
+                )
+            },
+            False,
+        ),
+        ("ExampleConnector", {}, False),
+    ],
+)
+def test_gdn_replayssm_nixl_config_validation(connector, kwargs, allowed):
+    from transformers import Qwen3_5Config
+
+    from tests.config_utils import create_test_vllm_config
+
+    transfer = KVTransferConfig(kv_connector=connector, kv_role="kv_producer", **kwargs)
+    with nullcontext() if allowed else pytest.raises(ValueError, match="KV connectors"):
+        config = create_test_vllm_config(
+            Qwen3_5Config(architectures=["Qwen3_5ForConditionalGeneration"]),
+            cache_config=CacheConfig(use_replayssm=True),
+            kv_transfer_config=transfer,
+            device_config=DeviceConfig("cpu"),
+        )
+        assert config.cache_config.use_replayssm
+        assert not config.cache_config.use_kda_recoverssm
+
+
+def test_qwen4_exp_gdn_replayssm_nixl() -> None:
+    """The MTP draft inherits the target's ReplaySSM transfer settings."""
+    from transformers import Qwen4ExpConfig
+
+    from tests.config_utils import create_test_model_config
+    from vllm.models.qwen4_exp.nvidia.mtp import _make_draft_vllm_config
+
+    model = create_test_model_config(
+        Qwen4ExpConfig(
+            architectures=["Qwen4ExpForConditionalGeneration"],
+            text_config={"mtp_num_hidden_layers": 1, "mtp": {"hybrid": True}},
+        )
+    )
+    parallel = ParallelConfig()
+    config = VllmConfig(
+        model_config=model,
+        parallel_config=parallel,
+        speculative_config=SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            target_model_config=model,
+            target_parallel_config=parallel,
+        ),
+        cache_config=CacheConfig(use_replayssm=True, enable_prefix_caching=True),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector", kv_role="kv_consumer"
+        ),
+        device_config=DeviceConfig("cpu"),
+    )
+    draft = _make_draft_vllm_config(config, model.hf_text_config.num_hidden_layers, 1)
+    assert draft.model_config.architecture == "Qwen4ExpMTP"
+    assert draft.use_replayssm_trackers
+    assert draft.kv_transfer_config == config.kv_transfer_config
+
+
 def test_kda_recoverssm_derivation_is_revalidated():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -529,6 +608,7 @@ def test_kda_recoverssm_derivation_is_revalidated():
             replayssm_buffer_len=16,
         ),
         num_speculative_tokens=3,
+        speculative_config=None,
         model_config=SimpleNamespace(
             supports_replayssm=True,
             architecture="KimiLinearForCausalLM",
@@ -549,11 +629,17 @@ def test_kda_recoverssm_derivation_is_revalidated():
     assert config.cache_config.use_kda_recoverssm
 
     config.cache_config.enable_prefix_caching = True
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_consumer"
+    )
     validate_mamba_cached_kernel(config)
     config.cache_config.enable_prefix_caching = False
 
     config.model_config.architecture = "NemotronHForCausalLM"
     config.mamba_config.backend = MambaBackendEnum.FLASHINFER
+    with pytest.raises(ValueError, match="KV connectors"):
+        validate_mamba_cached_kernel(config)
+    config.kv_transfer_config = None
     validate_mamba_cached_kernel(config)
     assert not config.cache_config.use_kda_recoverssm
 
