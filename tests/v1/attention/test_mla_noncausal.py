@@ -278,17 +278,19 @@ def test_dcp_noncausal_group_keeps_spec_decode_reorder_threshold():
     assert builder.reorder_batch_threshold == 8
 
 
-def test_dcp_causal_group_without_varlen_support_stays_single_token():
-    # A causal multi-token block under DCP must keep running as prefill on a
-    # backend without causal varlen support, even one with the non-causal flag.
+def test_dcp_causal_group_without_varlen_support_is_rejected():
+    # Causal multi-token verify under DCP without varlen support used to clamp
+    # reorder_batch_threshold to 1 and run as prefill. That path silently
+    # corrupts tokens for backends such as TRITON_MLA (issue #73922), so reject
+    # at builder init instead.
     vllm_config = _dspark_dcp_vllm_config(
-        {"target": _mla_layer()}, num_speculative_tokens=7, method="mtp"
+        {"target": _mla_layer()}, num_speculative_tokens=7, method="ngram"
     )
-    builder = _DcpCapableMLAMetadataBuilder(
-        _mla_spec(),
-        ["target"],
-        vllm_config,
-        torch.device("cpu"),
-        supports_dcp_with_varlen=False,
-    )
-    assert builder.reorder_batch_threshold == 1
+    with pytest.raises(ValueError, match="causal multi-token"):
+        _DcpCapableMLAMetadataBuilder(
+            _mla_spec(),
+            ["target"],
+            vllm_config,
+            torch.device("cpu"),
+            supports_dcp_with_varlen=False,
+        )
