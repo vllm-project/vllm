@@ -299,6 +299,8 @@ def _prefix_needs_context(parsed) -> bool:
 
         # if subpattern has anchor => True, if it must consume => stop
         elif ttype in _REPEATS:
+            if tval[1] == 0:
+                continue
             if _prefix_needs_context(tval[2]):
                 return True
             if tval[0] > 0 and always_consumes(tval[2]):
