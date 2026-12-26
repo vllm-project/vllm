@@ -68,6 +68,7 @@ from .inputs import (
 )
 from .inputs.preprocess import extract_target_prompt
 from .params import ChatParams, RawChatParams, TokenizeParams
+from .prefix_token_cache import PrefixTokenCache
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
@@ -122,6 +123,9 @@ class _SwappableExecutor(Executor):
 
 class BaseRenderer(ABC, Generic[_T]):
     _server_owned_chat_template_kwargs: ClassVar[frozenset[str]] = frozenset()
+    # long multi-turn prompts reuse the previous turn's ids (set by renderers
+    # that create one); a class default so stubs that skip __init__ have it too
+    _prefix_token_cache: PrefixTokenCache | None = None
 
     def __init__(self, config: "VllmConfig", tokenizer: _T | None) -> None:
         super().__init__()
@@ -833,6 +837,23 @@ class BaseRenderer(ABC, Generic[_T]):
         want_offsets = self._wants_offsets(prompt, params)
         explicit = want_offsets and params.return_token_offsets
         kwargs = params.get_encode_kwargs()
+        cache = self._prefix_token_cache
+        if (
+            cache is not None
+            and not want_offsets
+            and kwargs.get("add_special_tokens") is False
+            and cache.applies(text)
+        ):
+            ids = cache.encode(text)
+            max_length = kwargs.get("max_length")
+            if (
+                kwargs.get("truncation")
+                and max_length is not None
+                and len(ids) > max_length
+            ):
+                right = getattr(tokenizer, "truncation_side", "right") == "right"
+                ids = ids[:max_length] if right else ids[-max_length:]
+            return self._build_tokens_prompt(ids, prompt, offset_mapping=None)
         if explicit:
             kwargs["return_offsets_mapping"] = True
         encoding = tokenizer(text, **kwargs)

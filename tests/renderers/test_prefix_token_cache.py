@@ -1,0 +1,280 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The prefix token cache: ids equal to a whole encode, reuse across turns."""
+
+import asyncio
+
+import pytest
+from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizers
+from transformers import TokenizersBackend
+
+from vllm.config import DeviceConfig, ModelConfig, VllmConfig
+from vllm.renderers import ChatParams
+from vllm.renderers import prefix_token_cache as ptc
+from vllm.renderers.chat_utils import ConversationMessage
+from vllm.renderers.hf import HfRenderer, safe_apply_chat_template
+
+SPECIALS = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+
+
+def _tokenizer(rstrip: bool = False) -> TokenizersBackend:
+    vocab = {chr(c): i for i, c in enumerate(range(32, 127))}
+    merges = [("t", "h"), ("th", "e"), ("a", "n"), ("an", "d")]
+    for a, b in merges:
+        vocab.setdefault(a + b, len(vocab))
+    bpe = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token=" "))
+    bpe.pre_tokenizer = pre_tokenizers.Whitespace()
+    bpe.add_special_tokens(
+        [AddedToken(s, rstrip=rstrip, normalized=False) for s in SPECIALS]
+    )
+    return TokenizersBackend(tokenizer_object=bpe)
+
+
+def _turns(n: int) -> list[str]:
+    text, out = "", []
+    for i in range(n):
+        text += f"<|im_start|>user the and the turn {i} " * 40 + "<|im_end|>"
+        out.append(text + "<|im_start|>assistant\n<think>")
+        text += f"<|im_start|>assistant\n<think>and then</think>answer {i}<|im_end|>"
+    return out
+
+
+@pytest.fixture(autouse=True)
+def _small(monkeypatch):
+    monkeypatch.setattr(ptc, "MIN_CHARS", 1)
+
+
+def test_ids_equal_whole_encode_and_reuse():
+    tok = _tokenizer()
+    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    assert cache is not None
+    encoded = []
+    real = cache._backend.encode_batch
+
+    def counting(pieces, **kw):
+        encoded.append(sum(len(p) for p in pieces))
+        return real(pieces, **kw)
+
+    cache._backend.encode_batch = counting
+    texts = _turns(6)
+    for text in texts:
+        assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
+    assert cache.enabled
+    # a later turn encodes only the characters the previous turn did not have
+    for n, prev, text in zip(encoded[1:], texts, texts[1:]):
+        assert n <= len(text) - len(prev) + len("and then</think>answer 0<|im_end|>")
+
+
+def test_not_created_for_stripping_added_tokens():
+    assert ptc.PrefixTokenCache.maybe_create(_tokenizer(rstrip=True)) is None
+
+
+def test_eviction_keeps_ids_exact(monkeypatch):
+    monkeypatch.setattr(ptc, "MAX_TOKENS", 2000)
+    tok = _tokenizer()
+    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    assert cache is not None
+    for text in _turns(8) + _turns(3):
+        assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
+    assert cache._tokens <= 2000 or len(cache._entries) == 1
+
+
+def test_superseded_turn_is_dropped():
+    tok = _tokenizer()
+    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    assert cache is not None
+    a, b = _turns(5), [t.replace("user the", "user an") for t in _turns(5)]
+    for x, y in zip(a, b):  # two interleaved conversations
+        assert cache.encode(x) == tok.encode(x, add_special_tokens=False)
+        assert cache.encode(y) == tok.encode(y, add_special_tokens=False)
+    # one entry per conversation, and the bookkeeping matches what is kept
+    assert len(cache._entries) == 2
+    assert cache._tokens == sum(len(ids) for ids, _ in cache._entries.values())
+    assert {e for e, _ in cache._by_digest.values()} == set(cache._entries)
+    # a prompt sharing a dropped turn's tail is still encoded exactly
+    for text in a[:3] + b[:3]:
+        assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
+
+
+def _normalized_tokenizer(normalizer=None, specials=SPECIALS) -> TokenizersBackend:
+    """Added tokens marked normalized, as DeepSeek-V4.1's chat tokens are."""
+    vocab = {chr(c): i for i, c in enumerate(range(32, 127))}
+    bpe = Tokenizer(models.BPE(vocab=vocab, merges=[], unk_token=" "))
+    bpe.pre_tokenizer = pre_tokenizers.Whitespace()
+    if normalizer is not None:
+        bpe.normalizer = normalizer
+    bpe.add_special_tokens(
+        [AddedToken(s, normalized=i % 2 == 0) for i, s in enumerate(specials)]
+    )
+    return TokenizersBackend(tokenizer_object=bpe)
+
+
+@pytest.mark.parametrize(
+    "normalizer", [None, normalizers.Sequence([])], ids=["none", "empty"]
+)
+def test_normalized_added_tokens_under_identity_normalizer(normalizer):
+    tok = _normalized_tokenizer(normalizer)
+    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    assert cache is not None
+    for text in _turns(6):
+        assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
+    assert cache.enabled
+
+
+def test_not_created_for_normalized_tokens_under_a_real_normalizer():
+    tok = _normalized_tokenizer(normalizers.Lowercase())
+    assert ptc.PrefixTokenCache.maybe_create(tok) is None
+
+
+@pytest.mark.parametrize(
+    "specials",
+    [["<x>", "x>y"], ["<x>", "a<x>b"]],
+    ids=["suffix-is-prefix", "inside"],
+)
+def test_not_created_for_overlapping_normalized_tokens(specials):
+    tok = _normalized_tokenizer(specials=specials)
+    assert ptc.PrefixTokenCache.maybe_create(tok) is None
+
+
+def test_overlap_check():
+    assert not ptc._may_overlap(["｜DSML｜", "<think>", "</think>"])
+    assert ptc._may_overlap(["<x>", "x>y"])
+    assert ptc._may_overlap(["<x>", "a<x>b"])
+
+
+def _metaspace_tokenizer(pre_tokenizer) -> TokenizersBackend:
+    vocab = {chr(c): i for i, c in enumerate(range(32, 127))}
+    vocab["▁"] = len(vocab)
+    bpe = Tokenizer(models.BPE(vocab=vocab, merges=[], unk_token=" "))
+    bpe.pre_tokenizer = pre_tokenizer
+    bpe.add_special_tokens([AddedToken(s, normalized=False) for s in SPECIALS])
+    return TokenizersBackend(tokenizer_object=bpe)
+
+
+FIRST_SPLIT = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="first")
+
+
+@pytest.mark.parametrize(
+    "pre_tokenizer, cached",
+    [
+        (FIRST_SPLIT, False),
+        (pre_tokenizers.Sequence([pre_tokenizers.Punctuation(), FIRST_SPLIT]), False),
+        (pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="always"), True),
+    ],
+    ids=["first", "first-in-sequence", "always"],
+)
+def test_metaspace_prepend_scheme(pre_tokenizer, cached):
+    """prepend_scheme "first" adds "▁" to the first split of the whole input
+    only; a piece encoded on its own would get it too ("</s>foo" would become
+    "</s>▁foo"), so such a tokenizer gets no cache. "always" treats every
+    piece alike."""
+    tok = _metaspace_tokenizer(pre_tokenizer)
+    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    assert (cache is not None) == cached
+    if cache is not None:
+        for text in _turns(6):
+            assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
+
+
+CHAT_TEMPLATE = (
+    "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}"
+    "<|im_end|>{% endfor %}{% if add_generation_prompt %}"
+    "<|im_start|>assistant\n<think>{% endif %}"
+)
+
+
+def _conversations(n: int) -> list[list[ConversationMessage]]:
+    """A growing multi-turn chat; user text also contains added tokens."""
+    messages: list[ConversationMessage] = []
+    out = []
+    for i in range(n):
+        messages.append({"role": "user", "content": f"the and </think> {i} " * 40})
+        out.append(list(messages))
+        messages.append({"role": "assistant", "content": f"<think>x</think>and {i}"})
+    return out
+
+
+@pytest.fixture(scope="module")
+def model_config() -> ModelConfig:
+    return ModelConfig("facebook/opt-125m")
+
+
+@pytest.mark.parametrize(
+    ("min_chars", "entries"), [(1, 1), (1 << 30, 0)], ids=["cached", "too_short"]
+)
+def test_hf_chat_template_ids_equal_hf(model_config, monkeypatch, min_chars, entries):
+    """`HfRenderer` gets HF's chat ids through the cache, or through a plain
+    encode for prompts the cache skips."""
+    monkeypatch.setattr(ptc, "MIN_CHARS", min_chars)
+    tok = _tokenizer()
+    config = VllmConfig(
+        model_config=model_config, device_config=DeviceConfig(device="cpu")
+    )
+    renderer = HfRenderer(config, tok)
+    params = ChatParams(
+        chat_template=CHAT_TEMPLATE,
+        chat_template_kwargs={"add_generation_prompt": True},
+    )
+    try:
+        cache = renderer._prefix_token_cache
+        assert cache is not None
+        for conversation in _conversations(6):
+            expected = tok.apply_chat_template(
+                conversation,
+                chat_template=CHAT_TEMPLATE,
+                add_generation_prompt=True,
+                return_dict=False,
+            )
+            _, prompt = renderer.render_messages(conversation, params)
+            assert prompt.get("prompt_token_ids") == expected
+            _, prompt = asyncio.run(
+                renderer.render_messages_async(conversation, params)
+            )
+            assert prompt.get("prompt_token_ids") == expected
+        assert cache.enabled and len(cache._entries) == entries
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "sanitize_default"),
+    [
+        ({"truncation": True, "max_length": 64}, False),
+        ({"max_length": 0}, False),  # HF truncates to max_length when it is set
+        ({"return_dict": True}, False),
+        ({"sanitize_control_tokens": True}, False),
+        ({}, True),
+    ],
+    ids=[
+        "truncation",
+        "max_length_zero",
+        "return_dict",
+        "sanitize_control_tokens",
+        "sanitize_default",
+    ],
+)
+def test_hf_chat_template_encode_kwargs_bypass_cache(
+    model_config, kwargs, sanitize_default
+):
+    """Arguments, or a tokenizer default, that change how HF tokenizes the
+    chat skip the cache."""
+    tok = _tokenizer()
+    tok.sanitize_control_tokens = sanitize_default
+    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    assert cache is not None
+    for conversation in _conversations(3):
+        got = safe_apply_chat_template(
+            model_config,
+            tok,
+            conversation,
+            chat_template=CHAT_TEMPLATE,
+            prefix_token_cache=cache,
+            **kwargs,
+        )
+        expected = tok.apply_chat_template(
+            conversation,
+            chat_template=CHAT_TEMPLATE,
+            **{"return_dict": False, **kwargs},
+        )
+        assert got == expected
+    assert not cache._entries
