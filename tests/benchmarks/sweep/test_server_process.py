@@ -5,6 +5,7 @@ import os
 import signal
 import socket
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +15,38 @@ pytestmark = [
     pytest.mark.skip_global_cleanup,
     pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX process groups"),
 ]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_address"),
+    [
+        ([], "http://[::1]:8123"),
+        (["--port=8124"], "http://[::1]:8124"),
+        (["--host", "127.0.0.1"], "http://127.0.0.1:8123"),
+    ],
+)
+def test_server_address_uses_serve_config(
+    tmp_path: Path, overrides: list[str], expected_address: str
+) -> None:
+    config = tmp_path / "serve.yaml"
+    config.write_text("model: test-model\nhost: '::1'\nport: 8123\n", encoding="utf-8")
+    server = ServerProcess(
+        ["vllm", "serve", *overrides, "--config", str(config)],
+        [],
+        show_stdout=False,
+    )
+
+    assert server.server_address == expected_address
+
+
+def test_custom_server_config_does_not_set_sweep_address() -> None:
+    server = ServerProcess(
+        ["custom-server", "--config", "server.toml", "--port", "8123"],
+        [],
+        show_stdout=False,
+    )
+
+    assert server.server_address == "http://localhost:8123"
 
 
 @pytest.mark.parametrize("stop_kwargs", [{}, {"grace_period": 1.0}])
