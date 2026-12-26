@@ -800,3 +800,246 @@ def test_triton_unified_attention_per_token_head_scale(
     )
 
     torch.testing.assert_close(output_q, output_ref, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "attn_kwargs", "use_3d"),
+    [
+        pytest.param(
+            [(600, 600)],
+            {"window_size": (511, 0), "chunk_lookback": 1},
+            False,
+            id="chunked_local_prefill",
+        ),
+        pytest.param(
+            [(1, 600)],
+            {"window_size": (511, 0), "chunk_lookback": 1},
+            False,
+            id="chunked_local_decode_2d",
+        ),
+        pytest.param(
+            [(1, 600)],
+            {"window_size": (511, 0), "chunk_lookback": 1},
+            True,
+            id="chunked_local_decode_3d",
+        ),
+        pytest.param(
+            [(512, 512)],
+            {"rswa_window": 128, "rswa_prefix_lens": [128]},
+            False,
+            id="rswa_prefill",
+        ),
+        pytest.param(
+            [(1, 512)],
+            {"rswa_window": 128, "rswa_prefix_lens": [128]},
+            False,
+            id="rswa_decode_2d",
+        ),
+        pytest.param(
+            [(1, 512), (1, 384)],
+            {"rswa_window": 128, "rswa_prefix_lens": [128, 64]},
+            True,
+            id="rswa_decode_3d",
+        ),
+        pytest.param(
+            [(384, 384)],
+            {
+                "window_size": (127, 0),
+                "mm_prefix_range": [[(32, 351)]],
+                "mm_prefix_clamp_sliding_window": True,
+            },
+            False,
+            id="mm_prefix_clamp_sw",
+        ),
+        pytest.param(
+            [(384, 384)],
+            {
+                "window_size": (127, 0),
+                "chunk_lookback": 0,
+                "mm_prefix_range": [[(32, 351)]],
+                "mm_prefix_clamp_sliding_window": True,
+            },
+            False,
+            id="mm_prefix_clamp_sw_chunk0",
+        ),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attention_int4_masks(
+    seq_lens: list[tuple[int, int]],
+    attn_kwargs: dict,
+    use_3d: bool,
+):
+    """INT4 unified_attention enforces chunked local, R-SWA, and clamped mm masks."""
+    from vllm.utils.math_utils import next_power_of_2
+    from vllm.v1.attention.ops.int4_per_token_head import reshape_and_cache_int4
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+
+    num_query_heads, num_kv_heads = 8, 2
+    head_size = 128
+    block_size = 16
+    scale = head_size**-0.5
+
+    query_lens = [s[0] for s in seq_lens]
+    kv_lens = [s[1] for s in seq_lens]
+    blocks_per_seq = [(kv + block_size - 1) // block_size for kv in kv_lens]
+    total_blocks = sum(blocks_per_seq)
+    total_slots = total_blocks * block_size
+
+    query = torch.randn(
+        sum(query_lens), num_query_heads, head_size, dtype=torch.bfloat16
+    )
+    key_flat = torch.randn(total_slots, num_kv_heads, head_size, dtype=torch.bfloat16)
+    val_flat = torch.randn(total_slots, num_kv_heads, head_size, dtype=torch.bfloat16)
+    # Bias early vs late halves so mask mismatches produce large output errors.
+    val_flat[: total_slots // 2] += 1.0
+    val_flat[total_slots // 2 :] -= 1.0
+
+    key_cache_q = torch.zeros(
+        total_blocks, block_size, num_kv_heads, head_size // 2, dtype=torch.uint8
+    )
+    value_cache_q = torch.zeros_like(key_cache_q)
+    k_scale_cache = torch.zeros(
+        total_blocks, block_size, num_kv_heads, dtype=torch.float32
+    )
+    v_scale_cache = torch.zeros_like(k_scale_cache)
+    slot_mapping = torch.arange(total_slots, dtype=torch.int64)
+    reshape_and_cache_int4(
+        key=key_flat,
+        value=val_flat,
+        key_cache=key_cache_q,
+        value_cache=value_cache_q,
+        slot_mapping=slot_mapping,
+        k_scale_cache=k_scale_cache,
+        v_scale_cache=v_scale_cache,
+    )
+
+    def _deq(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+        full = torch.empty(*packed.shape[:-1], head_size, dtype=torch.float32)
+        full[..., 0::2] = (packed & 0xF).to(torch.float32)
+        full[..., 1::2] = ((packed >> 4) & 0xF).to(torch.float32)
+        bits = scales.view(torch.int32)
+        zp = (bits & 0xF).to(torch.float32)
+        sc = (bits & -16).view(torch.float32)
+        return (
+            single_rht((full - zp[..., None]) * sc[..., None], inverse=True) / head_size
+        ).to(torch.bfloat16)
+
+    key_cache_deq = _deq(key_cache_q, k_scale_cache)
+    value_cache_deq = _deq(value_cache_q, v_scale_cache)
+
+    block_tables = torch.zeros(len(seq_lens), max(blocks_per_seq), dtype=torch.int32)
+    cursor = 0
+    for req_idx, nblk in enumerate(blocks_per_seq):
+        block_tables[req_idx, :nblk] = torch.arange(
+            cursor, cursor + nblk, dtype=torch.int32
+        )
+        cursor += nblk
+
+    cu_query_lens = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
+        dim=0, dtype=torch.int32
+    )
+    kv_lens_t = torch.tensor(kv_lens, dtype=torch.int32)
+    rswa_prefix_list = attn_kwargs.get("rswa_prefix_lens")
+    rswa_prefix_t = (
+        torch.tensor(rswa_prefix_list, dtype=torch.int32)
+        if rswa_prefix_list is not None
+        else None
+    )
+    mm_ranges = attn_kwargs.get("mm_prefix_range")
+    mm_prefix_t = (
+        torch.tensor(mm_ranges, dtype=torch.int32) if mm_ranges is not None else None
+    )
+
+    seq_threshold_3d = None
+    num_segments = None
+    segm_output = None
+    segm_max = None
+    segm_expsum = None
+    if use_3d:
+        head_size_padded = next_power_of_2(head_size)
+        seq_threshold_3d = 64
+        num_segments = 16
+        segm_output = torch.empty(
+            (sum(query_lens), num_query_heads, num_segments, head_size_padded),
+            dtype=torch.float32,
+        )
+        segm_max = torch.empty(
+            (sum(query_lens), num_query_heads, num_segments), dtype=torch.float32
+        )
+        segm_expsum = torch.empty(
+            (sum(query_lens), num_query_heads, num_segments), dtype=torch.float32
+        )
+
+    window_size = attn_kwargs.get("window_size", (-1, -1))
+    rswa_window = attn_kwargs.get("rswa_window")
+    chunk_lookback = attn_kwargs.get("chunk_lookback", -1)
+    mm_prefix_clamp_sw = attn_kwargs.get("mm_prefix_clamp_sliding_window", False)
+
+    output_q = torch.empty_like(query)
+    unified_attention(
+        q=query,
+        k=key_cache_q,
+        v=value_cache_q,
+        out=output_q,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens_t,
+        max_seqlen_q=max(query_lens),
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        seq_threshold_3D=seq_threshold_3d,
+        num_par_softmax_segments=num_segments,
+        softmax_segm_output=segm_output,
+        softmax_segm_max=segm_max,
+        softmax_segm_expsum=segm_expsum,
+        mm_prefix_range=mm_prefix_t,
+        rswa_prefix_lens=rswa_prefix_t,
+        rswa_window=rswa_window,
+        kv_quant_mode=KVQuantMode.INT4_PER_TOKEN_HEAD,
+        k_scale_cache=k_scale_cache,
+        v_scale_cache=v_scale_cache,
+        chunk_lookback=chunk_lookback,
+        mm_prefix_clamp_sliding_window=mm_prefix_clamp_sw,
+    )
+
+    output_ref = torch.empty_like(query)
+    unified_attention(
+        q=query,
+        k=key_cache_deq,
+        v=value_cache_deq,
+        out=output_ref,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens_t,
+        max_seqlen_q=max(query_lens),
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        seq_threshold_3D=seq_threshold_3d,
+        num_par_softmax_segments=num_segments,
+        softmax_segm_output=segm_output,
+        softmax_segm_max=segm_max,
+        softmax_segm_expsum=segm_expsum,
+        mm_prefix_range=mm_prefix_t,
+        rswa_prefix_lens=rswa_prefix_t,
+        rswa_window=rswa_window,
+        chunk_lookback=chunk_lookback,
+        mm_prefix_clamp_sliding_window=mm_prefix_clamp_sw,
+    )
+
+    torch.testing.assert_close(output_q, output_ref, atol=5e-2, rtol=5e-2)
