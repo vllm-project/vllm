@@ -15,6 +15,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     circular_buffer_layer,
     make_kv_cache_group,
     mamba_layer,
+    sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
     _make_store_sending_thread,
@@ -89,7 +90,7 @@ def _make_bare_scheduler(
     scheduler._block_size = 16
     scheduler._hash_block_size = hash_block_size
     scheduler.enable_partial_hash_hits = enable_partial_hash_hits
-    scheduler.kv_cache_config = SimpleNamespace()
+    scheduler.kv_cache_config = SimpleNamespace(kv_cache_groups=(None, None))
     scheduler._store_group_ids = (0,)
     scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1}
     scheduler.load_specs = {}
@@ -1423,7 +1424,7 @@ def test_pending_partial_tail_emits_offload_only_reqmeta():
     assert req_meta.block_ids == ([0],)
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7]
+    assert scheduler._pinned_saves[store_job_id][0] == ([], [7])
     assert scheduler._gpu_block_pool.blocks[0].ref_cnt == 0
     assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 1
     tracker = scheduler._request_trackers["req-0"]
@@ -1524,7 +1525,8 @@ def test_finished_partial_tail_is_pre_pinned_as_store_job(
         )
     ] + [(1, 50, 44)]
     assert req_meta.store_job_id is not None
-    assert set(scheduler._pinned_saves[req_meta.store_job_id][0]) == {50, *expected}
+    pinned = scheduler._pinned_saves[req_meta.store_job_id][0]
+    assert (set(pinned[0]), pinned[1]) == (set(expected), [50])
     assert all(pool.blocks[i].ref_cnt == 1 for i in expected + [50])
     assert scheduler._finished_partial_tail_metas == {}
 
@@ -1772,7 +1774,7 @@ def test_resumed_prefill_claims_boundaries_past_prompt_length():
     assert meta.requests[0].boundary_puts == [(1, 7, 16), (1, 9, 32)]
     store_job_id = meta.requests[0].store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7, 9]
+    assert scheduler._pinned_saves[store_job_id][0] == ([], [7, 9])
 
 
 def test_boundary_state_job_pins_exact_blocks_once():
@@ -1794,7 +1796,7 @@ def test_boundary_state_job_pins_exact_blocks_once():
     ]
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7, 8, 9]
+    assert scheduler._pinned_saves[store_job_id][0] == ([], [7, 8, 9])
     assert [scheduler._gpu_block_pool.blocks[i].ref_cnt for i in (7, 8, 9)] == [
         1,
         1,
@@ -1854,7 +1856,7 @@ def test_store_job_pins_current_non_null_non_mamba_blocks():
     assert req_meta.block_ids == current_block_ids
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [8, 7, 2, 6]
+    assert scheduler._pinned_saves[store_job_id][0] == ([7, 2, 6], [8])
     assert pool.blocks[0].ref_cnt == 0
     assert pool.blocks[5].ref_cnt == 0
     assert [pool.blocks[i].ref_cnt for i in (21, 22, 23, 24, 25, 26)] == [
@@ -1940,7 +1942,7 @@ def test_decode_consumer_claims_only_decode_boundary_state():
     assert meta.requests[0].boundary_puts == [(1, 9, 16)]
     store_job_id = meta.requests[0].store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [9]
+    assert scheduler._pinned_saves[store_job_id][0] == ([], [9])
 
 
 def test_resumed_partial_tail_uses_exact_boundary():
@@ -2027,9 +2029,8 @@ def test_partial_tail_cow_block_is_referenced_for_the_job():
 
     store_job_id = meta.requests[0].store_job_id
     assert store_job_id is not None
-    # It leads the list, as in `pop_blocks_for_free`, so that the reversed free
-    # puts it last in eviction priority.
-    assert scheduler._pinned_saves[store_job_id][0] == [7]
+    # It is referenced in the Mamba group's pool, like the state it holds.
+    assert scheduler._pinned_saves[store_job_id][0] == ([], [7])
     assert pool.blocks[0].ref_cnt == 0
     assert pool.blocks[7].ref_cnt == 1
 
@@ -2108,8 +2109,12 @@ def store_scheduler() -> MooncakeStoreScheduler:
 
 def _pool_kv_manager(pool: BlockPool) -> Any:
     return SimpleNamespace(
-        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
-        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
+        touch_blocks_by_group=lambda groups: pool.touch(
+            [pool.blocks[bid] for ids in groups for bid in ids]
+        ),
+        free_blocks_by_group=lambda groups: pool.free_blocks(
+            [pool.blocks[bid] for ids in groups for bid in ids]
+        ),
     )
 
 
@@ -2364,6 +2369,185 @@ def test_failed_save_releases_hbm_only_after_every_worker_finishes():
         assert [block.ref_cnt for block in blocks] == [1 - rank, 1 - rank]
         assert store.batch_put_from_multi_buffers.call_count == 1
         assert sender._saved_offset.get(request.req_id, 0) == 0
+    assert not scheduler.has_pending_push_work()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("num_used_host_blocks", [0, 8, 20])
+def test_hisparse_save_pins_each_group_in_its_own_pool(num_used_host_blocks: int):
+    # HiSparse's host group (0) indexes a host pool larger than the GPU pool.
+    # Its blocks must be pinned there, not in the GPU pool: low IDs would pin
+    # unrelated GPU blocks and high IDs are out of the GPU pool's range.
+    from tests.v1.core.test_prefix_caching import (
+        HISPARSE_BLOCK_SIZE,
+        make_hisparse_kv_cache_manager,
+        make_request,
+    )
+    from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+    init_none_hash(sha256)
+    manager = make_hisparse_kv_cache_manager(16, 64, transfer_device_cache=True)
+    gpu_pool = manager.block_pool
+    host_pool = get_hisparse_coordinator(manager).get_host_block_pool()
+    assert host_pool is not None and host_pool is not gpu_pool
+    held_host_blocks = host_pool.get_new_blocks(num_used_host_blocks)
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        cache_config=CacheConfig(block_size=HISPARSE_BLOCK_SIZE),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+        ),
+    )
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler.LookupKeyClient"
+    ):
+        scheduler = MooncakeStoreScheduler(config, manager.kv_cache_config)
+    assert scheduler._store_group_ids == (0, 1)
+    scheduler.bind_kv_cache_manager(manager)
+
+    tokens = list(range(2 * HISPARSE_BLOCK_SIZE))
+    request = make_request("hisparse", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert manager.allocate_slots(request, len(tokens)) is not None
+    ids = manager.get_block_ids(request.request_id)
+    host_ids, gpu_ids = ids[0], [bid for group in ids[1:] for bid in group]
+    assert all(bid >= num_used_host_blocks for bid in host_ids)
+    if num_used_host_blocks == 8:
+        # In-range host IDs disjoint from the GPU indexer group's IDs.
+        assert all(bid < gpu_pool.num_gpu_blocks for bid in host_ids)
+        assert set(host_ids).isdisjoint(ids[1])
+
+    def ref_cnts(pool: BlockPool, block_ids: list[int]) -> list[int]:
+        return [pool.blocks[bid].ref_cnt for bid in block_ids]
+
+    gpu_before = [block.ref_cnt for block in gpu_pool.blocks]
+    scheduler.update_state_after_alloc(
+        request, manager.get_blocks(request.request_id), 0
+    )
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [NewRequestData.from_request(request, ids, tokens)]
+    output.num_scheduled_tokens = {request.request_id: len(tokens)}
+    output.total_num_scheduled_tokens = len(tokens)
+    output.kv_connector_block_state = KVConnectorBlockState(
+        req_ids={request.request_id},
+        resolve_block_ids=lambda _: ids,
+        boundary_state_offloads={},
+    )
+    store_job_id = scheduler.build_connector_meta(output).requests[0].store_job_id
+    assert store_job_id is not None
+
+    # Only the store groups' blocks gain a reference, each in its own pool.
+    assert ref_cnts(host_pool, host_ids) == [2] * len(host_ids)
+    expected_gpu = list(gpu_before)
+    for bid in ids[1]:
+        expected_gpu[bid] += 1
+    assert [block.ref_cnt for block in gpu_pool.blocks] == expected_gpu
+
+    # The pinned host blocks survive the request's own free.
+    manager.free(request)
+    assert ref_cnts(host_pool, host_ids) == [1] * len(host_ids)
+    scheduler.update_connector_output(_make_worker_output({store_job_id: 1}))
+    assert ref_cnts(host_pool, host_ids) == [0] * len(host_ids)
+    assert ref_cnts(gpu_pool, gpu_ids) == [0] * len(gpu_ids)
+    assert not scheduler.has_pending_push_work()
+    host_pool.free_blocks(held_host_blocks)
+    assert host_pool.get_num_free_blocks() == 63
+    assert gpu_pool.get_num_free_blocks() == 15
+
+
+@pytest.mark.cpu_test
+def test_shared_pool_multigroup_save_pins_and_releases_exact_refcnts():
+    # Multi-group hybrid layout sharing one GPU BlockPool (no HiSparse) must
+    # touch and free each group's blocks with exact refcounts.
+    from tests.v1.core.test_prefix_caching import (
+        make_kv_cache_manager,
+        make_request,
+    )
+
+    init_none_hash(sha256)
+    block_size = 16
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            make_kv_cache_group(
+                ["swa"],
+                sliding_window_layer(
+                    sliding_window=32,
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=256,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    gpu_pool = manager.block_pool
+    assert len(manager.coordinator.single_type_managers) == 2
+    assert all(
+        m.block_pool is gpu_pool for m in manager.coordinator.single_type_managers
+    )
+    initial_free = gpu_pool.get_num_free_blocks()
+
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        cache_config=CacheConfig(block_size=block_size),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+        ),
+    )
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler.LookupKeyClient"
+    ):
+        scheduler = MooncakeStoreScheduler(config, kv_cache_config)
+    assert scheduler._store_group_ids == (0, 1)
+    scheduler.bind_kv_cache_manager(manager)
+
+    tokens = list(range(2 * block_size))
+    request = make_request("hybrid", tokens, block_size, sha256)
+    assert manager.allocate_slots(request, len(tokens)) is not None
+    ids = manager.get_block_ids(request.request_id)
+    all_ids = [bid for group in ids for bid in group]
+    assert len(ids) == 2 and all(len(group) == 2 for group in ids)
+    assert len(set(all_ids)) == len(all_ids)
+
+    scheduler.update_state_after_alloc(
+        request, manager.get_blocks(request.request_id), 0
+    )
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [NewRequestData.from_request(request, ids, tokens)]
+    output.num_scheduled_tokens = {request.request_id: len(tokens)}
+    output.total_num_scheduled_tokens = len(tokens)
+    output.kv_connector_block_state = KVConnectorBlockState(
+        req_ids={request.request_id},
+        resolve_block_ids=lambda _: ids,
+        boundary_state_offloads={},
+    )
+    store_job_id = scheduler.build_connector_meta(output).requests[0].store_job_id
+    assert store_job_id is not None
+
+    assert [gpu_pool.blocks[bid].ref_cnt for bid in all_ids] == [2] * len(all_ids)
+    manager.free(request)
+    assert [gpu_pool.blocks[bid].ref_cnt for bid in all_ids] == [1] * len(all_ids)
+    assert gpu_pool.get_num_free_blocks() == initial_free - len(all_ids)
+
+    scheduler.update_connector_output(_make_worker_output({store_job_id: 1}))
+    assert [gpu_pool.blocks[bid].ref_cnt for bid in all_ids] == [0] * len(all_ids)
+    assert gpu_pool.get_num_free_blocks() == initial_free
     assert not scheduler.has_pending_push_work()
 
 
