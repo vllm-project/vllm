@@ -84,6 +84,7 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        external_req_id: str | None = None,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -262,6 +263,7 @@ class Request:
         # If True, request should be aborted immediately after being added to
         # the scheduler so the connector's request_finished hook runs.
         self.abort_immediately = abort_immediately
+        self.external_req_id = external_req_id
 
     @classmethod
     def from_engine_core_request(
@@ -291,6 +293,7 @@ class Request:
             reasoning_ended=request.reasoning_ended,
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
+            external_req_id=request.external_req_id,
             block_hashes=block_hashes,
         )
 

@@ -2745,6 +2745,17 @@ class EngineCoreProc(EngineCore):
     ) -> None:
         self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ERROR)
 
+    def abort_requests(self, request_ids: list[str]) -> None:
+        aborted = self.scheduler.finish_requests(
+            request_ids, RequestStatus.FINISHED_ABORTED
+        )
+        if aborted:
+            # The originating frontend handles its own internal-ID aborts locally.
+            supplied = set(request_ids)
+            self._send_abort_outputs(
+                [req for req in aborted if req.external_req_id in supplied]
+            )
+
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
         if self.vllm_config.aux_output_config.enabled:
             aborted_reqs = send_listed_abort_outputs(aborted_reqs, self.output_queue)
