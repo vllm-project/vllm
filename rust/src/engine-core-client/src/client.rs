@@ -321,6 +321,7 @@ impl AbortCause {
 #[derive(Debug, Clone)]
 pub(crate) struct AbortRequest {
     request_id: String,
+    channel_id: output_channel::OutputChannelId,
     cause: AbortCause,
 }
 

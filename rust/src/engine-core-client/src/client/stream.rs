@@ -258,6 +258,7 @@ impl Drop for EngineCoreOutputStream {
 
         let abort_req = AbortRequest {
             request_id: self.request_id.clone(),
+            channel_id: self.rx.channel_id.clone(),
             cause: AbortCause::current(),
         };
 
