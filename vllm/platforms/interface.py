@@ -255,6 +255,10 @@ class Platform:
 
         return cumem_available
 
+    def is_sleep_mode_graph_offload_available(self) -> bool:
+        """Whether this platform supports offloading the graph pool during sleep."""
+        return self.is_cuda_alike()
+
     def get_mem_allocator_instance(self) -> "MemAllocator":
         """Return the platform's sleep-mode memory allocator instance."""
         if self.is_cuda_alike():

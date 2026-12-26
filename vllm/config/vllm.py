@@ -922,7 +922,7 @@ class VllmConfig:
             and model_config.enable_sleep_mode
             and model_config.sleep_mode_backend == "cumem"
             and self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-            and current_platform.is_sleep_mode_available()
+            and current_platform.is_sleep_mode_graph_offload_available()
         )
 
     def _uses_breakable_cudagraph_by_default(self) -> bool:

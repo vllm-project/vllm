@@ -156,7 +156,7 @@ def test_platform_graph_pool_offload(monkeypatch):
         _enum = PlatformEnum.OOT
         device_type = "device"
 
-        def is_sleep_mode_available(self) -> bool:
+        def is_sleep_mode_graph_offload_available(self) -> bool:
             return True
 
         def get_mem_allocator_instance(self):
@@ -169,7 +169,7 @@ def test_platform_graph_pool_offload(monkeypatch):
     platform = DevicePlatform()
     with pytest.raises(RuntimeError, match="DevicePlatform"):
         Platform.get_mem_allocator_instance(platform)
-    assert not Platform.is_sleep_mode_available(platform)
+    assert not Platform.is_sleep_mode_graph_offload_available(platform)
 
     for mod in (device_allocator_mod, vllm_config_mod, cudagraph_pool):
         monkeypatch.setattr(mod, "current_platform", platform)
