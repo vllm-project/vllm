@@ -6,6 +6,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
@@ -373,12 +374,13 @@ def _resolve_kda_decode_backend(
     lower_bound: float | None,
 ) -> str:
     """Pick the decode kernels: FlashInfer's fused KDA decode (conv + SiLU, the
-    recurrence and the gated RMSNorm in one launch per layer) or the Triton
-    conv, recurrence and norm kernels. `backend` comes from
-    `additional_config.kda_decode_backend` (`--kda-decode-backend`: auto /
-    flashinfer / triton) and covers plain and draft-verify rows; `auto` picks
-    FlashInfer when it supports the layer. `query_len` is 1 for plain decode
-    rows and 1 + num_speculative_tokens for draft-verify rows."""
+    recurrence and the gated RMSNorm in one launch per layer), AITER's fused
+    draft-verify decode on ROCm, or the Triton conv, recurrence and norm
+    kernels. `backend` comes from `additional_config.kda_decode_backend`
+    (`--kda-decode-backend`: auto / flashinfer / triton) and covers plain and
+    draft-verify rows; `auto` picks FlashInfer, then AITER, when it supports
+    the layer. `query_len` is 1 for plain decode rows and
+    1 + num_speculative_tokens for draft-verify rows."""
     if backend not in ("auto", "flashinfer", "triton"):
         raise ValueError(f"Unsupported GLM-5.3 KDA decode backend: {backend}")
     if backend == "triton":
@@ -405,6 +407,17 @@ def _resolve_kda_decode_backend(
             "conv width 4, bfloat16 activations and conv state, a float32 or "
             "bfloat16 recurrent state and a bounded gate."
         )
+    if (
+        current_platform.is_rocm()
+        and query_len > 1
+        and state_dtype == torch.float32
+        and rocm_aiter_ops.is_kda_gluon_decode_available()
+    ):
+        logger.info_once(
+            "Using AITER fused KDA draft-verify decode (%d tokens per row).",
+            query_len,
+        )
+        return "aiter"
     return "triton"
 
 
@@ -589,10 +602,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             recurrent_state_dtype,
             self.kda_lower_bound,
         )
-        # FlashInfer's [3, width, P] fp32 conv weight and fp32 norm weight,
-        # built in process_weights_after_loading.
-        self._fi_conv_weight: torch.Tensor | None = None
-        self._fi_norm_weight: torch.Tensor | None = None
+        # The fused decode's [3, width, P] fp32 conv weight and fp32 norm
+        # weight, built in process_weights_after_loading.
+        self._fused_conv_weight: torch.Tensor | None = None
+        self._fused_norm_weight: torch.Tensor | None = None
 
         self.kda_prefill_conv = _resolve_kda_prefill_conv(
             additional_config.get("kda_prefill_conv", "auto")
@@ -872,26 +885,28 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
     @property
     def _norm_in_forward(self) -> bool:
-        """FlashInfer's fused decode applies o_norm itself, so with it
-        `_forward` returns normed output for every step type: a breakable CUDA
-        graph replays the code after `_forward` as captured, whatever the live
+        """The fused decodes apply o_norm themselves, so with them `_forward`
+        returns normed output for every step type: a breakable CUDA graph
+        replays the code after `_forward` as captured, whatever the live
         step."""
-        return self.kda_decode_backend == "flashinfer"
+        return self.kda_decode_backend in ("flashinfer", "aiter")
 
     def process_weights_after_loading(self) -> None:
-        """Build FlashInfer's conv and norm weights from the loaded weights;
-        reloads refill them in place."""
+        """Build the fused decode's conv and norm weights from the loaded
+        weights; reloads refill them in place."""
         if not self._norm_in_forward:
             return
         conv_weight = self.conv1d.weight.view(
             3, self.local_projection_size, self.conv_size
         )
         refill_derived(
-            self, "_fi_conv_weight", conv_weight.transpose(1, 2).contiguous()
+            self, "_fused_conv_weight", conv_weight.transpose(1, 2).contiguous()
         )
-        refill_derived(self, "_fi_norm_weight", self.o_norm.weight.float().contiguous())
+        refill_derived(
+            self, "_fused_norm_weight", self.o_norm.weight.float().contiguous()
+        )
 
-    def _flashinfer_decode_rows(
+    def _fused_decode_rows(
         self,
         metadata: GDNAttentionMetadata,
         qkv: torch.Tensor,
@@ -902,12 +917,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         conv_state: torch.Tensor,
         state: torch.Tensor,
     ) -> int:
-        """Runs the step's leading decode rows through FlashInfer's fused
-        decode and returns their token count (0 if it runs none). Without
-        speculative decoding these are the decode rows of decode and mixed
-        steps (vLLM orders decodes first); with it, every row of a step of
-        draft-verify rows only."""
-        if self.kda_decode_backend != "flashinfer":
+        """Runs the step's leading decode rows through the fused decode and
+        returns their token count (0 if it runs none). Without speculative
+        decoding these are the decode rows of decode and mixed steps (vLLM
+        orders decodes first); with it, every row of a step of draft-verify
+        rows only. AITER runs only draft-verify rows."""
+        if self.kda_decode_backend == "triton":
             return 0
         if self.num_spec:
             if (
@@ -920,6 +935,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             assert metadata.spec_state_indices_tensor is not None
             assert metadata.spec_query_start_loc is not None
             n = metadata.num_actual_tokens
+            if self.kda_decode_backend == "aiter":
+                return self._aiter_spec_decode(
+                    metadata, qkv, g1, beta, g2, out, conv_state, state
+                )
             self._flashinfer_decode(
                 x=qkv,
                 conv_state=conv_state,
@@ -967,11 +986,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         the recurrence and the gated RMSNorm, written into `output`. Rows
         with a non-positive slot are null rows. With `query_start_loc` the
         rows are draft-verify rows (`state_indices` [N, 1 + num_spec])."""
-        assert self._fi_conv_weight is not None
-        assert self._fi_norm_weight is not None
+        assert self._fused_conv_weight is not None
+        assert self._fused_norm_weight is not None
         kwargs = dict(
             x=x,
-            weight=self._fi_conv_weight,
+            weight=self._fused_conv_weight,
             conv_state=conv_state,
             raw_gate=raw_gate,
             raw_beta=raw_beta,
@@ -979,7 +998,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             dt_bias=self.dt_bias,
             state=state,
             output_gate=output_gate,
-            norm_weight=self._fi_norm_weight,
+            norm_weight=self._fused_norm_weight,
             lower_bound=self.kda_lower_bound,
             norm_eps=self.o_norm.eps,
             output=output,
@@ -993,6 +1012,59 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 num_accepted_tokens=num_accepted_tokens,
                 **kwargs,
             )
+
+    def _aiter_spec_decode(
+        self,
+        metadata: GDNAttentionMetadata,
+        qkv: torch.Tensor,
+        g1: torch.Tensor,
+        beta: torch.Tensor,
+        g2: torch.Tensor,
+        out: torch.Tensor,
+        conv_state: torch.Tensor,
+        state: torch.Tensor,
+    ) -> int:
+        """AITER's fused draft-verify decode of a spec-only step, written
+        into `out`. Returns its token count, or 0 where AITER cannot address
+        the state pool."""
+        # AITER addresses state slots in whole [K] rows.
+        if state.stride(0) % state.shape[-1]:
+            logger.info_once(
+                "KDA recurrent state slot stride %d is not a multiple of %d: "
+                "AITER fused KDA decode skipped.",
+                state.stride(0),
+                state.shape[-1],
+            )
+            return 0
+        assert self._fused_conv_weight is not None
+        assert self._fused_norm_weight is not None
+        assert metadata.spec_query_start_loc is not None
+        n = metadata.num_actual_tokens
+        q, k, v = (
+            x.unflatten(-1, (self.local_num_heads, self.head_dim)).unsqueeze(0)
+            for x in qkv.split(self.local_projection_size, dim=-1)
+        )
+        rocm_aiter_ops.kda_fused_recurrent_spec_decode(
+            q=q,
+            k=k,
+            v=v,
+            g=g1,
+            beta=beta,
+            A_log=self.A_log.view(-1),
+            dt_bias=self.dt_bias,
+            lower_bound=self.kda_lower_bound,
+            initial_state=state,
+            cu_seqlens=metadata.spec_query_start_loc[: metadata.num_spec_decodes + 1],
+            ssm_state_indices=metadata.spec_state_indices_tensor,
+            num_accepted_tokens=metadata.num_accepted_tokens,
+            conv_state=conv_state,
+            conv_weight=self._fused_conv_weight,
+            out_gate=g2[:n].unsqueeze(0),
+            norm_weight=self._fused_norm_weight,
+            norm_eps=self.o_norm.eps,
+            out=out[:, :n],
+        )
+        return n
 
     def _flashinfer_prefill(
         self,
@@ -1155,7 +1227,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
         conv_bias = self.conv1d.bias
 
-        num_fused_decodes = self._flashinfer_decode_rows(
+        num_fused_decodes = self._fused_decode_rows(
             attn_metadata_narrowed,
             qkv_proj_states,
             g1,
