@@ -41,9 +41,7 @@ pub(crate) fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, 
     let value: Value = serde_json::from_str(value)
         .map_err(|error| ArgsJsonError::Malformed(format!("invalid JSON: {error}")))?;
     let Some(object) = value.as_object() else {
-        return Err(ArgsJsonError::Malformed(format!(
-            "expected a JSON object, got `{value}`"
-        )));
+        return Err(ArgsJsonError::Malformed("expected a JSON object".into()));
     };
     // From the parsed value rather than the string, so an error carries no
     // position in a JSON object the user never wrote.
