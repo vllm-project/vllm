@@ -603,6 +603,13 @@ class SimpleCPUOffloadScheduler:
     ]:
         """Prepare store specs for the store event."""
         if self._lazy_mode:
+            # Let in-flight stores release their GPU blocks before an idle
+            # step pins replacements and blocks admission again.
+            if (
+                not scheduler_output.total_num_scheduled_tokens
+                and self._store_event_to_blocks
+            ):
+                return [], [], [], None
             return self._prepare_lazy_store_specs()
         else:
             return self._prepare_eager_store_specs(scheduler_output)

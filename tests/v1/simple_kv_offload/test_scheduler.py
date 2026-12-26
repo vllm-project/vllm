@@ -1493,6 +1493,55 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     gpu_pool.free_blocks(fillers)
 
 
+@pytest.mark.cpu_test
+def test_idle_lazy_stores_do_not_starve_waiting_prefill() -> None:
+    """Completing a store must let the next full-pool prefill start."""
+    config = _make_vllm_config()
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "num_cpu_blocks": 3,
+        "lazy_offload": True,
+    }
+    # Four usable GPU blocks and two usable CPU blocks, excluding null blocks.
+    engine = create_scheduler(
+        config, num_blocks=5, kv_cache_config=_make_kv_cache_config(5)
+    )
+
+    def step(completed: int = -1) -> SimpleCPUOffloadMetadata:
+        output = engine.schedule()
+        ids = list(output.num_scheduled_tokens)
+        engine.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=ids,
+                sampled_token_ids=[[99] for _ in ids],
+                kv_connector_output=KVConnectorOutput(
+                    kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+                        completed_store_events={completed: 1} if completed >= 0 else {},
+                    ),
+                ),
+            ),
+        )
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, SimpleCPUOffloadMetadata)
+        return meta
+
+    engine.add_request(make_request(4, extra_tokens=0))
+    assert step().store_event < 0
+    engine.add_request(make_request(3, extra_tokens=0))
+    store = step()
+    assert len(store.store_gpu_blocks) == 1
+
+    # The last request needs all four blocks. Report the first copy one
+    # step later, as the worker can do when the store is asynchronous.
+    waiting = make_request(4, extra_tokens=0)
+    engine.add_request(waiting)
+    idle = step(store.store_event)
+    assert waiting.status == RequestStatus.WAITING
+    step(idle.store_event)
+    assert waiting.is_finished()
+
+
 # ---------------------------------------------------------------------------
 # Test 3: LRU eviction order
 # ---------------------------------------------------------------------------
