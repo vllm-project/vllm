@@ -231,3 +231,28 @@ Still open: the original reported workload and speculative/hybrid-model
 configuration remain out of scope by design (see validation guard in
 `scheduler.py`); multi-GPU and model-quality validation remain undone; this
 round's fixes have not yet had independent maintainer review.
+
+## mypy and a test regression it caught, December 2026 (commit `982d483d24`)
+
+Installed mypy 1.20.2 (pinned to match `.pre-commit-config.yaml`) and ran it
+against every file this PR touches, following `tools/pre_commit/mypy.py`'s own
+grouping. Of 21 errors surfaced, only one was in code this PR added -
+`scheduler.py`'s admission sort key closed over `self.adaptive_prefill`
+inside a lambda, where mypy can't carry forward the enclosing `is not None`
+narrowing - fixed by capturing `last_progress` in a local first. The other 20
+are pre-existing, on lines this PR's diff never touches, and were left alone.
+Two more real findings were in this PR's own tests (a missing annotation, a
+dict-item type mismatch) and were fixed with explicit annotations.
+
+Fixing the second one required actually running
+`test_adaptive_prefill_benchmark.py`, which this session had never done. It
+turned out to have been broken since `f60459d` added
+`--warmup-long-requests`: the test's `SimpleNamespace` fixture was never
+updated, so every `TestStreamingBenchmark` case failed with `AttributeError`.
+Fixed the fixture, and updated two stale hardcoded expectations in
+`test_context_cost_mismatch` that this session's own controller fixes had
+shifted without anyone re-running this file to notice. All 5 tests in it now
+pass.
+
+Still not run: `markdownlint-cli2` (needs Node.js, not installed in this
+sandbox) remains unverified.
