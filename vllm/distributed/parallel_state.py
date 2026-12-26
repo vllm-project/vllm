@@ -1784,6 +1784,10 @@ def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
     return comm is not None and comm.registers_graph_buffers
 
 
+# True inside `graph_capture`. Cheaper to read than asking the device.
+IN_GRAPH_CAPTURE = False
+
+
 @contextmanager
 def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None):
     """`graph_capture` is a context manager which should surround the code that
@@ -1818,7 +1822,12 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
         pp.graph_capture(context),
         dp.graph_capture(context),
     ):
-        yield context
+        global IN_GRAPH_CAPTURE
+        outer, IN_GRAPH_CAPTURE = IN_GRAPH_CAPTURE, True
+        try:
+            yield context
+        finally:
+            IN_GRAPH_CAPTURE = outer
 
 
 logger = init_logger(__name__)

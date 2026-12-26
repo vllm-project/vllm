@@ -35,7 +35,11 @@ from vllm.config import (
     VllmConfig,
     get_current_vllm_config,
 )
-from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_world_size,
+    parallel_state,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.mxfp8.aiter import (
@@ -115,6 +119,7 @@ from vllm.models.minimax_m3.amd import (
     akr_config,
     akr_gemm,
     akr_moe,
+    gfx942_decode,
 )
 from vllm.models.minimax_m3.amd.glue import M3Glue
 from vllm.models.minimax_m3.amd.glue.carry import Mxfp8Carry
@@ -661,12 +666,17 @@ class MiniMaxM3Attention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
+        gfx942_decode.prepare_projections(self)
 
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor | QuantizedActivation,
     ) -> torch.Tensor:
+        if parallel_state.IN_GRAPH_CAPTURE:
+            out = gfx942_decode.try_forward(self, positions, hidden_states)
+            if out is not None:
+                return out
         qkv, _ = self.qkv_proj(hidden_states)
         # Fused per-head Gemma QK-norm + partial NeoX RoPE on q/k, in place (dense
         # mode: no index branch, no KV-cache insert). Matches nvidia/model.py and
