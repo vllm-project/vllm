@@ -53,6 +53,11 @@ vllm serve s3://core-llm/Llama-3-8b \
 
 ## Model-specific checkpoint selection
 
+If a checkpoint contains `consolidated*.safetensors`, `runai_streamer` selects
+only those files, matching the default loader for Mistral models. This avoids
+loading a second copy of the weights from Hugging Face shards in the same
+directory or object storage prefix.
+
 For models exposing `is_unused_checkpoint_weight`, `runai_streamer` skips
 safetensors files containing only unused weights before streaming. It uses the
 same model-owned rule as the default loader, including MTP draft models with
@@ -61,8 +66,9 @@ this hook; it does not assume a particular MTP tensor prefix.
 Object-storage checkpoints use `model.safetensors.index.json` and verify excluded
 shards against their safetensors headers before streaming. Mixed shards remain
 included. Missing or inconsistent metadata retains the original file list.
-Models without a selection rule keep all files. Distributed streaming with
-pipeline parallelism also retains the full file list. This optimization does
+Models without a selection rule keep all files in the selected layout.
+Distributed streaming with pipeline parallelism also retains the full file list.
+This optimization does
 not change `runai_streamer_sharded`.
 
 ## Tunable parameters

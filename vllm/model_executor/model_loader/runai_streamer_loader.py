@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import fnmatch
 import json
 import os
 import posixpath
@@ -23,7 +24,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     filter_safetensors_files_by_weight_name,
     runai_safetensors_weights_iterator,
 )
-from vllm.transformers_utils.repo_utils import resolve_revision
+from vllm.transformers_utils.repo_utils import is_mistral_model_repo, resolve_revision
 from vllm.transformers_utils.runai_utils import (
     is_runai_obj_uri,
     list_safetensors,
@@ -31,6 +32,8 @@ from vllm.transformers_utils.runai_utils import (
 )
 
 logger = init_logger(__name__)
+
+_MISTRAL_PATTERN = "consolidated*.safetensors"
 
 
 def _get_remote_checkpoint_keys(files: list[str]) -> list[list[str]]:
@@ -193,6 +196,9 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             # `model_weights` can point to another repo than the one `revision` was
             # resolved for, which does not pin this one.
             revision = resolve_revision(model_name_or_path, revision)
+            if is_mistral_model_repo(model_name_or_path, revision=revision):
+                safetensors_pattern = _MISTRAL_PATTERN
+                index_file = "consolidated.safetensors.index.json"
 
         hf_folder = (
             model_name_or_path
@@ -206,6 +212,14 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             )
         )
         hf_weights_files = list_safetensors(path=hf_folder)
+        # Match the default loader even when the Hub cache contains both layouts.
+        consolidated = [
+            path
+            for path in hf_weights_files
+            if fnmatch.fnmatchcase(os.path.basename(path), _MISTRAL_PATTERN)
+        ]
+        if consolidated or safetensors_pattern == _MISTRAL_PATTERN:
+            hf_weights_files = consolidated
 
         if not is_local and not is_object_storage_path:
             download_safetensors_index_file_from_hf(
