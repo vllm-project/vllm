@@ -501,25 +501,38 @@ def select_fp8_moe_backend(
 
         return oracle.return_or_raise(requested_backend, AVAILABLE_BACKENDS)
 
-    # Handle explicit DeepGEMM FP8 configuration.
-    if envs.is_set("VLLM_USE_DEEP_GEMM") or envs.is_set("VLLM_MOE_USE_DEEP_GEMM"):
-        if not envs.VLLM_USE_DEEP_GEMM or not envs.VLLM_MOE_USE_DEEP_GEMM:
-            AVAILABLE_BACKENDS.remove(Fp8MoeBackend.DEEPGEMM)
-            AVAILABLE_BACKENDS.remove(Fp8MoeBackend.BATCHED_DEEPGEMM)
-        else:
-            backend = (
-                Fp8MoeBackend.BATCHED_DEEPGEMM
-                if activation_format.is_batched
-                else Fp8MoeBackend.DEEPGEMM
+    # Exporting the default-on flags must not bypass per-model exclusions.
+    deep_gemm_env_vars = [
+        name
+        for name in ("VLLM_USE_DEEP_GEMM", "VLLM_MOE_USE_DEEP_GEMM")
+        if envs.is_set(name)
+    ]
+    model_config = get_current_vllm_config().model_config
+    model_type = (
+        getattr(model_config.hf_text_config, "model_type", None)
+        if model_config is not None
+        else None
+    )
+    enabled = envs.VLLM_USE_DEEP_GEMM and envs.VLLM_MOE_USE_DEEP_GEMM
+    if not enabled or should_auto_disable_deep_gemm(model_type):
+        if enabled and deep_gemm_env_vars:
+            logger.warning_once(
+                "Ignoring %s for model_type=%r because DeepGEMM is "
+                "auto-disabled on this GPU; pass --moe-backend deep_gemm "
+                "to force DeepGEMM.",
+                ", ".join(deep_gemm_env_vars),
+                model_type,
             )
-            return oracle.return_or_raise(backend, AVAILABLE_BACKENDS)
-    elif (model_config := get_current_vllm_config().model_config) is not None and (
-        should_auto_disable_deep_gemm(
-            getattr(model_config.hf_text_config, "model_type", None)
+        for backend in (Fp8MoeBackend.DEEPGEMM, Fp8MoeBackend.BATCHED_DEEPGEMM):
+            if backend in AVAILABLE_BACKENDS:
+                AVAILABLE_BACKENDS.remove(backend)
+    elif deep_gemm_env_vars:
+        backend = (
+            Fp8MoeBackend.BATCHED_DEEPGEMM
+            if activation_format.is_batched
+            else Fp8MoeBackend.DEEPGEMM
         )
-    ):
-        AVAILABLE_BACKENDS.remove(Fp8MoeBackend.DEEPGEMM)
-        AVAILABLE_BACKENDS.remove(Fp8MoeBackend.BATCHED_DEEPGEMM)
+        return oracle.return_or_raise(backend, AVAILABLE_BACKENDS)
 
     # Handle explicit AITER FP8 configuration.
     if envs.is_set("VLLM_ROCM_USE_AITER") or envs.is_set("VLLM_ROCM_USE_AITER_MOE"):

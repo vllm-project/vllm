@@ -15,11 +15,12 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
+from transformers import LlamaConfig
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import KernelConfig, VllmConfig
+from vllm.config import KernelConfig, ModelConfig, VllmConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
@@ -121,6 +122,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
+from vllm.utils import deep_gemm
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 # oracle -> (select call, backend mapper, explicit runner backend, name used in
@@ -499,6 +501,140 @@ def test_fp8_aiter_env_selection(
             select()
         return
     assert select()[0] is expected
+
+
+@pytest.fixture
+def select_deepgemm(monkeypatch, default_vllm_config, tmp_path):
+    monkeypatch.delenv("VLLM_USE_DEEP_GEMM", raising=False)
+    monkeypatch.delenv("VLLM_MOE_USE_DEEP_GEMM", raising=False)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda family: family == 120
+    )
+    config = make_dummy_moe_config()
+    oracle = Fp8MoEKernelOracle(config)
+    backends = [
+        Fp8MoeBackend.DEEPGEMM,
+        Fp8MoeBackend.BATCHED_DEEPGEMM,
+        Fp8MoeBackend.TRITON,
+        Fp8MoeBackend.BATCHED_TRITON,
+    ]
+
+    def supported(cls, config, weight_key, activation_key, activation_format):
+        if cls.activation_format().is_superset(activation_format):
+            return True, None
+        return False, "incompatible activation format"
+
+    for backend in backends:
+        for cls in oracle.backend_to_kernel_cls(backend):
+            monkeypatch.setattr(cls, "is_supported_config", staticmethod(supported))
+
+    def select(model_type, moe_backend="auto", *, batched=False, triton_first=False):
+        if model_type is not None:
+            LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+            model = ModelConfig(model=str(tmp_path))
+            model.hf_text_config.model_type = model_type
+            default_vllm_config.model_config = model
+        config.moe_backend = moe_backend
+        if batched:
+            parallel = config.moe_parallel_config
+            parallel.use_ep = True
+            parallel.dp_size = 2
+            parallel.all2all_backend = "deepep_low_latency"
+        order = backends[::-1] if triton_first else backends
+        monkeypatch.setattr(
+            fp8_oracle, "_get_priority_backends", lambda *_: order.copy()
+        )
+        return select_fp8_moe_backend(config, None, None, allow_vllm_cutlass=True)[0]
+
+    return select
+
+
+@pytest.mark.parametrize(
+    "model_type,use_deep_gemm,use_moe_deep_gemm,moe_backend,expected",
+    [
+        ("qwen3_5_moe_text", None, None, "auto", Fp8MoeBackend.TRITON),
+        ("qwen3_5_moe_text", "1", None, "auto", Fp8MoeBackend.TRITON),
+        ("qwen3_5_moe_text", None, "1", "auto", Fp8MoeBackend.TRITON),
+        ("qwen3_5_moe_text", "1", "1", "auto", Fp8MoeBackend.TRITON),
+        ("qwen3_5_moe_text", "0", None, "auto", Fp8MoeBackend.TRITON),
+        ("qwen3_5_moe_text", "1", "0", "auto", Fp8MoeBackend.TRITON),
+        ("qwen3_5_moe_text", "1", None, "deep_gemm", Fp8MoeBackend.DEEPGEMM),
+        ("qwen3_moe", "1", None, "auto", Fp8MoeBackend.DEEPGEMM),
+        ("qwen3_moe", None, "1", "auto", Fp8MoeBackend.DEEPGEMM),
+        ("qwen3_moe", None, None, "auto", Fp8MoeBackend.TRITON),
+        (None, "0", "1", "auto", Fp8MoeBackend.TRITON),
+        (None, "1", "0", "auto", Fp8MoeBackend.TRITON),
+        (None, "1", None, "auto", Fp8MoeBackend.DEEPGEMM),
+        (None, "1", "0", "deep_gemm", Fp8MoeBackend.DEEPGEMM),
+    ],
+)
+def test_fp8_deepgemm_auto_disable_env_precedence(
+    model_type,
+    use_deep_gemm,
+    use_moe_deep_gemm,
+    moe_backend,
+    expected,
+    select_deepgemm,
+    monkeypatch,
+):
+    if use_deep_gemm is not None:
+        monkeypatch.setenv("VLLM_USE_DEEP_GEMM", use_deep_gemm)
+    if use_moe_deep_gemm is not None:
+        monkeypatch.setenv("VLLM_MOE_USE_DEEP_GEMM", use_moe_deep_gemm)
+    # Prefer DeepGEMM when testing removal and Triton when testing overrides.
+    triton_first = expected is Fp8MoeBackend.DEEPGEMM or model_type == "qwen3_moe"
+    assert (
+        select_deepgemm(model_type, moe_backend, triton_first=triton_first) is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "moe_backend,expected",
+    [
+        ("auto", Fp8MoeBackend.BATCHED_TRITON),
+        ("deep_gemm", Fp8MoeBackend.BATCHED_DEEPGEMM),
+    ],
+)
+def test_fp8_deepgemm_auto_disable_batched(
+    moe_backend, expected, select_deepgemm, monkeypatch
+):
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "1")
+    assert select_deepgemm("qwen3_5_moe_text", moe_backend, batched=True) is expected
+
+
+@pytest.mark.parametrize("value", [None, "0", "1"])
+def test_fp8_deepgemm_auto_disable_warning(
+    value, select_deepgemm, monkeypatch, caplog_vllm
+):
+    if value is not None:
+        monkeypatch.setenv("VLLM_USE_DEEP_GEMM", value)
+    assert select_deepgemm("kolibri1") is Fp8MoeBackend.TRITON
+    if value == "1":
+        assert any(
+            record.levelname == "WARNING"
+            and "VLLM_USE_DEEP_GEMM" in record.message
+            and "kolibri1" in record.message
+            and "--moe-backend deep_gemm" in record.message
+            for record in caplog_vllm.records
+        )
+    else:
+        assert "auto-disabled" not in caplog_vllm.text
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_fp8_deepgemm_auto_disable_explicit_global_disable(monkeypatch):
+    monkeypatch.delenv("VLLM_USE_DEEP_GEMM", raising=False)
+    monkeypatch.delenv("VLLM_MOE_USE_DEEP_GEMM", raising=False)
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "0")
+    monkeypatch.setattr(current_platform, "support_deep_gemm", lambda: True)
+    config = make_dummy_moe_config()
+    config.moe_backend = "deep_gemm"
+    deep_gemm.is_deep_gemm_supported.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="DEEPGEMM.*current device"):
+            select_fp8_moe_backend(config, None, None)
+    finally:
+        deep_gemm.is_deep_gemm_supported.cache_clear()
 
 
 def _oot_experts(weight_key) -> type[TritonExperts]:
