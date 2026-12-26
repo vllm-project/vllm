@@ -355,9 +355,9 @@ class SamplingParams(
     prompt_logprobs: int | None = None
     """Number of log probabilities to return per prompt token.
     When set to -1, return all `vocab_size` log probabilities.
-    On GPU, multimodal placeholder tokens outside the model's output vocabulary
-    retain their token IDs with score `-inf` and rank `vocab_size + 1`, including
-    in logits modes."""
+    On GPU and CPU, multimodal placeholders outside the model's output
+    vocabulary retain their token IDs with score `-inf` and rank
+    `vocab_size + 1`, including in logits modes."""
     prompt_logprob_token_ids: (
         Annotated[np.ndarray, GetPydanticSchema(lambda _, h: h(list[list[StrictInt]]))]
         | None
