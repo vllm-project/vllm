@@ -1947,6 +1947,62 @@ class TestMultiConnectorStats:
         # ExampleConnector should be skipped (returns None)
         assert "ExampleConnector" not in stats.data
 
+    @pytest.mark.cpu_test
+    def test_umbp_metrics_only_appear_for_reported_operations(self):
+        from functools import partial
+
+        from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+
+        from vllm.config import VllmConfig
+        from vllm.distributed.kv_transfer.kv_connector.v1.umbp.stats import (
+            UMBPStoreConnectorStats,
+        )
+
+        children = [
+            {"kv_connector": name, "kv_role": "kv_both"}
+            for name in ("UMBPStoreConnector", "NixlConnector")
+        ]
+        config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": children},
+        )
+        registry = CollectorRegistry()
+        metrics = MultiConnector.build_prom_metrics(
+            VllmConfig(kv_transfer_config=config),
+            {t: partial(t, registry=registry) for t in (Counter, Gauge, Histogram)},
+            ["model_name", "engine"],
+            {1: ["model", "1"]},
+        )
+
+        def umbp_samples():
+            return sorted(
+                (s.name, s.labels, s.value)
+                for family in registry.collect()
+                for s in family.samples
+                if s.name.startswith("vllm:umbp_transfer_")
+                and s.name.endswith("_total")
+            )
+
+        assert not umbp_samples()
+        nixl = NixlKVConnectorStats()
+        nixl.record_failed_transfer()
+        metrics.observe({"NixlConnector": nixl.to_dict()}, 1)
+        assert not umbp_samples()
+
+        umbp = UMBPStoreConnectorStats()
+        umbp.record("load", submitted=2, completed=1, num_bytes=4096)
+        metrics.observe(
+            {"NixlConnector": nixl.to_dict(), "UMBPStoreConnector": umbp.to_dict()}, 1
+        )
+        labels = {"model_name": "model", "engine": "1", "operation": "load"}
+        assert umbp_samples() == [
+            ("vllm:umbp_transfer_bytes_total", labels, 4096),
+            ("vllm:umbp_transfer_completed_total", labels, 1),
+            ("vllm:umbp_transfer_failed_total", labels, 0),
+            ("vllm:umbp_transfer_submitted_total", labels, 2),
+        ]
+
     def test_prom_metrics_passes_flat_data_to_children(self):
         child_metrics = MagicMock()
         metrics = object.__new__(MultiKVConnectorPromMetrics)

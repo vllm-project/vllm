@@ -31,12 +31,14 @@ deployment methods:
 
 ## Dashboard Contents
 
-Both platforms provide equivalent monitoring capabilities:
+Both platforms include the following dashboards.
 
 | Dashboard | Description |
 | --------- | ----------- |
 | **Performance Statistics** | Tracks latency, throughput, and performance metrics |
 | **Query Statistics** | Monitors request volume, query performance, and KPIs |
+
+Grafana also includes a [UMBP transfers dashboard](grafana/umbp_transfers.json).
 
 ## Quick Start
 

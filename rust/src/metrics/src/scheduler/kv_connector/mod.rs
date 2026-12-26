@@ -379,6 +379,46 @@ mod tests {
         .assert_eq(&connector_series());
     }
 
+    #[test]
+    fn multi_connector_umbp_series_appear_only_for_reported_operations() {
+        let metrics = Metrics::new();
+        let config = SchedulerSeriesConfig {
+            kv_connectors: &["UMBPStoreConnector".into(), "NixlConnector".into()],
+            ..Default::default()
+        };
+        let handles = metrics.scheduler.resolve_handles("model", 1, config);
+        let umbp_series = || {
+            metrics
+                .render()
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("vllm:umbp_transfer_"))
+                .sorted()
+                .join("\n")
+        };
+        let record = |payload: serde_json::Value| {
+            let bytes = rmp_serde::to_vec_named(&payload).unwrap();
+            handles.kv_connector.record(&rmp_serde::from_slice(&bytes).unwrap());
+        };
+
+        expect![[""]].assert_eq(&umbp_series());
+        record(serde_json::json!({"NixlConnector": nixl_stats()}));
+        expect![[""]].assert_eq(&umbp_series());
+
+        record(serde_json::json!({
+            "NixlConnector": nixl_stats(),
+            "UMBPStoreConnector": {
+                "load": {"submitted": 2, "completed": 1, "failed": 0, "num_bytes": 4096}
+            }
+        }));
+        expect![[r#"
+            vllm:umbp_transfer_bytes_total{model_name="model",engine="1",operation="load"} 4096
+            vllm:umbp_transfer_completed_total{model_name="model",engine="1",operation="load"} 1
+            vllm:umbp_transfer_failed_total{model_name="model",engine="1",operation="load"} 0
+            vllm:umbp_transfer_submitted_total{model_name="model",engine="1",operation="load"} 2"#]]
+        .assert_eq(&umbp_series());
+    }
+
     /// The configured connectors' series that Python creates at construction
     /// exist at zero from startup: every NIXL and Mooncake transfer series and
     /// the deprecated `transfer_type` offload series. Series Python creates on
