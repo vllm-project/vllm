@@ -471,6 +471,17 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
             },
         )
 
+    def test_gemma4_preserves_key_like_text_in_json_strings(self):
+        model_out = (
+            r'<|tool_call>call:search{query:"say \"hi\" {name:>10},repo:vllm",'
+            'limit:2}<tool_call|>'
+        )
+        result = parse_response(model_out, gemma4_template, prefix="")
+        self.assertEqual(
+            result["tool_calls"][0]["function"]["arguments"],
+            {"query": 'say "hi" {name:>10},repo:vllm', "limit": 2},
+        )
+
     def test_gemma4_complex_tool_call(self):
         model_out = (
             "<|channel>thought\nLet me call the tool.<channel|>"

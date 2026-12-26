@@ -359,16 +359,25 @@ fn extract_delimited(text: &str, open: &str, close: &str, captured: &mut Vec<Str
     out
 }
 
-/// Quote bare-identifier keys: Transformers' `(?<=[{,])(\w+):` → `"\1":`.
-///
-/// The Rust regex engine has no lookbehind, so the preceding `{` or `,` is
-/// matched and written back. Matches cannot overlap either way, so the rewrite is
-/// equivalent.
+/// Match whole JSON strings first so only bare keys outside them are quoted.
 fn quote_bare_keys(text: &str) -> String {
-    static BARE_KEY: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"([{,])(\w+):").expect("valid regex"));
+    static STRING_OR_KEY: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#""(?:\\.|[^"\\])*"|[{,](\w+):"#).expect("valid regex")
+    });
 
-    BARE_KEY.replace_all(text, r#"$1"$2":"#).into_owned()
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for captures in STRING_OR_KEY.captures_iter(text) {
+        if let Some(key) = captures.get(1) {
+            out.push_str(&text[start..key.start()]);
+            out.push('"');
+            out.push_str(key.as_str());
+            out.push('"');
+            start = key.end();
+        }
+    }
+    out.push_str(&text[start..]);
+    out
 }
 
 fn default_strip() -> bool {
@@ -446,6 +455,16 @@ mod tests {
             })
         );
         assert!(json.parse("{a:\u{1}}").is_err());
+    }
+
+    #[test]
+    fn json_preserves_key_like_text_in_quoted_strings() {
+        let json = parser("json", json!({"unquoted_keys": true}));
+        let input = r#"{query:"say \"hi\" {name:>10},repo:vllm",limit:2}"#;
+        assert_eq!(
+            json.parse(input).unwrap(),
+            json!({"query": "say \"hi\" {name:>10},repo:vllm", "limit": 2})
+        );
     }
 
     #[test]
