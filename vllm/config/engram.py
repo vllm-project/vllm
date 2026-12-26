@@ -62,6 +62,13 @@ class EngramConfig:
     rows on the host instead of allocating the table. Takes precedence over
     cpu_offload."""
 
+    disk_direct_io: bool = False
+    """Use Linux AIO for CUDA disk PLE. Fall back to buffered reads on I/O errors."""
+
+    disk_prefetch: Literal["off", "async", "packed"] = "off"
+    """Qwen4 NVIDIA disk PLE only. Read one known prompt chunk ahead.
+    Packed mode also assembles rows in predicted token order."""
+
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.
     Otherwise, each DP rank has a separate TP-sharded embedding replica."""
@@ -123,6 +130,10 @@ class EngramConfig:
 
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
+        if self.disk_direct_io and not self.disk_offload:
+            raise ValueError("disk_direct_io requires disk_offload=True")
+        if self.disk_prefetch != "off" and not self.disk_offload:
+            raise ValueError("disk_prefetch requires disk_offload=True")
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
@@ -175,6 +186,10 @@ class EngramConfig:
         if self.disk_offload:
             from vllm.platforms import current_platform
 
+            if self.disk_direct_io and not current_platform.is_cuda():
+                raise ValueError("disk_direct_io requires Qwen4Exp on CUDA")
+            if self.disk_prefetch != "off" and not current_platform.is_cuda():
+                raise ValueError("disk_prefetch requires Qwen4Exp on CUDA")
             if field != "ple_layer_ids" or not (
                 current_platform.is_cuda() or current_platform.is_xpu()
             ):
@@ -266,5 +281,11 @@ class EngramConfig:
         # The store only matters at startup; a per-launch path must not
         # invalidate the compile cache.
         return get_compile_factors(
-            self, {"peer_group_store", "peer_group_rdma_inflight"}
+            self,
+            {
+                "peer_group_store",
+                "peer_group_rdma_inflight",
+                "disk_prefetch",
+                "disk_direct_io",
+            },
         )

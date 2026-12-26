@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Literal, cast
 
+import numpy as np
 import pytest
 import torch
 from compressed_tensors.quantization import QuantizationArgs
@@ -80,6 +81,10 @@ from vllm.models.qwen4_exp.nvidia.ngram_embedding import (
     stage_host_rows,
 )
 from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpPLELayer
+from vllm.models.qwen4_exp.nvidia.ple_prefetch import (
+    Prediction,
+    plan_prefetch,
+)
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import with_gpu_sync_check
 from vllm.utils.torch_utils import weak_ref_tensor
@@ -1252,6 +1257,8 @@ def _make_ple_from_checkpoint(
     fmt: str,
     *,
     disk_offload: bool,
+    disk_direct_io: bool = False,
+    disk_prefetch: Literal["off", "async", "packed"] = "off",
     cpu_offload: bool = False,
     dp_shared_memory: bool = False,
     device: str = "cpu",
@@ -1271,6 +1278,8 @@ def _make_ple_from_checkpoint(
         load_config=SimpleNamespace(load_format="auto"),
         engram_config=EngramConfig(
             disk_offload=disk_offload,
+            disk_prefetch=disk_prefetch,
+            disk_direct_io=disk_direct_io,
             cpu_offload=cpu_offload,
             dp_shared_memory=dp_shared_memory,
         ),
@@ -1453,7 +1462,7 @@ def test_ple_pool_checkpoint_shards_and_cuda_graph(
         for source in ("disk", "host_memory")
         for fmt in ("bf16", "fp8", "nvfp4")
     ]
-    + [("pageable", "bf16")],
+    + [("pageable", "bf16"), ("async", "bf16"), ("packed", "nvfp4"), ("packed", "fp8")],
 )
 def test_host_staged_ple_matches_resident_table_under_graph_replay(
     monkeypatch, tmp_path, fmt, source
@@ -1467,14 +1476,15 @@ def test_host_staged_ple_matches_resident_table_under_graph_replay(
         monkeypatch,
         path,
         fmt,
-        disk_offload=source == "disk",
-        cpu_offload=source != "disk",
+        disk_offload=source in ("disk", "async", "packed"),
+        disk_prefetch=source if source in ("async", "packed") else "off",
+        cpu_offload=source in ("host_memory", "pageable"),
         device="cuda",
     )
     resident = _make_ple_from_checkpoint(
         monkeypatch, path, fmt, disk_offload=False, device="cuda"
     )
-    if source == "disk":
+    if source in ("disk", "async", "packed"):
         assert isinstance(gather.ngram_embedding, Qwen4ExpPLEDiskOffloadEmbedding)
         assert gather.ngram_embedding.weight.numel() == 0
     else:
@@ -1489,26 +1499,31 @@ def test_host_staged_ple_matches_resident_table_under_graph_replay(
     monkeypatch.setattr(gpu_sync_debug, "_SYNC_CHECK_MODE", "error")
     monkeypatch.setattr(gpu_sync_debug, "_sync_check_enabled", True)
 
-    def stage() -> None:
+    def stage(predict: bool = False) -> None:
+        prediction = None
+        if predict and source in ("async", "packed"):
+            prediction = Prediction(input_ids, query_start_loc, ngram_context)
         with_gpu_sync_check(stage_host_rows)(
             [(gather, gather.ngram_embedding)],
             input_ids,
             query_start_loc,
             ngram_context,
+            prediction,
         )
 
     def forward(module: Qwen4ExpNGramEmbedding) -> torch.Tensor:
         return module(hidden_states, input_ids, query_start_loc, ngram_context)
 
-    stage()
+    stage(predict=True)
     forward(gather)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         output = forward(gather).clone()
     for seed in range(2):
         torch.manual_seed(seed)
-        input_ids.copy_(torch.randint(1, 64, (8,)))
-        stage()
+        if seed or source not in ("async", "packed"):
+            input_ids.copy_(torch.randint(1, 64, (8,)))
+        stage(predict=not seed)
         graph.replay()
         expected = forward(resident)
         assert torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
@@ -1548,6 +1563,362 @@ def test_disk_offload_rejects_shards_it_cannot_serve_from_files(
         with pytest.raises(ValueError, match=error):
             module.load_weights(corrupt(tensors).items())
             embedding.quant_method.process_weights_after_loading(embedding)
+
+
+@pytest.mark.parametrize("mode", ["async", "packed"])
+def test_disk_prefetch_reuses_verified_rows_after_reordering(
+    monkeypatch, tmp_path, mode
+):
+    """Reordered hits survive loss of the file tail. A new row still needs I/O."""
+    path = tmp_path / "model.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    layer = _make_ple_from_checkpoint(
+        monkeypatch, path, "bf16", disk_offload=True, disk_prefetch=mode
+    )
+    embedding = layer.ngram_embedding
+    assert isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding)
+    prefetch = embedding.prefetch
+    assert prefetch is not None
+    predicted = torch.tensor([[0, 23], [1, 22], [2, 21]])
+    actual = torch.tensor([[2, 21], [4, 5], [0, 23], [1, 22]])
+    embedding.copy_ids_to_host(actual)
+    embedding.stage_rows(len(actual))
+    expected = embedding.staged_rows(len(actual)).clone()
+    prefetch.host[:3].copy_(predicted)
+    prefetch.submit(embedding, 3)
+    assert prefetch.pending is not None
+    prefetch.pending.result(timeout=10)
+    os.truncate(path, path.stat().st_size - 4)
+    embedding.copy_ids_to_host(actual)
+    embedding.stage_rows(len(actual))
+    assert torch.equal(embedding.staged_rows(len(actual)), expected)
+    with pytest.raises(ValueError, match="truncated at offset"):
+        embedding.stage_rows(len(actual))
+
+
+def test_disk_prefetch_read_failure_retries_live_ids(monkeypatch, tmp_path):
+    """A failed speculative read must not discard a valid, different live batch."""
+    path = tmp_path / "model.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    layer = _make_ple_from_checkpoint(
+        monkeypatch, path, "bf16", disk_offload=True, disk_prefetch="packed"
+    )
+    embedding = layer.ngram_embedding
+    assert isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding)
+    prefetch = embedding.prefetch
+    assert prefetch is not None
+    embedding.copy_ids_to_host(torch.tensor([[1, 2]]))
+    embedding.stage_rows(1)
+    expected = embedding.staged_rows(1).clone()
+    embedding.copy_ids_to_host(torch.tensor([[3, 4]]))
+    embedding.stage_rows(1)
+    embedding.copy_ids_to_host(torch.tensor([[1, 2]]))
+    os.truncate(path, path.stat().st_size - 4)
+    prefetch.host[:1].copy_(torch.tensor([[22, 23]]))
+    prefetch.submit(embedding, 1)
+    assert prefetch.pending is not None
+    with pytest.raises(ValueError, match="truncated at offset"):
+        prefetch.pending.result(timeout=10)
+    embedding.stage_rows(1)
+    assert prefetch.pending is None
+    assert torch.equal(embedding.staged_rows(1), expected)
+
+
+def test_disk_prefetch_plans_only_known_prompt_tokens():
+    """Exclude decode and padding. Cap the lookahead at the remaining prompt."""
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.states import RequestState
+
+    batch = SimpleNamespace(
+        has_prefill=True,
+        num_draft_tokens=0,
+        num_reqs=4,
+        is_prefilling_np=np.array([False, True, True, True, False]),
+        num_scheduled_tokens=np.array([1, 2, 2, 1]),
+        num_computed_prefill_tokens_np=np.array([6, 2, 1, 0]),
+        prefill_len_np=np.array([6, 4, 4, 5]),
+        idx_mapping_np=np.array([3, 2, 0, 1, -1]),
+    )
+    token_ids = torch.arange(24, device="cpu").view(4, 6)
+    state = SimpleNamespace(all_token_ids=SimpleNamespace(gpu=token_ids))
+
+    def plan():
+        return plan_prefetch(cast(InputBatch, batch), cast(RequestState, state), 2, 99)
+
+    future = plan()
+    assert future is not None
+    assert future.ids.tolist() == [3, 7]
+    assert future.context.tolist() == [[1, 2], [99, 6]]
+    assert future.offsets.tolist() == [0, 1, 2]
+    batch.num_draft_tokens = 1
+    assert plan() is None
+    batch.num_draft_tokens = 0
+    batch.has_prefill = False
+    assert plan() is None
+
+
+@pytest.mark.parametrize("mode", ["async", "packed"])
+def test_disk_prefetch_exact_and_prefix(monkeypatch, tmp_path, mode):
+    path = tmp_path / "table.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    layer = _make_ple_from_checkpoint(
+        monkeypatch, path, "bf16", disk_offload=True, disk_prefetch=mode
+    )
+    table = layer.ngram_embedding
+    assert isinstance(table, Qwen4ExpPLEDiskOffloadEmbedding)
+    job = table.prefetch
+    assert job is not None
+    ids = torch.tensor([[23, 1], [1, 23], [4, 7]])
+    table.copy_ids_to_host(ids)
+    table.stage_rows(3)
+    expected = table.staged_rows(3).clone()
+    for n in (3, 2):
+        job.host[:n].copy_(ids[:n])
+        job.submit(table, n)
+        table.stage_rows(3)
+        assert torch.equal(table.staged_rows(3), expected)
+
+
+@pytest.mark.parametrize("short_prediction", [False, True])
+def test_disk_prefetch_suffix(monkeypatch, tmp_path, short_prediction):
+    from vllm.models.qwen4_exp.nvidia import ple_prefetch
+
+    path = tmp_path / "table.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    table = _make_ple_from_checkpoint(
+        monkeypatch, path, "bf16", disk_offload=True, disk_prefetch="packed"
+    ).ngram_embedding
+    assert isinstance(table, Qwen4ExpPLEDiskOffloadEmbedding)
+    job = table.prefetch
+    assert job is not None
+    ids = torch.tensor([[1, 4], [3, 2], [3, 6]])
+    prediction, live = (ids[1:], ids) if short_prediction else (ids, ids[1:])
+    table.copy_ids_to_host(live)
+    table.stage_rows(len(live))
+    expected = table.staged_rows(len(live)).clone()
+    table.copy_ids_to_host(torch.zeros_like(live))
+    table.stage_rows(len(live))
+    copies = []
+    copy = ple_prefetch._copy
+
+    def observe(table, ticket, src, dst, size):
+        copies.append((src, dst, size))
+        copy(table, ticket, src, dst, size)
+
+    monkeypatch.setattr(ple_prefetch, "_copy", observe)
+    job.host[: len(prediction)].copy_(prediction)
+    job.submit(table, len(prediction))
+    table.copy_ids_to_host(live)
+    table.stage_rows(len(live))
+    assert copies == ([(0, 1, 2)] if short_prediction else [(1, 0, 2)])
+    assert torch.equal(table.staged_rows(len(live)), expected)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_disk_prefetch_does_not_wait_for_obsolete_io(monkeypatch, tmp_path, replace):
+    """A running stale read must not serialize an unrelated live gather."""
+    from threading import Event
+
+    from vllm.models.qwen4_exp.nvidia import ple_prefetch
+
+    path = tmp_path / "table.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    table = _make_ple_from_checkpoint(
+        monkeypatch, path, "bf16", disk_offload=True, disk_prefetch="packed"
+    ).ngram_embedding
+    assert isinstance(table, Qwen4ExpPLEDiskOffloadEmbedding)
+    job = table.prefetch
+    assert job is not None
+    table.copy_ids_to_host(torch.tensor([[2, 3]]))
+    table.stage_rows(1)
+    expected = table.staged_rows(1).clone()
+    table.copy_ids_to_host(torch.tensor([[4, 5]]))
+    table.stage_rows(1)
+    entered, release, expired = Event(), Event(), Event()
+    read = ple_prefetch._read
+
+    def slow_read(*args):
+        entered.set()
+        if not release.wait(5):
+            expired.set()
+        return read(*args)
+
+    monkeypatch.setattr(ple_prefetch, "_read", slow_read)
+    job.host[:1].copy_(torch.tensor([[8, 9]]))
+    job.submit(table, 1)
+    old = job.pending
+    assert old is not None
+    try:
+        assert entered.wait(5)
+        if replace:
+            job.submit(table, 1)
+        table.copy_ids_to_host(torch.tensor([[2, 3]]))
+        table.stage_rows(1)
+        assert torch.equal(table.staged_rows(1), expected)
+        assert not expired.is_set() and not old.done()
+        job.submit(table, 1)
+        assert job.pending is None
+    finally:
+        release.set()
+        old.result(timeout=10)
+    job.submit(table, 1)
+    assert job.pending is not None
+    job.pending.result(timeout=10)
+    table.stage_rows(1)
+    assert torch.equal(table.staged_rows(1), expected)
+
+
+def test_disk_prefetch_aborted_step(monkeypatch, tmp_path):
+    """A new prediction cancels queued work left by an abandoned step."""
+    from concurrent.futures import Future
+
+    path = tmp_path / "table.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    table = _make_ple_from_checkpoint(
+        monkeypatch, path, "bf16", disk_offload=True, disk_prefetch="packed"
+    ).ngram_embedding
+    assert isinstance(table, Qwen4ExpPLEDiskOffloadEmbedding)
+    job = table.prefetch
+    assert job is not None
+    ids = torch.tensor([[5, 9], [9, 1]])
+    table.copy_ids_to_host(ids)
+    table.stage_rows(2)
+    expected = table.staged_rows(2).clone()
+    pending = Future()
+    job.pending = pending
+    job.host[:2].copy_(ids)
+    job.submit(table, 2)
+    assert pending.cancelled()
+    table.stage_rows(2)
+    assert job.pending is None
+    assert torch.equal(table.staged_rows(2), expected)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_disk_direct_io_read_and_recovery(monkeypatch, tmp_path, fail):
+    """An incomplete read must never leak partially written rows into staging."""
+    import errno
+
+    fs = pytest.importorskip("vllm.fs_io_C")
+    if not hasattr(fs, "read_ple_rows"):
+        pytest.skip("Linux AIO extension is unavailable")
+    path = tmp_path / "table.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    table = _make_ple_from_checkpoint(
+        monkeypatch, path, "bf16", disk_offload=True, disk_direct_io=True
+    ).ngram_embedding
+    assert isinstance(table, Qwen4ExpPLEDiskOffloadEmbedding)
+    if not table._direct:
+        pytest.skip("O_DIRECT unavailable")
+    read = fs.read_ple_rows
+    calls = []
+
+    def observed(*args):
+        calls.append(len(args[-1]))
+        if fail:
+            args[-1].fill(255)
+            raise OSError(errno.EIO, "injected partial read")
+        return read(*args)
+
+    monkeypatch.setattr(fs, "read_ple_rows", observed)
+    ids = torch.tensor([[3, 5], [1, 3]])
+    table.copy_ids_to_host(ids)
+    table.stage_rows(2)
+    result = table.staged_rows(2).clone()
+    assert calls == [3]
+    assert table._direct is (not fail)
+    table._direct = False
+    table.stage_rows(2)
+    assert torch.equal(result, table.staged_rows(2))
+    assert calls == [3]
+
+
+def test_disk_direct_io_matches_buffered(monkeypatch, tmp_path):
+    path = tmp_path / "table.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    ids = torch.tensor([[23, 1], [0, 1], [1, 23]])
+    out = []
+    for direct in (False, True):
+        table = _make_ple_from_checkpoint(
+            monkeypatch, path, "bf16", disk_offload=True, disk_direct_io=direct
+        ).ngram_embedding
+        table.copy_ids_to_host(ids)
+        table.stage_rows(3)
+        out.append(table.staged_rows(3).clone())
+    assert torch.equal(*out)
+
+
+def test_disk_direct_io_boundary(tmp_path):
+    """Cover unaligned file offsets, page crossings, duplicates, and short EOF."""
+    fs_io_C = pytest.importorskip("vllm.fs_io_C")
+
+    if not hasattr(fs_io_C, "read_ple_rows") or not hasattr(os, "O_DIRECT"):
+        pytest.skip("Linux AIO extension is unavailable")
+    path = tmp_path / "rows.bin"
+    data = bytes(range(256)) + bytes(256) + bytes(reversed(range(256)))
+    path.write_bytes(bytes(4081) + data)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    except OSError as e:
+        pytest.skip(f"O_DIRECT unavailable on the test filesystem: {e}")
+    try:
+        fds = np.array([fd], dtype=np.int64)
+        bases = np.array([4081], dtype=np.int64)
+        shards = np.zeros(4, dtype=np.int64)
+        rows = np.empty((4, 256), np.uint8)
+        indices = np.array([0, 1, 1, 2], dtype=np.int64)
+        try:
+            fs_io_C.read_ple_rows(fds, bases, shards, indices, rows)
+        except OSError as e:
+            import errno
+
+            if e.errno in (errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM):
+                pytest.skip(f"Linux AIO unavailable: {e}")
+            raise
+        assert rows.tobytes() == data[:512] + data[256:]
+        with pytest.raises(ValueError, match="row counts"):
+            fs_io_C.read_ple_rows(fds, bases, shards, indices, rows[:1])
+        os.truncate(path, 4081 + len(data) - 1)
+        with pytest.raises(ValueError, match="truncated"):
+            fs_io_C.read_ple_rows(fds, bases, shards, indices, rows)
+    finally:
+        os.close(fd)
+
+
+def test_disk_direct_io_unsupported_filesystem(monkeypatch, tmp_path):
+    import errno
+
+    if not hasattr(os, "O_DIRECT"):
+        pytest.skip("requires O_DIRECT")
+    path = tmp_path / "table.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    original_open = os.open
+    attempts = []
+
+    def open_buffered_only(name, flags, *args, **kwargs):
+        if flags & os.O_DIRECT:
+            attempts.append(flags)
+            raise OSError(errno.EOPNOTSUPP, "direct I/O unavailable")
+        return original_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_buffered_only)
+    ids = torch.tensor([[2, 4], [1, 23]])
+    results = []
+    for direct in (False, True):
+        table = _make_ple_from_checkpoint(
+            monkeypatch, path, "bf16", disk_offload=True, disk_direct_io=direct
+        ).ngram_embedding
+        table.copy_ids_to_host(ids)
+        table.stage_rows(2)
+        results.append(table.staged_rows(2).clone())
+    assert attempts and torch.equal(*results)
+
+
+def test_disk_prefetch_requires_disk_offload():
+    with pytest.raises(ValueError, match="disk_direct_io requires disk_offload"):
+        EngramConfig(disk_direct_io=True)
+    with pytest.raises(ValueError, match="disk_prefetch requires disk_offload"):
+        EngramConfig(disk_prefetch="async")
 
 
 def test_disk_offload_fails_closed_on_truncation_and_reload(

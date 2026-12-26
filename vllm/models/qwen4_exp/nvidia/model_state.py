@@ -15,9 +15,11 @@ from vllm.v1.worker.gpu.states import RequestState
 
 from .ngram_embedding import (
     Qwen4ExpNGramEmbedding,
+    Qwen4ExpPLEDiskOffloadEmbedding,
     Qwen4ExpPLEHostStagedEmbedding,
     stage_host_rows,
 )
+from .ple_prefetch import plan_prefetch
 
 
 class Qwen4ExpModelState(MambaHybridModelState):
@@ -68,6 +70,12 @@ class Qwen4ExpModelState(MambaHybridModelState):
             and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
         ]
 
+        self.disk_prefetch_enabled = any(
+            isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding)
+            and embedding.prefetch is not None
+            for _, embedding in self.host_staged_modules
+        )
+
     def _prepare_ngram_context(
         self,
         input_batch: InputBatch,
@@ -112,11 +120,20 @@ class Qwen4ExpModelState(MambaHybridModelState):
         query_start_loc[num_reqs_padded + 1 :].copy_(input_batch.query_start_loc[-1])
         ngram_context = self._prepare_ngram_context(input_batch, req_states)
         if self.host_staged_modules:
+            prediction = None
+            if self.disk_prefetch_enabled:
+                prediction = plan_prefetch(
+                    input_batch,
+                    req_states,
+                    self.ngram_context_len,
+                    self.ngram_eos_token_id,
+                )
             stage_host_rows(
                 self.host_staged_modules,
                 input_batch.input_ids,
                 query_start_loc,
                 ngram_context,
+                prediction,
             )
         model_inputs.update(
             query_start_loc=query_start_loc,
