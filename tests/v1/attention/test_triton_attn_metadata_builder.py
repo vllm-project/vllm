@@ -162,6 +162,16 @@ def test_draft_decode_update_matches_fresh_build(builder_cls):
     assert torch.equal(metadata.query_start_loc, expected.query_start_loc)
 
 
+@pytest.mark.parametrize("builder_cls", TRITON_BUILDERS)
+def test_capture_leaves_the_shared_seq_lens_unchanged(builder_cls):
+    """All attention groups of a capture batch read one seq_lens buffer, e.g. the
+    FlashInfer groups of a target whose draft layers run on Triton."""
+    common_metadata = _draft_decode_batch([5, 9])
+    builder = _draft_builder(builder_cls, rswa_window=None)
+    builder.build_for_cudagraph_capture(common_metadata)
+    assert common_metadata.seq_lens.tolist() == [5, 9]
+
+
 # CDNA3 uses 64 segments until the 16-segment grid reaches about two programs per
 # CU: (2 * 304 - 1) // (16 * num_kv_heads) requests.
 @pytest.mark.skipif(

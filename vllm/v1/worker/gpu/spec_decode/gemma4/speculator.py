@@ -7,9 +7,12 @@ The Gemma4 assistant model runs all decoder layers per draft step
 with the target model via cross-model KV sharing.
 """
 
+import copy
+
 import torch.nn as nn
 
 from vllm.compilation.backends import set_model_tag
+from vllm.config import VllmConfig
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
@@ -46,18 +49,33 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         # No new KV slots are written, so positions and seq_lens stay fixed.
         return False
 
+    @property
+    def attn_vllm_config(self) -> VllmConfig:
+        # The draft reads the target's KV cache, so of the draft overrides only
+        # the attention backend applies.
+        if (backend := self.speculative_config.attention_backend) is None:
+            return self.vllm_config
+        config = copy.copy(self.vllm_config)
+        config.attention_config = copy.copy(config.attention_config)
+        config.attention_config.backend = backend
+        # A per-kind entry outranks `backend` in the selector, so the target's
+        # map would keep draft layers of those kinds on the target's backend.
+        # Rebound, not cleared: the shallow copy shares the dict with the target.
+        config.attention_config.backend_per_kind = {}
+        return config
+
     def load_draft_model(
         self,
         target_model: nn.Module,
         target_attn_layer_names: set[str],
     ) -> nn.Module:
-        # The draft keeps the target's model_config, with only the draft EPLB
-        # settings applied: Gemma4MTPModel reads its own config from
-        # speculative_config.draft_model_config, and pairing the dense draft
-        # with the target's parallel_config fails validation under expert
-        # parallelism.
+        # The draft keeps the target's model_config, with only the attention
+        # backend and draft EPLB settings applied: Gemma4MTPModel reads its own
+        # config from speculative_config.draft_model_config, and pairing the
+        # dense draft with the target's parallel_config fails validation under
+        # expert parallelism.
         draft_vllm_config = self.speculative_config.apply_draft_eplb_overrides(
-            self.vllm_config
+            self.attn_vllm_config
         )
         with set_model_tag("eagle_head"):
             draft_model = get_model(
