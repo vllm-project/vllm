@@ -39,6 +39,7 @@ from vllm.distributed.ec_transfer import (
     get_ec_transfer,
     has_ec_transfer,
 )
+from vllm.distributed.ep_collective_timing import EPCollectiveTimer
 from vllm.distributed.eplb.eplb_utils import override_envs_for_eplb
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
@@ -52,6 +53,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.parallel_state import (
     checkpoint_prepare_distributed_state,
     checkpoint_restore_distributed_state,
+    get_ep_group,
     get_pcp_group,
     get_pp_group,
     get_tp_group,
@@ -67,6 +69,7 @@ from vllm.distributed.weight_transfer import (
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.quantization.online.lm_head import (
     restore_quantized_lm_heads,
     share_source_lm_heads,
@@ -122,6 +125,7 @@ from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
+from vllm.v1.metrics.stats import ep_layer_types
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     DraftTokenIds,
@@ -137,6 +141,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     registers_kv_cache_memory,
 )
 from vllm.v1.worker.iteration_timing import (
+    EPWaitExchange,
     finish_iteration_timing,
     make_iteration_timer,
     start_iteration_timing,
@@ -539,6 +544,33 @@ class Worker(WorkerBase):
         finally:
             torch._C._accelerator_setAllocatorSettings(original_settings)
 
+    def _maybe_time_ep_collectives(self) -> None:
+        """Time EP dispatch and combine wherever iterations are timed.
+
+        With data parallelism the ranks also share these times to report each
+        rank's wait for the slowest. Runs before CUDA graph capture, so the
+        captured graphs include it.
+        """
+        if (
+            self.iteration_timer is None
+            or not self.parallel_config.enable_expert_parallel
+            or not current_platform.is_cuda()
+        ):
+            return
+        ep_group = get_ep_group()
+        if ep_group.world_size > 1:
+            layer_types = ep_layer_types(self.model_config.hf_text_config)
+            timer = EPCollectiveTimer(
+                self.device, max(1, self.parallel_config.num_ubatches), layer_types
+            )
+            ep_group.collective_timer = timer
+            self.iteration_timer.ep_collective_timer = timer
+            if self.parallel_config.data_parallel_size > 1:
+                self.iteration_timer.ep_waits = EPWaitExchange(
+                    layer_types,
+                    records_max_wait=self.parallel_config.data_parallel_rank == 0,
+                )
+
     @instrument(span_name="Init device")
     def init_device(self):
         if self.device_config.device_type == "cuda":
@@ -610,6 +642,7 @@ class Worker(WorkerBase):
                 self.local_rank,
                 current_platform.dist_backend,
             )
+            self._maybe_time_ep_collectives()
 
             warn_if_flashinfer_kernels_missing()
 
@@ -683,6 +716,9 @@ class Worker(WorkerBase):
         )
         with self._maybe_get_memory_pool_context(tag="runtime"):
             self.model_runner: GPUModelRunner = self._make_model_runner()
+        if self.iteration_timer is not None:
+            # The runner shares EP times in its DP sync.
+            self.model_runner.ep_waits = self.iteration_timer.ep_waits
         if self.rank == 0:
             # If usage stat is enabled, collect relevant info.
             report_usage_stats(self.vllm_config)
@@ -729,6 +765,20 @@ class Worker(WorkerBase):
                 runtime_allocation_context=self._maybe_get_memory_pool_context(
                     tag="runtime"
                 ),
+            )
+        timer = None
+        if self.iteration_timer is not None:
+            timer = self.iteration_timer.ep_collective_timer
+        if timer is not None:
+            # Before CUDA graph capture, which repeats the timed layers.
+            timer.set_layers(
+                [
+                    module.layer_name
+                    for module in self.model_runner.get_model().modules()
+                    if isinstance(module, MoERunner)
+                ],
+                getattr(self.model_config.hf_text_config, "layer_types", None),
+                self.vllm_config.observability_config.ep_timing_layers,
             )
 
         if (

@@ -677,10 +677,14 @@ class VllmConfig:
         # TODO: Drop this gate. Untimed iterations could be handled without the
         # config knowing which frontend, executor and engine process are in use.
         parallel_config = self.parallel_config
-        # With more API servers the frontend does not log iteration details.
-        frontend_logs = (
-            self.observability_config.enable_logging_iteration_details
-            and parallel_config._api_process_count == 1
+        # With more API servers the frontend does not log iteration details,
+        # but with DP+EP Prometheus still records the EP waits measured there.
+        frontend_logs = self.observability_config.enable_logging_iteration_details and (
+            parallel_config._api_process_count == 1
+            or (
+                parallel_config.data_parallel_size > 1
+                and parallel_config.enable_expert_parallel
+            )
         )
         # The worker ends a timed iteration in sample_tokens.
         worker_returns_records = (

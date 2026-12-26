@@ -5,6 +5,7 @@ import threading
 import torch
 
 from vllm import forward_context
+from vllm.distributed import parallel_state
 from vllm.forward_context import ForwardContext
 from vllm.utils.torch_utils import current_stream
 
@@ -13,6 +14,12 @@ _THREAD_ID_TO_CONTEXT: dict = {}
 _NUM_UBATCHES: int = 2
 _SCHEDULE: str | None = None
 _CURRENT_CONTEXTS: list["UBatchContext | None"] = []
+
+
+def _ep_collective_timer():
+    """The EP collective timer when this worker times iterations."""
+    ep_group = parallel_state._EP
+    return ep_group.collective_timer if ep_group is not None else None
 
 
 class UBatchContext:
@@ -99,6 +106,9 @@ class UBatchContext:
         assert current_stream() == self.current_stream
         assert not self.cpu_wait_event.is_set()
 
+        # Callers resume the timer once they are back on their stream.
+        if (timer := _ep_collective_timer()) is not None:
+            timer.pause(self.id)
         self.cpu_signal_event.set()
         self.cpu_wait_event.wait()
         self.cpu_wait_event.clear()
@@ -123,15 +133,29 @@ class UBatchContext:
         self.update_stream(self.compute_stream)
         self._wait_comm_done()
 
+    def _resume_ep_timer(self):
+        if (timer := _ep_collective_timer()) is not None:
+            timer.resume(self.id)
+
     def maybe_run_recv_hook(self):
         if self.recv_hook is not None:
+            # The hook ends the previous ubatch's collective; time it there.
+            owner = (self.id - 1) % _NUM_UBATCHES
+            timer = _ep_collective_timer()
+            if timer is not None:
+                timer.pause(self.id)
+                timer.resume(owner)
             self.recv_hook()
+            if timer is not None:
+                timer.pause(owner)
+                timer.resume(self.id)
             self.recv_hook = None
 
     def yield_(self):
         self.current_stream = current_stream()
         self._cpu_yield()
         self.update_stream(self.current_stream)
+        self._resume_ep_timer()
 
     def yield_and_switch_from_compute_to_comm(self):
         assert current_stream() == self.compute_stream
@@ -140,6 +164,7 @@ class UBatchContext:
         assert self.current_stream == self.compute_stream
         self.update_stream(self.comm_stream)
         self._wait_compute_done()
+        self._resume_ep_timer()
 
     def yield_and_switch_from_comm_to_compute(self, schedule: str | None = None):
         """With `schedule`, a no-op unless that schedule is running."""
@@ -151,6 +176,7 @@ class UBatchContext:
         assert self.current_stream == self.comm_stream
         self.update_stream(self.compute_stream)
         self._wait_comm_done()
+        self._resume_ep_timer()
 
 
 def dbo_enabled(schedule: str | None = None) -> bool:

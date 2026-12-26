@@ -64,6 +64,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.distributed.ep_collective_timing import EPCollectiveTimer
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
@@ -579,6 +580,9 @@ class GroupCoordinator:
 
         self.use_device_communicator = use_device_communicator
         self.device_communicator = None
+        # Set on the EP group of a worker that times iterations; see
+        # vllm/distributed/ep_collective_timing.py.
+        self.collective_timer: EPCollectiveTimer | None = None
         if self.world_size > 1 and _uses_nccl_symm_mem(self.device, self.device_group):
             # The NCCL symmetric-memory backend rendezvouses through the group's
             # NCCL communicator, which PyTorch creates on the first collective.

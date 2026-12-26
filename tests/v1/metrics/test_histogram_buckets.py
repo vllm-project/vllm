@@ -224,8 +224,10 @@ def test_bucket_family_keys():
         "request_num_preemptions",
         "request_tokens",
         "kv_cache_residency",
+        "ep_wait",
     } == BUCKET_FAMILY_KEYS
-    assert set(METRIC_FAMILIES.values()) == BUCKET_FAMILY_KEYS
+    # The ep_wait histograms are registered only with DP and EP enabled.
+    assert set(METRIC_FAMILIES.values()) | {"ep_wait"} == BUCKET_FAMILY_KEYS
 
 
 def collect_histogram_buckets() -> dict[str, list[float]]:

@@ -122,6 +122,13 @@ class ObservabilityConfig:
     step to only one of the API servers, so the stat loggers of any one
     server receive only part of the iterations."""
 
+    ep_timing_layers: list[int] | None = None
+    """Model layer indices whose EP dispatch and combine are timed with
+    `--enable-logging-iteration-details`. MoE layers among them are timed and
+    each layer type's times are scaled to all its MoE layers. A type without
+    a timed layer is not logged and its histograms stay empty. By default
+    every 8th MoE layer of each layer type is timed."""
+
     jit_monitor_mode: Literal["warn", "error"] = "warn"
     """How to handle post-warmup JIT compilation events."""
 
