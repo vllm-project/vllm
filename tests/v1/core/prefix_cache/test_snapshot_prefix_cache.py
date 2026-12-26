@@ -493,6 +493,28 @@ def test_attention_pool_frees_a_conversation_from_its_end():
     assert policy.visits <= 5 * n
 
 
+def test_a_hit_does_not_visit_the_conversations_that_share_it(monkeypatch):
+    """Thousands of conversations can share one system prompt."""
+    scheduler = _scheduler("fa", num_blocks=256)
+    system_prompt = [*range(4 * BS)]
+    for i in range(32):
+        _run(scheduler, _request(system_prompt + [1000 + i] * 2 * BS))
+    cache = _cache(scheduler)
+    assert max(len(node.children) for node in cache.nodes.values()) == 32
+    visits = []
+
+    class CountingDict(dict):
+        def __getitem__(self, key):
+            visits.append(key)
+            return super().__getitem__(key)
+
+    monkeypatch.setattr(cache, "nodes", CountingDict(cache.nodes))
+    scheduler.add_request(_request(system_prompt + [2000] * 2 * BS))
+    [request] = scheduler.schedule().scheduled_new_reqs
+    assert request.num_computed_tokens == 4 * BS
+    assert len(visits) < 8
+
+
 def test_window_pool_learns_that_a_step_starts():
     scheduler, window_pool, _ = _split_pools("swa", gid=1)
     block = _turn(scheduler, range(2 * BS + 1)).blocks[1][0]

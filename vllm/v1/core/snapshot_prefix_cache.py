@@ -389,8 +389,13 @@ class SnapshotCache:
             self.resumed[request] = node.position
             children = (self.nodes[key] for key in node.children)
             # At a fork, others are not the next turn of the same conversation.
-            if node.key not in self.forks and (
-                node.ends_turn or any(c.prompt_end == node.position for c in children)
+            if (
+                layout.saves_newer_states
+                and node.key not in self.forks
+                and (
+                    node.ends_turn
+                    or any(c.prompt_end == node.position for c in children)
+                )
             ):
                 is_behind = node.ends_turn and node.prompt_end < node.position
                 self.num_turns_from[is_behind] += 1
