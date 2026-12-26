@@ -3288,6 +3288,32 @@ def test_draft_model_enables_async_scheduling_by_default():
     assert cfg.scheduler_config.async_scheduling is True
 
 
+@pytest.mark.parametrize("runner", ["generate", "pooling"])
+def test_paligemma_prefills_in_one_step_without_kv_reuse(tmp_path: Path, runner: str):
+    """PaliGemma's whole prompt is one bidirectional block."""
+    from transformers import PaliGemmaConfig
+
+    PaliGemmaConfig(
+        architectures=["PaliGemmaForConditionalGeneration"]
+    ).save_pretrained(tmp_path)
+    model_config = ModelConfig(
+        model=str(tmp_path), runner=runner, skip_tokenizer_init=True, max_model_len=2048
+    )
+    assert not model_config.is_chunked_prefill_supported
+    assert not model_config.is_prefix_caching_supported
+
+    cfg = VllmConfig(
+        model_config=model_config, cache_config=CacheConfig(enable_prefix_caching=True)
+    )
+    assert not cfg.scheduler_config.enable_chunked_prefill
+    assert not cfg.cache_config.enable_prefix_caching
+
+    with pytest.raises(ValueError, match="does not support KV transfer connectors"):
+        VllmConfig(
+            model_config=model_config, cache_config=CacheConfig(kv_offloading_size=1)
+        )
+
+
 def test_dflash_allows_async_scheduling(tmp_path: Path):
     """DFlash must stay async-schedulable: it was the only parallel-drafting
     method excluded from the allowlist."""

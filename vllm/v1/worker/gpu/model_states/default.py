@@ -103,6 +103,11 @@ class DefaultModelState(ModelState):
             if self.mm_prefix_clamp_sliding_window
             else self.model_config.get_sliding_window()
         )
+        prompt_len = new_req_data.prompt_len
+        if self.model_config.mm_prefix_whole_prompt and (
+            sliding_window is None or prompt_len <= sliding_window
+        ):
+            return [(0, prompt_len - 1)]
         return compute_mm_prefix_ranges(
             new_req_data.mm_features,
             sliding_window=sliding_window,

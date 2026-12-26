@@ -18,6 +18,7 @@ short out the mask_mod on SM90 and clip bidirectional ranges on SM100.
 import numpy as np
 import pytest
 import torch
+from transformers import PaliGemmaConfig
 
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
@@ -270,6 +271,28 @@ def test_default_model_state_mm_prefix_ranges(backend):
     assert clamped_state.mm_prefix_ranges == {
         "req-0": [(3, 5), (7, 7 + sliding_window)]
     }
+
+
+def test_paligemma_range_is_the_whole_prompt(tmp_path):
+    """Every prompt token, not just the image, is one bidirectional block,
+    unless the prompt exceeds the sliding window."""
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    PaliGemmaConfig(
+        architectures=["PaliGemmaForConditionalGeneration"],
+        text_config={"model_type": "gemma2", "sliding_window": 12},
+    ).save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=2048
+        )
+    )
+    state = DefaultModelState(vllm_config, torch.nn.Module(), None, torch.device("cpu"))
+    image = _make_mm_feature("image", 0, 8)
+
+    for n in (12, 13):
+        state.add_request(0, _make_new_request_data(str(n), [image], list(range(n))))
+    assert state.mm_prefix_ranges == {"12": [(0, 11)], "13": [(0, 7)]}
 
 
 def test_molmo3_bidirectional_ranges_images_and_video():

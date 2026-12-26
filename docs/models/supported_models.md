@@ -929,6 +929,15 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`.
 
 !!! note
+    `PaliGemmaForConditionalGeneration` attends bidirectionally over the whole
+    prompt (image and prefix text), as in Transformers. Each prompt is
+    prefilled in one step, so `--max-num-batched-tokens` must be at least the
+    maximum model length, and its KV cache is not reused. Chunked prefill and
+    prefix caching are disabled for these models, and KV transfer connectors and
+    `--kv-offloading-size` are rejected. PaliGemma 2 prompts longer than the
+    sliding window (896 px checkpoints) are bidirectional only over the image.
+
+!!! note
     The official `openbmb/MiniCPM-V-2` doesn't work yet, so we need to use a fork (`HwwwH/MiniCPM-V-2`) for now.
     For more details, please see: <https://github.com/vllm-project/vllm/pull/4087#issuecomment-2250397630>
 
