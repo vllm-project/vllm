@@ -1261,7 +1261,8 @@ inline constexpr PrefillConfig kGfx1201PrefillConfigs[] = {
 
 // The tables, in Arch order.
 inline constexpr std::span<const PrefillConfig> kPrefillConfigs[] = {
-    kGfx1151PrefillConfigs, kGfx1150PrefillConfigs, kGfx1201PrefillConfigs};
+    kGfx1151PrefillConfigs, kGfx1150PrefillConfigs, kGfx1201PrefillConfigs,
+    kGfx1151PrefillConfigs};
 static_assert(std::size(kPrefillConfigs) == kNumArches);
 
 }  // namespace rdna

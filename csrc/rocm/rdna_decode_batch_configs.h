@@ -2044,7 +2044,7 @@ inline constexpr DecodeConfig kGfx1201DecodeBatchConfigs[] = {
 // The tables, in Arch order.
 inline constexpr std::span<const DecodeConfig> kDecodeBatchConfigs[] = {
     kGfx1151DecodeBatchConfigs, kGfx1150DecodeBatchConfigs,
-    kGfx1201DecodeBatchConfigs};
+    kGfx1201DecodeBatchConfigs, kGfx1151DecodeBatchConfigs};
 static_assert(std::size(kDecodeBatchConfigs) == kNumArches);
 
 }  // namespace rdna

@@ -23,11 +23,14 @@
 
 rdna::LaunchFn* rdna::decode_launchers(Arch arch) {
   static LaunchFn gfx1151[std::size(kGfx1151DecodeConfigs)] = {};
+  static LaunchFn gfx1100[std::size(kGfx1100DecodeConfigs)] = {};
   static LaunchFn gfx1150[std::size(kGfx1150DecodeConfigs)] = {};
   static LaunchFn gfx1201[std::size(kGfx1201DecodeConfigs)] = {};
   switch (arch) {
     case Arch::kGfx1151:
       return gfx1151;
+    case Arch::kGfx1100:
+      return gfx1100;
     case Arch::kGfx1150:
       return gfx1150;
     case Arch::kGfx1201:
@@ -38,11 +41,14 @@ rdna::LaunchFn* rdna::decode_launchers(Arch arch) {
 
 rdna::LaunchFn* rdna::decode_batch_launchers(Arch arch) {
   static LaunchFn gfx1151[std::size(kGfx1151DecodeBatchConfigs)] = {};
+  static LaunchFn gfx1100[std::size(kGfx1151DecodeBatchConfigs)] = {};
   static LaunchFn gfx1150[std::size(kGfx1150DecodeBatchConfigs)] = {};
   static LaunchFn gfx1201[std::size(kGfx1201DecodeBatchConfigs)] = {};
   switch (arch) {
     case Arch::kGfx1151:
       return gfx1151;
+    case Arch::kGfx1100:
+      return gfx1100;
     case Arch::kGfx1150:
       return gfx1150;
     case Arch::kGfx1201:
@@ -53,11 +59,14 @@ rdna::LaunchFn* rdna::decode_batch_launchers(Arch arch) {
 
 rdna::PrefillFn* rdna::prefill_launchers(Arch arch) {
   static PrefillFn gfx1151[std::size(kGfx1151PrefillConfigs)] = {};
+  static PrefillFn gfx1100[std::size(kGfx1151PrefillConfigs)] = {};
   static PrefillFn gfx1150[std::size(kGfx1150PrefillConfigs)] = {};
   static PrefillFn gfx1201[std::size(kGfx1201PrefillConfigs)] = {};
   switch (arch) {
     case Arch::kGfx1151:
       return gfx1151;
+    case Arch::kGfx1100:
+      return gfx1100;
     case Arch::kGfx1150:
       return gfx1150;
     case Arch::kGfx1201:
@@ -121,6 +130,9 @@ Table device_table() {
 #endif
 #ifdef VLLM_RDNA_ATTN_GFX1151
   if (is("gfx1151")) return table_of(Arch::kGfx1151);
+#endif
+#ifdef VLLM_RDNA_ATTN_GFX1100
+  if (is("gfx1100")) return table_of(Arch::kGfx1100);
 #endif
 #ifdef VLLM_RDNA_ATTN_GFX1152
   if (is("gfx1152")) return table_of(Arch::kGfx1150);
