@@ -182,3 +182,54 @@ def test_triton_finalize_masks_remote_experts(
     ).to(output.dtype)
     torch.testing.assert_close(output, expected, atol=0.015625, rtol=0.01)
     assert torch.isfinite(output).all()
+
+
+@pytest.mark.parametrize("round_routes", [False, True])
+@torch.inference_mode()
+def test_triton_finalize_int64_pointer_offsets(round_routes: bool) -> None:
+    """Offsets exceeding INT32_MAX must not overflow signed int32 arithmetic
+    in either the tiled or looped Triton finalize kernel."""
+    free_bytes, _ = torch.accelerator.get_memory_info()
+    if free_bytes < 6 * 1024**3:
+        pytest.skip("requires at least 6 GiB free GPU memory")
+
+    T, K, H = 65537, 8, 4096  # (T - 1) * K * H == 2^31
+    dtype = torch.bfloat16
+    routed = torch.ones((T, K, H), device="cuda", dtype=dtype)
+    routed[-1] = -2.0
+    weight = torch.ones(H, device="cuda", dtype=dtype)
+    topk_weights = torch.full((T, K), 0.25, device="cuda", dtype=torch.float32)
+    topk_weights[-1] = 0.5
+    output = torch.empty((T, H), device="cuda", dtype=dtype)
+
+    fused_post_expert_finalize(
+        routed,
+        weight,
+        topk_weights,
+        1e-6,
+        0.0,
+        False,
+        output,
+        round_routes=round_routes,
+    )
+    torch.accelerator.synchronize()
+
+    # For constant row x = c, rms_norm(x) = sign(c), so sum_k tw * sign(c)
+    torch.testing.assert_close(
+        output[0],
+        torch.full((H,), 2.0, device="cuda", dtype=dtype),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    torch.testing.assert_close(
+        output[-2],
+        torch.full((H,), 2.0, device="cuda", dtype=dtype),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    torch.testing.assert_close(
+        output[-1],
+        torch.full((H,), -4.0, device="cuda", dtype=dtype),
+        atol=1e-2,
+        rtol=1e-2,
+    )
