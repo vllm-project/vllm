@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from functools import partial
+from collections.abc import Callable
+from functools import partial, wraps
+from types import MethodType
 from typing import TYPE_CHECKING, Any, Literal, cast
+from weakref import proxy
 
 import regex as re
 import torch
@@ -59,11 +62,13 @@ from vllm.model_executor.layers.quantization.compressed_tensors.transform.linear
     get_linear_transform_schemes,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
-    find_matched_target,
+    ProjectionResolver,
     is_activation_quantization_format,
-    should_ignore_layer,
 )
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+from vllm.model_executor.layers.quantization.utils.config_utils import (
+    get_fused_shard_names,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
@@ -74,7 +79,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.utils import is_weights_pre_processed
+from vllm.model_executor.utils import (
+    check_weight_dtype,
+    is_plain_float,
+    is_weights_pre_processed,
+)
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
@@ -234,6 +243,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         self.quant_format = quant_format
         # Map from [target -> scheme]
         self.target_scheme_map = target_scheme_map
+        self.checkpoint_projections: set[str] = set()
         self.kv_cache_scheme = kv_cache_scheme
         self.config = config
         self.total_num_heads = total_num_heads
@@ -259,6 +269,37 @@ class CompressedTensorsConfig(QuantizationConfig):
 
     def get_name(self) -> QuantizationMethods:
         return "compressed-tensors"
+
+    def maybe_update_config(
+        self, model_name: str, hf_config=None, revision: str | None = None
+    ) -> None:
+        # A fused module may already be fused in the checkpoint. Read only
+        # the index or tensor headers, and only for path-dependent schemes.
+        self.checkpoint_projections.clear()
+        if not any(
+            "." in rule or rule.startswith("re:")
+            for rule in (*self.target_scheme_map, *self.ignore)
+        ):
+            return
+        from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+
+        from vllm.transformers_utils.config import get_safetensors_params_metadata
+        from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+
+        index = get_hf_file_to_dict(SAFE_WEIGHTS_INDEX_NAME, model_name, revision)
+        names = (index or {}).get("weight_map") or get_safetensors_params_metadata(
+            model_name, revision=revision
+        )
+        # Scales can be split even when the weights are stacked. Only the
+        # source weights determine which projections share a buffer.
+        for name in names:
+            name = name.replace(".base_layer.", ".")
+            module, _, field = name.rpartition(".")
+            if field in ("weight", "weight_packed"):
+                self.checkpoint_projections.add(module)
+            elif module.rsplit(".", 1)[-1] == "experts":
+                # Some models register the stacked matrix itself as a parameter.
+                self.checkpoint_projections.add(name)
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper: "WeightsMapper"):
         """Transform layer paths in config targets to match vLLM's naming.
@@ -295,6 +336,10 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         self.target_scheme_map = _apply_dict(self.target_scheme_map)
         self.ignore = _apply_list(self.ignore)
+        if self.checkpoint_projections:
+            self.checkpoint_projections = set(
+                hf_to_vllm_mapper.apply_list(list(self.checkpoint_projections))
+            )
         if self.kv_cache_scheme is not None:
             self.kv_cache_scheme = _apply_dict(self.kv_cache_scheme)
 
@@ -359,19 +404,6 @@ class CompressedTensorsConfig(QuantizationConfig):
                 self, layer, layer_name=prefix
             )
         return None
-
-    def _add_fused_moe_to_target_scheme_map(self):  # XXXXXXXXXXXXXXXXXXXXXX
-        """Helper function to update target_scheme_map
-        since linear layers get fused into RoutedExperts
-        targeting 'Linear' needs to also match
-        RoutedExperts modules.
-        """
-        if (
-            "Linear" not in self.target_scheme_map
-            or "RoutedExperts" in self.target_scheme_map
-        ):
-            return
-        self.target_scheme_map["RoutedExperts"] = self.target_scheme_map["Linear"]
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "CompressedTensorsConfig":
@@ -1132,6 +1164,67 @@ class CompressedTensorsConfig(QuantizationConfig):
         logger.debug("Using scheme: %s for %s", scheme.__class__.__name__, layer_name)
         return scheme
 
+    def _fused_scheme_key(self, scheme: dict[str, Any] | None) -> tuple | None:
+        """Compare what the fused layer loads, keeping the original config intact."""
+        if scheme is None:
+            return None
+        fmt = scheme.get("format")
+        if fmt is None:
+            fmt = self.quant_format
+
+        def runtime_args(name: str):
+            args = scheme.get(name)
+            if not isinstance(args, QuantizationArgs):
+                return args
+
+            # Observers and preordering only affect calibration. Symmetric
+            # checkpoints omit zero points, regardless of their declared dtype.
+            args = args.model_copy(
+                update={"observer": None, "observer_kwargs": {}, "actorder": None}
+            )
+            if args.symmetric:
+                args.zp_dtype = None
+            if (
+                args.strategy == QuantizationStrategy.CHANNEL
+                and args.group_size is None
+            ):
+                args.group_size = -1
+
+            # Numeric scales are cast to the layer's scale parameter dtype.
+            # Encoded scales and implicit MX/NV encodings affect the layout.
+            if args.scale_dtype is not None and is_plain_float(args.scale_dtype):
+                args.scale_dtype = None
+            elif name == "weights" and args.scale_dtype is None:
+                if self._is_nvfp4_format(args):
+                    args.scale_dtype = torch.float8_e4m3fn
+                elif self._is_mxfp4(args) or self._is_mxfp6(args):
+                    args.scale_dtype = torch.uint8
+            return args
+
+        return (
+            fmt,
+            runtime_args("weights"),
+            runtime_args("input_activations"),
+            runtime_args("output_activations"),
+        )
+
+    def _scheme_for_target(
+        self, target: str
+    ) -> dict[str, QuantizationArgs | str | None]:
+        scheme = self.target_scheme_map[target]
+        if scheme.get("format") is None:
+            return {**scheme, "format": self.quant_format}
+        return scheme
+
+    def _projection_resolver(self, layer: torch.nn.Module) -> ProjectionResolver:
+        return ProjectionResolver(
+            layer,
+            self.target_scheme_map,
+            self.ignore,
+            lambda rule: self._fused_scheme_key(self.target_scheme_map[rule]),
+            self.checkpoint_projections,
+        )
+
     def get_scheme_dict(
         self, layer: torch.nn.Module, layer_name: str | None = None
     ) -> dict[str, QuantizationArgs | str | None] | None:
@@ -1145,27 +1238,58 @@ class CompressedTensorsConfig(QuantizationConfig):
             } | None
 
         """
-        # TODO (@kylesayrs): support ignore module names with ct matching utils
-        if should_ignore_layer(
-            layer_name, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
-        ):
-            return None
+        name = layer_name or ""
+        resolver = self._projection_resolver(layer)
+        shards = get_fused_shard_names(name, self.packed_modules_mapping)
+        target = resolver.linear(name, shards)
+        return self._scheme_for_target(target) if target is not None else None
 
-        # Will be empty for models with only sparsity
-        if self.target_scheme_map:
-            matched_target = find_matched_target(
-                layer_name=layer_name,
-                module=layer,
-                targets=self.target_scheme_map.keys(),
-                fused_mapping=self.packed_modules_mapping,
-            )
-            if matched_target is not None:
-                scheme_dict = self.target_scheme_map[matched_target]
-                if scheme_dict.get("format") is None:
-                    scheme_dict["format"] = self.quant_format
-                return scheme_dict
+    def get_stacked_weight_loader(
+        self, layer: LinearBase, weight_loader: Callable
+    ) -> Callable:
+        # A fused exclusion can select an unquantized method even when the
+        # stream contains quantized shards. Check before casting or tracking.
+        shards = get_fused_shard_names(layer.prefix, self.packed_modules_mapping)
+        incompatible: set[str] = set()
+        if shards and (len(self.target_scheme_map) > 1 or self.ignore):
+            resolver = self._projection_resolver(layer)
+            selected = resolver.linear(layer.prefix, shards)
+            incompatible = {
+                name
+                for name in (layer.prefix, *shards)
+                if resolver.conflicts(resolver.resolve(name), selected)
+            }
 
-        return None
+        # Wrap the unbound method so reload metadata can release the layer.
+        is_bound = (
+            isinstance(weight_loader, MethodType) and weight_loader.__self__ is layer
+        )
+        loader = weight_loader.__func__ if is_bound else weight_loader
+
+        @wraps(loader)
+        def checked_weight_loader(owner, param, loaded_weight, *args, **kwargs):
+            # Scales and zero points can use a different layout from the matrix.
+            if param is getattr(owner, "weight", None) or param is getattr(
+                owner, "weight_packed", None
+            ):
+                if incompatible:
+                    shard = args[0] if args else kwargs.get("loaded_shard_id")
+                    names = shards if shard is not None else [owner.prefix]
+                    for name in names:
+                        if name in incompatible:
+                            raise ValueError(
+                                f"Incompatible quantization scheme for {name} "
+                                f"in {owner.prefix}"
+                            )
+                if loaded_weight.dtype != param.dtype:
+                    check_weight_dtype(owner.prefix, loaded_weight.dtype, param.dtype)
+            if is_bound:
+                return loader(owner, param, loaded_weight, *args, **kwargs)
+            return loader(param, loaded_weight, *args, **kwargs)
+
+        if is_bound:
+            return MethodType(checked_weight_loader, layer)
+        return wraps(loader)(partial(checked_weight_loader, proxy(layer)))
 
     def has_blocked_weights(self) -> bool:
         for scheme in self.target_scheme_map.values():
@@ -1199,7 +1323,6 @@ class CompressedTensorsLinearMethod(LinearMethodBase):
         the necessary parameters for the layer. See LinearMethodBase for param
         details
         """
-        weight_loader = extra_weight_attrs.get("weight_loader")
         layer.scheme.create_weights(
             layer=layer,
             input_size=input_size,
@@ -1207,7 +1330,7 @@ class CompressedTensorsLinearMethod(LinearMethodBase):
             output_partition_sizes=output_partition_sizes,
             output_size=output_size,
             params_dtype=params_dtype,
-            weight_loader=weight_loader,
+            weight_loader=extra_weight_attrs.get("weight_loader"),
         )
         self.supports_pre_processed_weights = (
             layer.scheme.supports_pre_processed_weights

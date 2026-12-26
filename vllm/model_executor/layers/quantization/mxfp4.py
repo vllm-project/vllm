@@ -663,6 +663,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             shard_id: str,
             expert_id: int,
             return_success: bool = False,
+            **kwargs,
         ) -> bool | None:
             loader = resolve_loader()
             if loader is None:
@@ -675,6 +676,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 shard_id,
                 expert_id,
                 return_success=return_success,
+                **kwargs,
             )
 
         return mxfp4_weight_loader

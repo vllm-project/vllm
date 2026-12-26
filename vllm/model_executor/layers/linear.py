@@ -544,6 +544,9 @@ class ColumnParallelLinear(LinearBase):
             else self.weight_loader
         )
 
+        if quant_config is not None and len(self.output_partition_sizes) > 1:
+            weight_loader = quant_config.get_stacked_weight_loader(self, weight_loader)
+
         self.quant_method.create_weights(
             layer=self,
             input_size_per_partition=self.input_size_per_partition,
@@ -749,6 +752,32 @@ class StackedColumnParallelLinear(ColumnParallelLinear):
             for shard in self.shard_ids
             if shard not in shards and self._get_shard_size_mapping(shard)
         ]
+
+    def load_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[str]:
+        for name, loaded_weight in weights:
+            shard_id = getattr(loaded_weight, "shard_id", None)
+            self.validate_shard_id(shard_id)
+            submodule, _, attr = name.rpartition(".")
+            target = self.get_submodule(submodule) if submodule else self
+            param = getattr(target, attr, None)
+            if param is None:
+                if name == "bias":
+                    continue
+                raise ValueError(
+                    f"Unexpected checkpoint tensor {self.prefix}.{name} "
+                    f"for {type(self).__name__}"
+                )
+            param.weight_loader(param, loaded_weight, shard_id)
+            logger.debug(
+                "Loaded shard %s with shape %s into %s.%s",
+                shard_id,
+                loaded_weight.shape,
+                self.prefix,
+                name,
+            )
+            yield name
 
 
 class MergedColumnParallelLinear(StackedColumnParallelLinear):
@@ -1063,31 +1092,6 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             shard_offset=shard_offset,
             shard_size=shard_size,
         )
-
-    def load_weights(
-        self, weights: Iterable[tuple[str, torch.Tensor]]
-    ) -> Iterable[str]:
-        for name, loaded_weight in weights:
-            shard_id = getattr(loaded_weight, "shard_id", None)
-            self.validate_shard_id(shard_id)
-            # Load into self if name is not an attr of self or its submodules
-            param: Parameter
-            if "." in name:
-                submodule, _, attr = name.rpartition(".")
-                param = getattr(self.get_submodule(submodule), attr, self)
-            else:
-                param = getattr(self, name, self)
-            if param is None and name == "bias":
-                continue
-            param.weight_loader(param, loaded_weight, shard_id)
-            logger.debug(
-                "Loaded shard %s with shape %s into %s.%s",
-                shard_id,
-                loaded_weight.shape,
-                self.prefix,
-                name,
-            )
-            yield name
 
 
 class QKVParallelLinear(StackedColumnParallelLinear):
@@ -1411,31 +1415,6 @@ class QKVParallelLinear(StackedColumnParallelLinear):
 
         assert param_data.shape == loaded_weight.shape
         copy_weight_(param_data, loaded_weight)
-
-    def load_weights(
-        self, weights: Iterable[tuple[str, torch.Tensor]]
-    ) -> Iterable[str]:
-        for name, loaded_weight in weights:
-            shard_id = getattr(loaded_weight, "shard_id", None)
-            self.validate_shard_id(shard_id)
-            # Load into self if name is not an attr of self or its submodules
-            param: Parameter
-            if "." in name:
-                submodule, _, attr = name.rpartition(".")
-                param = getattr(self.get_submodule(submodule), attr, self)
-            else:
-                param = getattr(self, name, self)
-            if param is None and name == "bias":
-                continue
-            param.weight_loader(param, loaded_weight, shard_id)
-            logger.debug(
-                "Loaded shard %s with shape %s into %s.%s",
-                shard_id,
-                loaded_weight.shape,
-                self.prefix,
-                name,
-            )
-            yield name
 
 
 class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):

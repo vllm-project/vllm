@@ -100,6 +100,24 @@ _BYTE_CONTAINERS = frozenset(
 )
 
 
+def is_plain_float(dtype: torch.dtype) -> bool:
+    """FP16 and wider floating-point tensors can be cast on load."""
+    return dtype.is_floating_point and dtype.itemsize >= 2
+
+
+def check_weight_dtype(name: str, src: torch.dtype, dst: torch.dtype) -> None:
+    """Allow numeric precision changes and the byte views used by copy_weight_."""
+    if (
+        src == dst
+        or (is_plain_float(src) and is_plain_float(dst))
+        or (src in _BYTE_CONTAINERS and dst in _BYTE_CONTAINERS)
+    ):
+        return
+    raise ValueError(
+        f"Incompatible quantization scheme for {name}: cannot load {src} into {dst}"
+    )
+
+
 def copy_weight_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
     """`dst.copy_(src)` for weight loaders.
 

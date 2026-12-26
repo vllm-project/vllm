@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from functools import cached_property
 from types import MappingProxyType
+from typing import NamedTuple
 
 from compressed_tensors import CompressionFormat
 from compressed_tensors.quantization import QuantizationStrategy
@@ -10,6 +12,7 @@ from torch.nn import Module
 
 from vllm.model_executor.layers.quantization.utils.config_utils import (
     find_matching_patterns,
+    get_fused_shard_names,
     is_equal_or_regex_match,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -50,6 +53,160 @@ def is_activation_quantization_format(format: str) -> bool:
     return format in _ACTIVATION_QUANTIZATION_FORMATS
 
 
+class ProjectionMatcher:
+    """Resolve checkpoint names and their aliases with the same rule order."""
+
+    def __init__(self, targets: Iterable[str]):
+        self.targets = targets if isinstance(targets, Mapping) else frozenset(targets)
+
+    @cached_property
+    def patterns(self) -> list[str]:
+        # compressed-tensors breaks ties between regexes in lexical order.
+        return sorted(t for t in self.targets if t.startswith("re:"))
+
+    def match_class(self, module: Module) -> str | None:
+        """Match the module's class hierarchy separately from checkpoint paths."""
+        classes = {
+            cls.__name__ for cls in module.__class__.__mro__ if issubclass(cls, Module)
+        }
+        if "LinearBase" in classes:
+            classes.add("Linear")
+        # ParallelLMHead inherits VocabParallelEmbedding but projects logits.
+        if "VocabParallelEmbedding" in classes and "ParallelLMHead" not in classes:
+            classes.add("Embedding")
+        matched = min((name for name in classes if name in self.targets), default=None)
+        # RoutedExperts combines the checkpoint's Linear projections.
+        if matched is None and "RoutedExperts" in classes and "Linear" in self.targets:
+            return "Linear"
+        return matched
+
+    def match(self, name: str, components: Iterable[str] = ()) -> str | None:
+        if name in self.targets:
+            return name
+        for pattern in self.patterns:
+            # A broad regex can also match a fused name. Apply it only to
+            # matching components so it cannot spread to sibling projections.
+            if is_equal_or_regex_match(name, pattern) and not any(
+                is_equal_or_regex_match(part, pattern) for part in components
+            ):
+                return pattern
+        return None
+
+
+class ProjectionMatch(NamedTuple):
+    target: str | None
+    path_rule: str | None
+
+    @property
+    def priority(self) -> int:
+        # Exact path, regex, class default, then an untargeted projection.
+        if self.path_rule is None:
+            return int(self.target is not None)
+        return 2 if self.path_rule.startswith("re:") else 3
+
+
+class ProjectionResolver:
+    """Resolve compressor rules on concrete checkpoint modules before fusion."""
+
+    def __init__(
+        self,
+        module: Module,
+        targets: Iterable[str],
+        ignore: Iterable[str],
+        scheme_key: Callable[[str], object],
+        checkpoint: set[str] | None = None,
+    ):
+        self.targets = ProjectionMatcher(targets)
+        self.ignore = ProjectionMatcher(ignore)
+        self.default = self.targets.match_class(module)
+        self.ignored = self.ignore.match_class(module) is not None
+        self.scheme_key = scheme_key
+        self.checkpoint = checkpoint
+        self._keys: dict[str, object] = {}
+
+    def resolve(self, name: str, fused_target: str | None = None) -> ProjectionMatch:
+        """Return the effective target and the path rule that selected it."""
+        excluded = self.ignore.match(name)
+        if self.ignored or excluded is not None:
+            return ProjectionMatch(None, excluded)
+        rule = fused_target or self.targets.match(name)
+        return ProjectionMatch(rule or self.default, rule)
+
+    def key(self, target: str | None) -> object:
+        if target is None:
+            return None
+        if target not in self._keys:
+            self._keys[target] = self.scheme_key(target)
+        return self._keys[target]
+
+    def conflicts(self, match: ProjectionMatch, selected: str | None) -> bool:
+        # A repacked layer may be described only by its original names.
+        # Where one layout has no rule, the loader checks the tensor dtype.
+        if match.path_rule is None and (match.target is None or selected is None):
+            return False
+        return self.key(match.target) != self.key(selected)
+
+    def uniform(self, name: str, targets: list[str | None]) -> str | None:
+        first = self.key(targets[0])
+        for target in targets[1:]:
+            if self.key(target) != first:
+                raise ValueError(
+                    f"Found different quantization schemes for the shards of "
+                    f"{name} matching {targets[0]!r} and {target!r}. "
+                    "vLLM requires all shards to use the same scheme."
+                )
+        return targets[0] if all(targets) else None
+
+    def expert_target(
+        self,
+        name: str,
+        layouts: list[list[tuple[str, ...]]],
+        matches: dict[str, ProjectionMatch],
+    ) -> str | None:
+        """Resolve a stream without an index. Validate its keys on arrival."""
+        choices = []
+        for family in layouts:
+            primary = family[0]
+            primary_rules = {matches[p].path_rule for p in primary}
+            incomplete = any(matches[p].priority == 0 for p in primary)
+            for layout in family:
+                first = matches[layout[0]].target
+                if any(self.key(matches[p].target) != self.key(first) for p in layout):
+                    continue
+                named = {matches[p].path_rule for p in layout} - {None}
+                if layout != primary and not (
+                    named - primary_rules or (named and incomplete)
+                ):
+                    continue
+                if (
+                    first is None
+                    and not named
+                    and any(m.target for m in matches.values())
+                ):
+                    continue
+                choices.append((min(matches[p].priority for p in layout), first))
+
+        if not choices:
+            raise ValueError(
+                f"All MoE projections must share a quantization scheme in {name}."
+            )
+        return max(choices, key=lambda entry: entry[0])[1]
+
+    def linear(self, name: str, shards: list[str]) -> str | None:
+        if not shards:
+            return self.resolve(name).target
+        if self.checkpoint and name in self.checkpoint:
+            if any(shard != name and shard in self.checkpoint for shard in shards):
+                raise ValueError(f"Both fused and split weights found for {name}")
+            return self.resolve(name).target
+        split = self.checkpoint and all(s in self.checkpoint for s in shards)
+        if self.ignored or (not split and self.ignore.match(name, shards)):
+            return None
+        direct = None if split else self.targets.match(name, shards)
+        matches = [self.resolve(part, direct).target for part in shards]
+        return self.uniform(name, matches)
+
+
 def should_ignore_layer(
     layer_name: str | None,
     ignore: Iterable[str] = tuple(),
@@ -58,16 +215,25 @@ def should_ignore_layer(
 ) -> bool:
     if layer_name is None:
         return False
-    per_shard_matches = find_matching_patterns(
-        layer_name, ignore, fused_mapping, use_fnmatch=use_fnmatch
-    )
-    shards_ignored = [len(matches) > 0 for matches in per_shard_matches]
+    if use_fnmatch:
+        matches = find_matching_patterns(
+            layer_name, ignore, fused_mapping, use_fnmatch=True
+        )
+        shards_ignored = [bool(match) for match in matches]
+    else:
+        rules = ProjectionMatcher(ignore)
+        if not rules.targets:
+            return False
+        shards = get_fused_shard_names(layer_name, fused_mapping)
+        if rules.match(layer_name, shards) is not None:
+            return True
+        shards_ignored = [rules.match(name) is not None for name in shards]
     if any(shards_ignored) and not all(shards_ignored):
         raise ValueError(
             f"Found different quantization schemes for the shards of "
             f"{layer_name}. vLLM requires all to use the same scheme."
         )
-    return all(shards_ignored)
+    return bool(shards_ignored) and all(shards_ignored)
 
 
 def find_matched_target(
@@ -75,102 +241,18 @@ def find_matched_target(
     module: Module,
     targets: Iterable[str],
     fused_mapping: Mapping[str, list[str]] = MappingProxyType({}),
+    *,
+    scheme_key: Callable[[str], object] | None = None,
+    ignore: Iterable[str] = (),
 ) -> str | None:
-    """Helper function to look up which "target" in the compressed-tensors
-    config that a layer corresponds to.
+    """Resolve a compressed-tensors target, checking each fused shard.
 
-    Recall that a compressed-tensors configs has a concept of
-    config_groups, where each layer can be quantized with a different
-    scheme.
-
-    targets in each config_group will be a list of either layer names
-    (or regexes corresponding to layer names) or names of torch Modules.
-
-    First, we try to match the layer_name with a target
-    Second, we try to match the module's name with a target
-    Third, we try to map the layer_name to a list of fused module names.
-        *All* component module names must match in order for a match to be
-        successful. A successful match returns the first component target
-
-    Args:
-        layer_name: layer name
-        module: torch.nn.Module
-        targets: list of targets to match the layer against
-        fused_mapping: map from fused layer names to its components
-
+    A target specific to the fused layer takes precedence. For each checkpoint
+    projection, exact names take precedence over regexes and module defaults.
+    If provided, `scheme_key` describes the settings the loader uses.
     """
-    if layer_name is None:
-        layer_name = ""
-
-    matched_target = (
-        _find_first_match(layer_name, targets)
-        or _match_fused_layer(layer_name, targets, fused_mapping)
-        or _find_first_match(module.__class__.__name__, targets, True)
+    name = layer_name or ""
+    resolver = ProjectionResolver(
+        module, targets, ignore, scheme_key or (lambda _: None)
     )
-
-    return matched_target
-
-
-def _find_first_match(
-    value: str, targets: Iterable[str], check_contains: bool = False
-) -> str | None:
-    """Returns first element of target that matches value either
-    exactly or as a regex after 're:'. If check_contains is set to True,
-    additionally checks if the target string is contained within the value.
-
-    Args:
-        value: string to compare the list of targets against
-        targets: list of targets to match the layer against
-        check_contains: whether or not to do a substring match
-
-    """
-    for target in targets:
-        if is_equal_or_regex_match(value, target, check_contains=check_contains):
-            return target
-    return None
-
-
-def _match_fused_layer(
-    layer_name: str,
-    target_layers: Iterable[str],
-    fused_mapping: Mapping[str, list[str]],
-) -> str | None:
-    """Match a fused layer name to its corresponding individual layer in
-    target_layers. Returns first value in fused_mapping which matches targets
-
-    Implements an "all" matching strategy where a fused layer matches iff
-    "all" of its components match
-
-    Args:
-        layer_name: layer name
-        target_layers: list of targets to match the layer against
-        fused_mapping: map from fused layer names to its components
-
-    Examples:
-        layer_name = "model.layers.0.self_attn.qkv_proj"
-        target_layers = ["model.layers.0.self_attn.q_proj",
-                        "model.layers.0.self_attn.k_proj",
-                        "model.layers.0.self_attn.v_proj"]
-
-    """
-    # find layer_name in mapping
-    fused = next((key for key in fused_mapping if layer_name.endswith(key)), None)
-    if fused is None:
-        return None
-
-    # expand path of unfused components
-    unfused_paths = [
-        layer_name.replace(fused, unfused) for unfused in fused_mapping[fused]
-    ]
-
-    # for each unfused component, find a match in targets
-    unfused_matches: list[str | None] = []
-    for unfused in unfused_paths:
-        for target in target_layers:
-            if is_equal_or_regex_match(unfused, target):
-                unfused_matches.append(target)
-                break
-        else:
-            unfused_matches.append(None)
-
-    return unfused_matches[0] if all(unfused_matches) else None
+    return resolver.linear(name, get_fused_shard_names(name, fused_mapping))
