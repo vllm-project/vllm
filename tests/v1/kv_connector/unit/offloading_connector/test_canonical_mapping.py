@@ -1,31 +1,326 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from transformers import FalconH1Config
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
+    mamba_layer,
     sliding_window_layer,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
+    _mamba2_mapping,
     _opaque_fallback_mapping,
     _RankContext,
     _verify_tiling,
     derive_canonical_mappings,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    _replicated_bc_layout,
+    build_offloading_config,
+)
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    create_conv_temporal_state_spec,
+)
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     KVCacheSpec,
+    KVCacheTensor,
     KVQuantMode,
+    MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
+from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalPageMapping, CopyRun
+from vllm.v1.kv_offload.cpu.worker import _build_copy_plan
 
 NUM_BLOCKS = 3
+
+
+@pytest.mark.parametrize("source_tp", [1, 2])
+def test_replicated_mamba2_file_page(source_tp, ds_conv_layout):
+    """The two native B/C copies consume one pair of regions on disk."""
+    heads, dim, state, rows = 4, 2, 4, 3
+    hf = FalconH1Config(
+        hidden_size=16,
+        num_attention_heads=4,
+        mamba_n_heads=heads,
+        mamba_d_ssm=heads * dim,
+        mamba_d_head=dim,
+        mamba_d_state=state,
+        mamba_d_conv=rows + 1,
+        mamba_n_groups=1,
+        num_key_value_heads=2,
+    )
+    x = torch.arange(heads * dim * rows, dtype=torch.bfloat16).reshape(-1, rows)
+    b = (torch.arange(state * rows, dtype=torch.bfloat16) + 50).reshape(-1, rows)
+    c = b + 30
+    ssm = torch.arange(heads * dim * state, dtype=torch.float32).reshape(
+        heads, dim, state
+    )
+
+    def native(tp, rank):
+        parts = (x.chunk(tp)[rank], b, c, ssm.chunk(tp)[rank])
+        return torch.cat([v.view(torch.int8).flatten() for v in parts])
+
+    expected = native(1, 0)
+    disk = torch.full_like(expected, -1)
+    formats = []
+    for store, tp in ((True, source_tp), (False, 3 - source_tp)):
+        attn = AttentionSpec(
+            block_size=16, num_kv_heads=2 // tp, head_size=4, dtype=torch.bfloat16
+        )
+        layer = mamba_layer(
+            block_size=16,
+            shapes=(
+                ((heads // tp) * dim + 2 * state, rows),
+                (heads // tp, dim, state),
+            ),
+            dtypes=(x.dtype, ssm.dtype),
+            page_size_padded=attn.page_size_bytes,
+            enable_prefix_caching=True,
+        )
+        assert isinstance(layer.spec, MambaSpec)
+        spec = create_conv_temporal_state_spec(
+            layer.spec, {"x": (heads // tp) * dim, "B": state, "C": state}
+        )
+        layer = replace(layer, spec=spec)
+        page = spec.page_size_bytes
+        groups = [
+            make_kv_cache_group(["a"], attn),
+            make_kv_cache_group(["m"], layer),
+        ]
+        allocs = [
+            KVCacheTensor(NUM_BLOCKS * page, g.layer_names, NUM_BLOCKS * page, page)
+            for g in groups
+        ]
+        cache = KVCacheConfig(
+            num_blocks=NUM_BLOCKS, kv_cache_groups=groups, kv_cache_tensors=allocs
+        )
+        fmt = _replicated_bc_layout(hf, cache, tp)
+        # Scheduler KVCacheConfig leaves kv_cache_tensors empty.
+        assert _replicated_bc_layout(hf, replace(cache, kv_cache_tensors=[]), tp) == fmt
+        formats.append(fmt)
+        # With TP2, a genuinely sharded two-group model has the same local shape.
+        other = FalconH1Config(**{**hf.to_dict(), "mamba_n_groups": 2})
+        assert _replicated_bc_layout(other, cache, tp) is None
+        mappings = []
+        for rank in range(tp):
+            storage = torch.full((NUM_BLOCKS, page), -9, dtype=torch.int8)
+            local = storage[:, : spec.real_page_size_bytes].unsqueeze(1).unsqueeze(1)
+            mapping = _mamba2_mapping(spec, local, NUM_BLOCKS, _ctx(rank, tp))
+            assert mapping is not None
+            mappings.append(mapping)
+            plan = _build_copy_plan(
+                CanonicalKVCacheRef(0, spec.real_page_size_bytes, mapping), store
+            )
+            reference = native(tp, rank)
+            if store:
+                storage[1, : len(reference)] = reference
+            src, dst = (storage[1], disk) if store else (disk, storage[1])
+            for a, z, n in zip(
+                plan.frag_offsets_src, plan.frag_offsets_dst, plan.frag_sizes
+            ):
+                a, z, n = int(a), int(z), int(n)
+                dst[z : z + n] = src[a : a + n]
+            if not store:
+                assert torch.equal(storage[1, : len(reference)], reference)
+                assert (storage[1, len(reference) :] == -9).all()
+        _verify_tiling("m", mappings)
+        assert torch.equal(disk, expected)
+    assert formats[0] is not None and formats[0] == formats[1]
+
+
+def test_mamba2_canonical_fs_config_gates(ds_conv_layout):
+    """Sharing requires DP=1 and only fs secondary tiers under TieringOffloadingSpec."""
+    heads, dim, state, rows = 4, 2, 4, 3
+    hf = FalconH1Config(
+        hidden_size=16,
+        num_attention_heads=4,
+        mamba_n_heads=heads,
+        mamba_d_ssm=heads * dim,
+        mamba_d_head=dim,
+        mamba_d_state=state,
+        mamba_d_conv=rows + 1,
+        mamba_n_groups=1,
+        num_key_value_heads=2,
+    )
+
+    def make_vllm_cfg(tp: int, dp: int, tiers: list[dict[str, str]]):
+        cfg = MagicMock()
+        cfg.model_config.model = "falcon-h1"
+        cfg.model_config.dtype = torch.bfloat16
+        cfg.model_config.max_model_len = 256
+        cfg.model_config.hf_text_config = hf
+        cfg.model_config.quantization = None
+        cfg.model_config.use_mla = False
+        cfg.model_config.get_total_num_kv_heads.return_value = 2
+        cfg.cache_config.block_size = 16
+        cfg.cache_config.prefix_match_unit = None
+        cfg.cache_config.cache_dtype = "auto"
+        cfg.cache_config.kv_cache_layout = "LBNHC"
+        cfg.cache_config.enable_prefix_caching = True
+        cfg.cache_config.use_replayssm = False
+        cfg.speculative_config = None
+        cfg.attention_config.hisparse_config = None
+        cfg.kv_events_config = None
+        cfg.kv_transfer_config.engine_id = "eng"
+        cfg.kv_transfer_config.kv_connector_extra_config = {
+            "spec_name": "TieringOffloadingSpec",
+            "canonical_layout": True,
+            "secondary_tiers": tiers,
+        }
+        cfg.parallel_config.tensor_parallel_size = tp
+        cfg.parallel_config.pipeline_parallel_size = 1
+        cfg.parallel_config.prefill_context_parallel_size = 1
+        cfg.parallel_config.decode_context_parallel_size = 1
+        cfg.parallel_config.cp_kv_cache_interleave_size = 1
+        cfg.parallel_config.data_parallel_size = dp
+        cfg.parallel_config.data_parallel_index = 0
+        cfg.parallel_config.data_parallel_rank_local = 0
+        cfg.parallel_config.nnodes_within_dp = 1
+        cfg.parallel_config.rank = 0
+        cfg.parallel_config.world_size = tp
+        cfg.parallel_config.local_world_size = tp
+        cfg.parallel_config.distributed_executor_backend = "mp"
+        return cfg
+
+    def make_kv_cfg(tp: int, *, scheduler: bool):
+        attn = AttentionSpec(
+            block_size=16, num_kv_heads=2 // tp, head_size=4, dtype=torch.bfloat16
+        )
+        layer = mamba_layer(
+            block_size=16,
+            shapes=(
+                ((heads // tp) * dim + 2 * state, rows),
+                (heads // tp, dim, state),
+            ),
+            dtypes=(torch.bfloat16, torch.float32),
+            page_size_padded=attn.page_size_bytes,
+            enable_prefix_caching=True,
+        )
+        assert isinstance(layer.spec, MambaSpec)
+        layer = replace(
+            layer,
+            spec=create_conv_temporal_state_spec(
+                layer.spec, {"x": (heads // tp) * dim, "B": state, "C": state}
+            ),
+        )
+        groups = [
+            make_kv_cache_group(["a"], attn),
+            make_kv_cache_group(["m"], layer),
+        ]
+        page = attn.page_size_bytes
+        allocs = (
+            []
+            if scheduler
+            else [
+                KVCacheTensor(NUM_BLOCKS * page, g.layer_names, NUM_BLOCKS * page, page)
+                for g in groups
+            ]
+        )
+        from vllm.v1.kv_cache_interface import KVCacheStage
+
+        return KVCacheConfig(
+            num_blocks=NUM_BLOCKS,
+            kv_cache_groups=groups,
+            kv_cache_tensors=allocs,
+            pipeline_stages=(
+                KVCacheStage(bytes_per_block=page, layers=frozenset({"a", "m"})),
+            ),
+        )
+
+    fs_only = [{"type": "fs", "root_dir": "/tmp/kv"}]
+    tp1_sched = build_offloading_config(
+        make_vllm_cfg(1, 1, fs_only), make_kv_cfg(1, scheduler=True)
+    )
+    tp2_sched = build_offloading_config(
+        make_vllm_cfg(2, 1, fs_only), make_kv_cfg(2, scheduler=True)
+    )
+    tp2_worker = build_offloading_config(
+        make_vllm_cfg(2, 1, fs_only), make_kv_cfg(2, scheduler=False)
+    )
+    assert tp1_sched.parallel.is_parallelism_agnostic
+    assert tp2_sched.parallel.is_parallelism_agnostic
+    assert tp2_worker.parallel.is_parallelism_agnostic
+    assert (
+        tp1_sched.mamba2_format == tp2_sched.mamba2_format == tp2_worker.mamba2_format
+    )
+
+    # DP>1 keeps TP1 and TP2 in separate namespaces even on one node.
+    dp2 = build_offloading_config(
+        make_vllm_cfg(2, 2, fs_only), make_kv_cfg(2, scheduler=True)
+    )
+    assert not dp2.parallel.is_parallelism_agnostic
+    assert dp2.mamba2_format is None
+
+    # Non-fs secondary tiers disable cross-TP sharing.
+    mixed = build_offloading_config(
+        make_vllm_cfg(2, 1, [*fs_only, {"type": "p2p"}]),
+        make_kv_cfg(2, scheduler=True),
+    )
+    assert not mixed.parallel.is_parallelism_agnostic
+    assert mixed.mamba2_format is None
+
+    # Worker registration validates overlaid slots and views fail-closed.
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        OffloadingConnectorWorker,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheLayout
+    from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    def register_worker(tp: int, kv_cfg: KVCacheConfig, views):
+        vllm_cfg = make_vllm_cfg(tp, 1, fs_only)
+        spec = MagicMock(spec=TieringOffloadingSpec)
+        spec.replicated_layout = False
+        spec.async_init = False
+        spec.config = build_offloading_config(vllm_cfg, kv_cfg)
+        assert spec.config.mamba2_format == tp1_sched.mamba2_format
+        spec.get_worker.side_effect = lambda kc: (
+            TieringOffloadingSpec._validate_canonical_refs(spec, kc) or MagicMock()
+        )
+        OffloadingConnectorWorker(spec, vllm_cfg, kv_cfg).register_kv_caches(views)
+
+    cpu = torch.device("cpu")
+    tp2_kv = make_kv_cfg(2, scheduler=False)
+    ext_kv = replace(
+        tp2_kv,
+        kv_cache_tensors=[
+            replace(a, layers=[n]) for a in tp2_kv.kv_cache_tensors for n in a.layers
+        ],
+    )
+    register_worker(
+        2,
+        ext_kv,
+        allocate_kv_cache(
+            ext_kv,
+            cpu,
+            KVCacheLayout.LBNHC,
+            allocate=lambda n: torch.zeros(n, dtype=torch.uint8),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="parallelism-agnostic"):
+        register_worker(2, tp2_kv, allocate_kv_cache(tp2_kv, cpu, KVCacheLayout.LBHNC))
+
+    a0, a1 = tp2_kv.kv_cache_tensors
+    shifted_kv = replace(
+        tp2_kv,
+        kv_cache_tensors=[
+            replace(a0, size=a0.size + 4),
+            replace(a1, size=a1.size + 4, offset=4),
+        ],
+    )
+    with pytest.raises(ValueError, match="overlaid layer slots"):
+        register_worker(
+            2, shifted_kv, allocate_kv_cache(shifted_kv, cpu, KVCacheLayout.LBNHC)
+        )
 
 
 def _ctx(rank, tp=1, dcp=1, pcp=1, interleave=1, total=None, heads=2):

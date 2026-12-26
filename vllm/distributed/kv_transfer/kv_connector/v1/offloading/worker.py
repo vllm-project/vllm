@@ -111,7 +111,13 @@ class OffloadingConnectorWorker:
         memory = kv_caches.memory
         selected_group_ids = get_offloading_group_ids(kv_cache_config)
         mappings = derive_canonical_mappings(
-            self.vllm_config, kv_cache_config, kv_caches
+            self.vllm_config,
+            kv_cache_config,
+            kv_caches,
+            replicated_mamba2=(
+                self.spec.config.canonical_layout
+                and self.spec.config.mamba2_format is not None
+            ),
         )
 
         # layer_name -> each span of its page, as a (num_blocks, bytes) tensor
