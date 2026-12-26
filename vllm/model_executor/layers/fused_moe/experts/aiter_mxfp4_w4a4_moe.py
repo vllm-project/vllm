@@ -455,6 +455,17 @@ class AiterW4A4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         # one does not.
         self.preshuffle_weights = True
 
+    @staticmethod
+    def is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    ):
+        # This kernel routes over the routed experts only.
+        if moe_config.num_fused_shared_experts > 0:
+            return False, "kernel does not support fused shared experts"
+        return mk.FusedMoEExpertsMonolithic.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.preshuffle_weights:
             shuffle_w4a4_moe_weights(layer)

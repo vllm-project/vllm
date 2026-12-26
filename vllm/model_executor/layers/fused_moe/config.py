@@ -1424,6 +1424,8 @@ class FusedMoEConfig:
     tp_shard_with_padding: bool = False
     rocm_aiter_fmoe_enabled: bool = False
     is_fused_shared_expert_requested: bool = False
+    # Shared experts appended to the routed expert weights of this layer.
+    num_fused_shared_experts: int = 0
     # Activation scheme the routed experts were trained (QAT) against, when the
     # checkpoint does not record it. Quant methods use it in place of their
     # default: MiniMax-M3.1 quantizes the FC1 input per token and ships a 1.0
