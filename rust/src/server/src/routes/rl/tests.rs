@@ -112,32 +112,85 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
 #[serial]
 async fn finish_weight_update_compares_weights_against_baseline() {
     let conflict = "Weight checker requires a resident speculative draft model.";
-    let (mut app, engine_task) = admin_app_with_utility_replies(vec![
-        (json!(["finish_weight_update", null, [], {}]), json!([null])),
+    let calls = vec![
         (
+            "collective_rpc",
+            json!(["finish_weight_update", null, [], {"verify_model": "target"}]),
+            json!([null]),
+        ),
+        (
+            "collective_rpc",
             json!(["compute_weight_checksums", null, ["target"], {}]),
             json!([{"tp0:a": "1"}]),
         ),
         (
+            "collective_rpc",
+            json!(["finish_weight_update", null, [], {"verify_model": "target"}]),
+            json!([null]),
+        ),
+        (
+            "collective_rpc",
+            json!(["compute_weight_checksums", null, ["target"], {}]),
+            json!([{"tp0:a": "1"}]),
+        ),
+        (
+            "collective_rpc",
+            json!(["confirm_weight_update", null, [], {}]),
+            json!([null]),
+        ),
+        ("set_weight_version", json!(["v2"]), json!(null)),
+        (
+            "collective_rpc",
             json!(["weight_checker_conflict", null, ["draft", false], {}]),
             json!([null]),
         ),
-        (json!(["finish_weight_update", null, [], {}]), json!([null])),
         (
+            "collective_rpc",
+            json!(["finish_weight_update", null, [], {"verify_model": "draft"}]),
+            json!([null]),
+        ),
+        (
+            "collective_rpc",
             json!(["compute_weight_checksums", null, ["draft"], {}]),
             json!([{"draft:tp0:a": "2"}]),
         ),
         (
+            "collective_rpc",
+            json!(["confirm_weight_update", null, [], {}]),
+            json!([null]),
+        ),
+        ("set_weight_version", json!(["v3"]), json!(null)),
+        (
+            "collective_rpc",
             json!(["weight_checker_conflict", null, ["both", false], {}]),
             json!([null, conflict]),
         ),
-    ])
+    ];
+    let (mut app, engine_task) = test_admin_app_with_engine_script(move |dealer, push| {
+        boxed_test_future(async move {
+            for (method, args, reply) in calls {
+                let frames = recv_engine_message(dealer).await;
+                let request: EngineCoreUtilityRequest =
+                    rmp_serde::from_slice(&frames[1]).expect("decode utility request");
+                assert_eq!(request.method_name, method);
+                assert_eq!(request.args, rmpv::ext::to_value(args).unwrap());
+                let call_id = request.call_id.as_u64().expect("call id");
+                let result = if reply.is_null() {
+                    utility_none_result()
+                } else {
+                    utility_result_value(reply)
+                };
+                send_outputs(push, utility_outputs(call_id, result)).await;
+            }
+        })
+    })
     .await;
 
+    // Target mismatch keeps weights incomplete and withholds version advancement.
     let (status, body) = post_json(
         &mut app,
         "/finish_weight_update",
-        json!({"baseline": {"tp0:a": "9"}}),
+        json!({"weight_version": "v2", "baseline": {"tp0:a": "9"}}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -146,10 +199,24 @@ async fn finish_weight_update_compares_weights_against_baseline() {
         json!({"message": "Weight update finished", "match": false, "mismatches": ["tp0:a"]})
     );
 
+    // Target match confirms the update and advances weight_version.
     let (status, body) = post_json(
         &mut app,
         "/finish_weight_update",
-        json!({"model": "draft", "baseline": {"draft:tp0:a": "2"}}),
+        json!({"weight_version": "v2", "baseline": {"tp0:a": "1"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"message": "Weight update finished", "match": true, "mismatches": []})
+    );
+
+    // Draft match confirms the draft update and advances weight_version.
+    let (status, body) = post_json(
+        &mut app,
+        "/finish_weight_update",
+        json!({"model": "draft", "weight_version": "v3", "baseline": {"draft:tp0:a": "2"}}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -166,11 +233,11 @@ async fn finish_weight_update_compares_weights_against_baseline() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["message"], conflict);
-    engine_task.abort_and_join().await;
+    engine_task.await.expect("mock engine task");
 }
 
-/// The finish operation includes publishing the version, but not the baseline
-/// comparison.
+/// The finish operation excludes the baseline comparison, confirmation, and
+/// post-verification version publication.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn finish_operation_metrics_exclude_the_baseline_checksums() {
@@ -179,8 +246,9 @@ async fn finish_operation_metrics_exclude_the_baseline_checksums() {
         boxed_test_future(async move {
             for (call, finishing, reply) in [
                 ("finish_weight_update", true, json!([null])),
-                ("step-1", true, json!(null)),
                 ("compute_weight_checksums", false, json!([{"tp0:a": "1"}])),
+                ("confirm_weight_update", false, json!([null])),
+                ("step-1", false, json!(null)),
             ] {
                 let frames = recv_engine_message(dealer).await;
                 let request: EngineCoreUtilityRequest =

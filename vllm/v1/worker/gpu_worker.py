@@ -2050,8 +2050,15 @@ class Worker(WorkerBase):
         ):
             restore_quantized_lm_heads(draft_model, refresh=refresh)
 
-    def finish_weight_update(self) -> None:
-        """Finish the current weight update session."""
+    def finish_weight_update(
+        self, *, verify_model: WeightCheckerModel | None = None
+    ) -> None:
+        """Finish the current weight update session.
+
+        When `verify_model` is provided, verify it covers the active target or
+        draft session and keep the session's incomplete-update guard armed
+        until `confirm_weight_update` is called.
+        """
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 
@@ -2059,6 +2066,16 @@ class Worker(WorkerBase):
             raise RuntimeError(
                 "finish_weight_update called without a matching start_weight_update."
             )
+        if verify_model is not None:
+            expected: WeightCheckerModel = (
+                "draft" if self._weight_update_is_draft else "target"
+            )
+            if verify_model not in (expected, "both"):
+                raise RuntimeError(
+                    f"finish_weight_update baseline verification model "
+                    f"{verify_model!r} does not cover the active {expected} "
+                    "weight update."
+                )
 
         with set_current_vllm_config(self.vllm_config):
             try:
@@ -2071,11 +2088,17 @@ class Worker(WorkerBase):
             finally:
                 self._weight_update_kv_cache_loan.close()
             self._end_weight_update(refresh=True)
-            self._incomplete_weight_updates.discard(self._weight_update_is_draft)
+            if verify_model is None:
+                self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().
         if not self._weight_update_is_draft:
             self.model_runner.on_target_weights_replaced()
+
+    def confirm_weight_update(self) -> None:
+        """Clear the finished session's incomplete-update guard after verification."""
+        if not self._weight_update_active:
+            self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
     def shutdown(self) -> None:
         if (model_runner := getattr(self, "model_runner", None)) is not None and (

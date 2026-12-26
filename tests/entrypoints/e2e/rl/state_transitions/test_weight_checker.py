@@ -139,6 +139,16 @@ class TestSingleGPU:
         assert ok(gen(server_url))
 
 
+def _incomplete_flags(url: str) -> list[str]:
+    resp = requests.post(
+        f"{url}/collective_rpc",
+        json={"method": "has_incomplete_weight_update"},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    return [str(flag).lower() for flag in resp.json()["results"]]
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="IPC weight transfer uses CUDA IPC."
 )
@@ -159,7 +169,7 @@ def test_ipc_weight_transfer_restores_reset_weights():
         client = HTTPVLLMWeightSyncClient(url)
         # send_weights() finishes the update itself; this makes it verify too.
         client.finish_weight_update = partial(  # type: ignore[method-assign]
-            client.finish_weight_update, baseline=baseline
+            client.finish_weight_update, weight_version="v1", baseline=baseline
         )
         trainer = WeightTransferTrainerFactory.trainer_init(
             IPCTrainerInitInfo(rank=0),
@@ -167,11 +177,35 @@ def test_ipc_weight_transfer_restores_reset_weights():
             source=ModuleSource(trainer_model),
         )
         trainer.send_weights()
+        assert requests.get(f"{url}/weight_info", timeout=10).json() == {
+            "weight_version": "v1"
+        }
+        assert _incomplete_flags(url) == ["false"]
 
+        client.finish_weight_update = partial(  # type: ignore[method-assign]
+            HTTPVLLMWeightSyncClient.finish_weight_update,
+            client,
+            weight_version="v2",
+            baseline=baseline,
+        )
+        orig_norm = trainer_model.model.norm.weight.clone()
         with torch.no_grad():
             trainer_model.model.norm.weight.add_(1)
         with pytest.raises(RuntimeError, match="model.norm.weight"):
             trainer.send_weights()
+        # Mismatch keeps the incomplete-update guard armed and withholds v2.
+        assert requests.get(f"{url}/weight_info", timeout=10).json() == {
+            "weight_version": "v1"
+        }
+        assert _incomplete_flags(url) == ["true"]
+
+        with torch.no_grad():
+            trainer_model.model.norm.weight.copy_(orig_norm)
+        trainer.send_weights()
+        assert requests.get(f"{url}/weight_info", timeout=10).json() == {
+            "weight_version": "v2"
+        }
+        assert _incomplete_flags(url) == ["false"]
 
 
 @multi_gpu_test(num_gpus=2)
@@ -373,7 +407,9 @@ def test_eagle_reset_and_recover(eagle_checkpoints):
                 draft.fc.weight.add_(1)
             with pytest.raises(RuntimeError, match=r"draft:.*fc\.weight"):
                 send_ipc_weights(draft_verify_client, draft)
+            assert _incomplete_flags(url) == ["true"]
         finally:
             with torch.no_grad():
                 draft.fc.weight.copy_(orig_fc)
             send_ipc_weights(draft_verify_client, draft)
+            assert _incomplete_flags(url) == ["false"]

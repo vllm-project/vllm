@@ -33,7 +33,7 @@ pub(crate) enum WeightCheckerModel {
 
 impl WeightCheckerModel {
     /// Name the Python worker expects; serde would encode the enum as a tuple.
-    fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Self::Target => "target",
             Self::Draft => "draft",
