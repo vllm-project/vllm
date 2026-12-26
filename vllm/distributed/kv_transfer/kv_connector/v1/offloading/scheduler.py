@@ -2279,12 +2279,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 local_prefix_tokens = 0
                 if is_full_table:
                     local_prefix_tokens = req_status.num_locally_computed_tokens
-                    # Core can shorten or discard the hit after connector lookup.
-                    # Replay instead moves the execution start without dropping FA.
+                    # Core can refuse or shorten the hit after the lookup. Only
+                    # the adopted external tokens may advance the store cursor;
+                    # a bounded replay moves execution without dropping the hit.
                     if not req_status.req.replay_start:
+                        num_computed_tokens = req_status.req.num_computed_tokens
                         local_prefix_tokens = min(
-                            local_prefix_tokens, req_status.req.num_computed_tokens
+                            local_prefix_tokens, num_computed_tokens
                         )
+                        hit_tokens = req_status.num_offload_hit_tokens
+                        adopted_tokens = num_computed_tokens - local_prefix_tokens
+                        if adopted_tokens < hit_tokens:
+                            req_status.num_offload_hit_tokens = adopted_tokens
+                            req_status.update_num_hit_chunks(num_computed_tokens)
                 for group_idx, group_blocks in enumerate(block_id_groups):
                     if group_idx not in self._groups_sharing_offload_pool:
                         continue
