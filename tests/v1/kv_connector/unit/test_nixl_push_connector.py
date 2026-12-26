@@ -786,6 +786,30 @@ class TestPushWriterTransferId:
 
 
 class TestPushWriterStartLoadKv:
+    def test_only_live_recvs_retain_metadata(self):
+        """An abort before allocation has no WRITE to complete the recv."""
+        from vllm.v1.core.sched.output import SchedulerOutput
+        from vllm.v1.request import RequestStatus
+
+        sched = make_nixl_push_scheduler()
+        worker = _StubWriterWorker.fresh()
+        for i in range(2):
+            request = create_request(request_id=i, do_remote_prefill=True)
+            request.status = RequestStatus.FINISHED_ABORTED
+            assert sched.request_finished(request, ([],)) == (False, None)
+            assert request.kv_transfer_params is not None
+            assert request.kv_transfer_params["do_remote_prefill"] is False
+            meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+            recv = meta.reqs_to_recv[request.request_id]
+            assert not recv.local_block_ids and not recv.awaiting_kvs
+            meta.add_new_req_to_recv("live", ([1],), request.kv_transfer_params)
+            meta.add_new_req_to_recv("registered", ([],), request.kv_transfer_params)
+            meta.push_registrations["registered"] = _registration_data("registered")
+            worker.start_load_kv(meta)
+
+        assert worker._recving_metadata.keys() == {"live", "registered"}
+        assert not worker._recving_transfers
+
     def test_start_load_kv_enqueues_to_writer(self, monkeypatch: pytest.MonkeyPatch):
         """`start_load_kv` should hand registrations + finished blocks
         to the writer queues without doing matching itself."""

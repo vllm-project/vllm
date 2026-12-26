@@ -236,7 +236,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 len(meta.local_physical_block_ids),
                 len(meta.remote.block_ids),
             )
-            self._recving_metadata[req_id] = meta
+            # An abort before allocation has no registration or WRITE to finish.
+            if any(meta.local_block_ids) or req_id in metadata.push_registrations:
+                self._recving_metadata[req_id] = meta
 
         # --- D-side: registrations to send to P via NIXL ---
         if metadata.push_registrations:
