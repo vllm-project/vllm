@@ -1031,3 +1031,118 @@ def test_drop_info_is_built_once_across_requests():
     second = StreamingParserEngine(config, tokenizer).parse_complete(text)
     assert first == second
     assert "".join(e.value for e in first) == "Hello world"
+
+_MULTI_TOKEN_START = "<tool calls>"
+_MULTI_TOKEN_END = "</tool calls>"
+_MULTI_TOKEN_IDS = [30, 128825, 10699, 32]
+_QUOTED_MULTI_TOKEN_IDS = [30, 31, 10699, 32]
+
+
+def _multi_token_terminal_config() -> ParserEngineConfig:
+    """TOOL_START is a multi-token literal with no single vocabulary entry."""
+    return ParserEngineConfig(
+        name="multi_token_terminal_test",
+        terminals={
+            "TOOL_START": _MULTI_TOKEN_START,
+            "TOOL_END": _MULTI_TOKEN_END,
+        },
+        token_id_terminals={"TOOL_START": _MULTI_TOKEN_START},
+        transitions={
+            (ParserState.CONTENT, "TOOL_START"): Transition(
+                ParserState.TOOL_ARGS,
+                (EventType.TOOL_CALL_START,),
+            ),
+            (ParserState.TOOL_ARGS, "TOOL_END"): Transition(
+                ParserState.CONTENT,
+                (EventType.TOOL_CALL_END,),
+            ),
+        },
+        content_events={
+            ParserState.CONTENT: EventType.TEXT_CHUNK,
+            ParserState.TOOL_ARGS: EventType.ARG_VALUE_CHUNK,
+        },
+    )
+
+
+def _make_multi_token_tokenizer():
+    """``<tool calls>`` spans four tokens and has no single vocabulary entry,
+    mirroring DeepSeek-V4.1's multi-token DSML tool opener."""
+    tokenizer = make_mock_tokenizer(
+        {"<": 30, "tool ": 128825, "calls": 10699, ">": 32},
+        special_tokens=[],
+    )
+    tokenizer.encode.side_effect = lambda text, add_special_tokens=False: (
+        list(_MULTI_TOKEN_IDS) if text == _MULTI_TOKEN_START else [1, 2, 3]
+    )
+    return tokenizer
+
+
+def _collect_events(engine, chunks):
+    events = []
+    for text, token_ids in chunks:
+        events.extend(engine.feed(text, token_ids))
+    events.extend(engine.finish())
+    return events
+
+
+class TestMultiTokenTokenIDTerminal:
+    """A ``token_id_terminals`` literal that spans several tokens must only
+    match when its real token sequence was emitted, not when ordinary subword
+    text happens to spell the same characters."""
+
+    def test_real_token_sequence_triggers_terminal(self):
+        events = _collect_events(
+            StreamingParserEngine(
+                _multi_token_terminal_config(), _make_multi_token_tokenizer()
+            ),
+            [
+                ("Audit: ", [7]),
+                (_MULTI_TOKEN_START, _MULTI_TOKEN_IDS),
+                ("payload", [8]),
+                (_MULTI_TOKEN_END, [9]),
+            ],
+        )
+        types = [event.type for event in events]
+        assert EventType.TOOL_CALL_START in types
+        assert EventType.TOOL_CALL_END in types
+
+    def test_quoted_text_without_sequence_stays_content(self):
+        events = _collect_events(
+            StreamingParserEngine(
+                _multi_token_terminal_config(), _make_multi_token_tokenizer()
+            ),
+            [
+                ("Audit: ", [7]),
+                (_MULTI_TOKEN_START, _QUOTED_MULTI_TOKEN_IDS),
+                ("payload", [8]),
+            ],
+        )
+        types = [event.type for event in events]
+        assert EventType.TOOL_CALL_START not in types
+        text = "".join(
+            event.value for event in events if event.type == EventType.TEXT_CHUNK
+        )
+        assert text == f"Audit: {_MULTI_TOKEN_START}payload"
+
+    def test_real_sequence_split_across_deltas(self):
+        events = _collect_events(
+            StreamingParserEngine(
+                _multi_token_terminal_config(), _make_multi_token_tokenizer()
+            ),
+            [("<", [30]), ("tool ", [128825]), ("calls", [10699]), (">", [32])],
+        )
+        assert EventType.TOOL_CALL_START in [event.type for event in events]
+
+    def test_quoted_text_split_across_deltas_stays_content(self):
+        events = _collect_events(
+            StreamingParserEngine(
+                _multi_token_terminal_config(), _make_multi_token_tokenizer()
+            ),
+            [("<", [30]), ("tool ", [31]), ("calls", [10699]), (">", [32])],
+        )
+        types = [event.type for event in events]
+        assert EventType.TOOL_CALL_START not in types
+        text = "".join(
+            event.value for event in events if event.type == EventType.TEXT_CHUNK
+        )
+        assert text == _MULTI_TOKEN_START

@@ -39,6 +39,27 @@ class _DropInfo:
     extra_token_ids: dict[int, str]
 
 
+# Token IDs kept around to verify that a multi-token terminal's literal text
+# was produced by the real token sequence, not by ordinary subword text.
+_MIN_TOKEN_ID_WINDOW = 64
+
+
+def _encode_terminal_text(tokenizer, text: str) -> tuple[int, ...]:
+    """Return the token-ID sequence for a terminal literal, or ``()``."""
+    try:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+    except (AttributeError, TypeError, ValueError):
+        return ()
+    if hasattr(ids, "tolist"):
+        ids = ids.tolist()
+    if isinstance(ids, list) and ids and isinstance(ids[0], list):
+        ids = ids[0]
+    try:
+        return tuple(int(token_id) for token_id in ids)
+    except (TypeError, ValueError):
+        return ()
+
+
 def _build_drop_info(
     config: ParserEngineConfig,
     tokenizer,
@@ -126,6 +147,7 @@ class StreamingParserEngine:
         self.config = config
 
         resolved_token_ids: dict[int, str] = {}
+        token_id_terminal_sequences: dict[str, tuple[int, ...]] = {}
         if tokenizer is not None:
             if vocab is None:
                 vocab = tokenizer.get_vocab()
@@ -134,6 +156,13 @@ class StreamingParserEngine:
                     tid = vocab.get(token_text)
                     if tid is not None:
                         resolved_token_ids[tid] = terminal_name
+                        continue
+                    # A literal spanning several tokens cannot be pre-lexed
+                    # from one token ID.  Keep its real token sequence so a
+                    # plain-text spelling alone does not satisfy the terminal.
+                    sequence = _encode_terminal_text(tokenizer, token_text)
+                    if len(sequence) > 1:
+                        token_id_terminal_sequences[terminal_name] = sequence
 
         drop_info: _DropInfo | None = None
         if tokenizer is not None:
@@ -155,6 +184,13 @@ class StreamingParserEngine:
         self._token_id_terminal_names: frozenset[str] = frozenset(
             resolved_token_ids.values()
         )
+        self._token_id_terminal_sequences = token_id_terminal_sequences
+        max_sequence = max(
+            (len(sequence) for sequence in token_id_terminal_sequences.values()),
+            default=0,
+        )
+        self._recent_token_ids: list[int] = []
+        self._token_id_window = max(_MIN_TOKEN_ID_WINDOW, 4 * max_sequence)
 
         self._lexer = IncrementalLexer(lexer_shape, content_terminal=CONTENT_TERMINAL)
 
@@ -223,6 +259,7 @@ class StreamingParserEngine:
         # implicit-reasoning-end (content returns None).
         self._scanner.reset()
         self._lexer.reset()
+        self._recent_token_ids = []
         self._message_header_buffer = ""
         self._message_header_token_count = 0
         self._in_skipped_tool_span = False
@@ -236,6 +273,13 @@ class StreamingParserEngine:
     ) -> list[SemanticEvent]:
         if delta_token_ids:
             self._ever_had_token_ids = True
+            if self._token_id_terminal_sequences:
+                self._recent_token_ids.extend(
+                    int(token_id) for token_id in delta_token_ids
+                )
+                overflow = len(self._recent_token_ids) - self._token_id_window
+                if overflow > 0:
+                    del self._recent_token_ids[:overflow]
 
         # Fast path: skip scanner and lexer when the delta is plain
         # content with no special tokens and no terminal-starting chars.
@@ -368,13 +412,39 @@ class StreamingParserEngine:
         events: list[SemanticEvent] = []
         strict = self._token_id_terminal_names if self._ever_had_token_ids else None
         for tok in tokens:
-            if tok.terminal == CONTENT_TERMINAL or (strict and tok.terminal in strict):
+            if tok.terminal == CONTENT_TERMINAL or (
+                strict is not None and self._text_terminal_is_unverified(tok.terminal)
+            ):
                 events.extend(self._on_content(tok.value, tok.token_count))
             else:
                 events.extend(
                     self._on_terminal(tok.terminal, tok.value, tok.token_count)
                 )
         return events
+
+    def _text_terminal_is_unverified(self, terminal: str) -> bool:
+        """Whether a text match for *terminal* lacks token-ID evidence.
+
+        A terminal resolved to one vocabulary ID is pre-lexed by the scanner,
+        so a text-only match is not trusted.  A multi-token terminal cannot be
+        pre-lexed; its literal text is only accepted when the tokenizer's token
+        sequence for the same literal appeared in the recent token-ID window.
+        Otherwise the text merely spells the terminal (e.g. quoted markup) and
+        must stay content.
+        """
+        if terminal in self._token_id_terminal_names:
+            return True
+        sequence = self._token_id_terminal_sequences.get(terminal)
+        if sequence is None:
+            return False
+        width = len(sequence)
+        recent = self._recent_token_ids
+        if width > len(recent):
+            return True
+        return not any(
+            tuple(recent[start : start + width]) == sequence
+            for start in range(len(recent) - width + 1)
+        )
 
     _TOOL_STATES = frozenset(
         {
