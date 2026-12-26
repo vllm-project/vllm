@@ -297,6 +297,28 @@ def test_chat(
     )
 
 
+@pytest.mark.core_model
+@large_gpu_test(min_gb=80)
+def test_chat_hf_config_mistral_tokenizer(vllm_runner, local_asset_server) -> None:
+    """Load Mistral3 HF config with native tokenizer and process an image."""
+    image_url = local_asset_server.url_for(IMG_URLS[0])
+    with vllm_runner(
+        MISTRAL_SMALL_3_1_ID,
+        dtype="bfloat16",
+        tokenizer_mode="mistral",
+        config_format="hf",
+        max_model_len=8192,
+        limit_mm_per_prompt={"image": 1},
+    ) as vllm_model:
+        outputs = vllm_model.llm.chat(
+            _create_msg_format([image_url]),
+            sampling_params=SamplingParams(max_tokens=8, temperature=0.0),
+        )
+
+    assert len(outputs) == 1
+    assert outputs[0].outputs[0].token_ids
+
+
 @large_gpu_test(min_gb=16)
 @pytest.mark.parametrize("dtype", ["bfloat16"])
 def test_chat_consolidated(vllm_runner, dtype: str, local_asset_server) -> None:
