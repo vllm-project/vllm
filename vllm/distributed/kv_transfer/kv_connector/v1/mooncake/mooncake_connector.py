@@ -1610,6 +1610,27 @@ class MooncakeConnectorScheduler:
 
         return delay_free_blocks, None
 
+    def _materialized_prefix_tokens(
+        self, block_ids: tuple[tuple[int, ...], ...], num_computed_tokens: int
+    ) -> int:
+        """Length of the computed prefix that can be sent before forward().
+
+        A same-step prefix hit shares blocks that another request only writes
+        in this step's forward; those must wait for the layer save hooks."""
+        assert self._kv_cache_manager is not None
+        for group, ids in zip(
+            self.kv_cache_config.transfer_groups, block_ids, strict=True
+        ):
+            if not issubclass(group.manager_cls, FullAttentionManager):
+                continue
+            for i, block_id in enumerate(
+                ids[: num_computed_tokens // group.block_size]
+            ):
+                if self._kv_cache_manager.is_block_unmaterialized(block_id):
+                    num_computed_tokens = i * group.block_size
+                    break
+        return num_computed_tokens
+
     def _build_layerwise_meta(
         self, meta: MooncakeConnectorMetadata, scheduler_output: SchedulerOutput
     ) -> None:
@@ -1635,19 +1656,20 @@ class MooncakeConnectorScheduler:
             if blocks is None:
                 raise RuntimeError("Layerwise requires scheduler block state")
             assert request.kv_transfer_params is not None
+            block_ids = tuple(
+                tuple(group)
+                for group in self.kv_cache_config.select_transfer_block_ids(blocks)
+            )
             snapshots.append(
                 PushReqMeta(
                     req_id,
                     request.kv_transfer_params["transfer_id"],
-                    tuple(
-                        tuple(group)
-                        for group in self.kv_cache_config.select_transfer_block_ids(
-                            blocks
-                        )
-                    ),
+                    block_ids,
                     computed + scheduled,
                     request.num_prompt_tokens,
-                    num_computed_tokens=computed,
+                    num_computed_tokens=self._materialized_prefix_tokens(
+                        block_ids, computed
+                    ),
                 )
             )
         meta.requests = tuple(snapshots)
