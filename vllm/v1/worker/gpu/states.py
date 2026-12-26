@@ -79,6 +79,10 @@ class RequestState:
             dtype=torch.int64,
             device=device,
         )
+        # How many of them are real drafts, for speculators that fill slots.
+        self.num_valid_draft_tokens = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
 
         self.next_prefill_tokens = torch.zeros(
             num_prefill_lookahead, self.max_num_reqs, dtype=torch.int32, device=device

@@ -88,6 +88,9 @@ class BaseSpeculator(ABC):
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
+    # Real draft tokens per batch row in the last `propose`, for speculators
+    # that fill their unmatched draft slots; None when every slot is a draft.
+    num_valid_draft_tokens: torch.Tensor | None = None
 
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
