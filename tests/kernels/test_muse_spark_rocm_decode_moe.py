@@ -905,7 +905,7 @@ def test_prefill_replica_split_matches_the_owners(
         routing_method=RoutingMethodType.Renormalize,
     )
 
-    def rank_output(own, mask, ids, layer) -> torch.Tensor:
+    def rank_output(own, mask, index, ids, layer) -> torch.Tensor:
         w13, w2, s13, s2 = own
         base_config = make_mxfp4_moe_quant_config(
             mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4, w1_scale=s13, w2_scale=s2
@@ -927,7 +927,7 @@ def test_prefill_replica_split_matches_the_owners(
             num_local_experts=local,
             expert_map=mask,
         )
-        usp.attach_prequant(rows, a1, a1_scale, replicas=layer)
+        usp.attach_prequant(rows, a1, a1_scale, local_index=index, replicas=layer)
         launch()
         assert usp.take_prequant(rows) is None, "the experts did not take the rows"
         out = torch.empty_like(rows)
@@ -944,12 +944,13 @@ def test_prefill_replica_split_matches_the_owners(
         layer, own = _rank_replicas(experts, plan, r, ranks, replicas)
         mask = torch.zeros(NUM_EXPERTS + 1, dtype=torch.int32, device=device)
         mask[r * local : (r + 1) * local] = 1
-        owners += rank_output(own, mask, topk_ids, None)
+        index = _owner_index(r, ranks, device)
+        owners += rank_output(own, mask, index, topk_ids, None)
         split = decode_moe.prequant_split_replicas(
             layer, num_tokens, TOP_K, own[0], HIDDEN, mask
         )
         ids = topk_ids if split is None else split_routes(_hot(split.split), topk_ids)
-        with_split += rank_output(own, mask, ids, split)
+        with_split += rank_output(own, mask, index, ids, split)
         if split is not None:
             moved += int((_hot(split.local_index)[ids.long()] >= local).sum())
     # Not vacuous: the routing is skewed toward the replicated experts.
