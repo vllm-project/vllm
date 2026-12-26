@@ -197,6 +197,39 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
     return prioritize_humming(backends)
 
 
+def _prefer_humming_on_sm12x(
+    backends: list[WNA16MoEBackend],
+    moe_config: FusedMoEConfig,
+    quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat,
+    compute_capability: int | None = None,
+) -> list[WNA16MoEBackend]:
+    """Move Humming directly ahead of Marlin on SM12x for AWQ int4 group-128
+    experts with zero points and bfloat16 activations, without expert
+    parallelism. Every other entry keeps its order and the input list is not
+    modified. A missing compute capability uses the current CUDA device."""
+    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
+
+    if compute_capability is None and current_platform.is_cuda():
+        capability = current_platform.get_device_capability()
+        compute_capability = capability.to_int() if capability is not None else None
+    if not (
+        compute_capability is not None
+        and compute_capability // 10 == 12
+        and isinstance(quant_config, AutoAWQConfig)
+        and quant_config.weight_bits == 4
+        and quant_config.group_size == 128
+        and quant_config.zero_point
+        and moe_config.in_dtype == torch.bfloat16
+        and not moe_config.moe_parallel_config.use_ep
+        and WNA16MoEBackend.HUMMING in backends
+        and WNA16MoEBackend.MARLIN in backends
+    ):
+        return backends
+    backends = [b for b in backends if b is not WNA16MoEBackend.HUMMING]
+    backends.insert(backends.index(WNA16MoEBackend.MARLIN), WNA16MoEBackend.HUMMING)
+    return backends
+
+
 # int4 runs as DA8W4 and int8 as DA8W8. The op infers which from the pack factor
 # K // weight.size(-1), so the decode below has to land on the exact layout.
 _ZEN_CPU_NUM_BITS = (4, 8)
@@ -529,7 +562,8 @@ def select_wna16_moe_backend(
 
     # Select kernels in order of backend.
     AVAILABLE_BACKENDS = _filter_by_activation(
-        _get_priority_backends(), requested_activation_key
+        _prefer_humming_on_sm12x(_get_priority_backends(), config, quant_config),
+        requested_activation_key,
     )
 
     for backend in AVAILABLE_BACKENDS:
