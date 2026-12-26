@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+from dataclasses import replace
+
 import torch
 
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -72,6 +75,21 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
         self.humming = prepare_humming_linear(
             layer, self.weight_quant_config, input_schema=input_schema
         )
+        if (
+            getattr(layer, "needs_consistent_prefill", False)
+            and self.humming.quant_key is None
+            and layer.bias is None
+        ):
+            from vllm.utils.humming import dtypes
+
+            if self.humming.layer_config.a_dtype != dtypes.bfloat16:
+                return
+            # Share packed weights and workspace. Only the reduction policy differs.
+            config = json.loads(self.humming.compute_config)
+            config["use_batch_invariant"] = True
+            layer.consistent_prefill_forward = replace(
+                self.humming, compute_config=json.dumps(config)
+            )
 
     def apply_weights(
         self,
