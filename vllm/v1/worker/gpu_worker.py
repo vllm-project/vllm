@@ -77,6 +77,7 @@ from vllm.model_executor.model_loader.base_loader import (
     get_bound_model_loader,
     unbind_model_loader,
 )
+from vllm.model_executor.model_loader.checkpoint_digest import CheckpointRecording
 from vllm.model_executor.model_loader.reload.staging import mark_staging_thread
 from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 from vllm.model_executor.model_loader.weight_utils import (
@@ -722,13 +723,25 @@ class Worker(WorkerBase):
             )
             self.model_share_engine.pull_before_load()
 
-        with set_current_vllm_config(self.vllm_config):
+        # Rank 0 digests the checkpoint for the KV identity of the engine.
+        recording = CheckpointRecording(
+            self.model_config.model,
+            hash_local_files=self.cache_config.kv_identity_hash_local_weights,
+        )
+        with (
+            set_current_vllm_config(self.vllm_config),
+            recording if self.rank == 0 else nullcontext(),
+        ):
             self.model_runner.load_model(
                 load_dummy_weights=load_dummy_weights,
                 weights_allocation_context=weights_allocation_context(),
                 runtime_allocation_context=self._maybe_get_memory_pool_context(
                     tag="runtime"
                 ),
+            )
+        if self.rank == 0:
+            self.checkpoint_digest = recording.digest(
+                self.model_config, self.load_config
             )
 
         if (
