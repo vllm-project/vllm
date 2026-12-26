@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::BTreeMap;
-
 use vllm_tokenizer::DecodedText;
 use winnow::ascii::{digit1, multispace0 as ws0};
 use winnow::combinator::{alt, eof, opt, seq};
@@ -43,7 +41,6 @@ enum KimiK2Event {
     ToolCallHeader {
         tool_call_id: String,
         function_name: String,
-        function_index: usize,
     },
     Arguments {
         len: usize,
@@ -69,7 +66,9 @@ pub struct KimiK2ToolParser {
     buffer: DecodedText,
     mode: KimiK2Mode,
     active_tool_index: Option<usize>,
-    call_ids: BTreeMap<usize, String>,
+    /// Model-generated tool-call IDs indexed by parser-local sequential
+    /// `tool_index` (`0, 1, ...`).
+    call_ids: Vec<String>,
 }
 
 impl KimiK2ToolParser {
@@ -79,7 +78,7 @@ impl KimiK2ToolParser {
             buffer: DecodedText::default(),
             mode: KimiK2Mode::Text,
             active_tool_index: None,
-            call_ids: BTreeMap::new(),
+            call_ids: Vec::new(),
         }
     }
 
@@ -94,14 +93,13 @@ impl KimiK2ToolParser {
             KimiK2Event::ToolCallHeader {
                 tool_call_id,
                 function_name,
-                function_index,
             } => {
-                let tool_index = function_index;
+                let tool_index = self.call_ids.len();
                 self.active_tool_index = Some(tool_index);
                 self.mode = KimiK2Mode::Arguments {
                     json_scan: JsonObjectScanState::default(),
                 };
-                self.call_ids.insert(tool_index, tool_call_id);
+                self.call_ids.push(tool_call_id);
                 output.push_call(ToolCallDelta {
                     tool_index,
                     name: Some(function_name),
@@ -155,7 +153,7 @@ impl ToolParser for KimiK2ToolParser {
     }
 
     fn tool_call_id(&self, tool_index: usize) -> Option<&str> {
-        self.call_ids.get(&tool_index).map(String::as_str)
+        self.call_ids.get(tool_index).map(String::as_str)
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
@@ -259,12 +257,11 @@ fn tool_call_header_event(input: &mut KimiK2Input<'_>) -> ModalResult<KimiK2Even
 
     let tool_call_id = raw_header.trim().to_string();
     let mut header_input = raw_header;
-    let (header, _, _) = (tool_header, ws0, eof).parse_next(&mut header_input)?;
+    let (function_name, _, _) = (tool_header, ws0, eof).parse_next(&mut header_input)?;
 
     Ok(KimiK2Event::ToolCallHeader {
         tool_call_id,
-        function_name: header.function_name,
-        function_index: header.function_index,
+        function_name: function_name.to_string(),
     })
 }
 
@@ -286,28 +283,20 @@ fn ignored_rest_event(input: &mut KimiK2Input<'_>) -> ModalResult<KimiK2Event> {
     rest.value(KimiK2Event::IgnoredRest).parse_next(input)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct KimiK2ToolHeader {
-    function_name: String,
-    function_index: usize,
-}
-
-/// Parse a Kimi K2 tool-call header, `functions.{name}:{index}`. Only the
-/// `functions.` prefix is stripped, so a dotted tool name stays whole.
-fn tool_header(input: &mut &str) -> ModalResult<KimiK2ToolHeader> {
-    let (function_name, function_index) = seq!(
+/// Parse a Kimi K2 tool-call header, `functions.{name}:{index}`, returning
+/// the function name. Only the `functions.` prefix is stripped, so a dotted
+/// tool name stays whole.
+fn tool_header<'i>(input: &mut &'i str) -> ModalResult<&'i str> {
+    let (function_name,) = seq!(
         _: ws0,
         _: opt(literal("functions.")),
         tool_name,
         _: literal(":"),
-        tool_call_index,
+        _: digit1,
     )
     .parse_next(input)?;
 
-    Ok(KimiK2ToolHeader {
-        function_name: function_name.to_string(),
-        function_index,
-    })
+    Ok(function_name)
 }
 
 /// Parse a Kimi K2 tool name.
@@ -316,11 +305,6 @@ fn tool_name<'i>(input: &mut &'i str) -> ModalResult<&'i str> {
         !ch.is_whitespace() && ch != '<' && ch != ':'
     })
     .parse_next(input)
-}
-
-/// Parse a Kimi K2 tool-call index.
-fn tool_call_index(input: &mut &str) -> ModalResult<usize> {
-    digit1.parse_to().parse_next(input)
 }
 
 #[cfg(test)]
@@ -564,24 +548,78 @@ mod tests {
 
         let output = parser.parse_chunk(&input).unwrap().coalesce();
 
-        assert_eq!(output.calls()[0].tool_index, 42);
-        assert_eq!(parser.tool_call_id(42), Some("api.tools.search:42"));
+        assert_eq!(output.calls()[0].tool_index, 0);
+        assert_eq!(parser.tool_call_id(0), Some("api.tools.search:42"));
+        assert_eq!(parser.tool_call_id(42), None);
         assert_eq!(output.calls()[0].name.as_deref(), Some("api.tools.search"));
         assert_eq!(output.calls()[0].arguments, "{}");
     }
 
     #[test]
-    fn kimi_k2_tool_header_strips_only_the_functions_prefix() {
-        let mut input = "functions.functions.search:0";
-        let header = tool_header(&mut input).unwrap();
+    fn kimi_k2_assigns_sequential_tool_indices_for_duplicate_and_nonzero_suffixes() {
+        let mut parser = KimiK2ToolParser::new(&test_tools());
+        let input = format!(
+            "{TOOL_CALLS_START}\
+             {TOOL_CALL_START}functions.get_weather:2{TOOL_CALL_ARGUMENT_START}{{\"location\":\"NYC\"}}{TOOL_CALL_END}\
+             {TOOL_CALL_START}functions.get_time:2{TOOL_CALL_ARGUMENT_START}{{\"tz\":\"UTC\"}}{TOOL_CALL_END}\
+             {TOOL_CALL_START}functions.search:999999999999999999999999{TOOL_CALL_ARGUMENT_START}{{\"q\":\"vllm\"}}{TOOL_CALL_END}\
+             {TOOL_CALLS_END}"
+        );
+
+        let mut output = ToolParserOutput::default();
+        for chunk in split_by_chars(&input, 9) {
+            output.append(parser.parse_chunk(chunk).unwrap());
+        }
+        assert_eq!(parser.tool_call_id(0), Some("functions.get_weather:2"));
+        assert_eq!(parser.tool_call_id(1), Some("functions.get_time:2"));
+        assert_eq!(
+            parser.tool_call_id(2),
+            Some("functions.search:999999999999999999999999")
+        );
+        output.append(parser.finish().unwrap());
 
         expect![[r#"
-            KimiK2ToolHeader {
-                function_name: "functions.search",
-                function_index: 0,
+            ToolParserOutput {
+                events: [
+                    ToolCall(
+                        ToolCallDelta {
+                            tool_index: 0,
+                            name: Some(
+                                "get_weather",
+                            ),
+                            arguments: "{\"location\":\"NYC\"}",
+                        },
+                    ),
+                    ToolCall(
+                        ToolCallDelta {
+                            tool_index: 1,
+                            name: Some(
+                                "get_time",
+                            ),
+                            arguments: "{\"tz\":\"UTC\"}",
+                        },
+                    ),
+                    ToolCall(
+                        ToolCallDelta {
+                            tool_index: 2,
+                            name: Some(
+                                "search",
+                            ),
+                            arguments: "{\"q\":\"vllm\"}",
+                        },
+                    ),
+                ],
             }
         "#]]
-        .assert_debug_eq(&header);
+        .assert_debug_eq(&output.coalesce());
+    }
+
+    #[test]
+    fn kimi_k2_tool_header_strips_only_the_functions_prefix() {
+        let mut input = "functions.functions.search:0";
+        let function_name = tool_header(&mut input).unwrap();
+
+        assert_eq!(function_name, "functions.search");
     }
 
     #[test]

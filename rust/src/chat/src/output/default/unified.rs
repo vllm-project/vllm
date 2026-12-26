@@ -1309,5 +1309,62 @@ mod tests {
         }
     }
 
+    /// Kimi K2 calls that share a `:N` suffix in the same turn must remain
+    /// separate tool calls with their own IDs and arguments rather than
+    /// merging into the first call.
+    #[tokio::test]
+    async fn unified_stream_keeps_duplicate_kimi_k2_suffixes_as_separate_tool_calls() {
+        use vllm_parser::tool::{KimiK2ToolParser, ToolParserContext};
+
+        let kimi = KimiK2ToolParser::create(ToolParserContext {
+            tools: &[],
+            tokenizer: Arc::new(TestTokenizer::new()),
+        })
+        .unwrap();
+        let parser = vllm_parser::unified::CombinedParser::new(None, Some(Box::new(kimi)));
+        let events = vec![
+            Ok(decoded_delta(
+                "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"location\":\"NYC\"}<|tool_call_end|>",
+            )),
+            Ok(finished_delta(
+                "<|tool_call_begin|>functions.get_time:0<|tool_call_argument_begin|>{\"tz\":\"UTC\"}<|tool_call_end|><|tool_calls_section_end|>",
+            )),
+        ];
+        let events = unified_event_stream(stream::iter(events), Box::new(parser), false, false)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<crate::Result<Vec<_>>>()
+            .unwrap();
+
+        let mut calls: Vec<(String, String, String)> = Vec::new();
+        for event in events {
+            match event {
+                AssistantEvent::ToolCallStart { id, name } => {
+                    calls.push((id, name, String::new()));
+                }
+                AssistantEvent::ToolCallArgumentsDelta { delta } => {
+                    calls.last_mut().expect("arguments after start").2.push_str(&delta);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "functions.get_weather:0".to_string(),
+                    "get_weather".to_string(),
+                    "{\"location\":\"NYC\"}".to_string(),
+                ),
+                (
+                    "functions.get_time:0".to_string(),
+                    "get_time".to_string(),
+                    "{\"tz\":\"UTC\"}".to_string(),
+                ),
+            ]
+        );
+    }
+
     mod block_logprobs;
 }
