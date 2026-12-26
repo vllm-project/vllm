@@ -174,6 +174,15 @@ impl HyToolParser {
                 };
             }
             HyEvent::ToolCall { name, raw_params } => {
+                for (_, value) in &raw_params {
+                    if has_unclosed_arg_value_call_bleed(value, &self.markers, self.dialect) {
+                        return Err(parsing_failed!(
+                            "unclosed {} bled into subsequent {}",
+                            self.markers.arg_value_start,
+                            self.markers.tool_call_start
+                        ));
+                    }
+                }
                 let arguments = self.tool_parameters.convert_params_with_schema(&name, raw_params);
                 // The template renders JSON values with Python separators.
                 let arguments = JsonStyle::Spaced
@@ -446,6 +455,74 @@ fn parameter(input: &mut &str, markers: &HyToolMarkers) -> ModalResult<(String, 
 
     // Argument names are exact schema keys, including surrounding whitespace.
     Ok((name.to_string(), value.to_string()))
+}
+
+/// Whether a parsed `<arg_value...>` text contains an unclosed-value bleed
+/// across `</tool_call...>` into a subsequent `<tool_call...>` whose header
+/// opens another `<arg_key...>...</arg_key...><arg_value...>`.
+///
+/// Only inspects values that contain `tool_call_end`, keeping the common path
+/// O(1) and large values linear.
+fn has_unclosed_arg_value_call_bleed(
+    value: &str,
+    markers: &HyToolMarkers,
+    dialect: HyDialect,
+) -> bool {
+    let mut rest = value;
+    while let Some(end_idx) = rest.find(&markers.tool_call_end) {
+        let after_end = &rest[end_idx + markers.tool_call_end.len()..];
+        let trimmed = after_end.trim_start_matches([' ', '\t', '\r', '\n']);
+        if let Some(after_start) = trimmed.strip_prefix(&markers.tool_call_start)
+            && starts_with_tool_call_param_prefix(after_start, markers, dialect)
+        {
+            return true;
+        }
+        rest = after_end;
+    }
+    false
+}
+
+/// Whether `text` (immediately after `<tool_call...>`) begins with a valid HY
+/// tool-call header followed by `<arg_key...>...</arg_key...><arg_value...>`.
+fn starts_with_tool_call_param_prefix(
+    text: &str,
+    markers: &HyToolMarkers,
+    dialect: HyDialect,
+) -> bool {
+    let after_header = match dialect {
+        HyDialect::V3 => {
+            let tool_sep = markers.tool_sep.as_deref().expect("HY3 has a tool separator");
+            let Some((name, after_sep)) = text.split_once(tool_sep) else {
+                return false;
+            };
+            if name.trim().is_empty() || name.contains('<') {
+                return false;
+            }
+            after_sep.trim_start_matches([' ', '\t', '\r', '\n'])
+        }
+        HyDialect::V4 => {
+            let Some((name, _)) = text.split_once(&markers.arg_key_start) else {
+                return false;
+            };
+            if name.trim().is_empty() || name.contains('<') {
+                return false;
+            }
+            &text[name.len()..]
+        }
+    };
+
+    let Some(after_key_start) = after_header.strip_prefix(&markers.arg_key_start) else {
+        return false;
+    };
+    let Some((key, after_key_end)) = after_key_start.split_once(&markers.arg_key_end) else {
+        return false;
+    };
+    if key.is_empty() || key.contains('<') {
+        return false;
+    }
+    after_key_end
+        .trim_start_matches([' ', '\t', '\r', '\n'])
+        .starts_with(&markers.arg_value_start)
 }
 
 /// Parse ignored rest after the HY tool block ends.
@@ -1090,5 +1167,142 @@ mod tests {
 
         let error = parser.finish().unwrap_err();
         expect!["incomplete HY3 tool call"].assert_eq(&error.to_report_string());
+    }
+
+    #[test]
+    fn hy_v3_and_v4_reject_unclosed_arg_value_bleeding_into_next_call() {
+        let tools = [
+            Tool {
+                name: "write_file".to_string(),
+                description: None,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "text": { "type": "string" }
+                    }
+                }),
+                strict: None,
+                defer_loading: None,
+            },
+            Tool {
+                name: "other_fn".to_string(),
+                description: None,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "foo": { "type": "string" },
+                        "bar": { "type": "string" }
+                    }
+                }),
+                strict: None,
+                defer_loading: None,
+            },
+        ];
+
+        let cases = [
+            // Same tool and repeated parameter names (exact repro with :opensource suffix)
+            (
+                HyDialect::V3,
+                ":opensource",
+                concat!(
+                    "<tool_calls:opensource>\n",
+                    "<tool_call:opensource>write_file<tool_sep:opensource>\n",
+                    "<arg_key:opensource>path</arg_key:opensource>\n",
+                    "<arg_value:opensource>a.txt</arg_value:opensource>\n",
+                    "<arg_key:opensource>text</arg_key:opensource>\n",
+                    "<arg_value:opensource>hello\n",
+                    "</tool_call:opensource>\n",
+                    "<tool_call:opensource>write_file<tool_sep:opensource>\n",
+                    "<arg_key:opensource>path</arg_key:opensource>\n",
+                    "<arg_value:opensource>b.txt</arg_value:opensource>\n",
+                    "<arg_key:opensource>text</arg_key:opensource>\n",
+                    "<arg_value:opensource>world</arg_value:opensource>\n",
+                    "</tool_call:opensource>\n",
+                    "</tool_calls:opensource>",
+                ),
+            ),
+            // Distinct tool and distinct parameter names (no duplicate key)
+            (
+                HyDialect::V3,
+                "",
+                concat!(
+                    "<tool_calls>\n",
+                    "<tool_call>write_file<tool_sep>\n",
+                    "<arg_key>path</arg_key><arg_value>a.txt</arg_value>\n",
+                    "<arg_key>text</arg_key><arg_value>hello\n",
+                    "</tool_call>\n",
+                    "<tool_call>other_fn<tool_sep>\n",
+                    "<arg_key>foo</arg_key><arg_value>1</arg_value>\n",
+                    "<arg_key>bar</arg_key><arg_value>2</arg_value>\n",
+                    "</tool_call>\n",
+                    "</tool_calls>",
+                ),
+            ),
+            // HY4 dialect with distinct tool and parameter names
+            (
+                HyDialect::V4,
+                "",
+                concat!(
+                    "<tool_calls>",
+                    "<tool_call>write_file",
+                    "<arg_key>path</arg_key><arg_value>a.txt</arg_value>",
+                    "<arg_key>text</arg_key><arg_value>hello",
+                    "</tool_call>",
+                    "<tool_call>other_fn",
+                    "<arg_key>foo</arg_key><arg_value>1</arg_value>",
+                    "<arg_key>bar</arg_key><arg_value>2</arg_value>",
+                    "</tool_call>",
+                    "</tool_calls>",
+                ),
+            ),
+        ];
+
+        for (dialect, suffix, input) in cases {
+            let err = HyToolParser::new(&tools, suffix, dialect).parse_complete(input).unwrap_err();
+            assert!(
+                matches!(err, super::ToolParserError::ParsingFailed { .. }),
+                "{dialect:?} complete: unexpected error {err:?}"
+            );
+
+            for chunk_size in [1, 7, 23] {
+                let mut parser = HyToolParser::new(&tools, suffix, dialect);
+                let mut stream_err = None;
+                for chunk in split_by_chars(input, chunk_size) {
+                    if let Err(err) = parser.parse_chunk(chunk) {
+                        stream_err = Some(err);
+                        break;
+                    }
+                }
+                let err = stream_err.unwrap_or_else(|| parser.finish().unwrap_err());
+                assert!(
+                    matches!(err, super::ToolParserError::ParsingFailed { .. }),
+                    "{dialect:?} chunk_size={chunk_size}: unexpected error {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hy_v3_still_allows_non_bleed_tags_inside_arg_value() {
+        let tools = [Tool {
+            name: "write_file".to_string(),
+            description: None,
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" }
+                }
+            }),
+            strict: None,
+            defer_loading: None,
+        }];
+        let value = "tags </tool_call><tool_call> not a call, <arg_key>k</arg_key> and <arg_value>";
+        let input = format!(
+            "<tool_calls><tool_call>write_file<tool_sep><arg_key>text</arg_key><arg_value>{value}</arg_value></tool_call></tool_calls>"
+        );
+        let output = HyToolParser::new(&tools, "", HyDialect::V3).parse_complete(&input).unwrap();
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(parsed_arguments(&output, 0), json!({ "text": value }));
     }
 }
