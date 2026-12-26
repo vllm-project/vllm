@@ -51,3 +51,20 @@ def test_bench_startup_serves_matching_completion_after_restart(tmp_path):
         assert 0 < ready < first_token
     with pytest.raises(ConnectionRefusedError):
         socket.create_connection(("127.0.0.1", port), timeout=1).close()
+
+
+def _report_large_startup_error(_engine_args, sender):
+    with sender:
+        sender.send("startup error " * 40_000)
+
+
+def test_engine_startup_reports_large_child_error(monkeypatch):
+    from vllm.benchmarks import startup
+    from vllm.engine.arg_utils import EngineArgs
+
+    monkeypatch.setattr(
+        startup, "run_startup_in_subprocess", _report_large_startup_error
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        startup._run_engine_startup_iteration(EngineArgs())
+    assert str(exc_info.value) == "Subprocess failed: " + "startup error " * 40_000
