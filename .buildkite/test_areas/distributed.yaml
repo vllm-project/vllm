@@ -602,6 +602,10 @@ steps:
       - vllm/v1/worker/gpu/spec_decode/draft_logits.py
       - vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
       - tests/models/ergo/test_amd_markov_fp32.py
+      - tests/models/ergo/test_amd_moe.py
+      - tests/models/ergo/amd/mono_reference.py
+      - vllm/config/kernel.py
+      - vllm/models/common/ops/sequence_parallel.py
       commands:
       - export NCCL_CUMEM_HOST_ENABLE=0
       # TODO(akaratza): drop NCCL_RAS_ENABLE once RCCL's RAS thread no longer
@@ -612,6 +616,7 @@ steps:
       - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
       - pytest -v -s tests/distributed/test_muse_spark_drafter_fp8_kv.py -m 'distributed(num_gpus=8)'
       - pytest -v -s tests/models/ergo/test_amd_markov_fp32.py -m 'distributed(num_gpus=8)'
+      - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'distributed(num_gpus=8)'
 
 # Key kept from the former A100 step's mirror for job history and retries.
 - label: ':amd: (MI355) Distributed'
