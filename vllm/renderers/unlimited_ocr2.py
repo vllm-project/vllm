@@ -82,8 +82,10 @@ class UnlimitedOCR2Renderer(HfRenderer):
         arrival_time: float,
         *,
         skip_mm_cache: bool = False,
+        mm_metadata_only: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> EngineInput:
+        # This model has no metadata-only hook, so `mm_metadata_only` is not passed on.
         self._validate_prompt(prompt)
         return self._validate_result(
             await super().process_for_engine_async(
