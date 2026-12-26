@@ -403,6 +403,8 @@ class BlockPool:
         num_cached_blocks: int,
         block_size: int,
         kv_cache_group_id: int,
+        cached_blocks: Sequence[KVCacheBlock] | None = None,
+        num_cached_tokens: int | None = None,
     ) -> None:
         """Generate BlockStored events for blocks reused from prefix cache.
 
@@ -415,68 +417,161 @@ class BlockPool:
             num_cached_blocks: Number of blocks that were cache hits.
             block_size: Number of tokens per block.
             kv_cache_group_id: The KV cache group ID.
+            cached_blocks: Optional sequence of hit blocks; when provided,
+                null blocks are skipped.
+            num_cached_tokens: Actual hit length in tokens (from
+                ``find_longest_cache_hit``). When smaller than
+                ``num_cached_blocks * block_size`` (including hits via a
+                secondary partial hash on a full block), full blocks are
+                bounded by ``num_cached_tokens // block_size`` and any
+                trailing partial hit is emitted at ``num_cached_tokens``.
 
         """
         if not self.enable_kv_cache_events or num_cached_blocks == 0:
             return
 
-        block_hashes = resolve_block_hashes(
-            request.block_hashes, self.hash_block_size, block_size
-        )
+        full_block_count = num_cached_blocks
+        partial_num_tokens: int | None = None
+        if (
+            num_cached_tokens is not None
+            and num_cached_tokens < num_cached_blocks * block_size
+        ):
+            full_block_count = num_cached_tokens // block_size
+            if num_cached_tokens % block_size != 0:
+                last_blk = (
+                    cached_blocks[full_block_count]
+                    if cached_blocks is not None
+                    and full_block_count < len(cached_blocks)
+                    else None
+                )
+                if last_blk is None or not last_blk.is_null:
+                    partial_num_tokens = num_cached_tokens
+        elif cached_blocks is not None:
+            last_blk = cached_blocks[num_cached_blocks - 1]
+            if (
+                not last_blk.is_null
+                and last_blk.block_hash_num_tokens is not None
+                and last_blk.block_hash_num_tokens < num_cached_blocks * block_size
+            ):
+                partial_num_tokens = last_blk.block_hash_num_tokens
+                full_block_count = num_cached_blocks - 1
 
-        # Collect external hashes and extra_keys for cached blocks.
-        cached_hashes: list[ExternalBlockHash] = []
-        extra_keys_list: list[tuple[Any, ...] | None] = []
-        lookahead_token_ids: list[list[int]] | None = (
-            [] if self.num_hash_lookahead_tokens else None
-        )
-        curr_mm_idx = 0
-        for i in range(num_cached_blocks):
-            block_start = i * block_size
-            block_end = block_start + block_size
-            cached_hashes.append(maybe_convert_block_hash(block_hashes[i]))
-            extra_keys, curr_mm_idx = self.generate_event_extra_keys(
-                request, block_start, block_end, curr_mm_idx
+        if full_block_count > 0:
+            block_hashes = resolve_block_hashes(
+                request.block_hashes, self.hash_block_size, block_size
             )
-            extra_keys_list.append(extra_keys)
-            if lookahead_token_ids is not None:
-                lookahead_token_ids.append(
-                    self.get_lookahead_token_ids(request, block_end)
+
+            cached_indices: list[int] = []
+            cached_hashes: list[ExternalBlockHash] = []
+            extra_keys_list: list[tuple[Any, ...] | None] = []
+            lookahead_token_ids: list[list[int]] | None = (
+                [] if self.num_hash_lookahead_tokens else None
+            )
+            curr_mm_idx = 0
+            for i in range(full_block_count):
+                if cached_blocks is not None and cached_blocks[i].is_null:
+                    continue
+                block_start = i * block_size
+                block_end = block_start + block_size
+                cached_indices.append(i)
+                cached_hashes.append(maybe_convert_block_hash(block_hashes[i]))
+                extra_keys, curr_mm_idx = self.generate_event_extra_keys(
+                    request, block_start, block_end, curr_mm_idx
+                )
+                extra_keys_list.append(extra_keys)
+                if lookahead_token_ids is not None:
+                    lookahead_token_ids.append(
+                        self.get_lookahead_token_ids(request, block_end)
+                    )
+
+            run_start = 0
+            while run_start < len(cached_indices):
+                run_end = run_start + 1
+                while (
+                    run_end < len(cached_indices)
+                    and cached_indices[run_end] == cached_indices[run_end - 1] + 1
+                ):
+                    run_end += 1
+
+                first_blk_idx = cached_indices[run_start]
+                last_blk_idx = cached_indices[run_end - 1]
+                parent_block_hash: ExternalBlockHash | None = (
+                    maybe_convert_block_hash(block_hashes[first_blk_idx - 1])
+                    if first_blk_idx > 0
+                    else None
+                )
+                start_token_idx = first_blk_idx * block_size
+                end_token_idx = (last_blk_idx + 1) * block_size
+
+                logger.debug(
+                    "EmitCachedBlock event: block_size=%d, "
+                    "num_cached_blocks=%d, parent_block_hash=%s, "
+                    "token_ids_len=%d, group_idx=%s",
+                    block_size,
+                    run_end - run_start,
+                    parent_block_hash,
+                    len(request.all_token_ids[start_token_idx:end_token_idx]),
+                    kv_cache_group_id,
                 )
 
-        if not cached_hashes:
-            return
+                self.kv_event_queue.append(
+                    self._build_block_stored_event(
+                        request,
+                        block_hashes=cached_hashes[run_start:run_end],
+                        parent_block_hash=parent_block_hash,
+                        start_token_idx=start_token_idx,
+                        end_token_idx=end_token_idx,
+                        block_size=block_size,
+                        kv_cache_group_id=kv_cache_group_id,
+                        extra_keys_list=extra_keys_list[run_start:run_end],
+                        lookahead_token_ids=(
+                            lookahead_token_ids[run_start:run_end]
+                            if lookahead_token_ids is not None
+                            else None
+                        ),
+                    )
+                )
+                run_start = run_end
 
-        # Prefix-cache hits always form a contiguous prefix starting at block 0,
-        # so the first (and thus the whole group's) parent block hash is None.
-        parent_block_hash: ExternalBlockHash | None = None
-        start_token_idx = 0
-        end_token_idx = num_cached_blocks * block_size
-
-        logger.debug(
-            "EmitCachedBlock event: block_size=%d, "
-            "num_cached_blocks=%d, parent_block_hash=%s, "
-            "token_ids_len=%d, group_idx=%s",
-            block_size,
-            num_cached_blocks,
-            parent_block_hash,
-            len(request.all_token_ids[start_token_idx:end_token_idx]),
-            kv_cache_group_id,
-        )
-
-        self.kv_event_queue.append(
-            self._build_block_stored_event(
-                request,
-                block_hashes=cached_hashes,
-                parent_block_hash=parent_block_hash,
-                start_token_idx=start_token_idx,
-                end_token_idx=end_token_idx,
-                block_size=block_size,
-                kv_cache_group_id=kv_cache_group_id,
-                extra_keys_list=extra_keys_list,
-                lookahead_token_ids=lookahead_token_ids,
+        if partial_num_tokens is not None:
+            partial_hash = self._get_partial_block_hash(request, partial_num_tokens)
+            parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
+                request, partial_num_tokens
             )
-        )
+            parent_block_hash = (
+                maybe_convert_block_hash(parent_hash)
+                if parent_hash is not None
+                else None
+            )
+            block_end = partial_num_tokens
+            curr_mm_idx = 0
+            mm_features = request.mm_features
+            if block_start > 0 and mm_features:
+                last_mm_pos = mm_features[-1].mm_position
+                if last_mm_pos.offset + last_mm_pos.length > block_start:
+                    curr_mm_idx, _ = get_mm_features_in_window(
+                        mm_features, block_start, block_end
+                    )
+            extra_keys, _ = self.generate_event_extra_keys(
+                request, block_start, block_end, curr_mm_idx
+            )
+            self.kv_event_queue.append(
+                self._build_block_stored_event(
+                    request,
+                    block_hashes=[maybe_convert_block_hash(partial_hash)],
+                    parent_block_hash=parent_block_hash,
+                    start_token_idx=block_start,
+                    end_token_idx=block_end,
+                    block_size=block_end - block_start,
+                    kv_cache_group_id=kv_cache_group_id,
+                    extra_keys_list=[extra_keys],
+                    lookahead_token_ids=(
+                        [self.get_lookahead_token_ids(request, block_end)]
+                        if self.num_hash_lookahead_tokens
+                        else None
+                    ),
+                )
+            )
 
     def cache_partial_block(
         self,

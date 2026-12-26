@@ -5061,6 +5061,145 @@ def test_emit_cached_block_events():
     assert event.session_id == "agent-session-reuse"
 
 
+def test_emit_cached_block_events_partial_hit_and_null_blocks():
+    """Partial tail hits (block_size > hash_block_size) and null blocks in
+    computed_blocks must not IndexError or emit full-block hashes."""
+    hash_block_size = 16
+    block_size = 32
+    pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        enable_kv_cache_events=True,
+    )
+
+    # Case 1: 20-token prompt -> 1 hash block (16 tokens), 0 full 32-token blocks.
+    req_short = make_request(
+        "req_partial_short",
+        prompt_token_ids=list(range(20)),
+        block_size=hash_block_size,
+        hash_fn=sha256,
+    )
+    partial_blk = pool.get_new_blocks(1)[0]
+    pool.cache_partial_block(
+        request=req_short,
+        block=partial_blk,
+        num_tokens=16,
+        kv_cache_group_id=1,
+        block_size=block_size,
+    )
+    pool.take_events()  # drain event from cache_partial_block
+
+    pool.emit_cached_block_events(
+        request=req_short,
+        num_cached_blocks=1,
+        block_size=block_size,
+        kv_cache_group_id=1,
+        cached_blocks=[partial_blk],
+        num_cached_tokens=16,
+    )
+    events = pool.take_events()
+    assert len(events) == 1
+    assert isinstance(events[0], BlockStored)
+    assert events[0].block_hashes == [
+        kv_cache_utils.maybe_convert_block_hash(req_short.block_hashes[0])
+    ]
+    assert events[0].parent_block_hash is None
+    assert events[0].token_ids == list(range(16))
+    assert events[0].block_size == 16
+
+    # Case 2: leading null block + partial tail block at 48 tokens.
+    req_with_null = make_request(
+        "req_null_and_partial",
+        prompt_token_ids=list(range(52)),
+        block_size=hash_block_size,
+        hash_fn=sha256,
+    )
+    tail_blk = pool.get_new_blocks(1)[0]
+    pool.cache_partial_block(
+        request=req_with_null,
+        block=tail_blk,
+        num_tokens=48,
+        kv_cache_group_id=1,
+        block_size=block_size,
+    )
+    pool.take_events()
+
+    pool.emit_cached_block_events(
+        request=req_with_null,
+        num_cached_blocks=2,
+        block_size=block_size,
+        kv_cache_group_id=1,
+        cached_blocks=[pool.null_block, tail_blk],
+        num_cached_tokens=48,
+    )
+    events = pool.take_events()
+    assert len(events) == 1
+    assert isinstance(events[0], BlockStored)
+    assert events[0].block_hashes == [
+        kv_cache_utils.maybe_convert_block_hash(req_with_null.block_hashes[2])
+    ]
+    assert events[0].parent_block_hash == kv_cache_utils.maybe_convert_block_hash(
+        req_with_null.block_hashes[1]
+    )
+    assert events[0].token_ids == list(range(32, 48))
+    assert events[0].block_size == 16
+
+    # Case 3: full block carrying a secondary partial hash (block_size=64,
+    # hash_block_size=16, block_hash_num_tokens=128, hit at 96 tokens).
+    coarse_block_size = 64
+    req_full = make_request(
+        "req_full_128",
+        prompt_token_ids=list(range(128)),
+        block_size=hash_block_size,
+        hash_fn=sha256,
+    )
+    blk0, blk1 = pool.get_new_blocks(2)
+    pool.cache_full_blocks(
+        request=req_full,
+        blocks=[blk0, blk1],
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=coarse_block_size,
+        kv_cache_group_id=1,
+    )
+    pool.take_events()
+
+    for req_id, n_tokens in (("req_hit_97", 97), ("req_hit_129", 129)):
+        req_hit = make_request(
+            req_id,
+            prompt_token_ids=list(range(n_tokens)),
+            block_size=hash_block_size,
+            hash_fn=sha256,
+        )
+        pool.emit_cached_block_events(
+            request=req_hit,
+            num_cached_blocks=2,
+            block_size=coarse_block_size,
+            kv_cache_group_id=1,
+            cached_blocks=[blk0, blk1],
+            num_cached_tokens=96,
+        )
+        events = pool.take_events()
+        assert len(events) == 2
+        assert isinstance(events[0], BlockStored)
+        assert isinstance(events[1], BlockStored)
+        assert events[0].block_hashes == [
+            kv_cache_utils.maybe_convert_block_hash(req_hit.block_hashes[3])
+        ]
+        assert events[0].parent_block_hash is None
+        assert events[0].token_ids == list(range(64))
+        assert events[0].block_size == coarse_block_size
+        assert events[1].block_hashes == [
+            kv_cache_utils.maybe_convert_block_hash(req_hit.block_hashes[5])
+        ]
+        assert events[1].parent_block_hash == kv_cache_utils.maybe_convert_block_hash(
+            req_hit.block_hashes[4]
+        )
+        assert events[1].token_ids == list(range(80, 96))
+        assert events[1].block_size == hash_block_size
+
+
 def test_emit_cached_block_events_disabled():
     """No events are emitted when enable_kv_cache_events is False."""
     block_size = 4
