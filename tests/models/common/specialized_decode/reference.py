@@ -126,12 +126,23 @@ def round_float(
     return rounded
 
 
+# (mantissa bits, minimum normal exponent) per dtype, as `round_float` takes.
+_FORMATS = {torch.float32: (23, -126), torch.bfloat16: (7, -126)}
+
+
 def bf16_rne(x: torch.Tensor) -> torch.Tensor:
-    return round_float(x, 7, -126)
+    return round_float(x, *_FORMATS[torch.bfloat16])
 
 
 def f32_rne(x: torch.Tensor) -> torch.Tensor:
-    return round_float(x, 23, -126)
+    return round_float(x, *_FORMATS[torch.float32])
+
+
+def round_to(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """`bf16_rne` or `f32_rne` chosen by `dtype`, for a caller that carries the
+    format as a value rather than naming it."""
+    assert dtype in _FORMATS, f"no rounding for {dtype}"
+    return round_float(x, *_FORMATS[dtype])
 
 
 def to_e4m3_rne(x: torch.Tensor, fnuz: bool) -> torch.Tensor:
@@ -194,17 +205,23 @@ def wave_butterfly(
 
 
 # ---------------------------------------------------------------- metrics
-# (mantissa bits, minimum normal exponent) per dtype, as `round_float` takes.
-_FORMATS = {torch.float32: (23, -126)}
-
-
 def ulp(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """The ulp of `dtype` at `|x|` (the denormal spacing below its smallest
-    normal). `x` is usually a float64 reference, hence the explicit `dtype`."""
+    """The spacing of `dtype` at `|x|`: one ulp, or the denormal spacing below
+    the format's smallest normal. `x` is usually a float64 reference, hence the
+    explicit `dtype`.
+
+    Derived from `frexp` exactly as `round_float` derives it, so a value and
+    the grid `round_to` put it on can be compared: `log2` of a value a hair
+    under a power of two can round up to the integer and name the binade above,
+    which would make a half-step look like a whole one. Zero is its own case
+    because `frexp` reports exponent 0 there, which would name the spacing at 1
+    rather than the smallest one the format has."""
     assert dtype in _FORMATS, f"no ulp for {dtype}"
     mantissa_bits, min_exponent = _FORMATS[dtype]
-    exponent = torch.floor(torch.log2(x.double().abs())).clamp(min=min_exponent)
-    return torch.exp2(exponent - mantissa_bits)
+    x = x.double()
+    exponent = (torch.frexp(x.abs()).exponent.long() - 1).clamp(min=min_exponent)
+    exponent = torch.where(x == 0, min_exponent, exponent)
+    return torch.exp2((exponent - mantissa_bits).double())
 
 
 # ---------------------------------------------------------------- operands

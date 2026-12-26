@@ -16,7 +16,7 @@ open: the TP reduce, the mHC fold, the collapse and the RMSNorm's sum of
 squares all have their operation order written out in `mono/stages/seam.py`,
 and the package sets no fast-math flag. All four are replayed operation for
 operation, which makes the declared error on `res_out` zero at every width.
-Roundings that are not replayed are emulated instead (`_nearer`).
+Roundings that are not replayed are emulated instead (`bounds.nearer`).
 
 **The routing is read, not inferred.** `route_view` hands back the experts the
 kernel picked, because one flipped pick of a top-6-of-384 moves a token further
@@ -109,10 +109,6 @@ EXPERTS, TOPK = 384, 6
 
 MXFP8_GROUP = 32  # the MX block an E8M0 scale code covers
 
-# (mantissa bits, minimum normal exponent), as `reference.round_float` takes.
-F32 = (23, -126)
-BF16 = (7, -126)
-
 # ----------------------------------------------------------------- depth
 # The one reduction in this file that is *bounded* rather than replayed. A
 # `depth=` counts the dependent fp32 adds the reduction performs, and the
@@ -142,62 +138,21 @@ WAVE = 64
 NORM_EPS = 1e-20  # `seam.EPS`, inside the `fma` with 1 / HIDDEN
 
 
-# ------------------------------------------------------- emulated rounding
-def _quantum(x: torch.Tensor, fmt: tuple[int, int]) -> torch.Tensor:
-    """The spacing of `fmt` at `x`: one ulp, or the subnormal spacing below the
-    format's smallest normal. `reference.round_float` rounds onto exactly this
-    grid and derives it the same way, which is what lets the two be compared."""
-    mantissa_bits, min_exponent = fmt
-    exponent = (torch.frexp(x.double().abs()).exponent.long() - 1).clamp(
-        min=min_exponent
-    )
-    return torch.exp2((exponent - mantissa_bits).double())
-
-
-def _nearer(x: B.Bounded, value: torch.Tensor, quantum: torch.Tensor) -> B.Bounded:
-    """`x` put through a rounding onto the grid `quantum`, *emulated* into the
-    reference: `value` is this reference's own value rounded, and what is left of
-    the error is only the chance that the kernel's value rounded the other way.
-
-    A rounding is a step function, so it returns the same grid point for the
-    kernel's value as for this one unless the two straddle a tie. The distance
-    from `x.value` to the nearest tie is what is left of the half-step once the
-    rounding has moved it, so where the declared error cannot reach that, the
-    rounding contributes nothing. Where it can, the two grid points are at most
-    `|x_hat - x|` plus a step and a half apart (a half from each rounding, and
-    the step may double across a binade boundary); two steps is that with room.
-
-    An input carrying *no* error is settled whatever the gap, including the gap
-    of zero an exact tie gives: the kernel's value is then this value, and a
-    rounding is a function. Not a corner case here. A bf16 operand summed in
-    fp32 lands on a bf16 tie about one time in seven, so without this the seam
-    would hand a sixth of its elements a whole step of error, and nothing below
-    the RMSNorm, whose denominator every element shares, could be emulated.
-
-    This is `bounds.Bounded.stored` generalized to a value that already carries
-    error. It degrades gracefully: an error already far wider than a step comes
-    out at `error + 2 quantum`, about what bounding the rounding would give."""
-    gap = (quantum / 2 - (x.value - value).abs()).clamp(min=0.0)
-    settled = (x.error < gap) | (x.error == 0)
-    error = torch.where(settled, torch.zeros_like(gap), x.error + 2 * quantum)
-    return B.Bounded(value, error)
-
-
-def _rounded(x: B.Bounded, fmt: tuple[int, int] = BF16) -> B.Bounded:
-    """`x` rounded to `fmt`, emulated."""
-    return _nearer(x, R.round_float(x.value, *fmt), _quantum(x.value, fmt))
-
-
-def _f32(x: torch.Tensor) -> torch.Tensor:
-    """One exact fp32 arithmetic result, rounded the way the hardware rounds it.
-
-    Every `*` and `+` on an `fx.Float32` lowers to `arith.mulf` / `arith.addf`
-    carrying the ambient fast-math flags (`flydsl.expr.utils.arith`), and this
-    package never opens a `fastmath(...)` context, so no multiply is contracted
-    into a following add and each operation rounds once. `stages/seam.fma` is
-    the seam's only fusion and is written out wherever it is meant, which is
-    what makes the arithmetic below reproducible rather than merely boundable."""
-    return R.round_float(x, *F32)
+# --------------------------------------------------------- replayed fp32
+# The replays below step through the seam's arithmetic one operation at a time,
+# each step an exact float64 product or sum put back on the fp32 grid with
+# `reference.f32_rne`. That is the kernel's own result and not a bound on it,
+# which is what every zero in the declared error downstream of the seam rests
+# on. What makes it legal: every `*` and `+` on an `fx.Float32` lowers to
+# `arith.mulf` / `arith.addf` carrying the ambient fast-math flags
+# (`flydsl.expr.utils.arith`), and this package never opens a `fastmath(...)`
+# context, so no multiply is contracted into a following add and each operation
+# rounds exactly once. `stages/seam.fma` is the seam's only fusion and is
+# written out wherever it is meant.
+#
+# `bounds.emulated_rounding` is the same idea for a value that already carries
+# error: the rounding is reproduced into the reference rather than charged. See
+# its docstring and `bounds.nearer`.
 
 
 # ---------------------------------------------------------------- inputs
@@ -479,25 +434,6 @@ def build_inputs(width: int, seed: int, tp: int, device: torch.device) -> FFNInp
 
 
 # ------------------------------------------------------------ declaration
-def _agrees(replayed: torch.Tensor, closed_form: torch.Tensor, what: str) -> None:
-    """Hold a replayed fp32 expression to the float64 closed form of the same
-    quantity, to a *generous* multiple of the roundoff the replay can carry.
-
-    The replays below are transcriptions of kernel source, and a slip (a term
-    in the wrong order, a product paired with the wrong mix) would otherwise
-    reach the hardware as a confidently wrong declaration with no bound wide
-    enough to make the failure readable. Loose on purpose: it checks that the
-    two are the same expression, not how closely they round."""
-    scale = closed_form.abs().amax().clamp(min=R.FLT_MIN)
-    allowed = 64 * B.F32_ROUNDOFF * scale.item()
-    apart = (replayed - closed_form).abs().amax().item()
-    assert apart <= allowed, (
-        f"{what} replayed from the kernel's source differs from the reference "
-        f"closed form by {apart:.3e}, over the {allowed:.3e} that the replay's "
-        "own rounding can account for: the two are not the same expression."
-    )
-
-
 def _normed(inputs: FFNInputs, lin: torch.Tensor) -> B.Bounded:
     """`seam.stage_norm` replayed on the collapsed row `lin` `[M, HIDDEN]`:
     `bf16((x rsq(fma(sum, 1/H, eps))) w)`. -> the router's input, declared.
@@ -534,21 +470,21 @@ def _normed(inputs: FFNInputs, lin: torch.Tensor) -> B.Bounded:
     square = mine.reshape(width, NORM_THREADS, NORM_CHUNKS * NORM_QUAD)
     total = torch.zeros(width, NORM_THREADS, dtype=lin.dtype, device=lin.device)
     for column in range(NORM_CHUNKS * NORM_QUAD):
-        total = _f32(total + _f32(square[..., column] * square[..., column]))
+        total = R.f32_rne(total + R.f32_rne(square[..., column] * square[..., column]))
 
     lane = torch.arange(WAVE, device=lin.device)
     total = total.reshape(width, NORM_THREADS // WAVE, WAVE)
     for offset in LANE_OFFSETS:
-        total = _f32(total + total[..., lane ^ offset])
+        total = R.f32_rne(total + total[..., lane ^ offset])
     wave = total[..., 0]  # [M, NORM_THREADS // WAVE], lane 0's store to `red`
     slot = torch.arange(NORM_THREADS // WAVE, device=lin.device)
     for offset in WAVE_OFFSETS:
-        wave = _f32(wave + wave[..., slot ^ offset])
+        wave = R.f32_rne(wave + wave[..., slot ^ offset])
 
     # `fma(tot, 1 / HIDDEN, EPS)`: the reciprocal is the fp32 constant the
     # kernel holds, the product and the sum round once between them.
-    scale = R.round_float(torch.full_like(wave[..., :1], 1.0 / HIDDEN), *F32)
-    mean = _f32(wave[..., :1] * scale + R.round_float(_like(lin, NORM_EPS), *F32))
+    scale = R.f32_rne(torch.full_like(wave[..., :1], 1.0 / HIDDEN))
+    mean = R.f32_rne(wave[..., :1] * scale + R.f32_rne(_like(lin, NORM_EPS)))
     root = mean.rsqrt()
     rstd = B.Bounded(root, B.transcendental_bound(root))
 
@@ -558,7 +494,7 @@ def _normed(inputs: FFNInputs, lin: torch.Tensor) -> B.Bounded:
     weighted = B.Bounded(
         weighted.value, weighted.error + B.F32_ROUNDOFF * weighted.value.abs()
     )
-    return _rounded(weighted)
+    return B.emulated_rounding(weighted)
 
 
 def _like(x: torch.Tensor, value: float) -> torch.Tensor:
@@ -578,11 +514,11 @@ def _seam(inputs: FFNInputs) -> tuple[B.Bounded, B.Bounded]:
     and no step between them is a reduction whose order the source leaves open,
     so the whole stretch is *reproduced* rather than bounded: the TP reduce, the
     fold, the collapse and the RMSNorm's sum of squares are each replayed
-    operation for operation in `_f32`, and `res_out` is declared exactly. The
-    one thing that cannot be replayed is `hw_rsq`, a hardware reciprocal square
-    root the ISA documents to 1 ulp, so that is the only error the router's
-    input carries, and it is one common factor a token rather than a per-column
-    noise.
+    operation for operation in `reference.f32_rne`, and `res_out` is declared
+    exactly. The one thing that cannot be replayed is `hw_rsq`, a hardware
+    reciprocal square root the ISA documents to 1 ulp, so that is the only
+    error the router's input carries, and it is one common factor a token
+    rather than a per-column noise.
 
     Replaying is the difference between a usable bound and an unusable one:
     charged a roundoff per operation, this stretch declares a routing score to
@@ -598,8 +534,10 @@ def _seam(inputs: FFNInputs) -> tuple[B.Bounded, B.Bounded]:
     # often, and the RMSNorm below would spread that over every element.
     pend = B.Bounded.exact(parts[0])
     for rank in range(1, inputs.tp):
-        pend = _rounded(B.Bounded(pend.value + parts[rank], pend.error), fmt=F32)
-    pend = _rounded(pend)
+        pend = B.emulated_rounding(
+            B.Bounded(pend.value + parts[rank], pend.error), torch.float32
+        )
+    pend = B.emulated_rounding(pend)
 
     # The fold applies the mixes the *previous* seam handed out, which is what
     # "delayed" means: the mixes this seam publishes feed the next launch, not
@@ -608,19 +546,21 @@ def _seam(inputs: FFNInputs) -> tuple[B.Bounded, B.Bounded]:
     # stream: `post pend + comb_0 r_0`, then the two middle terms added one at
     # a time, then the last folded in by the one explicit `fma` in the routine,
     # which rounds its product and its sum together and so is written as one
-    # `_f32` of the whole expression.
+    # `f32_rne` of the whole expression.
     post = inputs.post_mix.squeeze(-1).double().unsqueeze(-1)  # [M, HC out, 1]
     comb = inputs.res_mix.double().transpose(-1, -2)  # [M, HC out, HC source]
     residual = inputs.residual.double()  # [M, HC source, HIDDEN]
-    fold = _f32(
-        _f32(post * pend.value.unsqueeze(-2))
-        + _f32(comb[..., 0:1] * residual[..., 0:1, :])
+    fold = R.f32_rne(
+        R.f32_rne(post * pend.value.unsqueeze(-2))
+        + R.f32_rne(comb[..., 0:1] * residual[..., 0:1, :])
     )
     for h in range(1, HC - 1):
-        fold = _f32(fold + _f32(comb[..., h : h + 1] * residual[..., h : h + 1, :]))
-    fold = _f32(comb[..., HC - 1 :] * residual[..., HC - 1 :, :] + fold)
-    folded = B.Bounded.exact(R.round_float(fold, *BF16))
-    _agrees(
+        fold = R.f32_rne(
+            fold + R.f32_rne(comb[..., h : h + 1] * residual[..., h : h + 1, :])
+        )
+    fold = R.f32_rne(comb[..., HC - 1 :] * residual[..., HC - 1 :, :] + fold)
+    folded = B.Bounded.exact(R.bf16_rne(fold))
+    N.assert_same_expression(
         fold,
         R.mhc_post(
             pend.value, inputs.residual, inputs.post_mix.squeeze(-1), inputs.res_mix
@@ -632,13 +572,15 @@ def _seam(inputs: FFNInputs) -> tuple[B.Bounded, B.Bounded]:
     # fold just stored, accumulated from zero in stream order and published as
     # one more bf16 pair.
     pre = inputs.pre_mix.double().unsqueeze(-1)  # [M, HC, 1]
-    collapse = _f32(pre[..., 0, :] * folded.value[..., 0, :])
+    collapse = R.f32_rne(pre[..., 0, :] * folded.value[..., 0, :])
     for source in range(1, HC):
-        collapse = _f32(
-            collapse + _f32(pre[..., source, :] * folded.value[..., source, :])
+        collapse = R.f32_rne(
+            collapse + R.f32_rne(pre[..., source, :] * folded.value[..., source, :])
         )
-    collapsed = R.round_float(collapse, *BF16)
-    _agrees(collapse, R.mhc_collapse(folded.value, inputs.pre_mix), "the collapse")
+    collapsed = R.bf16_rne(collapse)
+    N.assert_same_expression(
+        collapse, R.mhc_collapse(folded.value, inputs.pre_mix), "the collapse"
+    )
 
     return folded, _normed(inputs, collapsed)
 

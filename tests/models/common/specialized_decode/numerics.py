@@ -282,6 +282,27 @@ def assert_finite(tensor: torch.Tensor, what: str, width: int) -> None:
     )
 
 
+def assert_same_expression(
+    replayed: torch.Tensor, closed_form: torch.Tensor, what: str
+) -> None:
+    """Hold a replayed fp32 expression to the float64 closed form of the same
+    quantity, to a *generous* multiple of the roundoff the replay can carry.
+
+    A replay is a transcription of kernel source, and a slip (a term in the
+    wrong order, a product paired with the wrong mix) would otherwise reach the
+    hardware as a confidently wrong declaration, with no bound wide enough to
+    make the failure readable. Loose on purpose: it checks that the two are the
+    same expression, not how closely they round."""
+    scale = closed_form.abs().amax().clamp(min=R.FLT_MIN)
+    allowed = 64 * B.F32_ROUNDOFF * scale.item()
+    apart = (replayed - closed_form).abs().amax().item()
+    assert apart <= allowed, (
+        f"{what} replayed from the kernel's source differs from the reference "
+        f"closed form by {apart:.3e}, over the {allowed:.3e} that the replay's "
+        "own rounding can account for: the two are not the same expression."
+    )
+
+
 def _assert_declares_width(
     suite: "DecodeNumerics", spec: DecodeSpec, width: int
 ) -> None:

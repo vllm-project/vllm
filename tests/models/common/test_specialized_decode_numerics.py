@@ -997,6 +997,126 @@ def test_a_stored_input_holds_what_the_kernel_was_handed():
     assert not torch.equal(stored.value, x), "bf16 does not hold float64"
 
 
+# ------------------------------------------------------- emulated rounding
+def test_the_ulp_names_the_binade_the_value_is_actually_in():
+    """`ulp` is derived from `frexp` rather than from `floor(log2(x))`, and
+    this is the difference. Just below a high power of two, `log2` rounds up
+    to the integer and names the binade above, for a spacing twice the real
+    one. A `nearer` handed that would take a half-step gap for a whole one and
+    call an unsettled value settled, which understates a bound."""
+    x = torch.tensor([2.0**100 * (1 - 2**-50)], dtype=R.F64)
+    assert torch.floor(torch.log2(x)).item() == 100.0, "the trap this avoids"
+    assert R.ulp(x, torch.float32).item() == 2.0**76
+
+
+def test_the_ulp_at_zero_is_the_smallest_spacing_the_format_has():
+    """`frexp(0)` reports exponent 0, which would name the spacing at 1. The
+    whole point of the quantum at zero is that it is the smallest step there
+    is, so a value sitting on zero is settled only by an exact error."""
+    zero = torch.zeros(3, dtype=R.F64)
+    assert (R.ulp(zero, torch.float32) == 2.0**-149).all()
+    assert (R.ulp(zero, torch.bfloat16) == 2.0**-133).all()
+
+
+def test_the_ulp_is_the_grid_the_rounding_lands_on():
+    """The two have to be derived the same way or `nearer` compares a value
+    against a step the rounding does not take."""
+    x = _perturbed(seed=21, n=256)[0] * 1e3
+    for dtype in (torch.float32, torch.bfloat16):
+        rounded = R.round_to(x, dtype)
+        quantum = R.ulp(x, dtype)
+        assert (torch.remainder(rounded.abs(), quantum) == 0).all(), (
+            f"{dtype} rounds onto a grid that is not its own ulp"
+        )
+        assert ((rounded - x).abs() <= quantum / 2).all()
+
+
+def test_an_unknown_format_is_refused_rather_than_guessed():
+    x = torch.ones(2, dtype=R.F64)
+    with pytest.raises(AssertionError, match="no rounding for"):
+        R.round_to(x, torch.float16)
+    with pytest.raises(AssertionError, match="no ulp for"):
+        R.ulp(x, torch.float16)
+
+
+def test_an_emulated_rounding_of_a_settled_value_costs_nothing():
+    """The reason this exists rather than `rounded`: an error far under the
+    half-step cannot move the value to a different grid point, so the rounding
+    is a function of what the kernel holds and contributes no error at all."""
+    grid = R.bf16_rne(_perturbed(seed=22, n=256)[0])
+    quantum = R.ulp(grid, torch.bfloat16)
+    # A tenth of a step off the grid, so the gap left is 0.4 of a step, and an
+    # error a thousandth of a step. Constructed rather than drawn: a draw that
+    # happened to land on a tie would make this pass or fail by its seed.
+    out = B.emulated_rounding(B.Bounded(grid + quantum / 10, quantum * 1e-3))
+    assert torch.equal(out.value, grid)
+    assert (out.error == 0).all(), "a settled rounding is an equality"
+
+
+def test_an_exact_tie_is_settled_only_when_the_input_carries_no_error():
+    """A tie leaves a gap of zero, so the `error == 0` arm is what carries it.
+    An exact input is the kernel's own bits and a rounding is a function of
+    them; an input carrying anything at all over a tie may land either way."""
+    # Halfway between 1 and the next bf16 above it, so the gap `nearer` has
+    # left to work with after the rounding is exactly zero.
+    tie = torch.tensor([1.0 + 2.0**-8], dtype=R.F64)
+    assert B.emulated_rounding(B.Bounded.exact(tie)).value.item() == 1.0
+    assert B.emulated_rounding(B.Bounded.exact(tie)).error.item() == 0.0
+    nudged = B.emulated_rounding(B.Bounded(tie, torch.full_like(tie, 1e-30)))
+    assert nudged.error.item() > 0.0
+
+
+def test_an_emulated_rounding_still_bounds_the_value_the_kernel_rounded():
+    """The property the whole thing rests on, checked by sampling rather than
+    argued: wherever the kernel's value sits inside the declared error, the
+    grid point it rounds to is inside the error that comes back. A `nearer`
+    that called an unsettled value settled would fail here and nowhere else,
+    because every check downstream compares against the reference it moved."""
+    value, error = _perturbed(seed=23, n=512)
+    value, error = value * 1e2, error * 1e2
+    out = B.emulated_rounding(B.Bounded(value, error))
+    generator = torch.Generator().manual_seed(24)
+    for _ in range(16):
+        offset = torch.rand(value.shape, generator=generator, dtype=R.F64) * 2 - 1
+        kernel = R.bf16_rne(value + offset * error)
+        assert ((kernel - out.value).abs() <= out.error).all(), (
+            "an emulated rounding let the kernel's own grid point out of the "
+            "bound it declared"
+        )
+
+
+def test_an_unsettled_rounding_degrades_to_about_what_bounding_it_would_give():
+    """It is not a cliff: an error already far wider than a step comes back as
+    that error plus two steps, which is the bound and not a refusal."""
+    value, _ = _perturbed(seed=25, n=128)
+    wide = value.abs() * 0.1 + 1e-6
+    out = B.emulated_rounding(B.Bounded(value, wide))
+    quantum = R.ulp(value, torch.bfloat16)
+    assert torch.equal(out.error, wide + 2 * quantum)
+
+
+def test_an_emulated_rounding_takes_the_format_it_is_given():
+    """The seam rounds to fp32 between operations and to bf16 at its end, and
+    the two grids are 2^16 apart: a default that quietly applied bf16 to the
+    fp32 steps would understate every one of them."""
+    value, _ = _perturbed(seed=26, n=64)
+    exact = B.Bounded.exact(value)
+    assert torch.equal(
+        B.emulated_rounding(exact, torch.float32).value, R.f32_rne(value)
+    )
+    assert torch.equal(B.emulated_rounding(exact).value, R.bf16_rne(value))
+
+
+def test_a_replay_that_is_not_the_closed_form_is_caught_before_the_hardware():
+    """`assert_same_expression` is what stands between a mistranscribed replay
+    and a confidently wrong declaration. Loose on purpose, so it has to still
+    fire on a term in the wrong place."""
+    a, b = _perturbed(seed=27, n=64)[0], _perturbed(seed=28, n=64)[0]
+    N.assert_same_expression(R.f32_rne(a * b), a * b, "a product")
+    with pytest.raises(AssertionError, match="not the same expression"):
+        N.assert_same_expression(a * b, a + b, "a product")
+
+
 def test_a_bound_must_be_shaped_like_its_value():
     x = torch.rand(4, dtype=R.F64)
     with pytest.raises(AssertionError, match="elementwise"):
