@@ -58,7 +58,7 @@ def test_dspark_updater_maps_bonus_anchor_semantics() -> None:
     assert config["dspark_bonus_anchor"] is True
 
 
-def test_hspec_keeps_seed_layers_separate_from_kv_layers() -> None:
+def _make_hspec_config() -> dict:
     checkpoint = _make_dspark_config("MambaAttnHybridSpeculator")
     checkpoint.update(
         speculators_model_type="mamba_attn_hybrid",
@@ -73,6 +73,11 @@ def test_hspec_keeps_seed_layers_separate_from_kv_layers() -> None:
         sample_from_anchor=False,
     )
 
+    return checkpoint
+
+
+def test_hspec_keeps_seed_layers_separate_from_kv_layers() -> None:
+    checkpoint = _make_hspec_config()
     config = SpeculatorsConfig.extract_transformers_pre_trained_config(checkpoint)
 
     assert config["architectures"] == ["MambaAttnHybridDraftModel"]
@@ -80,3 +85,22 @@ def test_hspec_keeps_seed_layers_separate_from_kv_layers() -> None:
     assert config["attn_kv_layer_ids"] == [2, 5]
     assert config["sample_from_anchor"] is False
     assert config["block_size"] == 3
+
+    assert "attn_rope" not in config
+
+
+def test_hspec_keeps_draft_rope_in_attention_order() -> None:
+    checkpoint = _make_hspec_config()
+    full = {"rope_type": "default", "rope_theta": 1e6}
+    partial = {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25}
+    checkpoint["transformer_layer_config"]["rope_parameters"] = full
+    checkpoint["attn_rope"] = [
+        {"rope_parameters": partial},
+        {"rope_parameters": full},
+    ]
+    config = SpeculatorsConfig.extract_transformers_pre_trained_config(checkpoint)
+    assert config["attn_rope"] == [partial, full]
+
+    checkpoint["attn_rope"].pop()
+    with pytest.raises(ValueError, match="one attn_rope entry"):
+        SpeculatorsConfig.extract_transformers_pre_trained_config(checkpoint)

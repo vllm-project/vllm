@@ -8,6 +8,18 @@ from vllm.config import VllmConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 
+def _target_attention_name(names: set[str], layer_id: int) -> str:
+    # Multimodal models wrap the decoder under a language model prefix.
+    suffix = f".layers.{layer_id}.self_attn.attn"
+    matches = [name for name in names if name.endswith(suffix)]
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected one target attention layer for index {layer_id}, "
+            f"found {sorted(matches)}"
+        )
+    return matches[0]
+
+
 class MambaAttnHybridSpeculator(DSparkSpeculator):
     _speculator_name = "MambaAttnHybrid"
 
@@ -33,10 +45,9 @@ class MambaAttnHybridSpeculator(DSparkSpeculator):
         for layer, target_layer_id in zip(
             model.attention_layers(), model.config.attn_kv_layer_ids, strict=True
         ):
-            name = f"model.layers.{target_layer_id}.self_attn.attn"
-            if name not in target_attn_layer_names:
-                raise ValueError(f"H-Spec could not find target attention layer {name}")
-            layer.self_attn.attn.kv_sharing_target_layer_name = name
+            layer.self_attn.attn.kv_sharing_target_layer_name = _target_attention_name(
+                target_attn_layer_names, target_layer_id
+            )
         return model
 
     def prepare_context_anchor(

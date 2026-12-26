@@ -144,6 +144,7 @@ class AttentionLayer(nn.Module):
     def __init__(
         self,
         config,
+        rope_parameters: dict,
         sliding_window: int | None,
         quant_config: QuantizationConfig | None,
         prefix: str,
@@ -154,7 +155,7 @@ class AttentionLayer(nn.Module):
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
             num_kv_heads=config.num_key_value_heads,
-            rope_parameters=config.rope_parameters,
+            rope_parameters=rope_parameters,
             max_position=config.max_position_embeddings,
             head_dim=getattr(config, "head_dim", None),
             rms_norm_eps=config.rms_norm_eps,
@@ -246,14 +247,24 @@ class MambaAttnHybridModel(nn.Module):
             prefix=maybe_prefix(prefix, "embed_tokens"),
         )
         layers: list[nn.Module] = []
+        attn_rope = getattr(config, "attn_rope", None)
+        attention_idx = 0
         for i, layer_type in enumerate(config.block_pattern):
             layer_prefix = maybe_prefix(prefix, f"layers.{i + start_layer_id}")
             if layer_type == "mamba":
                 layers.append(MambaLayer(config, self.block_size))
             elif layer_type == "attention":
-                layers.append(
-                    AttentionLayer(config, sliding_window, quant_config, layer_prefix)
+                rope = (
+                    config.rope_parameters
+                    if attn_rope is None
+                    else attn_rope[attention_idx]
                 )
+                layers.append(
+                    AttentionLayer(
+                        config, rope, sliding_window, quant_config, layer_prefix
+                    )
+                )
+                attention_idx += 1
             else:
                 layers.append(MLPLayer(config, quant_config, layer_prefix))
         self.layers = nn.ModuleList(layers)

@@ -218,6 +218,13 @@ def update_dspark(config_dict: dict, pre_trained_config: dict) -> None:
 @register_speculator("mamba_attn_hybrid")
 def update_mamba_attn_hybrid(config_dict: dict, pre_trained_config: dict) -> None:
     pre_trained_config["architectures"] = ["MambaAttnHybridDraftModel"]
+    attn_rope = config_dict.get("attn_rope")
+    if attn_rope is not None:
+        if len(attn_rope) != len(config_dict["attn_kv_layer_ids"]):
+            raise ValueError("Expected one attn_rope entry per attention layer")
+        pre_trained_config["attn_rope"] = [
+            entry["rope_parameters"] for entry in attn_rope
+        ]
     pre_trained_config["eagle_aux_hidden_state_layer_ids"] = config_dict[
         "latent_fusion_layer_ids"
     ]
