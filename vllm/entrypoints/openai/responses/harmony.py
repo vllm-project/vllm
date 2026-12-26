@@ -344,7 +344,9 @@ def _parse_function_call(
     return output_items
 
 
-def _parse_reasoning(message: Message) -> list[ResponseOutputItem]:
+def _parse_reasoning(
+    message: Message, incomplete: bool = False
+) -> list[ResponseOutputItem]:
     """Parse reasoning/analysis content into reasoning items."""
     output_items = []
     for content in message.content:
@@ -355,7 +357,7 @@ def _parse_reasoning(message: Message) -> list[ResponseOutputItem]:
             content=[
                 ResponseReasoningTextContent(text=content.text, type="reasoning_text")
             ],
-            status=None,
+            status="incomplete" if incomplete else "completed",
         )
         output_items.append(reasoning_item)
     return output_items
@@ -441,7 +443,7 @@ def _parse_message_no_recipient(
 ) -> list[ResponseOutputItem]:
     """Parse a Harmony message with no recipient based on its channel."""
     if message.channel == "analysis":
-        return _parse_reasoning(message)
+        return _parse_reasoning(message, incomplete=incomplete)
 
     if message.channel in ("commentary", "final"):
         # Per Harmony format, preambles (commentary with no recipient) and
@@ -490,7 +492,7 @@ def harmony_to_response_output(
 
         # Built-in MCP tools (python, browser, container)
         elif recipient in BUILTIN_TOOL_TO_MCP_SERVER_LABEL:
-            output_items.extend(_parse_reasoning(message))
+            output_items.extend(_parse_reasoning(message, incomplete=incomplete))
 
         # All other recipients are MCP calls
         else:
