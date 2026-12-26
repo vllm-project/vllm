@@ -129,6 +129,25 @@ class ReasoningParser:
         """
         return self.is_reasoning_end(input_ids)
 
+    def is_structured_output_start(self, input_ids: Sequence[int]) -> bool:
+        """Check whether structured-output grammar constraints should be active.
+
+        Defaults to ``is_reasoning_end``. Parsers where ``is_reasoning_end``
+        only fires for tool-call handoffs can override this so structured-output
+        constraints also activate when user-facing content begins.
+        """
+        return self.is_reasoning_end(input_ids)
+
+    def is_structured_output_start_streaming(
+        self, input_ids: Sequence[int], delta_ids: Iterable[int]
+    ) -> bool:
+        """Streaming counterpart to :meth:`is_structured_output_start`.
+
+        Defaults to ``is_reasoning_end_streaming`` so subclasses that only
+        override ``is_reasoning_end_streaming`` preserve their behavior.
+        """
+        return self.is_reasoning_end_streaming(input_ids, delta_ids)
+
     @abstractmethod
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         """Extract content token ids from the input_ids.

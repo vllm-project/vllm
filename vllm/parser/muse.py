@@ -257,26 +257,64 @@ class MuseParser(ParserEngine):
             vocab.get(token) for token in (START, MESSAGE, EOM, EOT)
         )
 
-    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
+    def _is_boundary_reached(
+        self, input_ids: Sequence[int], *, include_content_headers: bool
+    ) -> bool:
         pos = len(input_ids)
         while (pos := rfind_tokens(input_ids, self._message_ids, stop=pos)) >= 0:
-            ended = self._header_ends_reasoning(input_ids, pos)
+            ended = self._header_ends_reasoning(
+                input_ids, pos, include_content_headers=include_content_headers
+            )
             if ended is not None:
                 return ended
         return False
 
-    def is_reasoning_end_streaming(
-        self, input_ids: Sequence[int], delta_ids: Iterable[int]
+    def _is_boundary_reached_streaming(
+        self,
+        input_ids: Sequence[int],
+        delta_ids: Iterable[int],
+        *,
+        include_content_headers: bool,
     ) -> bool:
         pos = len(input_ids)
         start = max(pos - len(list(delta_ids)), 0)
         while (pos := rfind_tokens(input_ids, self._message_ids, start, pos)) >= 0:
-            if self._header_ends_reasoning(input_ids, pos):
+            if self._header_ends_reasoning(
+                input_ids, pos, include_content_headers=include_content_headers
+            ):
                 return True
         return False
 
-    def _header_ends_reasoning(self, input_ids: Sequence[int], pos: int) -> bool | None:
-        """True for a tool message, False for another role's message, else None."""
+    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
+        return self._is_boundary_reached(input_ids, include_content_headers=False)
+
+    def is_reasoning_end_streaming(
+        self, input_ids: Sequence[int], delta_ids: Iterable[int]
+    ) -> bool:
+        return self._is_boundary_reached_streaming(
+            input_ids, delta_ids, include_content_headers=False
+        )
+
+    def is_structured_output_start(self, input_ids: Sequence[int]) -> bool:
+        return self._is_boundary_reached(input_ids, include_content_headers=True)
+
+    def is_structured_output_start_streaming(
+        self, input_ids: Sequence[int], delta_ids: Iterable[int]
+    ) -> bool:
+        return self._is_boundary_reached_streaming(
+            input_ids, delta_ids, include_content_headers=True
+        )
+
+    def _header_ends_reasoning(
+        self,
+        input_ids: Sequence[int],
+        pos: int,
+        *,
+        include_content_headers: bool = False,
+    ) -> bool | None:
+        """True for a tool (or content, if enabled) message, False for another role,
+        else None.
+        """
         start = max(pos - _MAX_HEADER_TOKENS, 0)
         boundary = rfind_tokens(input_ids, self._boundary_ids, start, pos)
         begin = boundary + 1 if boundary >= 0 else start
@@ -287,7 +325,12 @@ class MuseParser(ParserEngine):
             and not header.startswith("assistant")
         ):
             return False
-        return True if _route_header(header)[0] == "TOOL_HEADER" else None
+        route, _ = _route_header(header)
+        if route == "TOOL_HEADER":
+            return True
+        if include_content_headers and route == "CONTENT_HEADER":
+            return True
+        return None
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         return []
