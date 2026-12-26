@@ -133,7 +133,7 @@ class EncoderRunner:
             encoder_outputs.extend(clone_shared_storage_outputs(batch_outputs))
             # The originals may still pin the whole batch's storage.
             del batch_outputs
-        return [encoder_outputs[i] for i in np.argsort(order)]
+        return [encoder_outputs[i].to(self.dtype) for i in np.argsort(order)]
 
     @contextmanager
     def timed_encoder_operation(self, request_ids: Collection[str]):
