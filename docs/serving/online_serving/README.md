@@ -256,6 +256,10 @@ In order for the language model to support chat protocol, vLLM requires the mode
 a chat template in its tokenizer configuration. The chat template is a Jinja2 template that
 specifies how roles, messages, and other chat-specific tokens are encoded in the input.
 
+In Hugging Face chat templates on the Rust frontend, `tojson(indent=2)` adds
+two spaces per nesting level. The filter rejects integer values of `indent`
+above 16 and whitespace strings longer than 16 bytes.
+
 An example chat template for `NousResearch/Meta-Llama-3-8B-Instruct` can be found [here](https://llama.com/docs/model-cards-and-prompt-formats/meta-llama-3/#prompt-template-for-meta-llama-3)
 
 Some models do not provide a chat template even though they are instruction/chat fine-tuned. For those models,
