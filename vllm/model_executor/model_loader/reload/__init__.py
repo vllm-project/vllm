@@ -21,6 +21,8 @@ __all__ = [
     "initialize_layerwise_reload",
     "finalize_layerwise_processing",
     "finalize_layerwise_reload",
+    "abort_layerwise_reload",
+    "abort_reload",
     "finish_reload",
     "LoadPlan",
     "SparsePlan",
@@ -35,12 +37,14 @@ __all__ = [
 ]
 
 from .layerwise import (
+    abort_layerwise_reload,
     finalize_layerwise_processing,
     finalize_layerwise_reload,
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
 from .lifecycle import (
+    abort_reload,
     finish_reload,
     maybe_rewrap_lora,
     maybe_unwrap_lora,
