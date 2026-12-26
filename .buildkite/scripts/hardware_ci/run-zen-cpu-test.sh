@@ -17,15 +17,15 @@ FALLBACK_BASE_IMAGE="zen-cpu-base-${NUMA_NODE}${AGENT_SLOT:+-${AGENT_SLOT}}"
 TIMEOUT_VAL=$1
 TEST_COMMAND=$2
 
-# The zentorch the image must have: the `zen` extra in setup.py, which the
+# The zentorch the image must have: the `zen` extra in pyproject.toml, which the
 # zen-cpu-image-build pin in cpu.yaml must match (test_zentorch_version_pin.py).
 # Dockerfile.zen installs it directly instead of `uv pip install "vllm[zen]"`,
 # which makes uv re-resolve vLLM and fail on its transitive triton-cpu URL
 # dependency.
-SETUP_PY="$(dirname "$0")/../../../setup.py"
-ZENTORCH_VERSION="${ZENTORCH_VERSION:-$(sed -nE 's/.*zentorch==([0-9][0-9A-Za-z.+-]*).*/\1/p' "$SETUP_PY" | head -1)}"
+PYPROJECT="$(dirname "$0")/../../../pyproject.toml"
+ZENTORCH_VERSION="${ZENTORCH_VERSION:-$(sed -nE 's/.*zentorch==([0-9][0-9A-Za-z.+-]*).*/\1/p' "$PYPROJECT" | head -1)}"
 if [ -z "$ZENTORCH_VERSION" ]; then
-    echo "ERROR: no zentorch==<version> pin found in $SETUP_PY"
+    echo "ERROR: no zentorch==<version> pin found in $PYPROJECT"
     exit 1
 fi
 
