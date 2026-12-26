@@ -40,6 +40,18 @@ class HiSparseConfig:
     `--kv-transfer-config` (e.g. NIXL for P/D) is kept as written and composed
     with them through `MultiConnector`."""
 
+    eviction_policy: Literal["lru", "rplru"] = "lru"
+    """Hot-buffer eviction policy. `"lru"` evicts the least recently used
+    rows. `"rplru"` (reuse-prioritized LRU) ages every resident row by one
+    per decode step, resets a row's age on a hit, and starts a newly loaded
+    row at `rplru_initial_age`; eviction takes the largest ages first, so
+    one-off loads are evicted before rows that keep being reused."""
+
+    rplru_initial_age: int = Field(default=8, ge=0, le=2**31 - 1)
+    """Age a newly loaded hot-buffer row starts with under `"rplru"`.
+    Larger values protect reused rows more strongly but slow down adoption
+    of a new working set. `0` reproduces LRU eviction order."""
+
 
 @config
 class AttentionConfig:
