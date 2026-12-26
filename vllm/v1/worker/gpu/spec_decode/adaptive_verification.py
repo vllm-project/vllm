@@ -537,10 +537,17 @@ class AdaptiveVerificationManager:
         )
 
     def record_confidences(
-        self, confidence_probs: torch.Tensor, input_batch: "InputBatch"
+        self,
+        confidence_probs: torch.Tensor,
+        input_batch: "InputBatch",
+        num_confidence_steps: int,
     ) -> None:
         """Publish this step's raw confidences for the ranking kernel and start
-        copying them to the CPU, where a later step's budget reads them."""
+        copying them to the CPU, where a later step's budget reads them.
+
+        The first `num_confidence_steps` columns contain this step's
+        observations. Later columns hold no observation and are recorded as
+        fully confident instead of keeping an earlier step's row."""
         num_reqs = input_batch.num_reqs
         ready_idx = (self._stale_idx + 1) % len(self._stale_confidences)
         with gpu_sync_allowed():
@@ -567,6 +574,10 @@ class AdaptiveVerificationManager:
         self._stale_idx, write_idx = ready_idx, self._stale_idx
 
         self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
+        if num_confidence_steps < self.num_speculative_steps:
+            self._confidence_probs[:, num_confidence_steps:].index_fill_(
+                0, input_batch.idx_mapping, 1.0
+            )
         write_slot = self._stale_confidences[write_idx]
         write_slot.gpu.copy_(self._confidence_probs)
         if self._early_exit is not None:

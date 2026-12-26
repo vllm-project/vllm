@@ -2607,7 +2607,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
-                    self.speculator.draft_token_confidence_probs, input_batch
+                    self.speculator.draft_token_confidence_probs,
+                    input_batch,
+                    self.speculator.num_confidence_steps(num_spec_tokens),
                 )
 
         if self.num_speculative_steps > 0:
