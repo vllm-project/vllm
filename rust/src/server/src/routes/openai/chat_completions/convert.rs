@@ -233,6 +233,7 @@ pub(super) fn prepare_chat_request(
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: request.return_prompt_text.unwrap_or(false),
         attach_logprobs_to_blocks: false,
+        label_commentary: false,
     };
 
     Ok(PreparedRequest {
@@ -293,7 +294,7 @@ fn extract_last_assistant_content(messages: &[VllmChatMessage]) -> Option<String
     let text = content
         .iter()
         .filter_map(|block| match block {
-            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -435,12 +436,12 @@ fn convert_assistant_text_blocks(
     content: MessageContent,
 ) -> Result<Vec<AssistantContentBlock>, ApiError> {
     match content {
-        MessageContent::Text(text) => Ok(vec![AssistantContentBlock::Text { text }]),
+        MessageContent::Text(text) => Ok(vec![AssistantContentBlock::Text { text, phase: None }]),
         MessageContent::Parts(parts) => parts
             .into_iter()
             .map(|part| match part {
                 ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
-                    Ok(AssistantContentBlock::Text { text })
+                    Ok(AssistantContentBlock::Text { text, phase: None })
                 }
                 _ => bail_invalid_request!(
                     "Only text content parts are supported for assistant messages."
@@ -799,6 +800,35 @@ mod tests {
                 .error
                 .message
                 .contains("json cannot be an empty string")
+        );
+    }
+
+    #[test]
+    fn prepare_chat_request_rejects_non_object_json_schema() {
+        let mut request = base_request();
+        request.response_format = Some(ResponseFormat::JsonSchema {
+            json_schema: JsonSchemaFormat {
+                name: "answer".to_string(),
+                description: None,
+                schema: json!(true),
+                strict: None,
+            },
+        });
+
+        let error = prepare_chat_request(
+            request,
+            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+            ResolvedRequestContext::default(),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        assert!(
+            error
+                .to_error_response()
+                .error
+                .message
+                .contains("must be a JSON object or a string")
         );
     }
 
@@ -1674,6 +1704,7 @@ mod tests {
             prepared.chat_request.messages[1],
             VllmChatMessage::assistant_blocks(vec![AssistantContentBlock::Text {
                 text: "I can't help with that.".to_string(),
+                phase: None,
             }])
         );
         assert_eq!(
@@ -1833,6 +1864,7 @@ mod tests {
                 },
                 AssistantContentBlock::Text {
                     text: "answer".to_string(),
+                    phase: None,
                 },
             ])]
         );
@@ -1870,6 +1902,7 @@ mod tests {
                     },
                     AssistantContentBlock::Text {
                         text: "answer".to_string(),
+                        phase: None,
                     },
                 ])]
             );

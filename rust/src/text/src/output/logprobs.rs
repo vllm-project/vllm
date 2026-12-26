@@ -68,6 +68,9 @@ pub struct DecodedPromptLogprobs {
     /// The first prompt token has no left context to score against, so it is
     /// stored separately instead of appearing in `scored_positions`.
     pub first_token: String,
+    /// Whether the token strings were decoded, rather than left empty because
+    /// the request outputs no text.
+    pub detokenized: bool,
     /// Scored prompt positions after the first prompt token.
     ///
     /// They are the prompt's last positions: `scored_positions[i]` corresponds
@@ -159,6 +162,7 @@ pub(super) fn decode_prompt_logprobs<T: Tokenizer + ?Sized>(
     Ok(DecodedPromptLogprobs {
         first_token_id,
         first_token,
+        detokenized: tokenizer.is_some(),
         scored_positions,
     })
 }
@@ -414,6 +418,7 @@ mod tests {
             DecodedPromptLogprobs {
                 first_token_id: b'p' as u32,
                 first_token: "p".to_string(),
+                detokenized: true,
                 scored_positions: vec![DecodedPositionLogprobs {
                     entries: vec![DecodedTokenLogprob::from_text(b'x' as u32, "x", -0.4, 1)],
                 }],

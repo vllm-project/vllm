@@ -342,7 +342,7 @@ impl InklingChatRenderer {
                 AssistantContentBlock::Reasoning { text } => {
                     self.write_reasoning_block(out, text)?;
                 }
-                AssistantContentBlock::Text { text } => {
+                AssistantContentBlock::Text { text, .. } => {
                     if !text.is_empty() {
                         self.write_text_block(out, self.special.message_model, None, text)?;
                     }

@@ -27,6 +27,7 @@ def vqa_ppl_test(
     tol=PPL_TOL,
     answer_as_string=False,
     chat_template: str | None = None,
+    chat_template_kwargs: dict | None = None,
     processor=None,
     vllm_image_prefix_len: int | None = None,
 ):
@@ -90,6 +91,7 @@ def vqa_ppl_test(
             chat_template=chat_template,
             add_generation_prompt=False,
             tokenize=False,
+            **(chat_template_kwargs or {}),
         )
         prompts.append(prompt)
 
