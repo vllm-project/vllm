@@ -6,9 +6,11 @@
 import ast
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,21 +18,28 @@ from typing import Any
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-# setup.py executes setup() on import; load only the wheel utility class.
+# Load the wheel utilities and their regex without executing setup().
 setup_path = Path(__file__).resolve().parents[2] / "setup.py"
-node = next(
+nodes = [
     node
     for node in ast.parse(setup_path.read_text()).body
-    if isinstance(node, ast.ClassDef) and node.name == "precompiled_wheel_utils"
-)
+    if (isinstance(node, ast.ClassDef) and node.name == "precompiled_wheel_utils")
+    or (isinstance(node, ast.Import) and node.names[0].name == "re")
+    or (
+        isinstance(node, ast.Assign)
+        and getattr(node.targets[0], "id", None)
+        == "PRECOMPILED_RUST_EXTENSION_MEMBER_REGEX"
+    )
+]
 namespace: dict[str, Any] = {
+    "shutil": shutil,
     "subprocess": subprocess,
     "os": os,
     "logger": logging.getLogger("setup"),
     "envs": SimpleNamespace(VLLM_DOCKER_BUILD_CONTEXT=False, VLLM_USE_PRECOMPILED=True),
 }
 exec(
-    compile(ast.Module(body=[node], type_ignores=[]), str(setup_path), "exec"),
+    compile(ast.Module(body=nodes, type_ignores=[]), str(setup_path), "exec"),
     namespace,
 )
 wheel_utils = namespace["precompiled_wheel_utils"]
@@ -189,6 +198,47 @@ class TestDetermineWheelUrl(unittest.TestCase):
                 self.assertEqual(url, (location, None))
                 fetch.assert_not_called()
                 search.assert_not_called()
+
+
+class TestWheelExtraction(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+
+    def extract(self, *members, extensions=True):
+        with zipfile.ZipFile("test.whl", "w") as wheel:
+            for name in members:
+                wheel.writestr(f"vllm/{name}", b"")
+        return wheel_utils.extract_precompiled_and_patch_package(
+            "test.whl", None, extract_extensions=extensions, extract_rust_frontend=True
+        )
+
+    def test_split_moe_rejected_before_writing_files(self):
+        for core, moe in [
+            ("_C.abi3.so", "_moe_C.abi3.so"),
+            ("_C_stable_libtorch.abi3.so", "_moe_C_stable_libtorch.abi3.so"),
+        ]:
+            with self.subTest(moe=moe):
+                with self.assertRaisesRegex(ValueError, "separate MoE extension"):
+                    self.extract("spinloop.abi3.so", core, moe)
+                self.assertFalse(Path("vllm").exists())
+
+    def test_unified_and_cpu_extensions(self):
+        for extra in [
+            ("cumem_allocator.abi3.so",),
+            ("_C_AVX2.abi3.so", "_C_AVX512.abi3.so"),
+            ("_C_SVE128.abi3.so", "_C_SVE256.abi3.so"),
+        ]:
+            with self.subTest(extra=extra):
+                members = ("_C.abi3.so", *extra)
+                self.assertCountEqual(self.extract(*members)["vllm"], members)
+
+    def test_rust_only_ignores_split_moe(self):
+        rust = ("vllm-rs", "_rust_test.abi3.so")
+        data = self.extract(*rust, "_moe_C_stable_libtorch.abi3.so", extensions=False)
+        self.assertCountEqual(data["vllm"], rust)
 
 
 if __name__ == "__main__":

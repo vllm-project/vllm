@@ -1114,13 +1114,20 @@ class precompiled_wheel_utils:
             with zipfile.ZipFile(wheel_path) as wheel:
                 exact_members = set()
                 if extract_extensions:
+                    if any(name.startswith("vllm/_moe_C") for name in wheel.namelist()):
+                        raise ValueError(
+                            "This precompiled wheel has a separate MoE extension. "
+                            "Use a unified vllm._C wheel or build from source."
+                        )
                     exact_members.update(
                         {
                             "vllm/_C.abi3.so",
-                            # x86 CPU wheels ship per-ISA variants of _C;
+                            # CPU wheels ship per-ISA variants of _C;
                             # CpuPlatform.import_kernels() selects one at runtime.
                             "vllm/_C_AVX512.abi3.so",
                             "vllm/_C_AVX2.abi3.so",
+                            "vllm/_C_SVE128.abi3.so",
+                            "vllm/_C_SVE256.abi3.so",
                             "vllm/_flashmla_C.abi3.so",
                             "vllm/_flashkda_C.abi3.so",
                             "vllm/_sparse_flashmla_C.abi3.so",

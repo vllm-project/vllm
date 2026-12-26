@@ -174,7 +174,7 @@ std::vector<int64_t> decode_configs(const rdna::DecodeConfig* configs,
     STD_TORCH_CHECK(launchers[i], kernel, " build ", i, " (head dim ",
                     static_cast<int>(c.head_dim), ", bf16 ",
                     c.dtype == rdna::Dtype::kBf16,
-                    ") has no unit in cmake/rocm_rdna_attn.cmake");
+                    ") has no unit in cmake/kernels/rocm/rdna_attention.cmake");
     fields.insert(
         fields.end(),
         {static_cast<int>(c.head_dim), c.num_q_heads, c.num_kv_heads, c.window,
@@ -206,7 +206,7 @@ std::vector<int64_t> rdna_prefill_configs() {
     STD_TORCH_CHECK(t.prefill_launchers[i], "prefill build ", i, " (head dim ",
                     static_cast<int>(c.head_dim), ", bf16 ",
                     c.dtype == rdna::Dtype::kBf16,
-                    ") has no unit in cmake/rocm_rdna_attn.cmake");
+                    ") has no unit in cmake/kernels/rocm/rdna_attention.cmake");
     fields.insert(
         fields.end(),
         {static_cast<int>(c.head_dim), c.num_q_heads, c.num_kv_heads, c.window,
