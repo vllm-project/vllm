@@ -296,7 +296,11 @@ class StructuredOutputManager:
             # is an independent code path, it is kept for now.
             # After unifying the `openai_gptoss` and non-`openai_gptoss` styles,
             # it can be removed.
-            if reasoner.is_reasoning_end(request.prompt_token_ids or []):
+            # Some parsers hand off to tools separately from opening an answer.
+            starts = getattr(
+                reasoner, "is_structured_output_start", reasoner.is_reasoning_end
+            )
+            if starts(request.prompt_token_ids or []):
                 return _CONSTRAINED_FROM_START
             structured_req.reasoning_ended = False
 
@@ -319,8 +323,13 @@ class StructuredOutputManager:
             request._all_token_ids, () if spec_tokens_committed else spec_tokens
         )
         constraint_start = num_spec_tokens + 1
+        starts_streaming = getattr(
+            reasoner,
+            "is_structured_output_start_streaming",
+            reasoner.is_reasoning_end_streaming,
+        )
         for i in range(num_spec_tokens, 0, -1):
-            if reasoner.is_reasoning_end_streaming(input_ids, (spec_tokens[i - 1],)):
+            if starts_streaming(input_ids, (spec_tokens[i - 1],)):
                 constraint_start = i
             input_ids.pop()
         return ConstraintBounds(constraint_start, constraint_start)

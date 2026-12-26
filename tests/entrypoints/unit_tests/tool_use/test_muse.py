@@ -873,3 +873,85 @@ def test_glimmer_counts_only_self_reasoning():
     raw = RAW_COMMENTARY_ANSWER + "<|start|>assistant<|message|>bare<|eot|>"
     parser = MuseGlimmerReasoningParser(tok)
     assert parser.count_reasoning_tokens(tok.encode(raw)) == len("Plan.")
+
+
+# ------------------------------------- where a constrained answer may start
+
+# A prompt whose previous turn already answered the user, then a new question
+# that is still inside `to=self`. A closed answer must not start the grammar.
+_MUSE_PROMPT = (
+    "<|start|>user<|message|>Hi<|eot|>"
+    "<|start|>assistant to=self<|message|>old thought<|eom|>"
+    "<|start|>assistant to=user<|message|>old answer<|eot|>"
+    "<|start|>user<|message|>Now answer in JSON<|eot|>"
+    "<|start|>assistant to=self<|message|>thinking<|eom|>"
+)
+_MUSE_ANSWER = '<|start|>assistant to=user<|message|>{"ok": true}'
+_MUSE_TOOL = "<|start|>assistant to=get_weather<|message|><atem:function_calls>"
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "parser_cls", [MuseReasoningParser, MuseGlimmerReasoningParser]
+)
+def test_structured_output_starts_at_the_answer(parser_cls):
+    """The grammar starts at the `to=user` answer, not only at a tool channel.
+
+    `is_reasoning_end` stays tool-only because `DelegatingParser` reads it as
+    the hand-off to the tool parser. A json_schema on a no-tool turn used to be
+    skipped because the structured-output gate reused that same predicate.
+    """
+    tok = _CharTokenizer()
+    parser = parser_cls(tok)
+    prompt = tok.encode(_MUSE_PROMPT)
+
+    # Still reasoning, and the closed answer in the prompt does not count.
+    assert not parser.is_structured_output_start(prompt)
+    assert not parser.is_reasoning_end(prompt)
+
+    answer = tok.encode(_MUSE_ANSWER)
+    assert parser.is_structured_output_start(prompt + answer)
+    # The answer must stay out of the tool hand-off, or the tool parser would
+    # take over a plain answer.
+    assert not parser.is_reasoning_end(prompt + answer)
+
+    # A tool channel starts both.
+    tool = tok.encode(_MUSE_TOOL)
+    assert parser.is_structured_output_start(prompt + tool)
+    assert parser.is_reasoning_end(prompt + tool)
+
+    # A finished answer cannot start the grammar for the next turn.
+    closed = tok.encode("<|start|>assistant to=user<|message|>done<|eot|>")
+    assert not parser.is_structured_output_start(prompt + closed)
+
+
+@pytest.mark.parametrize(
+    "parser_cls", [MuseReasoningParser, MuseGlimmerReasoningParser]
+)
+@pytest.mark.parametrize(
+    ("message", "trigger"),
+    [
+        (_MUSE_ANSWER, "to=user<|message|>"),
+        (_MUSE_TOOL, "<atem:function_calls>"),
+        ('to=search<|message|><atem:invoke name="search">', "<atem:invoke"),
+        ("to=self<|message|>example: <atem:invoke", None),
+        ("to=commentary<|message|>working", None),
+    ],
+)
+def test_structured_output_starts_only_when_marker_completes(
+    parser_cls, message, trigger
+):
+    tok = _CharTokenizer()
+    parser = parser_cls(tok)
+    ids = tok.encode(_MUSE_PROMPT)
+    fired = []
+    for pos, token in enumerate(tok.encode(message), start=1):
+        ids.append(token)
+        if parser.is_structured_output_start_streaming(ids, (token,)):
+            fired.append(pos)
+    expected = (
+        []
+        if trigger is None
+        else [len(tok.encode(message.partition(trigger)[0] + trigger))]
+    )
+    assert fired == expected
