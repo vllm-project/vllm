@@ -119,6 +119,32 @@ def test_scheduler_values_reflect_latest_snapshot(manager, caplog_vllm):
     assert "Waiting: 2 reqs" in line
 
 
+@pytest.mark.parametrize(
+    ("by_reason", "expected"),
+    [
+        (
+            {"blocked": 1, "lora": 2, "kv_transfer": 0},
+            "Deferred: 3 reqs (blocked 1, lora 2),",
+        ),
+        ({}, "Deferred: 3 reqs,"),
+    ],
+)
+def test_deferred_breakdown_in_parentheses_only_when_sent(
+    manager, caplog_vllm, by_reason, expected
+):
+    caplog_vllm.set_level(logging.DEBUG, logger=LOGGER_NAME)
+    manager.record(
+        SchedulerStats(
+            num_skipped_waiting_reqs=3, num_deferred_reqs_by_reason=by_reason
+        ),
+        None,
+    )
+
+    line = _log_and_capture(manager, caplog_vllm).getMessage()
+    assert expected in line
+    assert "()" not in line
+
+
 def test_iteration_lines_have_an_elapsed_time_only_when_timed(manager, caplog_vllm):
     caplog_vllm.set_level(logging.INFO, logger=LOGGER_NAME)
     records = [
