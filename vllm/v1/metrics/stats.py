@@ -290,6 +290,9 @@ class RequestStateStats:
     # first token latency
     first_token_latency: float = 0.0
 
+    # Longest gap between consecutive outputs
+    max_itl: float = 0.0
+
     # Track if this request is corrupted (NaNs in logits)
     is_corrupted: bool = False
 
@@ -316,6 +319,8 @@ class FinishedRequestStats:
     inference_time: float = 0.0
     decode_time: float = 0.0
     mean_time_per_output_token: float = 0.0
+    # 0 with fewer than two outputs
+    max_itl: float = 0.0
     is_corrupted: bool = False
     num_cached_tokens: int = 0
 
@@ -587,6 +592,8 @@ class IterationStats:
         else:
             itl = engine_core_timestamp - req_stats.last_token_ts
             self.inter_token_latencies_iter.append(itl)
+            if itl > req_stats.max_itl:
+                req_stats.max_itl = itl
 
         req_stats.last_token_ts = engine_core_timestamp
 
@@ -660,6 +667,7 @@ class IterationStats:
             inference_time=inference_time,
             decode_time=decode_time,
             mean_time_per_output_token=mean_time_per_output_token,
+            max_itl=req_stats.max_itl,
             is_corrupted=req_stats.is_corrupted,
             num_cached_tokens=num_cached_tokens,
         )
