@@ -664,6 +664,11 @@ class ParallelConfig:
     """Equal to the data parallel rank but not used for torch process groups
     and not overridden for dense models."""
 
+    node_data_parallel_size: int = Field(init=False)
+    """The data parallel engines on this node: `data_parallel_size_local`, but
+    not overridden for dense models. Used by the KV offload host memory check
+    on ROCm."""
+
     _api_process_count: int = Field(default=1, gt=0)
     """
     The number of API processes initialized.
@@ -1247,6 +1252,7 @@ class ParallelConfig:
             "data_parallel_rank_local",
             "data_parallel_size_local",
             "data_parallel_index",
+            "node_data_parallel_size",
             "data_parallel_backend",
             "data_parallel_external_lb",
             "data_parallel_hybrid_lb",
@@ -1381,6 +1387,7 @@ class ParallelConfig:
             )
 
         self.data_parallel_index = self.data_parallel_rank
+        self.node_data_parallel_size = max(self.data_parallel_size_local, 1)
 
         if self.distributed_executor_backend == "external_launcher":
             os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"

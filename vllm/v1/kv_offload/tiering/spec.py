@@ -381,6 +381,14 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         return metrics
 
+    @classmethod
+    @override
+    def plan_shared_host_kv_groups(
+        cls, config: OffloadingConfig
+    ) -> tuple[int, ...] | None:
+        # Already shares its region on every platform.
+        return None
+
     def __init__(self, config: OffloadingConfig):
         if self._store_threshold(config.extra_config) >= 2:
             raise ValueError(
