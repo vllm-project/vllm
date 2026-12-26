@@ -651,6 +651,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._remap_dspark_name(name) is None
+
     def _remap_dspark_name(self, name: str) -> str | None:
         """Map a checkpoint `mtp.{i}.*` name to this model's parameter path.
 
