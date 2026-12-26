@@ -49,11 +49,13 @@ from vllm.models.deepseek_v4.common.ops.fused_mtp_input_rmsnorm import (
     _FUSED_MTP_INPUT_RMSNORM_KERNEL,
     _MTP_SHARED_HEAD_RMSNORM_KERNEL,
 )
+from vllm.models.deepseek_v4.common.shared_expert_loader import (
+    load_padded_shared_expert_weight,
+)
 from vllm.sequence import IntermediateTensors
 
 from .model import (
     DeepseekV4DecoderLayer,
-    DeepseekV4Model,
     _use_mega_gate,
     _use_sequence_parallel,
     make_deepseek_v4_expert_params_mapping,
@@ -431,10 +433,7 @@ class DeepSeekV4MTP(nn.Module):
                     continue
             if ".shared_experts.w2" in name:
                 name = name.replace(".shared_experts.w2", ".shared_experts.down_proj")
-            if self.pad_shared_expert and ".shared_experts." in name:
-                loaded_weight = DeepseekV4Model._pad_shared_expert_weight(
-                    self.quant_config, name, loaded_weight
-                )
+            is_padded_shared = self.pad_shared_expert and ".shared_experts." in name
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 # Skip non-stacked layers and experts (experts handled below).
                 if ".experts." in name:
@@ -444,8 +443,13 @@ class DeepSeekV4MTP(nn.Module):
                 name = name.replace(weight_name, param_name)
 
                 param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
+                if not (
+                    is_padded_shared
+                    and load_padded_shared_expert_weight(
+                        self.quant_config, name, param, loaded_weight, shard_id
+                    )
+                ):
+                    param.weight_loader(param, loaded_weight, shard_id)
                 loaded_params.add(name)
                 break
             else:
@@ -492,10 +496,16 @@ class DeepSeekV4MTP(nn.Module):
                             ".ffn.gate.e_score_correction_bias",
                         )
                     param = params_dict[name]
-                    weight_loader = getattr(
-                        param, "weight_loader", default_weight_loader
-                    )
-                    weight_loader(param, loaded_weight)
+                    if not (
+                        is_padded_shared
+                        and load_padded_shared_expert_weight(
+                            self.quant_config, name, param, loaded_weight
+                        )
+                    ):
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        weight_loader(param, loaded_weight)
                     loaded_params.add(name)
                     continue
         logger.info_once("MTP draft model loaded: %d params", len(loaded_params))

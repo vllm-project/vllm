@@ -16,7 +16,6 @@ from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pcp_group,
     get_pp_group,
-    get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import (
@@ -37,7 +36,6 @@ from vllm.model_executor.layers.mhc import (
     MHCPostOp,
     MHCPreDelayedOp,
 )
-from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -71,6 +69,9 @@ from vllm.models.deepseek_v4.amd.model import (
     DeepseekV4MoE as DeepseekV4MoEBase,
 )
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
+from vllm.models.deepseek_v4.common.shared_expert_loader import (
+    load_padded_shared_expert_weight,
+)
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
 from vllm.models.deepseek_v41.amd import akr_draft, akr_hooks, akr_mhc, akr_moe
 from vllm.models.deepseek_v41.amd.engram import RocmEngram
@@ -95,7 +96,6 @@ from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.platforms.rocm import on_gfx942
 from vllm.sequence import IntermediateTensors
-from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
@@ -1430,10 +1430,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 # Vision weights are loaded by the outer multimodal wrapper.
                 logger.warning_once("Skipping non-text weight: %s", name)
                 continue
-            if pad_shared_expert and ".shared_experts." in name:
-                loaded_weight = self._pad_shared_expert_weight(
-                    self.quant_config, name, loaded_weight
-                )
+            is_padded_shared = pad_shared_expert and ".shared_experts." in name
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 # Skip non-stacked layers and experts (experts handled below).
                 if ".experts." in name:
@@ -1446,8 +1443,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     break
                 name = _resolve_param_name(name)
                 param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
+                if not (
+                    is_padded_shared
+                    and load_padded_shared_expert_weight(
+                        self.quant_config, name, param, loaded_weight, shard_id
+                    )
+                ):
+                    param.weight_loader(param, loaded_weight, shard_id)
                 loaded_params.add(name)
                 break
             else:
@@ -1494,41 +1496,20 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         continue
                     name = _resolve_param_name(name)
                     param = params_dict[name]
-                    weight_loader = getattr(
-                        param, "weight_loader", default_weight_loader
-                    )
-                    weight_loader(param, loaded_weight)
+                    if not (
+                        is_padded_shared
+                        and load_padded_shared_expert_weight(
+                            self.quant_config, name, param, loaded_weight
+                        )
+                    ):
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        weight_loader(param, loaded_weight)
                     loaded_params.add(name)
                     continue
 
         return loaded_params
-
-    @staticmethod
-    def _pad_shared_expert_weight(
-        quant_config: QuantizationConfig | None,
-        name: str,
-        loaded_weight: torch.Tensor,
-    ) -> torch.Tensor:
-        """Zero-pad a block-FP8 shared-expert weight/scale on its intermediate
-        axis so the standard TP loaders split it into even, block-aligned shards
-        (trailing ranks get the zero pad). gate (w1)/up (w3) [I, H] pad dim 0;
-        down (w2 -> down_proj) [H, I] pads dim 1.
-        """
-        block_size = getattr(quant_config, "weight_block_size", None)
-        assert block_size is not None
-        # Round the intermediate axis up to a whole number of TP shards. The axis
-        # is in elements for weights (step = block) and in blocks for scales.
-        step = (
-            1 if name.endswith(("weight_scale_inv", "weight_scale")) else block_size[0]
-        )
-        dim = 1 if ".down_proj." in name else 0
-        mult = get_tensor_model_parallel_world_size() * step
-        pad = cdiv(loaded_weight.shape[dim], mult) * mult - loaded_weight.shape[dim]
-        if pad == 0:
-            return loaded_weight
-        pad_shape = list(loaded_weight.shape)
-        pad_shape[dim] = pad
-        return torch.cat([loaded_weight, loaded_weight.new_zeros(pad_shape)], dim=dim)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         # Params for weights, fp8 weight scales, fp8 activation scales
