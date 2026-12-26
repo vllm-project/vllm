@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import multiprocessing
+import time
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
@@ -13,6 +14,7 @@ from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.utils.import_utils import LazyLoader
+from vllm.v1.metrics.stats import GrammarTiming
 from vllm.v1.structured_output.backend_guidance import GuidanceBackend
 from vllm.v1.structured_output.backend_types import (
     StructuredOutputBackend,
@@ -59,6 +61,9 @@ class StructuredOutputManager:
         # depend on per-request chat-template kwargs.
         self.reasoner_cls: type[ReasoningParser] | None = None
         self.vllm_config = vllm_config
+        self._trace_grammar = (
+            vllm_config.observability_config.otlp_traces_endpoint is not None
+        )
 
         # When in external_launcher mode, async grammar compilation causes deadlocks
         # due to external_launcher mode having a scheduler for each TP rank.
@@ -174,7 +179,10 @@ class StructuredOutputManager:
 
         grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
         if self._use_async_grammar_compilation:
-            grammar = self.executor.submit(self._create_grammar, request, backend)
+            queued_at = time.monotonic() if self._trace_grammar else None
+            grammar = self.executor.submit(
+                self._create_grammar, request, backend, queued_at
+            )
         else:
             try:
                 grammar = self._create_grammar(request, backend)
@@ -183,10 +191,13 @@ class StructuredOutputManager:
                 grammar.set_exception(e)
         request.structured_output_request.grammar = grammar
 
-    @staticmethod
     def _create_grammar(
-        request: "Request", backend: StructuredOutputBackend
+        self,
+        request: "Request",
+        backend: StructuredOutputBackend,
+        queued_at: float | None = None,
     ) -> StructuredOutputGrammar:
+        started_at = time.monotonic() if self._trace_grammar else None
         struct_request = request.structured_output_request
         assert struct_request is not None
         # Note that the request was validated in the engine core client,
@@ -200,7 +211,7 @@ class StructuredOutputManager:
                 if request.sampling_params is not None
                 else None
             )
-            return backend.compile_grammar(
+            grammar = backend.compile_grammar(
                 request_type, grammar_spec, stop_token_ids=stop_token_ids
             )
         except Exception:
@@ -208,6 +219,13 @@ class StructuredOutputManager:
                 "Failed to compile grammar for request %s", request.request_id
             )
             raise
+
+        if started_at is not None and request.prefill_stats is not None:
+            request.prefill_stats.grammar_timing = GrammarTiming(
+                compile_time=time.monotonic() - started_at,
+                queue_time=started_at - queued_at if queued_at is not None else None,
+            )
+        return grammar
 
     def _fill_bitmasks(
         self,
