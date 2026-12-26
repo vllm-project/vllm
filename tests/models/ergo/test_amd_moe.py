@@ -428,13 +428,17 @@ def test_sp_reduce_scatter_fp32_rounds_once(monkeypatch, tp_size: int, aiter: bo
 def test_replicated_shared_expert_mxfp8_matches_bf16(monkeypatch, num_rows: int):
     """The replicated prefill shared expert (`moe_fused_ep`): its MXFP8 copy
     (weights and activations) stays close to an FP32 reference, and the BF16
-    copy closer, on Ergo's shared-expert shape."""
+    copy closer, on Ergo's shared-expert shape; Ergo's ReLU² folded into the
+    down projection's quant gives the output of the unfused path."""
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
     from vllm._aiter_ops import rocm_aiter_ops
 
     rocm_aiter_ops.refresh_env_variables()
     import vllm.model_executor.layers.utils  # noqa: F401  (registers the GEMM op)
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.activation import ReLUSquaredActivation
+    from vllm.model_executor.layers.quantization.utils import mxfp8_utils
     from vllm.models.ergo.amd.ops import moe as ops_moe
 
     # One rank: the TP all-gather of the weights is the identity.
@@ -465,6 +469,21 @@ def test_replicated_shared_expert_mxfp8_matches_bf16(monkeypatch, num_rows: int)
     assert mx is not None and mx.up_mxfp8 is not None
     assert bf is not None and bf.up_bf16 is not None
     mx_err, bf_err = rel_err(mx(x, act)), rel_err(bf(x, act))
+    with set_current_vllm_config(VllmConfig()):
+        relu2 = ReLUSquaredActivation()
+    fused_quant_calls = []
+    quantize_relu2 = mxfp8_utils.mxfp8_e4m3_quantize_relu2
+
+    def spy(t: torch.Tensor):
+        fused_quant_calls.append(t.shape)
+        return quantize_relu2(t)
+
+    monkeypatch.setattr(mxfp8_utils, "mxfp8_e4m3_quantize_relu2", spy)
+    fused = mx(x, relu2)
+    unfused = mx(x, lambda t: relu2(t))
+    # Each side took its own path, so the comparison below is not vacuous.
+    assert len(fused_quant_calls) == 1, fused_quant_calls
+    torch.testing.assert_close(fused, unfused, atol=0, rtol=0)
     print(f"shared expert relative error: MXFP8 {mx_err:.4f}, BF16 {bf_err:.4f}")
     # Random weights: MXFP8 measures ~5.8% on gfx950, BF16 ~0.5%; a broken
     # quantize or shuffle path is near 100%.
@@ -499,9 +518,11 @@ _register_fused_ep_loader()
 
 class FusedEpProbe:
     """Worker extension: whether every MoE layer has the fused-EP route, and
-    how many fused-EP launches this rank ran since the last check."""
+    how many fused-EP launches this rank ran since the last check, without and
+    with the shared expert's up projection."""
 
     _calls: int = 0
+    _with_up: int = 0
     _counted: bool = False
 
     def fused_ep_layers(self) -> bool:
@@ -510,35 +531,79 @@ class FusedEpProbe:
 
         model = self.model_runner.model  # ty: ignore[missing-attribute]
         if not FusedEpProbe._counted:
-            call = AkrFusedEp.__call__
+            call, with_up = AkrFusedEp.__call__, AkrFusedEp.with_shared_up
 
             def counted(self, *args, **kwargs):
                 FusedEpProbe._calls += 1
                 return call(self, *args, **kwargs)
 
+            def counted_with_up(self, *args, **kwargs):
+                FusedEpProbe._with_up += 1
+                return with_up(self, *args, **kwargs)
+
             AkrFusedEp.__call__ = counted
+            AkrFusedEp.with_shared_up = counted_with_up
             FusedEpProbe._counted = True
-        FusedEpProbe._calls = 0
+        FusedEpProbe._calls = FusedEpProbe._with_up = 0
         layers = [m for m in model.modules() if isinstance(m, ErgoMoE)]
         return bool(layers) and all(m.akr_fused_ep is not None for m in layers)
 
-    def fused_ep_calls(self) -> int:
-        return FusedEpProbe._calls
+    def fused_ep_calls(self) -> tuple[int, int]:
+        return FusedEpProbe._calls, FusedEpProbe._with_up
+
+
+def _shared_up_kernel() -> bool:
+    """Whether the installed amd_kernels' fused-EP launch takes the shared
+    expert's up projection."""
+    try:
+        from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 import (  # noqa: E501
+            ExpertParallel,
+        )
+    except ImportError:
+        return False
+    return hasattr(ExpertParallel, "shared_up_weights")
+
+
+_MXFP8_REPLICA = {"ergo_fused_ep_prefill": True, "ergo_fused_ep_shared_mxfp8": True}
 
 
 # Ergo's released layout (MXFP4 experts, 256 experts: 32 a rank at EP8, the
 # shape amd_kernels' fused EP kernel is built for), one dense and one MoE
 # layer. Prompts of 515 tokens (65 rows a rank, not a multiple of 8) and 8201
-# (1026 rows a rank: past MAX_TOKENS = 1024, so chunked).
-_FUSED_EP_PROMPT_LENS = (515, 8201)
-
-
+# (1026 rows a rank: past MAX_TOKENS = 1024, so chunked); for the up projection
+# inside the launch 2397 (300 rows) and 8003 (1001).
 @gfx950_only
+@pytest.mark.parametrize(
+    "arms, prompt_lens, mean_gap",
+    [
+        (
+            [{"ergo_fused_ep_prefill": False}, {"ergo_fused_ep_prefill": True}],
+            [515, 8201],
+            MEAN_GAP,
+        ),
+        pytest.param(
+            [
+                _MXFP8_REPLICA | {"disabled_routes": ["moe_fused_ep_shared_up"]},
+                _MXFP8_REPLICA,
+            ],
+            [2397, 8003],
+            0.02,
+            marks=pytest.mark.skipif(
+                not _shared_up_kernel(),
+                reason="needs amd_kernels with the shared up projection in the launch",
+            ),
+        ),
+    ],
+    ids=["staged", "shared_up"],
+)
 @_spawned_multi_gpu_test(num_gpus=8)
-def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatch):
+def test_fused_ep_prefill_matches_staged(
+    vllm_runner, tmp_path: Path, monkeypatch, arms, prompt_lens, mean_gap
+):
     """TP8 + EP on Ergo's MoE shape: sharded prefill with `amd_kernels` fused
     EP (BF16 replicated shared expert) scores prompts as the staged path
-    (all-gather, experts, reduce-scatter) does."""
+    (all-gather, experts, reduce-scatter) does; and with an MXFP8 replica whose
+    up projection runs inside the fused launch, as with its own launches."""
     import json
 
     from tests.models.ergo.amd import mono_reference as M
@@ -555,13 +620,14 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
                 2, config["vocab_size"], (n,), generator=g
             ).tolist()
         )
-        for n in _FUSED_EP_PROMPT_LENS
+        for n in prompt_lens
     ]
     params = SamplingParams(
         max_tokens=1, temperature=0.0, prompt_logprobs=0, detokenize=False
     )
-    outputs = {}
-    for fused in (False, True):
+    outputs = []
+    for options in arms:
+        fused = options["ergo_fused_ep_prefill"]
         with vllm_runner(
             str(tmp_path),
             tensor_parallel_size=8,
@@ -570,7 +636,7 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
             worker_extension_cls=f"{__name__}.FusedEpProbe",
             skip_tokenizer_init=True,
             moe_backend="aiter",
-            kernel_config={"amd_kernels": {"ergo_fused_ep_prefill": fused}},
+            kernel_config={"amd_kernels": options},
             max_model_len=8320,
             max_num_batched_tokens=8320,
             enable_prefix_caching=False,
@@ -582,6 +648,80 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
             # One prompt a step: each step's rows a rank are its own case.
             outs = [llm.llm.generate([p], params)[0] for p in prompts]
             calls = llm.llm.collective_rpc("fused_ep_calls")
-            assert all((n > 0) is fused for n in calls), calls
-            outputs[fused] = _prompt_logprobs(outs)
-    _assert_close(outputs[False], outputs[True])
+            assert all((n + up > 0) is fused for n, up in calls), calls
+            # the one MoE layer's launch of each prompt
+            inside = len(prompts) if options == _MXFP8_REPLICA else 0
+            assert [up for _, up in calls] == [inside] * 8, calls
+            outputs.append(_prompt_logprobs(outs))
+    _assert_close(*outputs, mean_gap=mean_gap)
+
+
+class SharedPushProbe:
+    """Worker extension: this rank's `push_shared` calls."""
+
+    def shared_pushes(self) -> int:
+        """The calls since the first time this was asked."""
+        model = self.model_runner.model  # ty: ignore[missing-attribute]
+        comm = type(model.model.layers[-1].ffn_boundary.comms[0])
+        if not hasattr(comm, "pushes"):
+            comm.pushes, push = 0, comm.push_shared
+
+            def counted(self, *args):
+                comm.pushes += 1
+                return push(self, *args)
+
+            comm.push_shared = counted
+        return comm.pushes
+
+
+@gfx950_only
+@_spawned_multi_gpu_test(num_gpus=8)
+def test_shared_push_matches_two_partials(vllm_runner, tmp_path: Path, monkeypatch):
+    """Steps of one and of two rows a mailbox slot score prompts with the shared
+    expert's partial pushed ahead of the FFN boundary as with it reduced there.
+    A single MoE layer on the AITER attention backend repeats bit for bit up to
+    its routing (AITER's split-K GEMMs, which the dense layer and the other
+    backend's QKV run, do not), and no routing follows the boundary. From 257
+    tokens the shared up GEMM splits K too, so there either path differs from
+    itself by a rounding."""
+    import json
+
+    from tests.models.ergo.amd import mono_reference as M
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    config = M.CONFIG | {"num_hidden_layers": 1, "num_dense_blocks": 0}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    prompts = [
+        TokensPrompt(prompt_token_ids=list(range(2, 2 + n)))
+        for n in (18, 72, 144, 250, 300, 432, 512)
+    ]
+    params = SamplingParams(
+        max_tokens=1, temperature=0.0, prompt_logprobs=0, detokenize=False
+    )
+    outputs = {}
+    for push in (False, True):
+        with vllm_runner(
+            str(tmp_path),
+            tensor_parallel_size=8,
+            enable_expert_parallel=True,
+            load_format=_FUSED_EP_LOAD_FORMAT,
+            worker_extension_cls=f"{__name__}.SharedPushProbe",
+            skip_tokenizer_init=True,
+            moe_backend="aiter",
+            attention_backend="ROCM_AITER_FA",
+            kernel_config={
+                "amd_kernels": {"disabled_routes": [] if push else ["shared_push"]}
+            },
+            max_model_len=1024,
+            enable_prefix_caching=False,
+            enforce_eager=True,
+            gpu_memory_utilization=0.5,
+        ) as llm:
+            llm.llm.collective_rpc("shared_pushes")
+            outs = [llm.llm.generate([p], params)[0] for p in prompts]
+            pushes = llm.llm.collective_rpc("shared_pushes")
+            # Every prompt is one step.
+            assert pushes == [len(prompts) if push else 0] * 8, pushes
+            outputs[push] = [_prompt_logprobs([o]) for o in outs]
+    for expected, actual in zip(outputs[False], outputs[True], strict=True):
+        _assert_close(expected, actual, mean_gap=0.03)

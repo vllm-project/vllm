@@ -118,6 +118,7 @@ _ENTRIES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
         (_MLP, ("Relu2MlpWorkspace", "pack_mxfp8_weight", "pack_weight")),
         (_MLP, ("relu2_mlp",)),
     ),
+    "shared_push": (("norm", ("push_shared_blocker",)),),
     "ergo_boundary_attn": (
         ("norm", ("prepare_ergo_boundary_comm", "allreduce_residual_norm_blocker")),
     ),

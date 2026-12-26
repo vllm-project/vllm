@@ -19,6 +19,7 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_gather,
 )
+from vllm.distributed.utils import all_reduce_int
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -53,6 +54,7 @@ from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
+from .ops.moe import ROUTES as moe_routes
 from .ops.norm import AllReduceBoundary, residual_norm
 
 logger = init_logger(__name__)
@@ -249,6 +251,8 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         )
         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         attn, ffn = (ROUTES.on(f"ergo_boundary_{r}") for r in ("attn", "ffn"))
+        if not ffn and moe_routes.on("shared_push"):
+            moe_routes.fail("shared_push", "needs ergo_boundary_ffn")
         multi_rank = parallel_config.tensor_parallel_size > 1
         self.sequence_parallel = sequence_parallel_supported(vllm_config)
         if multi_rank and (attn or ffn or self.sequence_parallel):
@@ -341,6 +345,18 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             for boundary in (layer.attn_boundary, layer.ffn_boundary):
                 if boundary is not None and ROUTES.on(boundary.route):
                     boundary.comms = comms
+        # The boundary needs every rank's push or none: the ranks agree once, here.
+        moes = [
+            m.feed_forward
+            for m in layers
+            if isinstance(m.feed_forward, ErgoMoE) and m.ffn_boundary
+        ]
+        push = all(m.can_push_shared(comms[0]) for m in moes)
+        if all_reduce_int(tp.cpu_group, int(push)):
+            for moe in moes:
+                moe.push_comms = comms
+        elif push:
+            logger.warning("amd_kernels shared_push: off, another rank cannot push")
         self._warm_up_boundaries(layers[-1])
 
     @torch.inference_mode()
@@ -353,14 +369,23 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             if boundary is None or not boundary.comms:
                 continue
             for comm in boundary.comms:
-                # Below and from the combined variant's first row count.
-                for rows, with_shared in ((1, False), (1, True), (32, True)):
+                # Below and from the combined variant's first row count, and with
+                # the shared partial pushed ahead of the call.
+                variants = [(1, False, None), (1, True, None), (32, True, None)]
+                ffn = layer.feed_forward
+                if isinstance(ffn, ErgoMoE) and ffn.push_comms:
+                    variants.append((32, True, ffn.shared_down_proj.weight))
+                for rows, with_shared, push in variants:
                     x = torch.zeros(
                         rows, hidden, dtype=torch.bfloat16, device=weight.device
                     )
                     residual = torch.zeros(
                         rows, hidden, dtype=torch.float32, device=weight.device
                     )
+                    shared = x.clone() if with_shared else None
+                    if push is not None:
+                        act = push.new_zeros(rows, push.shape[1])
+                        shared = comm.push_shared(act, push)
                     comm.allreduce_residual_norm(
                         x,
                         residual,
@@ -369,7 +394,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                         weight,
                         weight,
                         1e-6,
-                        x.clone() if with_shared else None,
+                        shared,
                         weight if with_shared else None,
                     )
         torch.accelerator.synchronize()

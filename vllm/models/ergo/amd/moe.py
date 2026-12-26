@@ -5,6 +5,7 @@ output RMSNorm before the top-k sum, plus a shared expert."""
 
 from collections.abc import Iterable
 from dataclasses import replace
+from typing import Any
 
 import torch
 from torch import nn
@@ -18,6 +19,7 @@ from vllm.distributed.communication_op import (
 )
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
+from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -63,6 +65,7 @@ from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.utils.torch_utils import aux_stream
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
@@ -459,6 +462,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         )
         self.use_fused_ep_shared_mxfp8 = fused_ep_shared_mxfp8_enabled(vllm_config)
         self.overlap_shared = False
+        # The FFN boundary's communicators, where every rank can push to them.
+        self.push_comms: list | None = None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
@@ -549,14 +554,16 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             and reason is None
             and isinstance(experts, ErgoAiterMxfp4Experts)
         ):
+            # before the route, whose launch can run its up projection
+            self.replicated_shared = ReplicatedSharedExpert.prepare(
+                self.shared_up_proj,
+                self.shared_down_proj,
+                self.shared_act_fn,
+                prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
+            )
             self.akr_fused_ep = AkrFusedEp.prepare(self, experts)
-            if self.akr_fused_ep is not None:
-                self.replicated_shared = ReplicatedSharedExpert.prepare(
-                    self.shared_up_proj,
-                    self.shared_down_proj,
-                    self.shared_act_fn,
-                    prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
-                )
+            if self.akr_fused_ep is None:
+                self.replicated_shared = None
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
@@ -601,15 +608,35 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         shared, _ = self.shared_down_proj(self.shared_act_fn(up))
         return shared
 
-    def _shared_partial(self, x: torch.Tensor) -> torch.Tensor:
-        """This rank's partial of the shared expert (before the all-reduce)."""
+    def can_push_shared(self, comm) -> bool:
+        """Whether this rank's shared down GEMM can send its partial to the FFN
+        boundary (amd_kernels route `shared_push`), apart from the row count."""
+        if not (self.overlap_shared and ROUTES.on("shared_push")) or self.akr_shared:
+            return False
+        from amd_kernels.norm import push_shared_blocker
+
+        w = self.shared_down_proj.weight
+        act = w.new_empty(32, w.shape[1], dtype=torch.bfloat16)
+        return covered("shared_push", push_shared_blocker(comm, act, w))
+
+    def _shared_partial(self, x: torch.Tensor, push: bool = False) -> Any:
+        """This rank's partial of the shared expert (before the all-reduce).
+        `push`: the FFN boundary takes the result, so the partial may be sent
+        there already; then this is the handle `comm.push_shared` returns."""
         mlp = self.akr_shared
         if mlp is not None and mlp.serves(x):
             # amd_kernels route `shared_ffn` (decoder relu2_mlp)
             return mlp(x)
         up, _ = self.shared_up_proj(x)
-        down = self.shared_down_proj
-        return down.quant_method.apply(down, self.shared_act_fn(up))
+        act, down = self.shared_act_fn(up), self.shared_down_proj
+        if push and self.push_comms:
+            from amd_kernels.norm import push_shared_blocker
+
+            comm = self.push_comms[dbo_current_ubatch_id()]
+            # amd_kernels route `shared_push`
+            if covered("shared_push", push_shared_blocker(comm, act, down.weight)):
+                return comm.push_shared(act, down.weight)
+        return down.quant_method.apply(down, act)
 
     def _routing(
         self, x: torch.Tensor, router_logits: torch.Tensor | None = None
@@ -636,10 +663,14 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         return x, None, topk_weights, topk_ids
 
     def _forward_amd_kernels(
-        self, x: torch.Tensor, router_logits: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self,
+        x: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
+        push_shared: bool = False,
+    ) -> tuple[torch.Tensor, Any]:
         """`forward` with the routed experts on amd_kernels (MXFP8 rows, each
-        expert's output norm and the weighted top-k sum in the kernel)."""
+        expert's output norm and the weighted top-k sum in the kernel).
+        `push_shared`: the FFN boundary takes the outputs."""
         akr = self.akr_experts
         assert akr is not None
         stream = None
@@ -658,7 +689,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         routed = akr(rows, scales, topk_weights, topk_ids, self.eps)
         if stream is not None:
             with torch.cuda.stream(stream):
-                shared = self._shared_partial(x)
+                shared = self._shared_partial(x, push_shared)
             torch.cuda.current_stream().wait_stream(stream)
         # The `ergo_boundary_ffn` route (model.py `defer_reductions`) reduces
         # both partials itself in its fused boundary.
@@ -681,6 +712,12 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             router_logits=router_logits,
             topk_indices_dtype=torch.int32,
         )
+        if self.akr_fused_ep.serves_shared_up(x.shape[0]):
+            assert self.replicated_shared is not None
+            routed, up = self.akr_fused_ep.with_shared_up(
+                x, topk_weights, topk_ids, self.eps
+            )
+            return routed, self.replicated_shared.down_rows(*up)
         routed = self.akr_fused_ep(x, topk_weights, topk_ids, self.eps)
         if self.replicated_shared is not None:
             shared = self.replicated_shared(x, self.shared_act_fn)
@@ -690,10 +727,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
 
     def forward(
         self, x: torch.Tensor, sequence_parallel: bool = False
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The routed output and the shared expert's output before its norm,
-        which the block boundary applies. With `sequence_parallel`, `x` and both
-        outputs hold the current rank's `sp_shard` rows."""
+    ) -> tuple[torch.Tensor, Any]:
+        """The routed output and the shared expert's output before its norm
+        (or its `_shared_partial` handle), which the block boundary applies.
+        With `sequence_parallel`, `x` and both outputs hold the current rank's
+        `sp_shard` rows."""
         if sequence_parallel:
             if self.akr_fused_ep is not None and self.akr_fused_ep.serves(x.shape[0]):
                 return self._forward_fused_ep(x)
@@ -722,7 +760,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 routed = self.experts(hidden_states=x_full, router_logits=router_logits)
             return sp_reduce_scatter_fp32(routed), sp_reduce_scatter_fp32(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
-            return self._forward_amd_kernels(x)
+            return self._forward_amd_kernels(x, push_shared=True)
         shared = self._shared_expert(x)
         # The hook swaps the partial shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None
