@@ -967,7 +967,7 @@ def test_pp_microbatch_cap_skips_decode_only_steps():
     for request in create_requests(3, 40, max_tokens=8):
         scheduler.add_request(request)
     assert scheduler.schedule().total_num_scheduled_tokens == 120
-    assert not scheduler._inflight_prefills
+    assert not scheduler._prefill_reservations
     scheduler.running = _NoIter(scheduler.running)
     assert cap.apply(512) == 512
 

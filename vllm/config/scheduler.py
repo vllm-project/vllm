@@ -210,7 +210,11 @@ class SchedulerConfig:
     - "fcfs" means first come first served, i.e. requests are handled in order 
       of arrival.
     - "priority" means requests are handled based on given priority (lower
-      value means earlier handling) and time of arrival deciding any ties)."""
+      value means earlier handling) and time of arrival deciding any ties).
+      The order applies to waiting requests and to running requests that are
+      still prefilling, so a waiting request is admitted ahead of the next
+      chunk of a lower-priority prefill when a request slot and KV cache
+      blocks are free for it."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
