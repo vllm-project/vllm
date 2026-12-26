@@ -25,7 +25,11 @@ from transformers import (
     PreTrainedConfig,
     core_model_loading,
 )
-from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.conversion_mapping import (
+    WeightConverter,
+    WeightRenaming,
+    get_checkpoint_conversion_mapping,
+)
 from transformers.utils.generic import is_flash_attention_requested
 
 from vllm.config import (
@@ -1645,42 +1649,27 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
     assert torch.equal(qkv.weight, fused)
 
 
-def test_permuted_split_into_vllm_fused_qkv(dist_init, default_vllm_config):
-    """A fused `[q|k|v]` stored for interleaved RoPE (Kimi-K2.5's `wqkv`) gets its q and
-    k rows permuted, bias included. A quantized module can't take it."""
+def test_permuted_split_into_projections():
+    """Kimi-K2.6's `wqkv`, stored for interleaved RoPE, gets its q and k rows permuted,
+    bias included. A quantized module can't take it."""
     model = nn.Module()
-    model.attn = nn.Module()
-    model.attn.qkv_proj = qkv = QKVParallelLinear(8, head_size=4, total_num_heads=2)
-    permute = core_model_loading.PermuteForRope(
-        subconfig_key="vision_config", permute_layer_names=["q_proj", "k_proj"]
-    )
-    converter = WeightConverter(
-        source_patterns="wqkv",
-        target_patterns=["attn.q_proj", "attn.k_proj", "attn.v_proj"],
-        operations=[core_model_loading.Chunk(dim=0), permute],
-    )
-    stub = _stub_for(model, converter)
+    model.attn = nn.ModuleDict({f"{p}_proj": nn.Linear(8, 8) for p in "qkv"})
+    stub = _stub_for(model, *get_checkpoint_conversion_mapping("kimi_k25"))
     stub.config.vision_config = PreTrainedConfig(num_attention_heads=2)
-    stub.hf_to_vllm_mapper |= WeightsMapper(
-        orig_to_new_stacked={
-            f"model.attn.{p}_proj": ("model.attn.qkv_proj", p) for p in "qkv"
-        }
-    )
-    weights = {
-        "model.wqkv.weight": torch.rand(24, 8),
-        "model.wqkv.bias": torch.rand(24),
-    }
+    weight, bias = torch.rand(24, 8), torch.rand(24)
+    weights = [("model.wqkv.weight", weight), ("model.wqkv.bias", bias)]
 
-    Base.load_weights(stub, weights.items())
+    Base.load_weights(stub, weights)
 
     rows = [0, 2, 1, 3, 4, 6, 5, 7]
     rows += [8 + row for row in rows] + list(range(16, 24))
-    assert torch.equal(qkv.weight, weights["model.wqkv.weight"][rows])
-    assert torch.equal(qkv.bias, weights["model.wqkv.bias"][rows])
+    projs = model.attn.values()
+    assert torch.equal(torch.cat([proj.weight for proj in projs]), weight[rows])
+    assert torch.equal(torch.cat([proj.bias for proj in projs]), bias[rows])
 
-    qkv.quant_method = SimpleNamespace(uses_meta_device=False)
+    model.attn.q_proj.quant_method = SimpleNamespace(uses_meta_device=False)
     with pytest.raises(ValueError, match="quantized module is not supported"):
-        list(stub._apply_conversion_mapping(weights.items()))
+        list(stub._apply_conversion_mapping(weights))
 
 
 def test_joining_into_a_quantized_module_is_rejected():
