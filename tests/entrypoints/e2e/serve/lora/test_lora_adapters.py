@@ -5,12 +5,14 @@ import asyncio
 import json
 import shutil
 from contextlib import suppress
+from pathlib import Path
 
 import openai  # use the official client for correctness check
 import pytest
 import pytest_asyncio
 
 from tests.utils import RemoteOpenAIServer
+from vllm.transformers_utils.repo_utils import hf_api
 
 # any model with a chat template should work here
 MODEL_NAME = "Qwen/Qwen3-0.6B"
@@ -30,6 +32,32 @@ BADREQUEST_CASES = [
         "Unsupported modules_to_save",
     ),
 ]
+
+
+def test_load_by_hub_name_downloads_only_adapter(tmp_path):
+    """Loading an adapter by its Hub name fetches its config and weights only."""
+    # Start from a cache that holds the base model and nothing else.
+    model_cache = Path(hf_api().snapshot_download(MODEL_NAME)).parents[1]
+    (tmp_path / model_cache.name).symlink_to(model_cache)
+    args = [
+        "--max-model-len",
+        "128",
+        "--enforce-eager",
+        "--enable-lora",
+        "--lora-modules",
+        "qwen3-lora=vllm/self_cognition_Alice",
+    ]
+    env = {"HF_HUB_CACHE": str(tmp_path)}
+    with RemoteOpenAIServer(MODEL_NAME, args, env_dict=env) as server:
+        server.get_client().completions.create(
+            model="qwen3-lora", prompt="Hello there", max_tokens=5
+        )
+
+    adapter_cache = tmp_path / "models--vllm--self_cognition_Alice"
+    assert {path.name for path in adapter_cache.glob("snapshots/*/*")} == {
+        "adapter_config.json",
+        "adapter_model.safetensors",
+    }
 
 
 @pytest.fixture(scope="module", params=[True])

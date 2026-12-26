@@ -356,7 +356,8 @@ def get_adapter_absolute_path(lora_path: str) -> str:
     """Resolves the given lora_path to an absolute local path.
 
     If the lora_path is identified as a Hugging Face model identifier,
-    it will download the model and return the local snapshot path.
+    it will download the adapter config and weights and return the local
+    snapshot path.
     Otherwise, it treats the lora_path as a local file path and
     converts it to an absolute path.
 
@@ -381,18 +382,25 @@ def get_adapter_absolute_path(lora_path: str) -> str:
         return os.path.abspath(lora_path)
 
     # If the path does not exist locally.
+    # The repo may also hold merged weights, GGUF files, or training checkpoints,
+    # so only download the files that the LoRA loader reads.
+    allow_patterns = ["adapter_config.json", "adapter_model.*"]
     if envs.VLLM_USE_MODELSCOPE:
         # If using ModelScope, we assume the path is a ModelScope repo.
         from modelscope.hub.snapshot_download import InvalidParameter, snapshot_download
         from requests import HTTPError
 
-        download_fn = lambda: snapshot_download(model_id=lora_path)
+        download_fn = lambda: snapshot_download(
+            model_id=lora_path,
+            allow_patterns=allow_patterns,
+        )
         download_exceptions = (HTTPError, InvalidParameter)
         error_log = "Error downloading the ModelScope model"
     else:
         # Otherwise, we assume the path is a Hugging Face Hub repo.
         download_fn = lambda: hf_api().snapshot_download(
             repo_id=lora_path,
+            allow_patterns=allow_patterns,
         )
         download_exceptions = (HfHubHTTPError, HFValidationError)
         error_log = "Error downloading the HuggingFace model"
