@@ -167,6 +167,7 @@ void topk_softplus_sqrt(
     const std::optional<torch::stable::Tensor>& bias_vl,
     int64_t image_sentinel_lo) {
   const int num_experts = gating_output.size(-1);
+  STD_TORCH_CHECK(num_experts > 0, "num_experts must be positive");
   const auto num_tokens = gating_output.numel() / num_experts;
   const int topk = topk_weights.size(-1);
   const torch::stable::accelerator::DeviceGuard guard(
