@@ -54,24 +54,32 @@ impl PromptTruncation {
     /// tokenizer added to a text prompt. As in transformers' truncation, all of
     /// them are kept and only the text is truncated, unless there are more of
     /// them than the limit. Without a mask, the prompt is sliced as is.
+    ///
+    /// `max_model_len` is `None` when it is unknown: a fixed limit then goes
+    /// unchecked, and the input budget is rejected.
     pub(crate) fn apply(
         self,
         prompt_token_ids: &mut Vec<u32>,
         special_tokens_mask: Option<&[bool]>,
-        max_model_len: u32,
+        max_model_len: Option<u32>,
     ) -> Result<()> {
         let max_input_tokens = match self.limit {
-            PromptTruncationLimit::InputBudget => max_model_len.saturating_sub(1),
+            PromptTruncationLimit::InputBudget => {
+                let max_model_len = max_model_len.ok_or(Error::InputBudgetWithoutMaxModelLen)?;
+                max_model_len.saturating_sub(1) as usize
+            }
             PromptTruncationLimit::Fixed(limit) => {
-                if limit > u64::from(max_model_len) {
+                if let Some(max_model_len) = max_model_len
+                    && limit > u64::from(max_model_len)
+                {
                     return Err(Error::TruncatePromptTokensExceedsMaxModelLen {
                         value: limit,
                         max_model_len,
                     });
                 }
-                limit as u32
+                usize::try_from(limit).unwrap_or(usize::MAX)
             }
-        } as usize;
+        };
 
         if prompt_token_ids.len() <= max_input_tokens {
             return Ok(());
@@ -142,7 +150,7 @@ mod tests {
             limit: PromptTruncationLimit::Fixed(3),
             side: TruncationSide::Left,
         }
-        .apply(&mut left, None, 90)
+        .apply(&mut left, None, Some(90))
         .unwrap();
         assert_eq!(left, vec![3, 4, 5]);
 
@@ -151,7 +159,7 @@ mod tests {
             limit: PromptTruncationLimit::Fixed(3),
             side: TruncationSide::Right,
         }
-        .apply(&mut right, None, 90)
+        .apply(&mut right, None, Some(90))
         .unwrap();
         assert_eq!(right, vec![1, 2, 3]);
     }
@@ -166,7 +174,7 @@ mod tests {
                 limit: PromptTruncationLimit::Fixed(limit),
                 side,
             }
-            .apply(&mut prompt, Some(&mask), 90)
+            .apply(&mut prompt, Some(&mask), Some(90))
             .unwrap();
             prompt
         };
@@ -185,9 +193,29 @@ mod tests {
             limit: PromptTruncationLimit::InputBudget,
             side: TruncationSide::Left,
         }
-        .apply(&mut prompt, None, 70)
+        .apply(&mut prompt, None, Some(70))
         .unwrap();
         assert_eq!(prompt.len(), 69);
+    }
+
+    #[test]
+    fn input_budget_needs_max_model_len() {
+        let mut prompt = vec![1, 2, 3];
+        let error = PromptTruncation {
+            limit: PromptTruncationLimit::InputBudget,
+            side: TruncationSide::Left,
+        }
+        .apply(&mut prompt, None, None)
+        .unwrap_err();
+        assert!(matches!(error, Error::InputBudgetWithoutMaxModelLen));
+
+        PromptTruncation {
+            limit: PromptTruncationLimit::Fixed(2),
+            side: TruncationSide::Left,
+        }
+        .apply(&mut prompt, None, None)
+        .unwrap();
+        assert_eq!(prompt, vec![2, 3]);
     }
 
     #[test]
@@ -197,7 +225,7 @@ mod tests {
             limit: PromptTruncationLimit::Fixed(80),
             side: TruncationSide::Left,
         }
-        .apply(&mut prompt, None, 70)
+        .apply(&mut prompt, None, Some(70))
         .unwrap_err();
         assert!(matches!(
             error,
@@ -212,7 +240,7 @@ mod tests {
             limit: PromptTruncationLimit::Fixed(70),
             side: TruncationSide::Left,
         }
-        .apply(&mut prompt, None, 70)
+        .apply(&mut prompt, None, Some(70))
         .unwrap();
         assert_eq!(prompt, vec![1, 2, 3]);
     }
@@ -224,7 +252,7 @@ mod tests {
             limit: PromptTruncationLimit::Fixed(0),
             side: TruncationSide::Left,
         }
-        .apply(&mut prompt, None, 90)
+        .apply(&mut prompt, None, Some(90))
         .unwrap();
         assert!(prompt.is_empty());
     }
@@ -237,7 +265,7 @@ mod tests {
                 limit: PromptTruncationLimit::Fixed(limit),
                 side: TruncationSide::Left,
             }
-            .apply(&mut prompt, None, 90)
+            .apply(&mut prompt, None, Some(90))
             .unwrap();
             assert_eq!(prompt, vec![1, 2, 3]);
         }
