@@ -301,7 +301,6 @@ void mnnvl_lamport_all_gather(fptr_t _fa, torch::stable::Tensor& inp,
           multicast_buffer, epochs, input_size, stage_sz_bytes);
       break;
     }
-#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case torch::headeronly::ScalarType::BFloat16: {
       fa->mnnvl_lamport_allgather<nv_bfloat16>(
           stream, reinterpret_cast<nv_bfloat16*>(inp.mutable_data_ptr()),
@@ -309,7 +308,6 @@ void mnnvl_lamport_all_gather(fptr_t _fa, torch::stable::Tensor& inp,
           multicast_buffer, epochs, input_size, stage_sz_bytes);
       break;
     }
-#endif
     default:
       throw std::runtime_error(
           "MNNVL Lamport allgather only supports float32, float16 and "
@@ -348,14 +346,12 @@ void custom_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
                                inp.numel());
       break;
     }
-#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case torch::headeronly::ScalarType::BFloat16: {
       fa->reduce_scatter<nv_bfloat16>(
           stream, reinterpret_cast<nv_bfloat16*>(reg_buffer),
           reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()), inp.numel());
       break;
     }
-#endif
     default:
       throw std::runtime_error(
           "custom reduce-scatter only supports float32, float16 and bfloat16");
@@ -394,7 +390,6 @@ void mnnvl_lamport_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
           inp.numel(), stage_sz_bytes);
       break;
     }
-#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case torch::headeronly::ScalarType::BFloat16: {
       fa->mnnvl_lamport_reduce_scatter<nv_bfloat16>(
           stream, reinterpret_cast<nv_bfloat16*>(inp.mutable_data_ptr()),
@@ -402,7 +397,6 @@ void mnnvl_lamport_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
           epochs, inp.numel(), stage_sz_bytes);
       break;
     }
-#endif
     default:
       throw std::runtime_error(
           "MNNVL Lamport reduce-scatter only supports float32, float16 and "
@@ -453,7 +447,6 @@ void mnnvl_multimem_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
           multicast_signal, inp.numel(), block_limit);
       break;
     }
-#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case torch::headeronly::ScalarType::BFloat16: {
       fa->mnnvl_multimem_reduce_scatter<nv_bfloat16>(
           stream, reinterpret_cast<nv_bfloat16*>(multicast_buffer),
@@ -461,7 +454,6 @@ void mnnvl_multimem_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
           multicast_signal, inp.numel(), block_limit);
       break;
     }
-#endif
     default:
       throw std::runtime_error(
           "MNNVL multimem reduce-scatter only supports float32, float16 and "

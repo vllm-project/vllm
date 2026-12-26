@@ -714,6 +714,18 @@ def test_flashinfer_workspace_failure_is_not_retried(
     assert create_workspace.call_count == 4
 
 
+def test_empty_all_reduce_returns_clone() -> None:
+    communicator = CudaCommunicator.__new__(CudaCommunicator)
+    inp = torch.empty((0, 4), dtype=torch.float16)
+
+    out = communicator.all_reduce(inp)
+
+    assert out is not inp
+    assert out.shape == inp.shape
+    assert out.dtype == inp.dtype
+    assert out.device == inp.device
+
+
 def test_flashinfer_all_reduce_precedes_nccl(monkeypatch: pytest.MonkeyPatch) -> None:
     output = torch.empty(2)
     fi_ar_comm = Mock(disabled=False)

@@ -467,6 +467,91 @@ def test_cross_node_without_nvlink_skips_custom_allreduce(monkeypatch):
     mnnvl_capability_probe.assert_not_called()
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_custom_allreduce_size_gate_includes_max_size(custom_allreduce, dtype) -> None:
+    """An input exactly at max_size is supported by the preallocated buffer."""
+    itemsize = torch.empty((), dtype=dtype).element_size()
+    exact = torch.empty(custom_allreduce.max_size // itemsize, dtype=dtype)
+    oversized = torch.empty(
+        custom_allreduce.max_size // itemsize + 16 // itemsize, dtype=dtype
+    )
+    one_element_past = torch.empty(
+        custom_allreduce.max_size // itemsize + 1, dtype=dtype
+    )
+    unaligned = one_element_past[1:]
+    assert unaligned.numel() * itemsize == custom_allreduce.max_size
+    assert unaligned.data_ptr() % 16 != 0
+    assert custom_allreduce.should_custom_ar(exact)
+    assert not custom_allreduce.should_custom_ar(oversized)
+    assert not custom_allreduce.should_custom_ar(one_element_past)
+    # Unaligned views still use custom allreduce through the pre-registered
+    # copy buffer; alignment is enforced only on direct kernel accesses.
+    assert custom_allreduce.should_custom_ar(unaligned)
+    assert custom_allreduce.custom_all_reduce(torch.empty(0, dtype=dtype)) is None
+
+
+def test_custom_allreduce_requires_aligned_buffers(
+    custom_allreduce, monkeypatch
+) -> None:
+    """Packed kernel accesses require 16-byte aligned output and registered
+    input; unregistered input is copied into the aligned buffer."""
+    calls = []
+    monkeypatch.setattr(car.ops, "all_reduce", lambda *args: calls.append(args))
+    custom_allreduce.rank = 0
+    custom_allreduce.buffer_ptrs = [0x1000, 0x2000]
+    custom_allreduce._IS_CAPTURING = False
+    storage = torch.empty(custom_allreduce.max_size // 4 + 1, dtype=torch.float32)
+    unaligned = storage[1:]
+    aligned_out = torch.empty_like(unaligned)
+    with pytest.raises(ValueError, match="output"):
+        custom_allreduce.all_reduce(unaligned, out=unaligned, registered=False)
+    with pytest.raises(ValueError, match="registered.*input"):
+        custom_allreduce.all_reduce(unaligned, out=aligned_out, registered=True)
+    custom_allreduce.all_reduce(unaligned, out=aligned_out, registered=False)
+    assert len(calls) == 1
+    assert calls[0][3] == 0x1000
+    assert calls[0][4] == custom_allreduce.max_size
+
+    out = custom_allreduce.custom_all_reduce(unaligned)
+    assert out is not None
+    assert out.shape == unaligned.shape
+    assert len(calls) == 2
+    assert calls[1][3] == 0x1000
+    assert calls[1][4] == custom_allreduce.max_size
+
+
+def test_custom_allreduce_capture_unaligned_uses_copy_buffer(
+    custom_allreduce, monkeypatch
+) -> None:
+    """During graph capture, unaligned inputs use the aligned copy buffer
+    instead of direct registered access."""
+    calls = []
+    monkeypatch.setattr(car.ops, "all_reduce", lambda *args: calls.append(args))
+    monkeypatch.setattr(car.torch.cuda, "is_current_stream_capturing", lambda: True)
+    custom_allreduce.rank = 0
+    custom_allreduce._IS_CAPTURING = True
+    custom_allreduce._capture_registered = True
+    custom_allreduce.buffer_ptrs = [0x1000, 0x2000]
+    numel = custom_allreduce.max_size // 4
+    storage = torch.empty(numel + 1, dtype=torch.float32)
+    unaligned = storage[1:]
+    aligned = torch.empty(numel, dtype=torch.float32)
+    assert unaligned.data_ptr() % 16 != 0
+    assert custom_allreduce.should_custom_ar(unaligned)
+
+    out = custom_allreduce.custom_all_reduce(unaligned)
+    assert out is not None
+    assert len(calls) == 1
+    assert calls[0][3] == 0x1000
+    assert calls[0][4] == custom_allreduce.max_size
+
+    out = custom_allreduce.custom_all_reduce(aligned)
+    assert out is not None
+    assert len(calls) == 2
+    assert calls[1][3] == 0
+    assert calls[1][4] == 0
+
+
 @pytest.mark.parametrize("batch_invariant", [False, True])
 def test_custom_allreduce_size_gate_ignored_under_batch_invariance(
     custom_allreduce,
@@ -477,6 +562,7 @@ def test_custom_allreduce_size_gate_ignored_under_batch_invariance(
 
     oversized = torch.empty(1024, dtype=torch.float16)
     assert custom_allreduce.should_custom_ar(oversized) is batch_invariant
+    assert not custom_allreduce.should_custom_ar(torch.empty(0, dtype=torch.float16))
 
 
 @pytest.mark.parametrize("batch_invariant", [False, True])
@@ -845,6 +931,41 @@ def _vllm_custom_allreduce(device: torch.device) -> car.CustomAllreduce:
     return fa
 
 
+def _skip_if_custom_allreduce_unavailable(tp_size: int) -> None:
+    if not car.custom_ar:
+        pytest.skip("Custom all-reduce ops are not available.")
+    # Ray workers drop CUDA_VISIBLE_DEVICES/HIP_VISIBLE_DEVICES and address
+    # physical devices 0..tp_size-1; the driver-side checks below are only
+    # meaningful when the driver's visible ordinals map to those same devices.
+    worker_physical_ids = list(range(tp_size))
+    visible_physical_ids = [
+        current_platform.visible_device_id_to_physical_device_id(i)
+        for i in range(tp_size)
+    ]
+    if visible_physical_ids != worker_physical_ids:
+        pytest.skip(
+            "Custom all-reduce Ray workers use physical devices "
+            "0..tp_size-1; driver visible device mapping differs."
+        )
+    if tp_size > 2 and not current_platform.is_fully_connected(worker_physical_ids):
+        pytest.skip("Custom all-reduce needs fully connected GPUs above 2 ranks.")
+    if not current_platform.is_rocm() and not all(
+        car._can_p2p(rank, tp_size) for rank in range(tp_size)
+    ):
+        pytest.skip("Custom all-reduce needs GPU P2P capability.")
+
+
+def test_skip_helper_requires_matching_driver_and_worker_devices(monkeypatch) -> None:
+    monkeypatch.setattr(car, "custom_ar", True)
+    monkeypatch.setattr(
+        current_platform,
+        "visible_device_id_to_physical_device_id",
+        lambda device_id: device_id + 2,
+    )
+    with pytest.raises(pytest.skip.Exception, match="visible device mapping"):
+        _skip_if_custom_allreduce_unavailable(2)
+
+
 @ray.remote(num_gpus=1, max_calls=1)
 def graph_allreduce(
     monkeypatch: pytest.MonkeyPatch,
@@ -986,11 +1107,61 @@ def chunked_allreduce(
         assert torch.equal(out, ref)
 
 
+@ray.remote(num_gpus=1, max_calls=1)
+def exact_max_size_allreduce(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size,
+    pp_size,
+    rank,
+    distributed_init_port,
+):
+    """Inputs exactly at max_size run both eagerly and inside a CUDA graph."""
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        m.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        fa = _vllm_custom_allreduce(device)
+
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            numel = fa.max_size // dtype.itemsize
+            inp = torch.ones(numel, dtype=dtype, device=device)
+            ref = torch.full_like(inp, float(tp_size))
+            out = fa.all_reduce(inp, registered=False)
+            assert torch.equal(out, ref)
+            assert torch.equal(fa.custom_all_reduce(inp), ref)
+
+            with fa.capture():
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    graph_out = fa.all_reduce(inp, registered=True)
+            graph.replay()
+            assert torch.equal(graph_out, ref)
+
+            empty = torch.empty(0, dtype=dtype, device=device)
+            assert fa.custom_all_reduce(empty) is None
+            assert torch.equal(fa.all_reduce(empty, registered=False), empty)
+            assert torch.equal(fa.all_reduce(empty, registered=True), empty)
+            comm_out = cuda_communicator(get_tp_group()).all_reduce(empty)
+            assert comm_out is not empty
+            assert torch.equal(comm_out, empty)
+
+
 @pytest.mark.parametrize("tp_size", [2, 4])
 def test_custom_allreduce_chunked(monkeypatch: pytest.MonkeyPatch, tp_size):
     if tp_size > torch.accelerator.device_count():
         pytest.skip("Not enough GPUs to run the test.")
+    _skip_if_custom_allreduce_unavailable(tp_size)
     multi_process_parallel(monkeypatch, tp_size, 1, chunked_allreduce)
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_custom_allreduce_exact_max_size(monkeypatch: pytest.MonkeyPatch, tp_size):
+    if tp_size > torch.accelerator.device_count():
+        pytest.skip("Not enough GPUs to run the test.")
+    _skip_if_custom_allreduce_unavailable(tp_size)
+    multi_process_parallel(monkeypatch, tp_size, 1, exact_max_size_allreduce)
 
 
 @pytest.mark.parametrize("tp_size", [2])
@@ -1096,12 +1267,5 @@ def test_one_and_two_stage_allreduce_bitwise_identical(
     tp_size = 4
     if tp_size > torch.accelerator.device_count():
         pytest.skip("Not enough GPUs to run the test.")
-    if not car.custom_ar:
-        pytest.skip("Custom all-reduce ops are not available.")
-    physical_ids = [
-        current_platform.visible_device_id_to_physical_device_id(i)
-        for i in range(tp_size)
-    ]
-    if not current_platform.is_fully_connected(physical_ids):
-        pytest.skip("Custom all-reduce needs fully connected GPUs above 2 ranks.")
+    _skip_if_custom_allreduce_unavailable(tp_size)
     multi_process_parallel(monkeypatch, tp_size, 1, one_and_two_stage_allreduce)
