@@ -65,6 +65,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.models.common.ops.sequence_parallel import sp_all_gather_packed
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
@@ -89,6 +90,24 @@ from .utils import (
     maybe_fuse_shared_experts,
     maybe_prefix,
 )
+
+
+def prepare_qwen_pp_intermediate_tensors(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    aux_tensors: dict[str, torch.Tensor],
+    *,
+    use_sequence_parallel: bool,
+    full_num_tokens: int,
+) -> IntermediateTensors:
+    """Build the intermediate tensors sent by a non-final Qwen pipeline stage."""
+    if use_sequence_parallel and aux_tensors:
+        # The final stage consumes earlier taps as received, without gathering them.
+        gathered = sp_all_gather_packed(list(aux_tensors.values()), full_num_tokens)
+        aux_tensors = dict(zip(aux_tensors, gathered, strict=True))
+    return IntermediateTensors(
+        {"hidden_states": hidden_states, "residual": residual, **aux_tensors}
+    )
 
 
 def _should_use_sequence_parallel(vllm_config: VllmConfig) -> bool:
@@ -756,7 +775,11 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
         if self.use_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sequence_parallel_chunk(hidden_states)
 
-        aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
+        aux_hidden_states: list[torch.Tensor] = []
+        if get_pp_group().is_first_rank:
+            self._maybe_add_hidden_state(
+                aux_hidden_states, self.start_layer, hidden_states, residual
+            )
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
@@ -771,8 +794,12 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             )
 
         if not get_pp_group().is_last_rank:
-            return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
+            return prepare_qwen_pp_intermediate_tensors(
+                hidden_states,
+                residual,
+                self.pack_local_aux_hidden_states(aux_hidden_states),
+                use_sequence_parallel=self.use_sequence_parallel,
+                full_num_tokens=full_num_tokens,
             )
         hidden_states, _ = self.norm(hidden_states, residual)
         if self.use_sequence_parallel:

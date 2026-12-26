@@ -44,6 +44,23 @@ For reproducible measurements in your environment, use
 [`examples/features/speculative_decoding/spec_decode_offline.py`](../../../examples/features/speculative_decoding/spec_decode_offline.py)
 or the [benchmark CLI guide](../../benchmarking/cli.md).
 
+## Qwen3.5 DFlash with Pipeline Parallelism
+
+The NVIDIA and legacy Qwen3.5 implementations support DFlash speculative decoding with pipeline parallelism. Each non-final pipeline stage sends its locally captured auxiliary hidden states, and the model runner assembles them on the final stage for the draft model. Pipeline parallelism is opt-in; the default pipeline parallel size is one.
+
+For a two-GPU configuration, select a matching target and draft checkpoint and set `--pipeline-parallel-size 2`:
+
+```bash
+vllm serve Qwen/Qwen3.5-4B \
+    --pipeline-parallel-size 2 \
+    --tensor-parallel-size 1 \
+    --distributed-executor-backend mp \
+    --max-model-len 2048 \
+    --speculative-config '{"method":"dflash","model":"z-lab/Qwen3.5-4B-DFlash","num_speculative_tokens":15}'
+```
+
+Allow memory on the final pipeline stage for both its target-model layers and the draft model. Memory requirements and performance depend on the hardware and workload; pipeline-parallel support does not guarantee a speculative-decoding speedup. [Adaptive verification](adaptive_verification.md) does not support pipeline parallelism.
+
 ## Prefill-only instances
 
 For a hybrid Mamba model, add `"prefill_skip_draft_verification": true` to the

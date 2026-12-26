@@ -5744,7 +5744,12 @@ steps:
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/v1/executor
-  - pytest -v -s tests/v1/worker
+  # The Qwen3.5 Gloo regressions run in CPU-Spec Decode Tests.
+  - >-
+    pytest -v -s
+    tests/v1/worker
+    --deselect=tests/v1/worker/test_eagle3_aux_hidden_states_pp.py::test_qwen3_5_declares_and_configures_aux_hidden_state_pp
+    --deselect=tests/v1/worker/test_eagle3_aux_hidden_states_pp.py::test_qwen3_5_pp_gathers_only_sequence_parallel_aux
   - pytest -v -s tests/v1/streaming_input
   optional: true
 
