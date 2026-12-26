@@ -261,6 +261,10 @@ After the server receives SIGINT or SIGTERM, it accepts each new connection and 
 | `transcription.done` | Final transcription with usage stats |
 | `error` | Error notification with message and optional code |
 
+If the engine ends an utterance with `abort` or `error`, the server sends an
+`error` event with code `processing_error` instead of `transcription.done`.
+Treat any text already received in `transcription.delta` events as partial.
+
 #### Example Clients
 
 - [openai_realtime_client.py](https://github.com/vllm-project/vllm/tree/main/examples/speech_to_text/realtime/openai_realtime_client.py) - Upload and transcribe an audio file
