@@ -70,6 +70,10 @@ message ServerInfo {
   optional uint64 effective_attention_block_size = 14;
   // Tokens after each block that its hash also covers; absent if engines don't hash or disagree.
   optional uint32 num_hash_lookahead_tokens = 15;
+
+  // Shared by this frontend's DP ranks. Absent means unreported. Zero rejects all.
+  optional uint64 max_num_queued_reqs = 19;
+  optional uint64 max_num_queued_tokens = 20;
 }
 
 message RlCapabilities {

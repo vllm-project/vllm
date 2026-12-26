@@ -3376,11 +3376,16 @@ async fn control_reports_server_and_model_info() {
         num_lookahead_tokens: 1,
     });
     let (generate_service, control_service, engine_health, _engine_task) =
-        setup_grpc_service_with_engine_script(
+        setup_grpc_service_with_state(
             b"engine-grpc-info".to_vec(),
             ready,
             Arc::new(FakeTextBackend::default()),
             None,
+            |state| {
+                state.with_test_engine_core(|config| {
+                    config.admission_limits.max_num_queued_tokens = Some(0);
+                })
+            },
             |_, _| boxed_test_future(async {}),
         )
         .await;
@@ -3409,6 +3414,8 @@ async fn control_reports_server_and_model_info() {
     assert_eq!(server.total_kv_blocks, DEFAULT_MOCK_NUM_GPU_BLOCKS);
     assert_eq!(server.max_running_requests, 256);
     assert_eq!(server.max_batched_tokens, 8_192);
+    assert_eq!(server.max_num_queued_reqs, None);
+    assert_eq!(server.max_num_queued_tokens, Some(0));
     let parallelism = server.parallelism.expect("parallelism metadata");
     assert_eq!(parallelism.tensor_parallel_size, 1);
     assert_eq!(parallelism.pipeline_parallel_size, 1);
@@ -3985,7 +3992,11 @@ async fn control_aggregates_multi_engine_capacity() {
             EngineCoreLlm::new(client),
             Arc::new(FakeTextBackend::default()) as Arc<dyn ChatTextBackend>,
         );
-        let state = AppState::new(vec!["test-model".to_string()], chat);
+        let state =
+            AppState::new(vec!["test-model".to_string()], chat).with_test_engine_core(|config| {
+                config.admission_limits.max_num_queued_reqs = Some(37);
+                config.admission_limits.max_num_queued_tokens = Some(u64::MAX);
+            });
         let service = ControlServiceImpl::new(Arc::new(state));
 
         let server = pb::control_server::Control::get_server_info(
@@ -3997,6 +4008,8 @@ async fn control_aggregates_multi_engine_capacity() {
         .into_inner();
         assert_eq!(server.max_model_len, 4_096);
         assert_eq!(server.total_kv_blocks, 30);
+        assert_eq!(server.max_num_queued_reqs, Some(37));
+        assert_eq!(server.max_num_queued_tokens, Some(u64::MAX));
         assert!(server.effective_attention_block_size.is_none());
         assert!(server.num_hash_lookahead_tokens.is_none());
         let rl = server.rl_capabilities.expect("RL capabilities");
