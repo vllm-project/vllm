@@ -19,6 +19,10 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+from vllm.models.deepseek_v41.amd.mono.common.waits import (
+    WAIT_ERR_DRAFT_HEAD_POLL,
+    wait_error_name,
+)
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
@@ -111,6 +115,7 @@ def _markov_head_kernel(
     p7,
     epoch_ptr,  # [1] int32, moved on by the last CTA
     done_ptr,  # [1] int32, CTAs finished
+    err_ptr,  # [1] int32, sticky wait timeout
     rank,
     vstart,  # the shard's first token id
     nvalid,  # the shard's token ids that are in the vocabulary
@@ -130,6 +135,7 @@ def _markov_head_kernel(
     MAX_POLLS: tl.constexpr,
     FOLD: tl.constexpr,
     LANES: tl.constexpr,
+    ERR_CODE: tl.constexpr,
 ):
     t = tl.program_id(0)
     epoch = tl.load(epoch_ptr)
@@ -251,6 +257,8 @@ def _markov_head_kernel(
             # fewer words than threads: every warp polls a copy of them, and
             # `pending` counts one, so the others' may be older
             got = tl.load(at, cache_modifier=".cv", volatile=True)
+        if pending > 0:
+            tl.store(err_ptr, ERR_CODE)
         payload = got & ((1 << 33) - 1)
         win = tl.max(payload, axis=0)
         # the polled lanes are fewer than the MFMA's columns: spread them
@@ -312,6 +320,7 @@ class ShardedMarkovHead:
         self.done = torch.zeros(1, dtype=torch.int32, device=device)
         self.best = torch.zeros(2, steps, self.lanes, dtype=torch.int64, device=device)
         self.count = torch.zeros(2, steps, dtype=torch.int32, device=device)
+        self.error = torch.zeros(1, dtype=torch.int32, device=device)
         # nobody may launch before every rank zeroed its mailbox
         torch.accelerator.synchronize()
         tp_agree(True, group)
@@ -342,6 +351,7 @@ class ShardedMarkovHead:
             *self.addresses,
             self.epoch,
             self.done,
+            self.error,
             self.rank,
             self.vocab_start,
             self.nvalid,
@@ -360,8 +370,15 @@ class ShardedMarkovHead:
             MAX_POLLS=_MAX_POLLS,
             FOLD=FOLD,
             LANES=self.lanes,
+            ERR_CODE=WAIT_ERR_DRAFT_HEAD_POLL,
             num_warps=NUM_WARPS,
             num_stages=1,
+        )
+        torch._assert_async(
+            self.error[0] == 0,
+            "DSpark sharded Markov head: "
+            f"{wait_error_name(WAIT_ERR_DRAFT_HEAD_POLL)} timed out "
+            f"(error code {WAIT_ERR_DRAFT_HEAD_POLL})",
         )
 
     def close(self) -> None:

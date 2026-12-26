@@ -36,6 +36,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from ..common.waits import WAIT_ERR_K1_FRONT_MAILBOX
 from .device import (
     BLOCKS,
     CM_DEV,
@@ -958,7 +959,8 @@ def front_lds(s: int, d: Dims, q_words: int = 0):
     return FrontLds
 
 
-def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
+def front_context(key, lds, args: dict, scratch, tag, layout=None, err=None,
+                  err_code=WAIT_ERR_K1_FRONT_MAILBOX) -> dict:
     """The front stages' context: LDS views, mailbox (tag `tag`), scratch
     regions, arguments (`args`: the kernel's, by name)."""
     s, d = key.tokens, Dims(key.tp)
@@ -974,7 +976,7 @@ def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
         "xsl": lds.xsl.ptr,
         "qxl": lds.qxl.ptr,
         "qxsl": lds.qxsl.ptr,
-        "mb": Mailbox(tag),
+        "mb": Mailbox(tag, err=err, err_code=err_code),
         "d": d,
         "ratio": key.ratio,
         "swa_width": key.swa_width,

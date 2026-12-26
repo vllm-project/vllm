@@ -29,23 +29,47 @@ from vllm.models.deepseek_v41.amd.mono.common.plan import (
     FLUSH_GROUP,
     PEER_FINE,
 )
+from vllm.models.deepseek_v41.amd.mono.common.waits import (
+    WAIT_ERR_DENSE_POLL,
+    WAIT_ERR_UNCLASSIFIED,
+)
 
 POLL_MAX = 12  # mailbox specs polled per batch (bounds live registers)
+# Re-polls of a tagged hand-off before the wait sets the sticky error word.
+# The same bound as K1's index-projection part wait (stages/ixp.py:52): long
+# enough for a rank's first launch of a width, short of the GPU hang timeout.
+WAIT_SPIN_LIMIT = 1 << 22
 
 
 @traced
-def _spin(load_all, pending):
-    """Re-issue `load_all` until `pending` clears; a side-effecting op in the
-    loop keeps the loads from being hoisted."""
+def flag_error(err, code=WAIT_ERR_UNCLASSIFIED):
+    """Set the sticky wait error word at raw device address `err` to the
+    wait's code (`common/waits.py`), so the word names the timed-out wait."""
+    bo.buffer_store(fx.Int32(code), rsrc(err), 0, cache_modifier=CM_SYS)
+
+
+@traced
+def _spin(load_all, pending, limit=WAIT_SPIN_LIMIT, err=None,
+          err_code=WAIT_ERR_UNCLASSIFIED):
+    """Re-issue `load_all` until `pending` clears or `limit` polls pass; a
+    side-effecting op in the loop keeps the loads from being hoisted. A wait
+    that reaches the limit sets the sticky error word `err` to `err_code` and
+    returns the stale value so the kernel ends instead of spinning forever."""
     v = load_all()
-    while pending(v):
+    n = fx.Int32(0)
+    while pending(v) & (n < limit):
         rocdl.s_sleep(1)
         v = load_all()
+        n = n + fx.Int32(1)
+    if const_expr(err is not None):
+        if pending(v):
+            flag_error(err, err_code)
     return v
 
 
 @traced
-def _spin_first(load_all, pending, between):
+def _spin_first(load_all, pending, between, limit=WAIT_SPIN_LIMIT, err=None,
+                err_code=WAIT_ERR_UNCLASSIFIED):
     """`_spin` with `between()` issued after the first pass: vmcnt counts in
     issue order, so the first check waits for the first pass alone.
     -> (values, `between()`'s result)."""
@@ -55,7 +79,7 @@ def _spin_first(load_all, pending, between):
     extra = between()
     llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
     if pending(v):
-        v = _spin(load_all, pending)
+        v = _spin(load_all, pending, limit, err, err_code)
     return v, extra
 
 
@@ -169,8 +193,12 @@ class Mailbox:
     scope.
     """
 
-    def __init__(self, tag):
+    def __init__(self, tag, err=None, err_code=WAIT_ERR_UNCLASSIFIED):
         self.tag = tag
+        # raw Int64 device address of the runner's sticky wait error word
+        self.err = err
+        # code written to `err` when this mailbox's wait times out
+        self.err_code = err_code
         # (zone Int64 base address, local copy Int32, {region: logical byte offset})
         self.dual = None
 
@@ -288,9 +316,12 @@ class Mailbox:
             return bad
 
         if const_expr(between is not None):
-            v, extra = _spin_first(load_all, pending, between)
+            v, extra = _spin_first(
+                load_all, pending, between, WAIT_SPIN_LIMIT, self.err,
+                self.err_code,
+            )
         else:
-            v = _spin(load_all, pending)
+            v = _spin(load_all, pending, WAIT_SPIN_LIMIT, self.err, self.err_code)
         outs, e = [], 0
         for _, _, n in specs:
             outs.append([v[e + 2 * q] for q in range(n)])
@@ -339,21 +370,21 @@ def _spin_bounded(load_all, pending):
 
 
 @traced
-def _flag_if(bad, err):
-    """The sticky error word `err` := 1 where `bad`."""
+def _flag_if(bad, err, code=WAIT_ERR_DENSE_POLL):
+    """The sticky error word `err` := `code` where `bad`."""
     if bad:
-        bo.buffer_store(fx.Int32(1), rsrc(err.value), 0, cache_modifier=CM_SYS)
+        bo.buffer_store(fx.Int32(code), rsrc(err.value), 0, cache_modifier=CM_SYS)
 
 
-def dense_poll(specs, batch=POLL_MAX, err=None):
+def dense_poll(specs, batch=POLL_MAX, err=None, err_code=WAIT_ERR_DENSE_POLL):
     """`Mailbox.poll` of tag-free words: specs = [(Addr, word index, nwords in
     {1, 2})]. Re-loads all until none is 0 (one round trip after the last
     producer lands), zeroes the words read, and returns them decoded."""
     if const_expr(len(specs) == 0):
         return []
     if const_expr(len(specs) > batch):
-        return dense_poll(specs[:batch], batch, err) + dense_poll(
-            specs[batch:], batch, err
+        return dense_poll(specs[:batch], batch, err, err_code) + dense_poll(
+            specs[batch:], batch, err, err_code
         )
     nw = sum(n for _, _, n in specs)
 
@@ -380,7 +411,7 @@ def dense_poll(specs, batch=POLL_MAX, err=None):
     # Addr; the runner asserts it is 0) is set and the stale words are taken
     v = _spin_bounded(load_all, pending)
     if const_expr(err is not None):
-        _flag_if(pending(v), err)
+        _flag_if(pending(v), err, err_code)
     outs, e = [], 0
     for a, i, n in specs:
         zero = (

@@ -19,6 +19,10 @@ import torch
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono.common.peer_memory import MonoUnsupported
+from vllm.models.deepseek_v41.amd.mono.common.waits import (
+    WAIT_ERR_LM_HEAD_POLL,
+    wait_error_name,
+)
 from vllm.models.deepseek_v41.amd.mono.lm_head import kernels as K
 from vllm.models.deepseek_v41.amd.mono.lm_head import merged
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
@@ -407,6 +411,12 @@ class MonoLmHead:
             self.synthetic, self._post_args(ib.query_start_loc),
             self._count_args(*counts) if counts is not None else None,
         )  # fmt: skip
+        torch._assert_async(
+            m.error[0] == 0,
+            "DSv4.1 mono fused LM head: "
+            f"{wait_error_name(WAIT_ERR_LM_HEAD_POLL)} timed out "
+            f"(error code {WAIT_ERR_LM_HEAD_POLL})",
+        )
         self.served = Served(sampled, num_sampled, num_rejected, ib, True, counts)
         self.input_batch = None
         self.num_served += 1

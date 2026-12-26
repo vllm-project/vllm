@@ -38,6 +38,7 @@ from flydsl.expr.typing import T, as_ir_value
 from ..common.arch import GFX942
 from ..common.gfx942 import bf16_hi_pair, fp8x2_f32, ocp_to_fnuz
 from ..common.sync import peer_flush, peer_flush_shared
+from ..common.waits import WAIT_ERR_K2_BACK_MAILBOX, WAIT_ERR_K2_EPOCH_END
 from .device import (
     BLOCKS,
     CM_DEV,
@@ -1970,7 +1971,8 @@ def back_lds_members(s: int, d: Dims) -> dict:
     return {"split": SplitLds, "gemv": GemvLds}
 
 
-def back_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
+def back_context(key, lds, args: dict, scratch, tag, layout=None, err=None,
+                 err_code=WAIT_ERR_K2_BACK_MAILBOX) -> dict:
     """The attention back's context: LDS views (`lds`: an allocated
     `back_lds`, or a dict of the members' views), mailbox (tag `tag`),
     scratch regions, arguments by name."""
@@ -1996,7 +1998,7 @@ def back_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
         "fuse": key.fuse,
         "fast": key.fast,
         "copies": key.tuned or key.fast,
-        "mb": Mailbox(tag),
+        "mb": Mailbox(tag, err=err, err_code=err_code),
         "nchunk": back_plan(key)[0],
         "sl": {"q": spl.q.ptr, "raw": spl.raw.ptr, "p": spl.p.ptr, "st": spl.st.ptr},
         "args": args,
@@ -2022,7 +2024,8 @@ def epoch_begin(c, epoch, ep):
 
 
 @traced
-def epoch_end(c, epoch, ep, reset=None):
+def epoch_end(c, epoch, ep, reset=None, err=None,
+              err_code=WAIT_ERR_K2_EPOCH_END):
     """CTA 0, once every CTA marked this epoch (thread u checks CTA u's mark;
     `c["ctas"]`: the launch's CTAs, BLOCKS by default): `reset()` (state
     later pairs must find cleared), then the epoch moved on. The next pair's
@@ -2046,7 +2049,9 @@ def epoch_end(c, epoch, ep, reset=None):
                     )
                 )
 
-            _ = spin_until(load_mark, lambda v: v != ep + 1)
+            _ = spin_until(
+                load_mark, lambda v: v != ep + 1, err=err, err_code=err_code
+            )
         gpu.barrier()
         if tid == 0:
             if const_expr(reset is not None):
