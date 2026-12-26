@@ -30,6 +30,7 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
     build_per_request_timing_metrics,
+    iter_chat_top_logprobs,
 )
 from vllm.entrypoints.mcp.tool_server import ToolServer
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -900,9 +901,7 @@ class OpenAIServingResponses(GenerateBaseServing):
     ) -> list[LogprobTopLogprob]:
         """Returns the top-k logprobs from the logprobs dictionary."""
         out = []
-        for i, (token_id, _logprob) in enumerate(logprobs.items()):
-            if i >= top_logprobs:
-                break
+        for token_id, _logprob in iter_chat_top_logprobs(logprobs, top_logprobs):
             text = self._get_decoded_token(
                 logprob=_logprob,
                 token_id=token_id,
