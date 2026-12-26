@@ -35,7 +35,7 @@ pub use parser::reasoning::{
 pub use parser::tool::{ToolParser, ToolParserError, ToolParserRegistry};
 pub use parser::unified::UnifiedParserRegistry;
 pub use parser::{ParserSelection, ToolStrictLevel};
-pub use reasoning::EffortValue;
+pub use reasoning::{EffortValue, ReasoningHistory};
 pub use registry::{ModelRegistry, Registry, register_builtin_models};
 pub use renderer::hf::ChatTemplateContentFormatOption;
 pub use renderer::{
@@ -281,6 +281,11 @@ impl ChatRequestProcessor {
         if request.chat_options.chat_template.is_some() && !renderer.renders_request_chat_template()
         {
             return Err(Error::UnsupportedRequestChatTemplate);
+        }
+        if request.chat_options.reasoning_history.is_some()
+            && !renderer.supports_reasoning_history()
+        {
+            return Err(Error::UnsupportedReasoningHistory);
         }
         let (mut rendered, prompt_text, request) = tokio::task::spawn_blocking(move || {
             let rendered = renderer.render(&request)?;

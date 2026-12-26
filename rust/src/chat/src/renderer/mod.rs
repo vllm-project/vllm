@@ -108,6 +108,11 @@ pub trait ChatRenderer: Send + Sync {
     fn none_effort_fallback(&self) -> Option<&'static str> {
         None
     }
+
+    /// Whether this renderer honors an explicit reasoning-history policy.
+    fn supports_reasoning_history(&self) -> bool {
+        false
+    }
 }
 
 /// Shared trait-object form of [`ChatRenderer`].
