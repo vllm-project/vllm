@@ -4481,6 +4481,100 @@ def test_kv_connector_honors_skip_reading_prefix_cache(suffix_scoring):
     assert output.num_scheduled_tokens[scoring.request_id] == expected
 
 
+@pytest.mark.parametrize(
+    "skip_mode",
+    ["skip_reading_prefix_cache", "prompt_logprobs", "failed_kv_load"],
+)
+def test_kv_connector_barrier_preserved_when_skip_reading_external_kv(skip_mode):
+    """Skipping external KV hits must still honor a connector's None barrier."""
+    BLOCK_SIZE = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(
+            matched_tokens=BLOCK_SIZE * 2,
+            is_async=False,
+            num_defers_before_matching=1,
+        ),
+        block_size=BLOCK_SIZE,
+    )
+    if skip_mode == "skip_reading_prefix_cache":
+        sampling_params = SamplingParams(skip_reading_prefix_cache=True)
+    elif skip_mode == "prompt_logprobs":
+        sampling_params = SamplingParams(prompt_logprobs=1)
+    else:
+        sampling_params = SamplingParams()
+
+    (req,) = create_requests(
+        1,
+        num_tokens=BLOCK_SIZE * 4,
+        req_ids=["req-barrier"],
+        sampling_params=sampling_params,
+    )
+    if skip_mode == "failed_kv_load":
+        req.has_failed_kv_load = True
+    assert req.skip_reading_external_kv
+
+    scheduler.add_request(req)
+
+    # First schedule step: connector returns (None, False); request must defer.
+    output_deferred = scheduler.schedule()
+    assert output_deferred.num_scheduled_tokens == {}
+    assert req in scheduler.waiting
+
+    # Second schedule step: barrier clears; external hit is still suppressed.
+    output_ready = scheduler.schedule()
+    assert output_ready.num_scheduled_tokens[req.request_id] == BLOCK_SIZE * 4
+
+
+def test_kv_connector_barrier_notifies_ec_connector_when_skip_reading(monkeypatch):
+    """EC connector waiting-lookup state tracks KV barriers even when skipping."""
+    BLOCK_SIZE = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(
+            matched_tokens=BLOCK_SIZE * 2,
+            is_async=False,
+            num_defers_before_matching=1,
+        ),
+        block_size=BLOCK_SIZE,
+        use_ec_connector=True,
+        ec_role="ec_consumer",
+    )
+    assert scheduler.ec_connector is not None
+    scheduler.max_num_encoder_input_tokens = BLOCK_SIZE * 4
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=BLOCK_SIZE * 4)
+    blocked_calls: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        scheduler.ec_connector,
+        "set_waiting_kv_lookup_blocked",
+        lambda r, blocked: blocked_calls.append((r.request_id, blocked)),
+    )
+
+    req = Request(
+        request_id="mm-barrier",
+        prompt_token_ids=[1] * (BLOCK_SIZE * 4),
+        sampling_params=SamplingParams(skip_reading_prefix_cache=True),
+        pooling_params=None,
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=MultiModalKwargsItem.dummy(),
+                modality="image",
+                identifier="image-0",
+                mm_position=PlaceholderRange(offset=0, length=BLOCK_SIZE),
+            )
+        ],
+    )
+    scheduler.add_request(req)
+
+    output_deferred = scheduler.schedule()
+    assert output_deferred.num_scheduled_tokens == {}
+    assert blocked_calls == [("mm-barrier", True)]
+
+    output_ready = scheduler.schedule()
+    assert output_ready.num_scheduled_tokens["mm-barrier"] == BLOCK_SIZE * 4
+    assert blocked_calls == [("mm-barrier", True), ("mm-barrier", False)]
+
+
 @pytest.mark.parametrize("is_async", [False, True])
 def test_kv_connector_records_external_cache_hit_sources(monkeypatch, is_async):
     block_size = 16

@@ -1313,9 +1313,6 @@ class Scheduler(SchedulerInterface):
                                 request, block_aligned_local
                             )
                         )
-                        if request.skip_reading_external_kv:
-                            ext_tokens, load_kv_async = 0, False
-
                         if self.ec_connector is not None and request.mm_features:
                             self.ec_connector.set_waiting_kv_lookup_blocked(
                                 request, ext_tokens is None
@@ -1326,6 +1323,9 @@ class Scheduler(SchedulerInterface):
                             # the number of matched tokens.
                             skip_request(request_queue)
                             continue
+
+                        if request.skip_reading_external_kv:
+                            ext_tokens, load_kv_async = 0, False
 
                         if self.prefix_replay_tokens and not (
                             ext_tokens

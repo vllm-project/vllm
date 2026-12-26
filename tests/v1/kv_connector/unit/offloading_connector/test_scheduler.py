@@ -9224,6 +9224,74 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
     assert req_status.transfer_jobs == pending_store_jobs
 
 
+def test_async_preempt_readmit_deferred_with_skip_reading_prefix_cache(request_runner):
+    """In-flight transfer barrier still holds when skip_reading_prefix_cache is set."""
+    block_size = 4
+    blocks_per_chunk = 3
+    tokens_per_chunk = block_size * blocks_per_chunk
+
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=True,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
+    num_free_blocks_empty = free_block_queue.num_free_blocks
+
+    req_id = "0"
+    runner.new_request(
+        token_ids=[0] * tokens_per_chunk * 2,
+        skip_reading_prefix_cache=True,
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+
+    runner.run(decoded_tokens=[0], complete_transfers=False)
+    runner.run(
+        decoded_tokens=[0] * (2 * tokens_per_chunk - block_size),
+        complete_transfers=False,
+    )
+
+    req_status = runner.connector_scheduler._req_status[req_id]
+    pending_store_jobs = set(req_status.transfer_jobs)
+    assert pending_store_jobs
+
+    free_block_queue.num_free_blocks = 0
+    preempt_output = runner.scheduler.schedule()
+    assert preempt_output.preempted_req_ids == {req_id}
+    assert req_status.transfer_jobs == pending_store_jobs
+
+    free_block_queue.num_free_blocks = num_free_blocks_empty
+    assert runner.scheduler.reset_prefix_cache()
+
+    readmit_output = runner.scheduler.schedule()
+    assert readmit_output.num_scheduled_tokens == {}
+    assert readmit_output.kv_connector_metadata is not None
+    assert readmit_output.kv_connector_metadata.load_jobs == {}
+    assert req_status.transfer_jobs == pending_store_jobs
+
+    # Once the flushed store completions arrive, the request re-admits cleanly
+    # with zero external hits and refreshed local prefix state.
+    runner.scheduler.update_from_output(
+        preempt_output,
+        create_model_runner_output(
+            reqs=[],
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs=dict.fromkeys(pending_store_jobs, 1)
+            ),
+        ),
+    )
+    assert not req_status.transfer_jobs
+
+    resumed_output = runner.scheduler.schedule()
+    assert req_id in resumed_output.num_scheduled_tokens
+    assert resumed_output.kv_connector_metadata is not None
+    assert resumed_output.kv_connector_metadata.load_jobs == {}
+    assert req_status.num_locally_computed_tokens == 0
+
+
 @pytest.mark.parametrize("extra_retained", [0, 1, 3])
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_swa_alignment_skip(request_runner, async_scheduling: bool, extra_retained):
