@@ -7,6 +7,8 @@ from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
     ToolParserTests,
 )
+from tests.tool_parsers.utils import run_tool_extraction_streaming
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 
 
 class TestGranite20bFcToolParser(ToolParserTests):
@@ -43,6 +45,7 @@ class TestGranite20bFcToolParser(ToolParserTests):
             empty_arguments_output=(
                 '<function_call> {"name": "refresh", "arguments": {}}'
             ),
+            allow_empty_or_json_empty_args=False,
             surrounding_text_output="""Let me check the weather for you.
 <function_call> {"name": "get_weather", "arguments": {"city": "Tokyo"}}""",
             escaped_strings_output="""<function_call> {
@@ -74,3 +77,39 @@ class TestGranite20bFcToolParser(ToolParserTests):
             },
             xfail_nonstreaming={},
         )
+
+    def test_streaming_empty_arguments_closing_with_next_call(self, tool_parser):
+        """`{}` closing in the chunk that starts the next call is still streamed."""
+        chunks = [
+            '<function_call> {"name": "re',
+            'fresh", ',
+            '"arguments": {}} <function_call> {"name": "get_weather", ',
+            '"arguments": {"city": "Tokyo"}}',
+        ]
+        result = run_tool_extraction_streaming(
+            tool_parser, chunks, assert_one_tool_per_delta=False
+        )
+        assert result.tool_calls[0].function.name == "refresh"
+        assert result.tool_calls[0].function.arguments == "{}"
+
+    def test_streaming_skips_arguments_for_unnamed_call(self, tool_parser):
+        """Never stream arguments for a call whose name was not sent."""
+        request = ChatCompletionRequest(model="test", messages=[])
+        chunks = [
+            '<function_call> {"na',
+            (
+                'me": "refresh", "arguments": {}} '
+                '<function_call> {"name": "get_weather", '
+            ),
+            '"arguments": {"city": "Tokyo"}}',
+        ]
+        named, text = set(), ""
+        for chunk in chunks:
+            delta = tool_parser.extract_tool_calls_streaming(
+                text, text + chunk, chunk, [], [], [], request
+            )
+            text += chunk
+            for call in delta.tool_calls if delta else []:
+                if call.function and call.function.name:
+                    named.add(call.index)
+                assert call.index in named
