@@ -14,7 +14,14 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
 from vllm.v1.utils import ConstantList
 
-from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
+from .utils import (
+    EOS_TOKEN_ID,
+    create_requests,
+    create_scheduler,
+    mamba_layer,
+    mock_kv,
+    new_mamba_spec,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -880,6 +887,51 @@ def test_should_schedule_skips_idle_steps(max_tokens: int):
         assert not scheduler.should_schedule()
         scheduler.update_from_output(prefill, _make_model_runner_output(prefill))
         assert scheduler.should_schedule()
+
+
+@pytest.mark.parametrize("pp_size", [3, 4])
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_mamba_state_saved_before_request_is_freed(num_spec: int, pp_size: int):
+    """PP: earlier stages apply step T's sampled output at step T + pp_size. With
+    speculative decoding, that saves the Mamba state at a block boundary to its
+    cached block, so the request must not be freed before then."""
+    scheduler = _create_async_pp_scheduler(
+        num_spec=num_spec,
+        pp_size=pp_size,
+        num_blocks=50,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_layer(
+            new_mamba_spec(),
+            enable_prefix_caching=True,
+            num_speculative_blocks=num_spec,
+        ),
+    )
+    (request,) = create_requests(1, 8, max_tokens=2, ignore_eos=True)
+    scheduler.add_request(request)
+
+    # Step like EngineCore.step_with_batch_queue: process the oldest output when
+    # the queue is full or no step is worth scheduling.
+    queue: deque[SchedulerOutput] = deque()
+    step = last_decode = 0
+    while True:
+        if len(queue) <= pp_size and scheduler.should_schedule():
+            output = scheduler.schedule()
+            step += 1
+            queue.append(output)
+            if request.request_id in output.finished_req_ids:
+                break
+            if output.num_scheduled_tokens:
+                last_decode = step
+        else:
+            output = queue.popleft()
+            scheduler.update_from_output(output, _make_model_runner_output(output))
+
+    assert request.num_output_tokens == 2
+    if num_spec:
+        assert step >= last_decode + pp_size
+    else:
+        # Nothing to save: no empty steps.
+        assert step < last_decode + pp_size
 
 
 @pytest.mark.parametrize(
