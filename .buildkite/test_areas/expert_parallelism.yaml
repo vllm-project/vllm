@@ -77,6 +77,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] EP Weight Filter with EPLB"
   key: ep-weight-filter-eplb-2xb200
+  gpu_memory_gib: 9
   automatic_shard: true
   optional: true
   timeout_in_minutes: 20
