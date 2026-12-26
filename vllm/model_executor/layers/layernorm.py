@@ -16,6 +16,7 @@ from vllm.kernels.triton.fused_add_layer_norm import (
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -85,9 +86,35 @@ class RMSNorm(CustomOp):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """PyTorch-native implementation equivalent to forward()."""
         if residual is None:
+            weight = self.weight.data if self.pass_weight else None
+            if (
+                current_platform.is_cuda()
+                and x.is_cuda
+                and not torch.compiler.is_compiling()
+                and not envs.VLLM_BATCH_INVARIANT
+                and self.variance_size_override is None
+                and x.dim() in (2, 3, 4)
+                and x.numel() > 0
+                and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and (
+                    weight is None
+                    or (
+                        weight.dtype == x.dtype
+                        and weight.dim() == 1
+                        and weight.shape[0] == x.shape[-1]
+                        and weight.is_contiguous()
+                    )
+                )
+            ):
+                # Outside a compiled region CUDA dispatches the IR op to its
+                # native provider (the multi-kernel torch reference). The CUDA
+                # op is one launch; keep the IR op on the compiling path.
+                out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+                torch.ops._C.rms_norm(out, x, weight, self.variance_epsilon)
+                return out
             return ir.ops.rms_norm(
                 x,
-                self.weight.data if self.pass_weight else None,
+                weight,
                 self.variance_epsilon,
                 self.variance_size_override,
             )
